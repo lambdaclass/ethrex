@@ -86,7 +86,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::{
     fmt,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use ethrex_trie::{Nibbles, TrieDB, TrieError};
@@ -118,6 +118,43 @@ struct TrieLayer {
     block_hash: H256,
 }
 
+/// The layers a lookup from one state root visits, newest to oldest: the layer at that root,
+/// then each parent that is still a layer in the same cache.
+type LayerChain = Arc<[Arc<TrieLayer>]>;
+
+/// A [`LayerChain`] together with whether the parent walk it came from loops.
+struct ResolvedChain {
+    layers: LayerChain,
+    /// The parent links loop back onto a layer already in `layers`, so a lookup that misses
+    /// every layer would never reach the on-disk state.
+    cyclic: bool,
+}
+
+/// One layer as held by a [`TrieLayerCache`], plus the chain lookups from its root walk.
+struct LayerEntry {
+    layer: Arc<TrieLayer>,
+    /// Resolved on the first lookup from this root, against the `layers` map that holds this
+    /// entry, and valid only while that map is unchanged. `Clone` leaves it empty and every
+    /// in-place change to the map clears it (see [`TrieLayerCache::clear_chains`]), so a chain
+    /// always matches the map it is read from and never keeps alive a layer that map dropped.
+    chain: OnceLock<ResolvedChain>,
+}
+
+impl Clone for LayerEntry {
+    fn clone(&self) -> Self {
+        Self {
+            layer: Arc::clone(&self.layer),
+            chain: OnceLock::new(),
+        }
+    }
+}
+
+impl fmt::Debug for LayerEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.layer.fmt(f)
+    }
+}
+
 /// In-memory cache of trie diff-layers, one per block (or batch in full sync), forming a
 /// newest->oldest chain via `parent` down to the on-disk state.
 ///
@@ -133,7 +170,7 @@ pub struct TrieLayerCache {
     last_id: usize,
     /// Number of layers after which we should commit to the database.
     pub(crate) commit_threshold: usize,
-    layers: FxHashMap<H256, Arc<TrieLayer>>,
+    layers: FxHashMap<H256, LayerEntry>,
     /// Global bloom filter that tracks all keys across all layers.
     ///
     /// Used to avoid looking up all layers when the given path doesn't exist in any
@@ -265,6 +302,9 @@ impl TrieLayerCache {
     /// Returns `Some(value)` from the first (newest) layer that contains the key, or `None`
     /// if no layer has it. A bloom filter is checked first to skip the walk entirely when the
     /// key is guaranteed absent from all layers (callers then fall through to the on-disk trie).
+    ///
+    /// The parent chain is resolved once per root and cache value (see [`LayerEntry::chain`]),
+    /// so a lookup scans a slice of layers instead of doing one map lookup per layer.
     pub fn get(&self, state_root: H256, key: &[u8]) -> Option<Vec<u8>> {
         // Fast check to know if any layer may contain the given key.
         // We can only be certain it doesn't exist, but if it returns true it may or may not exist (false positive).
@@ -273,24 +313,58 @@ impl TrieLayerCache {
             return None;
         }
 
-        let mut current_state_root = state_root;
-
-        while let Some(layer) = self.layers.get(&current_state_root) {
+        let entry = self.layers.get(&state_root)?;
+        let chain = entry.chain.get_or_init(|| self.resolve_chain(state_root));
+        for layer in chain.layers.iter() {
             if let Some(value) = layer.nodes.get(key) {
                 return Some(value.clone());
             }
-            current_state_root = layer.parent;
-            if current_state_root == state_root {
-                // TODO: check if this is possible in practice
-                // This can't happen in L1, due to system contracts irreversibly modifying state
-                // at each block.
-                // On L2, if no transactions are included in a block, the state root remains the same,
-                // but we handle that case in put_batch. It may happen, however, if someone modifies
-                // state with a privileged tx and later reverts it (since it doesn't update nonce).
-                panic!("State cycle found");
-            }
+        }
+        if chain.cyclic {
+            // TODO: check if this is possible in practice
+            // This can't happen in L1, due to system contracts irreversibly modifying state
+            // at each block.
+            // On L2, if no transactions are included in a block, the state root remains the same,
+            // but we handle that case in put_batch. It may happen, however, if someone modifies
+            // state with a privileged tx and later reverts it (since it doesn't update nonce).
+            panic!("State cycle found");
         }
         None
+    }
+
+    /// Collects the layers a lookup from `state_root` visits: the layer at `state_root`, then
+    /// each parent while it is still a layer in this cache, newest to oldest.
+    ///
+    /// A walk that returns to `state_root`, or that would visit more layers than the cache
+    /// holds (a loop further down the chain), stops there and is marked cyclic.
+    fn resolve_chain(&self, state_root: H256) -> ResolvedChain {
+        let mut layers = Vec::new();
+        let mut cyclic = false;
+        let mut current = state_root;
+        while let Some(entry) = self.layers.get(&current) {
+            if layers.len() == self.layers.len() {
+                cyclic = true;
+                break;
+            }
+            layers.push(Arc::clone(&entry.layer));
+            current = entry.layer.parent;
+            if current == state_root {
+                cyclic = true;
+                break;
+            }
+        }
+        ResolvedChain {
+            layers: layers.into(),
+            cyclic,
+        }
+    }
+
+    /// Drops every resolved [`LayerChain`]. Each in-place change to `layers` calls this before
+    /// any lookup can run again, since it may shorten or extend the chain of any root.
+    fn clear_chains(&mut self) {
+        for entry in self.layers.values_mut() {
+            entry.chain.take();
+        }
     }
 
     /// Determines whether a disk commit should happen by checking whether the safe-commit root
@@ -317,11 +391,11 @@ impl TrieLayerCache {
         let mut current = parent_state_root;
         let mut steps = 0usize;
         let max_steps = self.layers.len();
-        while let Some(layer) = self.layers.get(&current) {
+        while let Some(entry) = self.layers.get(&current) {
             if current == safe_root {
                 return Some(safe_root);
             }
-            let next = layer.parent;
+            let next = entry.layer.parent;
             // Cycle guard: if walking would return to the walk start, stop.
             if next == parent_state_root {
                 return None;
@@ -357,12 +431,12 @@ impl TrieLayerCache {
         threshold: usize,
     ) -> Option<H256> {
         let mut counter = 0;
-        while let Some(layer) = self.layers.get(&state_root) {
+        while let Some(entry) = self.layers.get(&state_root) {
             counter += 1;
             if counter >= threshold {
                 return Some(state_root);
             }
-            state_root = layer.parent;
+            state_root = entry.layer.parent;
         }
         None
     }
@@ -414,7 +488,15 @@ impl TrieLayerCache {
             block_number,
             block_hash,
         };
-        self.layers.insert(state_root, Arc::new(entry));
+        // The new layer can be the missing parent of a layer inserted before it.
+        self.clear_chains();
+        self.layers.insert(
+            state_root,
+            LayerEntry {
+                layer: Arc::new(entry),
+                chain: OnceLock::new(),
+            },
+        );
     }
 
     /// Rebuilds the global bloom filter from scratch using all keys across all remaining layers.
@@ -423,15 +505,19 @@ impl TrieLayerCache {
     /// keys from the removed layers (producing unnecessary false positives).
     pub fn rebuild_bloom(&mut self) {
         // Pre-compute total keys for optimal filter sizing
-        let total_keys: usize = self.layers.values().map(|layer| layer.nodes.len()).sum();
+        let total_keys: usize = self
+            .layers
+            .values()
+            .map(|entry| entry.layer.nodes.len())
+            .sum();
 
         // Room for the keys new layers add before the next rebuild.
         let filter =
             Self::create_filter((total_keys + total_keys / BLOOM_STALE_FRACTION).max(BLOOM_SIZE));
 
         // Parallel insertion - AtomicBloomFilter allows concurrent insert via &self
-        self.layers.par_iter().for_each(|(_, layer)| {
-            for path in layer.nodes.keys() {
+        self.layers.par_iter().for_each(|(_, entry)| {
+            for path in entry.layer.nodes.keys() {
                 filter.insert(path);
             }
         });
@@ -463,11 +549,11 @@ impl TrieLayerCache {
     /// against the old-chain disk state instead of the new-chain/bridge state.
     pub(crate) fn bottom_layer_root(&self, root: H256) -> H256 {
         let mut current = root;
-        while let Some(layer) = self.layers.get(&current) {
-            if !self.layers.contains_key(&layer.parent) {
+        while let Some(entry) = self.layers.get(&current) {
+            if !self.layers.contains_key(&entry.layer.parent) {
                 break;
             }
-            current = layer.parent;
+            current = entry.layer.parent;
         }
         current
     }
@@ -490,10 +576,13 @@ impl TrieLayerCache {
     /// committed layer keeps its own block identity and `parent_state_root`, so the caller can
     /// write one journal entry per block rather than merging diffs across blocks.
     pub fn commit(&mut self, state_root: H256) -> Option<Vec<CommittedLayer>> {
+        // Resolved chains hold the layers about to be removed: drop them first, so they do not
+        // outlive the removal or make `Arc::unwrap_or_clone` below copy a layer.
+        self.clear_chains();
         let mut layers_to_commit = vec![];
         let mut current_state_root = state_root;
-        while let Some(layer) = self.layers.remove(&current_state_root) {
-            let layer = Arc::unwrap_or_clone(layer);
+        while let Some(entry) = self.layers.remove(&current_state_root) {
+            let layer = Arc::unwrap_or_clone(entry.layer);
             current_state_root = layer.parent;
             layers_to_commit.push(layer);
         }
@@ -502,17 +591,21 @@ impl TrieLayerCache {
         let top_layer_id = layers_to_commit.first()?.id;
         // older layers are useless
         let mut removed_keys: usize = layers_to_commit.iter().map(|layer| layer.nodes.len()).sum();
-        self.layers.retain(|_, item| {
-            let keep = item.id > top_layer_id;
+        self.layers.retain(|_, entry| {
+            let keep = entry.layer.id > top_layer_id;
             if !keep {
-                removed_keys += item.nodes.len();
+                removed_keys += entry.layer.nodes.len();
             }
             keep
         });
         // The removed layers' keys stay in the bloom filter as false positives until it is
         // rebuilt, which walks every live layer's keys; do that once they are a large share.
         self.stale_keys += removed_keys;
-        let live_keys: usize = self.layers.values().map(|layer| layer.nodes.len()).sum();
+        let live_keys: usize = self
+            .layers
+            .values()
+            .map(|entry| entry.layer.nodes.len())
+            .sum();
         if self.stale_keys * BLOOM_STALE_FRACTION > live_keys {
             self.rebuild_bloom();
         }
@@ -1573,9 +1666,10 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     use ethrex_common::H256;
-    use ethrex_trie::Nibbles;
+    use ethrex_trie::{Nibbles, TrieDB, TrieError};
 
-    use super::TrieLayerCache;
+    use super::{Overlay, TrieLayerCache, TrieWrapper};
+    use crate::journal::JournalEntry;
 
     /// Build an `H256` from a single byte, all other bytes zero.
     fn h256(b: u8) -> H256 {
@@ -1607,6 +1701,332 @@ mod tests {
         let cell = Arc::new(RwLock::new(root));
         let cache = TrieLayerCache::new_with_safe_commit(threshold, Arc::clone(&cell));
         (cache, cell)
+    }
+
+    /// Reference lookup: the parent walk through the `layers` map, one map lookup per layer.
+    /// [`TrieLayerCache::get`] must return what this returns for every root and key.
+    fn walk_get(cache: &TrieLayerCache, state_root: H256, key: &[u8]) -> Option<Vec<u8>> {
+        if !cache.bloom.contains(key) {
+            return None;
+        }
+        let mut current = state_root;
+        while let Some(entry) = cache.layers.get(&current) {
+            if let Some(value) = entry.layer.nodes.get(key) {
+                return Some(value.clone());
+            }
+            current = entry.layer.parent;
+            if current == state_root {
+                panic!("State cycle found");
+            }
+        }
+        None
+    }
+
+    /// Asserts `get` agrees with [`walk_get`] for every pair of `roots` and `keys`.
+    #[track_caller]
+    fn assert_matches_walk(cache: &TrieLayerCache, roots: &[H256], keys: &[Nibbles]) {
+        for root in roots {
+            for key in keys {
+                assert_eq!(
+                    cache.get(*root, key.as_ref()),
+                    walk_get(cache, *root, key.as_ref()),
+                    "root {root:?}, key {key:?}"
+                );
+            }
+        }
+    }
+
+    /// Random forests of layers, inserted in random order (so children can arrive before their
+    /// parents) with commits in between. As in the store, every change is made to a clone; all
+    /// of the clone's chains are resolved first, so the change has to invalidate them. After
+    /// each change `get` must agree with the parent walk for every root, including committed
+    /// roots and roots that never had a layer, and the value the clone was taken from must
+    /// still agree with its own walk.
+    #[test]
+    fn chain_lookup_matches_parent_walk_on_random_layer_sets() {
+        use proptest::collection::vec;
+        use proptest::option::weighted;
+        use proptest::prelude::*;
+        use proptest::sample::Index;
+
+        // Per layer: whether its parent is a root on disk, otherwise which lower layer it
+        // builds on; the keys it writes, from a small set so layers overwrite each other; and
+        // an optional layer to commit right after inserting it.
+        let case = vec(
+            (
+                any::<bool>(),
+                any::<Index>(),
+                vec(0u8..10, 0..4),
+                weighted(0.2, any::<Index>()),
+            ),
+            1..16,
+        )
+        .prop_flat_map(|layers| {
+            let order: Vec<usize> = (0..layers.len()).collect();
+            (Just(layers), Just(order).prop_shuffle())
+        });
+
+        proptest!(|((layers, order) in case)| {
+            let n = layers.len();
+            let root = |i: usize| h256(i as u8 + 1);
+            let disk_root = |i: usize| h256(i as u8 + 100);
+            let parent = |i: usize| {
+                let (on_disk, lower, _, _) = &layers[i];
+                if i == 0 || *on_disk {
+                    disk_root(i)
+                } else {
+                    root(lower.index(i))
+                }
+            };
+            let mut roots: Vec<H256> = (0..n).map(root).collect();
+            roots.extend((0..n).map(disk_root));
+            roots.push(H256::zero());
+            // Keys 10 and 11 are never written, so their lookups stop at the bloom filter.
+            let keys: Vec<Nibbles> = (0..12).map(key).collect();
+
+            let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+            for i in order {
+                let (_, _, layer_keys, commit) = &layers[i];
+                let mut next = cache.clone();
+                assert_matches_walk(&next, &roots, &keys);
+
+                let key_values = layer_keys
+                    .iter()
+                    .map(|k| (key(*k), vec![i as u8, *k]))
+                    .collect();
+                next.put_batch(parent(i), root(i), i as u64, root(i), key_values);
+                assert_matches_walk(&next, &roots, &keys);
+
+                if let Some(target) = commit {
+                    next.commit(root(target.index(n)));
+                    assert_matches_walk(&next, &roots, &keys);
+                }
+
+                assert_matches_walk(&cache, &roots, &keys);
+                cache = next;
+            }
+        });
+    }
+
+    /// A layer inserted after its child must join the child's already-resolved chain, and a
+    /// layer inserted on top must see the chain below it.
+    #[test]
+    fn insert_extends_resolved_chains() {
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let (parent, child, top) = (h256(1), h256(2), h256(3));
+
+        // The child arrives first, while its parent is not a layer yet.
+        cache.put_batch(parent, child, 2, child, vec![(key(2), vec![2])]);
+        assert_eq!(cache.get(child, key(2).as_ref()), Some(vec![2]));
+
+        cache.put_batch(H256::zero(), parent, 1, parent, vec![(key(1), vec![1])]);
+        assert_eq!(
+            cache.get(child, key(1).as_ref()),
+            Some(vec![1]),
+            "the late parent must join the child's chain"
+        );
+
+        cache.put_batch(child, top, 3, top, vec![(key(3), vec![3])]);
+        assert_eq!(cache.get(top, key(1).as_ref()), Some(vec![1]));
+        assert_matches_walk(&cache, &[parent, child, top], &[key(1), key(2), key(3)]);
+    }
+
+    /// Committing the oldest layer must take it out of every resolved chain, although its keys
+    /// stay in the bloom filter, and must free it: no chain keeps it alive.
+    #[test]
+    fn commit_removes_layers_from_resolved_chains() {
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let roots = build_chain(&mut cache, 10);
+        let tip = roots[9];
+        let keys: Vec<Nibbles> = (1..=10).map(key).collect();
+        assert_eq!(cache.get(tip, key(1).as_ref()), Some(vec![1]));
+        let oldest = Arc::downgrade(&cache.layers[&roots[0]].layer);
+
+        cache
+            .commit(roots[0])
+            .expect("the oldest layer is committed");
+        assert!(
+            cache.bloom.contains(key(1).as_ref()),
+            "1 removed key against 9 live ones does not rebuild the bloom filter"
+        );
+        assert_eq!(cache.get(tip, key(1).as_ref()), None);
+        assert_eq!(cache.get(tip, key(2).as_ref()), Some(vec![2]));
+        assert!(
+            oldest.upgrade().is_none(),
+            "a resolved chain must not keep a committed layer alive"
+        );
+        assert_matches_walk(&cache, &roots, &keys);
+    }
+
+    /// The store changes a clone of the cache while readers keep using the value it was cloned
+    /// from: that value must keep answering from its own layers, and a layer the clone
+    /// committed must live exactly as long as that value does.
+    #[test]
+    fn mutating_a_clone_leaves_the_original_unaffected() {
+        let (mut original, _cell) = cache_with_cell(128, H256::zero());
+        let roots = build_chain(&mut original, 4);
+        let tip = roots[3];
+        let new_tip = h256(5);
+        let mut all_roots = roots.clone();
+        all_roots.push(new_tip);
+        let keys: Vec<Nibbles> = (1..=5).map(key).collect();
+        assert_eq!(original.get(tip, key(1).as_ref()), Some(vec![1]));
+        let oldest = Arc::downgrade(&original.layers[&roots[0]].layer);
+
+        let mut clone = original.clone();
+        assert_eq!(clone.get(tip, key(1).as_ref()), Some(vec![1]));
+        clone
+            .commit(roots[0])
+            .expect("the oldest layer is committed");
+        clone.put_batch(tip, new_tip, 5, new_tip, vec![(key(5), vec![5])]);
+
+        assert_eq!(original.get(tip, key(1).as_ref()), Some(vec![1]));
+        assert_eq!(original.get(new_tip, key(5).as_ref()), None);
+        assert_eq!(clone.get(tip, key(1).as_ref()), None);
+        assert_eq!(clone.get(new_tip, key(2).as_ref()), Some(vec![2]));
+        assert_matches_walk(&original, &all_roots, &keys);
+        assert_matches_walk(&clone, &all_roots, &keys);
+
+        assert!(
+            oldest.upgrade().is_some(),
+            "the original still holds the layer its clone committed"
+        );
+        drop(original);
+        assert!(
+            oldest.upgrade().is_none(),
+            "the clone's chains must not hold the layer it committed"
+        );
+    }
+
+    /// With a deep-reorg overlay installed, layer lookups are unchanged: a layer hit wins over
+    /// the overlay, a layer miss falls through to the overlay, and an overlay miss to disk.
+    #[test]
+    fn overlay_does_not_change_layer_lookups() {
+        struct DiskDb;
+        impl TrieDB for DiskDb {
+            fn get(&self, _key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                Ok(Some(b"disk".to_vec()))
+            }
+            fn put_batch(&self, _key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                unimplemented!()
+            }
+        }
+
+        let pivot = h256(50);
+        let (first, tip) = (h256(51), h256(52));
+        let roots = [pivot, first, tip];
+        let keys: Vec<Nibbles> = (1..=4).map(key).collect();
+        let mut overlay = Overlay {
+            serves_root: pivot,
+            ..Default::default()
+        };
+        overlay.absorb(JournalEntry {
+            block_hash: h256(60),
+            parent_state_root: pivot,
+            account_trie_diff: vec![],
+            storage_trie_diff: vec![],
+            account_flat_diff: vec![
+                (key(1).as_ref().to_vec(), Some(b"pivot-1".to_vec())),
+                (key(2).as_ref().to_vec(), Some(b"pivot-2".to_vec())),
+            ],
+            storage_flat_diff: vec![],
+        });
+
+        // As after a deep reorg: a fresh cache with the overlay, then new-chain layers on top
+        // of the pivot, which has no layer of its own.
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        cache.set_overlay(Arc::new(overlay));
+        cache.put_batch(pivot, first, 51, first, vec![(key(1), vec![51])]);
+        assert_matches_walk(&cache, &roots, &keys);
+        cache.put_batch(first, tip, 52, tip, vec![(key(3), vec![52])]);
+        assert_matches_walk(&cache, &roots, &keys);
+
+        let reader = TrieWrapper::new(tip, Arc::new(cache), Box::new(DiskDb), None);
+        assert_eq!(
+            reader.get(key(1)).unwrap(),
+            Some(vec![51]),
+            "a layer hit wins over the overlay"
+        );
+        assert_eq!(
+            reader.get(key(2)).unwrap(),
+            Some(b"pivot-2".to_vec()),
+            "a layer miss reads the overlay"
+        );
+        assert_eq!(reader.get(key(3)).unwrap(), Some(vec![52]));
+        assert_eq!(
+            reader.get(key(4)).unwrap(),
+            Some(b"disk".to_vec()),
+            "an overlay miss reads disk"
+        );
+    }
+
+    /// A root with no layer has no chain: `get` returns `None` even for keys the bloom filter
+    /// holds, so the caller falls through to the overlay or disk. That includes a root whose
+    /// layer was committed after its chain had been resolved.
+    #[test]
+    fn root_without_layer_returns_none() {
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let roots = build_chain(&mut cache, 10);
+        let missing = h256(99);
+        assert_eq!(cache.get(missing, key(1).as_ref()), None);
+        assert_eq!(cache.get(roots[0], key(1).as_ref()), Some(vec![1]));
+
+        cache
+            .commit(roots[0])
+            .expect("the oldest layer is committed");
+        assert!(cache.bloom.contains(key(1).as_ref()));
+        assert_eq!(cache.get(roots[0], key(1).as_ref()), None);
+
+        let mut all_roots = roots;
+        all_roots.push(missing);
+        let keys: Vec<Nibbles> = (1..=10).map(key).collect();
+        assert_matches_walk(&cache, &all_roots, &keys);
+    }
+
+    /// Two layers whose parents point at each other: B <-> C.
+    fn cycle_cache() -> (TrieLayerCache, H256, H256) {
+        let (b, c) = (h256(20), h256(21));
+        let (mut cache, _cell) = cache_with_cell(4, H256::zero());
+        cache.put_batch(b, c, 21, c, vec![(key(21), vec![21])]);
+        cache.put_batch(c, b, 20, b, vec![(key(20), vec![20])]);
+        // A layer off the cycle puts key 30 in the bloom filter.
+        cache.put_batch(
+            H256::zero(),
+            h256(30),
+            30,
+            h256(30),
+            vec![(key(30), vec![30])],
+        );
+        (cache, b, c)
+    }
+
+    /// On a parent cycle through the start, a key held by a layer on the cycle is found.
+    #[test]
+    fn cycle_lookup_finds_keys_on_the_cycle() {
+        let (cache, b, c) = cycle_cache();
+        assert_eq!(cache.get(c, key(20).as_ref()), Some(vec![20]));
+        assert_eq!(cache.get(b, key(21).as_ref()), Some(vec![21]));
+        assert_matches_walk(&cache, &[b, c], &[key(20), key(21)]);
+    }
+
+    /// On a parent cycle through the start, a key no layer on the cycle holds panics.
+    #[test]
+    #[should_panic(expected = "State cycle found")]
+    fn cycle_lookup_miss_panics() {
+        let (cache, _, c) = cycle_cache();
+        cache.get(c, key(30).as_ref());
+    }
+
+    /// A loop below the start (Z -> B <-> C) never comes back to Z: keys on the loop are still
+    /// found, and a miss panics once the walk has visited as many layers as the cache holds.
+    #[test]
+    #[should_panic(expected = "State cycle found")]
+    fn loop_below_the_start_panics_on_miss() {
+        let (mut cache, b, _) = cycle_cache();
+        let z = h256(22);
+        cache.put_batch(b, z, 22, z, vec![(key(22), vec![22])]);
+        assert_eq!(cache.get(z, key(21).as_ref()), Some(vec![21]));
+        cache.get(z, key(30).as_ref());
     }
 
     /// (a) Zero cell means "no safe commit point yet" -> get_commitable returns None.
