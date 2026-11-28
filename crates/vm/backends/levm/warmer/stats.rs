@@ -28,6 +28,8 @@ pub struct WarmerStats {
     /// Warming units and I/O jobs that panicked. Their keys stay cold and execution reads them
     /// itself.
     pub(super) warm_panics: AtomicU64,
+    /// Units that started discovering up front for a heavy contract call.
+    pub(super) tier1_candidates: AtomicU64,
     /// Units handed to discovery after their direct run waited on the disk for too many slots.
     pub(super) tier2_handoffs: AtomicU64,
     /// Transactions execution took the warmed result of.
@@ -72,7 +74,7 @@ impl fmt::Display for WarmerStats {
             f,
             "discovery_units={} discovery_rounds={} discovered_slots={} discovered_accounts={} \
              discovered_codes={} discovery_io_ms={io_ms:.2} slots_budget_exhausted={} \
-             gas_cap_waits={} warm_panics={} tier1_candidates=0 tier2_handoffs={} \
+             gas_cap_waits={} warm_panics={} tier1_candidates={} tier2_handoffs={} \
              tier3_inflight_started=0 late_misses_after_tier3=0 reused={} rejected={} \
              missing={} reused_gas={} rejected_gas={} missing_gas={}",
             load(&self.discovery_units),
@@ -83,6 +85,7 @@ impl fmt::Display for WarmerStats {
             u8::from(self.slots_budget_exhausted.load(Ordering::Relaxed)),
             load(&self.gas_cap_waits),
             load(&self.warm_panics),
+            load(&self.tier1_candidates),
             load(&self.tier2_handoffs),
             load(&self.reused),
             load(&self.rejected),

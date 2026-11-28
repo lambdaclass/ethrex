@@ -1,8 +1,9 @@
 use super::io::FetchCounts;
 use super::stats::WarmerStats;
+use super::units::WarmUnit;
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::seeded_hash::SeededHashSet;
-use ethrex_common::types::Code;
+use ethrex_common::types::{Code, TxKind};
 use ethrex_common::{Address, H256, U256};
 use ethrex_levm::db::Database;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -179,6 +180,66 @@ pub(super) const MAX_DISCOVERED_SLOTS: usize = 8_192;
 /// which every unit runs while the store reads from the disk, claims no candidate.
 #[cfg(feature = "rayon")]
 pub(super) const MAX_DISCOVERY_CANDIDATES: usize = 16;
+
+/// When units holding a heavy contract call start discovering up front, before any of their
+/// reads proves slow; see [`up_front_candidates`].
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "the constant below picks one variant")]
+pub(super) enum UpFrontDiscovery {
+    Off,
+    Always,
+    /// Only while warming reads have lately been going to the disk.
+    WhenStoreCold,
+}
+
+#[cfg(feature = "rayon")]
+pub(super) const UP_FRONT_DISCOVERY: UpFrontDiscovery = UpFrontDiscovery::WhenStoreCold;
+
+/// Gas limit from which a transaction that calls a contract makes its unit discover up front.
+#[cfg(feature = "rayon")]
+pub(super) const UP_FRONT_DISCOVERY_GAS: u64 = 10_000_000;
+
+/// The units that start discovering up front, heaviest first: those holding a transaction
+/// of at least [`UP_FRONT_DISCOVERY_GAS`] gas limit that calls a contract, each admitted as
+/// one of the block's discovery candidates while any are left. None when `discovery` is off
+/// (on a block the mempool prewarmer warmed, discovery would only take cores from execution),
+/// or as `mode` and `cold` say.
+#[cfg(feature = "rayon")]
+pub(super) fn up_front_candidates(
+    units: &[WarmUnit<'_>],
+    mode: UpFrontDiscovery,
+    discovery: bool,
+    cold: bool,
+    budget: &DiscoveryBudget<'_>,
+) -> Vec<usize> {
+    let enabled = discovery
+        && match mode {
+            UpFrontDiscovery::Off => false,
+            UpFrontDiscovery::Always => true,
+            UpFrontDiscovery::WhenStoreCold => cold,
+        };
+    if !enabled {
+        return Vec::new();
+    }
+    let mut candidates: Vec<usize> = (0..units.len())
+        .filter(|&i| {
+            units[i].txs.iter().any(|tx| {
+                tx.gas_limit() >= UP_FRONT_DISCOVERY_GAS && matches!(tx.to(), TxKind::Call(_))
+            })
+        })
+        .collect();
+    candidates.sort_by_key(|&i| std::cmp::Reverse(units[i].gas_limit()));
+    let candidates: Vec<usize> = candidates
+        .into_iter()
+        .take_while(|_| budget.try_claim_candidate())
+        .collect();
+    budget.stats.tier1_candidates.fetch_add(
+        u64::try_from(candidates.len()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    candidates
+}
 
 /// Storage slots one transaction's direct warming run may wait on the disk for before its unit
 /// is handed to discovery passes: past this, it is walking cold storage one slot at a time, no

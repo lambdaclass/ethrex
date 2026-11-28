@@ -19,7 +19,7 @@ pub use stats::WarmerStats;
 use self::discovery::{
     DISCOVERY_PROBE_EVERY, DiscoveryBudget, DiscoveryDb, HANDOFF_SLOW_READS, HANDOFF_TRICKLE_AFTER,
     HANDOFF_TRICKLE_PASSES, HANDOFF_TRICKLE_SLOTS, HEAVY_LANE_WORKERS, HEAVY_UNIT_GAS,
-    MAX_DISCOVERY_ROUNDS, WarmMisses, slot_placeholder,
+    MAX_DISCOVERY_ROUNDS, UP_FRONT_DISCOVERY, WarmMisses, slot_placeholder, up_front_candidates,
 };
 #[cfg(feature = "rayon")]
 use self::io::{fetch_misses, speculative_writes, store_reads_are_cold};
@@ -130,6 +130,34 @@ impl LEVM {
         // Whether units may run discovery passes while the store reads from the disk.
         discovery: bool,
     ) -> Result<(), EvmError> {
+        Self::warm_block_with(
+            block,
+            store,
+            vm_type,
+            crypto,
+            cancelled,
+            writes,
+            results,
+            discovery,
+            store_reads_are_cold(),
+        )
+    }
+
+    /// [`Self::warm_block`], with `cold` saying whether warming reads have lately been going to
+    /// the disk.
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    fn warm_block_with(
+        block: &Block,
+        store: Arc<dyn Database>,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        cancelled: &AtomicBool,
+        writes: Option<WarmWritesSink<'_>>,
+        results: Option<&WarmedTxs>,
+        discovery: bool,
+        cold: bool,
+    ) -> Result<(), EvmError> {
         let txs_with_sender = block
             .body
             .get_transactions_with_sender(crypto)
@@ -173,7 +201,7 @@ impl LEVM {
                     writes,
                     results,
                     discovery,
-                    store_reads_are_cold(),
+                    cold,
                     &budget,
                 )
             },
@@ -224,8 +252,9 @@ impl LEVM {
     /// discovery as a candidate once one of its transactions waits on the disk for
     /// [`HANDOFF_SLOW_READS`] storage slots, while the block has candidates left (see
     /// [`DiscoveryBudget::try_claim_candidate`]); `discovery` off, as on a block the mempool
-    /// prewarmer warmed, leaves that hand-off on. A unit that panics is counted and left
-    /// unwarmed.
+    /// prewarmer warmed, leaves that hand-off on. Units with a heavy contract call discover up
+    /// front, ahead of the others on the heavy lanes (see [`up_front_candidates`]). A unit
+    /// that panics is counted and left unwarmed.
     #[cfg(feature = "rayon")]
     #[allow(clippy::too_many_arguments)]
     fn warm_units_discovering(
@@ -264,7 +293,10 @@ impl LEVM {
             *first = (*first).min(unit.first_position());
         }
         let passed = |unit: &WarmUnit<'_>| results.is_some_and(|results| results.passed(unit));
-        let warm_one = |stack_pool: &mut Vec<Stack>, unit: &WarmUnit<'_>, passes: usize| {
+        let warm_one = |stack_pool: &mut Vec<Stack>,
+                        unit: &WarmUnit<'_>,
+                        passes: usize,
+                        up_front: bool| {
             let mut memory_pool = Vec::with_capacity(1);
             let mut initcode_pool = Vec::new();
             // A whole sender group runs each transaction after the ones before it, as execution
@@ -491,7 +523,7 @@ impl LEVM {
                 &mut initcode_pool,
                 passes,
                 writes,
-                false,
+                up_front,
             ) {
                 return;
             }
@@ -547,12 +579,18 @@ impl LEVM {
             }
         };
         // Units are taken in block order, except that the first few workers start on the
-        // heaviest units: those take several discovery passes, so in block order they are
-        // still warming when execution reaches them.
+        // up-front candidates and then the heaviest units: those take several discovery passes,
+        // so in block order they are still warming when execution reaches them.
+        let up_front = up_front_candidates(&units, UP_FRONT_DISCOVERY, discovery, cold, budget);
+        let mut is_up_front = vec![false; units.len()];
+        for &i in &up_front {
+            is_up_front[i] = true;
+        }
         let mut heavy: Vec<usize> = (0..units.len())
-            .filter(|&i| units[i].gas_limit() >= HEAVY_UNIT_GAS)
+            .filter(|&i| !is_up_front[i] && units[i].gas_limit() >= HEAVY_UNIT_GAS)
             .collect();
         heavy.sort_by_key(|&i| std::cmp::Reverse(units[i].gas_limit()));
+        let heavy: Vec<usize> = up_front.into_iter().chain(heavy).collect();
         let claimed: Vec<std::sync::atomic::AtomicBool> = units
             .iter()
             .map(|_| std::sync::atomic::AtomicBool::new(false))
@@ -572,12 +610,17 @@ impl LEVM {
                 // save reads that cost next to nothing, so units warm directly; one in
                 // DISCOVERY_PROBE_EVERY still discovers, which keeps the share of disk reads
                 // current.
-                let passes = if discover || (discovery && i.is_multiple_of(DISCOVERY_PROBE_EVERY)) {
+                let up_front = is_up_front[i];
+                let passes = if up_front
+                    || discover
+                    || (discovery && i.is_multiple_of(DISCOVERY_PROBE_EVERY))
+                {
                     MAX_DISCOVERY_ROUNDS
                 } else {
                     0
                 };
-                let warming = std::panic::AssertUnwindSafe(|| warm_one(stack_pool, unit, passes));
+                let warming =
+                    std::panic::AssertUnwindSafe(|| warm_one(stack_pool, unit, passes, up_front));
                 if std::panic::catch_unwind(warming).is_err() {
                     budget.count_panics(1);
                     ::tracing::debug!(

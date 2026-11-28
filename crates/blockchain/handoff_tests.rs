@@ -682,6 +682,25 @@ async fn independent_heavy_transactions() {
 }
 
 #[tokio::test]
+async fn heavy_contract_call_ahead_of_readers() {
+    let counter = addr(0xcc);
+    let mut a = Signer::new(24);
+    let mut b = Signer::new(25);
+    let genesis = genesis([
+        (counter, contract(counter_code(), 0)),
+        (a.address, funded(FUNDS)),
+        (b.address, funded(FUNDS)),
+    ]);
+    // A contract call with a gas limit heavy enough to discover up front while the store
+    // reads cold, followed by a call that reads what it wrote.
+    let txs = vec![
+        a.send(TxKind::Call(counter), 0, Bytes::new(), 12_000_000, 2),
+        b.call(counter, Bytes::new(), 1),
+    ];
+    check(&genesis, &txs).await;
+}
+
+#[tokio::test]
 async fn heavy_sender_warmed_apart() {
     let counter = addr(0xc1);
     let mut a = Signer::new(4);

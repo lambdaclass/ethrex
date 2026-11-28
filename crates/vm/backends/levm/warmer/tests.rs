@@ -2,7 +2,7 @@
 
 use super::discovery::{
     MAX_DISCOVERED_SLOTS, MAX_DISCOVERY_CANDIDATES, PANIC_IN_DISCOVERY_PASS_BLOCK,
-    panic_in_io_job_address,
+    UpFrontDiscovery, panic_in_io_job_address, up_front_candidates,
 };
 use super::*;
 use bytes::Bytes;
@@ -212,13 +212,13 @@ struct Executed {
     updates: BTreeMap<Address, AccountUpdate>,
 }
 
-/// Executes `block` on a fresh cache over `store`, after warming it when `warm`, and returns
-/// what execution left with how many warming panics were counted.
-fn execute(block: &Block, store: MockStore, warm: bool) -> (Executed, u64) {
+/// Executes `block` on a fresh cache over `store`, after warming it as on a cold store when
+/// `warm`, and returns what execution left with the warmed results and their counters.
+fn execute(block: &Block, store: MockStore, warm: bool) -> (Executed, Option<WarmedTxs>) {
     let store = store.cached();
     let warmed = warm.then(|| WarmedTxs::new(block.body.transactions.len()));
     if let Some(warmed) = &warmed {
-        LEVM::warm_block(
+        LEVM::warm_block_with(
             block,
             store.clone(),
             VMType::L1,
@@ -226,6 +226,7 @@ fn execute(block: &Block, store: MockStore, warm: bool) -> (Executed, u64) {
             &AtomicBool::new(false),
             None,
             Some(warmed),
+            true,
             true,
         )
         .unwrap();
@@ -256,15 +257,18 @@ fn execute(block: &Block, store: MockStore, warm: bool) -> (Executed, u64) {
             }
         }
     }
-    let panics = warmed.map_or(0, |warmed| {
-        warmed.stats().warm_panics.load(Ordering::Relaxed)
-    });
     let executed = Executed {
         receipts: result.receipts,
         gas_used: result.block_gas_used,
         updates,
     };
-    (executed, panics)
+    (executed, warmed)
+}
+
+fn panics(warmed: Option<WarmedTxs>) -> u64 {
+    warmed.map_or(0, |warmed| {
+        warmed.stats().warm_panics.load(Ordering::Relaxed)
+    })
 }
 
 /// A discovery pass that panics SHALL be contained: warming returns, the panic is counted, and
@@ -275,9 +279,9 @@ fn a_panicking_discovery_pass_leaves_the_block_unchanged() {
     let (block, store) = equivalence_block(PANIC_IN_DISCOVERY_PASS_BLOCK, recipient);
     let (without_warmer, _) = execute(&block, store, false);
     let (block, store) = equivalence_block(PANIC_IN_DISCOVERY_PASS_BLOCK, recipient);
-    let (with_warmer, panics) = execute(&block, store, true);
+    let (with_warmer, warmed) = execute(&block, store, true);
 
-    assert!(panics >= 1, "the injected panic did not fire");
+    assert!(panics(warmed) >= 1, "the injected panic did not fire");
     assert_eq!(with_warmer, without_warmer);
 }
 
@@ -287,9 +291,9 @@ fn a_panicking_io_job_leaves_the_block_unchanged() {
     let (block, store) = equivalence_block(1, panic_in_io_job_address());
     let (without_warmer, _) = execute(&block, store, false);
     let (block, store) = equivalence_block(1, panic_in_io_job_address());
-    let (with_warmer, panics) = execute(&block, store, true);
+    let (with_warmer, warmed) = execute(&block, store, true);
 
-    assert!(panics >= 1, "the injected panic did not fire");
+    assert!(panics(warmed) >= 1, "the injected panic did not fire");
     assert_eq!(with_warmer, without_warmer);
 }
 
@@ -485,4 +489,131 @@ fn a_block_admits_at_most_the_candidate_limit() {
 
     assert!((0..MAX_DISCOVERY_CANDIDATES).all(|_| budget.try_claim_candidate()));
     assert!(!budget.try_claim_candidate());
+}
+
+/// A unit per sender, each calling the counter with the given gas limit.
+fn calls(gas_limits: &[u64]) -> Vec<(Transaction, Address)> {
+    gas_limits
+        .iter()
+        .enumerate()
+        .map(|(n, gas_limit)| {
+            let tx = Transaction::EIP1559Transaction(call(0, counter(), 0, *gas_limit));
+            (tx, H160::from_low_u64_be(0x1000 + n as u64))
+        })
+        .collect()
+}
+
+fn up_front(
+    txs: &[(Transaction, Address)],
+    mode: UpFrontDiscovery,
+    discovery: bool,
+    cold: bool,
+    claimed_before: usize,
+) -> (Vec<u64>, u64) {
+    let txs_with_sender: Vec<(&Transaction, Address)> =
+        txs.iter().map(|(tx, sender)| (tx, *sender)).collect();
+    let units = group_by_sender(&txs_with_sender);
+    let stats = WarmerStats::default();
+    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT, &stats);
+    for _ in 0..claimed_before {
+        assert!(budget.try_claim_candidate());
+    }
+    let chosen = up_front_candidates(&units, mode, discovery, cold, &budget);
+    let gas = chosen.iter().map(|&i| units[i].gas_limit()).collect();
+    (gas, stats.tier1_candidates.load(Ordering::Relaxed))
+}
+
+/// The up-front candidates SHALL be the units with a contract call of at least 10M gas, heaviest
+/// first, as many as the block's candidate slots allow.
+#[test]
+fn up_front_candidates_are_the_heaviest_contract_calls() {
+    let gas_limits: Vec<u64> = (0..18).map(|n| 10_000_000 + n * 1_000_000).collect();
+    let mut txs = calls(&gas_limits);
+    // A heavier contract creation and a call just under the threshold are not candidates.
+    let create = EIP1559Transaction {
+        to: TxKind::Create,
+        ..call(0, counter(), 0, 30_000_000)
+    };
+    txs.push((
+        Transaction::EIP1559Transaction(create),
+        H160::from_low_u64_be(0x2000),
+    ));
+    txs.extend(
+        calls(&[9_999_999])
+            .into_iter()
+            .map(|(tx, _)| (tx, H160::from_low_u64_be(0x2001))),
+    );
+
+    let (gas, counted) = up_front(&txs, UpFrontDiscovery::Always, true, false, 0);
+
+    let heaviest: Vec<u64> = gas_limits
+        .iter()
+        .rev()
+        .take(MAX_DISCOVERY_CANDIDATES)
+        .copied()
+        .collect();
+    assert_eq!(gas, heaviest);
+    assert_eq!(counted, MAX_DISCOVERY_CANDIDATES as u64);
+    // Candidates the block already gave out are not available again.
+    let (gas, _) = up_front(&txs, UpFrontDiscovery::Always, true, false, 14);
+    assert_eq!(gas, heaviest[..2].to_vec());
+}
+
+/// Up-front discovery SHALL follow its mode, and SHALL never run on a block where discovery is
+/// off, as on a block the mempool prewarmer warmed.
+#[test]
+fn up_front_discovery_follows_its_mode_and_block_discovery() {
+    let txs = calls(&[12_000_000]);
+    for (mode, discovery, cold, chosen) in [
+        (UpFrontDiscovery::Always, false, true, 0),
+        (UpFrontDiscovery::WhenStoreCold, false, true, 0),
+        (UpFrontDiscovery::Off, true, true, 0),
+        (UpFrontDiscovery::WhenStoreCold, true, false, 0),
+        (UpFrontDiscovery::WhenStoreCold, true, true, 1),
+        (UpFrontDiscovery::Always, true, false, 1),
+    ] {
+        let (gas, counted) = up_front(&txs, mode, discovery, cold, 0);
+        assert_eq!(
+            gas.len(),
+            chosen,
+            "{mode:?} discovery={discovery} cold={cold}"
+        );
+        assert_eq!(counted, chosen as u64);
+    }
+}
+
+/// A block whose heavy contract call discovers up front SHALL execute to what it executes to
+/// without the warmer.
+#[test]
+fn up_front_discovery_leaves_the_block_unchanged() {
+    let block_and_store = || {
+        let keys = [key(4), key(5)];
+        let store = keys
+            .iter()
+            .fold(MockStore::default(), |store, key| {
+                store.account(address_of(key), 10u64.pow(18), &[])
+            })
+            .account(counter(), 0, &COUNTER_CODE)
+            .slot(counter(), 0, 5);
+        let transactions = vec![
+            sign(&keys[0], call(0, counter(), 0, 12_000_000)),
+            sign(&keys[1], call(0, counter(), 0, 100_000)),
+        ];
+        let body = BlockBody {
+            transactions,
+            ommers: Vec::new(),
+            withdrawals: Some(Vec::new()),
+        };
+        (Block::new(header(1), body), store)
+    };
+    let (block, store) = block_and_store();
+    let (without_warmer, _) = execute(&block, store, false);
+    let (block, store) = block_and_store();
+    let (with_warmer, warmed) = execute(&block, store, true);
+
+    let tier1 = warmed.map_or(0, |warmed| {
+        warmed.stats().tier1_candidates.load(Ordering::Relaxed)
+    });
+    assert!(tier1 > 0, "no unit discovered up front");
+    assert_eq!(with_warmer, without_warmer);
 }
