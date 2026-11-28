@@ -39,6 +39,15 @@ pub struct CarriedEntries {
     pub writes: Vec<AccountUpdate>,
 }
 
+/// Values read from a cache layer's backing store by a caller that batches its own reads,
+/// for [`Database::insert_fetched`] to keep.
+#[derive(Default)]
+pub struct FetchedState {
+    pub accounts: Vec<(Address, AccountState)>,
+    pub storage: Vec<((Address, H256), U256)>,
+    pub code: Vec<(H256, Code)>,
+}
+
 /// Touched-key snapshot returned by [`CachingDatabase::touched_keys_where`].
 pub struct TouchedKeys {
     /// Touched accounts with their storage roots.
@@ -73,6 +82,21 @@ pub trait Database: Send + Sync {
     fn cached_account_code(&self, _code_hash: H256) -> Option<Code> {
         None
     }
+    /// Total [`Code::size`] of the bytecode this layer holds in memory. Default: 0, for
+    /// layers that keep nothing.
+    fn cached_code_bytes(&self) -> u64 {
+        0
+    }
+    /// The store this layer reads on a miss, for a caller that batches its own reads and
+    /// hands the values to [`Self::insert_fetched`]. Default: `None`, for layers that keep
+    /// nothing; such a caller reads through the layer itself.
+    fn backing_store(&self) -> Option<Arc<dyn Database>> {
+        None
+    }
+    /// Keeps the values in `fetched` that this layer does not hold yet; a value it already
+    /// holds stays as it is. The values must come from [`Self::backing_store`]. Default:
+    /// dropped.
+    fn insert_fetched(&self, _fetched: FetchedState) {}
     /// Records state changes the block's execution made, as it sends them to the
     /// merkleizer. Default: dropped.
     fn record_block_writes(&self, _updates: &[AccountUpdate]) {}
@@ -455,6 +479,41 @@ impl Database for CachingDatabase {
         self.read_code().ok()?.get(&code_hash).cloned()
     }
 
+    fn cached_code_bytes(&self) -> u64 {
+        self.code_bytes()
+    }
+
+    fn backing_store(&self) -> Option<Arc<dyn Database>> {
+        Some(self.inner.clone())
+    }
+
+    /// Takes each kind's write lock once for the whole batch, where reading the same keys
+    /// through [`Self::get_storage_value`] and the like takes it once per key, each time
+    /// making the executor's reads wait.
+    fn insert_fetched(&self, fetched: FetchedState) {
+        if !fetched.accounts.is_empty()
+            && let Ok(mut cache) = self.write_accounts()
+        {
+            for (address, state) in fetched.accounts {
+                cache.entry(address).or_insert(state);
+            }
+        }
+        if !fetched.storage.is_empty()
+            && let Ok(mut cache) = self.write_storage()
+        {
+            for (key, value) in fetched.storage {
+                cache.entry(key).or_insert(value);
+            }
+        }
+        if !fetched.code.is_empty()
+            && let Ok(mut cache) = self.write_code()
+        {
+            for (code_hash, code) in fetched.code {
+                self.keep_code(&mut cache, code_hash, code);
+            }
+        }
+    }
+
     fn record_block_writes(&self, updates: &[AccountUpdate]) {
         if let Ok(mut writes) = self.block_writes.lock() {
             writes.extend_from_slice(updates);
@@ -738,6 +797,57 @@ mod code_bytes_tests {
             assert_eq!(cache.read_accounts().unwrap().len(), 6);
             assert_eq!(cache.read_storage().unwrap().len(), 6);
         }
+    }
+
+    /// Fetched values SHALL fill only the keys the cache lacks: a value already cached
+    /// stays, and a code already cached is not counted again.
+    #[test]
+    fn insert_fetched_keeps_cached_values_and_counts_code_once() {
+        let size = code_for(H256::zero()).size() as u64;
+        let address = Address::from_low_u64_be;
+        let hash = H256::from_low_u64_be;
+        let cache = CachingDatabase::new(Arc::new(BigCodeStore), false);
+        let mut cached = CarriedEntries::default();
+        cached.accounts.insert(
+            address(1),
+            AccountState {
+                nonce: 7,
+                ..Default::default()
+            },
+        );
+        cached.storage.insert((address(1), hash(1)), U256::from(7));
+        cache.seed_entries(cached);
+        cache.get_account_code(hash(1)).unwrap();
+
+        let fetched_account = |nonce| AccountState {
+            nonce,
+            ..Default::default()
+        };
+        cache.insert_fetched(FetchedState {
+            accounts: vec![
+                (address(1), fetched_account(1)),
+                (address(2), fetched_account(2)),
+            ],
+            storage: vec![
+                ((address(1), hash(1)), U256::from(1)),
+                ((address(1), hash(2)), U256::from(2)),
+            ],
+            code: vec![(hash(1), code_for(hash(1))), (hash(2), code_for(hash(2)))],
+        });
+
+        assert_eq!(cache.cached_account_state(address(1)).unwrap().nonce, 7);
+        assert_eq!(cache.cached_account_state(address(2)).unwrap().nonce, 2);
+        assert_eq!(
+            cache.cached_storage_value(address(1), hash(1)),
+            Some(U256::from(7))
+        );
+        assert_eq!(
+            cache.cached_storage_value(address(1), hash(2)),
+            Some(U256::from(2))
+        );
+        assert_eq!(cache.read_code().unwrap().len(), 2);
+        assert_eq!(cache.code_bytes(), 2 * size);
+        assert_eq!(cache.cached_code_bytes(), 2 * size);
     }
 }
 
