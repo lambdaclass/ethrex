@@ -2,7 +2,7 @@
 
 use super::discovery::{
     MAX_DISCOVERED_SLOTS, MAX_DISCOVERY_CANDIDATES, PANIC_IN_DISCOVERY_PASS_BLOCK,
-    UpFrontDiscovery, panic_in_io_job_address, up_front_candidates,
+    PANIC_IN_READ_AHEAD_BLOCK, UpFrontDiscovery, panic_in_io_job_address, up_front_candidates,
 };
 use super::*;
 use bytes::Bytes;
@@ -20,6 +20,7 @@ use ethrex_rlp::encode::PayloadRLPEncode;
 use k256::ecdsa::SigningKey;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 
 const BASE_FEE: u64 = 7;
 const BLOCK_GAS_LIMIT: u64 = 30_000_000;
@@ -51,8 +52,10 @@ struct MockStore {
     accounts: HashMap<Address, AccountState>,
     codes: HashMap<H256, Bytes>,
     storage: HashMap<(Address, H256), U256>,
-    /// An account whose every storage read waits as on the disk.
-    slow: Option<Address>,
+    /// An account whose every storage read waits as on the disk, for how long.
+    slow: Option<(Address, Duration)>,
+    /// A slot whose read fails.
+    failing: Option<(Address, H256)>,
 }
 
 impl MockStore {
@@ -91,8 +94,13 @@ impl Database for MockStore {
         Ok(self.accounts.get(&address).copied().unwrap_or_default())
     }
     fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
-        if self.slow == Some(address) {
-            std::thread::sleep(std::time::Duration::from_micros(100));
+        if let Some((slow, delay)) = self.slow
+            && slow == address
+        {
+            std::thread::sleep(delay);
+        }
+        if self.failing == Some((address, key)) {
+            return Err(DatabaseError::Custom("failing slot".to_string()));
         }
         Ok(self
             .storage
@@ -216,7 +224,7 @@ struct Executed {
 /// `warm`, and returns what execution left with the warmed results and their counters.
 fn execute(block: &Block, store: MockStore, warm: bool) -> (Executed, Option<WarmedTxs>) {
     let store = store.cached();
-    let warmed = warm.then(|| WarmedTxs::new(block.body.transactions.len()));
+    let warmed = warm.then(|| WarmedTxs::new(block.body.transactions.len(), BLOCK_GAS_LIMIT));
     if let Some(warmed) = &warmed {
         LEVM::warm_block_with(
             block,
@@ -231,21 +239,33 @@ fn execute(block: &Block, store: MockStore, warm: bool) -> (Executed, Option<War
         )
         .unwrap();
     }
-    let mut db = GeneralizedDatabase::new(store);
+    let executed = run_block(block, store, warmed.as_ref()).unwrap();
+    (executed, warmed)
+}
+
+/// Executes `block` on `store` while a read-ahead serves it, with `warmed` results.
+fn run_block(
+    block: &Block,
+    store: Arc<dyn Database>,
+    warmed: Option<&WarmedTxs>,
+) -> Result<Executed, EvmError> {
+    let mut db = GeneralizedDatabase::new(store.clone());
     let (merkleizer, transitions) = std::sync::mpsc::channel();
-    let (result, _) = LEVM::execute_block_pipeline(
-        block,
-        &mut db,
-        VMType::L1,
-        Some(merkleizer),
-        &AtomicUsize::new(0),
-        &NativeCrypto,
-        None,
-        false,
-        None,
-        warmed.as_ref(),
-    )
-    .unwrap();
+    let (result, _) =
+        LEVM::with_read_ahead(block, store, VMType::L1, &NativeCrypto, warmed, || {
+            LEVM::execute_block_pipeline(
+                block,
+                &mut db,
+                VMType::L1,
+                Some(merkleizer),
+                &AtomicUsize::new(0),
+                &NativeCrypto,
+                None,
+                false,
+                None,
+                warmed,
+            )
+        })?;
     let mut updates: BTreeMap<Address, AccountUpdate> = BTreeMap::new();
     for update in transitions.try_iter().flatten() {
         match updates.entry(update.address) {
@@ -257,12 +277,11 @@ fn execute(block: &Block, store: MockStore, warm: bool) -> (Executed, Option<War
             }
         }
     }
-    let executed = Executed {
+    Ok(Executed {
         receipts: result.receipts,
         gas_used: result.block_gas_used,
         updates,
-    };
-    (executed, warmed)
+    })
 }
 
 fn panics(warmed: Option<WarmedTxs>) -> u64 {
@@ -326,8 +345,8 @@ struct Discovered {
 fn discover(store: MockStore, txs: &[(Transaction, Address)]) -> Discovered {
     let txs_with_sender: Vec<(&Transaction, Address)> =
         txs.iter().map(|(tx, sender)| (tx, *sender)).collect();
-    let stats = WarmerStats::default();
-    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT, &stats);
+    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT);
+    let stats = &budget.stats;
     LEVM::warm_units_discovering(
         group_by_sender(&txs_with_sender),
         &header(1),
@@ -430,11 +449,11 @@ fn hand_off(code: &[u8], slots: u64) -> HandedOff {
             .account(contract, 0, code),
         |store, slot| store.slot(contract, slot, slot + 1),
     );
-    store.slow = Some(contract);
+    store.slow = Some((contract, Duration::from_micros(100)));
     let tx = Transaction::EIP1559Transaction(call(0, contract, 0, 1_000_000));
-    let results = WarmedTxs::new(1);
-    let stats = WarmerStats::default();
-    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT, &stats);
+    let results = WarmedTxs::new(1, BLOCK_GAS_LIMIT);
+    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT);
+    let stats = &budget.stats;
     LEVM::warm_units_discovering(
         group_by_sender(&[(&tx, sender)]),
         &header(1),
@@ -484,8 +503,7 @@ fn a_failed_pass_moves_missing_slots_to_the_next_placeholder() {
 /// A block SHALL admit at most `MAX_DISCOVERY_CANDIDATES` discovery candidates.
 #[test]
 fn a_block_admits_at_most_the_candidate_limit() {
-    let stats = WarmerStats::default();
-    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT, &stats);
+    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT);
 
     assert!((0..MAX_DISCOVERY_CANDIDATES).all(|_| budget.try_claim_candidate()));
     assert!(!budget.try_claim_candidate());
@@ -513,8 +531,8 @@ fn up_front(
     let txs_with_sender: Vec<(&Transaction, Address)> =
         txs.iter().map(|(tx, sender)| (tx, *sender)).collect();
     let units = group_by_sender(&txs_with_sender);
-    let stats = WarmerStats::default();
-    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT, &stats);
+    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT);
+    let stats = &budget.stats;
     for _ in 0..claimed_before {
         assert!(budget.try_claim_candidate());
     }
@@ -616,4 +634,208 @@ fn up_front_discovery_leaves_the_block_unchanged() {
     });
     assert!(tier1 > 0, "no unit discovered up front");
     assert_eq!(with_warmer, without_warmer);
+}
+
+/// The block's cache, counting the batches the warmer and read-ahead insert into it.
+struct CountingCache {
+    cache: CachingDatabase,
+    inserts: AtomicUsize,
+}
+
+impl CountingCache {
+    fn new(store: MockStore) -> Arc<Self> {
+        Arc::new(Self {
+            cache: CachingDatabase::new(Arc::new(store), false),
+            inserts: AtomicUsize::new(0),
+        })
+    }
+
+    /// Asserts that nothing inserts into the cache any more.
+    fn assert_settled(&self) {
+        let inserts = self.inserts.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(self.inserts.load(Ordering::Relaxed), inserts);
+    }
+}
+
+impl Database for CountingCache {
+    fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+        self.cache.get_account_state(address)
+    }
+    fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+        self.cache.get_storage_value(address, key)
+    }
+    fn get_block_hash(&self, block_number: u64) -> Result<H256, DatabaseError> {
+        self.cache.get_block_hash(block_number)
+    }
+    fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+        self.cache.get_chain_config()
+    }
+    fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+        self.cache.get_account_code(code_hash)
+    }
+    fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+        self.cache.get_code_metadata(code_hash)
+    }
+    fn cached_account_state(&self, address: Address) -> Option<AccountState> {
+        self.cache.cached_account_state(address)
+    }
+    fn cached_storage_value(&self, address: Address, key: H256) -> Option<U256> {
+        self.cache.cached_storage_value(address, key)
+    }
+    fn cached_account_code(&self, code_hash: H256) -> Option<Code> {
+        self.cache.cached_account_code(code_hash)
+    }
+    fn cached_code_bytes(&self) -> u64 {
+        self.cache.cached_code_bytes()
+    }
+    fn code_cache_budget_bytes(&self) -> u64 {
+        self.cache.code_cache_budget_bytes()
+    }
+    fn backing_store(&self) -> Option<Arc<dyn Database>> {
+        self.cache.backing_store()
+    }
+    fn insert_fetched(&self, fetched: ethrex_levm::db::FetchedState) {
+        self.inserts.fetch_add(1, Ordering::Relaxed);
+        self.cache.insert_fetched(fetched);
+    }
+}
+
+/// The contract whose storage execution walks, slowly, in the read-ahead blocks.
+fn walker() -> Address {
+    Address::repeat_byte(0x55)
+}
+
+/// A block whose first transaction reads 200 slots of `walker` that each wait as on the disk,
+/// and whose second calls the counter.
+fn read_ahead_block(number: u64) -> (Block, MockStore) {
+    let keys = [key(6), key(7)];
+    let mut store = keys
+        .iter()
+        .fold(MockStore::default(), |store, key| {
+            store.account(address_of(key), 10u64.pow(18), &[])
+        })
+        .account(walker(), 0, &slot_loop_code(200))
+        .account(counter(), 0, &COUNTER_CODE)
+        .slot(counter(), 0, 5);
+    store.slow = Some((walker(), Duration::from_micros(100)));
+    let transactions = vec![
+        sign(&keys[0], call(0, walker(), 0, 2_000_000)),
+        sign(&keys[1], call(0, counter(), 0, 100_000)),
+    ];
+    let body = BlockBody {
+        transactions,
+        ommers: Vec::new(),
+        withdrawals: Some(Vec::new()),
+    };
+    (Block::new(header(number), body), store)
+}
+
+fn tier3(warmed: &WarmedTxs) -> u64 {
+    warmed
+        .stats()
+        .tier3_inflight_started
+        .load(Ordering::Relaxed)
+}
+
+/// A transaction execution finds cold SHALL be read ahead while it runs, and the block SHALL
+/// execute to what it executes to without that; nothing SHALL write to the cache after.
+#[test]
+fn a_transaction_read_ahead_while_it_runs_leaves_the_block_unchanged() {
+    let (block, store) = read_ahead_block(1);
+    let without = run_block(&block, store.cached(), None).unwrap();
+    let (block, store) = read_ahead_block(1);
+    let cache = CountingCache::new(store);
+    let warmed = WarmedTxs::new(block.body.transactions.len(), BLOCK_GAS_LIMIT);
+    let with = run_block(&block, cache.clone(), Some(&warmed)).unwrap();
+
+    assert_eq!(tier3(&warmed), 1);
+    assert_eq!(with, without);
+    cache.assert_settled();
+}
+
+/// A read-ahead that panics SHALL be contained, leaving the block as execution alone leaves it.
+#[test]
+fn a_panicking_read_ahead_leaves_the_block_unchanged() {
+    let (block, store) = read_ahead_block(PANIC_IN_READ_AHEAD_BLOCK);
+    let without = run_block(&block, store.cached(), None).unwrap();
+    let (block, store) = read_ahead_block(PANIC_IN_READ_AHEAD_BLOCK);
+    let warmed = WarmedTxs::new(block.body.transactions.len(), BLOCK_GAS_LIMIT);
+    let with = run_block(&block, store.cached(), Some(&warmed)).unwrap();
+
+    assert_eq!(tier3(&warmed), 1);
+    assert!(warmed.stats().warm_panics.load(Ordering::Relaxed) >= 1);
+    assert_eq!(with, without);
+}
+
+/// A block whose execution fails mid-way SHALL still have its read-ahead stopped and joined
+/// before execution returns: nothing writes to the cache after.
+#[test]
+fn a_read_ahead_ends_with_a_block_that_fails_mid_way() {
+    let (block, mut store) = read_ahead_block(1);
+    store.failing = Some((walker(), H256::from_low_u64_be(150)));
+    let cache = CountingCache::new(store);
+    let warmed = WarmedTxs::new(block.body.transactions.len(), BLOCK_GAS_LIMIT);
+
+    assert!(run_block(&block, cache.clone(), Some(&warmed)).is_err());
+    assert_eq!(tier3(&warmed), 1);
+    cache.assert_settled();
+}
+
+/// A read-ahead SHALL stop once execution moves past its transaction, starting no further
+/// pass.
+#[test]
+fn a_read_ahead_stops_once_execution_moves_past_its_transaction() {
+    // Each pass finds the chain's next slot, which takes 20 ms to read: left alone, the
+    // read-ahead would run four passes.
+    let sender = key(8);
+    let chain = Address::repeat_byte(0x66);
+    let fast = Address::repeat_byte(0x67);
+    let mut store = (0..60).fold(
+        MockStore::default()
+            .account(address_of(&sender), 10u64.pow(18), &[])
+            .account(chain, 0, &SLOT_CHAIN_CODE),
+        |store, slot| store.slot(chain, slot, slot + 1),
+    );
+    store.slow = Some((chain, Duration::from_millis(20)));
+    let body = BlockBody {
+        transactions: vec![sign(&sender, call(0, chain, 0, 1_000_000))],
+        ommers: Vec::new(),
+        withdrawals: Some(Vec::new()),
+    };
+    let block = Block::new(header(1), body);
+    let cache = CountingCache::new(store);
+    let store: Arc<dyn Database> = cache.clone();
+    let warmed = WarmedTxs::new(1, BLOCK_GAS_LIMIT);
+
+    let (rounds_when_moved_on, moved_on) = LEVM::with_read_ahead(
+        &block,
+        store.clone(),
+        VMType::L1,
+        &NativeCrypto,
+        Some(&warmed),
+        || {
+            // Execution misses the cache for the transaction's first reads.
+            let _observing = warmed.observe_misses().unwrap();
+            for slot in 0..24 {
+                store
+                    .get_storage_value(fast, H256::from_low_u64_be(slot))
+                    .unwrap();
+            }
+            let waiting = std::time::Instant::now();
+            while tier3(&warmed) == 0 && waiting.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            warmed.executed.store(1, Ordering::Relaxed);
+            (
+                warmed.stats().discovery_rounds.load(Ordering::Relaxed),
+                std::time::Instant::now(),
+            )
+        },
+    );
+
+    assert_eq!(tier3(&warmed), 1);
+    assert!(warmed.stats().discovery_rounds.load(Ordering::Relaxed) <= rounds_when_moved_on + 1);
+    assert!(moved_on.elapsed() < Duration::from_millis(500));
+    cache.assert_settled();
 }

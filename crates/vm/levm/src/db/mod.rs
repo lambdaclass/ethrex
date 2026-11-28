@@ -18,6 +18,36 @@ thread_local! {
     /// Whether this thread times its storage reads through a [`CachingDatabase`]; see
     /// [`time_slow_slot_reads`].
     static TIME_SLOT_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Called at each of this thread's storage reads through a [`CachingDatabase`] that miss its
+    /// cache, while set; see [`observe_storage_misses`].
+    static STORAGE_MISS_OBSERVER: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Calls `observer` at each of this thread's storage reads through a [`CachingDatabase`] that
+/// miss its cache, until the returned guard is dropped. A read the cache answers does not call
+/// it, and nothing here reads the clock.
+#[must_use]
+pub fn observe_storage_misses(observer: Box<dyn FnMut()>) -> StorageMissObservation {
+    STORAGE_MISS_OBSERVER.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = Some(observer);
+        }
+    });
+    StorageMissObservation(())
+}
+
+/// Stops [`observe_storage_misses`] when dropped.
+pub struct StorageMissObservation(());
+
+impl Drop for StorageMissObservation {
+    fn drop(&mut self) {
+        STORAGE_MISS_OBSERVER.with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = None;
+            }
+        });
+    }
 }
 
 /// Read time of a storage slot from beneath a [`CachingDatabase`] above which the read is taken
@@ -448,6 +478,13 @@ impl Database for CachingDatabase {
             return Ok(value);
         }
 
+        STORAGE_MISS_OBSERVER.with(|observer| {
+            if let Ok(mut observer) = observer.try_borrow_mut()
+                && let Some(observer) = observer.as_mut()
+            {
+                observer();
+            }
+        });
         // Cache miss: query underlying database, timing the read only on a thread that asked
         // for it (see `time_slow_slot_reads`).
         let start = TIME_SLOT_READS

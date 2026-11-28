@@ -2,6 +2,8 @@ mod carry;
 #[cfg(feature = "rayon")]
 mod discovery;
 #[cfg(feature = "rayon")]
+mod inflight;
+#[cfg(feature = "rayon")]
 mod io;
 mod results;
 mod stats;
@@ -17,9 +19,9 @@ pub use stats::WarmerStats;
 
 #[cfg(feature = "rayon")]
 use self::discovery::{
-    DISCOVERY_PROBE_EVERY, DiscoveryBudget, DiscoveryDb, HANDOFF_SLOW_READS, HANDOFF_TRICKLE_AFTER,
-    HANDOFF_TRICKLE_PASSES, HANDOFF_TRICKLE_SLOTS, HEAVY_LANE_WORKERS, HEAVY_UNIT_GAS,
-    MAX_DISCOVERY_ROUNDS, UP_FRONT_DISCOVERY, WarmMisses, slot_placeholder, up_front_candidates,
+    CandidatePasses, DISCOVERY_PROBE_EVERY, DiscoveryBudget, DiscoveryDb, HANDOFF_SLOW_READS,
+    HEAVY_LANE_WORKERS, HEAVY_UNIT_GAS, MAX_DISCOVERY_ROUNDS, UP_FRONT_DISCOVERY, WarmMisses,
+    up_front_candidates,
 };
 #[cfg(feature = "rayon")]
 use self::io::{fetch_misses, speculative_writes, store_reads_are_cold};
@@ -182,12 +184,9 @@ impl LEVM {
                 .flatten()
                 .map(|withdrawal| withdrawal.address),
         );
-        // Counts for a block whose results nobody takes, and so nobody reports.
-        let unreported = WarmerStats::default();
-        let budget = DiscoveryBudget::new(
-            block.header.gas_limit,
-            results.map_or(&unreported, WarmedTxs::stats),
-        );
+        // The budget of a block whose results nobody takes, and so nobody reports.
+        let unreported = DiscoveryBudget::new(block.header.gas_limit);
+        let budget = results.map_or(&unreported, WarmedTxs::budget);
         let (fetched, warmed) = rayon::join(
             || fetch_misses(&store, recipients),
             || {
@@ -202,7 +201,7 @@ impl LEVM {
                     results,
                     discovery,
                     cold,
-                    &budget,
+                    budget,
                 )
             },
         );
@@ -268,7 +267,7 @@ impl LEVM {
         results: Option<&WarmedTxs>,
         discovery: bool,
         cold: bool,
-        budget: &DiscoveryBudget<'_>,
+        budget: &DiscoveryBudget,
     ) -> Result<(), EvmError> {
         let chain_config = store.get_chain_config()?;
         let evm_config = EVMConfig::new_from_chain_config(&chain_config, header);
@@ -299,6 +298,9 @@ impl LEVM {
                         up_front: bool| {
             let mut memory_pool = Vec::with_capacity(1);
             let mut initcode_pool = Vec::new();
+            // Where the unit marks its transactions as discovering, so execution does not read
+            // them ahead as well.
+            let block_results = results;
             // A whole sender group runs each transaction after the ones before it, as execution
             // will, so its results are kept for execution to take.
             let results = results.filter(|_| {
@@ -420,11 +422,7 @@ impl LEVM {
                 (warmed, handed_off)
             };
             // Runs up to `passes` discovery passes; true once the unit is warmed or no longer
-            // needed. A `candidate`, handed to discovery after a slow walk, moves its missing
-            // slots to the next placeholder after a pass whose transaction failed, and stops
-            // once HANDOFF_TRICKLE_PASSES passes in a row past the HANDOFF_TRICKLE_AFTER-th
-            // each find at most HANDOFF_TRICKLE_SLOTS new slots: it follows a chain of reads
-            // that each depend on the one before, which reading one by one already serves best.
+            // needed. A `candidate` goes on with its passes as `CandidatePasses` says.
             let discover = |stack_pool: &mut Vec<Stack>,
                             memory_pool: &mut Vec<Memory>,
                             initcode_pool: &mut Vec<InitcodeBuffer>,
@@ -432,13 +430,7 @@ impl LEVM {
                             writes: Option<WarmWritesSink<'_>>,
                             candidate: bool|
              -> bool {
-                // A pass whose transaction failed may have stopped on a placeholder (a field read
-                // as zero failing a `> 0` check, one read as all ones failing a deadline check),
-                // and then finds one loop iteration's keys per pass: the next passes read missing
-                // slots as the next placeholder instead.
-                let mut placeholder = 0;
-                // Passes in a row that found at most HANDOFF_TRICKLE_SLOTS new slots.
-                let mut trickling = 0;
+                let mut candidate_passes = CandidatePasses::default();
                 for round in 1..=passes {
                     if should_stop() || passed(unit) {
                         return true;
@@ -455,13 +447,18 @@ impl LEVM {
                         return true;
                     };
                     budget.count_round(round);
+                    if round == 1
+                        && let Some(results) = block_results
+                    {
+                        results.mark_discovering(&unit.positions);
+                    }
                     #[cfg(test)]
                     if header.number == self::discovery::PANIC_IN_DISCOVERY_PASS_BLOCK {
                         panic!("injected panic in a discovery pass");
                     }
                     let view = Arc::new(DiscoveryDb::new(
                         store.clone(),
-                        slot_placeholder(placeholder),
+                        candidate_passes.placeholder(),
                     ));
                     let mut db = GeneralizedDatabase::new(view.clone());
                     pass_failed.set(false);
@@ -499,20 +496,9 @@ impl LEVM {
                     let start = Instant::now();
                     let fetched = fetch_misses(&store, misses);
                     budget.count_fetch(&fetched, start.elapsed());
-                    if candidate {
-                        if pass_failed.get() {
-                            placeholder = (placeholder + 1) % 3;
-                            trickling = 0;
-                        } else if round > HANDOFF_TRICKLE_AFTER
-                            && new_slots <= HANDOFF_TRICKLE_SLOTS
-                        {
-                            trickling += 1;
-                            if trickling >= HANDOFF_TRICKLE_PASSES {
-                                return false;
-                            }
-                        } else {
-                            trickling = 0;
-                        }
+                    if candidate && candidate_passes.stop_after(round, pass_failed.get(), new_slots)
+                    {
+                        return false;
                     }
                 }
                 false

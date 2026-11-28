@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// What the block warmer and execution did with one block, printed as one metrics line.
@@ -32,6 +33,12 @@ pub struct WarmerStats {
     pub(super) tier1_candidates: AtomicU64,
     /// Units handed to discovery after their direct run waited on the disk for too many slots.
     pub(super) tier2_handoffs: AtomicU64,
+    /// Transactions read ahead while execution ran them.
+    pub(super) tier3_inflight_started: AtomicU64,
+    /// Storage reads of a transaction being read ahead that execution still found missing
+    /// from the cache once its read-ahead had started. Shared with the observer that counts
+    /// execution's misses.
+    pub(super) late_misses_after_tier3: Arc<AtomicU64>,
     /// Transactions execution took the warmed result of.
     reused: AtomicU64,
     /// Transactions with a warmed result that read something execution has changed, so
@@ -75,7 +82,7 @@ impl fmt::Display for WarmerStats {
             "discovery_units={} discovery_rounds={} discovered_slots={} discovered_accounts={} \
              discovered_codes={} discovery_io_ms={io_ms:.2} slots_budget_exhausted={} \
              gas_cap_waits={} warm_panics={} tier1_candidates={} tier2_handoffs={} \
-             tier3_inflight_started=0 late_misses_after_tier3=0 reused={} rejected={} \
+             tier3_inflight_started={} late_misses_after_tier3={} reused={} rejected={} \
              missing={} reused_gas={} rejected_gas={} missing_gas={}",
             load(&self.discovery_units),
             load(&self.discovery_rounds),
@@ -87,6 +94,8 @@ impl fmt::Display for WarmerStats {
             load(&self.warm_panics),
             load(&self.tier1_candidates),
             load(&self.tier2_handoffs),
+            load(&self.tier3_inflight_started),
+            self.late_misses_after_tier3.load(Ordering::Relaxed),
             load(&self.reused),
             load(&self.rejected),
             load(&self.missing),

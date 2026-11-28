@@ -1,3 +1,5 @@
+#[cfg(feature = "rayon")]
+use super::discovery::{DiscoveryBudget, READ_AHEAD_MISSES};
 use super::stats::WarmerStats;
 #[cfg(feature = "rayon")]
 use super::units::WarmUnit;
@@ -9,6 +11,9 @@ use ethrex_levm::db::gen_db::{AccountSnapshot, GeneralizedDatabase, TxReads};
 use ethrex_levm::errors::ExecutionReport;
 #[cfg(feature = "rayon")]
 use ethrex_levm::errors::InternalError;
+use std::sync::Arc;
+#[cfg(feature = "rayon")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "rayon")]
 use std::sync::atomic::Ordering;
@@ -201,25 +206,133 @@ pub(super) fn coinbase_balance(
 /// One slot per transaction of a block, filled by the warmer and taken by execution.
 pub struct WarmedTxs {
     slots: Box<[std::sync::Mutex<Option<WarmedTx>>]>,
-    /// How many of the block's transactions execution has finished.
-    pub(crate) executed: AtomicUsize,
+    /// How many of the block's transactions execution has finished: while it runs one, that
+    /// one's position.
+    pub(crate) executed: Arc<AtomicUsize>,
+    /// The block's discovery budget, with what the warmer and execution did.
+    #[cfg(feature = "rayon")]
+    budget: DiscoveryBudget,
+    #[cfg(not(feature = "rayon"))]
     stats: WarmerStats,
+    /// Per transaction, whether its unit discovers or is a discovery candidate already.
+    #[cfg(feature = "rayon")]
+    discovering: Box<[AtomicBool]>,
+    /// Where execution asks for a transaction to be read ahead, while `LEVM::with_read_ahead`
+    /// serves the block.
+    #[cfg(feature = "rayon")]
+    read_ahead_requests: std::sync::Mutex<Option<std::sync::mpsc::Sender<usize>>>,
+    /// The position of the transaction read ahead last, plus one; zero before any.
+    #[cfg(feature = "rayon")]
+    read_ahead: Arc<AtomicUsize>,
 }
 
 impl WarmedTxs {
-    pub fn new(transactions: usize) -> Self {
+    /// Slots for a block of `transactions` transactions and `block_gas_limit` gas limit.
+    pub fn new(transactions: usize, block_gas_limit: u64) -> Self {
         Self {
             slots: (0..transactions)
                 .map(|_| std::sync::Mutex::new(None))
                 .collect(),
-            executed: AtomicUsize::new(0),
-            stats: WarmerStats::default(),
+            executed: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "rayon")]
+            budget: DiscoveryBudget::new(block_gas_limit),
+            #[cfg(not(feature = "rayon"))]
+            stats: {
+                let _ = block_gas_limit;
+                WarmerStats::default()
+            },
+            #[cfg(feature = "rayon")]
+            discovering: (0..transactions).map(|_| AtomicBool::new(false)).collect(),
+            #[cfg(feature = "rayon")]
+            read_ahead_requests: std::sync::Mutex::new(None),
+            #[cfg(feature = "rayon")]
+            read_ahead: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// What the warmer and execution did with the block so far.
+    #[cfg(feature = "rayon")]
+    pub fn stats(&self) -> &WarmerStats {
+        &self.budget.stats
+    }
+
+    /// What the warmer and execution did with the block so far.
+    #[cfg(not(feature = "rayon"))]
     pub fn stats(&self) -> &WarmerStats {
         &self.stats
+    }
+
+    #[cfg(feature = "rayon")]
+    pub(super) fn budget(&self) -> &DiscoveryBudget {
+        &self.budget
+    }
+
+    /// Marks the transactions at `positions` as discovering already.
+    #[cfg(feature = "rayon")]
+    pub(super) fn mark_discovering(&self, positions: &[usize]) {
+        for &position in positions {
+            if let Some(flag) = self.discovering.get(position) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    pub(super) fn discovering(&self, position: usize) -> bool {
+        self.discovering
+            .get(position)
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    #[cfg(feature = "rayon")]
+    pub(super) fn set_read_ahead_requests(&self, requests: std::sync::mpsc::Sender<usize>) {
+        if let Ok(mut slot) = self.read_ahead_requests.lock() {
+            *slot = Some(requests);
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    pub(super) fn take_read_ahead_requests(&self) {
+        if let Ok(mut slot) = self.read_ahead_requests.lock() {
+            slot.take();
+        }
+    }
+
+    /// Records that the transaction at `position` is being read ahead.
+    #[cfg(feature = "rayon")]
+    pub(super) fn start_read_ahead(&self, position: usize) {
+        self.mark_discovering(&[position]);
+        self.read_ahead
+            .store(position.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// Counts this thread's storage reads that miss the cache while the returned guard lives,
+    /// asking for the transaction execution runs to be read ahead once it has missed
+    /// [`READ_AHEAD_MISSES`] slots, and counting the misses of a transaction already being read
+    /// ahead as late. `None` when no read-ahead serves the block. Counting takes no clock
+    /// reading and only runs on a miss.
+    #[cfg(feature = "rayon")]
+    pub(crate) fn observe_misses(&self) -> Option<ethrex_levm::db::StorageMissObservation> {
+        let requests = self.read_ahead_requests.lock().ok()?.clone()?;
+        let executed = self.executed.clone();
+        let read_ahead = self.read_ahead.clone();
+        let late = self.budget.stats.late_misses_after_tier3.clone();
+        // The transaction counted and its misses so far.
+        let mut counted = (usize::MAX, 0_usize);
+        Some(ethrex_levm::db::observe_storage_misses(Box::new(
+            move || {
+                let position = executed.load(Ordering::Relaxed);
+                if counted.0 != position {
+                    counted = (position, 0);
+                }
+                counted.1 = counted.1.saturating_add(1);
+                if read_ahead.load(Ordering::Relaxed) == position.saturating_add(1) {
+                    late.fetch_add(1, Ordering::Relaxed);
+                } else if counted.1 == READ_AHEAD_MISSES {
+                    let _ = requests.send(position);
+                }
+            },
+        )))
     }
 
     #[cfg(feature = "rayon")]

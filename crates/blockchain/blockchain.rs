@@ -986,8 +986,12 @@ impl Blockchain {
         let block_fork = chain_config.fork(block.header.timestamp);
         // Without a BAL, execution takes the warmer's result for each transaction that read
         // nothing an earlier transaction changed. Witness collection runs no warmer.
-        let warmed = (bal.is_none() && !collect_witness)
-            .then(|| ethrex_vm::backends::levm::WarmedTxs::new(block.body.transactions.len()));
+        let warmed = (bal.is_none() && !collect_witness).then(|| {
+            ethrex_vm::backends::levm::WarmedTxs::new(
+                block.body.transactions.len(),
+                block.header.gas_limit,
+            )
+        });
         let warmed = warmed.as_ref();
         if carry
             && let Ok(mut slot) = self.carried.0.lock()
@@ -1268,14 +1272,31 @@ impl Blockchain {
                         // ownership, but the header-commitment check below still needs
                         // the input BAL on the parallel path (produced_bal == None).
                         let header_bal = bal.clone();
-                        let result = vm.execute_block_pipeline(
+                        #[cfg(feature = "rayon")]
+                        let read_ahead_store = vm.db.store.clone();
+                        let execute = || {
+                            vm.execute_block_pipeline(
+                                block,
+                                tx,
+                                queue_length_ref,
+                                bal,
+                                bal_parallel_exec_enabled,
+                                warmed,
+                            )
+                        };
+                        // A transaction execution finds cold is read ahead while it runs, and
+                        // every read-ahead ends before the cache is carried to the next block.
+                        #[cfg(feature = "rayon")]
+                        let result = LEVM::with_read_ahead(
                             block,
-                            tx,
-                            queue_length_ref,
-                            bal,
-                            bal_parallel_exec_enabled,
+                            read_ahead_store,
+                            vm_type,
+                            &NativeCrypto,
                             warmed,
+                            execute,
                         );
+                        #[cfg(not(feature = "rayon"))]
+                        let result = execute();
                         cancelled_ref.store(true, Ordering::Relaxed);
                         let (execution_result, produced_bal) = result?;
 

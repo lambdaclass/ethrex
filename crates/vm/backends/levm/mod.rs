@@ -959,6 +959,10 @@ impl LEVM {
         let mut tx_since_last_flush = 2;
         let mut reused_txs = 0_usize;
 
+        // While `LEVM::with_read_ahead` serves the block, a transaction that keeps missing the
+        // cache is read ahead.
+        #[cfg(feature = "rayon")]
+        let observing = warmed.and_then(WarmedTxs::observe_misses);
         for (tx_idx, tx) in block.body.transactions.iter().enumerate() {
             // Senders are recovered as execution reaches them rather than all up front. The
             // block warmer recovers them in parallel into the same per-transaction cache, so
@@ -1106,6 +1110,8 @@ impl LEVM {
 
             receipts.push(receipt);
         }
+        #[cfg(feature = "rayon")]
+        drop(observing);
 
         // EIP-7778 (Amsterdam+): block-level gas overflow check.
         // Per-tx checks are skipped for Amsterdam because block gas is computed

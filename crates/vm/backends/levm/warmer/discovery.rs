@@ -211,7 +211,7 @@ pub(super) fn up_front_candidates(
     mode: UpFrontDiscovery,
     discovery: bool,
     cold: bool,
-    budget: &DiscoveryBudget<'_>,
+    budget: &DiscoveryBudget,
 ) -> Vec<usize> {
     let enabled = discovery
         && match mode {
@@ -262,10 +262,54 @@ pub(super) const HANDOFF_TRICKLE_SLOTS: usize = 2;
 #[cfg(feature = "rayon")]
 pub(super) const HANDOFF_TRICKLE_PASSES: usize = 2;
 
-/// What missing slots read as in a handed-off unit's passes, moving on after each pass whose
+/// Storage reads of one transaction that execution finds missing from the cache before it
+/// asks for that transaction to be read ahead; see `LEVM::with_read_ahead`.
+#[cfg(feature = "rayon")]
+pub(super) const READ_AHEAD_MISSES: usize = 24;
+
+/// How a discovery candidate's passes go on: a pass whose transaction failed may have stopped
+/// on a placeholder (a field read as zero failing a `> 0` check, one read as all ones failing a
+/// deadline check), and then finds one loop iteration's keys per pass, so the next passes read
+/// missing slots as the next placeholder; and once HANDOFF_TRICKLE_PASSES passes in a row past
+/// the HANDOFF_TRICKLE_AFTER-th each find at most HANDOFF_TRICKLE_SLOTS new slots, the passes
+/// stop: they follow a chain of reads that each depend on the one before, which reading one by
+/// one already serves best.
+#[cfg(feature = "rayon")]
+#[derive(Default)]
+pub(super) struct CandidatePasses {
+    placeholder: usize,
+    /// Passes in a row that found at most HANDOFF_TRICKLE_SLOTS new slots.
+    trickling: usize,
+}
+
+#[cfg(feature = "rayon")]
+impl CandidatePasses {
+    /// What the next pass reads a missing slot as.
+    pub(super) fn placeholder(&self) -> U256 {
+        slot_placeholder(self.placeholder)
+    }
+
+    /// Takes in pass `round` (from 1), whose transaction `failed` or not and which found
+    /// `new_slots` slots, and says whether the passes stop.
+    pub(super) fn stop_after(&mut self, round: usize, failed: bool, new_slots: usize) -> bool {
+        if failed {
+            self.placeholder = (self.placeholder + 1) % 3;
+            self.trickling = 0;
+            return false;
+        }
+        if round > HANDOFF_TRICKLE_AFTER && new_slots <= HANDOFF_TRICKLE_SLOTS {
+            self.trickling += 1;
+            return self.trickling >= HANDOFF_TRICKLE_PASSES;
+        }
+        self.trickling = 0;
+        false
+    }
+}
+
+/// What missing slots read as in a candidate's passes, moving on after each pass whose
 /// transaction failed: zero, then one, then every byte set (to one), then zero again.
 #[cfg(feature = "rayon")]
-pub(super) fn slot_placeholder(index: usize) -> U256 {
+fn slot_placeholder(index: usize) -> U256 {
     match index {
         0 => U256::zero(),
         1 => U256::one(),
@@ -278,10 +322,11 @@ pub(super) fn slot_placeholder(index: usize) -> U256 {
 #[cfg(feature = "rayon")]
 const PASS_WAIT_RECHECK: Duration = Duration::from_millis(1);
 
-/// Limits shared by every unit discovering in one block, and what discovery spent of them.
+/// Limits shared by every unit discovering in one block and by execution's read-ahead, and
+/// what they did.
 #[cfg(feature = "rayon")]
-pub(super) struct DiscoveryBudget<'a> {
-    stats: &'a WarmerStats,
+pub(super) struct DiscoveryBudget {
+    pub(super) stats: WarmerStats,
     /// Most summed gas limit of the units in a discovery pass at the same time: the block's
     /// gas limit. A pass reruns its unit's transactions, so this bounds the work of the
     /// passes running at once by that of executing the block.
@@ -316,10 +361,10 @@ impl Drop for PassGuard<'_> {
 }
 
 #[cfg(feature = "rayon")]
-impl<'a> DiscoveryBudget<'a> {
-    pub(super) fn new(gas_cap: u64, stats: &'a WarmerStats) -> Self {
+impl DiscoveryBudget {
+    pub(super) fn new(gas_cap: u64) -> Self {
         Self {
-            stats,
+            stats: WarmerStats::default(),
             gas_cap,
             pass_gas: Mutex::new(0),
             pass_ended: Condvar::new(),
@@ -438,6 +483,11 @@ impl<'a> DiscoveryBudget<'a> {
 /// contained.
 #[cfg(all(test, feature = "rayon"))]
 pub(super) const PANIC_IN_DISCOVERY_PASS_BLOCK: u64 = 0xdead_0001;
+
+/// Block number whose read-aheads panic, for tests that check a panicking read-ahead is
+/// contained.
+#[cfg(all(test, feature = "rayon"))]
+pub(super) const PANIC_IN_READ_AHEAD_BLOCK: u64 = 0xdead_0002;
 
 /// An account whose read in a discovery round's I/O job panics, for tests that check a
 /// panicking job is contained.
