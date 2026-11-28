@@ -1,0 +1,92 @@
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// What the block warmer and execution did with one block, printed as one metrics line.
+/// Every counter is an atomic add, so warming workers and execution count without waiting on
+/// each other.
+#[derive(Default)]
+pub struct WarmerStats {
+    /// Units that ran at least one discovery pass.
+    pub(super) discovery_units: AtomicU64,
+    /// Discovery passes run, over all units.
+    pub(super) discovery_rounds: AtomicU64,
+    /// Storage slots discovery rounds fetched, counted as they are taken from the block's
+    /// budget, before dropping those another unit cached in the meantime.
+    pub(super) discovered_slots: AtomicU64,
+    /// Accounts discovery rounds fetched.
+    pub(super) discovered_accounts: AtomicU64,
+    /// Codes discovery rounds fetched, for missed codes and lengths and for fetched accounts.
+    pub(super) discovered_codes: AtomicU64,
+    /// Time discovery rounds spent fetching, summed over units. Units fetch at the same time,
+    /// so this can exceed the block's own time.
+    pub(super) discovery_io_nanos: AtomicU64,
+    /// Whether discovery used up the block's slot budget.
+    pub(super) slots_budget_exhausted: AtomicBool,
+    /// Discovery passes that waited for other units' passes to end, to keep the gas of the
+    /// passes running at once within the block's gas limit.
+    pub(super) gas_cap_waits: AtomicU64,
+    /// Warming units and I/O jobs that panicked. Their keys stay cold and execution reads them
+    /// itself.
+    pub(super) warm_panics: AtomicU64,
+    /// Transactions execution took the warmed result of.
+    reused: AtomicU64,
+    /// Transactions with a warmed result that read something execution has changed, so
+    /// execution ran them itself.
+    rejected: AtomicU64,
+    /// Transactions execution reached before the warmer left a result for them.
+    missing: AtomicU64,
+    reused_gas: AtomicU64,
+    rejected_gas: AtomicU64,
+    missing_gas: AtomicU64,
+}
+
+/// What execution did with a transaction's warmed result.
+pub(crate) enum WarmedOutcome {
+    Reused,
+    Rejected,
+    Missing,
+}
+
+impl WarmerStats {
+    /// Counts a transaction execution handled as `outcome`, with the gas it used.
+    pub(crate) fn count_execution(&self, outcome: WarmedOutcome, gas_used: u64) {
+        let (count, gas) = match outcome {
+            WarmedOutcome::Reused => (&self.reused, &self.reused_gas),
+            WarmedOutcome::Rejected => (&self.rejected, &self.rejected_gas),
+            WarmedOutcome::Missing => (&self.missing, &self.missing_gas),
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        gas.fetch_add(gas_used, Ordering::Relaxed);
+    }
+}
+
+/// Space-separated `key=value` pairs.
+impl fmt::Display for WarmerStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let io_ms =
+            std::time::Duration::from_nanos(load(&self.discovery_io_nanos)).as_secs_f64() * 1000.0;
+        write!(
+            f,
+            "discovery_units={} discovery_rounds={} discovered_slots={} discovered_accounts={} \
+             discovered_codes={} discovery_io_ms={io_ms:.2} slots_budget_exhausted={} \
+             gas_cap_waits={} warm_panics={} tier1_candidates=0 tier2_handoffs=0 \
+             tier3_inflight_started=0 late_misses_after_tier3=0 reused={} rejected={} \
+             missing={} reused_gas={} rejected_gas={} missing_gas={}",
+            load(&self.discovery_units),
+            load(&self.discovery_rounds),
+            load(&self.discovered_slots),
+            load(&self.discovered_accounts),
+            load(&self.discovered_codes),
+            u8::from(self.slots_budget_exhausted.load(Ordering::Relaxed)),
+            load(&self.gas_cap_waits),
+            load(&self.warm_panics),
+            load(&self.reused),
+            load(&self.rejected),
+            load(&self.missing),
+            load(&self.reused_gas),
+            load(&self.rejected_gas),
+            load(&self.missing_gas),
+        )
+    }
+}

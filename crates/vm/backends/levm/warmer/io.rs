@@ -5,7 +5,7 @@ use ethrex_common::types::Code;
 use ethrex_common::{Address, H256};
 use ethrex_levm::db::gen_db::GeneralizedDatabase;
 use ethrex_levm::db::{Database, FetchedState};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -196,12 +196,28 @@ struct FetchRound {
     /// Bytecode the round may read before the cache holds its code budget.
     code_room: u64,
     code_bytes: AtomicU64,
+    /// Codes the round read.
+    codes_read: AtomicUsize,
+    /// Jobs of the round that panicked.
+    panics: AtomicUsize,
     fetched: Mutex<FetchedState>,
+}
+
+/// What one round fetched, for the block's warming metrics.
+#[cfg(feature = "rayon")]
+pub(super) struct FetchCounts {
+    pub(super) accounts: usize,
+    pub(super) codes: usize,
+    pub(super) panics: usize,
 }
 
 #[cfg(feature = "rayon")]
 impl FetchRound {
     fn read_accounts(&self, addresses: &[Address]) {
+        #[cfg(test)]
+        if addresses.contains(&super::discovery::panic_in_io_job_address()) {
+            panic!("injected panic in a discovery I/O job");
+        }
         let start = Instant::now();
         let states = match addresses {
             [address] => self
@@ -266,6 +282,7 @@ impl FetchRound {
             .map(|(_, code)| u64::try_from(code.size()).unwrap_or(u64::MAX))
             .fold(0, u64::saturating_add);
         self.code_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.codes_read.fetch_add(codes.len(), Ordering::Relaxed);
         self.keep(|fetched| fetched.code.extend(codes));
     }
 
@@ -307,7 +324,8 @@ fn record_reads(elapsed: Duration, keys: usize) {
 }
 
 /// Queues the reads of `keys`: one job per key below [`DISCOVERY_POINT_READS_BELOW`] keys,
-/// otherwise one per [`DISCOVERY_SHARD_KEYS`] consecutive keys.
+/// otherwise one per [`DISCOVERY_SHARD_KEYS`] consecutive keys. A job that panics is counted
+/// and leaves its keys cold.
 #[cfg(feature = "rayon")]
 fn add_jobs<K: Clone + Send + Sync + 'static>(
     jobs: &mut Vec<WarmIoJob>,
@@ -323,7 +341,12 @@ fn add_jobs<K: Clone + Send + Sync + 'static>(
     for chunk in keys.chunks(per_job) {
         let round = round.clone();
         let chunk = chunk.to_vec();
-        jobs.push(Box::new(move || read(&round, &chunk)));
+        jobs.push(Box::new(move || {
+            let reading = std::panic::AssertUnwindSafe(|| read(&round, &chunk));
+            if std::panic::catch_unwind(reading).is_err() {
+                round.panics.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
     }
 }
 
@@ -366,7 +389,7 @@ fn run_jobs(jobs: Vec<WarmIoJob>) {
 /// its code budget. Errors are dropped: a key whose read fails stays cold and is read again
 /// by whoever needs it.
 #[cfg(feature = "rayon")]
-pub(super) fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
+pub(super) fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) -> FetchCounts {
     let mut accounts: Vec<Address> = misses
         .accounts
         .into_iter()
@@ -395,8 +418,11 @@ pub(super) fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
             .code_cache_budget_bytes()
             .saturating_sub(store.cached_code_bytes()),
         code_bytes: AtomicU64::new(0),
+        codes_read: AtomicUsize::new(0),
+        panics: AtomicUsize::new(0),
         fetched: Mutex::new(FetchedState::default()),
     });
+    let accounts_fetched = accounts.len();
     let mut jobs = Vec::new();
     add_jobs(&mut jobs, &round, accounts, FetchRound::read_accounts);
     add_jobs(&mut jobs, &round, codes, FetchRound::read_codes);
@@ -405,6 +431,11 @@ pub(super) fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
     let fetched =
         std::mem::take(&mut *round.fetched.lock().unwrap_or_else(PoisonError::into_inner));
     store.insert_fetched(fetched);
+    FetchCounts {
+        accounts: accounts_fetched,
+        codes: round.codes_read.load(Ordering::Relaxed),
+        panics: round.panics.load(Ordering::Relaxed),
+    }
 }
 
 #[cfg(test)]

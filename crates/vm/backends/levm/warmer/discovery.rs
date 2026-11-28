@@ -1,9 +1,13 @@
+use super::io::FetchCounts;
+use super::stats::WarmerStats;
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::seeded_hash::SeededHashSet;
 use ethrex_common::types::Code;
 use ethrex_common::{Address, H256, U256};
 use ethrex_levm::db::Database;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 /// Keys a discovery pass asked for that the warming cache did not hold yet.
 #[cfg(feature = "rayon")]
@@ -154,4 +158,183 @@ pub(super) const HEAVY_LANE_WORKERS: usize = 3;
 
 /// Most discovery passes a warming unit makes before it runs against the store as before.
 #[cfg(feature = "rayon")]
-pub(super) const DISCOVERY_PASSES: usize = 16;
+pub(super) const MAX_DISCOVERY_ROUNDS: usize = 6;
+
+/// Most storage slots the discovery rounds of one block fetch. Once they are taken, units stop
+/// discovering and run against the store as before, so however many cold slots a block's
+/// transactions touch, discovery reads at most this many of them ahead of execution.
+#[cfg(feature = "rayon")]
+pub(super) const MAX_DISCOVERED_SLOTS: usize = 8_192;
+
+/// Most units of one block admitted as candidates for discovery chosen per unit: for its gas
+/// limit, for the slow reads it meets, or for execution reaching it. Block-wide discovery,
+/// which every unit runs while the store reads from the disk, claims no candidate.
+#[cfg(feature = "rayon")]
+pub(super) const MAX_DISCOVERY_CANDIDATES: usize = 16;
+
+/// How often a pass waiting for room under the block's gas cap checks whether it should give
+/// up: neither cancellation nor execution passing its unit wakes it.
+#[cfg(feature = "rayon")]
+const PASS_WAIT_RECHECK: Duration = Duration::from_millis(1);
+
+/// Limits shared by every unit discovering in one block, and what discovery spent of them.
+#[cfg(feature = "rayon")]
+pub(super) struct DiscoveryBudget<'a> {
+    stats: &'a WarmerStats,
+    /// Most summed gas limit of the units in a discovery pass at the same time: the block's
+    /// gas limit. A pass reruns its unit's transactions, so this bounds the work of the
+    /// passes running at once by that of executing the block.
+    gas_cap: u64,
+    pass_gas: Mutex<u64>,
+    pass_ended: Condvar,
+    slots_left: AtomicUsize,
+    candidates_left: AtomicUsize,
+    /// Most gas ever in discovery passes at the same time.
+    pub(super) peak_pass_gas: AtomicU64,
+    /// Most discovery passes one unit made.
+    pub(super) most_unit_rounds: AtomicUsize,
+}
+
+/// A unit's place in the discovery passes running at once, given back when dropped, a
+/// panicking pass included.
+#[cfg(feature = "rayon")]
+pub(super) struct PassGuard<'a> {
+    pass_gas: &'a Mutex<u64>,
+    pass_ended: &'a Condvar,
+    gas: u64,
+}
+
+#[cfg(feature = "rayon")]
+impl Drop for PassGuard<'_> {
+    fn drop(&mut self) {
+        let mut pass_gas = self.pass_gas.lock().unwrap_or_else(PoisonError::into_inner);
+        *pass_gas = pass_gas.saturating_sub(self.gas);
+        drop(pass_gas);
+        self.pass_ended.notify_all();
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl<'a> DiscoveryBudget<'a> {
+    pub(super) fn new(gas_cap: u64, stats: &'a WarmerStats) -> Self {
+        Self {
+            stats,
+            gas_cap,
+            pass_gas: Mutex::new(0),
+            pass_ended: Condvar::new(),
+            slots_left: AtomicUsize::new(MAX_DISCOVERED_SLOTS),
+            candidates_left: AtomicUsize::new(MAX_DISCOVERY_CANDIDATES),
+            peak_pass_gas: AtomicU64::new(0),
+            most_unit_rounds: AtomicUsize::new(0),
+        }
+    }
+
+    /// Admits a pass of a unit with `gas` gas limit once the passes running leave room for it
+    /// under the gas cap, or `None` as soon as `give_up` says the unit is no longer worth
+    /// warming. A pass is admitted whenever no other runs, so a unit whose gas limit alone
+    /// exceeds the cap still discovers.
+    pub(super) fn enter_pass(&self, gas: u64, give_up: impl Fn() -> bool) -> Option<PassGuard<'_>> {
+        let mut pass_gas = self.pass_gas.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waited = false;
+        while *pass_gas > 0 && pass_gas.saturating_add(gas) > self.gas_cap {
+            if give_up() {
+                return None;
+            }
+            waited = true;
+            pass_gas = self
+                .pass_ended
+                .wait_timeout(pass_gas, PASS_WAIT_RECHECK)
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(guard, _)| guard);
+        }
+        if waited {
+            self.stats.gas_cap_waits.fetch_add(1, Ordering::Relaxed);
+        }
+        *pass_gas = pass_gas.saturating_add(gas);
+        self.peak_pass_gas.fetch_max(*pass_gas, Ordering::Relaxed);
+        Some(PassGuard {
+            pass_gas: &self.pass_gas,
+            pass_ended: &self.pass_ended,
+            gas,
+        })
+    }
+
+    /// Counts a unit's `round`-th discovery pass, from 1.
+    pub(super) fn count_round(&self, round: usize) {
+        if round == 1 {
+            self.stats.discovery_units.fetch_add(1, Ordering::Relaxed);
+        }
+        self.stats.discovery_rounds.fetch_add(1, Ordering::Relaxed);
+        self.most_unit_rounds.fetch_max(round, Ordering::Relaxed);
+    }
+
+    /// Takes up to `wanted` slots from the block's slot budget and returns how many it got.
+    pub(super) fn claim_slots(&self, wanted: usize) -> usize {
+        let (Ok(left) | Err(left)) =
+            self.slots_left
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    Some(left.saturating_sub(wanted))
+                });
+        if left <= wanted {
+            self.stats
+                .slots_budget_exhausted
+                .store(true, Ordering::Relaxed);
+        }
+        let granted = left.min(wanted);
+        self.stats.discovered_slots.fetch_add(
+            u64::try_from(granted).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        granted
+    }
+
+    pub(super) fn slots_exhausted(&self) -> bool {
+        self.slots_left.load(Ordering::Relaxed) == 0
+    }
+
+    /// Admits one more unit as a discovery candidate, or `false` once the block has
+    /// [`MAX_DISCOVERY_CANDIDATES`] of them.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "no discovery path claims candidates yet")
+    )]
+    pub(super) fn try_claim_candidate(&self) -> bool {
+        self.candidates_left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    /// Counts what one discovery round fetched and how long it took.
+    pub(super) fn count_fetch(&self, fetched: &FetchCounts, elapsed: Duration) {
+        let add = |counter: &AtomicU64, n: usize| {
+            counter.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        };
+        add(&self.stats.discovered_accounts, fetched.accounts);
+        add(&self.stats.discovered_codes, fetched.codes);
+        add(&self.stats.warm_panics, fetched.panics);
+        self.stats.discovery_io_nanos.fetch_add(
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Counts a warming unit or I/O job that panicked.
+    pub(super) fn count_panics(&self, panics: usize) {
+        self.stats
+            .warm_panics
+            .fetch_add(u64::try_from(panics).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+}
+
+/// Block number whose discovery passes panic, for tests that check a panicking unit is
+/// contained.
+#[cfg(all(test, feature = "rayon"))]
+pub(super) const PANIC_IN_DISCOVERY_PASS_BLOCK: u64 = 0xdead_0001;
+
+/// An account whose read in a discovery round's I/O job panics, for tests that check a
+/// panicking job is contained.
+#[cfg(all(test, feature = "rayon"))]
+pub(super) fn panic_in_io_job_address() -> Address {
+    Address::repeat_byte(0xdd)
+}

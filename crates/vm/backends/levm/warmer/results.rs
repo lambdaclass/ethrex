@@ -1,3 +1,4 @@
+use super::stats::WarmerStats;
 #[cfg(feature = "rayon")]
 use super::units::WarmUnit;
 use crate::EvmError;
@@ -202,6 +203,7 @@ pub struct WarmedTxs {
     slots: Box<[std::sync::Mutex<Option<WarmedTx>>]>,
     /// How many of the block's transactions execution has finished.
     pub(crate) executed: AtomicUsize,
+    stats: WarmerStats,
 }
 
 impl WarmedTxs {
@@ -211,7 +213,13 @@ impl WarmedTxs {
                 .map(|_| std::sync::Mutex::new(None))
                 .collect(),
             executed: AtomicUsize::new(0),
+            stats: WarmerStats::default(),
         }
+    }
+
+    /// What the warmer and execution did with the block so far.
+    pub fn stats(&self) -> &WarmerStats {
+        &self.stats
     }
 
     #[cfg(feature = "rayon")]

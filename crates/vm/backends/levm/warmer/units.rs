@@ -1,6 +1,6 @@
 use ethrex_common::Address;
+use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_common::types::Transaction;
-use rustc_hash::FxHashMap;
 
 /// Transactions a warming worker runs in order on one database.
 #[cfg(feature = "rayon")]
@@ -34,8 +34,9 @@ impl WarmUnit<'_> {
 pub(super) fn group_by_sender<'a>(
     txs_with_sender: &[(&'a Transaction, Address)],
 ) -> Vec<WarmUnit<'a>> {
-    let mut sender_groups: FxHashMap<Address, (Vec<&Transaction>, Vec<usize>)> =
-        FxHashMap::default();
+    // Seeded: the block chooses its senders.
+    let mut sender_groups: SeededHashMap<Address, (Vec<&Transaction>, Vec<usize>)> =
+        SeededHashMap::default();
     for (position, (tx, sender)) in txs_with_sender.iter().enumerate() {
         let (txs, positions) = sender_groups.entry(*sender).or_default();
         txs.push(*tx);

@@ -3,9 +3,10 @@ mod tracing;
 mod warmer;
 
 pub use ethrex_levm::db::CarriedEntries;
+use warmer::WarmedOutcome;
 #[cfg(feature = "rayon")]
 pub use warmer::{WarmWritesSink, spawn_warm_io};
-pub use warmer::{WarmedTx, WarmedTxs, carry_block_writes};
+pub use warmer::{WarmedTx, WarmedTxs, WarmerStats, carry_block_writes};
 
 use super::{
     BlockExecutionResult, ExecutionGasCap, FrameValidationOutcome, TxGasBreakdown,
@@ -1002,17 +1003,22 @@ impl LEVM {
             // A transaction the warmer ran on the same state it reads here gives the same result,
             // so take that result instead of running it again. The warmer runs without the
             // stateless validator, which only the LStar EXECUTE precompile uses.
-            let warmed_tx = warmed
-                .filter(|_| {
-                    !is_amsterdam
-                        && !is_lstar
-                        && matches!(vm_type, VMType::L1)
-                        && !matches!(tx, Transaction::FrameTransaction(_))
-                })
-                .and_then(|warmed| warmed.take(tx_idx));
+            let reusable = warmed.filter(|_| {
+                !is_amsterdam
+                    && !is_lstar
+                    && matches!(vm_type, VMType::L1)
+                    && !matches!(tx, Transaction::FrameTransaction(_))
+            });
+            let warmed_tx = reusable.and_then(|warmed| warmed.take(tx_idx));
+            let mut outcome = if warmed_tx.is_some() {
+                WarmedOutcome::Rejected
+            } else {
+                WarmedOutcome::Missing
+            };
             let report = match warmed_tx {
                 Some(warmed_tx) if warmed_tx.holds(db, tx, tx_sender)? => {
                     reused_txs += 1;
+                    outcome = WarmedOutcome::Reused;
                     warmed_tx.apply(db, block.header.coinbase)?
                 }
                 _ => Self::execute_tx_in_block(
@@ -1034,6 +1040,9 @@ impl LEVM {
                 )?,
             };
 
+            if let Some(warmed) = reusable {
+                warmed.stats().count_execution(outcome, report.gas_used);
+            }
             if let Some(warmed) = warmed {
                 warmed.executed.store(tx_idx + 1, Ordering::Relaxed);
             }

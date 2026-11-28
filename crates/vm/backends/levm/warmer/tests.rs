@@ -1,0 +1,400 @@
+#![allow(clippy::unwrap_used)]
+
+use super::discovery::{
+    MAX_DISCOVERED_SLOTS, MAX_DISCOVERY_CANDIDATES, PANIC_IN_DISCOVERY_PASS_BLOCK,
+    panic_in_io_job_address,
+};
+use super::*;
+use bytes::Bytes;
+use ethrex_common::constants::DEFAULT_OMMERS_HASH;
+use ethrex_common::types::{
+    AccountState, AccountUpdate, BlockBody, ChainConfig, Code, CodeMetadata, EIP1559Transaction,
+    Receipt, TxKind,
+};
+use ethrex_common::utils::keccak;
+use ethrex_common::{H160, U256};
+use ethrex_crypto::NativeCrypto;
+use ethrex_levm::db::CachingDatabase;
+use ethrex_levm::errors::DatabaseError;
+use ethrex_rlp::encode::PayloadRLPEncode;
+use k256::ecdsa::SigningKey;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicUsize;
+
+const BASE_FEE: u64 = 7;
+const BLOCK_GAS_LIMIT: u64 = 30_000_000;
+
+fn chain_config() -> ChainConfig {
+    ChainConfig {
+        chain_id: 1,
+        homestead_block: Some(0),
+        eip150_block: Some(0),
+        eip155_block: Some(0),
+        eip158_block: Some(0),
+        byzantium_block: Some(0),
+        constantinople_block: Some(0),
+        petersburg_block: Some(0),
+        istanbul_block: Some(0),
+        berlin_block: Some(0),
+        london_block: Some(0),
+        terminal_total_difficulty: Some(0),
+        terminal_total_difficulty_passed: true,
+        shanghai_time: Some(0),
+        cancun_time: Some(0),
+        ..Default::default()
+    }
+}
+
+/// Accounts with code and storage, all in memory.
+#[derive(Default)]
+struct MockStore {
+    accounts: HashMap<Address, AccountState>,
+    codes: HashMap<H256, Bytes>,
+    storage: HashMap<(Address, H256), U256>,
+}
+
+impl MockStore {
+    fn account(mut self, address: Address, balance: u64, code: &[u8]) -> Self {
+        let code_hash = if code.is_empty() {
+            *EMPTY_KECCAK_HASH
+        } else {
+            keccak(code)
+        };
+        self.codes.insert(code_hash, Bytes::copy_from_slice(code));
+        self.accounts.insert(
+            address,
+            AccountState {
+                balance: U256::from(balance),
+                code_hash,
+                ..Default::default()
+            },
+        );
+        self
+    }
+
+    fn slot(mut self, address: Address, slot: u64, value: u64) -> Self {
+        self.storage
+            .insert((address, H256::from_low_u64_be(slot)), U256::from(value));
+        self
+    }
+
+    /// The store under a block's cache, as warming and execution see it.
+    fn cached(self) -> Arc<dyn Database> {
+        Arc::new(CachingDatabase::new(Arc::new(self), false))
+    }
+}
+
+impl Database for MockStore {
+    fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+        Ok(self.accounts.get(&address).copied().unwrap_or_default())
+    }
+    fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+        Ok(self
+            .storage
+            .get(&(address, key))
+            .copied()
+            .unwrap_or_default())
+    }
+    fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+        Ok(H256::zero())
+    }
+    fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+        Ok(chain_config())
+    }
+    fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+        let code = self.codes.get(&code_hash).cloned().unwrap_or_default();
+        Ok(Code::from_bytecode(code, &NativeCrypto))
+    }
+    fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+        let length = self.codes.get(&code_hash).map_or(0, Bytes::len);
+        Ok(CodeMetadata {
+            length: u64::try_from(length).unwrap(),
+        })
+    }
+}
+
+fn header(number: u64) -> BlockHeader {
+    BlockHeader {
+        number,
+        gas_limit: BLOCK_GAS_LIMIT,
+        timestamp: 1,
+        coinbase: Address::repeat_byte(0xc0),
+        base_fee_per_gas: Some(BASE_FEE),
+        ommers_hash: *DEFAULT_OMMERS_HASH,
+        withdrawals_root: Some(H256::zero()),
+        blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
+        // No beacon root: the block makes no system call.
+        parent_beacon_block_root: None,
+        ..Default::default()
+    }
+}
+
+fn call(nonce: u64, to: Address, value: u64, gas_limit: u64) -> EIP1559Transaction {
+    EIP1559Transaction {
+        chain_id: 1,
+        nonce,
+        max_priority_fee_per_gas: 1,
+        max_fee_per_gas: BASE_FEE + 10,
+        gas_limit,
+        to: TxKind::Call(to),
+        value: U256::from(value),
+        ..Default::default()
+    }
+}
+
+fn key(n: u8) -> SigningKey {
+    let bytes = [n; 32];
+    SigningKey::from_bytes(&bytes.into()).unwrap()
+}
+
+fn address_of(key: &SigningKey) -> Address {
+    let public = key.verifying_key().to_encoded_point(false);
+    Address::from_slice(&keccak(&public.as_bytes()[1..]).0[12..])
+}
+
+fn sign(key: &SigningKey, tx: EIP1559Transaction) -> Transaction {
+    let mut payload = vec![0x02u8];
+    tx.encode_payload(&mut payload);
+    let (signature, recovery) = key.sign_prehash_recoverable(&keccak(&payload).0).unwrap();
+    let signature = signature.to_bytes();
+    Transaction::EIP1559Transaction(EIP1559Transaction {
+        signature_r: U256::from_big_endian(&signature[..32]),
+        signature_s: U256::from_big_endian(&signature[32..]),
+        signature_y_parity: recovery.to_byte().into(),
+        ..tx
+    })
+}
+
+/// Adds one to slot 0.
+const COUNTER_CODE: [u8; 10] = [0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00];
+
+fn counter() -> Address {
+    Address::repeat_byte(0x33)
+}
+
+/// A block whose first transaction sends value to `recipient`, and whose later transactions
+/// include one sender's two transactions and two calls to the same counter, the second of
+/// which reads the first one's write.
+fn equivalence_block(number: u64, recipient: Address) -> (Block, MockStore) {
+    let keys = [key(1), key(2), key(3)];
+    let store = keys
+        .iter()
+        .fold(MockStore::default(), |store, key| {
+            store.account(address_of(key), 10u64.pow(18), &[])
+        })
+        .account(counter(), 0, &COUNTER_CODE)
+        .slot(counter(), 0, 5);
+    let transactions = vec![
+        sign(&keys[0], call(0, recipient, 1, 21_000)),
+        sign(&keys[1], call(0, counter(), 0, 100_000)),
+        sign(&keys[2], call(0, counter(), 0, 100_000)),
+        sign(&keys[0], call(1, Address::repeat_byte(0x44), 2, 21_000)),
+    ];
+    let body = BlockBody {
+        transactions,
+        ommers: Vec::new(),
+        withdrawals: Some(Vec::new()),
+    };
+    (Block::new(header(number), body), store)
+}
+
+/// What executing a block left: its receipts, its gas and its state changes by account.
+#[derive(Debug, PartialEq)]
+struct Executed {
+    receipts: Vec<Receipt>,
+    gas_used: u64,
+    updates: BTreeMap<Address, AccountUpdate>,
+}
+
+/// Executes `block` on a fresh cache over `store`, after warming it when `warm`, and returns
+/// what execution left with how many warming panics were counted.
+fn execute(block: &Block, store: MockStore, warm: bool) -> (Executed, u64) {
+    let store = store.cached();
+    let warmed = warm.then(|| WarmedTxs::new(block.body.transactions.len()));
+    if let Some(warmed) = &warmed {
+        LEVM::warm_block(
+            block,
+            store.clone(),
+            VMType::L1,
+            &NativeCrypto,
+            &AtomicBool::new(false),
+            None,
+            Some(warmed),
+            true,
+        )
+        .unwrap();
+    }
+    let mut db = GeneralizedDatabase::new(store);
+    let (merkleizer, transitions) = std::sync::mpsc::channel();
+    let (result, _) = LEVM::execute_block_pipeline(
+        block,
+        &mut db,
+        VMType::L1,
+        Some(merkleizer),
+        &AtomicUsize::new(0),
+        &NativeCrypto,
+        None,
+        false,
+        None,
+        warmed.as_ref(),
+    )
+    .unwrap();
+    let mut updates: BTreeMap<Address, AccountUpdate> = BTreeMap::new();
+    for update in transitions.try_iter().flatten() {
+        match updates.entry(update.address) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(update);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().merge(update)
+            }
+        }
+    }
+    let panics = warmed.map_or(0, |warmed| {
+        warmed.stats().warm_panics.load(Ordering::Relaxed)
+    });
+    let executed = Executed {
+        receipts: result.receipts,
+        gas_used: result.block_gas_used,
+        updates,
+    };
+    (executed, panics)
+}
+
+/// A discovery pass that panics SHALL be contained: warming returns, the panic is counted, and
+/// the block executes to what it executes to without the warmer.
+#[test]
+fn a_panicking_discovery_pass_leaves_the_block_unchanged() {
+    let recipient = Address::repeat_byte(0x77);
+    let (block, store) = equivalence_block(PANIC_IN_DISCOVERY_PASS_BLOCK, recipient);
+    let (without_warmer, _) = execute(&block, store, false);
+    let (block, store) = equivalence_block(PANIC_IN_DISCOVERY_PASS_BLOCK, recipient);
+    let (with_warmer, panics) = execute(&block, store, true);
+
+    assert!(panics >= 1, "the injected panic did not fire");
+    assert_eq!(with_warmer, without_warmer);
+}
+
+/// An I/O job that panics SHALL be contained the same way, leaving only its keys cold.
+#[test]
+fn a_panicking_io_job_leaves_the_block_unchanged() {
+    let (block, store) = equivalence_block(1, panic_in_io_job_address());
+    let (without_warmer, _) = execute(&block, store, false);
+    let (block, store) = equivalence_block(1, panic_in_io_job_address());
+    let (with_warmer, panics) = execute(&block, store, true);
+
+    assert!(panics >= 1, "the injected panic did not fire");
+    assert_eq!(with_warmer, without_warmer);
+}
+
+/// Reads slots `count` down to 1.
+fn slot_loop_code(count: u16) -> Vec<u8> {
+    let [high, low] = count.to_be_bytes();
+    vec![
+        0x61, high, low,  // PUSH2 count
+        0x5b, // JUMPDEST
+        0x80, 0x54, 0x50, // DUP1 SLOAD POP
+        0x60, 0x01, 0x90, 0x03, // PUSH1 1 SWAP1 SUB
+        0x80, 0x60, 0x03, 0x57, // DUP1 PUSH1 3 JUMPI
+        0x00, // STOP
+    ]
+}
+
+/// Follows slot 0's value as the next slot to read until it reads zero, so each discovery
+/// pass finds one more slot.
+const SLOT_CHAIN_CODE: [u8; 9] = [0x60, 0x00, 0x5b, 0x54, 0x80, 0x60, 0x02, 0x57, 0x00];
+
+/// What discovery did warming `txs` against `store` in one block.
+struct Discovered {
+    slots: u64,
+    slots_exhausted: bool,
+    rounds: u64,
+    most_unit_rounds: usize,
+    peak_pass_gas: u64,
+}
+
+fn discover(store: MockStore, txs: &[(Transaction, Address)]) -> Discovered {
+    let txs_with_sender: Vec<(&Transaction, Address)> =
+        txs.iter().map(|(tx, sender)| (tx, *sender)).collect();
+    let stats = WarmerStats::default();
+    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT, &stats);
+    LEVM::warm_units_discovering(
+        group_by_sender(&txs_with_sender),
+        &header(1),
+        store.cached(),
+        VMType::L1,
+        &NativeCrypto,
+        &|| false,
+        None,
+        None,
+        true,
+        true,
+        &budget,
+    )
+    .unwrap();
+    Discovered {
+        slots: stats.discovered_slots.load(Ordering::Relaxed),
+        slots_exhausted: stats.slots_budget_exhausted.load(Ordering::Relaxed),
+        rounds: stats.discovery_rounds.load(Ordering::Relaxed),
+        most_unit_rounds: budget.most_unit_rounds.load(Ordering::Relaxed),
+        peak_pass_gas: budget.peak_pass_gas.load(Ordering::Relaxed),
+    }
+}
+
+/// A block whose transactions read 16,000 cold slots SHALL have discovery fetch at most the
+/// block's slot budget, no unit pass more than the round limit, and the passes running at
+/// once hold at most the block's gas limit, here exceeded by the four units' 40M.
+#[test]
+fn discovery_stays_within_the_block_budgets() {
+    let code = slot_loop_code(4_000);
+    let mut store = MockStore::default();
+    let mut txs = Vec::new();
+    for n in 0..4 {
+        let sender = H160::from_low_u64_be(0x1000 + n);
+        let contract = H160::from_low_u64_be(0x2000 + n);
+        store = store
+            .account(sender, 10u64.pow(18), &[])
+            .account(contract, 0, &code);
+        let tx = Transaction::EIP1559Transaction(call(0, contract, 0, 10_000_000));
+        txs.push((tx, sender));
+    }
+
+    let discovered = discover(store, &txs);
+
+    assert_eq!(discovered.slots, MAX_DISCOVERED_SLOTS as u64);
+    assert!(discovered.slots_exhausted);
+    assert!(discovered.most_unit_rounds <= MAX_DISCOVERY_ROUNDS);
+    assert!(discovered.peak_pass_gas > 0);
+    assert!(discovered.peak_pass_gas <= BLOCK_GAS_LIMIT);
+}
+
+/// A unit that keeps finding reads one at a time SHALL stop discovering after the round
+/// limit.
+#[test]
+fn a_unit_discovers_for_at_most_the_round_limit() {
+    let sender = H160::from_low_u64_be(0x1000);
+    let contract = H160::from_low_u64_be(0x2000);
+    let store = (0..20).fold(
+        MockStore::default()
+            .account(sender, 10u64.pow(18), &[])
+            .account(contract, 0, &SLOT_CHAIN_CODE),
+        |store, slot| store.slot(contract, slot, slot + 1),
+    );
+    let tx = Transaction::EIP1559Transaction(call(0, contract, 0, 1_000_000));
+
+    let discovered = discover(store, &[(tx, sender)]);
+
+    assert_eq!(discovered.most_unit_rounds, MAX_DISCOVERY_ROUNDS);
+    assert_eq!(discovered.rounds, MAX_DISCOVERY_ROUNDS as u64);
+}
+
+/// A block SHALL admit at most `MAX_DISCOVERY_CANDIDATES` discovery candidates.
+#[test]
+fn a_block_admits_at_most_the_candidate_limit() {
+    let stats = WarmerStats::default();
+    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT, &stats);
+
+    assert!((0..MAX_DISCOVERY_CANDIDATES).all(|_| budget.try_claim_candidate()));
+    assert!(!budget.try_claim_candidate());
+}

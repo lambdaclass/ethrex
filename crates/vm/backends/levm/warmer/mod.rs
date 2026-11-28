@@ -4,6 +4,7 @@ mod discovery;
 #[cfg(feature = "rayon")]
 mod io;
 mod results;
+mod stats;
 #[cfg(feature = "rayon")]
 mod units;
 
@@ -11,11 +12,13 @@ pub use carry::carry_block_writes;
 #[cfg(feature = "rayon")]
 pub use io::{WarmWritesSink, spawn_warm_io};
 pub use results::{WarmedTx, WarmedTxs};
+pub(crate) use stats::WarmedOutcome;
+pub use stats::WarmerStats;
 
 #[cfg(feature = "rayon")]
 use self::discovery::{
-    DISCOVERY_PASSES, DISCOVERY_PROBE_EVERY, DiscoveryDb, HEAVY_LANE_WORKERS, HEAVY_UNIT_GAS,
-    WarmMisses,
+    DISCOVERY_PROBE_EVERY, DiscoveryBudget, DiscoveryDb, HEAVY_LANE_WORKERS, HEAVY_UNIT_GAS,
+    MAX_DISCOVERY_ROUNDS, WarmMisses,
 };
 #[cfg(feature = "rayon")]
 use self::io::{fetch_misses, speculative_writes, store_reads_are_cold};
@@ -28,6 +31,8 @@ use super::LEVM;
 use crate::EvmError;
 #[cfg(feature = "rayon")]
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
+#[cfg(feature = "rayon")]
+use ethrex_common::seeded_hash::SeededHashMap;
 #[cfg(feature = "rayon")]
 use ethrex_common::types::block_access_list::{AccountChanges, BlockAccessList};
 #[cfg(feature = "rayon")]
@@ -57,11 +62,11 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 #[cfg(feature = "rayon")]
 use rayon::slice::ParallelSlice;
 #[cfg(feature = "rayon")]
-use rustc_hash::FxHashMap;
-#[cfg(feature = "rayon")]
 use std::sync::Arc;
 #[cfg(feature = "rayon")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "rayon")]
+use std::time::Instant;
 
 /// Accounts per task in [`LEVM::warm_block_from_bal`]. Small enough that the first
 /// warmed states and code reach the executor within a few point reads, large enough
@@ -146,7 +151,13 @@ impl LEVM {
                 .flatten()
                 .map(|withdrawal| withdrawal.address),
         );
-        let (_, warmed) = rayon::join(
+        // Counts for a block whose results nobody takes, and so nobody reports.
+        let unreported = WarmerStats::default();
+        let budget = DiscoveryBudget::new(
+            block.header.gas_limit,
+            results.map_or(&unreported, WarmedTxs::stats),
+        );
+        let (fetched, warmed) = rayon::join(
             || fetch_misses(&store, recipients),
             || {
                 Self::warm_units_discovering(
@@ -159,9 +170,12 @@ impl LEVM {
                     writes,
                     results,
                     discovery,
+                    store_reads_are_cold(),
+                    &budget,
                 )
             },
         );
+        budget.count_panics(fetched.panics);
         warmed
     }
 
@@ -197,8 +211,13 @@ impl LEVM {
     /// as absent and records them; the recorded keys are fetched together on the I/O pool and
     /// the unit runs again, reaching further into its transactions each time. A run that
     /// records nothing read only cached state, so it was the unit's warming. A unit still
-    /// finding keys after [`DISCOVERY_PASSES`] runs against the store as before. Units loop
-    /// independently, so a short unit never waits for a long one.
+    /// finding keys after [`MAX_DISCOVERY_ROUNDS`] passes, or once the block's discovery has
+    /// fetched its slot budget, runs against the store as before. Units loop independently, so
+    /// a short unit never waits for a long one, except that the units in a pass at the same
+    /// time hold at most the block's gas limit between them (see [`DiscoveryBudget`]).
+    ///
+    /// Discovery runs on every unit while `cold` says reads go to the disk, and on one unit in
+    /// [`DISCOVERY_PROBE_EVERY`] otherwise. A unit that panics is counted and left unwarmed.
     #[cfg(feature = "rayon")]
     #[allow(clippy::too_many_arguments)]
     fn warm_units_discovering(
@@ -211,13 +230,15 @@ impl LEVM {
         writes: Option<WarmWritesSink<'_>>,
         results: Option<&WarmedTxs>,
         discovery: bool,
+        cold: bool,
+        budget: &DiscoveryBudget<'_>,
     ) -> Result<(), EvmError> {
         let chain_config = store.get_chain_config()?;
         let evm_config = EVMConfig::new_from_chain_config(&chain_config, header);
         let chain_id = chain_config.chain_id;
         let base_blob_fee_per_gas = get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_config)?;
 
-        let discover = discovery && store_reads_are_cold();
+        let discover = discovery && cold;
         // Trie paths are only worth reading ahead while reads come from the disk; from a warm
         // store the merkleizer finds them in memory and the reads only take cores.
         let writes = writes.filter(|_| discover);
@@ -226,7 +247,7 @@ impl LEVM {
         let next = std::sync::atomic::AtomicUsize::new(0);
         // A split-out transaction runs against the parent state, which is the state execution
         // finds only for its sender's first transaction of the block.
-        let mut first_split: FxHashMap<Address, usize> = FxHashMap::default();
+        let mut first_split: SeededHashMap<Address, usize> = SeededHashMap::default();
         for unit in units.iter().filter(|unit| unit.split) {
             let first = first_split.entry(unit.sender).or_insert(usize::MAX);
             *first = (*first).min(unit.first_position());
@@ -322,15 +343,31 @@ impl LEVM {
                 }
                 warmed
             };
-            for _ in 0..passes {
+            for round in 1..=passes {
                 if should_stop() || passed(unit) {
                     return;
+                }
+                if budget.slots_exhausted() {
+                    break;
+                }
+                // A unit execution has passed, or a cancelled warm, stops waiting and ends.
+                let Some(pass) =
+                    budget.enter_pass(unit.gas_limit(), || should_stop() || passed(unit))
+                else {
+                    return;
+                };
+                budget.count_round(round);
+                #[cfg(test)]
+                if header.number == self::discovery::PANIC_IN_DISCOVERY_PASS_BLOCK {
+                    panic!("injected panic in a discovery pass");
                 }
                 let view = Arc::new(DiscoveryDb::new(store.clone()));
                 let mut db = GeneralizedDatabase::new(view.clone());
                 // Absent answers can leave the sender's nonce wrong.
                 let warmed = run(&mut db, true, false);
-                let misses = view.take_misses();
+                // The gas cap bounds the passes' reruns, not their fetches.
+                drop(pass);
+                let mut misses = view.take_misses();
                 if misses.is_empty() {
                     // Every read came from the cache, so these ran on the parent state.
                     if let Some(results) = results {
@@ -344,7 +381,13 @@ impl LEVM {
                     }
                     return;
                 }
-                fetch_misses(&store, misses);
+                let granted = budget.claim_slots(misses.slots.len());
+                if granted < misses.slots.len() {
+                    misses.slots = misses.slots.into_iter().take(granted).collect();
+                }
+                let start = Instant::now();
+                let fetched = fetch_misses(&store, misses);
+                budget.count_fetch(&fetched, start.elapsed());
             }
             let mut db = GeneralizedDatabase::new(store.clone());
             run(&mut db, unit.split, true);
@@ -382,11 +425,19 @@ impl LEVM {
                 // DISCOVERY_PROBE_EVERY still discovers, which keeps the share of disk reads
                 // current.
                 let passes = if discover || (discovery && i.is_multiple_of(DISCOVERY_PROBE_EVERY)) {
-                    DISCOVERY_PASSES
+                    MAX_DISCOVERY_ROUNDS
                 } else {
                     0
                 };
-                warm_one(stack_pool, unit, passes);
+                let warming = std::panic::AssertUnwindSafe(|| warm_one(stack_pool, unit, passes));
+                if std::panic::catch_unwind(warming).is_err() {
+                    budget.count_panics(1);
+                    ::tracing::debug!(
+                        block = header.number,
+                        position = unit.first_position(),
+                        "Warming unit panicked"
+                    );
+                }
             };
             if lane < HEAVY_LANE_WORKERS {
                 while let Some(&i) = heavy.get(next_heavy.fetch_add(1, Ordering::Relaxed)) {
@@ -553,3 +604,6 @@ impl LEVM {
         })
     }
 }
+
+#[cfg(all(test, feature = "rayon"))]
+mod tests;

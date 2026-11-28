@@ -198,6 +198,7 @@ type BlockExecutionPipelineResult = (
     usize,                   // max queue length
     [Instant; 7],            // timing instants
     Duration,                // warmer duration
+    Option<String>,          // warmer metrics, for a block whose transactions were warmed
 );
 
 type AddBlockPipelineInnerResult = (
@@ -1470,6 +1471,9 @@ impl Blockchain {
                 exec_merkle_end_instant,
             ],
             warmer_duration,
+            warmed
+                .filter(|_| self.options.perf_logs_enabled)
+                .map(|warmed| warmed.stats().to_string()),
         ))
     }
 
@@ -2942,6 +2946,7 @@ impl Blockchain {
             merkle_queue_length,
             instants,
             warmer_duration,
+            warmer_metrics,
         ) = {
             self.execute_block_pipeline(
                 &block,
@@ -3031,6 +3036,9 @@ impl Blockchain {
                 warmer_duration,
                 instants,
             );
+            if let Some(warmer_metrics) = warmer_metrics {
+                info!("[METRIC] WARMER block={block_number} {warmer_metrics}");
+            }
         }
 
         // After the block's own performance log, so the banner follows the block it marks.
