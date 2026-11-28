@@ -295,13 +295,14 @@ fn batch_read<T: Send>(read: impl FnOnce() -> T + Send) -> T {
     super::bal_warm_pool().install(read)
 }
 
-/// Feeds [`record_read_latency`] one sample per key, splitting a batch's time evenly among
-/// its keys.
+/// Feeds [`record_read_latency`] one sample per key, each with the whole read's time. Keys of
+/// one account share the store's data blocks, so a cold batch can take less than the disk
+/// threshold per key while every key still came from the disk; a batch read from memory
+/// stays well under the threshold as a whole.
 #[cfg(feature = "rayon")]
 fn record_reads(elapsed: Duration, keys: usize) {
-    let per_key = elapsed / u32::try_from(keys.max(1)).unwrap_or(u32::MAX);
     for _ in 0..keys {
-        record_read_latency(per_key);
+        record_read_latency(elapsed);
     }
 }
 
