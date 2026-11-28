@@ -56,6 +56,9 @@ pub mod stateless;
 pub mod tracing;
 pub mod vm;
 
+#[cfg(test)]
+mod handoff_tests;
+
 use ::tracing::{error, info, instrument, warn};
 // Every `debug!` call site lives in the rayon warmer path, so the import is
 // unused in any configuration that compiles that path out.
@@ -190,6 +193,13 @@ static DROP_SENDER: LazyLock<Sender<Box<dyn Send>>> = LazyLock::new(|| {
 });
 
 // Result type for execute_block_pipeline
+#[cfg(test)]
+thread_local! {
+    /// The warmer metrics of the last block this thread imported through the pipeline.
+    pub(crate) static LAST_WARMER_METRICS: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 type BlockExecutionPipelineResult = (
     BlockExecutionResult,
     AccountUpdatesList,
@@ -1472,7 +1482,7 @@ impl Blockchain {
             ],
             warmer_duration,
             warmed
-                .filter(|_| self.options.perf_logs_enabled)
+                .filter(|_| self.options.perf_logs_enabled || cfg!(test))
                 .map(|warmed| warmed.stats().to_string()),
         ))
     }
@@ -2957,6 +2967,8 @@ impl Blockchain {
                 body_check,
             )?
         };
+        #[cfg(test)]
+        LAST_WARMER_METRICS.with(|last| last.replace(warmer_metrics.clone()));
 
         let (gas_used, gas_limit, block_number, transactions_count) = (
             block.header.gas_used,

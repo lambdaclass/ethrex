@@ -17,8 +17,9 @@ pub use stats::WarmerStats;
 
 #[cfg(feature = "rayon")]
 use self::discovery::{
-    DISCOVERY_PROBE_EVERY, DiscoveryBudget, DiscoveryDb, HEAVY_LANE_WORKERS, HEAVY_UNIT_GAS,
-    MAX_DISCOVERY_ROUNDS, WarmMisses,
+    DISCOVERY_PROBE_EVERY, DiscoveryBudget, DiscoveryDb, HANDOFF_SLOW_READS, HANDOFF_TRICKLE_AFTER,
+    HANDOFF_TRICKLE_PASSES, HANDOFF_TRICKLE_SLOTS, HEAVY_LANE_WORKERS, HEAVY_UNIT_GAS,
+    MAX_DISCOVERY_ROUNDS, WarmMisses, slot_placeholder,
 };
 #[cfg(feature = "rayon")]
 use self::io::{fetch_misses, speculative_writes, store_reads_are_cold};
@@ -36,7 +37,7 @@ use ethrex_common::seeded_hash::SeededHashMap;
 #[cfg(feature = "rayon")]
 use ethrex_common::types::block_access_list::{AccountChanges, BlockAccessList};
 #[cfg(feature = "rayon")]
-use ethrex_common::types::{Block, BlockHeader, Transaction};
+use ethrex_common::types::{Block, BlockHeader, InitcodeBuffer, Transaction};
 #[cfg(feature = "rayon")]
 use ethrex_common::{Address, BigEndianHash, H256};
 #[cfg(feature = "rayon")]
@@ -53,6 +54,8 @@ use ethrex_levm::db::Database;
 use ethrex_levm::db::gen_db::{GeneralizedDatabase, TxReads};
 #[cfg(feature = "rayon")]
 use ethrex_levm::errors::{TxValidationError, VMError};
+#[cfg(feature = "rayon")]
+use ethrex_levm::memory::Memory;
 #[cfg(feature = "rayon")]
 use ethrex_levm::utils::get_base_fee_per_blob_gas;
 #[cfg(feature = "rayon")]
@@ -217,7 +220,12 @@ impl LEVM {
     /// time hold at most the block's gas limit between them (see [`DiscoveryBudget`]).
     ///
     /// Discovery runs on every unit while `cold` says reads go to the disk, and on one unit in
-    /// [`DISCOVERY_PROBE_EVERY`] otherwise. A unit that panics is counted and left unwarmed.
+    /// [`DISCOVERY_PROBE_EVERY`] otherwise. A unit that runs no discovery pass is handed to
+    /// discovery as a candidate once one of its transactions waits on the disk for
+    /// [`HANDOFF_SLOW_READS`] storage slots, while the block has candidates left (see
+    /// [`DiscoveryBudget::try_claim_candidate`]); `discovery` off, as on a block the mempool
+    /// prewarmer warmed, leaves that hand-off on. A unit that panics is counted and left
+    /// unwarmed.
     #[cfg(feature = "rayon")]
     #[allow(clippy::too_many_arguments)]
     fn warm_units_discovering(
@@ -241,6 +249,9 @@ impl LEVM {
         let discover = discovery && cold;
         // Trie paths are only worth reading ahead while reads come from the disk; from a warm
         // store the merkleizer finds them in memory and the reads only take cores.
+        // A unit handed to discovery after a slow walk is reading from the disk whatever the
+        // block's reads do, so its trie paths are read ahead too.
+        let handoff_writes = writes;
         let writes = writes.filter(|_| discover);
         // Workers take units in order from a shared counter, so units start in the order
         // they were sorted: a parallel iterator would split the list and start halfway in.
@@ -255,24 +266,42 @@ impl LEVM {
         let passed = |unit: &WarmUnit<'_>| results.is_some_and(|results| results.passed(unit));
         let warm_one = |stack_pool: &mut Vec<Stack>, unit: &WarmUnit<'_>, passes: usize| {
             let mut memory_pool = Vec::with_capacity(1);
+            let mut initcode_pool = Vec::new();
             // A whole sender group runs each transaction after the ones before it, as execution
             // will, so its results are kept for execution to take.
             let results = results.filter(|_| {
                 !unit.split || first_split.get(&unit.sender) == Some(&unit.first_position())
             });
             let keep_results = results.is_some();
+            // Whether the last discovery pass had a transaction that did not succeed.
+            let pass_failed = std::cell::Cell::new(false);
             // Without discovery a run reads the store itself, so each result is ready as its
             // transaction ends; a discovery pass only knows at its end whether it read the
-            // parent state.
-            let mut initcode_pool = Vec::new();
-            let mut run = |db: &mut GeneralizedDatabase,
-                           disable_nonce_check: bool,
-                           publish: bool| {
+            // parent state. With `read_budget`, a transaction that waits on the disk for
+            // HANDOFF_SLOW_READS storage slots stops there, and the run reports that it handed
+            // off.
+            let run = |db: &mut GeneralizedDatabase,
+                       stack_pool: &mut Vec<Stack>,
+                       memory_pool: &mut Vec<Memory>,
+                       initcode_pool: &mut Vec<InitcodeBuffer>,
+                       disable_nonce_check: bool,
+                       publish: bool,
+                       read_budget: bool| {
+                // Only a run that may hand off times its reads, and only on this thread.
+                let _timing = read_budget.then(ethrex_levm::db::time_slow_slot_reads);
+                let over_budget = |db: &GeneralizedDatabase| {
+                    db.stop_after_slow_reads
+                        .is_some_and(|limit| ethrex_levm::db::slow_slot_reads() >= limit)
+                };
                 let mut warmed = Vec::new();
+                let mut handed_off = false;
                 for (tx, &position) in unit.txs.iter().zip(&unit.positions) {
                     if should_stop() {
                         break;
                     }
+                    db.stop_after_slow_reads = read_budget.then(|| {
+                        ethrex_levm::db::slow_slot_reads().saturating_add(HANDOFF_SLOW_READS)
+                    });
                     if keep_results {
                         // The balance check stays on: turning it off also skips charging the
                         // sender, which would leave its balance wrong.
@@ -286,8 +315,8 @@ impl LEVM {
                             vm_type,
                             base_blob_fee_per_gas,
                             stack_pool,
-                            &mut memory_pool,
-                            &mut initcode_pool,
+                            memory_pool,
+                            initcode_pool,
                             false,
                             disable_nonce_check,
                             crypto,
@@ -297,6 +326,12 @@ impl LEVM {
                         );
                         match result {
                             Ok(Ok(report)) => {
+                                // The transaction ran to its end: reads that complete its
+                                // result must not count against its read budget.
+                                db.stop_after_slow_reads = None;
+                                if !publish && !report.is_success() {
+                                    pass_failed.set(true);
+                                }
                                 if let Some(coinbase_before) = coinbase_before
                                     && let Some(result) = WarmedTx::capture(
                                         db,
@@ -319,6 +354,10 @@ impl LEVM {
                             ))) => db.tx_reads = None,
                             _ => {
                                 db.tx_reads = None;
+                                if over_budget(db) {
+                                    handed_off = true;
+                                    break;
+                                }
                                 continue;
                             }
                         }
@@ -331,8 +370,8 @@ impl LEVM {
                         vm_type,
                         base_blob_fee_per_gas,
                         stack_pool,
-                        &mut memory_pool,
-                        &mut initcode_pool,
+                        memory_pool,
+                        initcode_pool,
                         true,
                         disable_nonce_check,
                         crypto,
@@ -340,57 +379,166 @@ impl LEVM {
                         chain_id,
                         None,
                     );
+                    if over_budget(db) {
+                        handed_off = true;
+                        break;
+                    }
                 }
-                warmed
+                db.stop_after_slow_reads = None;
+                (warmed, handed_off)
             };
-            for round in 1..=passes {
+            // Runs up to `passes` discovery passes; true once the unit is warmed or no longer
+            // needed. A `candidate`, handed to discovery after a slow walk, moves its missing
+            // slots to the next placeholder after a pass whose transaction failed, and stops
+            // once HANDOFF_TRICKLE_PASSES passes in a row past the HANDOFF_TRICKLE_AFTER-th
+            // each find at most HANDOFF_TRICKLE_SLOTS new slots: it follows a chain of reads
+            // that each depend on the one before, which reading one by one already serves best.
+            let discover = |stack_pool: &mut Vec<Stack>,
+                            memory_pool: &mut Vec<Memory>,
+                            initcode_pool: &mut Vec<InitcodeBuffer>,
+                            passes: usize,
+                            writes: Option<WarmWritesSink<'_>>,
+                            candidate: bool|
+             -> bool {
+                // A pass whose transaction failed may have stopped on a placeholder (a field read
+                // as zero failing a `> 0` check, one read as all ones failing a deadline check),
+                // and then finds one loop iteration's keys per pass: the next passes read missing
+                // slots as the next placeholder instead.
+                let mut placeholder = 0;
+                // Passes in a row that found at most HANDOFF_TRICKLE_SLOTS new slots.
+                let mut trickling = 0;
+                for round in 1..=passes {
+                    if should_stop() || passed(unit) {
+                        return true;
+                    }
+                    // Past the block's slot budget, the unit runs against the store; accounts
+                    // and code are not budgeted.
+                    if budget.slots_exhausted() {
+                        return false;
+                    }
+                    // A unit execution has passed, or a cancelled warm, stops waiting and ends.
+                    let Some(pass) =
+                        budget.enter_pass(unit.gas_limit(), || should_stop() || passed(unit))
+                    else {
+                        return true;
+                    };
+                    budget.count_round(round);
+                    #[cfg(test)]
+                    if header.number == self::discovery::PANIC_IN_DISCOVERY_PASS_BLOCK {
+                        panic!("injected panic in a discovery pass");
+                    }
+                    let view = Arc::new(DiscoveryDb::new(
+                        store.clone(),
+                        slot_placeholder(placeholder),
+                    ));
+                    let mut db = GeneralizedDatabase::new(view.clone());
+                    pass_failed.set(false);
+                    // Absent answers can leave the sender's nonce wrong.
+                    let (warmed, _) = run(
+                        &mut db,
+                        stack_pool,
+                        memory_pool,
+                        initcode_pool,
+                        true,
+                        false,
+                        false,
+                    );
+                    // The gas cap bounds the passes' reruns, not their fetches.
+                    drop(pass);
+                    let mut misses = view.take_misses();
+                    if misses.is_empty() {
+                        // Every read came from the cache, so these ran on the parent state.
+                        if let Some(results) = results {
+                            warmed
+                                .into_iter()
+                                .for_each(|(position, warmed)| results.put(position, warmed));
+                        }
+                        if let Some(writes) = writes {
+                            let (slots, accounts) = speculative_writes(&db);
+                            writes(slots, accounts);
+                        }
+                        return true;
+                    }
+                    let new_slots = misses.slots.len();
+                    let granted = budget.claim_slots(new_slots);
+                    if granted < new_slots {
+                        misses.slots = misses.slots.into_iter().take(granted).collect();
+                    }
+                    let start = Instant::now();
+                    let fetched = fetch_misses(&store, misses);
+                    budget.count_fetch(&fetched, start.elapsed());
+                    if candidate {
+                        if pass_failed.get() {
+                            placeholder = (placeholder + 1) % 3;
+                            trickling = 0;
+                        } else if round > HANDOFF_TRICKLE_AFTER
+                            && new_slots <= HANDOFF_TRICKLE_SLOTS
+                        {
+                            trickling += 1;
+                            if trickling >= HANDOFF_TRICKLE_PASSES {
+                                return false;
+                            }
+                        } else {
+                            trickling = 0;
+                        }
+                    }
+                }
+                false
+            };
+            if discover(
+                stack_pool,
+                &mut memory_pool,
+                &mut initcode_pool,
+                passes,
+                writes,
+                false,
+            ) {
+                return;
+            }
+            // A unit that did not discover hands off to discovery once one of its transactions
+            // waits on the disk for HANDOFF_SLOW_READS storage slots, while the block has
+            // candidates left.
+            let read_budget = passes == 0 && budget.has_candidates();
+            let mut db = GeneralizedDatabase::new(store.clone());
+            let (_, handed_off) = run(
+                &mut db,
+                stack_pool,
+                &mut memory_pool,
+                &mut initcode_pool,
+                unit.split,
+                true,
+                read_budget,
+            );
+            if handed_off {
                 if should_stop() || passed(unit) {
                     return;
                 }
-                if budget.slots_exhausted() {
-                    break;
-                }
-                // A unit execution has passed, or a cancelled warm, stops waiting and ends.
-                let Some(pass) =
-                    budget.enter_pass(unit.gas_limit(), || should_stop() || passed(unit))
-                else {
-                    return;
-                };
-                budget.count_round(round);
-                #[cfg(test)]
-                if header.number == self::discovery::PANIC_IN_DISCOVERY_PASS_BLOCK {
-                    panic!("injected panic in a discovery pass");
-                }
-                let view = Arc::new(DiscoveryDb::new(store.clone()));
-                let mut db = GeneralizedDatabase::new(view.clone());
-                // Absent answers can leave the sender's nonce wrong.
-                let warmed = run(&mut db, true, false);
-                // The gas cap bounds the passes' reruns, not their fetches.
-                drop(pass);
-                let mut misses = view.take_misses();
-                if misses.is_empty() {
-                    // Every read came from the cache, so these ran on the parent state.
-                    if let Some(results) = results {
-                        warmed
-                            .into_iter()
-                            .for_each(|(position, warmed)| results.put(position, warmed));
+                if budget.try_claim_candidate() {
+                    budget.count_handoff();
+                    if discover(
+                        stack_pool,
+                        &mut memory_pool,
+                        &mut initcode_pool,
+                        MAX_DISCOVERY_ROUNDS,
+                        handoff_writes,
+                        true,
+                    ) {
+                        return;
                     }
-                    if let Some(writes) = writes {
-                        let (slots, accounts) = speculative_writes(&db);
-                        writes(slots, accounts);
-                    }
-                    return;
                 }
-                let granted = budget.claim_slots(misses.slots.len());
-                if granted < misses.slots.len() {
-                    misses.slots = misses.slots.into_iter().take(granted).collect();
-                }
-                let start = Instant::now();
-                let fetched = fetch_misses(&store, misses);
-                budget.count_fetch(&fetched, start.elapsed());
+                // No candidate was left, or discovery stopped short of warming the unit: it runs
+                // against the store as before.
+                db = GeneralizedDatabase::new(store.clone());
+                run(
+                    &mut db,
+                    stack_pool,
+                    &mut memory_pool,
+                    &mut initcode_pool,
+                    unit.split,
+                    true,
+                    false,
+                );
             }
-            let mut db = GeneralizedDatabase::new(store.clone());
-            run(&mut db, unit.split, true);
             if let Some(writes) = writes
                 && !should_stop()
             {

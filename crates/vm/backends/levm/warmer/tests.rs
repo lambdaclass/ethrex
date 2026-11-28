@@ -51,6 +51,8 @@ struct MockStore {
     accounts: HashMap<Address, AccountState>,
     codes: HashMap<H256, Bytes>,
     storage: HashMap<(Address, H256), U256>,
+    /// An account whose every storage read waits as on the disk.
+    slow: Option<Address>,
 }
 
 impl MockStore {
@@ -89,6 +91,9 @@ impl Database for MockStore {
         Ok(self.accounts.get(&address).copied().unwrap_or_default())
     }
     fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+        if self.slow == Some(address) {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
         Ok(self
             .storage
             .get(&(address, key))
@@ -387,6 +392,89 @@ fn a_unit_discovers_for_at_most_the_round_limit() {
 
     assert_eq!(discovered.most_unit_rounds, MAX_DISCOVERY_ROUNDS);
     assert_eq!(discovered.rounds, MAX_DISCOVERY_ROUNDS as u64);
+}
+
+/// Reads slots 0..20 one after another and reverts on one that holds zero.
+const GUARDED_WALK_CODE: [u8; 25] = [
+    0x60, 0x00, // PUSH1 0: i
+    0x5b, // JUMPDEST: loop
+    0x80, 0x54, // DUP1 SLOAD: slot i
+    0x60, 0x0d, 0x57, // PUSH1 13 JUMPI: to `ok` while slot i is not zero
+    0x60, 0x00, 0x60, 0x00, 0xfd, // REVERT
+    0x5b, // JUMPDEST: ok
+    0x60, 0x01, 0x01, // PUSH1 1 ADD: i + 1
+    0x80, 0x60, 20, 0x11, // DUP1 PUSH1 20 GT: 20 > i + 1
+    0x60, 0x02, 0x57, // PUSH1 2 JUMPI
+    0x00, // STOP
+];
+
+/// What warming did with one unit that runs no discovery of its own, as on a block the mempool
+/// prewarmer warmed, against a store whose `contract` storage holds each slot's index plus one
+/// for `slots` slots and is slow to read.
+struct HandedOff {
+    handoffs: u64,
+    most_unit_rounds: usize,
+    published: bool,
+}
+
+fn hand_off(code: &[u8], slots: u64) -> HandedOff {
+    let sender = H160::from_low_u64_be(0x1000);
+    let contract = H160::from_low_u64_be(0x2000);
+    let mut store = (0..slots).fold(
+        MockStore::default()
+            .account(sender, 10u64.pow(18), &[])
+            .account(contract, 0, code),
+        |store, slot| store.slot(contract, slot, slot + 1),
+    );
+    store.slow = Some(contract);
+    let tx = Transaction::EIP1559Transaction(call(0, contract, 0, 1_000_000));
+    let results = WarmedTxs::new(1);
+    let stats = WarmerStats::default();
+    let budget = DiscoveryBudget::new(BLOCK_GAS_LIMIT, &stats);
+    LEVM::warm_units_discovering(
+        group_by_sender(&[(&tx, sender)]),
+        &header(1),
+        store.cached(),
+        VMType::L1,
+        &NativeCrypto,
+        &|| false,
+        None,
+        Some(&results),
+        false,
+        false,
+        &budget,
+    )
+    .unwrap();
+    HandedOff {
+        handoffs: stats.tier2_handoffs.load(Ordering::Relaxed),
+        most_unit_rounds: budget.most_unit_rounds.load(Ordering::Relaxed),
+        published: results.take(0).is_some(),
+    }
+}
+
+/// A unit whose direct run waits on the disk for `HANDOFF_SLOW_READS` slots SHALL be handed
+/// to discovery, and SHALL stop discovering after two passes in a row past the second that
+/// each find at most two new slots.
+#[test]
+fn a_handed_off_unit_stops_after_two_trickling_passes() {
+    let handed_off = hand_off(&SLOT_CHAIN_CODE, 30);
+
+    assert_eq!(handed_off.handoffs, 1);
+    // Each pass finds the chain's next slot: passes 3 and 4 trickle.
+    assert_eq!(handed_off.most_unit_rounds, 4);
+}
+
+/// After a handed-off unit's pass whose transaction failed, the next pass SHALL read missing
+/// slots as the next placeholder, so a walk that fails on a slot read as zero finishes.
+#[test]
+fn a_failed_pass_moves_missing_slots_to_the_next_placeholder() {
+    let handed_off = hand_off(&GUARDED_WALK_CODE, 20);
+
+    assert_eq!(handed_off.handoffs, 1);
+    // Pass 1 reverts on the first missing slot read as zero; pass 2 reads the rest as one and
+    // finds them all; pass 3 reads only cached state and is the unit's warming.
+    assert_eq!(handed_off.most_unit_rounds, 3);
+    assert!(handed_off.published);
 }
 
 /// A block SHALL admit at most `MAX_DISCOVERY_CANDIDATES` discovery candidates.

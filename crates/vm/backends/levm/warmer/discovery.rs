@@ -39,14 +39,20 @@ impl WarmMisses {
 pub(super) struct DiscoveryDb {
     cache: Arc<dyn Database>,
     misses: std::sync::Mutex<WarmMisses>,
+    /// What a slot the cache does not hold reads as.
+    slot_placeholder: U256,
 }
 
 #[cfg(feature = "rayon")]
 impl DiscoveryDb {
-    pub(super) fn new(cache: Arc<dyn Database>) -> Self {
+    /// A view whose missing slots read as `slot_placeholder`: a field read as zero stops code
+    /// that divides by it or requires it set, at the first iteration of a loop, while one with
+    /// every byte set lets each byte-aligned field of a packed slot be nonzero.
+    pub(super) fn new(cache: Arc<dyn Database>, slot_placeholder: U256) -> Self {
         Self {
             cache,
             misses: std::sync::Mutex::new(WarmMisses::default()),
+            slot_placeholder,
         }
     }
 
@@ -90,7 +96,7 @@ impl Database for DiscoveryDb {
         self.record(|misses| {
             misses.slots.insert((address, key));
         });
-        Ok(U256::zero())
+        Ok(self.slot_placeholder)
     }
 
     fn get_block_hash(
@@ -162,7 +168,9 @@ pub(super) const MAX_DISCOVERY_ROUNDS: usize = 6;
 
 /// Most storage slots the discovery rounds of one block fetch. Once they are taken, units stop
 /// discovering and run against the store as before, so however many cold slots a block's
-/// transactions touch, discovery reads at most this many of them ahead of execution.
+/// transactions touch, discovery reads at most this many of them ahead of execution. Accounts
+/// and code are not budgeted: a transaction pays far more gas per account or code it reads
+/// cold than per slot.
 #[cfg(feature = "rayon")]
 pub(super) const MAX_DISCOVERED_SLOTS: usize = 8_192;
 
@@ -171,6 +179,38 @@ pub(super) const MAX_DISCOVERED_SLOTS: usize = 8_192;
 /// which every unit runs while the store reads from the disk, claims no candidate.
 #[cfg(feature = "rayon")]
 pub(super) const MAX_DISCOVERY_CANDIDATES: usize = 16;
+
+/// Storage slots one transaction's direct warming run may wait on the disk for before its unit
+/// is handed to discovery passes: past this, it is walking cold storage one slot at a time, no
+/// faster than execution will, while a discovery pass finds the rest of its keys to read
+/// together. A dozen lets a transaction's few cold lookups finish on its own run and still
+/// hands a long cold walk off near its start.
+#[cfg(feature = "rayon")]
+pub(super) const HANDOFF_SLOW_READS: u32 = 12;
+
+/// Passes of a handed-off unit after which passes that find few new slots count toward
+/// stopping its discovery.
+#[cfg(feature = "rayon")]
+pub(super) const HANDOFF_TRICKLE_AFTER: usize = 2;
+
+/// New slots a handed-off unit's pass may find and still count as trickling.
+#[cfg(feature = "rayon")]
+pub(super) const HANDOFF_TRICKLE_SLOTS: usize = 2;
+
+/// Trickling passes in a row after which a handed-off unit stops discovering.
+#[cfg(feature = "rayon")]
+pub(super) const HANDOFF_TRICKLE_PASSES: usize = 2;
+
+/// What missing slots read as in a handed-off unit's passes, moving on after each pass whose
+/// transaction failed: zero, then one, then every byte set (to one), then zero again.
+#[cfg(feature = "rayon")]
+pub(super) fn slot_placeholder(index: usize) -> U256 {
+    match index {
+        0 => U256::zero(),
+        1 => U256::one(),
+        _ => U256::from_big_endian(&[1; 32]),
+    }
+}
 
 /// How often a pass waiting for room under the block's gas cap checks whether it should give
 /// up: neither cancellation nor execution passing its unit wakes it.
@@ -291,12 +331,13 @@ impl<'a> DiscoveryBudget<'a> {
         self.slots_left.load(Ordering::Relaxed) == 0
     }
 
+    /// Whether the block can still admit a discovery candidate.
+    pub(super) fn has_candidates(&self) -> bool {
+        self.candidates_left.load(Ordering::Relaxed) > 0
+    }
+
     /// Admits one more unit as a discovery candidate, or `false` once the block has
     /// [`MAX_DISCOVERY_CANDIDATES`] of them.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "no discovery path claims candidates yet")
-    )]
     pub(super) fn try_claim_candidate(&self) -> bool {
         self.candidates_left
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -317,6 +358,11 @@ impl<'a> DiscoveryBudget<'a> {
             u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
+    }
+
+    /// Counts a unit handed to discovery after a slow walk.
+    pub(super) fn count_handoff(&self) {
+        self.stats.tier2_handoffs.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts a warming unit or I/O job that panicked.

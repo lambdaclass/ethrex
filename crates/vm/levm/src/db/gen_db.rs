@@ -18,6 +18,7 @@ use super::Database;
 use crate::account::AccountStatus;
 use crate::account::LevmAccount;
 use crate::call_frame::CallFrameBackup;
+use crate::errors::DatabaseError;
 use crate::errors::InternalError;
 use crate::errors::VMError;
 use crate::precompiles::PrecompileMoves;
@@ -268,6 +269,10 @@ pub struct GeneralizedDatabase {
     pub tx_reads: Option<TxReads>,
     /// Stops `tx_reads` from recording, for reads that are not the transaction's own.
     pub reads_paused: bool,
+    /// Stops the run at its next state access once this thread's count of storage slots that
+    /// waited on the disk ([`crate::db::slow_slot_reads`]) reaches this value: a warming run that
+    /// walks cold storage one slot at a time is better handed to discovery passes.
+    pub stop_after_slow_reads: Option<u32>,
     /// Optional BAL cursor for lazy per-read prefix materialization.
     /// When set, account loads and storage reads consult the BAL before hitting the store.
     pub lazy_bal: Option<LazyBalCursor>,
@@ -291,6 +296,7 @@ impl GeneralizedDatabase {
             accessed_accounts: None,
             tx_reads: None,
             reads_paused: false,
+            stop_after_slow_reads: None,
             lazy_bal: None,
             precompile_moves: None,
         }
@@ -324,6 +330,7 @@ impl GeneralizedDatabase {
             accessed_accounts: None,
             tx_reads: None,
             reads_paused: false,
+            stop_after_slow_reads: None,
             lazy_bal: None,
             precompile_moves: None,
         }
@@ -386,15 +393,29 @@ impl GeneralizedDatabase {
             accessed_accounts: None,
             tx_reads: None,
             reads_paused: false,
+            stop_after_slow_reads: None,
             lazy_bal: None,
             precompile_moves: None,
         }
+    }
+
+    /// Fails once this thread's storage reads that waited on the disk reach
+    /// `stop_after_slow_reads`, if that is set.
+    #[inline]
+    fn stop_if_slow(&self) -> Result<(), InternalError> {
+        if let Some(limit) = self.stop_after_slow_reads
+            && crate::db::slow_slot_reads() >= limit
+        {
+            return Err(InternalError::Database(DatabaseError::Interrupted));
+        }
+        Ok(())
     }
 
     // ================== Account related functions =====================
     /// Loads account
     /// If it's the first time it's loaded store it in `initial_accounts_state` and also cache it in `current_accounts_state` for making changes to it
     fn load_account(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
+        self.stop_if_slow()?;
         if !self.reads_paused
             && self
                 .tx_reads
@@ -611,6 +632,7 @@ impl GeneralizedDatabase {
     /// and records it in `tx_reads` if that is on.
     #[inline(always)]
     pub fn storage_value(&mut self, address: Address, key: H256) -> Result<U256, InternalError> {
+        self.stop_if_slow()?;
         let value = self.storage_value_unrecorded(address, key)?;
         if !self.reads_paused
             && let Some(reads) = self.tx_reads.as_mut()

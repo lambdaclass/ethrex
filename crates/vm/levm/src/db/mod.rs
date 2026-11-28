@@ -11,6 +11,45 @@ use std::sync::{
 
 pub mod gen_db;
 
+thread_local! {
+    /// Storage slots this thread's timed reads through a [`CachingDatabase`] waited on the disk
+    /// for.
+    static SLOW_SLOT_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether this thread times its storage reads through a [`CachingDatabase`]; see
+    /// [`time_slow_slot_reads`].
+    static TIME_SLOT_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Read time of a storage slot from beneath a [`CachingDatabase`] above which the read is taken
+/// to have gone to the disk rather than to memory.
+const SLOW_SLOT_READ: std::time::Duration = std::time::Duration::from_micros(50);
+
+/// How many storage slots this thread's timed reads through a [`CachingDatabase`] have waited
+/// on the disk for so far. A warming run compares it during a transaction to notice one that
+/// walks cold storage one slot at a time.
+pub fn slow_slot_reads() -> u32 {
+    SLOW_SLOT_READS.with(std::cell::Cell::get)
+}
+
+/// Times this thread's storage reads through a [`CachingDatabase`] until the returned guard is
+/// dropped, counting in [`slow_slot_reads`] those that waited on the disk. Only a warming run
+/// that may hand its unit to discovery holds one, so other reads, execution's among them, take
+/// no clock reading for it. Guards do not nest.
+#[must_use]
+pub fn time_slow_slot_reads() -> SlowSlotReadTiming {
+    TIME_SLOT_READS.with(|timed| timed.set(true));
+    SlowSlotReadTiming(())
+}
+
+/// Stops [`time_slow_slot_reads`] when dropped, a panicking run included.
+pub struct SlowSlotReadTiming(());
+
+impl Drop for SlowSlotReadTiming {
+    fn drop(&mut self) {
+        TIME_SLOT_READS.with(|timed| timed.set(false));
+    }
+}
+
 /// Distinct-cold-key count above which a prefetch routes to the sorted, sharded
 /// batch read instead of per-key parallel point-gets. Shared by the account and
 /// storage prefetch gates here and by the merkle trie-node prefetch gate in
@@ -409,8 +448,17 @@ impl Database for CachingDatabase {
             return Ok(value);
         }
 
-        // Cache miss: query underlying database
+        // Cache miss: query underlying database, timing the read only on a thread that asked
+        // for it (see `time_slow_slot_reads`).
+        let start = TIME_SLOT_READS
+            .with(std::cell::Cell::get)
+            .then(std::time::Instant::now);
         let value = self.inner.get_storage_value(address, key)?;
+        if let Some(start) = start
+            && start.elapsed() > SLOW_SLOT_READ
+        {
+            SLOW_SLOT_READS.with(|reads| reads.set(reads.get().wrapping_add(1)));
+        }
 
         // Populate cache (U256 is Copy, no clone needed)
         self.write_storage()?.insert((address, key), value);
