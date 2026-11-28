@@ -267,7 +267,11 @@ impl RocksDBBackend {
                     cf_opts.set_max_write_buffer_number(6);
                     cf_opts.set_min_write_buffer_number_to_merge(2);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
-                    cf_opts.set_memtable_prefix_bloom_ratio(0.2); // Bloom filter
+                    // Memtable bloom over whole keys (2% of the write buffer): a point lookup
+                    // for a key the memtable does not hold skips its skip-list search. Without
+                    // whole-key filtering or a prefix extractor no memtable bloom is built.
+                    cf_opts.set_memtable_prefix_bloom_ratio(0.02);
+                    cf_opts.set_memtable_whole_key_filtering(true);
 
                     let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
@@ -280,7 +284,11 @@ impl RocksDBBackend {
                     cf_opts.set_max_write_buffer_number(6);
                     cf_opts.set_min_write_buffer_number_to_merge(2);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
-                    cf_opts.set_memtable_prefix_bloom_ratio(0.2); // Bloom filter
+                    // Memtable bloom over whole keys (2% of the write buffer): a point lookup
+                    // for a key the memtable does not hold skips its skip-list search. Without
+                    // whole-key filtering or a prefix extractor no memtable bloom is built.
+                    cf_opts.set_memtable_prefix_bloom_ratio(0.02);
+                    cf_opts.set_memtable_whole_key_filtering(true);
 
                     let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
