@@ -161,6 +161,12 @@ fn record_read_latency(elapsed: std::time::Duration) {
     });
 }
 
+/// The share of recent warming reads that went to the disk, in parts per million.
+#[cfg(feature = "rayon")]
+pub(super) fn disk_read_share_ppm() -> u64 {
+    DISK_READ_SHARE_PPM.load(Ordering::Relaxed)
+}
+
 /// Whether warming reads have lately been going to the disk, which is when discovery passes
 /// pay for rerunning transactions.
 #[cfg(feature = "rayon")]
@@ -200,6 +206,10 @@ struct FetchRound {
     codes_read: AtomicUsize,
     /// Jobs of the round that panicked.
     panics: AtomicUsize,
+    /// Read times the round fed to [`record_read_latency`], and how many of them went to the
+    /// disk.
+    read_samples: AtomicUsize,
+    slow_read_samples: AtomicUsize,
     fetched: Mutex<FetchedState>,
 }
 
@@ -209,6 +219,8 @@ pub(super) struct FetchCounts {
     pub(super) accounts: usize,
     pub(super) codes: usize,
     pub(super) panics: usize,
+    pub(super) read_samples: usize,
+    pub(super) slow_read_samples: usize,
 }
 
 #[cfg(feature = "rayon")]
@@ -226,7 +238,7 @@ impl FetchRound {
                 .map(|state| vec![state]),
             _ => batch_read(|| self.reader.get_account_states_batch(addresses)),
         };
-        record_reads(start.elapsed(), addresses.len());
+        self.record_reads(start.elapsed(), addresses.len());
         let Ok(states) = states else { return };
         // A transaction reads an account's code right after the account when it calls it;
         // reading both here saves a pass per call level.
@@ -252,7 +264,7 @@ impl FetchRound {
                 .map(|value| vec![value]),
             _ => batch_read(|| self.reader.get_storage_values_batch(keys)),
         };
-        record_reads(start.elapsed(), keys.len());
+        self.record_reads(start.elapsed(), keys.len());
         let Ok(values) = values else { return };
         self.keep(|fetched| fetched.storage.extend(keys.iter().copied().zip(values)));
     }
@@ -269,7 +281,7 @@ impl FetchRound {
                 .map(|code| vec![Some(code)]),
             _ => batch_read(|| self.reader.get_account_codes_batch(code_hashes)),
         };
-        record_reads(start.elapsed(), code_hashes.len());
+        self.record_reads(start.elapsed(), code_hashes.len());
         let Ok(codes) = codes else { return };
         let codes: Vec<(H256, Code)> = code_hashes
             .iter()
@@ -298,6 +310,20 @@ impl FetchRound {
                 .insert(code_hash)
     }
 
+    /// Feeds [`record_read_latency`] one sample per key, each with the whole read's time. Keys
+    /// of one account share the store's data blocks, so a cold batch can take less than the
+    /// disk threshold per key while every key still came from the disk; a batch read from
+    /// memory stays well under the threshold as a whole.
+    fn record_reads(&self, elapsed: Duration, keys: usize) {
+        for _ in 0..keys {
+            record_read_latency(elapsed);
+        }
+        self.read_samples.fetch_add(keys, Ordering::Relaxed);
+        if elapsed.as_nanos() > DISK_READ_NANOS {
+            self.slow_read_samples.fetch_add(keys, Ordering::Relaxed);
+        }
+    }
+
     fn keep(&self, add: impl FnOnce(&mut FetchedState)) {
         let mut fetched = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
         add(&mut fetched);
@@ -310,17 +336,6 @@ impl FetchRound {
 #[cfg(feature = "rayon")]
 fn batch_read<T: Send>(read: impl FnOnce() -> T + Send) -> T {
     super::bal_warm_pool().install(read)
-}
-
-/// Feeds [`record_read_latency`] one sample per key, each with the whole read's time. Keys of
-/// one account share the store's data blocks, so a cold batch can take less than the disk
-/// threshold per key while every key still came from the disk; a batch read from memory
-/// stays well under the threshold as a whole.
-#[cfg(feature = "rayon")]
-fn record_reads(elapsed: Duration, keys: usize) {
-    for _ in 0..keys {
-        record_read_latency(elapsed);
-    }
 }
 
 /// Queues the reads of `keys`: one job per key below [`DISCOVERY_POINT_READS_BELOW`] keys,
@@ -420,6 +435,8 @@ pub(super) fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) -> Fet
         code_bytes: AtomicU64::new(0),
         codes_read: AtomicUsize::new(0),
         panics: AtomicUsize::new(0),
+        read_samples: AtomicUsize::new(0),
+        slow_read_samples: AtomicUsize::new(0),
         fetched: Mutex::new(FetchedState::default()),
     });
     let accounts_fetched = accounts.len();
@@ -435,6 +452,8 @@ pub(super) fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) -> Fet
         accounts: accounts_fetched,
         codes: round.codes_read.load(Ordering::Relaxed),
         panics: round.panics.load(Ordering::Relaxed),
+        read_samples: round.read_samples.load(Ordering::Relaxed),
+        slow_read_samples: round.slow_read_samples.load(Ordering::Relaxed),
     }
 }
 
@@ -606,8 +625,11 @@ mod fetch_round_tests {
         misses.codes.insert(code_hash(7));
         misses.code_lengths.insert(code_hash(8));
 
-        fetch_misses(&store, misses);
+        let fetched = fetch_misses(&store, misses);
 
+        // One read-time sample per key read: 100 slots, 2 accounts and 4 codes.
+        assert_eq!(fetched.read_samples, 106);
+        assert!(fetched.slow_read_samples <= fetched.read_samples);
         assert_eq!(counting.inserts.load(Ordering::Relaxed), 1);
         assert_eq!(counting.reads.load(Ordering::Relaxed), 0);
         for n in 0..100 {

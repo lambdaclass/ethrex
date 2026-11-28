@@ -187,6 +187,7 @@ impl LEVM {
         // The budget of a block whose results nobody takes, and so nobody reports.
         let unreported = DiscoveryBudget::new(block.header.gas_limit);
         let budget = results.map_or(&unreported, WarmedTxs::budget);
+        budget.stats.store_cold.store(cold, Ordering::Relaxed);
         let (fetched, warmed) = rayon::join(
             || fetch_misses(&store, recipients),
             || {
@@ -205,7 +206,7 @@ impl LEVM {
                 )
             },
         );
-        budget.count_panics(fetched.panics);
+        budget.count_read_samples(&fetched);
         warmed
     }
 

@@ -459,11 +459,21 @@ impl DiscoveryBudget {
         };
         add(&self.stats.discovered_accounts, fetched.accounts);
         add(&self.stats.discovered_codes, fetched.codes);
-        add(&self.stats.warm_panics, fetched.panics);
+        self.count_read_samples(fetched);
         self.stats.discovery_io_nanos.fetch_add(
             u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
+    }
+
+    /// Counts the read times a fetch fed to the cold-store gauge, and its panicked jobs.
+    pub(super) fn count_read_samples(&self, fetched: &FetchCounts) {
+        let add = |counter: &AtomicU64, n: usize| {
+            counter.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        };
+        add(&self.stats.read_samples, fetched.read_samples);
+        add(&self.stats.slow_read_samples, fetched.slow_read_samples);
+        add(&self.stats.warm_panics, fetched.panics);
     }
 
     /// Counts a unit handed to discovery after a slow walk.

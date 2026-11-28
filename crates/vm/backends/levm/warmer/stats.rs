@@ -29,6 +29,13 @@ pub struct WarmerStats {
     /// Warming units and I/O jobs that panicked. Their keys stay cold and execution reads them
     /// itself.
     pub(super) warm_panics: AtomicU64,
+    /// Whether warming took the store for cold when the block's warming started, which turns
+    /// discovery on for every unit.
+    pub(super) store_cold: AtomicBool,
+    /// Read times the block's warming fetches fed to the cold-store gauge, and how many of them
+    /// were long enough to count as disk reads.
+    pub(super) read_samples: AtomicU64,
+    pub(super) slow_read_samples: AtomicU64,
     /// Units that started discovering up front for a heavy contract call.
     pub(super) tier1_candidates: AtomicU64,
     /// Units handed to discovery after their direct run waited on the disk for too many slots.
@@ -71,6 +78,18 @@ impl WarmerStats {
     }
 }
 
+/// The share of recent warming reads that went to the disk, in parts per million, as the
+/// line is written at the end of the block.
+#[cfg(feature = "rayon")]
+fn disk_read_share_ppm() -> u64 {
+    super::io::disk_read_share_ppm()
+}
+
+#[cfg(not(feature = "rayon"))]
+fn disk_read_share_ppm() -> u64 {
+    0
+}
+
 /// Space-separated `key=value` pairs.
 impl fmt::Display for WarmerStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -83,7 +102,8 @@ impl fmt::Display for WarmerStats {
              discovered_codes={} discovery_io_ms={io_ms:.2} slots_budget_exhausted={} \
              gas_cap_waits={} warm_panics={} tier1_candidates={} tier2_handoffs={} \
              tier3_inflight_started={} late_misses_after_tier3={} reused={} rejected={} \
-             missing={} reused_gas={} rejected_gas={} missing_gas={}",
+             missing={} reused_gas={} rejected_gas={} missing_gas={} \
+             disk_read_share_ppm={} store_cold={} read_samples={} slow_read_samples={}",
             load(&self.discovery_units),
             load(&self.discovery_rounds),
             load(&self.discovered_slots),
@@ -102,6 +122,10 @@ impl fmt::Display for WarmerStats {
             load(&self.reused_gas),
             load(&self.rejected_gas),
             load(&self.missing_gas),
+            disk_read_share_ppm(),
+            u8::from(self.store_cold.load(Ordering::Relaxed)),
+            load(&self.read_samples),
+            load(&self.slow_read_samples),
         )
     }
 }
