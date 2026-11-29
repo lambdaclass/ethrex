@@ -618,6 +618,7 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                     &cache,
                     &mut walked_accounts,
                     &mut walked_slots,
+                    pool,
                     &should_stop,
                 );
             }
@@ -658,13 +659,22 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     );
 }
 
+/// Storage slots per parallel merkle-warming task. Small enough that a single
+/// hot contract's slots spread across every prewarm thread, large enough to
+/// amortize opening its storage trie once per task.
+#[cfg(feature = "rayon")]
+const MERKLE_SLOT_CHUNK_SIZE: usize = 16;
+
 /// Walks the account- and storage-trie paths of every key the warming pass
 /// has touched so far, via `get_proof` (which reads each interior node on the
 /// path). Ordinary reads skip interior trie nodes once flat-key-value is
 /// active, so without this the merkleizer finds them cold at block time; the
 /// proof walks pull them into the RocksDB block cache during the idle window.
-/// Proof outputs are discarded — the reads are the product. Returns the
-/// number of newly walked paths.
+/// The walks run in parallel on `pool`, account paths first, then storage
+/// paths in chunks of [`MERKLE_SLOT_CHUNK_SIZE`] slots, and `should_stop` is
+/// checked before every proof, so a cancelled pass releases the disk within one
+/// proof per thread. Proof outputs are discarded — the reads are the product.
+/// Returns the number of newly walked paths.
 #[cfg(feature = "rayon")]
 fn warm_merkle_paths(
     blockchain: &Blockchain,
@@ -672,11 +682,14 @@ fn warm_merkle_paths(
     cache: &ethrex_vm::backends::CachingDatabase,
     walked_accounts: &mut SeededHashMap<Address, (H256, H256)>,
     walked_slots: &mut SeededHashSet<(Address, H256)>,
+    pool: &rayon::ThreadPool,
     should_stop: &(dyn Fn() -> bool + Sync),
 ) -> u64 {
     use ethrex_common::constants::EMPTY_TRIE_HASH;
     use ethrex_common::utils::keccak;
     use ethrex_storage::hash_key;
+    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+    use std::sync::atomic::AtomicU64;
     use tracing::debug;
 
     // Once the pass is told to stop, the block's execution owns this cache and may have
@@ -692,61 +705,84 @@ fn warm_merkle_paths(
         .touched_keys_where(&|addr| !walked_accounts.contains_key(addr), &|slot_key| {
             !walked_slots.contains(slot_key)
         });
-    let mut walked: u64 = 0;
 
-    let state_trie = match blockchain.storage.open_state_trie(parent.state_root) {
-        Ok(trie) => trie,
-        Err(e) => {
-            debug!("Merkle warm skipped: state trie unavailable: {e}");
-            return 0;
-        }
-    };
-
-    for (addr, storage_root) in touched.accounts {
-        let hashed = keccak(addr.to_fixed_bytes());
-        walked_accounts.insert(addr, (hashed, storage_root));
-        if should_stop() {
-            return walked;
-        }
-        let _ = state_trie.get_proof(hashed.as_bytes());
-        walked += 1;
-    }
-
-    // Group new slots per account so each storage trie is opened once.
+    // Record the delta before walking it, as later passes only look for keys
+    // not walked yet; a walk cut short by a stop is not retried, the slot is over.
+    let new_accounts: Vec<H256> = touched
+        .accounts
+        .into_iter()
+        .map(|(addr, storage_root)| {
+            let hashed = keccak(addr.to_fixed_bytes());
+            walked_accounts.insert(addr, (hashed, storage_root));
+            hashed
+        })
+        .collect();
+    // Group new slots per account, then split each account's slots into chunks
+    // that each open the storage trie once.
     let mut by_account: SeededHashMap<Address, Vec<H256>> = Default::default();
     for (addr, key) in touched.slots {
         if walked_slots.insert((addr, key)) {
             by_account.entry(addr).or_default().push(key);
         }
     }
-    for (addr, keys) in by_account {
-        if should_stop() {
-            return walked;
-        }
+    let mut slot_chunks: Vec<(H256, H256, &[H256])> = Vec::new();
+    for (addr, keys) in &by_account {
         // Entries persist across the slot's passes, so slots of accounts
         // walked in earlier deltas still resolve.
-        let Some((hashed, storage_root)) = walked_accounts.get(&addr).copied() else {
+        let Some(&(hashed, storage_root)) = walked_accounts.get(addr) else {
             continue;
         };
         if storage_root == *EMPTY_TRIE_HASH {
             continue;
         }
-        let Ok(storage_trie) =
-            blockchain
-                .storage
-                .open_storage_trie(hashed, parent.state_root, storage_root)
-        else {
-            continue;
-        };
-        for key in keys {
-            if should_stop() {
-                return walked;
-            }
-            let _ = storage_trie.get_proof(&hash_key(&key));
-            walked += 1;
+        for chunk in keys.chunks(MERKLE_SLOT_CHUNK_SIZE) {
+            slot_chunks.push((hashed, storage_root, chunk));
         }
     }
-    walked
+
+    let storage = &blockchain.storage;
+    let state_root = parent.state_root;
+    let walked = AtomicU64::new(0);
+    pool.install(|| {
+        // Each rayon job opens its own state trie handle once and reuses it.
+        new_accounts.par_iter().for_each_init(
+            || {
+                storage
+                    .open_state_trie(state_root)
+                    .inspect_err(|e| debug!("Merkle warm skipped: state trie unavailable: {e}"))
+                    .ok()
+            },
+            |state_trie, hashed| {
+                let Some(state_trie) = state_trie else {
+                    return;
+                };
+                if should_stop() {
+                    return;
+                }
+                let _ = state_trie.get_proof(hashed.as_bytes());
+                walked.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        slot_chunks
+            .par_iter()
+            .for_each(|&(hashed, storage_root, keys)| {
+                if should_stop() {
+                    return;
+                }
+                let Ok(storage_trie) = storage.open_storage_trie(hashed, state_root, storage_root)
+                else {
+                    return;
+                };
+                for key in keys {
+                    if should_stop() {
+                        return;
+                    }
+                    let _ = storage_trie.get_proof(&hash_key(key));
+                    walked.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+    });
+    walked.into_inner()
 }
 
 #[cfg(test)]
@@ -1166,6 +1202,97 @@ mod tests {
             .expect("not stopped");
         assert_eq!(db.reads(), 3);
         assert_eq!(filtered.len(), 3);
+    }
+
+    /// Walks each touched key's trie path once per slot, splitting a contract's
+    /// slots across chunks, and counts exactly the paths it walked.
+    #[cfg(feature = "rayon")]
+    #[tokio::test]
+    async fn warm_merkle_paths_walks_each_new_key_once() {
+        use crate::vm::StoreVmDatabase;
+        use ethrex_common::types::{Genesis, GenesisAccount};
+        use ethrex_storage::{EngineType, Store};
+        use ethrex_vm::backends::{CachingDatabase, LevmDatabase};
+
+        let genesis_path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let mut genesis = Genesis::try_from(genesis_path).expect("load genesis");
+        // More slots than two chunks, so one account's walk spans several tasks.
+        let slot_count = 2 * MERKLE_SLOT_CHUNK_SIZE as u64 + 3;
+        let contract = Address::repeat_byte(0xc0);
+        genesis.alloc.insert(
+            contract,
+            GenesisAccount {
+                code: Default::default(),
+                storage: (1..=slot_count)
+                    .map(|slot| (U256::from(slot), U256::from(slot)))
+                    .collect(),
+                balance: U256::zero(),
+                nonce: 1,
+            },
+        );
+        let eoa = Address::repeat_byte(0xe0);
+        genesis.alloc.insert(
+            eoa,
+            GenesisAccount {
+                code: Default::default(),
+                storage: Default::default(),
+                balance: U256::one(),
+                nonce: 0,
+            },
+        );
+        let mut store = Store::new("prewarm-merkle", EngineType::InMemory).expect("store");
+        store.add_initial_state(genesis).await.expect("genesis");
+        let parent = store
+            .get_block_header(0)
+            .expect("header read")
+            .expect("genesis header");
+        let blockchain = Blockchain::for_test_harness(store.clone());
+        let vm_db = StoreVmDatabase::new(store, parent.clone()).expect("vm db");
+        let inner: Arc<dyn LevmDatabase> = Arc::new(Box::new(vm_db) as ethrex_vm::DynVmDatabase);
+        let cache = CachingDatabase::new(inner, false);
+        let touch_slots = |slots: std::ops::RangeInclusive<u64>| {
+            for slot in slots {
+                cache
+                    .get_storage_value(contract, H256::from_low_u64_be(slot))
+                    .expect("slot read");
+            }
+        };
+        let pool = test_pool();
+        let mut walked_accounts = SeededHashMap::default();
+        let mut walked_slots = SeededHashSet::default();
+        let mut walk = |stop: bool| {
+            warm_merkle_paths(
+                &blockchain,
+                &parent,
+                &cache,
+                &mut walked_accounts,
+                &mut walked_slots,
+                &pool,
+                &move || stop,
+            )
+        };
+
+        // First pass: both accounts plus 20 slots (two chunks).
+        cache.get_account_state(contract).expect("account read");
+        cache.get_account_state(eoa).expect("account read");
+        touch_slots(1..=20);
+        assert_eq!(walk(false), 2 + 20);
+
+        // A later pass walks only the new slots; their account was walked before.
+        touch_slots(1..=slot_count);
+        assert_eq!(walk(false), slot_count - 20);
+
+        // Nothing new: nothing walked.
+        assert_eq!(walk(false), 0);
+
+        // A stopped pass walks nothing, and records nothing for later passes.
+        let late = Address::repeat_byte(0x1a);
+        cache.get_account_state(late).expect("account read");
+        assert_eq!(walk(true), 0);
+        assert_eq!(walk(false), 1);
     }
 
     #[cfg(feature = "rayon")]
