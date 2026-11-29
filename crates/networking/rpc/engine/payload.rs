@@ -50,6 +50,9 @@ impl RpcHandler for NewPayloadV1Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        // First, before any decoding: speculative warming must not compete with the
+        // block that just arrived.
+        context.block_worker_channel.cancel_prewarm();
         validate_execution_payload_v1(&self.payload)?;
         let block = match get_block_from_payload(&self.payload, None, None, None) {
             Ok(block) => block,
@@ -77,6 +80,9 @@ impl RpcHandler for NewPayloadV2Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        // First, before any decoding: speculative warming must not compete with the
+        // block that just arrived.
+        context.block_worker_channel.cancel_prewarm();
         let chain_config = &context.storage.get_chain_config();
         if chain_config.is_shanghai_activated(self.payload.timestamp) {
             validate_execution_payload_v2(&self.payload)?;
@@ -136,6 +142,9 @@ impl RpcHandler for NewPayloadV3Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        // First, before any decoding: speculative warming must not compete with the
+        // block that just arrived.
+        context.block_worker_channel.cancel_prewarm();
         let block = match get_block_from_payload(
             &self.payload,
             Some(self.parent_beacon_block_root),
@@ -220,6 +229,9 @@ impl NewPayloadV4Request {
         context: RpcApiContext,
         make_witness: bool,
     ) -> Result<Value, RpcErr> {
+        // First, before any decoding: speculative warming must not compete with the
+        // block that just arrived.
+        context.block_worker_channel.cancel_prewarm();
         // EIP-7928 / Amsterdam: V4 payloads MUST NOT include the BAL field — that
         // field belongs to V5. Per engine-API spec, structurally-invalid payloads
         // return JSON-RPC -32602 (Invalid params), not PayloadStatus.INVALID.
@@ -462,6 +474,9 @@ impl NewPayloadV5Request {
         context: RpcApiContext,
         make_witness: bool,
     ) -> Result<Value, RpcErr> {
+        // First, before any decoding: speculative warming must not compete with the
+        // block that just arrived.
+        context.block_worker_channel.cancel_prewarm();
         // Must precede every other check: a present-but-undecodable BAL answers
         // `{status: INVALID, latestValidHash: null}` (engine spec, amsterdam.md
         // newPayloadV5 spec 3). The field was dropped from `self.payload` at parse
@@ -2164,6 +2179,114 @@ mod tests {
         let storage = Store::new("test-payload-bodies", EngineType::InMemory)
             .expect("Failed to create test store");
         default_context_with_storage(storage).await
+    }
+
+    /// Installs a fresh, observable prewarm canceller in `ctx`.
+    fn fresh_prewarm_canceller(
+        ctx: &mut TestContext,
+    ) -> ethrex_blockchain::prewarm::PrewarmCanceller {
+        let canceller = ethrex_blockchain::prewarm::PrewarmCanceller::default();
+        ctx.block_worker_channel
+            .set_prewarm_canceller(canceller.clone());
+        canceller
+    }
+
+    /// Every `engine_newPayload` entry point stops the mempool prewarmer's pass
+    /// before it decodes the payload. Each payload carries a transaction that does
+    /// not decode, so no block reaches the executor (which cancels again before
+    /// each import): the fired flag can only come from the cancel on arrival.
+    #[tokio::test]
+    async fn new_payload_cancels_prewarm_before_decoding() {
+        use crate::types::payload::EncodedTransaction;
+
+        let v5 = ExecutionPayload {
+            transactions: vec![EncodedTransaction(Bytes::from_static(&[0xff]))],
+            ..v5_payload()
+        };
+        let v4 = ExecutionPayload {
+            slot_number: None,
+            block_access_list: None,
+            ..v5.clone()
+        };
+        let v1 = ExecutionPayload {
+            withdrawals: None,
+            blob_gas_used: None,
+            excess_blob_gas: None,
+            ..v4.clone()
+        };
+        let v4_request = || NewPayloadV4Request {
+            payload: v4.clone(),
+            expected_blob_versioned_hashes: vec![],
+            parent_beacon_block_root: H256::zero(),
+            execution_requests: vec![],
+        };
+        let v5_request = || NewPayloadV5Request {
+            payload: v5.clone(),
+            expected_blob_versioned_hashes: vec![],
+            parent_beacon_block_root: H256::zero(),
+            execution_requests: vec![],
+            raw_bal_hash: None,
+            undecodable_bal: false,
+        };
+
+        let mut ctx = test_context().await;
+        let mut outcomes = Vec::new();
+
+        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let result = NewPayloadV1Request {
+            payload: v1.clone(),
+        }
+        .handle(ctx.clone())
+        .await;
+        outcomes.push(("V1", canceller, result));
+
+        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let result = NewPayloadV2Request {
+            payload: v1.clone(),
+        }
+        .handle(ctx.clone())
+        .await;
+        outcomes.push(("V2", canceller, result));
+
+        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let result = NewPayloadV3Request {
+            payload: v4.clone(),
+            expected_blob_versioned_hashes: vec![],
+            parent_beacon_block_root: H256::zero(),
+        }
+        .handle(ctx.clone())
+        .await;
+        outcomes.push(("V3", canceller, result));
+
+        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let result = v4_request().handle(ctx.clone()).await;
+        outcomes.push(("V4", canceller, result));
+
+        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let result = NewPayloadWithWitnessV4Request(v4_request())
+            .handle(ctx.clone())
+            .await;
+        outcomes.push(("WithWitnessV4", canceller, result));
+
+        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let result = v5_request().handle(ctx.clone()).await;
+        outcomes.push(("V5", canceller, result));
+
+        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let result = NewPayloadWithWitnessV5Request(v5_request())
+            .handle(ctx.clone())
+            .await;
+        outcomes.push(("WithWitnessV5", canceller, result));
+
+        for (variant, canceller, result) in outcomes {
+            assert!(
+                canceller.is_cancelled(),
+                "engine_newPayload{variant} did not cancel the prewarmer: {result:?}"
+            );
+            if let Ok(status) = &result {
+                assert_eq!(status["status"], "INVALID", "{variant}: {status:?}");
+            }
+        }
     }
 
     #[tokio::test]

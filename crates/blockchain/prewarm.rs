@@ -179,10 +179,45 @@ struct PrewarmRequest {
 
 pub struct PrewarmHandle {
     sender: mpsc::Sender<PrewarmRequest>,
-    /// Cancel flag of the most recently triggered pass. `trigger` replaces
-    /// it, `cancel_current` fires it. Both are called only from the single
-    /// block-executor thread, so replace/fire cannot race.
-    current_cancel: Mutex<Arc<AtomicBool>>,
+    /// Cancel flag of the most recently triggered pass, shared with every
+    /// [`PrewarmCanceller`]. `trigger` (block-executor thread) replaces it and
+    /// `cancel_current` (block executor or engine API threads) fires it, both
+    /// under the lock, so a cancel fires whichever flag is current at that
+    /// moment. A cancel that lands just before a `trigger` fires the previous
+    /// pass's flag and leaves the new pass running; the block executor cancels
+    /// again before each import to close that window.
+    current_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+}
+
+/// Cancels the prewarmer's current pass from outside the block executor: the
+/// engine API fires it as soon as a payload arrives, so warming stops competing
+/// for cores and disk while the payload is decoded, validated and queued.
+/// Holds only the shared cancel flag, never the request channel, so dropping
+/// the [`PrewarmHandle`] still closes the channel and ends the worker while
+/// cancellers live on. A default canceller is attached to no prewarmer.
+#[derive(Clone, Default)]
+pub struct PrewarmCanceller {
+    current_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+}
+
+impl PrewarmCanceller {
+    /// Fires the cancel flag of the most recently triggered pass.
+    pub fn cancel_current(&self) {
+        fire_current_cancel(&self.current_cancel);
+    }
+
+    /// Whether the most recently triggered pass has been told to stop.
+    pub fn is_cancelled(&self) -> bool {
+        self.current_cancel
+            .lock()
+            .is_ok_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+fn fire_current_cancel(current_cancel: &Mutex<Arc<AtomicBool>>) {
+    if let Ok(flag) = current_cancel.lock() {
+        flag.store(true, Ordering::Release);
+    }
 }
 
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
@@ -198,8 +233,14 @@ impl PrewarmHandle {
     /// the block executor before each import so in-flight warming stops
     /// competing with execution.
     pub fn cancel_current(&self) {
-        if let Ok(flag) = self.current_cancel.lock() {
-            flag.store(true, Ordering::Relaxed);
+        fire_current_cancel(&self.current_cancel);
+    }
+
+    /// A canceller for this prewarmer's passes, for callers outside the
+    /// block executor (see [`PrewarmCanceller`]).
+    pub fn canceller(&self) -> PrewarmCanceller {
+        PrewarmCanceller {
+            current_cancel: self.current_cancel.clone(),
         }
     }
 
@@ -275,7 +316,7 @@ impl MempoolPrewarmer {
                 .ok()?;
             Some(PrewarmHandle {
                 sender,
-                current_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+                current_cancel: Default::default(),
             })
         }
     }
@@ -293,7 +334,7 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     use ethrex_vm::backends::levm::LEVM;
     use tracing::debug;
 
-    if req.cancel.load(Ordering::Relaxed) || unix_now() >= req.deadline_unix {
+    if req.cancel.load(Ordering::Acquire) || unix_now() >= req.deadline_unix {
         debug!(
             "Prewarm pass for child of block {} skipped: stale at start",
             req.parent_header.number
@@ -389,7 +430,7 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     let code_budget = blockchain.storage.code_cache_budget_bytes();
     let budget_cache = cache.clone();
     let should_stop = move || {
-        cancel.load(Ordering::Relaxed)
+        cancel.load(Ordering::Acquire)
             || unix_now() >= deadline
             || budget_cache.code_bytes() >= code_budget
     };
@@ -477,7 +518,7 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
         return;
     }
 
-    let stop_reason = if req.cancel.load(Ordering::Relaxed) {
+    let stop_reason = if req.cancel.load(Ordering::Acquire) {
         "cancelled"
     } else if unix_now() >= deadline {
         "deadline"
@@ -669,6 +710,50 @@ mod tests {
             next_slot_deadline_unix(1_700_000_000),
             1_700_000_000 + SLOT_DURATION_SECS + PREWARM_EXTEND_PAST_SLOT_SECS
         );
+    }
+
+    #[test]
+    fn canceller_fires_the_current_pass_across_triggers() {
+        let (sender, receiver) = mpsc::channel();
+        let handle = PrewarmHandle {
+            sender,
+            current_cancel: Default::default(),
+        };
+        let canceller = handle.canceller();
+
+        handle.trigger(BlockHeader::default());
+        let first = receiver.recv().expect("first pass queued");
+        assert!(!first.cancel.load(Ordering::Acquire));
+        canceller.cancel_current();
+        assert!(first.cancel.load(Ordering::Acquire));
+        assert!(canceller.is_cancelled());
+
+        // The next trigger installs a fresh flag, and the canceller fires that one.
+        handle.trigger(BlockHeader::default());
+        let second = receiver.recv().expect("second pass queued");
+        assert!(!second.cancel.load(Ordering::Acquire));
+        assert!(!canceller.is_cancelled());
+        // Clones share the flag slot: one fires, the other observes it.
+        let engine_api_canceller = canceller.clone();
+        engine_api_canceller.cancel_current();
+        assert!(second.cancel.load(Ordering::Acquire));
+        assert!(canceller.is_cancelled());
+    }
+
+    #[test]
+    fn dropping_handle_closes_channel_while_a_canceller_lives() {
+        let (sender, receiver) = mpsc::channel::<PrewarmRequest>();
+        let handle = PrewarmHandle {
+            sender,
+            current_cancel: Default::default(),
+        };
+        let canceller = handle.canceller();
+        drop(handle);
+        // The worker loop ends on this error, so the worker exits even though
+        // the engine API still holds a canceller.
+        assert!(receiver.recv().is_err());
+        canceller.cancel_current();
+        assert!(canceller.is_cancelled());
     }
 
     #[test]

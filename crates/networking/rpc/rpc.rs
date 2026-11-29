@@ -80,6 +80,7 @@ use axum::{Json, Router, http::StatusCode, routing::post};
 use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::error::ChainError;
+use ethrex_blockchain::prewarm::{PrewarmCanceller, PrewarmHandle};
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::{Block, BlockHeader};
@@ -251,6 +252,8 @@ type BlockWorkerMessage = (
 pub struct BlockWorkerChannel {
     sender: UnboundedSender<BlockWorkerMessage>,
     in_flight: Arc<InFlightPayloads>,
+    /// Stops the mempool prewarmer's current pass. `None` when no prewarmer runs.
+    prewarm_canceller: Option<PrewarmCanceller>,
 }
 
 impl BlockWorkerChannel {
@@ -261,6 +264,20 @@ impl BlockWorkerChannel {
 
     pub(crate) fn in_flight(&self) -> &Arc<InFlightPayloads> {
         &self.in_flight
+    }
+
+    /// Stops the mempool prewarmer's in-flight pass, if any. The engine API calls it
+    /// as soon as a payload arrives, so warming gives up the cores and disk before
+    /// the payload is decoded, validated and queued for execution.
+    pub(crate) fn cancel_prewarm(&self) {
+        if let Some(canceller) = &self.prewarm_canceller {
+            canceller.cancel_current();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prewarm_canceller(&mut self, canceller: PrewarmCanceller) {
+        self.prewarm_canceller = Some(canceller);
     }
 }
 
@@ -538,9 +555,11 @@ pub const FILTER_DURATION: Duration = {
 /// block execution.
 ///
 /// Also spawns the mempool prewarmer when enabled (see
-/// `ethrex_blockchain::prewarm`): the executor cancels any in-flight warming
-/// pass before each import and triggers a new one after each cleanly
-/// imported block, when synced and idle.
+/// `ethrex_blockchain::prewarm`): the `engine_newPayload` handlers cancel any
+/// in-flight warming pass as soon as a payload arrives (through
+/// [`BlockWorkerChannel::cancel_prewarm`]), the executor cancels it again before
+/// each import, and it triggers a new pass after each cleanly imported block,
+/// when synced and idle.
 ///
 /// # Returns
 ///
@@ -561,6 +580,9 @@ pub fn start_block_executor(
 ) -> (BlockWorkerChannel, std::thread::JoinHandle<()>) {
     let (block_worker_channel, mut block_receiver) = unbounded_channel::<BlockWorkerMessage>();
     let prewarmer = ethrex_blockchain::prewarm::MempoolPrewarmer::spawn(blockchain.clone());
+    // The canceller holds only the cancel flag, so the executor thread stays the sole
+    // owner of the prewarmer's channel: the worker still exits once the executor ends.
+    let prewarm_canceller = prewarmer.as_ref().map(PrewarmHandle::canceller);
     let executor = std::thread::Builder::new()
         .name("block_executor".to_string())
         .spawn(move || {
@@ -568,7 +590,9 @@ pub fn start_block_executor(
                 block_receiver.blocking_recv()
             {
                 // Kill any in-flight warming before touching the executor's
-                // resources.
+                // resources. The engine API already cancelled when the payload
+                // arrived; this also stops a pass triggered after that cancel,
+                // by the previous block's import finishing in between.
                 if let Some(handle) = &prewarmer {
                     handle.cancel_current();
                 }
@@ -600,6 +624,7 @@ pub fn start_block_executor(
     let block_worker_channel = BlockWorkerChannel {
         sender: block_worker_channel,
         in_flight: Arc::default(),
+        prewarm_canceller,
     };
     (block_worker_channel, executor)
 }
