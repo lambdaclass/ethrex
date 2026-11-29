@@ -2230,52 +2230,58 @@ mod tests {
         };
 
         let mut ctx = test_context().await;
+        // Each handler future is boxed, like the dispatcher's newPayload arms: they are
+        // large enough to overflow the test thread's stack in unoptimized builds.
         let mut outcomes = Vec::new();
 
         let canceller = fresh_prewarm_canceller(&mut ctx);
-        let result = NewPayloadV1Request {
-            payload: v1.clone(),
-        }
-        .handle(ctx.clone())
+        let result = Box::pin(
+            NewPayloadV1Request {
+                payload: v1.clone(),
+            }
+            .handle(ctx.clone()),
+        )
         .await;
         outcomes.push(("V1", canceller, result));
 
         let canceller = fresh_prewarm_canceller(&mut ctx);
-        let result = NewPayloadV2Request {
-            payload: v1.clone(),
-        }
-        .handle(ctx.clone())
+        let result = Box::pin(
+            NewPayloadV2Request {
+                payload: v1.clone(),
+            }
+            .handle(ctx.clone()),
+        )
         .await;
         outcomes.push(("V2", canceller, result));
 
         let canceller = fresh_prewarm_canceller(&mut ctx);
-        let result = NewPayloadV3Request {
-            payload: v4.clone(),
-            expected_blob_versioned_hashes: vec![],
-            parent_beacon_block_root: H256::zero(),
-        }
-        .handle(ctx.clone())
+        let result = Box::pin(
+            NewPayloadV3Request {
+                payload: v4.clone(),
+                expected_blob_versioned_hashes: vec![],
+                parent_beacon_block_root: H256::zero(),
+            }
+            .handle(ctx.clone()),
+        )
         .await;
         outcomes.push(("V3", canceller, result));
 
         let canceller = fresh_prewarm_canceller(&mut ctx);
-        let result = v4_request().handle(ctx.clone()).await;
+        let result = Box::pin(v4_request().handle(ctx.clone())).await;
         outcomes.push(("V4", canceller, result));
 
         let canceller = fresh_prewarm_canceller(&mut ctx);
-        let result = NewPayloadWithWitnessV4Request(v4_request())
-            .handle(ctx.clone())
-            .await;
+        let result =
+            Box::pin(NewPayloadWithWitnessV4Request(v4_request()).handle(ctx.clone())).await;
         outcomes.push(("WithWitnessV4", canceller, result));
 
         let canceller = fresh_prewarm_canceller(&mut ctx);
-        let result = v5_request().handle(ctx.clone()).await;
+        let result = Box::pin(v5_request().handle(ctx.clone())).await;
         outcomes.push(("V5", canceller, result));
 
         let canceller = fresh_prewarm_canceller(&mut ctx);
-        let result = NewPayloadWithWitnessV5Request(v5_request())
-            .handle(ctx.clone())
-            .await;
+        let result =
+            Box::pin(NewPayloadWithWitnessV5Request(v5_request()).handle(ctx.clone())).await;
         outcomes.push(("WithWitnessV5", canceller, result));
 
         for (variant, canceller, result) in outcomes {
