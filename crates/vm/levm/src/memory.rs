@@ -197,6 +197,19 @@ impl Memory {
         self.len
     }
 
+    /// Where the 32-byte word at `offset` lives, when it lies inside the current memory, so
+    /// reading or writing it needs no expansion. The pointer is valid until the memory
+    /// buffer is next resized.
+    #[inline(always)]
+    pub(crate) fn word_ptr(&self, offset: usize) -> Option<*mut u8> {
+        if offset.checked_add(WORD_SIZE_IN_BYTES_USIZE)? > self.len {
+            return None;
+        }
+        // The buffer holds at least `current_base + len` bytes (see `resize`).
+        let start = self.current_base.checked_add(offset)?;
+        Some(self.buf_mut().as_mut_ptr().wrapping_add(start))
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0

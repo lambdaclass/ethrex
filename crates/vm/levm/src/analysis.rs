@@ -3,7 +3,8 @@
 //!
 //! [`analyze`] walks a bytecode once and splits it into blocks. A block is a run of
 //! [`OpKind::Inline`] opcodes, optionally led by a `JUMPDEST`, and closed by the first opcode
-//! that is not inline. For each block it records:
+//! that is not inline: a `JUMP`, `JUMPI`, `MLOAD` or `MSTORE` the block dispatch runs itself,
+//! or an opcode the fork's opcode table runs. For each block it records:
 //!
 //! - where it starts;
 //! - the static gas of every opcode the block dispatch runs itself;
@@ -11,6 +12,10 @@
 //!
 //! The block dispatch checks the bounds and the gas once at the block's entry, charges the
 //! gas, and then runs the opcodes without per-opcode gas or stack checks.
+//!
+//! A block closed by a `JUMP` or `JUMPI` whose destination is the constant a `PUSH1`/`PUSH2`
+//! right before it pushes, and a valid jump destination, also records the block the jump
+//! lands in, so the jump needs no check or lookup at run time.
 //!
 //! # Invariants
 //!
@@ -32,7 +37,9 @@
 //! - **Every jump destination starts a block.** [`analyze`] checks this against the code's
 //!   jump-destination bitmap and refuses the code otherwise.
 //! - **Only regular static gas is prepaid.** No inline opcode charges dynamic or state gas,
-//!   reads the remaining gas, or touches anything outside the current frame.
+//!   reads the remaining gas, or touches anything outside the current frame. `MLOAD` and
+//!   `MSTORE` close their block with their static gas prepaid; when they would expand memory,
+//!   the block dispatch credits that gas back before the opcode table runs them.
 //!
 //! # Cost and memory
 //!
@@ -58,6 +65,11 @@ pub(crate) enum OpKind {
     Jump,
     /// Like [`OpKind::Jump`].
     JumpI,
+    /// `MLOAD`/`MSTORE`. Ends a block, its static gas charged at the block's entry. The block
+    /// dispatch runs it when the word is already inside the frame's memory, which costs no
+    /// more than the static gas; otherwise it credits that gas back and the opcode table
+    /// runs it, with the exact remaining gas.
+    Memory,
     /// Ends a block. The fork's opcode table runs it, with the exact remaining gas: nothing
     /// after it was charged.
     Table,
@@ -178,6 +190,16 @@ pub(crate) static OPS: [OpInfo; 256] = {
         kind: OpKind::JumpI,
         ..OpInfo::inline(gas_cost::JUMPI, 2, 0)
     };
+
+    // Memory words.
+    t[MLOAD as usize] = OpInfo {
+        kind: OpKind::Memory,
+        ..OpInfo::inline(gas_cost::MLOAD_STATIC, 1, 1)
+    };
+    t[MSTORE as usize] = OpInfo {
+        kind: OpKind::Memory,
+        ..OpInfo::inline(gas_cost::MSTORE_STATIC, 2, 0)
+    };
     t
 };
 
@@ -211,7 +233,13 @@ pub(crate) struct Block {
     pub min_offset: u16,
     /// Highest `Stack::offset` the block can enter with: enough items for each opcode.
     pub max_offset: u16,
+    /// Index of the block a closing `JUMP`/`JUMPI` lands in when it jumps, if its
+    /// destination is a constant pushed right before it; [`NO_TARGET`] otherwise.
+    pub jump_target: u32,
 }
+
+/// [`Block::jump_target`] of a block without a constant jump.
+pub(crate) const NO_TARGET: u32 = u32::MAX;
 
 impl Block {
     /// Whether the block can run with `gas` left and the stack at `offset`: no opcode the
@@ -303,6 +331,10 @@ struct OpenBlock {
     needed: i64,
     /// Highest height relative to the entry.
     peak: i64,
+    /// The constant pushed by the block's last opcode, when that opcode is a PUSH1/PUSH2: a
+    /// JUMP/JUMPI right after it jumps to that constant. Any other opcode clears it, and a
+    /// new block starts without one.
+    pushed: Option<usize>,
 }
 
 impl OpenBlock {
@@ -318,6 +350,7 @@ impl OpenBlock {
             height: 0,
             needed: 0,
             peak: 0,
+            pushed: None,
         }
     }
 
@@ -353,6 +386,7 @@ impl OpenBlock {
             gas: u32::try_from(self.gas).unwrap_or(u32::MAX),
             min_offset,
             max_offset,
+            jump_target: NO_TARGET,
         }
     }
 }
@@ -388,6 +422,8 @@ pub(crate) fn analyze(code: &Code) -> Result<AnalyzedCode, AnalysisError> {
     let mut blocks = Vec::with_capacity(len / 8 + 2);
     let mut open = OpenBlock::at(0, &mut starts);
     let mut pc = 0;
+    // (block index, destination) of the blocks closed by a jump to a constant destination.
+    let mut constant_jumps = Vec::new();
     loop {
         // Past the code the buffer holds STOPs, so the walk ends at the latest at the first
         // padding byte it reaches.
@@ -402,12 +438,26 @@ pub(crate) fn analyze(code: &Code) -> Result<AnalyzedCode, AnalysisError> {
                 open.add(info);
                 pc += 1;
                 open.body = pc;
+                open.pushed = None;
             }
             OpKind::Inline => {
                 open.add(info);
+                open.pushed = match info.immediate {
+                    1 => buf.get(pc + 1).map(|&byte| usize::from(byte)),
+                    2 => buf
+                        .get(pc + 1..pc + 3)
+                        .map(|bytes| (usize::from(bytes[0]) << 8) | usize::from(bytes[1])),
+                    _ => None,
+                };
                 pc += 1 + usize::from(info.immediate);
             }
-            OpKind::Jump | OpKind::JumpI => {
+            OpKind::Jump | OpKind::JumpI | OpKind::Memory => {
+                if info.kind != OpKind::Memory
+                    && let Some(destination) = open.pushed
+                    && code.is_valid_jumpdest(destination)
+                {
+                    constant_jumps.push((blocks.len(), destination));
+                }
                 open.add(info);
                 blocks.push(open.close());
                 pc += 1;
@@ -446,12 +496,21 @@ pub(crate) fn analyze(code: &Code) -> Result<AnalyzedCode, AnalysisError> {
     let ranks = ranks.into_boxed_slice();
     let heap_bytes = size_of_val(&*blocks) + size_of_val(&*starts) + size_of_val(&*ranks);
     ANALYSIS_BYTES.fetch_add(heap_bytes, Ordering::Relaxed);
-    Ok(AnalyzedCode {
+    let mut analyzed = AnalyzedCode {
         blocks,
         starts,
         ranks,
         heap_bytes,
-    })
+    };
+    for (index, destination) in constant_jumps {
+        // A jump destination always starts a block (checked above).
+        if let Some(target) = analyzed.block_at(destination)
+            && let Some(block) = analyzed.blocks.get_mut(index)
+        {
+            block.jump_target = u32::try_from(target).unwrap_or(NO_TARGET);
+        }
+    }
+    Ok(analyzed)
 }
 
 #[cfg(test)]
@@ -487,6 +546,7 @@ mod tests {
                 gas: 9,
                 min_offset: 2,
                 max_offset: 1024,
+                jump_target: NO_TARGET,
             }]
         );
         assert_eq!(a.block_at(0), Some(0));
@@ -514,6 +574,35 @@ mod tests {
         assert_eq!(a.block_at(4), Some(2));
         assert_eq!(a.block_at(3), Some(1));
         assert_eq!(a.block_at(5), None);
+    }
+
+    #[test]
+    fn constant_jumps_record_their_target_block() {
+        // 0: PUSH1 7  2: JUMP  3: PUSH2 7  6: JUMPI  7: JUMPDEST  8: PUSH1 9  10: JUMP
+        //   (9 is no destination)  11: PUSH1 3  13: PUSH1 0  15: ADD  16: JUMP  (not constant)
+        let a = analyzed(&[
+            0x60, 7, 0x56, 0x61, 0, 7, 0x57, 0x5B, 0x60, 9, 0x56, 0x60, 3, 0x60, 0, 0x01, 0x56,
+        ]);
+        let target = a.block_at(7).unwrap() as u32;
+        let blocks = a.blocks();
+        assert_eq!(blocks[0].jump_target, target);
+        assert_eq!(blocks[1].jump_target, target);
+        assert_eq!(blocks[2].jump_target, NO_TARGET);
+        assert_eq!(blocks[3].jump_target, NO_TARGET);
+    }
+
+    #[test]
+    fn memory_words_end_blocks_with_their_static_gas() {
+        // PUSH1 0 MLOAD PUSH1 0 MSTORE: two blocks, each closed by its memory opcode.
+        let a = analyzed(&[0x60, 0, 0x51, 0x60, 0, 0x52]);
+        let blocks = a.blocks();
+        assert_eq!(
+            (blocks[0].gas, blocks[0].min_offset, blocks[0].max_offset),
+            (6, 1, 1024)
+        );
+        assert_eq!((blocks[1].start_pc, blocks[1].gas), (3, 6));
+        // MSTORE needs the value below the pushed offset.
+        assert_eq!((blocks[1].min_offset, blocks[1].max_offset), (1, 1023));
     }
 
     #[test]
@@ -560,16 +649,25 @@ mod tests {
         let mut seed = 0x1234_5678_9abc_def0_u64;
         for _ in 0..2000 {
             let len = usize::try_from(seed % 300).unwrap();
-            let mut bytes = Vec::with_capacity(len);
+            let mut bytes: Vec<u8> = Vec::with_capacity(len);
             for _ in 0..len {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
-                // Bias towards JUMPDEST, PUSH and EIP-8024 bytes.
-                let byte = match seed % 8 {
+                // After a PUSH1, often a small value, likely a JUMPDEST of this code.
+                if bytes.last() == Some(&0x60) && seed % 2 == 0 {
+                    bytes.push(u8::try_from((seed >> 24) % 64).unwrap());
+                    continue;
+                }
+                // Bias towards JUMPDEST, PUSH1/PUSH2 followed by anything, JUMP/JUMPI, opcodes
+                // on the table that replace the top (GAS, SLOAD) and EIP-8024 bytes.
+                let byte = match seed % 10 {
                     0 => 0x5B,
                     1 => 0xE6 + u8::try_from(seed % 3).unwrap(),
                     2 => 0x60 + u8::try_from((seed >> 8) % 32).unwrap(),
+                    3 | 4 => 0x60 + u8::try_from((seed >> 8) % 2).unwrap(),
+                    5 => 0x56 + u8::try_from((seed >> 8) % 2).unwrap(),
+                    6 => [0x5A, 0x54, 0x90, 0x80, 0x50][usize::try_from((seed >> 8) % 5).unwrap()],
                     _ => u8::try_from((seed >> 16) % 256).unwrap(),
                 };
                 bytes.push(byte);
@@ -585,6 +683,56 @@ mod tests {
             // Blocks are in pc order and each is found at its start.
             for (index, block) in a.blocks().iter().enumerate() {
                 assert_eq!(a.block_at(block.start_pc as usize), Some(index));
+            }
+            // A resolved jump is a JUMP/JUMPI right after a PUSH1/PUSH2 of its block whose
+            // value is where the target block starts.
+            for block in a.blocks() {
+                if block.jump_target == NO_TARGET {
+                    continue;
+                }
+                let buf = code.dispatch_buf();
+                let (mut pc, mut previous) = (block.body_pc as usize, None);
+                while !matches!(OPS[usize::from(buf[pc])].kind, OpKind::Jump | OpKind::JumpI) {
+                    assert_eq!(OPS[usize::from(buf[pc])].kind, OpKind::Inline);
+                    previous = Some(pc);
+                    pc += 1 + usize::from(OPS[usize::from(buf[pc])].immediate);
+                }
+                let push = previous.expect("a PUSH right before the jump");
+                let value = match buf[push] {
+                    0x60 => usize::from(buf[push + 1]),
+                    0x61 => usize::from(buf[push + 1]) << 8 | usize::from(buf[push + 2]),
+                    other => panic!("{other:#x} before a resolved jump"),
+                };
+                let target = a.blocks()[block.jump_target as usize];
+                assert_eq!(target.start_pc as usize, value);
+            }
+        }
+    }
+
+    #[test]
+    fn constant_jumps_need_the_push_right_before_the_jump() {
+        // PUSH1 1, PUSH1 dest (a JUMPDEST), something that replaces or moves the top of the
+        // stack, then the jump: the pushed constant is not the jump's operand, or not only.
+        let middles: [&[u8]; 6] = [
+            &[0x5A],          // GAS
+            &[0x54],          // SLOAD
+            &[0x80, 0x50],    // DUP1 POP
+            &[0x60, 9, 0x90], // PUSH1 9 SWAP1
+            &[0x15],          // ISZERO
+            &[0xE6, 0x00],    // DUPN
+        ];
+        for middle in middles {
+            for jump in [0x56u8, 0x57] {
+                let mut bytes = vec![0x60, 1, 0x60, 7];
+                bytes.extend_from_slice(middle);
+                bytes.push(jump);
+                bytes.extend_from_slice(&[0x5B, 0x00]);
+                let dest = bytes.len() - 2;
+                bytes[3] = u8::try_from(dest).unwrap();
+                let a = analyzed(&bytes);
+                for block in a.blocks() {
+                    assert_eq!(block.jump_target, NO_TARGET, "{bytes:02x?}");
+                }
             }
         }
     }

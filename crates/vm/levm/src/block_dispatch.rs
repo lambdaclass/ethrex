@@ -9,6 +9,11 @@
 //! it early except such a halt), and the opcode table raises exactly that error, at that
 //! opcode, from exactly the state it would have reached on its own.
 //!
+//! The blocks run in one loop that keeps `pc`, the gas left and the stack offset in locals,
+//! and writes them back to the frame only when it hands over to the opcode table. A
+//! `JUMP`/`JUMPI` to a constant destination goes straight to the block the analysis resolved
+//! for it, and `PUSH1`..`PUSH8` load their immediate as one 64-bit word.
+//!
 //! # Invariants
 //!
 //! - **Exact gas wherever it is observable.** Only the static gas of opcodes that run inline
@@ -22,7 +27,13 @@
 //! - **The fast path never raises an error.** An inline JUMP/JUMPI whose destination is
 //!   invalid credits back its own static gas (the last charged ahead) and lets the opcode
 //!   table run it from its own pc, so the error, the pc, the gas, the stack and the memory
-//!   are those of the opcode table alone.
+//!   are those of the opcode table alone. MLOAD/MSTORE close their block with their static
+//!   gas charged ahead and run inline only on a word already inside the frame's memory, which
+//!   costs exactly that; otherwise they credit it back and the opcode table runs them with
+//!   the exact gas, expansion and errors included.
+//! - **Constant jumps.** A jump the analysis resolved lands in the block starting at the
+//!   constant a `PUSH1`/`PUSH2` pushed right before it, which the analysis checked is a valid
+//!   jump destination; the jump pops that constant without reading it.
 //! - **Frames.** A frame only leaves the block dispatch at a block boundary: when an opcode
 //!   on the table switches frames or ends the frame. A frame resumed after a child returns
 //!   resumes at the block after its CALL or CREATE. A frame that falls back to the opcode
@@ -34,7 +45,8 @@
 //!   table.
 
 use crate::{
-    analysis::{self, AnalysisError, AnalyzedCode},
+    analysis::{self, AnalysisError, AnalyzedCode, NO_TARGET},
+    constants::STACK_LIMIT,
     errors::{ContextResult, OpcodeResult, VMError},
     gas_cost,
     opcode_handlers::{
@@ -43,7 +55,11 @@ use crate::{
     },
     vm::VM,
 };
-use ethrex_common::{U256, types::Fork};
+use ethrex_common::{
+    U256,
+    types::Fork,
+    utils::{u256_from_big_endian_const, u256_to_big_endian},
+};
 use ethrex_crypto::{Crypto, u256_div};
 use std::cell::OnceCell;
 
@@ -144,8 +160,12 @@ impl<'a> VM<'a> {
     }
 
     /// Runs the current frame block by block from its `pc`, which is a block start (the
-    /// frame's entry, or right after the CALL or CREATE it resumes from). Returns when the
-    /// frame ends or another frame becomes current: the transaction's result if it ended.
+    /// frame's entry, or right after the opcode it resumes from). Returns when the frame ends
+    /// or another frame becomes current: the transaction's result if it ended.
+    ///
+    /// `pc`, the gas left and the stack offset live in locals while the frame runs here. They
+    /// go back to the frame before anything else can read them: an opcode on the table, a
+    /// fallback to the table, or the frame's end.
     #[allow(
         clippy::arithmetic_side_effects,
         clippy::as_conversions,
@@ -154,7 +174,8 @@ impl<'a> VM<'a> {
     )]
     #[expect(
         unsafe_code,
-        reason = "stack slots are within the bounds the block's entry check established"
+        reason = "stack slots are within the bounds the block's entry check established; \
+                  code reads are within the padded code"
     )]
     fn run_frame_blocks(
         &mut self,
@@ -163,55 +184,112 @@ impl<'a> VM<'a> {
     ) -> Result<Option<ContextResult>, VMError> {
         let depth = self.call_frames.len();
         let table = self.opcode_table;
-        let Some(mut index) = analysis.block_at(self.current_call_frame.pc) else {
-            return self.run_frame_on_table(error);
+        let frame = &mut self.current_call_frame;
+        // Both stay put while this frame is current: the code is immutable and shared, and
+        // the stack is the frame's own boxed array.
+        let code = frame.bytecode.dispatch_buf().as_ptr();
+        let values = frame.stack.values.as_mut_ptr();
+        let mut pc = frame.pc;
+        let mut gas = frame.gas_remaining;
+        let mut sp = frame.stack.offset;
+
+        // Writes the locals back to the frame.
+        macro_rules! store {
+            () => {{
+                let frame = &mut self.current_call_frame;
+                frame.pc = pc;
+                frame.gas_remaining = gas;
+                frame.stack.offset = sp;
+            }};
+        }
+        // Reads them back after an opcode on the table ran.
+        macro_rules! load {
+            () => {{
+                let frame = &self.current_call_frame;
+                pc = frame.pc;
+                gas = frame.gas_remaining;
+                sp = frame.stack.offset;
+            }};
+        }
+        // Runs the rest of the frame on the opcode table, from the state in the locals.
+        macro_rules! to_table {
+            () => {{
+                store!();
+                return self.run_frame_on_table(error);
+            }};
+        }
+        // Runs the opcode at `pc` on the table, with `pc` past it as the table expects, then
+        // goes on with the block that starts where the opcode left `pc`.
+        macro_rules! on_table {
+            ($op:expr, $index:ident, $blocks:lifetime) => {{
+                pc += 1;
+                store!();
+                #[allow(clippy::indexing_slicing, reason = "256-entry table")]
+                let result = table[usize::from($op)].call(self, error);
+                if let OpcodeResult::Halt = result {
+                    return self.finish_frame(error);
+                }
+                if self.call_frames.len() != depth {
+                    // A CALL or CREATE opened a frame, which is current now.
+                    return Ok(None);
+                }
+                load!();
+                $index = match analysis.block($index + 1) {
+                    Some(next) if next.start_pc as usize == pc => $index + 1,
+                    _ => match analysis.block_at(pc) {
+                        Some(found) => found,
+                        None => to_table!(),
+                    },
+                };
+                continue $blocks;
+            }};
+        }
+
+        let Some(mut index) = analysis.block_at(pc) else {
+            to_table!()
         };
 
         'blocks: loop {
             let Some(block) = analysis.block(index) else {
-                return self.run_frame_on_table(error);
+                to_table!()
             };
-            let frame = &mut self.current_call_frame;
-            frame.pc = block.start_pc as usize;
-            if !block.admits(frame.gas_remaining, frame.stack.offset) {
-                return self.run_frame_on_table(error);
+            pc = block.start_pc as usize;
+            if !block.admits(gas, sp) {
+                // The opcode table raises the block's error from its first opcode.
+                to_table!()
             }
-            frame.gas_remaining -= i64::from(block.gas);
-            frame.pc = block.body_pc as usize;
+            gas -= i64::from(block.gas);
+            pc = block.body_pc as usize;
 
             loop {
-                let frame = &mut self.current_call_frame;
-                let pc = frame.pc;
-                let op = frame.next_opcode();
-                let values = frame.stack.values.as_mut_ptr();
+                // SAFETY: `pc` is at most the code length plus 32, inside the padded code
+                // (see `CallFrame::next_opcode`).
+                let op = unsafe { *code.add(pc) };
 
                 // Each inline opcode below operates on stack slots the block's entry check
-                // proved exist: at most `max_offset - min_offset` items deep.
+                // proved exist and has room for.
                 macro_rules! unary {
                     (|$top:ident| $body:expr) => {{
-                        let sp = frame.stack.offset;
-                        debug_assert!(sp < crate::constants::STACK_LIMIT);
+                        debug_assert!(sp < STACK_LIMIT);
                         // SAFETY: the entry check guarantees one item.
                         let $top = unsafe { &mut *values.add(sp) };
                         $body;
-                        frame.pc = pc + 1;
+                        pc += 1;
                     }};
                 }
                 macro_rules! binary {
                     (|$a:ident, $b:ident| $body:expr) => {{
-                        let sp = frame.stack.offset;
-                        debug_assert!(sp + 1 < crate::constants::STACK_LIMIT);
+                        debug_assert!(sp + 1 < STACK_LIMIT);
                         // SAFETY: the entry check guarantees two items.
                         let ($a, $b) = unsafe { (&*values.add(sp), &mut *values.add(sp + 1)) };
                         $body;
-                        frame.stack.offset = sp + 1;
-                        frame.pc = pc + 1;
+                        sp += 1;
+                        pc += 1;
                     }};
                 }
                 macro_rules! ternary {
                     (|$a:ident, $b:ident, $c:ident| $body:expr) => {{
-                        let sp = frame.stack.offset;
-                        debug_assert!(sp + 2 < crate::constants::STACK_LIMIT);
+                        debug_assert!(sp + 2 < STACK_LIMIT);
                         // SAFETY: the entry check guarantees three items.
                         let ($a, $b, $c) = unsafe {
                             (
@@ -221,19 +299,18 @@ impl<'a> VM<'a> {
                             )
                         };
                         $body;
-                        frame.stack.offset = sp + 2;
-                        frame.pc = pc + 1;
+                        sp += 2;
+                        pc += 1;
                     }};
                 }
                 macro_rules! push {
                     ($value:expr, $len:expr) => {{
                         let value = $value;
-                        let sp = frame.stack.offset;
                         debug_assert!(sp > 0);
+                        sp -= 1;
                         // SAFETY: the entry check guarantees room for one more item.
-                        unsafe { *values.add(sp - 1) = value };
-                        frame.stack.offset = sp - 1;
-                        frame.pc = pc + $len;
+                        unsafe { values.add(sp).write(value) };
+                        pc += $len;
                     }};
                 }
 
@@ -278,142 +355,184 @@ impl<'a> VM<'a> {
                             Err(_) => U256([fill; 4]),
                         }
                     }),
-                    0x30 => push!(U256::from_big_endian(frame.to.as_bytes()), 1),
-                    0x33 => push!(U256::from_big_endian(frame.msg_sender.as_bytes()), 1),
-                    0x34 => push!(frame.msg_value, 1),
+                    0x30 => push!(
+                        U256::from_big_endian(self.current_call_frame.to.as_bytes()),
+                        1
+                    ),
+                    0x33 => push!(
+                        U256::from_big_endian(self.current_call_frame.msg_sender.as_bytes()),
+                        1
+                    ),
+                    0x34 => push!(self.current_call_frame.msg_value, 1),
                     0x35 => {
-                        let sp = frame.stack.offset;
+                        debug_assert!(sp < STACK_LIMIT);
                         // SAFETY: the entry check guarantees one item.
                         let top = unsafe { &mut *values.add(sp) };
                         let word = match usize::try_from(*top) {
-                            Ok(offset) => frame.calldata.load_word(offset),
+                            Ok(offset) => self.current_call_frame.calldata.load_word(offset),
                             Err(_) => Ok(U256::zero()),
                         };
                         match word {
                             Ok(word) => {
                                 *top = word;
-                                frame.pc = pc + 1;
+                                pc += 1;
                             }
                             Err(err) => {
                                 // Only a broken memory invariant gets here. The frame halts
                                 // with the error, as the handler's would.
-                                frame.stack.offset = sp + 1;
-                                frame.pc = pc + 1;
+                                sp += 1;
+                                pc += 1;
+                                store!();
                                 let _ = error.set(err);
                                 return self.finish_frame(error);
                             }
                         }
                     }
-                    0x36 => push!(U256::from(frame.calldata.len()), 1),
-                    0x38 => push!(U256::from(frame.bytecode.len()), 1),
-                    0x3D => push!(U256::from(frame.sub_return_data.len()), 1),
+                    0x36 => push!(U256::from(self.current_call_frame.calldata.len()), 1),
+                    0x38 => push!(U256::from(self.current_call_frame.bytecode.len()), 1),
+                    0x3D => push!(U256::from(self.current_call_frame.sub_return_data.len()), 1),
                     0x50 => {
-                        frame.stack.offset += 1;
-                        frame.pc = pc + 1;
+                        sp += 1;
+                        pc += 1;
+                    }
+                    0x51 => {
+                        // MLOAD, static gas charged at entry; ends the block.
+                        debug_assert!(sp < STACK_LIMIT);
+                        // SAFETY: the entry check guarantees one item.
+                        let top = unsafe { &mut *values.add(sp) };
+                        let word = usize::try_from(*top)
+                            .ok()
+                            .and_then(|offset| self.current_call_frame.memory.word_ptr(offset));
+                        let Some(word) = word else {
+                            // Grows memory or fails: the handler charges all of it, from the
+                            // gas it would have had.
+                            gas += gas_cost::MLOAD_STATIC as i64;
+                            on_table!(op, index, 'blocks)
+                        };
+                        // SAFETY: `word_ptr` returns 32 readable bytes of this frame's memory.
+                        let bytes = unsafe { word.cast::<[u8; 32]>().read_unaligned() };
+                        *top = u256_from_big_endian_const(bytes);
+                        pc += 1;
+                        index += 1;
+                        continue 'blocks;
+                    }
+                    0x52 => {
+                        // MSTORE, static gas charged at entry; ends the block.
+                        debug_assert!(sp + 1 < STACK_LIMIT);
+                        // SAFETY: the entry check guarantees two items.
+                        let (offset, value) = unsafe { (*values.add(sp), *values.add(sp + 1)) };
+                        let word = usize::try_from(offset)
+                            .ok()
+                            .and_then(|offset| self.current_call_frame.memory.word_ptr(offset));
+                        let Some(word) = word else {
+                            gas += gas_cost::MSTORE_STATIC as i64;
+                            on_table!(op, index, 'blocks)
+                        };
+                        // SAFETY: `word_ptr` returns 32 writable bytes of this frame's memory.
+                        unsafe {
+                            word.cast::<[u8; 32]>()
+                                .write_unaligned(u256_to_big_endian(value))
+                        };
+                        sp += 2;
+                        pc += 1;
+                        index += 1;
+                        continue 'blocks;
                     }
                     0x58 => push!(U256::from(pc), 1),
-                    0x59 => push!(U256::from(frame.memory.len()), 1),
+                    0x59 => push!(U256::from(self.current_call_frame.memory.len()), 1),
                     0x5B => {
                         // Falls through into the block this JUMPDEST starts.
                         index += 1;
                         continue 'blocks;
                     }
                     0x5F => push!(U256::zero(), 1),
-                    0x60..=0x7F => {
+                    0x60..=0x67 => {
+                        // PUSH1..PUSH8: one 8-byte load, the immediate in its high bytes.
                         let n = usize::from(op - 0x5F);
-                        let mut word = [0u8; 32];
-                        // A PUSH is a real opcode byte, so its immediates end inside the
-                        // padding after the code, which reads as zero as the handler's does.
-                        if let (Some(dst), Some(src)) = (
-                            word.get_mut(32 - n..),
-                            frame.bytecode.dispatch_buf().get(pc + 1..pc + 1 + n),
-                        ) {
-                            dst.copy_from_slice(src);
-                        }
-                        push!(U256::from_big_endian(&word), 1 + n)
+                        // SAFETY: a PUSH is a real opcode byte, so the 8 bytes after it lie
+                        // within the code and its padding; past the code they read as zero,
+                        // as the handler's do.
+                        let raw = unsafe { code.add(pc + 1).cast::<[u8; 8]>().read_unaligned() };
+                        let value = u64::from_be_bytes(raw) >> (64 - 8 * n);
+                        push!(U256([value, 0, 0, 0]), 1 + n)
+                    }
+                    0x68..=0x7F => {
+                        let n = usize::from(op - 0x5F);
+                        // SAFETY: as above, with 32 bytes: the padding is 33 bytes.
+                        let raw = unsafe { code.add(pc + 1).cast::<[u8; 32]>().read_unaligned() };
+                        push!(u256_from_big_endian_const(raw) >> (256 - 8 * n), 1 + n)
                     }
                     0x80..=0x8F => {
                         let n = usize::from(op - 0x7F);
-                        let value = {
-                            let sp = frame.stack.offset;
-                            debug_assert!(sp + n - 1 < crate::constants::STACK_LIMIT);
-                            // SAFETY: the entry check guarantees `n` items.
-                            unsafe { *values.add(sp + n - 1) }
-                        };
+                        debug_assert!(sp + n - 1 < STACK_LIMIT);
+                        // SAFETY: the entry check guarantees `n` items.
+                        let value = unsafe { *values.add(sp + n - 1) };
                         push!(value, 1)
                     }
                     0x90..=0x9F => {
                         let n = usize::from(op - 0x8F);
-                        let sp = frame.stack.offset;
-                        debug_assert!(sp + n < crate::constants::STACK_LIMIT);
+                        debug_assert!(sp + n < STACK_LIMIT);
                         // SAFETY: the entry check guarantees `n + 1` items; distinct slots.
                         unsafe {
                             std::ptr::swap_nonoverlapping(values.add(sp), values.add(sp + n), 1)
                         };
-                        frame.pc = pc + 1;
+                        pc += 1;
                     }
                     0x56 => {
-                        let sp = frame.stack.offset;
+                        if block.jump_target != NO_TARGET {
+                            // A PUSH of a valid destination right before: no check left.
+                            sp += 1;
+                            index = block.jump_target as usize;
+                            continue 'blocks;
+                        }
                         // SAFETY: the entry check guarantees one item.
                         let target = unsafe { *values.add(sp) };
                         let destination = usize::try_from(target).unwrap_or(usize::MAX);
-                        if frame.bytecode.is_valid_jumpdest(destination)
+                        if self
+                            .current_call_frame
+                            .bytecode
+                            .is_valid_jumpdest(destination)
                             && let Some(next) = analysis.block_at(destination)
                         {
-                            frame.stack.offset = sp + 1;
+                            sp += 1;
                             index = next;
                             continue 'blocks;
                         }
                         // The opcode table runs the JUMP and raises its error.
-                        frame.gas_remaining += gas_cost::JUMP as i64;
-                        frame.pc = pc;
-                        return self.run_frame_on_table(error);
+                        gas += gas_cost::JUMP as i64;
+                        to_table!()
                     }
                     0x57 => {
-                        let sp = frame.stack.offset;
                         // SAFETY: the entry check guarantees two items.
                         let (target, condition) = unsafe { (*values.add(sp), *values.add(sp + 1)) };
                         if condition.is_zero() {
                             // The next block starts right after the JUMPI.
-                            frame.stack.offset = sp + 2;
+                            sp += 2;
                             index += 1;
                             continue 'blocks;
                         }
+                        if block.jump_target != NO_TARGET {
+                            sp += 2;
+                            index = block.jump_target as usize;
+                            continue 'blocks;
+                        }
                         let destination = usize::try_from(target).unwrap_or(usize::MAX);
-                        if frame.bytecode.is_valid_jumpdest(destination)
+                        if self
+                            .current_call_frame
+                            .bytecode
+                            .is_valid_jumpdest(destination)
                             && let Some(next) = analysis.block_at(destination)
                         {
-                            frame.stack.offset = sp + 2;
+                            sp += 2;
                             index = next;
                             continue 'blocks;
                         }
                         // The opcode table runs the JUMPI and raises its error.
-                        frame.gas_remaining += gas_cost::JUMPI as i64;
-                        frame.pc = pc;
-                        return self.run_frame_on_table(error);
+                        gas += gas_cost::JUMPI as i64;
+                        to_table!()
                     }
-                    _ => {
-                        // Ends the block: the opcode table runs it with the exact gas left.
-                        frame.pc = pc + 1;
-                        #[allow(clippy::indexing_slicing, reason = "256-entry table")]
-                        let result = table[usize::from(op)].call(self, error);
-                        if let OpcodeResult::Halt = result {
-                            return self.finish_frame(error);
-                        }
-                        if self.call_frames.len() != depth {
-                            // A CALL or CREATE opened a frame, which is current now.
-                            return Ok(None);
-                        }
-                        let pc = self.current_call_frame.pc;
-                        index = match analysis.block(index + 1) {
-                            Some(next) if next.start_pc as usize == pc => index + 1,
-                            _ => match analysis.block_at(pc) {
-                                Some(found) => found,
-                                None => return self.run_frame_on_table(error),
-                            },
-                        };
-                        continue 'blocks;
-                    }
+                    // Ends the block: the opcode table runs it with the exact gas left.
+                    _ => on_table!(op, index, 'blocks),
                 }
             }
         }

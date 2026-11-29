@@ -760,6 +760,134 @@ fn create_runs_initcode_and_its_calls() {
     }
 }
 
+#[test]
+fn memory_words_inside_and_past_the_memory() {
+    // Offsets right at, just inside and just past the memory's end, unaligned ones, and ones
+    // too large for any memory, read and written as memory grows.
+    let mut asm = Asm::default();
+    asm.push_u64(0xAA).push_u64(64).op(op::MSTORE);
+    for offset in [0u64, 1, 31, 32, 33, 63, 64, 65, 95, 96, 200, 4096] {
+        asm.push_u64(offset).op(op::MLOAD).op(op::POP);
+        asm.push_u64(offset + 7).push_u64(offset).op(op::MSTORE);
+        asm.push_u64(offset)
+            .op(op::MLOAD)
+            .store_word(offset / 32 + 1);
+    }
+    asm.op(op::GAS).store_word(0).return_words(4);
+    let code = asm.finish();
+    sweep_all_forks(&code);
+    for offset in [U256::from(u64::MAX), U256::one() << 64, U256::MAX] {
+        for op_byte in [op::MLOAD, op::MSTORE] {
+            let mut asm = Asm::default();
+            asm.push_u64(1).push(offset).op(op_byte);
+            asm.op(op::GAS).store_word(0).return_words(1);
+            check_all_forks(&asm.finish());
+        }
+    }
+}
+
+#[test]
+fn constant_jumps_to_valid_and_invalid_destinations() {
+    // PUSH1/PUSH2 + JUMP/JUMPI to a JUMPDEST, to a JUMPDEST byte inside PUSH data, past the
+    // code, and to a JUMPDEST reached with too few or too many items for its block.
+    for (push, jumpi) in [
+        (op::PUSH1, false),
+        (op::PUSH2, false),
+        (op::PUSH1, true),
+        (op::PUSH2, true),
+    ] {
+        for destination in 0..48u16 {
+            let mut asm = Asm::default();
+            // pc 0..=2: a JUMPDEST byte inside a PUSH immediate.
+            asm.ops(&[op::PUSH1, op::JUMPDEST, op::POP]);
+            asm.push_u64(1).push_u64(2);
+            if jumpi {
+                asm.push_u64(1);
+            }
+            asm.op(push);
+            if push == op::PUSH2 {
+                asm.ops(&destination.to_be_bytes());
+            } else {
+                asm.op(destination as u8);
+            }
+            asm.op(if jumpi { op::JUMPI } else { op::JUMP });
+            // Destinations past here: JUMPDESTs needing 1, 2 and 3 items.
+            asm.op(op::JUMPDEST)
+                .op(op::ADD)
+                .op(op::GAS)
+                .store_word(0)
+                .return_words(1);
+            asm.op(op::JUMPDEST)
+                .op(op::ADD)
+                .op(op::ADD)
+                .op(op::GAS)
+                .store_word(0);
+            asm.return_words(1);
+            asm.op(op::JUMPDEST)
+                .op(op::POP)
+                .op(op::GAS)
+                .store_word(0)
+                .return_words(1);
+            sweep_all_forks(&asm.finish());
+        }
+    }
+}
+
+#[test]
+fn constant_jumps_only_when_the_push_is_the_operand() {
+    // PUSH of a valid destination, then something that replaces or moves the top of the
+    // stack, then the jump: the jump must go where the stack says, not to the constant.
+    let middles: [&[u8]; 12] = [
+        &[op::GAS],
+        &[op::SLOAD],
+        &[0x31], // BALANCE
+        &[0x40], // BLOCKHASH
+        &[0x5C], // TLOAD
+        &[0x1E], // CLZ
+        &[op::MLOAD],
+        &[op::ISZERO],
+        &[op::CALLDATALOAD],
+        &[op::DUP1, op::POP],
+        &[op::PUSH1, 0, op::SWAP1],     // the constant goes one deeper
+        &[op::GAS, op::SWAP1, op::POP], // the constant replaced by GAS
+    ];
+    for middle in middles {
+        for conditional in [false, true] {
+            let mut asm = Asm::default();
+            let (pushed, other) = (asm.new_label(), asm.new_label());
+            if conditional {
+                asm.push_u64(1);
+            }
+            asm.push_label(pushed).ops(middle);
+            asm.op(if conditional { op::JUMPI } else { op::JUMP });
+            asm.op(op::GAS).store_word(0).return_words(1);
+            asm.mark(pushed)
+                .push_u64(0xAA)
+                .store_word(0)
+                .return_words(1);
+            asm.mark(other).push_u64(0xBB).store_word(0).return_words(1);
+            sweep_all_forks(&asm.finish());
+        }
+    }
+    // Two constants, swapped: the jump takes the first.
+    for conditional in [false, true] {
+        let mut asm = Asm::default();
+        let (first, second) = (asm.new_label(), asm.new_label());
+        if conditional {
+            asm.push_u64(1);
+        }
+        asm.push_label(first).push_label(second).op(op::SWAP1);
+        asm.op(if conditional { op::JUMPI } else { op::JUMP });
+        asm.op(op::INVALID);
+        asm.mark(first).push_u64(0xAA).store_word(0).return_words(1);
+        asm.mark(second)
+            .push_u64(0xBB)
+            .store_word(0)
+            .return_words(1);
+        sweep_all_forks(&asm.finish());
+    }
+}
+
 // ---------------------------------------------------------------- inline opcode semantics
 
 /// Operands at the edges the implementations branch on.
@@ -1009,6 +1137,19 @@ fn random_program(rng: &mut Rng, blocks: usize) -> Vec<u8> {
                 asm.push_label(target).push_u64(rng.below(2)).op(op::ADD);
                 asm.op(op::JUMP);
             }
+            7 if rng.chance(50) => {
+                // A label pushed, then any opcode, then the jump: the jump's operand is
+                // whatever that opcode left on top.
+                let target = rng.pick(&labels);
+                if rng.chance(50) {
+                    asm.push_u64(1);
+                    asm.push_label(target)
+                        .op(rng.pick(RANDOM_OPS))
+                        .op(op::JUMPI);
+                } else {
+                    asm.push_label(target).op(rng.pick(RANDOM_OPS)).op(op::JUMP);
+                }
+            }
             7 => {
                 asm.op(op::GAS).store_word(0).return_words(1);
             }
@@ -1183,6 +1324,31 @@ fn tame_program(rng: &mut Rng, blocks: usize) -> Vec<u8> {
             5 => {
                 asm.push_u64(rng.below(2));
                 asm.push_label(target).op(op::JUMPI);
+            }
+            6 => {
+                // A label pushed, then something that replaces the top or leaves it, then the
+                // jump.
+                let middle: &[u8] = rng.pick(&[
+                    &[op::SLOAD][..],
+                    &[op::ISZERO],
+                    &[0x19],
+                    &[op::CALLDATALOAD],
+                    &[op::MLOAD],
+                    &[0x31],
+                    &[0x3B],
+                    &[0x40],
+                    &[0x5C],
+                    &[0x1E],
+                    &[op::DUP1, op::POP],
+                    &[op::GAS, op::SWAP1, op::POP],
+                    &[op::GAS, op::POP],
+                ]);
+                if rng.chance(50) {
+                    asm.push_u64(1);
+                    asm.push_label(target).ops(middle).op(op::JUMPI);
+                } else {
+                    asm.push_label(target).ops(middle).op(op::JUMP);
+                }
             }
             _ => {}
         }
