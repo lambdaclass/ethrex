@@ -84,6 +84,8 @@ pub mod validation_observer;
 pub mod vm;
 pub use environment::*;
 pub mod account;
+pub(crate) mod analysis;
+pub(crate) mod block_dispatch;
 pub mod execute_precompile;
 #[cfg(feature = "perf_opcode_timings")]
 pub mod timings;

@@ -690,6 +690,10 @@ pub struct VM<'a> {
     /// A shared `&'static` reference to a per-fork table that is `const`-built once for the
     /// whole process (immutable), so each VM holds only a pointer instead of a 2 KB inline copy.
     pub(crate) opcode_table: &'static [OpCodeFn; 256],
+    /// Whether execution may run analyzed code a basic block at a time, checking gas and
+    /// stack bounds once per block. On by default; turning it off runs every opcode through
+    /// `opcode_table`, which gives the same results.
+    pub analyzed_dispatch: bool,
     /// Crypto provider for cryptographic operations.
     pub crypto: &'a dyn Crypto,
     /// Optional stateless validator for the EXECUTE precompile.
@@ -1098,6 +1102,7 @@ impl<'a> VM<'a> {
             validate_base_fee: true,
             frame_tx_context: None,
             opcode_table: VM::build_opcode_table(fork),
+            analyzed_dispatch: true,
             crypto,
             stateless_validator,
         };
@@ -2780,6 +2785,7 @@ impl<'a> VM<'a> {
         // The `!TRACED` variant compiles out every tracer branch and capture call,
         // leaving a minimal hot loop (the common, non-traced case).
         match (self.opcode_tracer.active, self.validation_observer.active) {
+            (false, false) if self.block_dispatch_enabled() => self.run_blocks(),
             (false, false) => self.run_dispatch::<false, false>(),
             (false, true) => self.run_dispatch::<false, true>(),
             (true, false) => self.run_dispatch::<true, false>(),
@@ -3550,6 +3556,7 @@ impl<'a> VM<'a> {
             state_journal: StateJournal::default(),
             pending_prep_oog: false,
             opcode_table: VM::build_opcode_table(fork),
+            analyzed_dispatch: true,
             crypto,
             stateless_validator: None,
             validation_observer: ValidationObserver::disabled(),

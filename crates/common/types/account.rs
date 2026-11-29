@@ -1,5 +1,8 @@
+use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use ethereum_types::{H256, U256};
@@ -131,6 +134,86 @@ fn mark_jumpdests(code: &[u8], bitmap: &mut [u8]) -> bool {
 /// padding regardless of which opcode sits at the last real byte.
 pub const BYTECODE_PADDING: usize = 33;
 
+/// Where an interpreter keeps what it derives from a bytecode, filled at most once.
+///
+/// The value is opaque here: the interpreter that fills it is the one that reads it back.
+/// A value is a pure function of the bytecode, so it is valid for every copy of that code.
+pub struct CodeAnalysisSlot {
+    value: OnceLock<Box<dyn Any + Send + Sync>>,
+}
+
+impl CodeAnalysisSlot {
+    /// What the slot holds, if it has been filled.
+    #[inline]
+    pub fn get(&self) -> Option<&(dyn Any + Send + Sync)> {
+        self.value.get().map(|value| &**value)
+    }
+
+    /// Fills the slot with `value` unless it is already filled, and returns what it holds:
+    /// `value`, or what another thread filled it with first.
+    pub fn get_or_set(
+        &self,
+        value: Box<dyn Any + Send + Sync>,
+    ) -> Option<&(dyn Any + Send + Sync)> {
+        // Losing the race drops `value`; both were derived from the same bytecode.
+        let _ = self.value.set(value);
+        self.get()
+    }
+}
+
+/// The [`CodeAnalysisSlot`] of a [`Code`], shared by every clone of it: code is cloned out
+/// of the code caches for every call, so a slot inline in `Code` would be filled for one
+/// call and lost with it.
+///
+/// Code that is only executed once, such as initcode, has no slot. The slot is not part of
+/// the code's identity: equality, hashing and serialization ignore it.
+#[derive(Clone, Default)]
+pub struct CodeAnalysisCell(Option<Arc<CodeAnalysisSlot>>);
+
+impl CodeAnalysisCell {
+    /// A slot for deployed bytecode: a real hash and at least one byte. Initcode carries
+    /// the zero hash (see [`Code::hash`]).
+    fn for_code(hash: H256, code: &[u8]) -> Self {
+        if hash.is_zero() || code.is_empty() {
+            return Self(None);
+        }
+        Self(Some(Arc::new(CodeAnalysisSlot {
+            value: OnceLock::new(),
+        })))
+    }
+
+    /// Heap bytes the slot takes, without what an interpreter fills it with.
+    fn heap_size(&self) -> usize {
+        // The two reference counts precede the slot in its allocation.
+        self.0.as_ref().map_or(0, |_| {
+            2 * size_of::<usize>() + size_of::<CodeAnalysisSlot>()
+        })
+    }
+}
+
+impl PartialEq for CodeAnalysisCell {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CodeAnalysisCell {}
+
+impl Hash for CodeAnalysisCell {
+    fn hash<H: Hasher>(&self, _state: &mut H) {}
+}
+
+impl fmt::Debug for CodeAnalysisCell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match &self.0 {
+            None => "none",
+            Some(slot) if slot.get().is_some() => "filled",
+            Some(_) => "empty",
+        };
+        f.debug_tuple("CodeAnalysisCell").field(&state).finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Code {
     // hash is only used for bytecodes stored in the DB, either for reading it from the DB
@@ -158,6 +241,8 @@ pub struct Code {
     // the callee's code) is a refcount bump instead of deep-copying the bitmap.
     // Serializes via serde's `rc` feature (enabled workspace-wide).
     jumpdests: Arc<[u8]>,
+    /// Interpreter-derived data for this bytecode; see [`CodeAnalysisCell`].
+    analysis: CodeAnalysisCell,
 }
 
 impl Code {
@@ -197,6 +282,7 @@ impl Code {
             bytecode: Bytes::from_owner(padded_code),
             bytecode_len,
             jumpdests,
+            analysis: CodeAnalysisCell::for_code(hash, code),
         }
     }
 
@@ -226,6 +312,7 @@ impl Code {
             bytecode: bytecode.freeze(),
             bytecode_len,
             jumpdests,
+            analysis: CodeAnalysisCell::default(),
         }
     }
 
@@ -308,6 +395,13 @@ impl Code {
         &self.bytecode
     }
 
+    /// The slot an interpreter keeps its analysis of this bytecode in, shared by every clone
+    /// of this `Code`. `None` for empty code and initcode, which are not analyzed.
+    #[inline]
+    pub fn analysis_slot(&self) -> Option<&CodeAnalysisSlot> {
+        self.analysis.0.as_deref()
+    }
+
     /// Estimates the size of the Code struct in bytes
     /// (including stack size and heap allocation).
     ///
@@ -318,11 +412,16 @@ impl Code {
     /// # Returns
     ///
     /// usize - Estimated size in bytes
+    ///
+    /// Constant over the code's lifetime: caches add it on insert and subtract it on
+    /// eviction. What an interpreter later fills [`Code::analysis_slot`] with is not counted
+    /// here; the interpreter bounds that memory itself.
     pub fn size(&self) -> usize {
         let hash_size = size_of::<H256>();
         let bytes_size = size_of::<Bytes>() + self.bytecode.len();
         let bitmap_size = size_of::<Arc<[u8]>>() + self.jumpdests.len();
-        hash_size + bytes_size + bitmap_size
+        let analysis_size = size_of::<CodeAnalysisCell>() + self.analysis.heap_size();
+        hash_size + bytes_size + bitmap_size + analysis_size
     }
 }
 
@@ -801,6 +900,7 @@ impl Default for Code {
             bytecode_len: 0,
             hash: *EMPTY_KECCAK_HASH,
             jumpdests: empty_jumpdests(),
+            analysis: CodeAnalysisCell::default(),
         }
     }
 }

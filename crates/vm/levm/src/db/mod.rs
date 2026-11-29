@@ -694,7 +694,7 @@ mod code_bytes_tests {
     #[test]
     fn code_bytes_counts_each_distinct_code_once() {
         let cache = CachingDatabase::new(Arc::new(BigCodeStore), false);
-        let size = code_for(H256::zero()).size() as u64;
+        let size = code_for(H256::from_low_u64_be(1)).size() as u64;
         let hashes: Vec<H256> = (1..=4u64).map(H256::from_low_u64_be).collect();
 
         cache.get_account_code(hashes[0]).unwrap();
@@ -711,7 +711,7 @@ mod code_bytes_tests {
     /// and `code_bytes` SHALL still count every distinct code once.
     #[test]
     fn seeding_keeps_the_union_and_counts_code_once() {
-        let size = code_for(H256::zero()).size() as u64;
+        let size = code_for(H256::from_low_u64_be(1)).size() as u64;
         let hash = H256::from_low_u64_be;
         let address = Address::from_low_u64_be;
         for (carried_codes, cached_codes) in [(1..=5u64, 5..=6u64), (5..=6u64, 1..=5u64)] {
