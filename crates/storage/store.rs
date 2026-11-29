@@ -6806,10 +6806,11 @@ mod account_code_tests {
         };
         let mut charged = 0;
         for i in 0..4096u64 {
+            // Every entry the same size: the distinct bytes go last, where one that reads as a
+            // PUSH cannot hide every JUMPDEST and empty the bitmap, and the hashes start at 1,
+            // because the zero hash marks initcode, which has no analysis slot.
             let mut bytecode = vec![JUMPDEST; 32];
-            bytecode[..8].copy_from_slice(&i.to_be_bytes());
-            // Hashes from 1: the zero hash marks initcode, which carries no analysis slot and
-            // so is smaller than every other entry here.
+            bytecode[24..].copy_from_slice(&i.to_be_bytes());
             let code = Code::from_bytecode_unchecked(bytecode.into(), H256::from_low_u64_be(i + 1));
             charged = code.size() as u64 + CODE_CACHE_ENTRY_OVERHEAD;
             cache.insert(&code).unwrap();
