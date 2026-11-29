@@ -172,9 +172,18 @@ pub struct CodeAnalysisCell(Option<Arc<CodeAnalysisSlot>>);
 
 impl CodeAnalysisCell {
     /// A slot for deployed bytecode: a real hash and at least one byte. Initcode carries
-    /// the zero hash (see [`Code::hash`]).
+    /// the zero hash (see [`Code::hash`]). zkVM guests get no slot: they run each bytecode a
+    /// few times under allocators that never free, so they keep the opcode table.
     fn for_code(hash: H256, code: &[u8]) -> Self {
-        if hash.is_zero() || code.is_empty() {
+        let zkvm_guest = cfg!(any(
+            feature = "sp1",
+            feature = "risc0",
+            feature = "zisk",
+            feature = "openvm",
+            target_arch = "riscv32",
+            target_arch = "riscv64"
+        ));
+        if zkvm_guest || hash.is_zero() || code.is_empty() {
             return Self(None);
         }
         Self(Some(Arc::new(CodeAnalysisSlot {

@@ -40,7 +40,9 @@
 //!   table stays on it until it ends, along with any frames it opens.
 //! - **When it runs.** Only from Shanghai on (the analysis assumes `PUSH0` is valid), never
 //!   with a struct-log tracer, the validation observer, `perf_opcode_timings` or debug mode
-//!   (whose MSTORE intercepts writes): those keep the classic loop, unchanged. Code without
+//!   (whose MSTORE intercepts writes): those keep the classic loop, unchanged. zkVM guests
+//!   (the `sp1`, `risc0`, `zisk` and `openvm` features, or a RISC-V target) keep it too:
+//!   they run each bytecode a few times, under allocators that never free. Code without
 //!   an analysis (initcode, empty code, code over the analysis budget) runs on the opcode
 //!   table.
 
@@ -67,7 +69,15 @@ impl<'a> VM<'a> {
     /// Whether this execution runs on the block dispatch. See the module docs.
     pub(crate) fn block_dispatch_enabled(&self) -> bool {
         self.analyzed_dispatch
-            && !cfg!(feature = "perf_opcode_timings")
+            && !cfg!(any(
+                feature = "perf_opcode_timings",
+                feature = "sp1",
+                feature = "risc0",
+                feature = "zisk",
+                feature = "openvm",
+                target_arch = "riscv32",
+                target_arch = "riscv64"
+            ))
             && !self.debug_mode.enabled
             && self.env.config.fork >= Fork::Shanghai
     }
