@@ -15,7 +15,6 @@
 #[cfg(feature = "rayon")]
 use crate::PrewarmedEntry;
 use crate::{Blockchain, BlockchainType};
-#[cfg(feature = "rayon")]
 use ethrex_common::H256;
 #[cfg(feature = "rayon")]
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
@@ -95,6 +94,45 @@ fn select_warm_set(
         }
     }
     out
+}
+
+/// The tx hashes warmed during a slot, by sender, in nonce order: each entry is
+/// the sender's whole group as the last completed warming ran it (see
+/// [`select_delta`]).
+#[cfg_attr(not(feature = "rayon"), allow(dead_code))]
+type WarmedSenders = FxHashMap<Address, Vec<H256>>;
+
+/// Picks the sender groups of a warm set that still need warming this slot.
+/// `warm_set` is [`select_warm_set`]'s output with each tx's hash; its sender
+/// groups are contiguous and nonce-ordered. A sender whose group is exactly the
+/// hash list in `warmed_senders` is skipped: the same txs from the same parent
+/// state would read nothing new. Every other sender (new, or whose group gained,
+/// lost or replaced a tx) keeps its whole group from its head nonce, never just
+/// the new txs, because `warm_txs` runs each group from parent state and a
+/// successor needs its predecessors' nonce, balance and state changes. Returns
+/// the txs to warm and, for each sender among them, the hash list to record in
+/// `warmed_senders` once their warming completes.
+#[cfg_attr(not(feature = "rayon"), allow(dead_code))]
+fn select_delta(
+    warm_set: Vec<(Transaction, Address, H256)>,
+    warmed_senders: &WarmedSenders,
+) -> (Vec<(Transaction, Address)>, WarmedSenders) {
+    let mut delta = Vec::new();
+    let mut to_record = WarmedSenders::default();
+    let mut txs = warm_set.into_iter().peekable();
+    while let Some((tx, sender, hash)) = txs.next() {
+        let mut group = vec![(tx, sender)];
+        let mut hashes = vec![hash];
+        while let Some((tx, _, hash)) = txs.next_if(|(_, next, _)| *next == sender) {
+            group.push((tx, sender));
+            hashes.push(hash);
+        }
+        if warmed_senders.get(&sender) != Some(&hashes) {
+            delta.extend(group);
+            to_record.insert(sender, hashes);
+        }
+    }
+    (delta, to_record)
 }
 
 /// Per-pass cap on warmed txs per sender. Deep same-sender queues beyond
@@ -200,7 +238,7 @@ fn filter_ready(
 }
 
 /// Truncates each sender's snapshot group to at most `cap` txs, preserving
-/// nonce order. Every pass warms a sender's pending prefix from nonce 0, so
+/// nonce order. A pass warms a sender's ready prefix from its head nonce, so
 /// capping the per-snapshot group bounds the slot's per-sender depth with no
 /// cross-pass accounting; senders left empty are removed.
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
@@ -496,19 +534,23 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     let mut walked_slots: SeededHashSet<(Address, H256)> = Default::default();
     let mut merkle_paths: u64 = 0;
     let mut sender_nonces = SenderNonces::default();
+    let mut warmed_senders = WarmedSenders::default();
+    // Txs handed to `warm_txs` over the slot, counting re-warmed groups each time.
+    let mut delta_txs: usize = 0;
     let mut passes: u32 = 0;
     let mut any_err = false;
     // `None` forces the first snapshot regardless of the counter's value.
     let mut last_seq: Option<u64> = None;
 
-    // Refreshing delta passes: re-warm each sender's full pending prefix every
-    // time the mempool changes, until the next block arrives (cancel) or the
-    // slot boundary (deadline). Warming from nonce 0 (rather than only new
-    // arrivals) lets a sender's successor txs validate against their
-    // predecessors' state within one `warm_txs` call; the already-cached reads
-    // make the replay cheap. Most included txs are sent moments before their
-    // block, so a single start-of-slot pass would miss them. All deltas share
-    // `cache`, so later passes get faster as the slot's state accumulates.
+    // Refreshing delta passes: every time the mempool changes, select the warm
+    // set again and warm the senders whose selected txs changed since their last
+    // warming (see `select_delta`), until the next block arrives (cancel) or the
+    // slot boundary (deadline). A changed sender is warmed from its head nonce
+    // (rather than only its new txs) so its successor txs validate against their
+    // predecessors' state within one `warm_txs` call. Most included txs are sent
+    // moments before their block, so a single start-of-slot pass would miss them.
+    // All deltas share `cache`, so later passes get faster as the slot's state
+    // accumulates.
     loop {
         if should_stop() {
             break;
@@ -535,14 +577,23 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                 break;
             };
             let capped = cap_sender_depth(ready, MAX_WARMED_TXS_PER_SENDER_PER_PASS);
-            let warm_set = select_warm_set(capped, base_fee, gas_budget);
-            if !warm_set.is_empty() {
-                for (tx, _) in &warm_set {
-                    warmed_union.insert(tx.hash(&NativeCrypto), tx.gas_limit());
-                }
+            // Hash each selected tx once, for both the slot tally and the delta.
+            let warm_set: Vec<(Transaction, Address, H256)> =
+                select_warm_set(capped, base_fee, gas_budget)
+                    .into_iter()
+                    .map(|(tx, sender)| {
+                        let hash = tx.hash(&NativeCrypto);
+                        (tx, sender, hash)
+                    })
+                    .collect();
+            for (tx, _, hash) in &warm_set {
+                warmed_union.insert(*hash, tx.gas_limit());
+            }
+            let (delta, to_record) = select_delta(warm_set, &warmed_senders);
+            if !delta.is_empty() {
                 // `warm_txs` takes borrowed transactions; bridge the owned set.
                 let view: Vec<(&Transaction, Address)> =
-                    warm_set.iter().map(|(tx, s)| (tx, *s)).collect();
+                    delta.iter().map(|(tx, s)| (tx, *s)).collect();
                 let result = pool.install(|| {
                     LEVM::warm_txs(
                         &view,
@@ -553,7 +604,13 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                         &should_stop,
                     )
                 });
+                // A stopped or failed call may have left groups unfinished, so
+                // only a completed one marks its senders as warmed.
+                if result.is_ok() && !should_stop() {
+                    warmed_senders.extend(to_record);
+                }
                 any_err |= result.is_err();
+                delta_txs += view.len();
                 passes += 1;
                 merkle_paths += warm_merkle_paths(
                     blockchain,
@@ -587,10 +644,11 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     };
     let total_gas: u64 = warmed_union.values().sum();
     info!(
-        "Prewarm pass for block {}: {} txs, {} gas, passes={}, merkle_paths={}, code_bytes={}, {:?}, stop={}, err={}",
+        "Prewarm pass for block {}: {} txs, {} gas, delta_txs={}, passes={}, merkle_paths={}, code_bytes={}, {:?}, stop={}, err={}",
         header.number,
         warmed_union.len(),
         total_gas,
+        delta_txs,
         passes,
         merkle_paths,
         cache.code_bytes(),
@@ -848,6 +906,85 @@ mod tests {
         // Budget 40k: tx0 (30k) is under, tx1 crosses to 60k and is included, tx2 is not.
         let set = select_warm_set(map, Some(1), 40_000);
         assert_eq!(set.len(), 2);
+    }
+
+    /// One `select_warm_set` output entry with its hash, as `run_pass` builds it.
+    fn warm_entry(sender_byte: u8, nonce: u64, tip: u64) -> (Transaction, Address, H256) {
+        let (sender, mtx) = make_tx(sender_byte, nonce, 100, tip, 21_000);
+        let tx = mtx.transaction().clone();
+        let hash = tx.hash(&ethrex_crypto::NativeCrypto);
+        (tx, sender, hash)
+    }
+
+    fn nonces_and_senders(delta: &[(Transaction, Address)]) -> Vec<(u64, Address)> {
+        delta.iter().map(|(tx, s)| (tx.nonce(), *s)).collect()
+    }
+
+    #[test]
+    fn select_delta_skips_unchanged_senders() {
+        let a = Address::repeat_byte(0xaa);
+        let b = Address::repeat_byte(0xbb);
+        let selection = || {
+            vec![
+                warm_entry(0xaa, 0, 50),
+                warm_entry(0xaa, 1, 50),
+                warm_entry(0xbb, 0, 40),
+            ]
+        };
+        let mut warmed = WarmedSenders::default();
+
+        // First refresh of the slot: every sender is new.
+        let (delta, to_record) = select_delta(selection(), &warmed);
+        assert_eq!(nonces_and_senders(&delta), vec![(0, a), (1, a), (0, b)]);
+        warmed.extend(to_record);
+
+        // Same selection on the next refresh: an empty delta, so `run_pass`
+        // skips both `warm_txs` and the merkle walk.
+        let (delta, to_record) = select_delta(selection(), &warmed);
+        assert!(delta.is_empty());
+        assert!(to_record.is_empty());
+    }
+
+    #[test]
+    fn select_delta_rewarms_sender_with_appended_tx_from_head_nonce() {
+        let a = Address::repeat_byte(0xaa);
+        let mut warmed = WarmedSenders::default();
+        let (_, to_record) = select_delta(
+            vec![warm_entry(0xaa, 0, 50), warm_entry(0xbb, 0, 40)],
+            &warmed,
+        );
+        warmed.extend(to_record);
+
+        // Sender a's successor arrives: a is warmed again from nonce 0 so nonce
+        // 1 runs on top of nonce 0's effects; unchanged b is skipped.
+        let a1 = warm_entry(0xaa, 1, 50);
+        let a1_hash = a1.2;
+        let (delta, to_record) = select_delta(
+            vec![warm_entry(0xaa, 0, 50), a1, warm_entry(0xbb, 0, 40)],
+            &warmed,
+        );
+        assert_eq!(nonces_and_senders(&delta), vec![(0, a), (1, a)]);
+        assert_eq!(to_record.len(), 1);
+        assert_eq!(to_record[&a], vec![warm_entry(0xaa, 0, 50).2, a1_hash]);
+    }
+
+    #[test]
+    fn select_delta_rewarms_sender_with_replaced_tx_from_head_nonce() {
+        let a = Address::repeat_byte(0xaa);
+        let mut warmed = WarmedSenders::default();
+        let (_, to_record) = select_delta(
+            vec![warm_entry(0xaa, 0, 50), warm_entry(0xaa, 1, 50)],
+            &warmed,
+        );
+        warmed.extend(to_record);
+
+        // Nonce 0 is replaced by a higher-tip tx: the whole group runs again.
+        let (delta, to_record) = select_delta(
+            vec![warm_entry(0xaa, 0, 60), warm_entry(0xaa, 1, 50)],
+            &warmed,
+        );
+        assert_eq!(nonces_and_senders(&delta), vec![(0, a), (1, a)]);
+        assert_eq!(to_record[&a][0], warm_entry(0xaa, 0, 60).2);
     }
 
     #[test]
