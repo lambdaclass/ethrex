@@ -516,6 +516,8 @@ pub(crate) fn analyze(code: &Code) -> Result<AnalyzedCode, AnalysisError> {
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
     clippy::indexing_slicing,
     clippy::as_conversions,
     reason = "tests"
@@ -655,7 +657,7 @@ mod tests {
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
                 // After a PUSH1, often a small value, likely a JUMPDEST of this code.
-                if bytes.last() == Some(&0x60) && seed % 2 == 0 {
+                if bytes.last() == Some(&0x60) && seed.is_multiple_of(2) {
                     bytes.push(u8::try_from((seed >> 24) % 64).unwrap());
                     continue;
                 }
@@ -700,7 +702,7 @@ mod tests {
                 let push = previous.expect("a PUSH right before the jump");
                 let value = match buf[push] {
                     0x60 => usize::from(buf[push + 1]),
-                    0x61 => usize::from(buf[push + 1]) << 8 | usize::from(buf[push + 2]),
+                    0x61 => (usize::from(buf[push + 1]) << 8) | usize::from(buf[push + 2]),
                     other => panic!("{other:#x} before a resolved jump"),
                 };
                 let target = a.blocks()[block.jump_target as usize];
