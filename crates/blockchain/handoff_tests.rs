@@ -997,3 +997,102 @@ async fn a_walk_that_fails_on_a_zero_slot_is_handed_to_discovery() {
         "the walk is handed to discovery: {counts:?}"
     );
 }
+
+/// Stores the contract's own balance in slot 0, unless called with value.
+fn self_balance_code() -> Bytes {
+    // SELFBALANCE.
+    const SELFBAL: u8 = 0x47;
+    Bytes::from(vec![
+        CALLVALUE, PUSH1, 9, JUMPI, SELFBAL, PUSH1, 0, SSTORE, STOP, JUMPDEST, STOP,
+    ])
+}
+
+/// Pays `amount` wei (below 256) to the caller, unless called with value.
+fn pay_caller_code(amount: u8) -> Bytes {
+    Bytes::from(vec![
+        CALLVALUE, PUSH1, 18, JUMPI, PUSH1, 0, PUSH1, 0, PUSH1, 0, PUSH1, 0, PUSH1, amount, CALLER,
+        GAS, CALL, POP, JUMPDEST, STOP,
+    ])
+}
+
+/// An account delegating to `target` under EIP-7702.
+fn delegated(target: Address, balance: u128) -> GenesisAccount {
+    let mut code = vec![0xef, 0x01, 0x00];
+    code.extend_from_slice(target.as_bytes());
+    GenesisAccount {
+        code: Bytes::from(code),
+        ..funded(balance)
+    }
+}
+
+#[tokio::test]
+async fn senders_paid_earlier_in_the_block() {
+    let slow = addr(0x7f);
+    let counter = addr(0x7e);
+    let mut first = Signer::new(70);
+    let mut payer = Signer::new(71);
+    let mut paid = Signer::new(72);
+    let mut chain = Signer::new(73);
+    let genesis = genesis([
+        (slow, contract(slow_loop_code(SLOW_ITERATIONS), 0)),
+        (counter, contract(counter_code(), 0)),
+        (first.address, funded(FUNDS)),
+        (payer.address, funded(FUNDS)),
+        (paid.address, funded(FUNDS)),
+        (chain.address, funded(FUNDS)),
+    ]);
+    // Behind a slow first transaction, two senders are paid before their own transactions run.
+    // Every result the warmer has ready holds: the senders' balances moved by credits only.
+    let txs = vec![
+        first.send(TxKind::Call(slow), 0, Bytes::new(), 9_000_000, 4),
+        payer.send(TxKind::Call(paid.address), 1_000, Bytes::new(), 21_000, 3),
+        payer.send(TxKind::Call(chain.address), 1_000, Bytes::new(), 21_000, 3),
+        paid.send(TxKind::Call(counter), 0, Bytes::new(), 200_000, 2),
+        chain.send(TxKind::Call(addr(0x7d)), 5, Bytes::new(), 21_000, 1),
+        chain.send(TxKind::Call(addr(0x7d)), 5, Bytes::new(), 21_000, 1),
+    ];
+    let counts = check(&genesis, &txs).await;
+    assert_eq!(counts.get("rejected"), 0, "{counts:?}");
+}
+
+#[tokio::test]
+async fn a_delegated_sender_and_a_contract_paying_out() {
+    let slow = addr(0x7c);
+    let reader = addr(0x7b);
+    let pay = addr(0x7a);
+    let mut first = Signer::new(74);
+    let mut payer = Signer::new(75);
+    let mut asking = Signer::new(76);
+    let mut delegating = Signer::new(77);
+    let genesis = genesis([
+        (slow, contract(slow_loop_code(SLOW_ITERATIONS), 0)),
+        (reader, contract(self_balance_code(), 0)),
+        (pay, contract(pay_caller_code(100), 150)),
+        (first.address, funded(FUNDS)),
+        (payer.address, funded(FUNDS)),
+        (asking.address, funded(FUNDS)),
+        (delegating.address, delegated(reader, FUNDS)),
+    ]);
+    // A delegated sender is paid, then calls itself and stores its own balance; a contract
+    // holding 150 pays 100 to one caller and cannot pay the next.
+    let txs = vec![
+        first.send(TxKind::Call(slow), 0, Bytes::new(), 9_000_000, 4),
+        payer.send(
+            TxKind::Call(delegating.address),
+            1_000,
+            Bytes::new(),
+            100_000,
+            3,
+        ),
+        payer.send(TxKind::Call(pay), 0, Bytes::new(), 100_000, 3),
+        delegating.send(
+            TxKind::Call(delegating.address),
+            0,
+            Bytes::new(),
+            100_000,
+            2,
+        ),
+        asking.send(TxKind::Call(pay), 0, Bytes::new(), 100_000, 2),
+    ];
+    check(&genesis, &txs).await;
+}

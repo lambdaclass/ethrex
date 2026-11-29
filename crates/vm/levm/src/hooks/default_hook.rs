@@ -94,7 +94,6 @@ impl Hook for DefaultHook {
             .checked_mul(vm.env.gas_limit.into())
             .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
 
-        vm.db.observe_balance(sender_address);
         validate_sender_balance(vm, sender_info.balance)?;
 
         // (2) INSUFFICIENT_MAX_FEE_PER_BLOB_GAS
@@ -864,6 +863,9 @@ pub fn validate_gas_allowance(vm: &mut VM<'_>) -> Result<(), TxValidationError> 
 
 pub fn validate_sender_balance(vm: &mut VM<'_>, sender_balance: U256) -> Result<(), VMError> {
     if vm.env.disable_balance_check {
+        // Nothing compares the sender's balance: record it as used exactly, so no recorded
+        // read admits a balance the checks below were never run against.
+        vm.db.observe_balance(vm.env.origin);
         return Ok(());
     }
 
@@ -890,6 +892,9 @@ pub fn validate_sender_balance(vm: &mut VM<'_>, sender_balance: U256) -> Result<
         .checked_add(max_blob_gas_cost)
         .ok_or(TxValidationError::InsufficientAccountFunds)?;
 
+    // The upfront cost is a bound on the sender's starting balance, not a use of its value.
+    vm.db
+        .observe_balance_check(vm.env.origin, sender_balance, balance_for_valid_tx);
     if sender_balance < balance_for_valid_tx {
         return Err(TxValidationError::InsufficientAccountFunds.into());
     }
@@ -923,6 +928,23 @@ pub fn deduct_caller(
     // because if the upfront cost is bigger than U256, then,
     // technically, the sender will not be able to pay it.
 
+    // The deduction compares the sender's balance against the cost: a bound on its starting
+    // balance, like the check in `validate_sender_balance`. The sender is loaded already; the
+    // balance is read from the cache so the read adds no access of its own.
+    if vm.db.tx_reads.is_some() {
+        match vm
+            .db
+            .current_accounts_state
+            .get(&sender_address)
+            .map(|sender| sender.info.balance)
+        {
+            Some(sender_balance) => {
+                vm.db
+                    .observe_balance_check(sender_address, sender_balance, up_front_cost)
+            }
+            None => vm.db.observe_balance(sender_address),
+        }
+    }
     vm.decrease_account_balance(sender_address, up_front_cost)
         .map_err(|_| TxValidationError::InsufficientAccountFunds)?;
 

@@ -56,6 +56,8 @@ struct MockStore {
     slow: Option<(Address, Duration)>,
     /// A slot whose read fails.
     failing: Option<(Address, H256)>,
+    /// Whether Prague is active, for EIP-7702 delegations.
+    prague: bool,
 }
 
 impl MockStore {
@@ -81,6 +83,30 @@ impl MockStore {
         self.storage
             .insert((address, H256::from_low_u64_be(slot)), U256::from(value));
         self
+    }
+
+    fn nonce(mut self, address: Address, nonce: u64) -> Self {
+        if let Some(account) = self.accounts.get_mut(&address) {
+            account.nonce = nonce;
+        }
+        self
+    }
+
+    /// Activates Prague, with the system contracts its blocks call holding a STOP.
+    fn prague(self) -> Self {
+        let store = [
+            crate::system_contracts::HISTORY_STORAGE_ADDRESS,
+            crate::system_contracts::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+            crate::system_contracts::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+        ]
+        .iter()
+        .fold(self, |store, contract| {
+            store.account(contract.address, 0, &[0x00])
+        });
+        Self {
+            prague: true,
+            ..store
+        }
     }
 
     /// The store under a block's cache, as warming and execution see it.
@@ -112,7 +138,14 @@ impl Database for MockStore {
         Ok(H256::zero())
     }
     fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
-        Ok(chain_config())
+        Ok(if self.prague {
+            ChainConfig {
+                prague_time: Some(0),
+                ..chain_config()
+            }
+        } else {
+            chain_config()
+        })
     }
     fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
         let code = self.codes.get(&code_hash).cloned().unwrap_or_default();
@@ -838,4 +871,435 @@ fn a_read_ahead_stops_once_execution_moves_past_its_transaction() {
     assert!(warmed.stats().discovery_rounds.load(Ordering::Relaxed) <= rounds_when_moved_on + 1);
     assert!(moved_on.elapsed() < Duration::from_millis(500));
     cache.assert_settled();
+}
+
+// Blocks whose warmed results execution takes although state they did not use moved under
+// them, and blocks where what moved was used: either way the block SHALL execute to what it
+// executes to without the warmer, and the cases check which results were taken.
+
+/// What executing a block gave: the block, or the error that rejected it.
+type Outcome = Result<Executed, String>;
+
+/// Executes `block` like [`execute`], keeping the error of a block that fails.
+fn execute_outcome(block: &Block, store: MockStore, warm: bool) -> (Outcome, Option<WarmedTxs>) {
+    let store = store.cached();
+    let warmed = warm.then(|| WarmedTxs::new(block.body.transactions.len(), BLOCK_GAS_LIMIT));
+    if let Some(warmed) = &warmed {
+        LEVM::warm_block_with(
+            block,
+            store.clone(),
+            VMType::L1,
+            &NativeCrypto,
+            &AtomicBool::new(false),
+            None,
+            Some(warmed),
+            true,
+            true,
+        )
+        .unwrap();
+    }
+    let outcome = run_block(block, store, warmed.as_ref()).map_err(|error| format!("{error:?}"));
+    (outcome, warmed)
+}
+
+/// Warmed results execution took and rejected, from the block's metrics line.
+fn taken_and_rejected(warmed: &WarmedTxs) -> (u64, u64) {
+    let line = warmed.stats().to_string();
+    let count = |name: &str| -> u64 {
+        line.split_whitespace()
+            .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+            .unwrap()
+    };
+    (count("reused"), count("rejected"))
+}
+
+/// Executes the block `case` builds without the warmer and with its warmed results, asserts
+/// both give the same outcome, and returns it with the results taken and rejected.
+fn equivalent(case: impl Fn() -> (Block, MockStore)) -> (Outcome, (u64, u64)) {
+    let (block, store) = case();
+    let (without, _) = execute_outcome(&block, store, false);
+    let (block, store) = case();
+    let (with, warmed) = execute_outcome(&block, store, true);
+    assert_eq!(with, without, "the warmed results changed the block");
+    (with, taken_and_rejected(&warmed.unwrap()))
+}
+
+fn block_of(number: u64, transactions: Vec<Transaction>) -> Block {
+    let body = BlockBody {
+        transactions,
+        ommers: Vec::new(),
+        withdrawals: Some(Vec::new()),
+    };
+    Block::new(header(number), body)
+}
+
+fn prague_block_of(number: u64, transactions: Vec<Transaction>) -> Block {
+    let mut block = block_of(number, transactions);
+    block.header.requests_hash = Some(*ethrex_common::constants::DEFAULT_REQUESTS_HASH);
+    block
+}
+
+const FUNDS: u64 = 10u64.pow(18);
+
+/// The upfront cost of a [`call`] with a gas limit of 100_000 and no value.
+const UPFRONT: u64 = 100_000 * (BASE_FEE + 10);
+
+/// Pays `amount` to the caller, unless called with value.
+fn pay_caller_code(amount: u64) -> Vec<u8> {
+    let mut code = vec![0x34, 0x60, 26, 0x57]; // CALLVALUE, PUSH1 26, JUMPI
+    code.extend_from_slice(&[0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x67]); // 4 x PUSH1 0, PUSH8
+    code.extend_from_slice(&amount.to_be_bytes());
+    code.extend_from_slice(&[0x33, 0x5a, 0xf1, 0x50, 0x00]); // CALLER, GAS, CALL, POP, STOP
+    code.extend_from_slice(&[0x5b, 0x00]); // 26: JUMPDEST, STOP
+    code
+}
+
+/// Stores its own balance in slot 0, unless called with value.
+const SELF_BALANCE_CODE: [u8; 11] = [
+    0x34, 0x60, 9, 0x57, 0x47, 0x60, 0x00, 0x55, 0x00, 0x5b, 0x00,
+];
+
+/// Self-destructs to the caller, unless called with value.
+const DESTROY_CODE: [u8; 8] = [0x34, 0x60, 6, 0x57, 0x33, 0xff, 0x5b, 0x00];
+
+/// Writes slot 2 and reverts.
+const REVERT_CODE: [u8; 10] = [0x60, 7, 0x60, 2, 0x55, 0x60, 0, 0x60, 0, 0xfd];
+
+/// Creates an empty contract.
+const CREATE_CODE: [u8; 9] = [0x60, 0, 0x60, 0, 0x60, 0, 0xf0, 0x50, 0x00];
+
+/// Forwards the call's value to the coinbase.
+const TIP_CODE: [u8; 14] = [
+    0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x34, 0x41, 0x5a, 0xf1, 0x50, 0x00,
+];
+
+/// Stores `watched`'s balance in slot 1.
+fn balance_reader_code(watched: Address) -> Vec<u8> {
+    let mut code = vec![0x73];
+    code.extend_from_slice(watched.as_bytes());
+    code.extend_from_slice(&[0x31, 0x60, 1, 0x55, 0x00]);
+    code
+}
+
+/// An EIP-7702 delegation to `target`.
+fn delegation(target: Address) -> Vec<u8> {
+    let mut code = vec![0xef, 0x01, 0x00];
+    code.extend_from_slice(target.as_bytes());
+    code
+}
+
+/// A store with `keys` funded and the counter deployed.
+fn funded(keys: &[&SigningKey]) -> MockStore {
+    keys.iter()
+        .fold(MockStore::default(), |store, key| {
+            store.account(address_of(key), FUNDS, &[])
+        })
+        .account(counter(), 0, &COUNTER_CODE)
+        .slot(counter(), 0, 5)
+}
+
+/// A sender paid by an earlier transaction SHALL have its warmed result taken, with what it
+/// moved applied on top of the balance execution has; one that could not pay at the parent
+/// state has no result to take.
+#[test]
+fn a_sender_paid_earlier_in_the_block_keeps_its_result() {
+    let (payer, paid) = (key(20), key(21));
+    let (outcome, counts) = equivalent(|| {
+        let store = funded(&[&payer, &paid]);
+        let transactions = vec![
+            sign(&payer, call(0, address_of(&paid), 5_000, 21_000)),
+            sign(&paid, call(0, counter(), 0, 100_000)),
+        ];
+        (block_of(1, transactions), store)
+    });
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (2, 0));
+
+    let (outcome, counts) = equivalent(|| {
+        let store = funded(&[&payer]);
+        let transactions = vec![
+            sign(&payer, call(0, address_of(&paid), UPFRONT, 21_000)),
+            sign(&paid, call(0, counter(), 0, 100_000)),
+        ];
+        (block_of(1, transactions), store)
+    });
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (1, 0));
+}
+
+/// A sender whose own code an earlier transaction ran to pay out of its balance SHALL have its
+/// result taken while its balance still covers its upfront cost, and rejected below that, where
+/// the block is invalid with or without the warmer.
+#[test]
+fn a_sender_drained_by_an_earlier_transaction_keeps_its_upfront_cost_check() {
+    const DRAIN: u64 = 800_000;
+    let (caller, sender) = (&key(22), &key(23));
+    let pay = Address::repeat_byte(0x71);
+    let case = |sender_balance: u64| {
+        move || {
+            let store = funded(&[caller])
+                .prague()
+                .account(address_of(sender), sender_balance, &delegation(pay))
+                .account(pay, 0, &pay_caller_code(DRAIN));
+            let transactions = vec![
+                sign(caller, call(0, address_of(sender), 0, 100_000)),
+                sign(sender, call(0, counter(), 0, 100_000)),
+            ];
+            (prague_block_of(1, transactions), store)
+        }
+    };
+    // Left with exactly its upfront cost.
+    let (outcome, counts) = equivalent(case(UPFRONT + DRAIN));
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (2, 0));
+    // Left one wei short of it, well above what the transaction would take: the block is
+    // invalid, and fails before its second transaction is counted.
+    let (outcome, counts) = equivalent(case(UPFRONT + DRAIN - 1));
+    let error = outcome.unwrap_err();
+    assert!(error.contains("Insufficient account funds"), "{error}");
+    assert_eq!(counts, (1, 0));
+}
+
+/// A sender's chain of transactions paid in the middle by another sender SHALL keep its results,
+/// whether its group warms whole or split into one unit per transaction.
+#[test]
+fn a_sender_chain_paid_in_the_middle_keeps_its_results() {
+    let (chain, payer, filler) = (&key(24), &key(25), &key(48));
+    let case = |gas_limit: u64| {
+        move || {
+            // A nonce other than zero lets the payment's result take the chain's moved nonce.
+            let store = funded(&[chain, payer, filler]).nonce(address_of(chain), 1);
+            let mut transactions = vec![
+                sign(chain, call(1, counter(), 0, gas_limit)),
+                sign(payer, call(0, address_of(chain), 5_000, 21_000)),
+                sign(chain, call(2, counter(), 0, gas_limit)),
+                sign(chain, call(3, counter(), 0, gas_limit)),
+            ];
+            if gas_limit < 1_000_000 {
+                // A transfer declaring most of the block's gas keeps the light chain's share
+                // low enough for its group to warm whole.
+                let idle = Address::repeat_byte(0x7b);
+                transactions.push(sign(filler, call(0, idle, 1, 20_000_000)));
+            }
+            (block_of(1, transactions), store)
+        }
+    };
+    // Whole: every result is taken.
+    let (outcome, counts) = equivalent(case(100_000));
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (5, 0));
+    // Split: only the chain's first transaction has a result, besides the payment.
+    let (outcome, counts) = equivalent(case(6_000_000));
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (2, 0));
+}
+
+/// A reverting transaction from a sender whose balance moved SHALL have its result taken, its
+/// returned value and fee applied on top.
+#[test]
+fn a_reverting_transaction_of_a_paid_sender_keeps_its_result() {
+    let (payer, sender) = (key(26), key(27));
+    let reverter = Address::repeat_byte(0x72);
+    let (outcome, counts) = equivalent(|| {
+        let store = funded(&[&payer, &sender]).account(reverter, 0, &REVERT_CODE);
+        let transactions = vec![
+            sign(&payer, call(0, address_of(&sender), 5_000, 21_000)),
+            sign(&sender, call(0, reverter, 5, 100_000)),
+        ];
+        (block_of(1, transactions), store)
+    });
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (2, 0));
+}
+
+/// A self-destruct moves the exact balance it reads: a result SHALL be taken while that balance
+/// holds, with its beneficiary's credit on top of what execution has, and rejected once it moved.
+#[test]
+fn self_destructs_use_the_exact_balance() {
+    let [payer, beneficiary, funder, last] = [key(28), key(29), key(30), key(31)];
+    let destroyed = Address::repeat_byte(0x73);
+    let (outcome, counts) = equivalent(|| {
+        let store = funded(&[&payer, &beneficiary, &funder, &last]).account(
+            destroyed,
+            1_000,
+            &DESTROY_CODE,
+        );
+        let transactions = vec![
+            // Moves the beneficiary's balance.
+            sign(&payer, call(0, address_of(&beneficiary), 5_000, 21_000)),
+            // Takes the 1_000 the destroyed contract holds.
+            sign(&beneficiary, call(0, destroyed, 0, 100_000)),
+            // Pays it 7, after it was emptied.
+            sign(&funder, call(0, destroyed, 7, 100_000)),
+            // Takes the 7.
+            sign(&last, call(0, destroyed, 0, 100_000)),
+        ];
+        (block_of(1, transactions), store)
+    });
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (2, 2));
+}
+
+/// A transfer only compares the payer's balance against its value: a result SHALL be taken
+/// while the balance stays on the side of the value the warmer saw, and rejected once it
+/// crosses it, at the bound itself and one wei to either side.
+#[test]
+fn transfer_values_bound_the_payer_balance() {
+    const AMOUNT: u64 = 1_000;
+    let (first, second) = (&key(32), &key(33));
+    let pay = Address::repeat_byte(0x74);
+    // The first transaction takes `AMOUNT` out of the payer, or pays it `credit`; the second
+    // asks it for `AMOUNT`.
+    let case = |payer_balance: u64, credit: u64| {
+        move || {
+            let store =
+                funded(&[first, second]).account(pay, payer_balance, &pay_caller_code(AMOUNT));
+            let transactions = vec![
+                sign(first, call(0, pay, credit, 100_000)),
+                sign(second, call(0, pay, 0, 100_000)),
+            ];
+            (block_of(1, transactions), store)
+        }
+    };
+    // The warmed transfer went through: its result holds while the payer keeps `AMOUNT`.
+    for (payer_balance, taken) in [
+        (2 * AMOUNT - 1, false),
+        (2 * AMOUNT, true),
+        (2 * AMOUNT + 1, true),
+    ] {
+        let (outcome, counts) = equivalent(case(payer_balance, 0));
+        assert!(outcome.is_ok());
+        assert_eq!(
+            counts,
+            (1 + u64::from(taken), u64::from(!taken)),
+            "{payer_balance}"
+        );
+    }
+    // The warmed transfer failed: its result holds while the payer stays below `AMOUNT`.
+    for (credit, taken) in [(9, true), (10, false), (11, false)] {
+        let (outcome, counts) = equivalent(case(AMOUNT - 10, credit));
+        assert!(outcome.is_ok());
+        assert_eq!(
+            counts,
+            (1 + u64::from(taken), u64::from(!taken)),
+            "{credit}"
+        );
+    }
+}
+
+/// A delegated sender whose code reads its own balance SHALL have its result rejected once
+/// that balance moved, and taken while it did not.
+#[test]
+fn a_delegated_sender_reading_its_own_balance() {
+    let (payer, sender) = (&key(34), &key(35));
+    let reader = Address::repeat_byte(0x75);
+    let case = |paid: bool| {
+        move || {
+            let store = funded(&[payer])
+                .prague()
+                .account(address_of(sender), FUNDS, &delegation(reader))
+                .account(reader, 0, &SELF_BALANCE_CODE);
+            let first = if paid {
+                call(0, address_of(sender), 5_000, 100_000)
+            } else {
+                call(0, counter(), 0, 100_000)
+            };
+            let transactions = vec![
+                sign(payer, first),
+                sign(sender, call(0, address_of(sender), 0, 100_000)),
+            ];
+            (prague_block_of(1, transactions), store)
+        }
+    };
+    let (outcome, counts) = equivalent(case(true));
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (1, 1));
+    let (outcome, counts) = equivalent(case(false));
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (2, 0));
+}
+
+/// A credit to an account SHALL keep a later credit's result, and SHALL reject the result of a
+/// transaction that read the account's balance.
+#[test]
+fn the_balance_of_a_credited_account() {
+    let [payer, reading, crediting] = [key(36), key(37), key(38)];
+    let watched = Address::repeat_byte(0x76);
+    let reader = Address::repeat_byte(0x77);
+    let (outcome, counts) = equivalent(|| {
+        let store = funded(&[&payer, &reading, &crediting])
+            .account(watched, 1, &[])
+            .account(reader, 0, &balance_reader_code(watched));
+        let transactions = vec![
+            sign(&payer, call(0, watched, 5_000, 21_000)),
+            sign(&reading, call(0, reader, 0, 100_000)),
+            sign(&crediting, call(0, watched, 7, 21_000)),
+        ];
+        (block_of(1, transactions), store)
+    });
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (2, 1));
+}
+
+/// Every fee moves the coinbase's balance, so a transaction that touches the coinbase SHALL
+/// leave no result, whether it pays it, reads it or is sent by it; the rest keep theirs.
+#[test]
+fn coinbase_interactions() {
+    let [builder, payer, tipper, reading, other] = [key(39), key(40), key(41), key(42), key(43)];
+    let tip = Address::repeat_byte(0x78);
+    let reader = Address::repeat_byte(0x79);
+    let coinbase = address_of(&builder);
+    let (outcome, counts) = equivalent(|| {
+        let store = funded(&[&builder, &payer, &tipper, &reading, &other])
+            .account(tip, 0, &TIP_CODE)
+            .account(reader, 0, &balance_reader_code(coinbase));
+        let transactions = vec![
+            sign(&payer, call(0, coinbase, 5_000, 21_000)),
+            sign(&tipper, call(0, tip, 3_000, 100_000)),
+            sign(&reading, call(0, reader, 0, 100_000)),
+            sign(&builder, call(0, counter(), 0, 100_000)),
+            sign(&other, call(0, Address::repeat_byte(0x7c), 1, 21_000)),
+        ];
+        let mut block = block_of(1, transactions);
+        block.header.coinbase = coinbase;
+        (block, store)
+    });
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (1, 0));
+}
+
+/// A nonce a transaction did not use SHALL keep its result when it moved, with the result's
+/// change applied on top; a contract creation's deployer nonce SHALL reject it.
+#[test]
+fn nonces_count_where_the_transaction_used_them() {
+    let [moved, payer, first, second] = [key(44), key(45), key(46), key(47)];
+    let (outcome, counts) = equivalent(|| {
+        let store = funded(&[&moved, &payer]).nonce(address_of(&moved), 3);
+        let transactions = vec![
+            sign(&moved, call(3, counter(), 0, 100_000)),
+            sign(&payer, call(0, address_of(&moved), 5_000, 21_000)),
+        ];
+        (block_of(1, transactions), store)
+    });
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (2, 0));
+
+    // The factory's first creation collides with an account at its address, so only the
+    // factory's nonce moves: the second creation goes to the next address.
+    let factory = Address::repeat_byte(0x7a);
+    let occupied = ethrex_common::evm::calculate_create_address(factory, 1);
+    let (outcome, counts) = equivalent(|| {
+        let store = funded(&[&first, &second])
+            .account(factory, 0, &CREATE_CODE)
+            .nonce(factory, 1)
+            .account(occupied, 0, &[])
+            .nonce(occupied, 1);
+        let transactions = vec![
+            sign(&first, call(0, factory, 0, 100_000)),
+            sign(&second, call(0, factory, 0, 100_000)),
+        ];
+        (block_of(1, transactions), store)
+    });
+    assert!(outcome.is_ok());
+    assert_eq!(counts, (1, 1));
 }

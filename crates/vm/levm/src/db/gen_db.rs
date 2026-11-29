@@ -218,6 +218,27 @@ pub struct TxReads {
     /// Accounts whose exact balance the transaction used, rather than only whether it is zero
     /// or what it added to it.
     pub balances: SeededHashSet<Address>,
+    /// Accounts whose balance the transaction only compared against values (its sender's
+    /// upfront cost, a transfer's value), with the starting balances that give every such
+    /// comparison the same outcome.
+    pub balance_bounds: SeededHashMap<Address, BalanceBounds>,
+    /// Accounts whose exact nonce the transaction used (a contract creation's address or an
+    /// authorization's check), rather than only whether it is zero.
+    pub nonces: SeededHashSet<Address>,
+}
+
+/// The starting balances of an account under which a transaction's `balance >= value`
+/// comparisons all come out as they did: at least `lower`, and below `upper` where one failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BalanceBounds {
+    pub lower: U256,
+    pub upper: Option<U256>,
+}
+
+impl BalanceBounds {
+    pub fn admit(&self, balance: U256) -> bool {
+        balance >= self.lower && self.upper.is_none_or(|upper| balance < upper)
+    }
 }
 
 /// An account as a transaction can observe it, without its storage.
@@ -625,6 +646,57 @@ impl GeneralizedDatabase {
             && let Some(reads) = self.tx_reads.as_mut()
         {
             reads.balances.insert(address);
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, that the transaction compared `address`'s balance,
+    /// `observed` at that point, against `value`. The comparison comes out the same for any
+    /// starting balance that keeps the compared balance on the same side of `value`, since what
+    /// the transaction moved in and out of `address` before it is the same. An account not
+    /// recorded as read, or a bound out of range, falls back to the exact balance.
+    pub fn observe_balance_check(&mut self, address: Address, observed: U256, value: U256) {
+        if self.reads_paused {
+            return;
+        }
+        let Some(reads) = self.tx_reads.as_mut() else {
+            return;
+        };
+        let Some(initial) = reads
+            .accounts
+            .get(&address)
+            .map(|account| account.info.balance)
+        else {
+            reads.balances.insert(address);
+            return;
+        };
+        if observed >= value {
+            // `start + (observed - initial) >= value` keeps holding while the start falls by
+            // at most the slack the comparison had.
+            let lower = initial.saturating_sub(observed.saturating_sub(value));
+            let bounds = reads.balance_bounds.entry(address).or_default();
+            bounds.lower = bounds.lower.max(lower);
+        } else {
+            // `start + (observed - initial) < value` keeps holding while the start rises by
+            // less than the shortfall.
+            match initial.checked_add(value.saturating_sub(observed)) {
+                Some(upper) => {
+                    let bounds = reads.balance_bounds.entry(address).or_default();
+                    bounds.upper = Some(bounds.upper.map_or(upper, |u| u.min(upper)));
+                }
+                None => {
+                    reads.balances.insert(address);
+                }
+            }
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, that the transaction uses `address`'s exact
+    /// nonce.
+    pub fn observe_nonce(&mut self, address: Address) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+        {
+            reads.nonces.insert(address);
         }
     }
 
@@ -1333,5 +1405,86 @@ mod tx_reads_tests {
         assert_eq!(reads.accounts[&holder()].info.balance, U256::from(10));
         assert_eq!(reads.slots[&(holder(), key)], U256::from(5));
         assert!(!reads.accounts.contains_key(&Address::repeat_byte(2)));
+    }
+
+    fn bounds(lower: u64, upper: Option<u64>) -> BalanceBounds {
+        BalanceBounds {
+            lower: U256::from(lower),
+            upper: upper.map(U256::from),
+        }
+    }
+
+    /// Bounds SHALL admit a balance from `lower` up to, and not including, `upper`.
+    #[test]
+    fn balance_bounds_admit_only_between_them() {
+        let open = BalanceBounds::default();
+        assert!(open.admit(U256::zero()) && open.admit(U256::MAX));
+        let between = bounds(5, Some(8));
+        assert!(!between.admit(U256::from(4)));
+        assert!(between.admit(U256::from(5)) && between.admit(U256::from(7)));
+        assert!(!between.admit(U256::from(8)));
+        assert!(!bounds(5, Some(5)).admit(U256::from(5)));
+        assert!(bounds(0, None).admit(U256::zero()));
+        assert!(!bounds(0, Some(0)).admit(U256::zero()));
+    }
+
+    /// A balance compared against a value SHALL bound the account's starting balance on the side
+    /// the comparison came out: one that passed lets the start fall by the slack it had, one that
+    /// failed keeps the start below itself plus the shortfall. Each comparison tightens the bounds.
+    #[test]
+    fn balance_checks_bound_the_starting_balance() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.tx_reads = Some(TxReads::default());
+        // The holder starts at 10.
+        db.get_account(holder()).unwrap();
+        let bounds_now = |db: &GeneralizedDatabase| {
+            db.tx_reads.as_ref().unwrap().balance_bounds[&holder()].clone()
+        };
+
+        // It paid 3 out first, so it holds 7 when it sends 5: slack 2.
+        db.observe_balance_check(holder(), U256::from(7), U256::from(5));
+        assert_eq!(bounds_now(&db), bounds(8, None));
+        // It received 4, holds 14 and sends 5: slack 9, a looser bound that changes nothing.
+        db.observe_balance_check(holder(), U256::from(14), U256::from(5));
+        assert_eq!(bounds_now(&db), bounds(8, None));
+        // It holds 2 and fails to send 4: the start must stay below 12.
+        db.observe_balance_check(holder(), U256::from(2), U256::from(4));
+        assert_eq!(bounds_now(&db), bounds(8, Some(12)));
+        // It holds 2 and fails to send 3: below 11.
+        db.observe_balance_check(holder(), U256::from(2), U256::from(3));
+        assert_eq!(bounds_now(&db), bounds(8, Some(11)));
+        // It received more than the value before comparing: any start passes.
+        db.observe_balance_check(holder(), U256::from(30), U256::from(5));
+        assert_eq!(bounds_now(&db), bounds(8, Some(11)));
+
+        let reads = db.tx_reads.take().unwrap();
+        assert!(!reads.balances.contains(&holder()));
+    }
+
+    /// A comparison SHALL fall back to the exact balance where no bound stands for it: on an
+    /// account the reads do not hold, or with a cap past the largest balance. Paused reads SHALL
+    /// record nothing.
+    #[test]
+    fn balance_checks_without_a_bound_use_the_exact_balance() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.tx_reads = Some(TxReads::default());
+        let unread = Address::repeat_byte(2);
+        let paused = Address::repeat_byte(3);
+
+        db.observe_balance_check(unread, U256::from(1), U256::from(1));
+        db.get_account(holder()).unwrap();
+        db.observe_balance_check(holder(), U256::zero(), U256::MAX);
+        db.reads_paused = true;
+        db.get_account(paused).unwrap();
+        db.observe_balance_check(paused, U256::zero(), U256::one());
+        db.observe_nonce(paused);
+        db.reads_paused = false;
+        db.observe_nonce(holder());
+
+        let reads = db.tx_reads.take().unwrap();
+        assert!(reads.balances.contains(&unread) && reads.balances.contains(&holder()));
+        assert!(reads.balance_bounds.is_empty());
+        assert!(!reads.balances.contains(&paused) && !reads.nonces.contains(&paused));
+        assert!(reads.nonces.contains(&holder()));
     }
 }
