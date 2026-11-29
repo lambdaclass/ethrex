@@ -131,24 +131,72 @@ fn trim_to_ready(txs: Vec<MempoolTransaction>, account_nonce: u64) -> Vec<Mempoo
     ready
 }
 
+/// Account nonces read from parent state during a slot, by sender: `Some(nonce)`
+/// when the read succeeded, `None` when it failed (that sender is then left
+/// unfiltered). Parent state is fixed for the whole slot, so each sender is read
+/// once per slot rather than once per refresh.
+#[cfg_attr(not(feature = "rayon"), allow(dead_code))]
+type SenderNonces = FxHashMap<Address, Option<u64>>;
+
 /// Trims each sender's snapshot to its ready contiguous prefix (see
-/// [`trim_to_ready`]) using the account nonce from parent state. The nonce
-/// read goes through the warming cache, so it also warms the sender account;
-/// on a read error the sender is left unfiltered. Empty senders are removed.
-#[cfg(feature = "rayon")]
-fn filter_ready(
+/// [`trim_to_ready`]) using the sender's nonce in `sender_nonces`. A sender
+/// whose read failed, or that has no entry, is left unfiltered. Empty senders
+/// are removed.
+#[cfg_attr(not(feature = "rayon"), allow(dead_code))]
+fn trim_senders_to_ready(
     mut txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>>,
-    db: &dyn ethrex_vm::backends::LevmDatabase,
+    sender_nonces: &SenderNonces,
 ) -> FxHashMap<Address, Vec<MempoolTransaction>> {
-    use ethrex_vm::backends::LevmDatabase;
     txs_by_sender.retain(|sender, txs| {
-        if let Ok(acc) = LevmDatabase::get_account_state(db, *sender) {
+        if let Some(Some(nonce)) = sender_nonces.get(sender) {
             let taken = std::mem::take(txs);
-            *txs = trim_to_ready(taken, acc.nonce);
+            *txs = trim_to_ready(taken, *nonce);
         }
         !txs.is_empty()
     });
     txs_by_sender
+}
+
+/// Trims each sender's snapshot to its ready prefix (see
+/// [`trim_senders_to_ready`]), first reading on `pool`, in parallel, the account
+/// nonce of every sender not yet in `sender_nonces`. The reads go through the
+/// warming cache, so they also warm the sender accounts. Returns `None` once
+/// `should_stop` fires; senders whose read the stop skipped are not recorded.
+#[cfg(feature = "rayon")]
+fn filter_ready(
+    txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>>,
+    db: &dyn ethrex_vm::backends::LevmDatabase,
+    sender_nonces: &mut SenderNonces,
+    pool: &rayon::ThreadPool,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> Option<FxHashMap<Address, Vec<MempoolTransaction>>> {
+    use ethrex_vm::backends::LevmDatabase;
+    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+
+    let unread: Vec<Address> = txs_by_sender
+        .keys()
+        .filter(|sender| !sender_nonces.contains_key(*sender))
+        .copied()
+        .collect();
+    let read: Vec<(Address, Option<u64>)> = pool.install(|| {
+        unread
+            .par_iter()
+            .filter_map(|&sender| {
+                if should_stop() {
+                    return None;
+                }
+                let nonce = LevmDatabase::get_account_state(db, sender)
+                    .ok()
+                    .map(|account| account.nonce);
+                Some((sender, nonce))
+            })
+            .collect()
+    });
+    sender_nonces.extend(read);
+    if should_stop() {
+        return None;
+    }
+    Some(trim_senders_to_ready(txs_by_sender, sender_nonces))
 }
 
 /// Truncates each sender's snapshot group to at most `cap` txs, preserving
@@ -447,6 +495,7 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     let mut walked_accounts: SeededHashMap<Address, (H256, H256)> = Default::default();
     let mut walked_slots: SeededHashSet<(Address, H256)> = Default::default();
     let mut merkle_paths: u64 = 0;
+    let mut sender_nonces = SenderNonces::default();
     let mut passes: u32 = 0;
     let mut any_err = false;
     // `None` forces the first snapshot regardless of the counter's value.
@@ -476,7 +525,15 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
             };
             // Keep only each sender's ready contiguous prefix (drops stale +
             // gapped txs that would fail the nonce check and warm nothing).
-            let ready = filter_ready(txs_by_sender, cache_dyn.as_ref());
+            let Some(ready) = filter_ready(
+                txs_by_sender,
+                cache_dyn.as_ref(),
+                &mut sender_nonces,
+                pool,
+                &should_stop,
+            ) else {
+                break;
+            };
             let capped = cap_sender_depth(ready, MAX_WARMED_TXS_PER_SENDER_PER_PASS);
             let warm_set = select_warm_set(capped, base_fee, gas_budget);
             if !warm_set.is_empty() {
@@ -793,13 +850,70 @@ mod tests {
         assert_eq!(set.len(), 2);
     }
 
+    #[test]
+    fn trim_senders_to_ready_uses_cached_nonces() {
+        // Readable at nonce 5: stale 4 dropped, ready 5 kept.
+        let (readable, r4) = make_tx(0xaa, 4, 100, 50, 21_000);
+        let (_, r5) = make_tx(0xaa, 5, 100, 50, 21_000);
+        // Readable at nonce 0 but its lowest pending nonce is 2: nothing ready.
+        let (gapped, g2) = make_tx(0xbb, 2, 100, 50, 21_000);
+        // Read failed: left intact despite its gap.
+        let (unreadable, u7) = make_tx(0xcc, 7, 100, 50, 21_000);
+        // Never read (no entry): left intact too.
+        let (unread, n9) = make_tx(0xdd, 9, 100, 50, 21_000);
+
+        let mut map = FxHashMap::default();
+        map.insert(readable, vec![r4, r5]);
+        map.insert(gapped, vec![g2]);
+        map.insert(unreadable, vec![u7]);
+        map.insert(unread, vec![n9]);
+        let mut nonces = SenderNonces::default();
+        nonces.insert(readable, Some(5));
+        nonces.insert(gapped, Some(0));
+        nonces.insert(unreadable, None);
+
+        let trimmed = trim_senders_to_ready(map, &nonces);
+
+        assert_eq!(trimmed.len(), 3);
+        assert_eq!(trimmed[&readable].len(), 1);
+        assert_eq!(trimmed[&readable][0].transaction().nonce(), 5);
+        assert!(!trimmed.contains_key(&gapped));
+        assert_eq!(trimmed[&unreadable][0].transaction().nonce(), 7);
+        assert_eq!(trimmed[&unread][0].transaction().nonce(), 9);
+    }
+
+    #[cfg(feature = "rayon")]
+    fn test_pool() -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("test pool")
+    }
+
     // A `Database` whose `get_account_state` succeeds for one sender (returning
     // a fixed nonce) and fails for everyone else, to exercise `filter_ready`'s
-    // read-error branch. Every other method is unreachable from `filter_ready`.
+    // read-error branch, and counts the reads. Every other method is
+    // unreachable from `filter_ready`.
     #[cfg(feature = "rayon")]
     struct OneReadableSenderDb {
         ok_sender: Address,
         nonce: u64,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "rayon")]
+    impl OneReadableSenderDb {
+        fn new(ok_sender: Address, nonce: u64) -> Self {
+            Self {
+                ok_sender,
+                nonce,
+                reads: Default::default(),
+            }
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
     }
 
     #[cfg(feature = "rayon")]
@@ -809,6 +923,7 @@ mod tests {
             address: Address,
         ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError>
         {
+            self.reads.fetch_add(1, Ordering::Relaxed);
             if address == self.ok_sender {
                 Ok(ethrex_common::types::AccountState {
                     nonce: self.nonce,
@@ -867,11 +982,10 @@ mod tests {
         map.insert(ok, vec![ok4, ok5, ok6]);
         map.insert(bad, vec![bad7, bad8]);
 
-        let db = OneReadableSenderDb {
-            ok_sender: ok,
-            nonce: 5,
-        };
-        let filtered = filter_ready(map, &db);
+        let db = OneReadableSenderDb::new(ok, 5);
+        let mut nonces = SenderNonces::default();
+        let filtered =
+            filter_ready(map, &db, &mut nonces, &test_pool(), &|| false).expect("not stopped");
 
         // Readable sender is trimmed to its ready prefix (5, 6).
         let ok_txs = &filtered[&ok];
@@ -885,5 +999,52 @@ mod tests {
         assert_eq!(bad_txs.len(), 2);
         assert_eq!(bad_txs[0].transaction().nonce(), 7);
         assert_eq!(bad_txs[1].transaction().nonce(), 8);
+
+        // Both outcomes are kept for the rest of the slot: the nonce and the failed read.
+        assert_eq!(nonces[&ok], Some(5));
+        assert_eq!(nonces[&bad], None);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn filter_ready_reads_each_sender_once_per_slot() {
+        let snapshot = |extra: Option<u8>| {
+            let mut map = FxHashMap::default();
+            for sender_byte in [0xaa, 0xbb].into_iter().chain(extra) {
+                let (sender, tx) = make_tx(sender_byte, 5, 100, 50, 21_000);
+                map.insert(sender, vec![tx]);
+            }
+            map
+        };
+        let db = OneReadableSenderDb::new(Address::repeat_byte(0xaa), 5);
+        let pool = test_pool();
+        let mut nonces = SenderNonces::default();
+
+        filter_ready(snapshot(None), &db, &mut nonces, &pool, &|| false).expect("not stopped");
+        assert_eq!(db.reads(), 2);
+
+        // A later refresh reads only the sender it has not seen, including
+        // neither the readable sender nor the one whose read failed.
+        let filtered = filter_ready(snapshot(Some(0xcc)), &db, &mut nonces, &pool, &|| false)
+            .expect("not stopped");
+        assert_eq!(db.reads(), 3);
+        assert_eq!(filtered.len(), 3);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn filter_ready_records_nothing_once_stopped() {
+        let (sender, tx) = make_tx(0xaa, 5, 100, 50, 21_000);
+        let mut map = FxHashMap::default();
+        map.insert(sender, vec![tx]);
+        let db = OneReadableSenderDb::new(sender, 5);
+        let mut nonces = SenderNonces::default();
+
+        let filtered = filter_ready(map, &db, &mut nonces, &test_pool(), &|| true);
+
+        // A sender skipped by the stop must not be cached as unreadable.
+        assert!(filtered.is_none());
+        assert!(nonces.is_empty());
+        assert_eq!(db.reads(), 0);
     }
 }
