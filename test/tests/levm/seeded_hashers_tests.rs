@@ -71,9 +71,7 @@ fn call_frame_backup_is_seeded() {
 #[test]
 fn accessed_addresses_and_slots_are_seeded() {
     assert_seeded(AccessedAddresses::default().hasher());
-    let mut slots = AccessedStorageSlots::default();
-    assert_seeded(slots.hasher());
-    assert_seeded(slots.entry(Address::zero()).or_default().hasher());
+    assert_seeded(AccessedStorageSlots::default().hasher());
 }
 
 #[test]

@@ -51,9 +51,9 @@ pub type Storage = FxHashMap<U256, H256>;
 /// Addresses accessed by a transaction (EIP-2929). Seeded: contracts choose which
 /// addresses they touch.
 pub type AccessedAddresses = SeededHashSet<Address>;
-/// Storage slots accessed by a transaction, per address (EIP-2929). Seeded: contracts
-/// choose the slot keys.
-pub type AccessedStorageSlots = SeededHashMap<Address, SeededHashSet<H256>>;
+/// Storage slots accessed by a transaction (EIP-2929), keyed by address and slot so a
+/// warmth check is a single lookup. Seeded: contracts choose the slot keys.
+pub type AccessedStorageSlots = SeededHashSet<(Address, H256)>;
 
 /// Specifies whether the VM operates in L1 or L2 mode.
 #[derive(Debug, Clone, Copy, Default)]
@@ -82,49 +82,101 @@ pub enum VMType {
 /// [`revert_backup`] or commitment via [`commit_backup`]. This is used to handle
 /// nested calls where inner calls may fail and need to be reverted.
 ///
-/// Most fields are private by design. The backup mechanism only works correctly
-/// if data modifications are append-only.
+/// Every checkpoint shares the same collections, which always hold the whole
+/// transaction's view, so lookups never walk the checkpoints. Each change a revert
+/// must undo is appended to a journal: an insertion into one of the sets, or a
+/// transient storage write together with the value it replaced. A checkpoint records
+/// the journals' lengths, the log count and the refund. Pushing one is O(1);
+/// committing one only pops it, its entries now belonging to the enclosing checkpoint;
+/// reverting one undoes the entries recorded since it was pushed, newest first,
+/// truncates the logs and restores the refund.
+///
+/// Fields are private (except the refund, which the checkpoint restores as a value)
+/// so that every change goes through a method that journals it.
 #[derive(Debug, Default)]
 pub struct Substate {
-    /// Parent checkpoint for reverting on failure.
-    parent: Option<Box<Self>>,
     /// Fork of the enclosing transaction. Lets the warmth helpers treat precompile addresses as
-    /// always-warm without occupying a hashset slot (EIP-2929). Constant for a tx, so it is
-    /// carried forward across `push_backup` checkpoints.
+    /// always-warm without occupying a hashset slot (EIP-2929). Constant for a tx.
     fork: Fork,
     /// Accounts marked for self-destruction (deleted at end of transaction).
     selfdestruct_set: FxHashSet<Address>,
     /// Addresses accessed during execution (for EIP-2929 warm/cold gas costs).
     /// Precompiles are NOT stored here; they are warm by construction (see `is_warm_precompile`).
     accessed_addresses: AccessedAddresses,
-    /// Storage slots accessed per address (for EIP-2929 warm/cold gas costs).
+    /// Storage slots accessed during execution (for EIP-2929 warm/cold gas costs).
     accessed_storage_slots: AccessedStorageSlots,
+    /// Addresses of the transaction's access list, in list order. `make_access_list` reports
+    /// each of them, even one listed without storage keys. Set at construction, before any
+    /// checkpoint, so no revert removes them.
+    access_list_addresses: Vec<Address>,
     /// Accounts created during this transaction.
     created_accounts: FxHashSet<Address>,
     /// Accumulated gas refund (e.g., from storage clears).
     pub refunded_gas: u64,
     /// Transient storage (EIP-1153), cleared at end of transaction.
     transient_storage: TransientStorage,
-    /// Event logs emitted during execution.
+    /// Event logs emitted during execution, in emission order.
     logs: Vec<Log>,
+    /// Every insertion into the sets above, oldest first. Only inserted values are
+    /// recorded, so a value appears at most once and undoing it removes it.
+    journal: Vec<JournalEntry>,
+    /// Every transient storage write, oldest first, with the value it replaced.
+    transient_journal: Vec<TransientStorageWrite>,
+    /// Open checkpoints, innermost last. Each one's journal lengths are at most the current
+    /// lengths: a journal shrinks only by reverting or clearing down to the innermost
+    /// checkpoint, or by being emptied when no checkpoint is open.
+    checkpoints: Vec<Checkpoint>,
+}
+
+/// An insertion into one of the substate's sets, recorded so a revert can remove it.
+#[derive(Debug, Clone, Copy)]
+enum JournalEntry {
+    AccessedAddress(Address),
+    AccessedSlot(Address, H256),
+    Selfdestruct(Address),
+    CreatedAccount(Address),
+}
+
+/// A transient storage write, recorded with the value it replaced (`None` if the key had
+/// none) so a revert can put that value back.
+#[derive(Debug, Clone, Copy)]
+struct TransientStorageWrite {
+    key: (Address, U256),
+    previous: Option<U256>,
+}
+
+/// What a revert restores the substate to: the journals' lengths, the log count and the
+/// refund when the checkpoint was pushed.
+#[derive(Debug, Clone, Copy)]
+struct Checkpoint {
+    journal_len: usize,
+    transient_journal_len: usize,
+    logs_len: usize,
+    refunded_gas: u64,
 }
 
 impl Substate {
+    /// `access_list_addresses` are the addresses of the transaction's access list; see
+    /// `make_access_list`.
     pub fn from_accesses(
         fork: Fork,
         accessed_addresses: AccessedAddresses,
         accessed_storage_slots: AccessedStorageSlots,
+        access_list_addresses: Vec<Address>,
     ) -> Self {
         Self {
-            parent: None,
             fork,
             selfdestruct_set: FxHashSet::default(),
             accessed_addresses,
             accessed_storage_slots,
+            access_list_addresses,
             created_accounts: FxHashSet::default(),
             refunded_gas: 0,
             transient_storage: TransientStorage::default(),
             logs: Vec::new(),
+            journal: Vec::new(),
+            transient_journal: Vec::new(),
+            checkpoints: Vec::new(),
         }
     }
 
@@ -154,118 +206,111 @@ impl Substate {
     /// Push a checkpoint that can be either reverted or committed. All data up to this point is
     /// still accessible.
     pub fn push_backup(&mut self) {
-        let parent = mem::take(self);
-        self.refunded_gas = parent.refunded_gas;
-        // Carry the fork forward so child checkpoints keep the same precompile-warmth view.
-        self.fork = parent.fork;
-        self.parent = Some(Box::new(parent));
+        self.checkpoints.push(Checkpoint {
+            journal_len: self.journal.len(),
+            transient_journal_len: self.transient_journal.len(),
+            logs_len: self.logs.len(),
+            refunded_gas: self.refunded_gas,
+        });
     }
 
-    /// Pop and merge with the last backup.
+    /// Pop the last checkpoint, keeping every change made since it was pushed: they now belong
+    /// to the enclosing checkpoint, which a later revert can still undo.
     ///
     /// Does nothing if the substate has no backup.
     pub fn commit_backup(&mut self) {
-        if let Some(parent) = self.parent.as_mut() {
-            let mut delta = mem::take(parent);
-            mem::swap(self, &mut delta);
-
-            self.selfdestruct_set.extend(delta.selfdestruct_set);
-            self.accessed_addresses.extend(delta.accessed_addresses);
-            for (address, slot_set) in delta.accessed_storage_slots {
-                self.accessed_storage_slots
-                    .entry(address)
-                    .or_default()
-                    .extend(slot_set);
-            }
-            self.created_accounts.extend(delta.created_accounts);
-            self.refunded_gas = delta.refunded_gas;
-            self.transient_storage.extend(delta.transient_storage);
-            self.logs.extend(delta.logs);
+        if self.checkpoints.pop().is_some() {
+            self.drop_journals_if_no_checkpoint();
         }
     }
 
-    /// Discard current changes and revert to last backup.
+    /// Discard the changes made since the last checkpoint and pop it.
     ///
     /// Does nothing if the substate has no backup.
     pub fn revert_backup(&mut self) {
-        if let Some(parent) = self.parent.as_mut() {
-            *self = mem::take(parent);
+        let Some(checkpoint) = self.checkpoints.pop() else {
+            return;
+        };
+        let journal_start = checkpoint.journal_len.min(self.journal.len());
+        // Each value is journaled once, when inserted, so the order of these removals does not
+        // matter; newest first keeps the unwind uniform with the transient journal's.
+        for entry in self.journal.drain(journal_start..).rev() {
+            match entry {
+                JournalEntry::AccessedAddress(address) => {
+                    self.accessed_addresses.remove(&address);
+                }
+                JournalEntry::AccessedSlot(address, key) => {
+                    self.accessed_storage_slots.remove(&(address, key));
+                }
+                JournalEntry::Selfdestruct(address) => {
+                    self.selfdestruct_set.remove(&address);
+                }
+                JournalEntry::CreatedAccount(address) => {
+                    self.created_accounts.remove(&address);
+                }
+            }
+        }
+        self.undo_transient_writes(checkpoint.transient_journal_len);
+        self.logs.truncate(checkpoint.logs_len);
+        self.refunded_gas = checkpoint.refunded_gas;
+        self.drop_journals_if_no_checkpoint();
+    }
+
+    /// Undo the transient storage writes journaled from position `start` on, newest first, so
+    /// each key written more than once gets back the value it had before the first of them.
+    fn undo_transient_writes(&mut self, start: usize) {
+        let start = start.min(self.transient_journal.len());
+        for write in self.transient_journal.drain(start..).rev() {
+            match write.previous {
+                Some(value) => {
+                    self.transient_storage.insert(write.key, value);
+                }
+                None => {
+                    self.transient_storage.remove(&write.key);
+                }
+            }
+        }
+    }
+
+    /// With no checkpoint open nothing can be reverted, so the journals' entries are dropped
+    /// (their capacity is kept for the next checkpoint).
+    fn drop_journals_if_no_checkpoint(&mut self) {
+        if self.checkpoints.is_empty() {
+            self.journal.clear();
+            self.transient_journal.clear();
         }
     }
 
     /// Return an iterator over all selfdestruct addresses.
     pub fn iter_selfdestruct(&self) -> impl Iterator<Item = &Address> {
-        struct Iter<'a> {
-            parent: Option<&'a Substate>,
-            iter: std::collections::hash_set::Iter<'a, Address>,
-        }
-
-        impl<'a> Iterator for Iter<'a> {
-            type Item = &'a Address;
-
-            fn next(&mut self) -> Option<Self::Item> {
-                let next_item = self.iter.next();
-                if next_item.is_none()
-                    && let Some(parent) = self.parent
-                {
-                    self.parent = parent.parent.as_deref();
-                    self.iter = parent.selfdestruct_set.iter();
-
-                    return self.next();
-                }
-
-                next_item
-            }
-        }
-
-        Iter {
-            parent: self.parent.as_deref(),
-            iter: self.selfdestruct_set.iter(),
-        }
+        self.selfdestruct_set.iter()
     }
 
     /// Mark an address as selfdestructed and return whether is was already marked.
     pub fn add_selfdestruct(&mut self, address: Address) -> bool {
-        if self.selfdestruct_set.contains(&address) {
-            return true;
+        let inserted = self.selfdestruct_set.insert(address);
+        if inserted {
+            self.journal.push(JournalEntry::Selfdestruct(address));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_selfdestruct(&address))
-            .unwrap_or_default();
-
-        is_present || !self.selfdestruct_set.insert(address)
+        !inserted
     }
 
     /// Return whether an address is already marked as selfdestructed.
     pub fn is_selfdestruct(&self, address: &Address) -> bool {
         self.selfdestruct_set.contains(address)
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_selfdestruct(address))
-                .unwrap_or_default()
     }
 
-    /// Build an access list from all accessed storage slots.
+    /// Build an access list from all accessed storage slots, plus every address of the
+    /// transaction's access list (with no keys if none of its slots was accessed). Sorted by
+    /// address, then by key.
     pub fn make_access_list(&self) -> Vec<AccessListEntry> {
         let mut entries = BTreeMap::<Address, BTreeSet<H256>>::new();
 
-        let mut current = self;
-        loop {
-            for (address, slot_set) in &current.accessed_storage_slots {
-                entries
-                    .entry(*address)
-                    .or_default()
-                    .extend(slot_set.iter().copied());
-            }
-
-            current = match current.parent.as_deref() {
-                Some(x) => x,
-                None => break,
-            };
+        for address in &self.access_list_addresses {
+            entries.entry(*address).or_default();
+        }
+        for (address, key) in &self.accessed_storage_slots {
+            entries.entry(*address).or_default().insert(*key);
         }
 
         entries
@@ -279,61 +324,27 @@ impl Substate {
 
     /// Mark an address as accessed and return whether the slot was cold.
     pub fn add_accessed_slot(&mut self, address: Address, key: H256) -> bool {
-        if self
-            .accessed_storage_slots
-            .get(&address)
-            .is_some_and(|set| set.contains(&key))
-        {
-            return false;
+        let inserted = self.accessed_storage_slots.insert((address, key));
+        if inserted {
+            self.journal.push(JournalEntry::AccessedSlot(address, key));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_slot_accessed(&address, &key))
-            .unwrap_or_default();
-
-        // Note: Do not simplify this expression, it uses `||` to avoid executing the right hand
-        //   expression if not necessary.
-        #[expect(clippy::nonminimal_bool, reason = "order of evaluation matters")]
-        !(is_present
-            || !self
-                .accessed_storage_slots
-                .entry(address)
-                .or_default()
-                .insert(key))
+        inserted
     }
 
     /// Return whether an address has already been accessed.
     pub fn is_slot_accessed(&self, address: &Address, key: &H256) -> bool {
-        self.accessed_storage_slots
-            .get(address)
-            .map(|slot_set| slot_set.contains(key))
-            .unwrap_or_default()
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_slot_accessed(address, key))
-                .unwrap_or_default()
+        self.accessed_storage_slots.contains(&(*address, *key))
     }
 
     /// Returns all accessed storage slots for a given address.
     /// Used by SELFDESTRUCT to record storage reads in BAL per EIP-7928:
     /// "SELFDESTRUCT: Include modified/read storage keys as storage_read"
     pub fn get_accessed_storage_slots(&self, address: &Address) -> BTreeSet<H256> {
-        let mut slots = BTreeSet::new();
-
-        // Collect from current substate
-        if let Some(slot_set) = self.accessed_storage_slots.get(address) {
-            slots.extend(slot_set.iter().copied());
-        }
-
-        // Collect from parent substates recursively
-        if let Some(parent) = self.parent.as_ref() {
-            slots.extend(parent.get_accessed_storage_slots(address));
-        }
-
-        slots
+        self.accessed_storage_slots
+            .iter()
+            .filter(|(slot_address, _)| slot_address == address)
+            .map(|(_, key)| *key)
+            .collect()
     }
 
     /// Mark an address as accessed and return whether the address was cold.
@@ -344,58 +355,31 @@ impl Substate {
             return false;
         }
 
-        if self.accessed_addresses.contains(&address) {
-            return false;
+        let inserted = self.accessed_addresses.insert(address);
+        if inserted {
+            self.journal.push(JournalEntry::AccessedAddress(address));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_address_accessed(&address))
-            .unwrap_or_default();
-
-        // Note: Do not simplify this expression, it uses `||` to avoid executing the right hand
-        //   expression if not necessary.
-        #[expect(clippy::nonminimal_bool, reason = "order of evaluation matters")]
-        !(is_present || !self.accessed_addresses.insert(address))
+        inserted
     }
 
     /// Return whether an address has already been accessed.
     pub fn is_address_accessed(&self, address: &Address) -> bool {
-        // Precompiles are always warm; the chain shares one `fork`, so this is consistent across
-        // sub-frame substates.
-        self.is_warm_precompile(address)
-            || self.accessed_addresses.contains(address)
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_address_accessed(address))
-                .unwrap_or_default()
+        // Precompiles are always warm.
+        self.is_warm_precompile(address) || self.accessed_addresses.contains(address)
     }
 
     /// Mark an address as a new account and return whether is was already marked.
     pub fn add_created_account(&mut self, address: Address) -> bool {
-        if self.created_accounts.contains(&address) {
-            return true;
+        let inserted = self.created_accounts.insert(address);
+        if inserted {
+            self.journal.push(JournalEntry::CreatedAccount(address));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_account_created(&address))
-            .unwrap_or_default();
-
-        is_present || !self.created_accounts.insert(address)
+        !inserted
     }
 
     /// Return whether an address has already been marked as a new account.
     pub fn is_account_created(&self, address: &Address) -> bool {
         self.created_accounts.contains(address)
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_account_created(address))
-                .unwrap_or_default()
     }
 
     /// Return the data associated with a transient storage entry, or zero if not present.
@@ -403,53 +387,64 @@ impl Substate {
         self.transient_storage
             .get(&(*to, *key))
             .copied()
-            .unwrap_or_else(|| {
-                self.parent
-                    .as_ref()
-                    .map(|parent| parent.get_transient(to, key))
-                    .unwrap_or_default()
-            })
+            .unwrap_or_default()
     }
 
-    /// Return the data associated with a transient storage entry, or zero if not present.
+    /// Set a transient storage entry, journaling the value it replaces.
     pub fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
-        self.transient_storage.insert((*to, *key), value);
+        let key = (*to, *key);
+        let previous = self.transient_storage.insert(key, value);
+        self.transient_journal
+            .push(TransientStorageWrite { key, previous });
     }
 
-    /// Clear all transient storage (used between frames in frame transactions).
+    /// Clear the transient storage written in the current scope (used between frames in frame
+    /// transactions): every key written since the last checkpoint gets back the value it had
+    /// when that checkpoint was pushed. With no checkpoint open, all of it is cleared.
     pub fn clear_transient_storage(&mut self) {
-        self.transient_storage.clear();
+        match self
+            .checkpoints
+            .last()
+            .map(|checkpoint| checkpoint.transient_journal_len)
+        {
+            Some(scope_start) => self.undo_transient_writes(scope_start),
+            None => {
+                self.transient_storage.clear();
+                self.transient_journal.clear();
+            }
+        }
     }
 
     /// Extract all logs in order.
     pub fn extract_logs(&self) -> Vec<Log> {
-        fn inner(substrate: &Substate, target: &mut Vec<Log>) {
-            if let Some(parent) = substrate.parent.as_deref() {
-                inner(parent, target);
-            }
-
-            target.extend_from_slice(&substrate.logs);
-        }
-
-        let mut logs = Vec::new();
-        inner(self, &mut logs);
-
-        logs
+        self.logs.clone()
     }
 
-    /// Return a clone of the current sub-substate's logs only, excluding parent logs.
+    /// Position in `logs` where the current scope (the last checkpoint, or the whole
+    /// transaction if none is open) starts.
+    fn current_logs_start(&self) -> usize {
+        self.checkpoints
+            .last()
+            .map_or(0, |checkpoint| checkpoint.logs_len)
+    }
+
+    /// Return a clone of the current scope's logs only: those emitted since the last
+    /// checkpoint, including the ones of checkpoints committed into it.
     /// Used by EIP-8141 frame execution to capture per-frame log deltas for
     /// `frame_receipts[i].logs`. Must be called after `push_backup()` and before
     /// `commit_backup()` to return only the logs emitted during the current scope.
     pub fn current_logs(&self) -> Vec<Log> {
-        self.logs.clone()
+        self.logs
+            .get(self.current_logs_start()..)
+            .map(<[Log]>::to_vec)
+            .unwrap_or_default()
     }
 
     /// Number of logs in the current scope, without cloning them. Used to slice
     /// out a single frame's logs after `run_execution` has already committed the
     /// frame's backup up into this scope.
     pub fn logs_len(&self) -> usize {
-        self.logs.len()
+        self.logs.len().saturating_sub(self.current_logs_start())
     }
 
     /// Push a log record.
@@ -2343,7 +2338,7 @@ impl<'a> VM<'a> {
         // unrestricted during frame execution (the banned-opcode set only applies
         // to the mempool validation prefix), so a frame may mark same-tx-created
         // accounts for deletion (EIP-6780). Without this they leak into the
-        // post-state. `iter_selfdestruct` walks the full substate chain, so a
+        // post-state. `iter_selfdestruct` reads the transaction's whole set, so a
         // single call here covers every committed frame. Any EIP-7708 burn logs
         // emitted (rare: only when a destroyed account later received ETH in the
         // same tx) are appended to the tx-level aggregate `all_logs`: the per-frame
@@ -3543,6 +3538,7 @@ impl Substate {
         // Storage slots are ~98% empty (p95 0, p99 4), so `default()` (alloc-free until first
         // insert) beats pre-sizing, which would tax the common empty case.
         let mut initial_accessed_storage_slots = AccessedStorageSlots::default();
+        let mut access_list_addresses = Vec::with_capacity(tx.access_list().len());
 
         // Add Tx sender to accessed accounts
         initial_accessed_addresses.insert(env.origin);
@@ -3555,12 +3551,12 @@ impl Substate {
         // Add access lists contents to accessed accounts and accessed storage slots.
         // Iterate by reference (`Address`/`H256` are `Copy`); the old `.clone()` deep-copied
         // the whole `Vec<(Address, Vec<H256>)>` per tx just to read it.
+        // An access list can name the same address in several entries; the sets merge them.
         for (address, keys) in tx.access_list() {
             initial_accessed_addresses.insert(*address);
-            // Access lists can have different entries even for the same address, that's why we check if there's an existing set instead of considering it empty
-            let warm_slots = initial_accessed_storage_slots.entry(*address).or_default();
+            access_list_addresses.push(*address);
             for slot in keys {
-                warm_slots.insert(*slot);
+                initial_accessed_storage_slots.insert((*address, *slot));
             }
         }
 
@@ -3568,6 +3564,7 @@ impl Substate {
             fork,
             initial_accessed_addresses,
             initial_accessed_storage_slots,
+            access_list_addresses,
         );
 
         Ok(substate)
@@ -3694,5 +3691,798 @@ impl<'a> VM<'a> {
     }
     pub fn frame_state_gas_spilled(&self) -> u64 {
         self.current_call_frame.frame_state_gas_spilled
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing,
+    reason = "test-only: small counters, fixed pools and a reference model"
+)]
+mod substate_journal_tests {
+    use super::{AccessedAddresses, AccessedStorageSlots, Substate};
+    use bytes::Bytes;
+    use ethrex_common::types::{AccessListEntry, Fork, Log};
+    use ethrex_common::{Address, H256, U256};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+    fn addr(byte: u8) -> Address {
+        Address::repeat_byte(byte)
+    }
+
+    fn key(byte: u8) -> H256 {
+        H256::repeat_byte(byte)
+    }
+
+    fn precompile(n: u64) -> Address {
+        Address::from_low_u64_be(n)
+    }
+
+    fn log(tag: u8) -> Log {
+        Log {
+            address: addr(tag),
+            topics: vec![key(tag)],
+            data: Bytes::from(vec![tag]),
+        }
+    }
+
+    fn log_tags(logs: &[Log]) -> Vec<u8> {
+        logs.iter().map(|log| log.data[0]).collect()
+    }
+
+    /// A substate on `fork` whose transaction access list is `list`.
+    fn substate_with(fork: Fork, list: &[(Address, Vec<H256>)]) -> Substate {
+        let mut addresses = AccessedAddresses::default();
+        let mut slots = AccessedStorageSlots::default();
+        let mut list_addresses = Vec::new();
+        for (address, keys) in list {
+            addresses.insert(*address);
+            list_addresses.push(*address);
+            for key in keys {
+                slots.insert((*address, *key));
+            }
+        }
+        Substate::from_accesses(fork, addresses, slots, list_addresses)
+    }
+
+    /// A substate whose transaction access list warms address 0xaa with no slots.
+    fn substate() -> Substate {
+        substate_with(Fork::Prague, &[(addr(0xaa), Vec::new())])
+    }
+
+    fn list_entry(list: &[AccessListEntry], address: Address) -> Option<&AccessListEntry> {
+        list.iter().find(|entry| entry.address == address)
+    }
+
+    #[test]
+    fn a_committed_checkpoint_keeps_its_accesses() {
+        let mut substate = substate();
+        substate.push_backup();
+        assert!(substate.add_accessed_address(addr(1)));
+        assert!(substate.add_accessed_slot(addr(1), key(1)));
+        substate.commit_backup();
+        assert!(substate.is_address_accessed(&addr(1)));
+        assert!(substate.is_slot_accessed(&addr(1), &key(1)));
+        assert!(!substate.add_accessed_address(addr(1)));
+        assert!(!substate.add_accessed_slot(addr(1), key(1)));
+    }
+
+    #[test]
+    fn a_reverted_checkpoint_loses_only_its_own_accesses() {
+        let mut substate = substate();
+        assert!(substate.add_accessed_slot(addr(1), key(1)));
+        substate.push_backup();
+        // Already warm before the checkpoint: not cold, and not undone by the revert.
+        assert!(!substate.add_accessed_slot(addr(1), key(1)));
+        assert!(substate.add_accessed_slot(addr(1), key(2)));
+        assert!(substate.add_accessed_slot(addr(2), key(1)));
+        assert!(substate.add_accessed_address(addr(3)));
+        substate.revert_backup();
+        assert!(substate.is_slot_accessed(&addr(1), &key(1)));
+        assert!(!substate.is_slot_accessed(&addr(1), &key(2)));
+        assert!(!substate.is_slot_accessed(&addr(2), &key(1)));
+        assert!(!substate.is_address_accessed(&addr(3)));
+        assert!(substate.add_accessed_address(addr(3)));
+        assert!(substate.add_accessed_slot(addr(2), key(1)));
+    }
+
+    #[test]
+    fn nested_checkpoints_unwind_in_order() {
+        let mut substate = substate();
+        substate.push_backup();
+        assert!(substate.add_accessed_slot(addr(1), key(1)));
+        substate.push_backup();
+        assert!(substate.add_accessed_slot(addr(1), key(2)));
+        // The inner checkpoint commits into the outer one...
+        substate.commit_backup();
+        assert!(substate.is_slot_accessed(&addr(1), &key(2)));
+        substate.push_backup();
+        assert!(substate.add_accessed_slot(addr(1), key(3)));
+        // ...a later inner one reverts alone...
+        substate.revert_backup();
+        assert!(substate.is_slot_accessed(&addr(1), &key(1)));
+        assert!(substate.is_slot_accessed(&addr(1), &key(2)));
+        assert!(!substate.is_slot_accessed(&addr(1), &key(3)));
+        // ...and reverting the outer one takes back everything it and its committed inner
+        // checkpoint added.
+        substate.revert_backup();
+        assert!(!substate.is_slot_accessed(&addr(1), &key(1)));
+        assert!(!substate.is_slot_accessed(&addr(1), &key(2)));
+        assert!(list_entry(&substate.make_access_list(), addr(1)).is_none());
+    }
+
+    #[test]
+    fn an_access_list_entry_without_slots_survives_a_revert() {
+        let mut substate = substate();
+        substate.push_backup();
+        assert!(substate.add_accessed_slot(addr(0xaa), key(1)));
+        substate.revert_backup();
+        assert!(!substate.is_slot_accessed(&addr(0xaa), &key(1)));
+        let list = substate.make_access_list();
+        assert!(
+            list_entry(&list, addr(0xaa)).is_some_and(|entry| entry.storage_keys.is_empty()),
+            "the access list's address keeps its entry, without slots"
+        );
+        assert!(substate.is_address_accessed(&addr(0xaa)));
+    }
+
+    #[test]
+    fn precompiles_are_warm_without_entries() {
+        let mut substate = substate();
+        assert!(substate.is_address_accessed(&precompile(1)));
+        assert!(!substate.add_accessed_address(precompile(1)));
+    }
+
+    #[test]
+    fn precompile_warmth_follows_the_fork_across_checkpoints() {
+        // (fork, last contiguous precompile, whether P256VERIFY at 0x100 is warm)
+        let cases = [
+            (Fork::Berlin, 9, false),
+            (Fork::Shanghai, 9, false),
+            (Fork::Cancun, 10, false),
+            (Fork::Prague, 17, false),
+            (Fork::Osaka, 17, true),
+            (Fork::Amsterdam, 17, true),
+        ];
+        for (fork, last, p256) in cases {
+            let mut substate = substate_with(fork, &[]);
+            for depth in 0..3 {
+                assert!(!substate.is_address_accessed(&precompile(0)), "{fork:?}");
+                assert!(substate.is_address_accessed(&precompile(1)), "{fork:?}");
+                assert!(substate.is_address_accessed(&precompile(last)), "{fork:?}");
+                assert!(
+                    !substate.is_address_accessed(&precompile(last + 1)),
+                    "{fork:?}"
+                );
+                assert_eq!(
+                    substate.is_address_accessed(&precompile(0x100)),
+                    p256,
+                    "{fork:?}"
+                );
+                // A warm precompile is never charged as cold and is not journaled, so a
+                // revert cannot make it cold.
+                assert!(!substate.add_accessed_address(precompile(last)), "{fork:?}");
+                if depth < 2 {
+                    substate.push_backup();
+                }
+            }
+            substate.revert_backup();
+            substate.revert_backup();
+            assert!(substate.is_address_accessed(&precompile(last)), "{fork:?}");
+            // The address right after the range is not a precompile: cold, and undone.
+            substate.push_backup();
+            assert!(
+                substate.add_accessed_address(precompile(last + 1)),
+                "{fork:?}"
+            );
+            substate.revert_backup();
+            assert!(
+                !substate.is_address_accessed(&precompile(last + 1)),
+                "{fork:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_commit_revert_commit() {
+        let mut substate = substate();
+        substate.push_backup(); // A
+        assert!(substate.add_accessed_address(addr(1)));
+        substate.add_log(log(1));
+        substate.push_backup(); // B, committed into A
+        assert!(substate.add_accessed_address(addr(2)));
+        substate.add_log(log(2));
+        substate.commit_backup();
+        substate.push_backup(); // C, reverted
+        assert!(substate.add_accessed_address(addr(3)));
+        assert!(!substate.add_selfdestruct(addr(3)));
+        substate.add_log(log(3));
+        substate.revert_backup();
+        substate.push_backup(); // D, committed into A
+        assert!(substate.add_accessed_address(addr(4)));
+        substate.add_log(log(4));
+        substate.commit_backup();
+        substate.commit_backup(); // A
+        for (byte, warm) in [(1, true), (2, true), (3, false), (4, true)] {
+            assert_eq!(
+                substate.is_address_accessed(&addr(byte)),
+                warm,
+                "address {byte}"
+            );
+        }
+        assert!(!substate.is_selfdestruct(&addr(3)));
+        assert_eq!(log_tags(&substate.extract_logs()), vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn revert_after_partial_commits_undoes_the_committed_children() {
+        let mut substate = substate();
+        assert!(substate.add_accessed_address(addr(9)));
+        substate.add_log(log(9));
+        substate.push_backup(); // outer, reverted at the end
+        for byte in 1..=3u8 {
+            substate.push_backup();
+            assert!(substate.add_accessed_address(addr(byte)));
+            assert!(substate.add_accessed_slot(addr(byte), key(byte)));
+            assert!(!substate.add_created_account(addr(byte)));
+            substate.set_transient(
+                &addr(byte),
+                &U256::from(byte),
+                U256::from(100 + u64::from(byte)),
+            );
+            substate.add_log(log(byte));
+            substate.refunded_gas += 10;
+            substate.commit_backup();
+        }
+        assert_eq!(substate.refunded_gas, 30);
+        substate.revert_backup();
+        for byte in 1..=3u8 {
+            assert!(!substate.is_address_accessed(&addr(byte)));
+            assert!(!substate.is_slot_accessed(&addr(byte), &key(byte)));
+            assert!(!substate.is_account_created(&addr(byte)));
+            assert_eq!(
+                substate.get_transient(&addr(byte), &U256::from(byte)),
+                U256::zero()
+            );
+        }
+        assert!(substate.is_address_accessed(&addr(9)));
+        assert_eq!(log_tags(&substate.extract_logs()), vec![9]);
+        assert_eq!(substate.refunded_gas, 0);
+    }
+
+    #[test]
+    fn transient_storage_is_restored_on_revert() {
+        let mut substate = substate();
+        let (to, slot) = (addr(1), U256::from(7));
+        substate.push_backup();
+        substate.set_transient(&to, &slot, U256::from(1));
+        substate.push_backup();
+        substate.set_transient(&to, &slot, U256::from(2));
+        substate.set_transient(&to, &slot, U256::from(3));
+        assert_eq!(substate.get_transient(&to, &slot), U256::from(3));
+        // Undoing both writes of the inner checkpoint restores the value it found.
+        substate.revert_backup();
+        assert_eq!(substate.get_transient(&to, &slot), U256::from(1));
+        substate.push_backup();
+        substate.set_transient(&to, &slot, U256::zero());
+        substate.commit_backup();
+        assert_eq!(substate.get_transient(&to, &slot), U256::zero());
+        // The outer revert also undoes what the committed checkpoint wrote.
+        substate.revert_backup();
+        assert_eq!(substate.get_transient(&to, &slot), U256::zero());
+        substate.set_transient(&to, &slot, U256::from(5));
+        substate.push_backup();
+        substate.set_transient(&to, &slot, U256::from(6));
+        substate.revert_backup();
+        assert_eq!(substate.get_transient(&to, &slot), U256::from(5));
+    }
+
+    #[test]
+    fn clearing_transient_storage_clears_the_current_scope() {
+        let mut substate = substate();
+        let (to, a, b) = (addr(1), U256::from(1), U256::from(2));
+        substate.push_backup();
+        substate.set_transient(&to, &a, U256::from(10));
+        substate.push_backup();
+        substate.set_transient(&to, &a, U256::from(11));
+        substate.set_transient(&to, &b, U256::from(20));
+        // Writes made in the current scope go back to what they held when it began.
+        substate.clear_transient_storage();
+        assert_eq!(substate.get_transient(&to, &a), U256::from(10));
+        assert_eq!(substate.get_transient(&to, &b), U256::zero());
+        substate.set_transient(&to, &b, U256::from(21));
+        substate.revert_backup();
+        assert_eq!(substate.get_transient(&to, &a), U256::from(10));
+        assert_eq!(substate.get_transient(&to, &b), U256::zero());
+        substate.commit_backup();
+        // With no checkpoint open, everything is cleared.
+        substate.clear_transient_storage();
+        assert_eq!(substate.get_transient(&to, &a), U256::zero());
+    }
+
+    #[test]
+    fn logs_are_truncated_on_revert_and_scoped_to_the_checkpoint() {
+        let mut substate = substate();
+        substate.add_log(log(1));
+        assert_eq!(substate.logs_len(), 1);
+        substate.push_backup();
+        assert_eq!(substate.logs_len(), 0);
+        assert!(substate.current_logs().is_empty());
+        substate.add_log(log(2));
+        substate.push_backup();
+        substate.add_log(log(3));
+        substate.commit_backup();
+        assert_eq!(log_tags(&substate.current_logs()), vec![2, 3]);
+        assert_eq!(substate.logs_len(), 2);
+        substate.push_backup();
+        substate.add_log(log(4));
+        assert_eq!(log_tags(&substate.current_logs()), vec![4]);
+        substate.revert_backup();
+        assert_eq!(log_tags(&substate.current_logs()), vec![2, 3]);
+        assert_eq!(log_tags(&substate.extract_logs()), vec![1, 2, 3]);
+        substate.revert_backup();
+        assert_eq!(log_tags(&substate.extract_logs()), vec![1]);
+        assert_eq!(log_tags(&substate.current_logs()), vec![1]);
+    }
+
+    #[test]
+    fn refund_is_restored_on_revert_and_kept_on_commit() {
+        let mut substate = substate();
+        substate.refunded_gas = 5;
+        substate.push_backup();
+        substate.refunded_gas = 50;
+        substate.push_backup();
+        substate.refunded_gas = 500;
+        substate.revert_backup();
+        assert_eq!(substate.refunded_gas, 50);
+        substate.push_backup();
+        substate.refunded_gas = 7;
+        substate.commit_backup();
+        assert_eq!(substate.refunded_gas, 7);
+        substate.revert_backup();
+        assert_eq!(substate.refunded_gas, 5);
+    }
+
+    #[test]
+    fn selfdestructs_and_created_accounts_are_undone_on_revert() {
+        let mut substate = substate();
+        assert!(!substate.add_created_account(addr(1)));
+        substate.push_backup();
+        assert!(substate.add_created_account(addr(1)));
+        assert!(!substate.add_created_account(addr(2)));
+        assert!(!substate.add_selfdestruct(addr(1)));
+        assert!(substate.add_selfdestruct(addr(1)));
+        substate.push_backup();
+        assert!(!substate.add_selfdestruct(addr(2)));
+        substate.commit_backup();
+        assert!(substate.is_selfdestruct(&addr(2)));
+        substate.revert_backup();
+        assert!(substate.is_account_created(&addr(1)));
+        assert!(!substate.is_account_created(&addr(2)));
+        assert!(!substate.is_selfdestruct(&addr(1)));
+        assert!(!substate.is_selfdestruct(&addr(2)));
+        assert_eq!(substate.iter_selfdestruct().count(), 0);
+        assert!(!substate.add_selfdestruct(addr(2)));
+        assert_eq!(
+            substate.iter_selfdestruct().copied().collect::<Vec<_>>(),
+            vec![addr(2)]
+        );
+    }
+
+    #[test]
+    fn commit_and_revert_without_a_checkpoint_do_nothing() {
+        let mut substate = substate();
+        assert!(substate.add_accessed_address(addr(1)));
+        substate.add_log(log(1));
+        substate.refunded_gas = 3;
+        substate.revert_backup();
+        substate.commit_backup();
+        assert!(substate.is_address_accessed(&addr(1)));
+        assert_eq!(log_tags(&substate.extract_logs()), vec![1]);
+        assert_eq!(substate.refunded_gas, 3);
+    }
+
+    /// The linked-list substate the journal replaced, kept as the reference model: one level
+    /// per checkpoint, lookups walk the levels, a commit merges a level into its parent and a
+    /// revert drops it.
+    #[derive(Default)]
+    struct LinkedSubstate {
+        parent: Option<Box<Self>>,
+        fork: Fork,
+        selfdestruct_set: HashSet<Address>,
+        accessed_addresses: HashSet<Address>,
+        accessed_storage_slots: HashMap<Address, HashSet<H256>>,
+        created_accounts: HashSet<Address>,
+        refunded_gas: u64,
+        transient_storage: HashMap<(Address, U256), U256>,
+        logs: Vec<Log>,
+    }
+
+    impl LinkedSubstate {
+        fn is_warm_precompile(&self, address: &Address) -> bool {
+            if address.0[..18] != [0u8; 18] {
+                return false;
+            }
+            let n = u16::from_be_bytes([address.0[18], address.0[19]]);
+            let max_contiguous: u64 = match self.fork {
+                f if f >= Fork::Prague => super::SIZE_PRECOMPILES_PRAGUE,
+                f if f >= Fork::Cancun => super::SIZE_PRECOMPILES_CANCUN,
+                _ => super::SIZE_PRECOMPILES_PRE_CANCUN,
+            };
+            (n >= 1 && u64::from(n) <= max_contiguous) || (n == 0x100 && self.fork >= Fork::Osaka)
+        }
+
+        fn push_backup(&mut self) {
+            let parent = std::mem::take(self);
+            self.refunded_gas = parent.refunded_gas;
+            self.fork = parent.fork;
+            self.parent = Some(Box::new(parent));
+        }
+
+        fn commit_backup(&mut self) {
+            if let Some(parent) = self.parent.as_mut() {
+                let mut delta = std::mem::take(parent);
+                std::mem::swap(self, &mut delta);
+                self.selfdestruct_set.extend(delta.selfdestruct_set);
+                self.accessed_addresses.extend(delta.accessed_addresses);
+                for (address, slot_set) in delta.accessed_storage_slots {
+                    self.accessed_storage_slots
+                        .entry(address)
+                        .or_default()
+                        .extend(slot_set);
+                }
+                self.created_accounts.extend(delta.created_accounts);
+                self.refunded_gas = delta.refunded_gas;
+                self.transient_storage.extend(delta.transient_storage);
+                self.logs.extend(delta.logs);
+            }
+        }
+
+        fn revert_backup(&mut self) {
+            if let Some(parent) = self.parent.as_mut() {
+                *self = std::mem::take(parent);
+            }
+        }
+
+        fn selfdestructs(&self) -> Vec<Address> {
+            let mut all = Vec::new();
+            let mut level = Some(self);
+            while let Some(current) = level {
+                all.extend(current.selfdestruct_set.iter().copied());
+                level = current.parent.as_deref();
+            }
+            all.sort();
+            all
+        }
+
+        fn add_selfdestruct(&mut self, address: Address) -> bool {
+            if self.selfdestruct_set.contains(&address) {
+                return true;
+            }
+            let is_present = self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.is_selfdestruct(&address));
+            is_present || !self.selfdestruct_set.insert(address)
+        }
+
+        fn is_selfdestruct(&self, address: &Address) -> bool {
+            self.selfdestruct_set.contains(address)
+                || self
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.is_selfdestruct(address))
+        }
+
+        fn make_access_list(&self) -> Vec<AccessListEntry> {
+            let mut entries = BTreeMap::<Address, BTreeSet<H256>>::new();
+            let mut level = Some(self);
+            while let Some(current) = level {
+                for (address, slot_set) in &current.accessed_storage_slots {
+                    entries
+                        .entry(*address)
+                        .or_default()
+                        .extend(slot_set.iter().copied());
+                }
+                level = current.parent.as_deref();
+            }
+            entries
+                .into_iter()
+                .map(|(address, storage_keys)| AccessListEntry {
+                    address,
+                    storage_keys: storage_keys.into_iter().collect(),
+                })
+                .collect()
+        }
+
+        fn add_accessed_slot(&mut self, address: Address, key: H256) -> bool {
+            if self
+                .accessed_storage_slots
+                .get(&address)
+                .is_some_and(|set| set.contains(&key))
+            {
+                return false;
+            }
+            let is_present = self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.is_slot_accessed(&address, &key));
+            if is_present {
+                return false;
+            }
+            self.accessed_storage_slots
+                .entry(address)
+                .or_default()
+                .insert(key)
+        }
+
+        fn is_slot_accessed(&self, address: &Address, key: &H256) -> bool {
+            self.accessed_storage_slots
+                .get(address)
+                .is_some_and(|slot_set| slot_set.contains(key))
+                || self
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.is_slot_accessed(address, key))
+        }
+
+        fn get_accessed_storage_slots(&self, address: &Address) -> BTreeSet<H256> {
+            let mut slots = BTreeSet::new();
+            if let Some(slot_set) = self.accessed_storage_slots.get(address) {
+                slots.extend(slot_set.iter().copied());
+            }
+            if let Some(parent) = self.parent.as_ref() {
+                slots.extend(parent.get_accessed_storage_slots(address));
+            }
+            slots
+        }
+
+        fn add_accessed_address(&mut self, address: Address) -> bool {
+            if self.is_warm_precompile(&address) || self.accessed_addresses.contains(&address) {
+                return false;
+            }
+            let is_present = self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.is_address_accessed(&address));
+            if is_present {
+                return false;
+            }
+            self.accessed_addresses.insert(address)
+        }
+
+        fn is_address_accessed(&self, address: &Address) -> bool {
+            self.is_warm_precompile(address)
+                || self.accessed_addresses.contains(address)
+                || self
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.is_address_accessed(address))
+        }
+
+        fn add_created_account(&mut self, address: Address) -> bool {
+            if self.created_accounts.contains(&address) {
+                return true;
+            }
+            let is_present = self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.is_account_created(&address));
+            is_present || !self.created_accounts.insert(address)
+        }
+
+        fn is_account_created(&self, address: &Address) -> bool {
+            self.created_accounts.contains(address)
+                || self
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.is_account_created(address))
+        }
+
+        fn get_transient(&self, to: &Address, key: &U256) -> U256 {
+            self.transient_storage
+                .get(&(*to, *key))
+                .copied()
+                .unwrap_or_else(|| {
+                    self.parent
+                        .as_ref()
+                        .map(|parent| parent.get_transient(to, key))
+                        .unwrap_or_default()
+                })
+        }
+
+        fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
+            self.transient_storage.insert((*to, *key), value);
+        }
+
+        fn clear_transient_storage(&mut self) {
+            self.transient_storage.clear();
+        }
+
+        fn extract_logs(&self) -> Vec<Log> {
+            let mut levels = Vec::new();
+            let mut level = Some(self);
+            while let Some(current) = level {
+                levels.push(&current.logs);
+                level = current.parent.as_deref();
+            }
+            levels.into_iter().rev().flatten().cloned().collect()
+        }
+    }
+
+    /// Deterministic pseudo-random numbers for the differential test.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) as usize) % n
+        }
+    }
+
+    /// Runs random sequences of every substate operation, nested checkpoints included, on the
+    /// journaled substate and on the linked-list model, and compares every observable after
+    /// each operation.
+    #[test]
+    fn behaves_like_the_linked_list_substate() {
+        let forks = [
+            Fork::Berlin,
+            Fork::Cancun,
+            Fork::Prague,
+            Fork::Osaka,
+            Fork::Amsterdam,
+        ];
+        // Precompiles of several forks, two access-list addresses and two plain ones.
+        let addresses = [
+            precompile(1),
+            precompile(10),
+            precompile(17),
+            precompile(0x100),
+            addr(0xaa),
+            addr(0xbb),
+            addr(0xc1),
+            addr(0xc2),
+        ];
+        let keys = [key(1), key(2), key(3)];
+        // 0xaa is listed twice and without slots; 0xbb with one slot.
+        let access_list = [
+            (addr(0xaa), Vec::new()),
+            (addr(0xbb), vec![key(1)]),
+            (addr(0xaa), Vec::new()),
+        ];
+
+        for seed in 0..300u64 {
+            let fork = forks[(seed as usize) % forks.len()];
+            let mut rng = Lcg(seed);
+            let mut flat = substate_with(fork, &access_list);
+            let mut linked = LinkedSubstate {
+                fork,
+                ..Default::default()
+            };
+            for (address, list_keys) in &access_list {
+                linked.accessed_addresses.insert(*address);
+                linked
+                    .accessed_storage_slots
+                    .entry(*address)
+                    .or_default()
+                    .extend(list_keys.iter().copied());
+            }
+            let mut next_log = 0u8;
+
+            for step in 0..400 {
+                let address = addresses[rng.below(addresses.len())];
+                let slot = keys[rng.below(keys.len())];
+                let context = format!("seed {seed} step {step} fork {fork:?}");
+                match rng.below(14) {
+                    0 | 1 => {
+                        flat.push_backup();
+                        linked.push_backup();
+                    }
+                    2 => {
+                        flat.commit_backup();
+                        linked.commit_backup();
+                    }
+                    3 => {
+                        flat.revert_backup();
+                        linked.revert_backup();
+                    }
+                    4 => assert_eq!(
+                        flat.add_accessed_address(address),
+                        linked.add_accessed_address(address),
+                        "{context}"
+                    ),
+                    5 | 6 => assert_eq!(
+                        flat.add_accessed_slot(address, slot),
+                        linked.add_accessed_slot(address, slot),
+                        "{context}"
+                    ),
+                    7 => assert_eq!(
+                        flat.add_selfdestruct(address),
+                        linked.add_selfdestruct(address),
+                        "{context}"
+                    ),
+                    8 => assert_eq!(
+                        flat.add_created_account(address),
+                        linked.add_created_account(address),
+                        "{context}"
+                    ),
+                    9 | 10 => {
+                        let transient_key = U256::from(rng.below(3));
+                        let value = U256::from(rng.below(3));
+                        flat.set_transient(&address, &transient_key, value);
+                        linked.set_transient(&address, &transient_key, value);
+                    }
+                    11 => {
+                        flat.clear_transient_storage();
+                        linked.clear_transient_storage();
+                    }
+                    12 => {
+                        let refund = rng.below(1000) as u64;
+                        flat.refunded_gas = refund;
+                        linked.refunded_gas = refund;
+                    }
+                    _ => {
+                        next_log = next_log.wrapping_add(1);
+                        flat.add_log(log(next_log));
+                        linked.logs.push(log(next_log));
+                    }
+                }
+
+                for address in &addresses {
+                    assert_eq!(
+                        flat.is_address_accessed(address),
+                        linked.is_address_accessed(address),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        flat.is_selfdestruct(address),
+                        linked.is_selfdestruct(address),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        flat.is_account_created(address),
+                        linked.is_account_created(address),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        flat.get_accessed_storage_slots(address),
+                        linked.get_accessed_storage_slots(address),
+                        "{context}"
+                    );
+                    for slot in &keys {
+                        assert_eq!(
+                            flat.is_slot_accessed(address, slot),
+                            linked.is_slot_accessed(address, slot),
+                            "{context}"
+                        );
+                    }
+                    for transient_key in 0..3u64 {
+                        let transient_key = U256::from(transient_key);
+                        assert_eq!(
+                            flat.get_transient(address, &transient_key),
+                            linked.get_transient(address, &transient_key),
+                            "{context}"
+                        );
+                    }
+                }
+                let mut selfdestructs: Vec<Address> = flat.iter_selfdestruct().copied().collect();
+                selfdestructs.sort();
+                assert_eq!(selfdestructs, linked.selfdestructs(), "{context}");
+                assert_eq!(
+                    flat.make_access_list(),
+                    linked.make_access_list(),
+                    "{context}"
+                );
+                assert_eq!(flat.refunded_gas, linked.refunded_gas, "{context}");
+                assert_eq!(flat.extract_logs(), linked.extract_logs(), "{context}");
+                assert_eq!(flat.current_logs(), linked.logs, "{context}");
+                assert_eq!(flat.logs_len(), linked.logs.len(), "{context}");
+            }
+        }
     }
 }
