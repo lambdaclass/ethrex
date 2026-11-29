@@ -6808,7 +6808,9 @@ mod account_code_tests {
         for i in 0..4096u64 {
             let mut bytecode = vec![JUMPDEST; 32];
             bytecode[..8].copy_from_slice(&i.to_be_bytes());
-            let code = Code::from_bytecode_unchecked(bytecode.into(), H256::from_low_u64_be(i));
+            // Hashes from 1: the zero hash marks initcode, which carries no analysis slot and
+            // so is smaller than every other entry here.
+            let code = Code::from_bytecode_unchecked(bytecode.into(), H256::from_low_u64_be(i + 1));
             charged = code.size() as u64 + CODE_CACHE_ENTRY_OVERHEAD;
             cache.insert(&code).unwrap();
         }
