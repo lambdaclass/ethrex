@@ -43,13 +43,20 @@ const GAS_BUDGET_MULTIPLIER: u64 = 6;
 
 /// Keep warming this long past the slot boundary. The next block cannot arrive
 /// before its slot starts (one slot after the parent), but it typically lands
-/// ~2s into the slot; most includable txs a start-of-slot pass misses arrive in
-/// that propagation window. Warming ~1s past the boundary recovers the bulk of
-/// them (~4/5 of the recoverable late txs, measured on mainnet) while still
-/// stopping ~1s before the block's average arrival, so the prewarmer isn't
-/// running when execution begins. `cancel` (next block imported) stops warming
-/// earlier for blocks that arrive within this window.
-const PREWARM_EXTEND_PAST_SLOT_SECS: u64 = 1;
+/// ~2s into the slot, and 2-4s in on nodes far from most proposers; includable
+/// txs keep arriving through that propagation window. Warming until 4s past the
+/// boundary covers it without competing with execution: each refresh warms only
+/// the senders whose txs changed, the merkle walk checks for a stop before every
+/// proof, and the engine API cancels the pass as soon as the block's payload
+/// arrives, so a pass still running then stops within one transaction or proof
+/// per thread.
+const PREWARM_EXTEND_PAST_SLOT_SECS: u64 = 4;
+
+/// How often the refresh loop checks the mempool for new txs. The check is a
+/// lock-free atomic load (`Mempool::tx_seq`); each change it sees still takes a
+/// mempool snapshot under the read lock.
+#[cfg(feature = "rayon")]
+const MEMPOOL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Warming deadline: the slot boundary plus [`PREWARM_EXTEND_PAST_SLOT_SECS`],
 /// to catch txs that arrive during the block's propagation window.
@@ -537,6 +544,11 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     let mut warmed_senders = WarmedSenders::default();
     // Txs handed to `warm_txs` over the slot, counting re-warmed groups each time.
     let mut delta_txs: usize = 0;
+    // Slot totals per phase, for the end-of-slot log. `filter_time` covers the
+    // mempool snapshot and everything that turns it into the delta.
+    let mut filter_time = Duration::ZERO;
+    let mut warm_time = Duration::ZERO;
+    let mut merkle_time = Duration::ZERO;
     let mut passes: u32 = 0;
     let mut any_err = false;
     // `None` forces the first snapshot regardless of the counter's value.
@@ -558,6 +570,7 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
         let seq = blockchain.mempool.tx_seq();
         if last_seq != Some(seq) {
             last_seq = Some(seq);
+            let filter_start = Instant::now();
             let txs_by_sender = match blockchain.mempool.filter_transactions(&filter) {
                 Ok(txs_by_sender) => txs_by_sender,
                 Err(e) => {
@@ -590,10 +603,12 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                 warmed_union.insert(*hash, tx.gas_limit());
             }
             let (delta, to_record) = select_delta(warm_set, &warmed_senders);
+            filter_time += filter_start.elapsed();
             if !delta.is_empty() {
                 // `warm_txs` takes borrowed transactions; bridge the owned set.
                 let view: Vec<(&Transaction, Address)> =
                     delta.iter().map(|(tx, s)| (tx, *s)).collect();
+                let warm_start = Instant::now();
                 let result = pool.install(|| {
                     LEVM::warm_txs(
                         &view,
@@ -604,6 +619,7 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                         &should_stop,
                     )
                 });
+                warm_time += warm_start.elapsed();
                 // A stopped or failed call may have left groups unfinished, so
                 // only a completed one marks its senders as warmed.
                 if result.is_ok() && !should_stop() {
@@ -612,6 +628,7 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                 any_err |= result.is_err();
                 delta_txs += view.len();
                 passes += 1;
+                let merkle_start = Instant::now();
                 merkle_paths += warm_merkle_paths(
                     blockchain,
                     parent,
@@ -621,11 +638,12 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                     pool,
                     &should_stop,
                 );
+                merkle_time += merkle_start.elapsed();
             }
         }
         // Arrival-poll cadence. Sleeping burns no CPU; the only cost is up to
         // one interval of harmless lag on cancel (no work is in flight).
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(MEMPOOL_POLL_INTERVAL);
     }
 
     if passes == 0 {
@@ -645,15 +663,18 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     };
     let total_gas: u64 = warmed_union.values().sum();
     info!(
-        "Prewarm pass for block {}: {} txs, {} gas, delta_txs={}, passes={}, merkle_paths={}, code_bytes={}, {:?}, stop={}, err={}",
+        "Prewarm pass for block {}: unique_txs={}, gas={}, delta_txs={}, passes={}, merkle_paths={}, filter_ms={}, warm_ms={}, merkle_ms={}, code_bytes={}, elapsed_ms={}, stop={}, err={}",
         header.number,
         warmed_union.len(),
         total_gas,
         delta_txs,
         passes,
         merkle_paths,
+        filter_time.as_millis(),
+        warm_time.as_millis(),
+        merkle_time.as_millis(),
         cache.code_bytes(),
-        start.elapsed(),
+        start.elapsed().as_millis(),
         stop_reason,
         any_err,
     );
@@ -857,9 +878,10 @@ mod tests {
 
     #[test]
     fn deadline_is_slot_boundary_plus_extension() {
+        assert_eq!(PREWARM_EXTEND_PAST_SLOT_SECS, 4);
         assert_eq!(
             next_slot_deadline_unix(1_700_000_000),
-            1_700_000_000 + SLOT_DURATION_SECS + PREWARM_EXTEND_PAST_SLOT_SECS
+            1_700_000_000 + SLOT_DURATION_SECS + 4
         );
     }
 
