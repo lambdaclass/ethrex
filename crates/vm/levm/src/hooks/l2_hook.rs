@@ -146,9 +146,12 @@ fn finalize_non_privileged_execution(
     // EIP-7778: pre-refund gas for block accounting
     let total_gas_pre_refund = ctx_result.gas_used;
 
-    // Save the execution backup (contains storage slot backups from SSTORE, etc.)
-    // before clearing, so BackupHook can include it in the tx-level undo snapshot.
-    let execution_backup = std::mem::take(&mut vm.current_call_frame.call_frame_backup);
+    // Set the execution backup (contains storage slot backups from SSTORE, etc.) aside
+    // and start an empty one for the finalize mutations, so BackupHook can still include
+    // both in the tx-level undo snapshot.
+    let new_checkpoint = vm.state_journal.checkpoint(None);
+    let mut execution_checkpoint =
+        std::mem::replace(&mut vm.current_call_frame.state_checkpoint, new_checkpoint);
 
     // === Phase 1: Fallible computations (no state mutations) ===
     // Perform contract calls and conversions that can fail BEFORE any
@@ -173,10 +176,10 @@ fn finalize_non_privileged_execution(
     };
 
     // === Phase 2: State mutations (with rollback on error) ===
-    // Mutations record original values in call_frame_backup via
-    // backup_account_info / backup_storage_slot. If any step fails,
+    // Mutations record original values in the state journal via
+    // get_account_mut / backup_storage_slot. If any step fails,
     // we restore the cache to undo all partial mutations.
-    // The call_frame_backup is empty here so rollback only undoes Phase 2.
+    // The frame's backup starts empty here so rollback only undoes Phase 2.
     let result = apply_finalize_mutations(
         vm,
         ctx_result,
@@ -200,11 +203,12 @@ fn finalize_non_privileged_execution(
         return Err(e);
     }
 
-    // Merge the saved execution backup back so BackupHook can capture
-    // both execution-time and finalize-time state for tx-level undo.
-    vm.current_call_frame
-        .call_frame_backup
-        .extend(execution_backup);
+    // Extend the frame's backup back over the execution changes so BackupHook can capture
+    // both execution-time and finalize-time state for tx-level undo (the execution value of
+    // an account or slot changed in both phases wins, being older). The frame keeps the
+    // finalize backup's empty BAL checkpoint.
+    execution_checkpoint.bal_checkpoint = None;
+    vm.current_call_frame.state_checkpoint = execution_checkpoint;
 
     Ok(())
 }

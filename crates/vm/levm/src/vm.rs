@@ -1,7 +1,6 @@
 use crate::{
     TransientStorage,
-    account::LevmAccount,
-    call_frame::{CallFrame, Stack},
+    call_frame::{CallFrame, Stack, StateCheckpoint, StateJournal},
     db::gen_db::GeneralizedDatabase,
     debug::DebugMode,
     environment::Environment,
@@ -552,37 +551,6 @@ impl FrameTxContext {
     }
 }
 
-/// Snapshot of `call_frame_backup`'s key-space taken by [`VM::enter_prepare_region`]
-/// at the start of the atomic prepare region (EIP-8037 auth + prepare-dispatch
-/// charges). `original_accounts_info` / `original_account_storage_slots` are
-/// first-write-wins maps keyed by address, so a plain entry-count marker can't
-/// tell which keys are region-added; recording the pre-region key sets lets
-/// [`VM::fail_prepare_region`] revert exactly the region's writes while leaving
-/// the earlier sender nonce-bump / fee-deduction backup entries intact.
-/// `inserted_code_hashes` is an append-only `Vec`, so its pre-region length is
-/// enough to identify the region-added tail.
-#[derive(Debug, Default)]
-pub struct PrepareRegionBackupMarker {
-    /// Addresses already backed up in `original_accounts_info` before the region.
-    accounts: SeededHashSet<Address>,
-    /// Addresses already backed up in `original_account_storage_slots` before the region.
-    storage: SeededHashSet<Address>,
-    /// Length of `inserted_code_hashes` before the region.
-    code_hashes_len: usize,
-    /// Region-entry state of every account already backed up before the region
-    /// (notably the sender, post-fee/post-nonce). The marker excludes these from
-    /// the region rollback to preserve their pre-region writes, but first-write-wins
-    /// backup means an in-region write to one of them (e.g. a self-sponsored EIP-7702
-    /// authorization on the sender) leaves no new backup entry. `fail_prepare_region`
-    /// restores these to the captured state, reverting the in-region write while
-    /// keeping the pre-region nonce bump / fee deduction.
-    entry_state: SeededHashMap<Address, LevmAccount>,
-    /// BAL recorder checkpoint at region entry, so an applied-then-reverted
-    /// delegation's code/nonce changes are discarded (demoted to an access-only
-    /// touch) rather than leaking into the block access list.
-    bal_checkpoint: Option<BlockAccessListCheckpoint>,
-}
-
 /// Result of [`VM::simulate_validation_prefix`] (EIP-8141 mempool simulation).
 #[derive(Debug, Clone)]
 pub struct PrefixSimResult {
@@ -607,6 +575,9 @@ pub struct VM<'a> {
     pub validate_base_fee: bool,
     /// Execution substate (accessed addresses, logs, refunds, etc.).
     pub substate: Substate,
+    /// Undo log of the transaction's account, storage and code-cache changes; each call
+    /// frame's `state_checkpoint` points into it.
+    pub(crate) state_journal: StateJournal,
     /// Database for reading/writing account state.
     pub db: &'a mut GeneralizedDatabase,
     /// The transaction being executed. Borrowed for the VM's lifetime (the caller owns it for at
@@ -704,10 +675,11 @@ pub struct VM<'a> {
     /// `fail_prepare_region` restores block-accounting spill to its pre-region value
     /// (the region's spilled state gas is fully rolled back / burned as regular).
     pub prep_baseline_state_gas_spill: u64,
-    /// EIP-8037: pre-region key-space snapshot of `call_frame_backup`, recorded by
-    /// `enter_prepare_region`. Lets `fail_prepare_region` revert only region-added
-    /// writes, leaving the sender nonce-bump / fee-deduction entries intact.
-    pub prep_region_backup_marker: PrepareRegionBackupMarker,
+    /// EIP-8037: state checkpoint opened by `enter_prepare_region` at the start of the
+    /// atomic prepare region. `fail_prepare_region` reverts the changes recorded since, and
+    /// the BAL recorder to its region-entry checkpoint, leaving the sender nonce-bump /
+    /// fee-deduction recorded before it intact.
+    pub prep_region_checkpoint: StateCheckpoint,
     /// EIP-8037: set by `fail_prepare_region` when an internal OOG rolls back the
     /// atomic prepare region. Consumed by `run_execution`, which turns it into a
     /// full-gas revert `ContextResult` (mirrors EELS depth-0
@@ -1102,7 +1074,8 @@ impl<'a> VM<'a> {
             prep_baseline_state_gas: 0,
             prep_baseline_reservoir: 0,
             prep_baseline_state_gas_spill: 0,
-            prep_region_backup_marker: PrepareRegionBackupMarker::default(),
+            prep_region_checkpoint: StateCheckpoint::default(),
+            state_journal: StateJournal::default(),
             pending_prep_oog: false,
             current_call_frame: CallFrame::new(
                 env.origin,
@@ -1398,129 +1371,42 @@ impl<'a> VM<'a> {
     /// Must be called in `prepare_execution`, after the sender nonce bump and fee
     /// deduction (those survive a region rollback) but before the type-4 auth
     /// handling (the first region charge). Captures the pre-region state-gas
-    /// baseline and the `call_frame_backup` key-space so `fail_prepare_region` can
-    /// later undo exactly the region's writes.
+    /// baseline and opens a state checkpoint so `fail_prepare_region` can later undo
+    /// exactly the region's writes.
     pub fn enter_prepare_region(&mut self) {
         self.prep_baseline_state_gas = self.current_call_frame.state_gas_used_at_entry;
         self.prep_baseline_reservoir = self.state_gas_reservoir;
         self.prep_baseline_state_gas_spill = self.state_gas_spill;
-        let backup = &self.current_call_frame.call_frame_backup;
-        let accounts: SeededHashSet<Address> =
-            backup.original_accounts_info.keys().copied().collect();
-        let storage: SeededHashSet<Address> = backup
-            .original_account_storage_slots
-            .keys()
-            .copied()
-            .collect();
-        let code_hashes_len = backup.inserted_code_hashes.len();
-        // Capture the region-entry state of every already-backed-up account so a
-        // self-sponsored EIP-7702 authorization (or any in-region write to a
-        // pre-region-touched account) can be reverted without disturbing its
-        // pre-region nonce/fee writes. See `PrepareRegionBackupMarker::entry_state`.
-        let entry_state: SeededHashMap<Address, LevmAccount> = accounts
-            .iter()
-            .filter_map(|address| {
-                self.db
-                    .current_accounts_state
-                    .get(address)
-                    .map(|account| (*address, account.clone()))
-            })
-            .collect();
+        // The BAL recorder checkpoint at region entry, so an applied-then-reverted
+        // delegation's code/nonce changes are discarded (demoted to an access-only
+        // touch) rather than leaking into the block access list.
         let bal_checkpoint = self.db.bal_recorder.as_ref().map(|r| r.checkpoint());
-        self.prep_region_backup_marker = PrepareRegionBackupMarker {
-            accounts,
-            storage,
-            code_hashes_len,
-            entry_state,
-            bal_checkpoint,
-        };
+        self.prep_region_checkpoint = self.state_journal.checkpoint(bal_checkpoint);
     }
 
     /// EIP-8037: rolls back the atomic prepare region on an internal OOG from any of
     /// its charges (7702 auth, CREATE/value `NEW_ACCOUNT`, recipient delegation-resolve).
-    /// Restores every `call_frame_backup` entry added since `enter_prepare_region`
-    /// (leaving the earlier sender nonce-bump / fee-deduction entries untouched),
+    /// Undoes every state change recorded since `enter_prepare_region` (leaving the
+    /// earlier sender nonce-bump / fee-deduction untouched),
     /// refills the frame's state gas back to the pre-region baseline, and sets
     /// `pending_prep_oog` so `run_execution` turns this into a full-gas revert
     /// instead of a tx-level rejection `Err` (which would wrongly invalidate the
     /// block). Mirrors EELS `restore_tx_state(prep_snapshot)` + `refill_frame_state_gas`
     /// (`interpreter.py:366-374`).
-    pub fn fail_prepare_region(&mut self) {
-        let marker = std::mem::take(&mut self.prep_region_backup_marker);
-        let mut backup = std::mem::take(&mut self.current_call_frame.call_frame_backup);
-
-        // Restore + drop every account backup entry added during the region.
-        let region_accounts: Vec<Address> = backup
-            .original_accounts_info
-            .keys()
-            .filter(|address| !marker.accounts.contains(*address))
-            .copied()
-            .collect();
-        for address in region_accounts {
-            if let Some(account) = backup.original_accounts_info.remove(&address)
-                && let Some(current_account) = self.db.current_accounts_state.get_mut(&address)
-            {
-                current_account.info = account.info;
-                current_account.status = account.status;
-                current_account.has_storage = account.has_storage;
-                current_account.exists = account.exists;
-            }
-        }
-
-        // Restore + drop every storage backup entry added during the region.
-        let region_storage: Vec<Address> = backup
-            .original_account_storage_slots
-            .keys()
-            .filter(|address| !marker.storage.contains(*address))
-            .copied()
-            .collect();
-        for address in region_storage {
-            if let Some(slots) = backup.original_account_storage_slots.remove(&address)
-                && let Some(current_account) = self.db.current_accounts_state.get_mut(&address)
-            {
-                for (key, value) in slots {
-                    current_account.storage.insert(key, value);
-                }
-            }
-        }
-
-        // Evict codes the region inserted, mirroring `restore_cache_state`: a stale
-        // by-hash cache entry would hide a later read of the same hash from the store.
-        for code_hash in backup
-            .inserted_code_hashes
-            .split_off(marker.code_hashes_len)
-        {
-            self.db.codes.remove(&code_hash);
-        }
-
-        self.current_call_frame.call_frame_backup = backup;
-
-        // Revert in-region writes to accounts that were already backed up before the
-        // region (the marker filter above leaves these untouched to preserve their
-        // pre-region nonce/fee writes, but first-write-wins backup means an in-region
-        // write — e.g. a self-sponsored EIP-7702 authorization writing the sender's
-        // delegation code + auth nonce bump — created no new backup entry). Restoring
-        // to the region-entry snapshot undoes the in-region write while keeping the
-        // pre-region writes baked into that snapshot. Mirrors EELS `restore_tx_state`.
-        for (address, entry_account) in marker.entry_state {
-            if let Some(current) = self.db.current_accounts_state.get_mut(&address) {
-                current.info = entry_account.info;
-                current.status = entry_account.status;
-                current.has_storage = entry_account.has_storage;
-                current.exists = entry_account.exists;
-            }
-        }
-
-        // Roll back the BAL recorder to region entry so an applied-then-reverted
-        // delegation's code/nonce changes are discarded (demoted to an access-only
-        // touch, matching EELS `restore_tx_state`). `restore` preserves touched
-        // addresses — including the pre-charge authority touches recorded during
-        // `set_delegation` — so a reverted authority still appears as an access.
-        if let Some(checkpoint) = marker.bal_checkpoint
-            && let Some(recorder) = self.db.bal_recorder.as_mut()
-        {
-            recorder.restore(checkpoint);
-        }
+    pub fn fail_prepare_region(&mut self) -> Result<(), VMError> {
+        // Undo every write recorded since region entry, newest first, evict the codes the
+        // region inserted (a stale by-hash cache entry would hide a later read of the same
+        // hash from the store) and roll the BAL recorder back to region entry, then forget
+        // those entries. Every in-region write is recorded, including one to an account
+        // already written before the region (e.g. a self-sponsored EIP-7702 authorization
+        // writing the sender's delegation code + auth nonce bump), so the pre-region nonce
+        // bump / fee deduction survive while the in-region writes go. `restore` preserves
+        // touched addresses — including the pre-charge authority touches recorded during
+        // `set_delegation` — so a reverted authority still appears as an access. Mirrors
+        // EELS `restore_tx_state`.
+        let checkpoint = std::mem::take(&mut self.prep_region_checkpoint);
+        self.state_journal.restore(self.db, &checkpoint)?;
+        self.state_journal.truncate(&checkpoint);
 
         // Rewind the state-gas machinery to the pre-region snapshot. The
         // `set_delegation` auth lock-in re-seeds `state_gas_used_at_entry` and zeroes
@@ -1539,6 +1425,7 @@ impl<'a> VM<'a> {
         self.state_gas_spill = self.prep_baseline_state_gas_spill;
         self.current_call_frame.frame_state_gas_spilled = 0;
         self.pending_prep_oog = true;
+        Ok(())
     }
 
     /// Executes a whole external transaction. Performing validations at the beginning.
@@ -1562,7 +1449,7 @@ impl<'a> VM<'a> {
 
         // Clear callframe backup so that changes made in prepare_execution are written in stone.
         // We want to apply these changes even if the Tx reverts. E.g. Incrementing sender nonce
-        self.current_call_frame.call_frame_backup.clear();
+        self.clear_call_frame_backup();
 
         // Empty bytecode would only execute STOP; skip the dispatch loop.
         // The BAL checkpoint below is intentionally skipped: a codeless transfer cannot
@@ -1590,7 +1477,7 @@ impl<'a> VM<'a> {
         // after prepare_execution (nonce increment, etc.) but before actual execution.
         // When the top-level call fails, we restore to this checkpoint so that inner call
         // state changes (like value transfers) are reverted from the BAL.
-        self.current_call_frame.call_frame_backup.bal_checkpoint =
+        self.current_call_frame.state_checkpoint.bal_checkpoint =
             self.db.bal_recorder.as_ref().map(|r| r.checkpoint());
 
         // EIP-8037: skip the CREATE nonce bump / endowment / collision check when the
@@ -1818,8 +1705,8 @@ impl<'a> VM<'a> {
                 // Absorb this frame's originals into the tx-level accumulator
                 // before clearing, so an invalid-tx exit can still roll back
                 // every committed frame's state (see `tx_level_backup`).
-                tx_level_backup.absorb(&self.current_call_frame.call_frame_backup);
-                self.current_call_frame.call_frame_backup.clear();
+                tx_level_backup.absorb(&self.call_frame_backup());
+                self.clear_call_frame_backup();
             }
 
             // Start a new atomic batch if this frame has the batch flag
@@ -1937,7 +1824,7 @@ impl<'a> VM<'a> {
 
             // Performs the deferred SENDER-frame value transfer + EIP-7708 log.
             // Invoked in BOTH execution branches so the transfer is recorded in
-            // the call_frame_backup that branch's failure path restores.
+            // the backup that branch's failure path restores.
             macro_rules! do_frame_value_transfer {
                 () => {
                     if !frame.value.is_zero() && !value_transfer_reverted {
@@ -2008,7 +1895,7 @@ impl<'a> VM<'a> {
                 // false because the deferred `do_frame_value_transfer!()` below
                 // (invoked after the frame swap) owns the transfer — the inner
                 // CALL machinery must not move the funds a second time.
-                let call_frame = CallFrame::new(
+                let mut call_frame = CallFrame::new(
                     caller,                                    // msg_sender
                     target,                                    // to (delegator; ADDRESS/storage)
                     code_address,                              // code_address (delegatee when 7702)
@@ -2025,6 +1912,7 @@ impl<'a> VM<'a> {
                     self.stack_pool.pop().unwrap_or_default(), // stack
                     Memory::default(), // memory
                 );
+                call_frame.state_checkpoint = self.state_journal.checkpoint(None);
 
                 let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
                 let saved_call_frames = mem::take(&mut self.call_frames);
@@ -2079,22 +1967,26 @@ impl<'a> VM<'a> {
                 self.call_frames = saved_call_frames;
 
                 // When a frame succeeds inside an atomic batch, its state
-                // changes must remain revertable at batch-revert time. Merge
-                // the finished frame's backup into the outer call-frame backup
-                // so that `restore_cache_state()` invoked by batch-revert can
-                // undo them — and so the next clear-and-absorb folds them into
+                // changes must remain revertable at batch-revert time: its
+                // journal entries stay, inside the outer call frame's range, so
+                // that `restore_cache_state()` invoked by batch-revert can undo
+                // them — and so the next clear-and-absorb folds them into
                 // `tx_level_backup` too. Outside a batch, the finished frame's
                 // backup never reaches the outer call frame, so absorb it
-                // directly into `tx_level_backup` here; otherwise an invalid-tx
-                // exit could not roll back this committed frame's state.
-                if result.0 {
-                    if in_atomic_batch {
-                        self.merge_call_frame_backup_with_parent(
-                            &finished_frame.call_frame_backup,
-                        )?;
-                    } else {
-                        tx_level_backup.absorb(&finished_frame.call_frame_backup);
+                // directly into `tx_level_backup` here (otherwise an invalid-tx
+                // exit could not roll back this committed frame's state) and
+                // drop its entries, as for a failed frame, whose changes were
+                // already reverted above.
+                if !(result.0 && in_atomic_batch) {
+                    if result.0 {
+                        tx_level_backup.absorb(
+                            &self
+                                .state_journal
+                                .backup_since(&finished_frame.state_checkpoint),
+                        );
                     }
+                    self.state_journal
+                        .truncate(&finished_frame.state_checkpoint);
                 }
 
                 self.stack_pool.push(finished_frame.stack);
@@ -2244,7 +2136,7 @@ impl<'a> VM<'a> {
             // been cleared yet), then restore every absorbed frame's effects.
             // Substate is per-VM and discarded when this VM drops, so no
             // substate revert is needed.
-            tx_level_backup.absorb(&self.current_call_frame.call_frame_backup);
+            tx_level_backup.absorb(&self.call_frame_backup());
             crate::utils::restore_cache_state(self.db, tx_level_backup)?;
             return Err(VMError::TxValidation(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
@@ -2377,7 +2269,7 @@ impl<'a> VM<'a> {
         // `preserve_top_level_backup` so it is set only when a hook reads it (L2);
         // on L1 the field is never consulted.
         if self.preserve_top_level_backup {
-            tx_level_backup.absorb(&self.current_call_frame.call_frame_backup);
+            tx_level_backup.absorb(&self.call_frame_backup());
             self.db.tx_backup = Some(tx_level_backup);
         }
 
@@ -2592,7 +2484,7 @@ impl<'a> VM<'a> {
 
             // Each independent prefix frame starts with a clean call-frame backup
             // so a later frame's failure only reverts its own effects.
-            self.current_call_frame.call_frame_backup.clear();
+            self.clear_call_frame_backup();
 
             let ctx =
                 self.frame_tx_context
@@ -2671,7 +2563,7 @@ impl<'a> VM<'a> {
                 }
             } else {
                 // Normal code execution via a child CallFrame.
-                let call_frame = CallFrame::new(
+                let mut call_frame = CallFrame::new(
                     caller,
                     target,
                     code_address,
@@ -2688,6 +2580,7 @@ impl<'a> VM<'a> {
                     self.stack_pool.pop().unwrap_or_default(),
                     Memory::default(),
                 );
+                call_frame.state_checkpoint = self.state_journal.checkpoint(None);
 
                 let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
                 let saved_call_frames = mem::take(&mut self.call_frames);
@@ -2716,6 +2609,10 @@ impl<'a> VM<'a> {
 
                 let finished_frame = mem::replace(&mut self.current_call_frame, saved_call_frame);
                 self.call_frames = saved_call_frames;
+                // The finished frame's backup is dropped, whatever its outcome: its entries go
+                // (a failed frame's changes were already reverted above).
+                self.state_journal
+                    .truncate(&finished_frame.state_checkpoint);
                 self.stack_pool.push(finished_frame.stack);
 
                 result
@@ -3649,7 +3546,8 @@ impl<'a> VM<'a> {
             prep_baseline_state_gas: 0,
             prep_baseline_reservoir: 0,
             prep_baseline_state_gas_spill: 0,
-            prep_region_backup_marker: PrepareRegionBackupMarker::default(),
+            prep_region_checkpoint: StateCheckpoint::default(),
+            state_journal: StateJournal::default(),
             pending_prep_oog: false,
             opcode_table: VM::build_opcode_table(fork),
             crypto,

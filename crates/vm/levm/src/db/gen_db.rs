@@ -981,30 +981,23 @@ impl<'a> VM<'a> {
     // ================== Account related functions =====================
 
     /*
-        Each callframe has a CallFrameBackup, which contains:
-
-        - A list with account infos of every account that was modified so far (balance, nonce, bytecode/code hash)
-        - A list with a tuple (address, storage) that contains, for every account whose storage was accessed, a hashmap
-        of the storage slots that were modified, with their original value.
+        Every write to an account or a storage slot is recorded in the transaction's state journal
+        (`VM::state_journal`) with the value it replaces, and every code inserted into the code
+        cache with its hash. Each callframe keeps where its changes begin in the journal.
 
         On every call frame, at the end one of two things can happen:
 
-        - The transaction succeeds. In this case:
-            - The CallFrameBackup of the current callframe has to be merged with the backup of its parent, in the following way:
-            For every account that's present in the parent backup, do nothing (i.e. keep the one that's already there).
-            For every account that's NOT present in the parent backup but is on the child backup, add the child backup to it.
-            Do the same for every individual storage slot.
-        - The transaction reverts. In this case:
-            - Insert into the cache the value of every account on the CallFrameBackup.
-            - Insert into the cache the value of every storage slot in every account on the CallFrameBackup.
+        - The transaction succeeds. Its entries stay in the journal: they now belong to the parent,
+        whose own revert would undo them too.
+        - The transaction reverts. The entries since its checkpoint are undone newest first, which
+        leaves every account and slot it changed with the value it had before the frame's first
+        change, and then dropped.
 
     */
     pub fn get_account_mut(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
         // Backup must be taken before mark_modified flips `exists` to true.
         let account = self.db.get_account(address)?;
-        self.current_call_frame
-            .call_frame_backup
-            .backup_account_info(address, account)?;
+        self.state_journal.record_account(address, account);
 
         let account = self.db.get_account_mut(address)?;
         Ok(account)
@@ -1117,10 +1110,7 @@ impl<'a> VM<'a> {
             // Track the insertion so a frame revert evicts it: a stale entry
             // would serve a later read of the same hash from the cache,
             // hiding the store read from execution-witness recording.
-            self.current_call_frame
-                .call_frame_backup
-                .inserted_code_hashes
-                .push(code_hash);
+            self.state_journal.record_code_hash(code_hash);
         }
         Ok(())
     }
@@ -1230,13 +1220,8 @@ impl<'a> VM<'a> {
         key: H256,
         current_value: U256,
     ) -> Result<(), InternalError> {
-        self.current_call_frame
-            .call_frame_backup
-            .original_account_storage_slots
-            .entry(address)
-            .or_default()
-            .entry(key)
-            .or_insert(current_value);
+        self.state_journal
+            .record_storage(address, key, current_value);
 
         Ok(())
     }

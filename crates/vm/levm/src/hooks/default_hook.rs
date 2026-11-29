@@ -199,7 +199,7 @@ impl Hook for DefaultHook {
                 if vm.db.get_account(created_addr)?.is_empty() {
                     let charge = vm.state_gas_new_account;
                     if vm.increase_state_gas(charge).is_err() {
-                        vm.fail_prepare_region();
+                        vm.fail_prepare_region()?;
                     }
                 }
             } else {
@@ -247,7 +247,7 @@ impl Hook for DefaultHook {
                 if recipient_is_empty && !vm.tx.value().is_zero() {
                     let charge = vm.state_gas_new_account;
                     if vm.increase_state_gas(charge).is_err() {
-                        vm.fail_prepare_region();
+                        vm.fail_prepare_region()?;
                     } else {
                         // Signal so a subsequent Amsterdam precompile-halt in
                         // `run_execution` rolls this charge back (the recipient
@@ -273,7 +273,7 @@ impl Hook for DefaultHook {
                         cold_account_access_cost(vm.env.config.fork)
                     };
                     if vm.current_call_frame.increase_consumed_gas(charge).is_err() {
-                        vm.fail_prepare_region();
+                        vm.fail_prepare_region()?;
                     } else if !is_warm {
                         vm.substate.add_accessed_address(target);
                     }
@@ -577,9 +577,7 @@ pub fn delete_self_destruct_accounts(vm: &mut VM<'_>) -> Result<(), VMError> {
     for address in &addresses {
         // Backup must be taken before mark_modified flips `exists` to true.
         let account_snapshot = vm.db.get_account(*address)?;
-        vm.current_call_frame
-            .call_frame_backup
-            .backup_account_info(*address, account_snapshot)?;
+        vm.state_journal.record_account(*address, account_snapshot);
 
         if vm.env.config.fork >= Fork::Amsterdam {
             // EIP-8246: preserve balance; clear nonce, code, and storage.

@@ -1814,14 +1814,13 @@ fn test_auth_new_account_over_budget_full_gas_revert_amsterdam() {
 
 // Regression (code-review CRITICAL #1 & #2): a self-sponsored EIP-7702 authorization
 // (authority == sender) applies its delegation to the SENDER in-region. The sender is
-// already backed up before the region (fee deduction + inclusion nonce bump), so
-// first-write-wins `call_frame_backup` records no new entry for the in-region
-// delegation write and the key-set marker excludes the sender from the region
-// rollback. A later in-region OOG must STILL revert the sender's delegation code + auth
-// nonce bump (state-root) AND discard them from the BAL (code/nonce changes), leaving
-// only the pre-region inclusion nonce bump. Without the entry-state + BAL-checkpoint
-// rollback in `fail_prepare_region`, the sender keeps a phantom delegation → consensus
-// divergence. The full engine fixture suite does not cover this (self-sponsored authority
+// already backed up before the region (fee deduction + inclusion nonce bump), so a
+// region rollback that only restored accounts first backed up in the region would
+// leave the in-region delegation write in place. A later in-region OOG must STILL
+// revert the sender's delegation code + auth nonce bump (state-root) AND discard them
+// from the BAL (code/nonce changes), leaving only the pre-region inclusion nonce bump.
+// Without rolling back every in-region write and the BAL in `fail_prepare_region`, the
+// sender keeps a phantom delegation → consensus divergence. The full engine fixture suite does not cover this (self-sponsored authority
 // + region OOG), so this asserts it directly.
 #[test]
 fn test_self_sponsored_auth_region_oog_rolls_back_sender_amsterdam() {

@@ -1082,8 +1082,9 @@ impl<'a> VM<'a> {
             stack,
             next_memory,
         );
-        // Store BAL checkpoint in the call frame's backup for restoration on revert
-        new_call_frame.call_frame_backup.bal_checkpoint = bal_checkpoint;
+        // The frame's changes start here in the state journal; a revert undoes them and
+        // restores the BAL checkpoint.
+        new_call_frame.state_checkpoint = self.state_journal.checkpoint(bal_checkpoint);
         // Snapshot AFTER the CREATE account state-gas charge has landed in
         // `vm.state_gas_used`, so the revert restore in `handle_return_create`
         // keeps the parent's pre-CREATE intrinsic without re-refunding it.
@@ -1345,8 +1346,9 @@ impl<'a> VM<'a> {
                 stack,
                 next_memory,
             );
-            // Store BAL checkpoint in the call frame's backup for restoration on revert
-            new_call_frame.call_frame_backup.bal_checkpoint = bal_checkpoint;
+            // The frame's changes start here in the state journal; a revert undoes them and
+            // restores the BAL checkpoint.
+            new_call_frame.state_checkpoint = self.state_journal.checkpoint(bal_checkpoint);
             new_call_frame.state_gas_used_at_entry = self.state_gas_used;
             new_call_frame.new_account_state_gas_charged = new_account_charged;
 
@@ -1426,7 +1428,6 @@ impl<'a> VM<'a> {
             ret_size,
             memory: old_callframe_memory,
             frame_state_gas_spilled: child_frame_state_gas_spilled,
-            call_frame_backup,
             stack,
             new_account_state_gas_charged,
             ..
@@ -1468,7 +1469,6 @@ impl<'a> VM<'a> {
         match &ctx_result.result {
             TxResult::Success => {
                 self.current_call_frame.stack.push(SUCCESS)?;
-                self.merge_call_frame_backup_with_parent(&call_frame_backup)?;
                 // EIP-8037: on success, child's state_gas_used is already
                 // accumulated into the VM-level field (signed sum handles refunds).
                 // No pending flush needed — credits were applied inline.
@@ -1515,7 +1515,6 @@ impl<'a> VM<'a> {
         let CallFrame {
             gas_limit,
             to,
-            call_frame_backup,
             memory: old_callframe_memory,
             frame_state_gas_spilled: child_frame_state_gas_spilled,
             target_alive,
@@ -1544,7 +1543,6 @@ impl<'a> VM<'a> {
         match ctx_result.result.clone() {
             TxResult::Success => {
                 self.current_call_frame.stack.push(address_to_word(to))?;
-                self.merge_call_frame_backup_with_parent(&call_frame_backup)?;
                 // EIP-8037: on success, child's state_gas_used is already
                 // accumulated into the VM-level field (signed sum handles refunds).
                 // No pending flush needed — credits were applied inline.
