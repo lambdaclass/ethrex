@@ -12,6 +12,10 @@
 
 ## Perf
 
+### 2026-11-30
+
+- Decode engine payload transactions, re-encode them and hash their transactions trie leaves in parallel on a 4-thread pool, and look the payload's block up in the store while it is built: on a 374-block replay of heavy mainnet blocks, newPayload time outside block execution 4.43 → 3.07 ms and −2.3% per block [#7597](https://github.com/lambdaclass/ethrex/pull/7597)
+
 ### 2026-11-27
 
 - Warm a block's transactions in execution order with heavy senders split, find their reads in parallel rounds while the store is cold, carry each block's state cache to its child, and take the warmer's result for every transaction whose reads still hold: a 300-block mainnet replay with an empty page cache 14.3 → 7.1 s (2.0x), with a warm page cache −28%, and a live mainnet node's mean block 33.3 → 24.2 ms [#7592](https://github.com/lambdaclass/ethrex/pull/7592)
