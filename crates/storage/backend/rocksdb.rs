@@ -179,7 +179,12 @@ impl RocksDBBackend {
         // the size (see the `--rocksdb.block-cache-size` CLI flag); a value that is too
         // small relative to the filter + working-set size will degrade block-import
         // throughput (filter blocks displace data blocks, EVM reads spill to disk).
-        let block_cache = Cache::new_lru_cache(block_cache_size);
+        //
+        // A HyperClockCache rather than an LRU cache: a hit takes no shard mutex, so block
+        // execution and the threads warming its reads ahead of it, which look up the same
+        // hot blocks at the same time, do not queue behind each other on a shard lock. An
+        // estimated entry charge of 0 lets RocksDB size its table as the cache fills.
+        let block_cache = Cache::new_hyper_clock_cache(block_cache_size, 0);
 
         // Configures a CF's block-based table to keep its index and bloom-filter blocks
         // inside the shared (bounded) block cache rather than pinning them per open file.
