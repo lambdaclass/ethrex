@@ -30,7 +30,7 @@ use crate::types::payload::{
     MIN_TRANSACTIONS_FOR_PAYLOAD_POOL, PayloadStatus, PayloadValidationStatus,
 };
 use crate::utils::RpcErr;
-use crate::utils::{RpcRequest, parse_json_hex};
+use crate::utils::{RpcRequest, RpcRequestId, parse_json_hex};
 
 // The Engine API (Shanghai) only mandates supporting request sizes of at least 32 blocks.
 // Cap at MAX_REQUEST_BLOCKS = 1024, the largest request a conforming consensus client makes.
@@ -344,6 +344,128 @@ impl RpcHandler for NewPayloadWithWitnessV4Request {
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
         self.0.handle_with_witness(context, true).await
+    }
+}
+
+/// Parses an `engine_newPayloadV4` request body in a single pass, deserializing its params
+/// straight into a [`NewPayloadV4Request`].
+///
+/// The usual path reads the request envelope first, capturing each param as raw JSON text,
+/// and then parses that text again into the param's type: for a payload that is a second
+/// pass over hundreds of kilobytes. Parsing the params inside the envelope needs the method
+/// first, so only a single request object whose `method` comes before its `params` (the
+/// order consensus clients send) is parsed here. Any other body, every malformed one
+/// included, returns `None`, and the caller parses it the usual way, so the answer to it,
+/// and every error code, stays what it was.
+pub(crate) fn parse_new_payload_v4_in_one_pass(
+    body: &str,
+) -> Option<(RpcRequestId, NewPayloadV4Request)> {
+    serde_json::from_str::<OnePassNewPayloadV4>(body)
+        .ok()
+        .map(|parsed| (parsed.id, parsed.request))
+}
+
+const NEW_PAYLOAD_V4: &str = "engine_newPayloadV4";
+
+/// An `engine_newPayloadV4` request object, accepted by [`parse_new_payload_v4_in_one_pass`]
+/// only where the usual parse would accept it too: the same required fields, each at most
+/// once, `jsonrpc` and `method` strings, unknown fields ignored, and exactly four params.
+struct OnePassNewPayloadV4 {
+    id: RpcRequestId,
+    request: NewPayloadV4Request,
+}
+
+impl<'de> Deserialize<'de> for OnePassNewPayloadV4 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(OnePassEnvelopeVisitor)
+    }
+}
+
+struct OnePassEnvelopeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for OnePassEnvelopeVisitor {
+    type Value = OnePassNewPayloadV4;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter
+            .write_str("an engine_newPayloadV4 request object with its method before its params")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use serde::de::{Error, IgnoredAny};
+
+        let mut id = None;
+        let mut jsonrpc = false;
+        let mut method = false;
+        let mut request = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "id" if id.is_none() => id = Some(map.next_value::<RpcRequestId>()?),
+                "jsonrpc" if !jsonrpc => {
+                    map.next_value::<String>()?;
+                    jsonrpc = true;
+                }
+                "method" if !method => {
+                    if map.next_value::<String>()? != NEW_PAYLOAD_V4 {
+                        return Err(A::Error::custom("not an engine_newPayloadV4 request"));
+                    }
+                    method = true;
+                }
+                "params" if method && request.is_none() => {
+                    request = Some(map.next_value_seed(NewPayloadV4Params)?);
+                }
+                "id" | "jsonrpc" | "method" | "params" => {
+                    return Err(A::Error::custom(
+                        "repeated field, or params before the method",
+                    ));
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        match (id, jsonrpc, request) {
+            (Some(id), true, Some(request)) => Ok(OnePassNewPayloadV4 { id, request }),
+            _ => Err(A::Error::custom("missing field")),
+        }
+    }
+}
+
+/// The four `engine_newPayloadV4` params, deserialized in place.
+struct NewPayloadV4Params;
+
+impl<'de> serde::de::DeserializeSeed<'de> for NewPayloadV4Params {
+    type Value = NewPayloadV4Request;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NewPayloadV4Params {
+    type Value = NewPayloadV4Request;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("the four engine_newPayloadV4 params")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        use serde::de::{Error, IgnoredAny};
+
+        let wrong_count = || A::Error::custom("expected 4 params");
+        let request = NewPayloadV4Request {
+            payload: seq.next_element()?.ok_or_else(wrong_count)?,
+            expected_blob_versioned_hashes: seq.next_element()?.ok_or_else(wrong_count)?,
+            parent_beacon_block_root: seq.next_element()?.ok_or_else(wrong_count)?,
+            execution_requests: seq.next_element()?.ok_or_else(wrong_count)?,
+        };
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(wrong_count());
+        }
+        Ok(request)
     }
 }
 
@@ -2567,5 +2689,208 @@ mod tests {
         let claimed = build(payload).await;
         assert_eq!(claimed.claimed_hash, genesis.hash());
         assert_eq!(claimed.lookup.unwrap().unwrap(), Some(genesis));
+    }
+
+    /// The params of an `engine_newPayloadV4` request for `payload`, as JSON text.
+    fn new_payload_v4_params_text(payload: &ExecutionPayload) -> String {
+        serde_json::json!([
+            payload,
+            vec![H256::repeat_byte(3)],
+            H256::repeat_byte(4),
+            vec![EncodedRequests(Bytes::from_static(&[0x00, 0x01]))],
+        ])
+        .to_string()
+    }
+
+    /// An `engine_newPayloadV4` request body for `payload`, with `method` before or after
+    /// `params`.
+    fn new_payload_v4_body(payload: &ExecutionPayload, method_first: bool) -> String {
+        let params = new_payload_v4_params_text(payload);
+        if method_first {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":7,"method":"engine_newPayloadV4","params":{params}}}"#
+            )
+        } else {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":7,"params":{params},"method":"engine_newPayloadV4"}}"#
+            )
+        }
+    }
+
+    #[test]
+    fn one_pass_parse_matches_the_two_pass_parse() {
+        use crate::rpc::RpcRequestWrapper;
+
+        let payload = ExecutionPayload {
+            transactions: encoded_transactions(3),
+            ..v4_payload()
+        };
+        let body = new_payload_v4_body(&payload, true);
+
+        let (id, one_pass) = parse_new_payload_v4_in_one_pass(&body).expect("one-pass parse");
+        let Ok(RpcRequestWrapper::Single(request)) = serde_json::from_str(&body) else {
+            panic!("a single request")
+        };
+        let two_pass = NewPayloadV4Request::parse(&request.params).expect("two-pass parse");
+
+        assert_eq!(serde_json::json!(id), serde_json::json!(request.id));
+        assert_eq!(
+            serde_json::json!(one_pass.payload),
+            serde_json::json!(two_pass.payload)
+        );
+        assert_eq!(
+            one_pass.expected_blob_versioned_hashes,
+            two_pass.expected_blob_versioned_hashes
+        );
+        assert_eq!(
+            one_pass.parent_beacon_block_root,
+            two_pass.parent_beacon_block_root
+        );
+        assert_eq!(
+            serde_json::json!(one_pass.execution_requests),
+            serde_json::json!(two_pass.execution_requests)
+        );
+    }
+
+    /// Every body the single pass cannot answer exactly as the usual parse would is left
+    /// to the usual parse.
+    #[test]
+    fn one_pass_parse_declines_what_the_usual_parse_must_answer() {
+        let params = new_payload_v4_params_text(&v4_payload());
+        let three = serde_json::json!([v4_payload(), Vec::<H256>::new(), H256::zero()]).to_string();
+        let five = serde_json::json!([
+            v4_payload(),
+            Vec::<H256>::new(),
+            H256::zero(),
+            Vec::<EncodedRequests>::new(),
+            1
+        ])
+        .to_string();
+        let declined = [
+            (
+                "params before method",
+                new_payload_v4_body(&v4_payload(), false),
+            ),
+            (
+                "another method",
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV3","params":{params}}}"#),
+            ),
+            (
+                "three params",
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV4","params":{three}}}"#),
+            ),
+            (
+                "five params",
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV4","params":{five}}}"#),
+            ),
+            (
+                "null params",
+                r#"{"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV4","params":null}"#.to_string(),
+            ),
+            (
+                "malformed payload",
+                r#"{"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV4","params":[{"transactions":"0x"},[],"0x00",[]]}"#.to_string(),
+            ),
+            (
+                "repeated method",
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV4","method":"engine_newPayloadV4","params":{params}}}"#),
+            ),
+            (
+                "missing id",
+                format!(r#"{{"jsonrpc":"2.0","method":"engine_newPayloadV4","params":{params}}}"#),
+            ),
+            (
+                "missing jsonrpc",
+                format!(r#"{{"id":1,"method":"engine_newPayloadV4","params":{params}}}"#),
+            ),
+            (
+                "jsonrpc not a string",
+                format!(r#"{{"jsonrpc":2,"id":1,"method":"engine_newPayloadV4","params":{params}}}"#),
+            ),
+            (
+                "batch",
+                format!(r#"[{{"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV4","params":{params}}}]"#),
+            ),
+            (
+                "trailing characters",
+                format!("{}x", new_payload_v4_body(&v4_payload(), true)),
+            ),
+        ];
+        for (case, body) in declined {
+            assert!(
+                parse_new_payload_v4_in_one_pass(&body).is_none(),
+                "{case} must take the usual path"
+            );
+        }
+
+        // Unknown members are skipped, as the usual parse skips them, and the id may
+        // be a string.
+        let accepted = format!(
+            r#"{{"jsonrpc":"2.0","extra":{{"nested":[1,2]}},"id":"a","method":"engine_newPayloadV4","params":{params}}}"#
+        );
+        let (id, _) = parse_new_payload_v4_in_one_pass(&accepted).expect("accepted");
+        assert_eq!(serde_json::json!(id), serde_json::json!("a"));
+    }
+
+    /// The Auth-RPC port answers an `engine_newPayloadV4` request the single pass parses
+    /// exactly as it answers the same request in an order only the usual parse takes,
+    /// errors included.
+    #[tokio::test]
+    async fn authrpc_answers_new_payload_v4_alike_in_either_member_order() {
+        use crate::rpc::handle_authrpc_request;
+        use axum::extract::State;
+
+        let ctx = default_context_with_storage(genesis_store().await).await;
+        let answer = |body: String| {
+            let ctx = ctx.clone();
+            async move {
+                Box::pin(handle_authrpc_request(State(ctx), body))
+                    .await
+                    .expect("a JSON-RPC response")
+                    .0
+            }
+        };
+
+        // Decodes, but claims a block hash that is not its header's: INVALID.
+        let payload = ExecutionPayload {
+            transactions: encoded_transactions(2),
+            ..v4_payload()
+        };
+        let fast = answer(new_payload_v4_body(&payload, true)).await;
+        let usual = answer(new_payload_v4_body(&payload, false)).await;
+        assert_eq!(fast, usual);
+        assert_eq!(fast["id"], 7, "{fast}");
+        assert_eq!(fast["result"]["status"], "INVALID", "{fast}");
+
+        // A payload that does not deserialize: -32602 with the request's id.
+        let malformed = |method_first: bool| {
+            let params = r#"[{"transactions":"0x"},[],"0x00",[]]"#;
+            if method_first {
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":7,"method":"engine_newPayloadV4","params":{params}}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":7,"params":{params},"method":"engine_newPayloadV4"}}"#
+                )
+            }
+        };
+        let fast = answer(malformed(true)).await;
+        assert_eq!(fast, answer(malformed(false)).await);
+        assert_eq!(fast["error"]["code"], -32602, "{fast}");
+        assert_eq!(fast["id"], 7, "{fast}");
+
+        // Three params instead of four: -32602.
+        let three = serde_json::json!([payload, Vec::<H256>::new(), H256::zero()]).to_string();
+        let fast = answer(format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"engine_newPayloadV4","params":{three}}}"#
+        ))
+        .await;
+        assert_eq!(fast["error"]["code"], -32602, "{fast}");
+
+        // A body that is not a request at all: -32600 with a null id.
+        let broken = answer(r#"{"jsonrpc":"2.0","id":7,"method":"#.to_string()).await;
+        assert_eq!(broken["error"]["code"], -32600, "{broken}");
+        assert_eq!(broken["id"], Value::Null, "{broken}");
     }
 }

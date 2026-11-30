@@ -456,8 +456,20 @@ pub trait RpcHandler: Sized {
             Ok(RpcNamespace::Engine) => "engine",
             _ => "rpc",
         };
-        let method = req.method.as_str();
+        request
+            .call_parsed(namespace, req.method.as_str(), context)
+            .await
+    }
 
+    /// The rest of [`Self::call`] once the request is parsed: handles it and records its
+    /// duration and outcome under `namespace` and `method`. For a caller that parsed the
+    /// request itself.
+    async fn call_parsed(
+        self,
+        namespace: &str,
+        method: &str,
+        context: RpcApiContext,
+    ) -> Result<Value, RpcErr> {
         // The handler future is boxed so it is not part of this one. The dispatchers
         // await one `call` per method in a single `match`, and an unoptimized build
         // reserves stack for every arm's future at once, so with the handlers inline
@@ -465,7 +477,7 @@ pub trait RpcHandler: Sized {
         let result = record_async_duration(
             namespace,
             method,
-            Box::pin(async move { request.handle(context).await }),
+            Box::pin(async move { self.handle(context).await }),
         )
         .await;
 
@@ -1364,6 +1376,19 @@ pub(crate) async fn handle_authrpc_request(
     State(service_context): State<RpcApiContext>,
     body: String,
 ) -> Result<Json<Value>, StatusCode> {
+    // Most of the bytes this port receives are `engine_newPayloadV4` payloads: parse those
+    // in a single pass when their shape allows it. Any other body comes back unparsed and
+    // takes the usual path below, which answers it exactly as before.
+    if let Some((id, request)) = crate::engine::payload::parse_new_payload_v4_in_one_pass(&body) {
+        drop(body);
+        // Boxed like the dispatcher's newPayload arms, which keep this future off the stack.
+        let res =
+            Box::pin(request.call_parsed("engine", "engine_newPayloadV4", service_context)).await;
+        return Ok(Json(
+            rpc_response(id, res).map_err(|_| StatusCode::BAD_REQUEST)?,
+        ));
+    }
+
     let wrapper: RpcRequestWrapper = match serde_json::from_str(&body) {
         Ok(w) => w,
         Err(_) => {
