@@ -216,7 +216,25 @@ impl RocksDBBackend {
             }
 
             match cf_name.as_str() {
-                HEADERS | BODIES => {
+                HEADERS => {
+                    cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
+                    cf_opts.set_max_write_buffer_number(4);
+                    cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
+
+                    let mut block_opts = BlockBasedOptions::default();
+                    block_opts.set_block_size(32 * 1024); // 32KB blocks
+                    // `engine_newPayload` looks a payload's block up by hash before the
+                    // block is stored, so for every new block the lookup misses. Without
+                    // a filter a miss reads an index and a data block in each level that
+                    // could hold the hash; the filter rules those levels out from memory.
+                    // About 10 bits per header (some 30 MB on mainnet), kept in the shared
+                    // block cache. Only SST files written after this setting carry a
+                    // filter, so an existing database gains it as compaction rewrites them.
+                    block_opts.set_bloom_filter(10.0, false); // 10 bits per key
+                    configure_block_cache(&mut block_opts);
+                    cf_opts.set_block_based_table_factory(&block_opts);
+                }
+                BODIES => {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(4);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
@@ -944,6 +962,45 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// The `HEADERS` SST files carry a bloom filter, so looking up the hash of a block
+    /// that is not stored is answered without reading their data blocks. `BODIES`,
+    /// read only for stored blocks, stays without one.
+    #[test]
+    fn headers_sst_files_carry_a_bloom_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend =
+            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap();
+        let filtered_keys = |table: &'static str| {
+            let cf = backend.db.cf_handle(table).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(table, H256::repeat_byte(1).as_bytes(), b"value")
+                .unwrap();
+            tx.commit().unwrap();
+            backend.db.flush_cf(&cf).unwrap();
+            backend
+                .db
+                .property_value_cf(&cf, "rocksdb.aggregated-table-properties")
+                .unwrap()
+                .unwrap_or_default()
+        };
+
+        // The aggregated properties do not name the policy, but count the keys
+        // each table's filter holds.
+        let headers = filtered_keys(HEADERS);
+        assert!(headers.contains("# entries for filter=1;"), "{headers}");
+        let bodies = filtered_keys(BODIES);
+        assert!(bodies.contains("# entries for filter=0;"), "{bodies}");
+
+        // A hash that was never stored is still a clean miss.
+        let read = backend.begin_read().unwrap();
+        assert!(
+            read.get(HEADERS, H256::repeat_byte(2).as_bytes())
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// End-to-end guard for the associative merge operator at the real RocksDB
