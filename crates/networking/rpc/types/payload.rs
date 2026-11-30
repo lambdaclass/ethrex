@@ -121,6 +121,13 @@ impl EncodedTransaction {
 /// spreading it saves.
 pub(crate) const MIN_TRANSACTIONS_FOR_PAYLOAD_POOL: usize = 64;
 
+/// Threads in the payload pool. Block execution and the block warmer start as soon as a
+/// payload is decoded, and idle rayon workers keep spinning on their cores for a while
+/// before they sleep, so a pool with one thread per core takes cores from them right when
+/// they need them. Four threads keep the decoding and hashing off the critical path; two
+/// leave part of it there again.
+const PAYLOAD_POOL_THREADS: usize = 4;
+
 /// The pool that decodes engine payloads' transactions and hashes their transactions
 /// tries, built on first use.
 ///
@@ -137,6 +144,7 @@ fn payload_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
+            .num_threads(PAYLOAD_POOL_THREADS)
             .thread_name(|index| format!("engine-payload-{index}"))
             .build()
             .ok()
