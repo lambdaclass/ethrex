@@ -2024,15 +2024,9 @@ mod tests {
     async fn prague_block_and_store() -> (Block, Store) {
         use ethrex_blockchain::Blockchain;
         use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
-        use ethrex_common::types::{DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis};
+        use ethrex_common::types::{DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER};
 
-        let genesis_path = std::path::Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../fixtures/genesis/execution-api.json"
-        ));
-        let genesis = Genesis::try_from(genesis_path).expect("load genesis");
-        let mut store = Store::new("v4-witness", EngineType::InMemory).expect("store");
-        store.add_initial_state(genesis).await.expect("genesis");
+        let store = genesis_store().await;
         let blockchain = Blockchain::for_test_harness(store.clone());
         let genesis_header = store.get_block_header(0).unwrap().unwrap();
         let args = BuildPayloadArgs {
@@ -2050,6 +2044,20 @@ mod tests {
         let template = create_payload(&args, &store, Bytes::new()).expect("template");
         let built = blockchain.build_payload(template).expect("build payload");
         (built.payload, store)
+    }
+
+    /// A store holding only the `execution-api.json` genesis.
+    async fn genesis_store() -> Store {
+        use ethrex_common::types::Genesis;
+
+        let genesis_path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("load genesis");
+        let mut store = Store::new("v4-witness", EngineType::InMemory).expect("store");
+        store.add_initial_state(genesis).await.expect("genesis");
+        store
     }
 
     fn v4_params_for(block: &Block) -> Option<Vec<Value>> {
@@ -2507,7 +2515,8 @@ mod tests {
     /// hash, and its error only surfaces when it is used.
     #[tokio::test]
     async fn claimed_header_lookup_is_used_only_for_the_claimed_hash() {
-        let (block, store) = prague_block_and_store().await;
+        let store = genesis_store().await;
+        let block = Block::default();
         let genesis = store.get_block_header(0).unwrap().unwrap();
         let claimed = |lookup| ClaimedBlockHeader {
             claimed_hash: block.hash(),
@@ -2531,7 +2540,8 @@ mod tests {
     /// enough to be decoded on the payload pool.
     #[tokio::test]
     async fn claimed_header_is_looked_up_ahead_only_for_payloads_decoded_on_the_pool() {
-        let (block, store) = prague_block_and_store().await;
+        let store = genesis_store().await;
+        let block = Block::default();
         let genesis = store.get_block_header(0).unwrap().unwrap();
         let mut payload = ExecutionPayload::from_block(block, None);
         payload.block_hash = genesis.hash();
