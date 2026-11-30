@@ -12,6 +12,10 @@
 
 ## Perf
 
+### 2026-11-30
+
+- Resolve each state root's trie layer chain once, enable whole-key memtable bloom filters on the trie-node and flat key-value column families, and use a HyperClockCache for RocksDB's block cache: a 300-block mainnet replay with a warm page cache −5.9% per block (30.4 → 27.6 ms) and a 374-block replay of heavy mainnet blocks −4.4%, plus −2.0% from the HyperClockCache [#7596](https://github.com/lambdaclass/ethrex/pull/7596)
+
 ### 2026-11-27
 
 - Warm a block's transactions in execution order with heavy senders split, find their reads in parallel rounds while the store is cold, carry each block's state cache to its child, and take the warmer's result for every transaction whose reads still hold: a 300-block mainnet replay with an empty page cache 14.3 → 7.1 s (2.0x), with a warm page cache −28%, and a live mainnet node's mean block 33.3 → 24.2 ms [#7592](https://github.com/lambdaclass/ethrex/pull/7592)
