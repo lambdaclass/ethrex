@@ -43,6 +43,8 @@ The guest implements the stateless guest of the execution specs at `tests-zkevm@
 | `crates/evm` | the EVM: interpreter, state, calls, precompiles |
 | `crates/stateless` | the entry point that turns an input into the 43 bytes |
 | `bin/zisk` | the ZisK binary (its own workspace, the only crate that links `ziskos`) |
+| `conformance` | host runner: the guest over fixture sets, judged against their expected outputs |
+| `fuzz-diff` | differential fuzzer: the guest's EVM against LEVM, revm and geth, the spec deciding |
 | `docs/` | design documents ([docs/README.md](docs/README.md)) |
 
 How the crates depend on each other:
@@ -86,6 +88,29 @@ Run one input through the entry point on the host (`HostCrypto` needs the `crypt
 let output: [u8; 43] = stateless::run(&input, &crypto::HostCrypto);
 ```
 
+## Conformance and differential fuzzing
+
+Two host-only tools check the guest beyond its unit tests. Neither is linked into the ZisK ELF.
+
+- [conformance](conformance/README.md) runs the guest natively over the execution specs'
+  fixtures and compares each output with the expected one. The fixtures are the
+  `statelessInputBytes` and `statelessOutputBytes` of the `tests-zkevm@v21.0.7` release:
+
+  ```bash
+  cargo run --release -p conformance -- --inputs <dir-of-bin-and-out-files>
+  ```
+
+- [fuzz-diff](fuzz-diff/README.md) runs generated transactions on the guest's EVM and on ethrex's
+  LEVM, revm and geth's `evm t8n`, with the execution specs' t8n deciding when the oracles
+  disagree among themselves:
+
+  ```bash
+  cargo run --release -p fuzz-diff -- --target all --iterations 2000 --seed 1 \
+    --geth-evm <path-to-evm> --spec-python <python-with-execution-specs>
+  ```
+
+Each README covers where the inputs come from and how results are judged.
+
 ## Build and run on ZisK
 
 [bin/zisk/README.md](bin/zisk/README.md#build) has the ZisK installation, the build command, the
@@ -122,6 +147,8 @@ The main decisions:
   else in the guest is written in this workspace.
 - Host-only crates, behind the crypto crate's `host` feature and in dev-dependencies, serve as test
   oracles. They are declared for non-zkVM targets only, so no ZisK build can link them.
+- `fuzz-diff` adds ethrex's LEVM (tag `v29.0.0`) and revm (`43.0.1`) as in-process oracles, and
+  `conformance` adds eth-act's schema crate. Both are host-only binaries outside the ELF.
 
 ## References
 

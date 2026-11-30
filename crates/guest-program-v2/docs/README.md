@@ -71,6 +71,8 @@ Start with [data-flow.md](data-flow.md) for the whole run, then the crate you ca
 | `evm` | the interpreter, the state overlay, the access list, precompiles | [crates/evm](../crates/evm/README.md) |
 | `stateless` | the entry point: input to 43 bytes | [crates/stateless](../crates/stateless/README.md) |
 | `bin/zisk` | the ZisK binary: IO, panic hook, allocator, ziskos glue | [bin/zisk](../bin/zisk/README.md) |
+| `conformance` | host only: the guest over fixture sets, judged against expected outputs | [conformance](../conformance/README.md) |
+| `fuzz-diff` | host only: the guest's EVM against LEVM, revm and geth, the spec deciding | [fuzz-diff](../fuzz-diff/README.md) |
 
 How the crates depend on each other (solid) and where the input's data goes (dashed):
 
