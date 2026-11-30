@@ -1954,9 +1954,7 @@ async fn get_payload(payload_id: u64, context: &RpcApiContext) -> Result<Payload
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{
-        TestContext, context_with_syncer, default_context_with_storage, raw_params,
-    };
+    use crate::test_utils::{TestContext, default_context_with_storage, raw_params};
     use crate::types::payload::EncodedTransaction;
     use ethrex_common::types::ChainConfig;
     use ethrex_rlp::encode::RLPEncode;
@@ -2440,11 +2438,11 @@ mod tests {
     ///   left as they were.
     ///
     /// The three cases share one context, in the order in which each one's preconditions
-    /// hold, because every context leaves actor threads behind for the rest of the run.
+    /// hold.
     #[tokio::test]
     async fn payloads_claiming_another_block_hash_are_invalid_and_change_nothing() {
         let (block, store) = prague_block_and_store().await;
-        let ctx = context_with_syncer(store).await;
+        let ctx = default_context_with_storage(store).await;
         let real_hash = block.hash();
         let real = ExecutionPayload::from_block(block.clone(), None);
         let (forged, forged_hash) = forged_payload(&block);
