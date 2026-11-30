@@ -16,7 +16,7 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_p2p::sync::SyncMode;
 use ethrex_p2p::sync_manager::SyncManager;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode, error::RLPDecodeError};
-use ethrex_storage::Store;
+use ethrex_storage::{Store, error::StoreError};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use crate::engine::in_flight::{self, Role};
 use crate::rpc::{RpcApiContext, RpcHandler};
 use crate::types::payload::{
     ExecutionPayload, ExecutionPayloadBody, ExecutionPayloadBodyV2, ExecutionPayloadResponse,
-    PayloadStatus, PayloadValidationStatus,
+    MIN_TRANSACTIONS_FOR_PAYLOAD_POOL, PayloadStatus, PayloadValidationStatus,
 };
 use crate::utils::RpcErr;
 use crate::utils::{RpcRequest, parse_json_hex};
@@ -51,7 +51,15 @@ impl RpcHandler for NewPayloadV1Request {
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
         validate_execution_payload_v1(&self.payload)?;
-        let block = match get_block_from_payload(&self.payload, None, None, None) {
+        let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
+            &self.payload,
+            None,
+            None,
+            None,
+            &context.storage,
+        )
+        .await
+        {
             Ok(block) => block,
             Err(err) => {
                 return Ok(serde_json::to_value(PayloadStatus::invalid_with_err(
@@ -60,7 +68,8 @@ impl RpcHandler for NewPayloadV1Request {
             }
         };
         let payload_status =
-            handle_new_payload_v1_v2(&self.payload, block, context, None, false).await?;
+            handle_new_payload_v1_v2(&self.payload, block, claimed_header, context, None, false)
+                .await?;
         serde_json::to_value(payload_status).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -84,7 +93,15 @@ impl RpcHandler for NewPayloadV2Request {
             // Behave as a v1
             validate_execution_payload_v1(&self.payload)?;
         }
-        let block = match get_block_from_payload(&self.payload, None, None, None) {
+        let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
+            &self.payload,
+            None,
+            None,
+            None,
+            &context.storage,
+        )
+        .await
+        {
             Ok(block) => block,
             Err(err) => {
                 return Ok(serde_json::to_value(PayloadStatus::invalid_with_err(
@@ -93,7 +110,8 @@ impl RpcHandler for NewPayloadV2Request {
             }
         };
         let payload_status =
-            handle_new_payload_v1_v2(&self.payload, block, context, None, false).await?;
+            handle_new_payload_v1_v2(&self.payload, block, claimed_header, context, None, false)
+                .await?;
         serde_json::to_value(payload_status).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -136,12 +154,15 @@ impl RpcHandler for NewPayloadV3Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let block = match get_block_from_payload(
+        let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
             &self.payload,
             Some(self.parent_beacon_block_root),
             None,
             None,
-        ) {
+            &context.storage,
+        )
+        .await
+        {
             Ok(block) => block,
             Err(err) => {
                 return Ok(serde_json::to_value(PayloadStatus::invalid_with_err(
@@ -155,6 +176,7 @@ impl RpcHandler for NewPayloadV3Request {
             &self.payload,
             context,
             block,
+            claimed_header,
             self.expected_blob_versioned_hashes.clone(),
             None,
             false,
@@ -233,12 +255,15 @@ impl NewPayloadV4Request {
         validate_execution_requests(&self.execution_requests)?;
 
         let requests_hash = compute_requests_hash(&self.execution_requests);
-        let block = match get_block_from_payload(
+        let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
             &self.payload,
             Some(self.parent_beacon_block_root),
             Some(requests_hash),
             None,
-        ) {
+            &context.storage,
+        )
+        .await
+        {
             Ok(block) => block,
             Err(err) => {
                 return Ok(serde_json::to_value(PayloadStatus::invalid_with_err(
@@ -281,6 +306,7 @@ impl NewPayloadV4Request {
             &self.payload,
             context,
             block,
+            claimed_header,
             self.expected_blob_versioned_hashes.clone(),
             None,
             make_witness,
@@ -488,12 +514,15 @@ impl NewPayloadV5Request {
         // so the block hash check correctly detects BAL corruption.
         let block_access_list_hash = self.raw_bal_hash;
 
-        let block = match get_block_from_payload(
+        let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
             &self.payload,
             Some(self.parent_beacon_block_root),
             Some(requests_hash),
             block_access_list_hash,
-        ) {
+            &context.storage,
+        )
+        .await
+        {
             Ok(block) => block,
             Err(err) => {
                 return Ok(serde_json::to_value(PayloadStatus::invalid_with_err(
@@ -540,6 +569,7 @@ impl NewPayloadV5Request {
             &self.payload,
             context,
             block,
+            claimed_header,
             self.expected_blob_versioned_hashes.clone(),
             bal,
             make_witness,
@@ -1203,6 +1233,7 @@ async fn validate_ancestors(
 async fn handle_new_payload_v1_v2(
     payload: &ExecutionPayload,
     block: Block,
+    claimed_header: ClaimedBlockHeader,
     context: RpcApiContext,
     bal: Option<BlockAccessList>,
     make_witness: bool,
@@ -1234,6 +1265,7 @@ async fn handle_new_payload_v1_v2(
     let payload_status = try_execute_payload(
         payload,
         block,
+        claimed_header,
         &context,
         latest_valid_hash,
         bal,
@@ -1247,6 +1279,7 @@ async fn handle_new_payload_v3(
     payload: &ExecutionPayload,
     context: RpcApiContext,
     block: Block,
+    claimed_header: ClaimedBlockHeader,
     expected_blob_versioned_hashes: Vec<H256>,
     bal: Option<BlockAccessList>,
     make_witness: bool,
@@ -1265,13 +1298,14 @@ async fn handle_new_payload_v3(
         ));
     }
 
-    handle_new_payload_v1_v2(payload, block, context, bal, make_witness).await
+    handle_new_payload_v1_v2(payload, block, claimed_header, context, bal, make_witness).await
 }
 
 async fn handle_new_payload_v4(
     payload: &ExecutionPayload,
     context: RpcApiContext,
     block: Block,
+    claimed_header: ClaimedBlockHeader,
     expected_blob_versioned_hashes: Vec<H256>,
     bal: Option<BlockAccessList>,
     make_witness: bool,
@@ -1288,6 +1322,7 @@ async fn handle_new_payload_v4(
         payload,
         context,
         block,
+        claimed_header,
         expected_blob_versioned_hashes,
         bal,
         make_witness,
@@ -1329,6 +1364,77 @@ fn get_block_from_payload(
     )
 }
 
+/// The stored header of the block a payload claims to be, looked up by the payload's
+/// claimed hash before that hash has been checked.
+struct ClaimedBlockHeader {
+    claimed_hash: H256,
+    /// `None` when the lookup was left for when the header is needed.
+    lookup: Option<Result<Option<BlockHeader>, StoreError>>,
+}
+
+impl ClaimedBlockHeader {
+    /// The stored header of the block with hash `block_hash`: the earlier lookup when it
+    /// was made with that hash, a new one otherwise.
+    fn into_header(
+        self,
+        block_hash: H256,
+        storage: &Store,
+    ) -> Result<Option<BlockHeader>, StoreError> {
+        match self.lookup {
+            Some(lookup) if self.claimed_hash == block_hash => lookup,
+            _ => storage.get_block_header_by_hash(block_hash),
+        }
+    }
+}
+
+/// [`get_block_from_payload`], looking up meanwhile the stored header of the block the
+/// payload claims to be.
+///
+/// Whether the block is already stored is only asked once its hash has been checked,
+/// but the lookup is keyed by the claimed hash, so it can run on a blocking thread
+/// while the block is decoded and its transactions root hashed, and a lookup that
+/// misses can take as long as both. Nothing reads its result before the block's hash
+/// has been checked against the claimed one, so a payload claiming another block's
+/// hash is answered exactly as without the lookup.
+///
+/// Handing the lookup to another thread costs a wake-up, which only a payload large
+/// enough to be decoded on the payload pool takes long enough to build to hide. A
+/// smaller one leaves the lookup for when the header is needed.
+async fn get_block_and_claimed_header_from_payload(
+    payload: &ExecutionPayload,
+    parent_beacon_block_root: Option<H256>,
+    requests_hash: Option<H256>,
+    block_access_list_hash: Option<H256>,
+    storage: &Store,
+) -> Result<(Block, ClaimedBlockHeader), RLPDecodeError> {
+    let claimed_hash = payload.block_hash;
+    let lookup = (payload.transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
+        let storage = storage.clone();
+        tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
+    });
+    let block = get_block_from_payload(
+        payload,
+        parent_beacon_block_root,
+        requests_hash,
+        block_access_list_hash,
+    )?;
+    let lookup = match lookup {
+        Some(lookup) => Some(lookup.await.unwrap_or_else(|error| {
+            Err(StoreError::Custom(format!(
+                "Failed to look up the header of block {claimed_hash:#x}: {error}"
+            )))
+        })),
+        None => None,
+    };
+    Ok((
+        block,
+        ClaimedBlockHeader {
+            claimed_hash,
+            lookup,
+        },
+    ))
+}
+
 fn validate_block_hash(payload: &ExecutionPayload, block: &Block) -> Result<(), RpcErr> {
     let block_hash = payload.block_hash;
     let actual_block_hash = block.hash();
@@ -1363,6 +1469,7 @@ fn enqueue_block(
 async fn try_execute_payload(
     payload: &ExecutionPayload,
     block: Block,
+    claimed_header: ClaimedBlockHeader,
     context: &RpcApiContext,
     latest_valid_hash: H256,
     bal: Option<BlockAccessList>,
@@ -1403,7 +1510,7 @@ async fn try_execute_payload(
     // overlay install wiped the layer cache), as long as the parent state IS
     // reachable so the re-execution can succeed. This rebuilds the layer and
     // prevents subsequent FCUs from looping back into `reorg_apply_deep`.
-    if let Some(known_header) = storage.get_block_header_by_hash(block_hash)? {
+    if let Some(known_header) = claimed_header.into_header(block_hash, storage)? {
         let state_materialized = storage.is_state_in_layer_cache(known_header.state_root)?
             || storage.has_state_root(known_header.state_root)?;
         if state_materialized {
@@ -1848,6 +1955,7 @@ async fn get_payload(payload_id: u64, context: &RpcApiContext) -> Result<Payload
 mod tests {
     use super::*;
     use crate::test_utils::{TestContext, default_context_with_storage, raw_params};
+    use crate::types::payload::EncodedTransaction;
     use ethrex_common::types::ChainConfig;
     use ethrex_rlp::encode::RLPEncode;
     use ethrex_storage::{EngineType, Store};
@@ -2242,5 +2350,227 @@ mod tests {
         };
         let result = request.handle(test_context().await.clone()).await;
         assert!(matches!(result, Err(RpcErr::TooLargeRequest)));
+    }
+
+    /// Sends `payload` through `engine_newPayloadV4` on the chain of
+    /// `prague_block_and_store`.
+    async fn new_payload_v4(context: &RpcApiContext, payload: &ExecutionPayload) -> Value {
+        let params = Some(vec![
+            serde_json::json!(payload),
+            serde_json::json!(Vec::<H256>::new()),
+            serde_json::json!(H256::zero()),
+            serde_json::json!(Vec::<EncodedRequests>::new()),
+        ]);
+        NewPayloadV4Request::parse(&raw_params(&params))
+            .expect("parse")
+            .handle(context.clone())
+            .await
+            .expect("handle")
+    }
+
+    /// `block`'s payload with different contents but the same claimed hash.
+    /// `count` decodable transactions, never executed.
+    fn encoded_transactions(count: usize) -> Vec<EncodedTransaction> {
+        use ethrex_common::types::{LegacyTransaction, Transaction};
+        (0..count)
+            .map(|nonce| {
+                let tx = Transaction::LegacyTransaction(LegacyTransaction {
+                    nonce: nonce as u64,
+                    ..Default::default()
+                });
+                EncodedTransaction(Bytes::from(tx.encode_canonical_to_vec()))
+            })
+            .collect()
+    }
+
+    /// `block`'s payload with different contents but the same claimed hash, with enough
+    /// transactions that the stored header is looked up while the block is built.
+    fn forged_payload(block: &Block) -> (ExecutionPayload, H256) {
+        let mut forged = ExecutionPayload::from_block(block.clone(), None);
+        forged.transactions = encoded_transactions(MIN_TRANSACTIONS_FOR_PAYLOAD_POOL);
+        let forged_hash = get_block_from_payload(
+            &forged,
+            Some(H256::zero()),
+            Some(compute_requests_hash(&[])),
+            None,
+        )
+        .expect("forged payload decodes")
+        .hash();
+        assert_ne!(forged_hash, block.hash());
+        (forged, forged_hash)
+    }
+
+    fn assert_block_hash_mismatch(response: &Value, actual: H256, claimed: H256) {
+        assert_eq!(response["status"], "INVALID", "{response:?}");
+        assert_eq!(response["latestValidHash"], Value::Null, "{response:?}");
+        assert_eq!(
+            response["validationError"],
+            format!("Invalid block hash. Expected {actual:#x}, got {claimed:#x}"),
+            "{response:?}"
+        );
+    }
+
+    /// Nothing about the block with hash `hash` was recorded.
+    async fn assert_nothing_recorded_for(storage: &Store, hash: H256) {
+        assert_eq!(storage.get_block_header_by_hash(hash).unwrap(), None);
+        assert_eq!(storage.get_block_body_by_hash(hash).await.unwrap(), None);
+        assert_eq!(storage.get_pending_block(hash).await.unwrap(), None);
+        assert_eq!(storage.get_latest_valid_ancestor(hash).await.unwrap(), None);
+    }
+
+    /// Whether a payload's block is already stored is looked up with the hash the
+    /// payload claims while the block is still being decoded. A payload claiming the
+    /// hash of a stored block, with other contents, must still get the block-hash
+    /// error, not the VALID of the block it impersonates, and must leave nothing
+    /// behind: the real block's records stay as they were and it is still VALID.
+    #[tokio::test]
+    async fn payload_claiming_a_stored_block_hash_is_invalid_and_changes_nothing() {
+        let (block, store) = prague_block_and_store().await;
+        let ctx = default_context_with_storage(store).await;
+        let real_hash = block.hash();
+        let real = ExecutionPayload::from_block(block.clone(), None);
+        let response = new_payload_v4(&ctx, &real).await;
+        assert_eq!(response["status"], "VALID", "{response:?}");
+        let canonical_before = ctx
+            .storage
+            .get_canonical_block_hash_sync(block.header.number)
+            .unwrap();
+
+        let (forged, forged_hash) = forged_payload(&block);
+        let response = new_payload_v4(&ctx, &forged).await;
+        assert_block_hash_mismatch(&response, forged_hash, real_hash);
+
+        assert_eq!(
+            ctx.storage.get_block_header_by_hash(real_hash).unwrap(),
+            Some(block.header.clone())
+        );
+        assert_eq!(
+            ctx.storage
+                .get_latest_valid_ancestor(real_hash)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            ctx.storage
+                .get_canonical_block_hash_sync(block.header.number)
+                .unwrap(),
+            canonical_before
+        );
+        assert!(ctx.storage.get_bad_blocks().await.unwrap().is_empty());
+        assert_nothing_recorded_for(&ctx.storage, forged_hash).await;
+
+        let response = new_payload_v4(&ctx, &real).await;
+        assert_eq!(response["status"], "VALID", "{response:?}");
+        assert_eq!(response["latestValidHash"], serde_json::json!(real_hash));
+    }
+
+    /// A payload whose claimed hash is not its block's is rejected before anything is
+    /// stored under either hash, and the real block is then executed as if it had
+    /// never been seen.
+    #[tokio::test]
+    async fn payload_with_a_wrong_block_hash_is_invalid_and_leaves_nothing_behind() {
+        let (block, store) = prague_block_and_store().await;
+        let ctx = default_context_with_storage(store).await;
+        let real_hash = block.hash();
+        let claimed_hash = H256::repeat_byte(0xab);
+        let mut wrong = ExecutionPayload::from_block(block.clone(), None);
+        wrong.block_hash = claimed_hash;
+
+        let response = new_payload_v4(&ctx, &wrong).await;
+        assert_block_hash_mismatch(&response, real_hash, claimed_hash);
+        assert_nothing_recorded_for(&ctx.storage, real_hash).await;
+        assert_nothing_recorded_for(&ctx.storage, claimed_hash).await;
+        assert!(ctx.storage.get_bad_blocks().await.unwrap().is_empty());
+
+        let response =
+            new_payload_v4(&ctx, &ExecutionPayload::from_block(block.clone(), None)).await;
+        assert_eq!(response["status"], "VALID", "{response:?}");
+        assert_eq!(response["latestValidHash"], serde_json::json!(real_hash));
+    }
+
+    /// A payload claiming the hash of a block whose execution is in flight must get the
+    /// block-hash error at once, rather than join that execution and wait for it.
+    #[tokio::test]
+    async fn payload_claiming_an_in_flight_block_hash_does_not_join_it() {
+        let (block, store) = prague_block_and_store().await;
+        let ctx = default_context_with_storage(store).await;
+        let real_hash = block.hash();
+        let Ok(Role::Leader { completion, .. }) = ctx
+            .block_worker_channel
+            .in_flight()
+            .join_or_start(real_hash, || Ok::<(), RpcErr>(()))
+        else {
+            panic!("nothing else is executing the block");
+        };
+
+        let (forged, forged_hash) = forged_payload(&block);
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            new_payload_v4(&ctx, &forged),
+        )
+        .await
+        .expect("the forged payload waited on the in-flight execution");
+        assert_block_hash_mismatch(&response, forged_hash, real_hash);
+        assert_nothing_recorded_for(&ctx.storage, real_hash).await;
+        drop(completion);
+    }
+
+    /// The header looked up with the claimed hash only stands for the block with that
+    /// hash, and its error only surfaces when it is used.
+    #[tokio::test]
+    async fn claimed_header_lookup_is_used_only_for_the_claimed_hash() {
+        let (block, store) = prague_block_and_store().await;
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let claimed = |lookup| ClaimedBlockHeader {
+            claimed_hash: block.hash(),
+            lookup,
+        };
+        let failed = || Some(Err(StoreError::Custom("lookup failed".to_string())));
+        assert!(claimed(failed()).into_header(block.hash(), &store).is_err());
+        assert_eq!(
+            claimed(failed())
+                .into_header(genesis.hash(), &store)
+                .unwrap(),
+            Some(genesis.clone())
+        );
+        assert_eq!(
+            claimed(None).into_header(genesis.hash(), &store).unwrap(),
+            Some(genesis)
+        );
+    }
+
+    /// The header is looked up ahead, by the claimed hash, only for a payload large
+    /// enough to be decoded on the payload pool.
+    #[tokio::test]
+    async fn claimed_header_is_looked_up_ahead_only_for_payloads_decoded_on_the_pool() {
+        let (block, store) = prague_block_and_store().await;
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let mut payload = ExecutionPayload::from_block(block, None);
+        payload.block_hash = genesis.hash();
+        let build = |payload: ExecutionPayload| {
+            let store = store.clone();
+            async move {
+                get_block_and_claimed_header_from_payload(
+                    &payload,
+                    Some(H256::zero()),
+                    Some(compute_requests_hash(&[])),
+                    None,
+                    &store,
+                )
+                .await
+                .expect("payload decodes")
+                .1
+            }
+        };
+
+        payload.transactions = encoded_transactions(MIN_TRANSACTIONS_FOR_PAYLOAD_POOL - 1);
+        let claimed = build(payload.clone()).await;
+        assert!(claimed.lookup.is_none());
+
+        payload.transactions = encoded_transactions(MIN_TRANSACTIONS_FOR_PAYLOAD_POOL);
+        let claimed = build(payload).await;
+        assert_eq!(claimed.claimed_hash, genesis.hash());
+        assert_eq!(claimed.lookup.unwrap().unwrap(), Some(genesis));
     }
 }

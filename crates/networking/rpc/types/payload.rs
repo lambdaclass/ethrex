@@ -119,7 +119,7 @@ impl EncodedTransaction {
 /// Payloads with fewer transactions are decoded, and their transactions root hashed,
 /// on the calling thread: below this, handing the work to the pool costs more than
 /// spreading it saves.
-const MIN_TRANSACTIONS_FOR_PAYLOAD_POOL: usize = 64;
+pub(crate) const MIN_TRANSACTIONS_FOR_PAYLOAD_POOL: usize = 64;
 
 /// The pool that decodes engine payloads' transactions and hashes their transactions
 /// tries, built on first use.
