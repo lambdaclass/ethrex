@@ -1954,7 +1954,9 @@ async fn get_payload(payload_id: u64, context: &RpcApiContext) -> Result<Payload
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{TestContext, default_context_with_storage, raw_params};
+    use crate::test_utils::{
+        TestContext, context_with_syncer, default_context_with_storage, raw_params,
+    };
     use crate::types::payload::EncodedTransaction;
     use ethrex_common::types::ChainConfig;
     use ethrex_rlp::encode::RLPEncode;
@@ -2418,28 +2420,65 @@ mod tests {
         assert_eq!(storage.get_latest_valid_ancestor(hash).await.unwrap(), None);
     }
 
-    /// Whether a payload's block is already stored is looked up with the hash the
-    /// payload claims while the block is still being decoded. A payload claiming the
-    /// hash of a stored block, with other contents, must still get the block-hash
-    /// error, not the VALID of the block it impersonates, and must leave nothing
-    /// behind: the real block's records stay as they were and it is still VALID.
+    /// A payload whose claimed hash is not its block's gets the block-hash error before
+    /// anything is recorded, whatever the claimed hash names:
+    /// - a block whose execution is in flight: the payload must not join that execution
+    ///   and wait for it;
+    /// - a hash nothing has: nothing is stored under either hash, and the real block then
+    ///   executes as if it had never been seen;
+    /// - a stored block: the stored header is looked up with the claimed hash while the
+    ///   block is still being decoded, and the payload must still get the block-hash
+    ///   error, not the VALID of the block it impersonates, with the real block's records
+    ///   left as they were.
+    ///
+    /// The three cases share one context, in the order in which each one's preconditions
+    /// hold, because every context leaves actor threads behind for the rest of the run.
     #[tokio::test]
-    async fn payload_claiming_a_stored_block_hash_is_invalid_and_changes_nothing() {
+    async fn payloads_claiming_another_block_hash_are_invalid_and_change_nothing() {
         let (block, store) = prague_block_and_store().await;
-        let ctx = default_context_with_storage(store).await;
+        let ctx = context_with_syncer(store).await;
         let real_hash = block.hash();
         let real = ExecutionPayload::from_block(block.clone(), None);
+        let (forged, forged_hash) = forged_payload(&block);
+
+        // The claimed block is being executed.
+        let Ok(Role::Leader { completion, .. }) = ctx
+            .block_worker_channel
+            .in_flight()
+            .join_or_start(real_hash, || Ok::<(), RpcErr>(()))
+        else {
+            panic!("nothing else is executing the block");
+        };
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            new_payload_v4(&ctx, &forged),
+        )
+        .await
+        .expect("the forged payload waited on the in-flight execution");
+        assert_block_hash_mismatch(&response, forged_hash, real_hash);
+        assert_nothing_recorded_for(&ctx.storage, real_hash).await;
+        drop(completion);
+
+        // The claimed hash is no block's.
+        let claimed_hash = H256::repeat_byte(0xab);
+        let mut wrong = real.clone();
+        wrong.block_hash = claimed_hash;
+        let response = new_payload_v4(&ctx, &wrong).await;
+        assert_block_hash_mismatch(&response, real_hash, claimed_hash);
+        assert_nothing_recorded_for(&ctx.storage, real_hash).await;
+        assert_nothing_recorded_for(&ctx.storage, claimed_hash).await;
+        assert!(ctx.storage.get_bad_blocks().await.unwrap().is_empty());
         let response = new_payload_v4(&ctx, &real).await;
         assert_eq!(response["status"], "VALID", "{response:?}");
+        assert_eq!(response["latestValidHash"], serde_json::json!(real_hash));
+
+        // The claimed block is stored.
         let canonical_before = ctx
             .storage
             .get_canonical_block_hash_sync(block.header.number)
             .unwrap();
-
-        let (forged, forged_hash) = forged_payload(&block);
         let response = new_payload_v4(&ctx, &forged).await;
         assert_block_hash_mismatch(&response, forged_hash, real_hash);
-
         assert_eq!(
             ctx.storage.get_block_header_by_hash(real_hash).unwrap(),
             Some(block.header.clone())
@@ -2459,61 +2498,9 @@ mod tests {
         );
         assert!(ctx.storage.get_bad_blocks().await.unwrap().is_empty());
         assert_nothing_recorded_for(&ctx.storage, forged_hash).await;
-
         let response = new_payload_v4(&ctx, &real).await;
         assert_eq!(response["status"], "VALID", "{response:?}");
         assert_eq!(response["latestValidHash"], serde_json::json!(real_hash));
-    }
-
-    /// A payload whose claimed hash is not its block's is rejected before anything is
-    /// stored under either hash, and the real block is then executed as if it had
-    /// never been seen.
-    #[tokio::test]
-    async fn payload_with_a_wrong_block_hash_is_invalid_and_leaves_nothing_behind() {
-        let (block, store) = prague_block_and_store().await;
-        let ctx = default_context_with_storage(store).await;
-        let real_hash = block.hash();
-        let claimed_hash = H256::repeat_byte(0xab);
-        let mut wrong = ExecutionPayload::from_block(block.clone(), None);
-        wrong.block_hash = claimed_hash;
-
-        let response = new_payload_v4(&ctx, &wrong).await;
-        assert_block_hash_mismatch(&response, real_hash, claimed_hash);
-        assert_nothing_recorded_for(&ctx.storage, real_hash).await;
-        assert_nothing_recorded_for(&ctx.storage, claimed_hash).await;
-        assert!(ctx.storage.get_bad_blocks().await.unwrap().is_empty());
-
-        let response =
-            new_payload_v4(&ctx, &ExecutionPayload::from_block(block.clone(), None)).await;
-        assert_eq!(response["status"], "VALID", "{response:?}");
-        assert_eq!(response["latestValidHash"], serde_json::json!(real_hash));
-    }
-
-    /// A payload claiming the hash of a block whose execution is in flight must get the
-    /// block-hash error at once, rather than join that execution and wait for it.
-    #[tokio::test]
-    async fn payload_claiming_an_in_flight_block_hash_does_not_join_it() {
-        let (block, store) = prague_block_and_store().await;
-        let ctx = default_context_with_storage(store).await;
-        let real_hash = block.hash();
-        let Ok(Role::Leader { completion, .. }) = ctx
-            .block_worker_channel
-            .in_flight()
-            .join_or_start(real_hash, || Ok::<(), RpcErr>(()))
-        else {
-            panic!("nothing else is executing the block");
-        };
-
-        let (forged, forged_hash) = forged_payload(&block);
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            new_payload_v4(&ctx, &forged),
-        )
-        .await
-        .expect("the forged payload waited on the in-flight execution");
-        assert_block_hash_mismatch(&response, forged_hash, real_hash);
-        assert_nothing_recorded_for(&ctx.storage, real_hash).await;
-        drop(completion);
     }
 
     /// The header looked up with the claimed hash only stands for the block with that

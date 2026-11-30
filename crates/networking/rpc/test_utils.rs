@@ -430,6 +430,14 @@ pub fn context_without_p2p(storage: Store) -> TestContext {
     context_with(storage, None, None)
 }
 
+/// Like [`default_context_with_storage`], with the sync manager the newPayload handlers
+/// need but no peer handler of the context's own: one set of dummy actor threads
+/// outlives the test instead of two.
+pub async fn context_with_syncer(storage: Store) -> TestContext {
+    let syncer = Some(Arc::new(dummy_sync_manager().await));
+    context_with(storage, syncer, None)
+}
+
 fn context_with(
     storage: Store,
     syncer: Option<Arc<SyncManager>>,
