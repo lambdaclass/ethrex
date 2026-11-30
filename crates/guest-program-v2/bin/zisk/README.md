@@ -83,26 +83,34 @@ export PATH="$HOME/.zisk/bin:$PATH"
 cargo-zisk toolchain install --toolchain-version zisk-4.1.0
 ```
 
-Build the release ELF from this directory:
+Build the release ELF. From ethrex's root, copy the workspace to a fixed path and build there:
 
 ```bash
-cd crates/guest-program-v2/bin/zisk
-ROOT="$(cd ../.. && pwd)"
+B=/tmp/ethrex-guest-zisk-build
+rsync -a --delete --exclude target/ crates/guest-program-v2/ "$B/"
+cd "$B/bin/zisk"
 RUSTFLAGS="-C target-feature=+unaligned-scalar-mem -C llvm-args=-enable-tail-merge=false \
-  --remap-path-prefix=$ROOT=/guest-program-v2 \
-  --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo \
-  --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup" \
+  --remap-path-prefix=$B=/ethrex-guest \
+  --remap-path-prefix=$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)=/cargo \
+  --remap-path-prefix=$(cd "${RUSTUP_HOME:-$HOME/.rustup}" && pwd -P)=/rustup" \
   cargo-zisk build --release
 # ELF: target/elf/riscv64ima-zisk-zkvm-elf/release/guest-zisk
 ```
 
-The first two flags are part of the intended build. `+unaligned-scalar-mem` lets a word load from
-a byte slice compile to one load. `-enable-tail-merge=false` keeps LLVM from folding the
-interpreter's opcode arms' identical tails into shared blocks, which would cost a jump more per
-opcode. The `--remap-path-prefix` flags strip machine paths from the panic
-locations, so one commit gives the same ELF bytes at any checkout path with the same toolchain.
+The first two flags are part of the intended build:
+
+- `+unaligned-scalar-mem` lets a word load from a byte slice compile to one load.
+- `-enable-tail-merge=false` keeps LLVM from folding the identical tails of the interpreter's
+  opcode arms into shared blocks, which would cost an extra jump per opcode.
+
 cargo-zisk also applies the LLVM settings in [`.cargo/config.toml`](../../.cargo/config.toml) for
 the ZisK target.
+
+The rest makes the build reproducible. The `--remap-path-prefix` flags strip machine paths from
+the panic locations. The fixed path matters too: cargo derives each crate's symbol hashes from its
+source path, and they decide the code layout. So with the same toolchain, one commit built at this
+path gives the same ELF bytes on any machine. Building in place in `bin/zisk` also works and gives
+the same outputs, but its bytes depend on where the checkout is.
 
 ## Run
 

@@ -91,9 +91,9 @@ let output: [u8; 43] = stateless::run(&input, &crypto::HostCrypto);
 [bin/zisk/README.md](bin/zisk/README.md#build) has the ZisK installation, the build command, the
 input framing ziskemu expects, and a worked example. The ELF builds in `bin/zisk` with
 `cargo-zisk build --release` on Linux x86-64, with ZisK `v1.4.0-alpha` and its toolchain
-`zisk-4.1.0`. Use the `RUSTFLAGS` given there: they enable unaligned scalar memory access,
-disable LLVM's tail merging and strip machine paths, so the ELF is the intended build and is
-reproducible.
+`zisk-4.1.0`. Use the recipe given there. Its `RUSTFLAGS` enable unaligned scalar memory access
+and disable LLVM's tail merging, which the intended build needs. Its fixed build path and path
+remapping make the ELF reproducible.
 
 ## Design
 
