@@ -3832,6 +3832,7 @@ dependencies = [
  "futures",
  "hex",
  "hex-literal",
+ "hex-simd",
  "jsonwebtoken",
  "rand 0.8.7",
  "rayon",
