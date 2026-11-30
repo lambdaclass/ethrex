@@ -50,9 +50,11 @@ impl RpcHandler for NewPayloadV1Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        // First, before any decoding: speculative warming must not compete with the
-        // block that just arrived.
-        context.block_worker_channel.cancel_prewarm();
+        // First, before any decoding: if the prewarmer is warming for this block, it
+        // must not compete with the block's execution.
+        context
+            .block_worker_channel
+            .cancel_prewarm_if_parent(self.payload.parent_hash);
         validate_execution_payload_v1(&self.payload)?;
         let block = match get_block_from_payload(&self.payload, None, None, None) {
             Ok(block) => block,
@@ -80,9 +82,11 @@ impl RpcHandler for NewPayloadV2Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        // First, before any decoding: speculative warming must not compete with the
-        // block that just arrived.
-        context.block_worker_channel.cancel_prewarm();
+        // First, before any decoding: if the prewarmer is warming for this block, it
+        // must not compete with the block's execution.
+        context
+            .block_worker_channel
+            .cancel_prewarm_if_parent(self.payload.parent_hash);
         let chain_config = &context.storage.get_chain_config();
         if chain_config.is_shanghai_activated(self.payload.timestamp) {
             validate_execution_payload_v2(&self.payload)?;
@@ -142,9 +146,11 @@ impl RpcHandler for NewPayloadV3Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        // First, before any decoding: speculative warming must not compete with the
-        // block that just arrived.
-        context.block_worker_channel.cancel_prewarm();
+        // First, before any decoding: if the prewarmer is warming for this block, it
+        // must not compete with the block's execution.
+        context
+            .block_worker_channel
+            .cancel_prewarm_if_parent(self.payload.parent_hash);
         let block = match get_block_from_payload(
             &self.payload,
             Some(self.parent_beacon_block_root),
@@ -229,9 +235,11 @@ impl NewPayloadV4Request {
         context: RpcApiContext,
         make_witness: bool,
     ) -> Result<Value, RpcErr> {
-        // First, before any decoding: speculative warming must not compete with the
-        // block that just arrived.
-        context.block_worker_channel.cancel_prewarm();
+        // First, before any decoding: if the prewarmer is warming for this block, it
+        // must not compete with the block's execution.
+        context
+            .block_worker_channel
+            .cancel_prewarm_if_parent(self.payload.parent_hash);
         // EIP-7928 / Amsterdam: V4 payloads MUST NOT include the BAL field — that
         // field belongs to V5. Per engine-API spec, structurally-invalid payloads
         // return JSON-RPC -32602 (Invalid params), not PayloadStatus.INVALID.
@@ -474,9 +482,11 @@ impl NewPayloadV5Request {
         context: RpcApiContext,
         make_witness: bool,
     ) -> Result<Value, RpcErr> {
-        // First, before any decoding: speculative warming must not compete with the
-        // block that just arrived.
-        context.block_worker_channel.cancel_prewarm();
+        // First, before any decoding: if the prewarmer is warming for this block, it
+        // must not compete with the block's execution.
+        context
+            .block_worker_channel
+            .cancel_prewarm_if_parent(self.payload.parent_hash);
         // Must precede every other check: a present-but-undecodable BAL answers
         // `{status: INVALID, latestValidHash: null}` (engine spec, amsterdam.md
         // newPayloadV5 spec 3). The field was dropped from `self.payload` at parse
@@ -2181,25 +2191,29 @@ mod tests {
         default_context_with_storage(storage).await
     }
 
-    /// Installs a fresh, observable prewarm canceller in `ctx`.
-    fn fresh_prewarm_canceller(
-        ctx: &mut TestContext,
-    ) -> ethrex_blockchain::prewarm::PrewarmCanceller {
-        let canceller = ethrex_blockchain::prewarm::PrewarmCanceller::default();
-        ctx.block_worker_channel
-            .set_prewarm_canceller(canceller.clone());
-        canceller
-    }
+    /// The parent of every payload `run_every_new_payload_variant` sends.
+    const PAYLOAD_PARENT: H256 = H256::repeat_byte(0xab);
 
-    /// Every `engine_newPayload` entry point stops the mempool prewarmer's pass
-    /// before it decodes the payload. Each payload carries a transaction that does
-    /// not decode, so no block reaches the executor (which cancels again before
-    /// each import): the fired flag can only come from the cancel on arrival.
-    #[tokio::test]
-    async fn new_payload_cancels_prewarm_before_decoding() {
+    /// Sends one payload with parent [`PAYLOAD_PARENT`] through each of the seven
+    /// `engine_newPayload` entry points. Before each call it installs a fresh
+    /// prewarm canceller whose current pass warms the child of `warmed_parent`, and
+    /// returns that canceller with the call's result. Each payload carries a
+    /// transaction that does not decode, so no block reaches the executor (which
+    /// cancels again before each import): a fired flag can only come from the
+    /// cancel on arrival.
+    async fn run_every_new_payload_variant(
+        ctx: &mut TestContext,
+        warmed_parent: H256,
+    ) -> Vec<(
+        &'static str,
+        ethrex_blockchain::prewarm::PrewarmCanceller,
+        Result<Value, RpcErr>,
+    )> {
         use crate::types::payload::EncodedTransaction;
+        use ethrex_blockchain::prewarm::PrewarmCanceller;
 
         let v5 = ExecutionPayload {
+            parent_hash: PAYLOAD_PARENT,
             transactions: vec![EncodedTransaction(Bytes::from_static(&[0xff]))],
             ..v5_payload()
         };
@@ -2228,13 +2242,18 @@ mod tests {
             raw_bal_hash: None,
             undecodable_bal: false,
         };
+        let install = |ctx: &mut TestContext| {
+            let canceller = PrewarmCanceller::detached(warmed_parent);
+            ctx.block_worker_channel
+                .set_prewarm_canceller(canceller.clone());
+            canceller
+        };
 
-        let mut ctx = test_context().await;
         // Each handler future is boxed, like the dispatcher's newPayload arms: they are
         // large enough to overflow the test thread's stack in unoptimized builds.
         let mut outcomes = Vec::new();
 
-        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let canceller = install(ctx);
         let result = Box::pin(
             NewPayloadV1Request {
                 payload: v1.clone(),
@@ -2244,7 +2263,7 @@ mod tests {
         .await;
         outcomes.push(("V1", canceller, result));
 
-        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let canceller = install(ctx);
         let result = Box::pin(
             NewPayloadV2Request {
                 payload: v1.clone(),
@@ -2254,7 +2273,7 @@ mod tests {
         .await;
         outcomes.push(("V2", canceller, result));
 
-        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let canceller = install(ctx);
         let result = Box::pin(
             NewPayloadV3Request {
                 payload: v4.clone(),
@@ -2266,25 +2285,35 @@ mod tests {
         .await;
         outcomes.push(("V3", canceller, result));
 
-        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let canceller = install(ctx);
         let result = Box::pin(v4_request().handle(ctx.clone())).await;
         outcomes.push(("V4", canceller, result));
 
-        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let canceller = install(ctx);
         let result =
             Box::pin(NewPayloadWithWitnessV4Request(v4_request()).handle(ctx.clone())).await;
         outcomes.push(("WithWitnessV4", canceller, result));
 
-        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let canceller = install(ctx);
         let result = Box::pin(v5_request().handle(ctx.clone())).await;
         outcomes.push(("V5", canceller, result));
 
-        let canceller = fresh_prewarm_canceller(&mut ctx);
+        let canceller = install(ctx);
         let result =
             Box::pin(NewPayloadWithWitnessV5Request(v5_request()).handle(ctx.clone())).await;
         outcomes.push(("WithWitnessV5", canceller, result));
 
-        for (variant, canceller, result) in outcomes {
+        outcomes
+    }
+
+    /// The block the prewarmer warms for arrives: every `engine_newPayload` entry
+    /// point stops the pass before it decodes the payload.
+    #[tokio::test]
+    async fn new_payload_cancels_prewarm_for_its_parent_before_decoding() {
+        let mut ctx = test_context().await;
+        for (variant, canceller, result) in
+            run_every_new_payload_variant(&mut ctx, PAYLOAD_PARENT).await
+        {
             assert!(
                 canceller.is_cancelled(),
                 "engine_newPayload{variant} did not cancel the prewarmer: {result:?}"
@@ -2292,6 +2321,21 @@ mod tests {
             if let Ok(status) = &result {
                 assert_eq!(status["status"], "INVALID", "{variant}: {status:?}");
             }
+        }
+    }
+
+    /// A payload whose parent is not the one the prewarmer warms for (a re-sent
+    /// head, an old block, a block competing with the head) leaves the slot's
+    /// warming running.
+    #[tokio::test]
+    async fn new_payload_for_another_parent_keeps_prewarm_running() {
+        let mut ctx = test_context().await;
+        let head = H256::repeat_byte(0xcd);
+        for (variant, canceller, result) in run_every_new_payload_variant(&mut ctx, head).await {
+            assert!(
+                !canceller.is_cancelled(),
+                "engine_newPayload{variant} cancelled the prewarmer for another parent: {result:?}"
+            );
         }
     }
 

@@ -53,10 +53,12 @@ const GAS_BUDGET_MULTIPLIER: u64 = 6;
 const PREWARM_EXTEND_PAST_SLOT_SECS: u64 = 4;
 
 /// How often the refresh loop checks the mempool for new txs. The check is a
-/// lock-free atomic load (`Mempool::tx_seq`); each change it sees still takes a
-/// mempool snapshot under the read lock.
+/// lock-free atomic load (`Mempool::tx_seq`), but each change it sees takes a
+/// full mempool snapshot under the read lock, and on mainnet the mempool
+/// changes between almost every two polls, so a shorter interval would take
+/// that lock more often.
 #[cfg(feature = "rayon")]
-const MEMPOOL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MEMPOOL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Warming deadline: the slot boundary plus [`PREWARM_EXTEND_PAST_SLOT_SECS`],
 /// to catch txs that arrive during the block's propagation window.
@@ -104,17 +106,19 @@ fn select_warm_set(
 }
 
 /// The tx hashes warmed during a slot, by sender, in nonce order: each entry is
-/// the sender's whole group as the last completed warming ran it (see
-/// [`select_delta`]).
+/// the group the sender's last completed warming ran. A later group that is a
+/// prefix of it is skipped and leaves it in place (see [`select_delta`]).
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
 type WarmedSenders = FxHashMap<Address, Vec<H256>>;
 
 /// Picks the sender groups of a warm set that still need warming this slot.
 /// `warm_set` is [`select_warm_set`]'s output with each tx's hash; its sender
-/// groups are contiguous and nonce-ordered. A sender whose group is exactly the
-/// hash list in `warmed_senders` is skipped: the same txs from the same parent
-/// state would read nothing new. Every other sender (new, or whose group gained,
-/// lost or replaced a tx) keeps its whole group from its head nonce, never just
+/// groups are contiguous and nonce-ordered. A sender whose group is a prefix of
+/// its hash list in `warmed_senders` (the same list, or one the gas budget cut
+/// shorter) is skipped: the same txs in the same order from the same parent
+/// state already ran, as the start of the recorded group, and would read nothing
+/// new; the longer recorded list is kept. Every other sender (new, or whose group
+/// gained or replaced a tx) keeps its whole group from its head nonce, never just
 /// the new txs, because `warm_txs` runs each group from parent state and a
 /// successor needs its predecessors' nonce, balance and state changes. Returns
 /// the txs to warm and, for each sender among them, the hash list to record in
@@ -134,7 +138,10 @@ fn select_delta(
             group.push((tx, sender));
             hashes.push(hash);
         }
-        if warmed_senders.get(&sender) != Some(&hashes) {
+        let already_warmed = warmed_senders
+            .get(&sender)
+            .is_some_and(|warmed| warmed.starts_with(&hashes));
+        if !already_warmed {
             delta.extend(group);
             to_record.insert(sender, hashes);
         }
@@ -270,46 +277,76 @@ struct PrewarmRequest {
     deadline_unix: u64,
 }
 
+/// The most recently triggered pass: the parent whose child it warms, and its
+/// cancel flag.
+struct CurrentPass {
+    parent_hash: H256,
+    cancel: Arc<AtomicBool>,
+}
+
+/// The current pass, shared by a [`PrewarmHandle`] and its cancellers. `None`
+/// until the first `trigger`.
+type SharedCurrentPass = Arc<Mutex<Option<CurrentPass>>>;
+
 pub struct PrewarmHandle {
     sender: mpsc::Sender<PrewarmRequest>,
-    /// Cancel flag of the most recently triggered pass, shared with every
-    /// [`PrewarmCanceller`]. `trigger` (block-executor thread) replaces it and
-    /// `cancel_current` (block executor or engine API threads) fires it, both
-    /// under the lock, so a cancel fires whichever flag is current at that
-    /// moment. A cancel that lands just before a `trigger` fires the previous
-    /// pass's flag and leaves the new pass running; the block executor cancels
-    /// again before each import to close that window.
-    current_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    /// The most recently triggered pass, shared with every [`PrewarmCanceller`].
+    /// `trigger` (block-executor thread) replaces it and the cancels (block
+    /// executor or engine API threads) fire its flag, all under the lock, so a
+    /// cancel acts on whichever pass is current at that moment. A cancel that
+    /// lands just before a `trigger` fires the previous pass's flag and leaves
+    /// the new pass running; the block executor cancels again before each
+    /// import to close that window.
+    current_cancel: SharedCurrentPass,
 }
 
 /// Cancels the prewarmer's current pass from outside the block executor: the
-/// engine API fires it as soon as a payload arrives, so warming stops competing
-/// for cores and disk while the payload is decoded, validated and queued.
-/// Holds only the shared cancel flag, never the request channel, so dropping
-/// the [`PrewarmHandle`] still closes the channel and ends the worker while
-/// cancellers live on. A default canceller is attached to no prewarmer.
-#[derive(Clone, Default)]
+/// engine API calls [`Self::cancel_if_parent`] as soon as a payload arrives, so
+/// warming stops competing for cores and disk while the payload is decoded,
+/// validated and queued. Holds only the shared pass state, never the request
+/// channel, so dropping the [`PrewarmHandle`] still closes the channel and ends
+/// the worker while cancellers live on.
+#[derive(Clone)]
 pub struct PrewarmCanceller {
-    current_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    current_cancel: SharedCurrentPass,
 }
 
 impl PrewarmCanceller {
-    /// Fires the cancel flag of the most recently triggered pass.
-    pub fn cancel_current(&self) {
-        fire_current_cancel(&self.current_cancel);
+    /// A canceller attached to no prewarmer, whose current pass warms the child
+    /// of `parent_hash`, so code that holds a canceller can be tested without
+    /// spawning the prewarmer.
+    pub fn detached(parent_hash: H256) -> Self {
+        Self {
+            current_cancel: Arc::new(Mutex::new(Some(CurrentPass {
+                parent_hash,
+                cancel: Arc::default(),
+            }))),
+        }
     }
 
-    /// Whether the most recently triggered pass has been told to stop.
+    /// Fires the current pass's cancel flag if that pass warms the child of
+    /// `parent_hash`, the parent of a payload that just arrived: that payload's
+    /// block is the one the pass warms for, and its execution comes next. A
+    /// payload with any other parent (a re-sent head, an old block, a competing
+    /// block at the head's height) leaves the pass running; if such a block is
+    /// imported anyway, the block executor cancels before importing it.
+    pub fn cancel_if_parent(&self, parent_hash: H256) {
+        if let Ok(current) = self.current_cancel.lock()
+            && let Some(pass) = current.as_ref()
+            && pass.parent_hash == parent_hash
+        {
+            pass.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether the current pass has been told to stop; `false` before the
+    /// first pass.
     pub fn is_cancelled(&self) -> bool {
-        self.current_cancel
-            .lock()
-            .is_ok_and(|flag| flag.load(Ordering::Acquire))
-    }
-}
-
-fn fire_current_cancel(current_cancel: &Mutex<Arc<AtomicBool>>) {
-    if let Ok(flag) = current_cancel.lock() {
-        flag.store(true, Ordering::Release);
+        self.current_cancel.lock().is_ok_and(|current| {
+            current
+                .as_ref()
+                .is_some_and(|pass| pass.cancel.load(Ordering::Acquire))
+        })
     }
 }
 
@@ -322,11 +359,15 @@ fn unix_now() -> u64 {
 }
 
 impl PrewarmHandle {
-    /// Fires the cancel flag of the most recently triggered pass. Called by
-    /// the block executor before each import so in-flight warming stops
-    /// competing with execution.
+    /// Fires the cancel flag of the most recently triggered pass, whatever its
+    /// parent. Called by the block executor before each import so in-flight
+    /// warming stops competing with execution.
     pub fn cancel_current(&self) {
-        fire_current_cancel(&self.current_cancel);
+        if let Ok(current) = self.current_cancel.lock()
+            && let Some(pass) = current.as_ref()
+        {
+            pass.cancel.store(true, Ordering::Release);
+        }
     }
 
     /// A canceller for this prewarmer's passes, for callers outside the
@@ -338,11 +379,15 @@ impl PrewarmHandle {
     }
 
     /// Queues a warming pass for the child of `parent_header` (the newly
-    /// imported head), installing a fresh cancel flag as the current one.
+    /// imported head), installing it, with a fresh cancel flag, as the current
+    /// pass.
     pub fn trigger(&self, parent_header: BlockHeader) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut current) = self.current_cancel.lock() {
-            *current = cancel.clone();
+            *current = Some(CurrentPass {
+                parent_hash: parent_header.hash(),
+                cancel: cancel.clone(),
+            });
         }
         let deadline_unix = next_slot_deadline_unix(parent_header.timestamp);
         let _ = self.sender.send(PrewarmRequest {
@@ -885,32 +930,57 @@ mod tests {
         );
     }
 
+    fn header_at(number: u64) -> BlockHeader {
+        BlockHeader {
+            number,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn canceller_fires_the_current_pass_across_triggers() {
+    fn canceller_fires_only_the_pass_for_the_payload_parent() {
         let (sender, receiver) = mpsc::channel();
         let handle = PrewarmHandle {
             sender,
             current_cancel: Default::default(),
         };
         let canceller = handle.canceller();
+        let head = header_at(10);
+        let next_head = header_at(11);
 
-        handle.trigger(BlockHeader::default());
+        // Before any pass there is nothing to cancel.
+        canceller.cancel_if_parent(head.hash());
+        assert!(!canceller.is_cancelled());
+
+        handle.trigger(head.clone());
         let first = receiver.recv().expect("first pass queued");
+        // A payload with another parent (here the head itself, re-sent: its
+        // parent is not the head) leaves the pass running.
+        canceller.cancel_if_parent(head.parent_hash);
         assert!(!first.cancel.load(Ordering::Acquire));
-        canceller.cancel_current();
+        // The head's child arrives: its parent is the head, so the pass stops.
+        canceller.cancel_if_parent(head.hash());
         assert!(first.cancel.load(Ordering::Acquire));
         assert!(canceller.is_cancelled());
 
-        // The next trigger installs a fresh flag, and the canceller fires that one.
-        handle.trigger(BlockHeader::default());
+        // The next trigger installs a fresh pass for the new head. A late
+        // payload for the old head's child no longer matches it.
+        handle.trigger(next_head.clone());
         let second = receiver.recv().expect("second pass queued");
-        assert!(!second.cancel.load(Ordering::Acquire));
         assert!(!canceller.is_cancelled());
-        // Clones share the flag slot: one fires, the other observes it.
+        canceller.cancel_if_parent(head.hash());
+        assert!(!second.cancel.load(Ordering::Acquire));
+        // Clones share the pass: one fires, the other observes it.
         let engine_api_canceller = canceller.clone();
-        engine_api_canceller.cancel_current();
+        engine_api_canceller.cancel_if_parent(next_head.hash());
         assert!(second.cancel.load(Ordering::Acquire));
         assert!(canceller.is_cancelled());
+
+        // The block executor's backstop cancels whatever pass is current.
+        handle.trigger(header_at(12));
+        let third = receiver.recv().expect("third pass queued");
+        handle.cancel_current();
+        assert!(third.cancel.load(Ordering::Acquire));
     }
 
     #[test]
@@ -921,11 +991,15 @@ mod tests {
             current_cancel: Default::default(),
         };
         let canceller = handle.canceller();
+        let head = header_at(10);
+        handle.trigger(head.clone());
         drop(handle);
-        // The worker loop ends on this error, so the worker exits even though
-        // the engine API still holds a canceller.
+        // The queued pass is still delivered, then the worker loop ends on the
+        // error, so the worker exits even though the engine API still holds a
+        // canceller.
+        assert!(receiver.recv().is_ok());
         assert!(receiver.recv().is_err());
-        canceller.cancel_current();
+        canceller.cancel_if_parent(head.hash());
         assert!(canceller.is_cancelled());
     }
 
@@ -1043,6 +1117,46 @@ mod tests {
         );
         assert_eq!(nonces_and_senders(&delta), vec![(0, a), (1, a)]);
         assert_eq!(to_record[&a][0], warm_entry(0xaa, 0, 60).2);
+    }
+
+    #[test]
+    fn select_delta_skips_sender_cut_back_to_a_warmed_prefix() {
+        let a = Address::repeat_byte(0xaa);
+        let full = || {
+            vec![
+                warm_entry(0xaa, 0, 50),
+                warm_entry(0xaa, 1, 50),
+                warm_entry(0xaa, 2, 50),
+            ]
+        };
+        let mut warmed = WarmedSenders::default();
+        let (_, to_record) = select_delta(full(), &warmed);
+        warmed.extend(to_record);
+
+        // The gas budget now cuts the group after nonce 1: those two txs already
+        // ran as the start of the warmed group, so nothing is warmed and the
+        // longer recorded list stays.
+        let mut cut = full();
+        cut.truncate(2);
+        let (delta, to_record) = select_delta(cut, &warmed);
+        assert!(delta.is_empty());
+        assert!(to_record.is_empty());
+        assert_eq!(warmed[&a].len(), 3);
+
+        // Back to the full group: still covered by the record.
+        let (delta, _) = select_delta(full(), &warmed);
+        assert!(delta.is_empty());
+
+        // A group longer than the record is not a prefix of it: warmed again
+        // from the head nonce.
+        let mut longer = full();
+        longer.push(warm_entry(0xaa, 3, 50));
+        let (delta, to_record) = select_delta(longer, &warmed);
+        assert_eq!(
+            nonces_and_senders(&delta),
+            vec![(0, a), (1, a), (2, a), (3, a)]
+        );
+        assert_eq!(to_record[&a].len(), 4);
     }
 
     #[test]

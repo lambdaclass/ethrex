@@ -81,6 +81,7 @@ use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::error::ChainError;
 use ethrex_blockchain::prewarm::{PrewarmCanceller, PrewarmHandle};
+use ethrex_common::H256;
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::{Block, BlockHeader};
@@ -266,12 +267,14 @@ impl BlockWorkerChannel {
         &self.in_flight
     }
 
-    /// Stops the mempool prewarmer's in-flight pass, if any. The engine API calls it
-    /// as soon as a payload arrives, so warming gives up the cores and disk before
-    /// the payload is decoded, validated and queued for execution.
-    pub(crate) fn cancel_prewarm(&self) {
+    /// Stops the mempool prewarmer's in-flight pass if it warms the child of
+    /// `parent_hash`. The engine API calls it with each payload's parent as soon as the
+    /// payload arrives, so warming gives up the cores and disk before the block it was
+    /// warming for is decoded, validated and queued for execution. A payload with
+    /// another parent (a re-sent head, an old or competing block) leaves it running.
+    pub(crate) fn cancel_prewarm_if_parent(&self, parent_hash: H256) {
         if let Some(canceller) = &self.prewarm_canceller {
-            canceller.cancel_current();
+            canceller.cancel_if_parent(parent_hash);
         }
     }
 
@@ -555,11 +558,11 @@ pub const FILTER_DURATION: Duration = {
 /// block execution.
 ///
 /// Also spawns the mempool prewarmer when enabled (see
-/// `ethrex_blockchain::prewarm`): the `engine_newPayload` handlers cancel any
-/// in-flight warming pass as soon as a payload arrives (through
-/// [`BlockWorkerChannel::cancel_prewarm`]), the executor cancels it again before
-/// each import, and it triggers a new pass after each cleanly imported block,
-/// when synced and idle.
+/// `ethrex_blockchain::prewarm`): the `engine_newPayload` handlers cancel the
+/// in-flight warming pass as soon as the payload of the block it warms for arrives
+/// (through [`BlockWorkerChannel::cancel_prewarm_if_parent`]), the executor cancels
+/// whatever pass is running before each import, and it triggers a new pass after
+/// each cleanly imported block, when synced and idle.
 ///
 /// # Returns
 ///
@@ -591,7 +594,9 @@ pub fn start_block_executor(
             {
                 // Kill any in-flight warming before touching the executor's
                 // resources. The engine API already cancelled when the payload
-                // arrived; this also stops a pass triggered after that cancel,
+                // arrived if the pass warmed for this block's parent; this also
+                // stops a pass warming another parent (this block competes with
+                // the head or reorgs it) and a pass triggered after that cancel,
                 // by the previous block's import finishing in between.
                 if let Some(handle) = &prewarmer {
                     handle.cancel_current();
