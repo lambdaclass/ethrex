@@ -82,14 +82,38 @@ pub struct ExecutionPayload {
 #[derive(Clone, Debug)]
 pub struct EncodedTransaction(pub Bytes);
 
+// Decodes the hex straight from the string the deserializer hands over (borrowed from
+// the request text when it has no escapes) instead of first copying it into a `String`,
+// as `serde_utils::bytes` does: a payload carries hundreds of transactions. Accepts
+// exactly what that path accepts.
 impl<'de> Deserialize<'de> for EncodedTransaction {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        Ok(EncodedTransaction(serde_utils::bytes::deserialize(
-            deserializer,
-        )?))
+        struct HexVisitor;
+
+        impl serde::de::Visitor<'_> for HexVisitor {
+            type Value = EncodedTransaction;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a hex-encoded transaction")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                hex_simd::decode_to_vec(value.trim_start_matches("0x"))
+                    .map(|bytes| EncodedTransaction(Bytes::from(bytes)))
+                    .map_err(|e| E::custom(e.to_string()))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                let value = std::str::from_utf8(value)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(value), &self))?;
+                self.visit_str(value)
+            }
+        }
+
+        deserializer.deserialize_str(HexVisitor)
     }
 }
 
@@ -503,6 +527,36 @@ pub struct ExecutionPayloadResponseV2 {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// The transaction visitor accepts exactly the strings `serde_utils::bytes` accepts,
+    /// and decodes them to the same bytes.
+    #[test]
+    fn encoded_transaction_accepts_what_the_bytes_helper_accepts() {
+        let inputs = [
+            r#""0x02f8""#,
+            r#""02f8""#,
+            r#""0x0x02""#,
+            r#""0X02""#,
+            r#""0xABcd""#,
+            r#""0x""#,
+            r#""0x0""#,
+            r#""0xzz""#,
+            r#""\u0030x02""#,
+            "2",
+            "null",
+            "[1]",
+        ];
+        for input in inputs {
+            let ours = serde_json::from_str::<EncodedTransaction>(input).map(|tx| tx.0);
+            let reference = ethrex_common::serde_utils::bytes::deserialize(
+                &mut serde_json::Deserializer::from_str(input),
+            );
+            assert_eq!(ours.is_ok(), reference.is_ok(), "{input}");
+            if let (Ok(ours), Ok(reference)) = (ours, reference) {
+                assert_eq!(ours, reference, "{input}");
+            }
+        }
+    }
 
     #[test]
     fn deserialize_payload_into_block() {

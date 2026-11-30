@@ -33,6 +33,8 @@ ethrex-storage-rollup = { workspace = true, optional = true }
 ethrex-l2-common = { workspace = true, optional = true }
 ethereum-types.workspace = true
 hex.workspace = true
+# Same version as ethrex-common; decodes payload transactions straight from the JSON text.
+hex-simd = "0.8.0"
 axum-extra = { version = "0.10.0", features = ["typed-header"] }
 jsonwebtoken.workspace = true
 rand.workspace = true
