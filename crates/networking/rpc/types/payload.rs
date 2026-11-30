@@ -1,5 +1,7 @@
 use bytes::Bytes;
 use ethrex_rlp::error::RLPDecodeError;
+use ethrex_trie::{NodeHash, OrderedTrie};
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 use ethrex_common::{
@@ -114,6 +116,79 @@ impl EncodedTransaction {
     }
 }
 
+/// Payloads with fewer transactions are decoded, and their transactions root hashed,
+/// on the calling thread: below this, handing the work to the pool costs more than
+/// spreading it saves.
+const MIN_TRANSACTIONS_FOR_PAYLOAD_POOL: usize = 64;
+
+/// The pool that decodes engine payloads' transactions and hashes their transactions
+/// tries, built on first use.
+///
+/// Not rayon's global pool: [`ExecutionPayload::into_block`] runs on a tokio worker
+/// (the engine API handler), and a caller outside a pool blocks until one of its
+/// workers takes the job. The global pool can stay busy for tens of minutes (the
+/// post-snap-sync storage trie validation keeps every worker busy), and tokio workers
+/// blocked behind it stopped the node's RPC. On its own pool a payload waits only for
+/// itself.
+///
+/// `None` if the pool cannot be built; payloads are then decoded and hashed on the
+/// calling thread.
+fn payload_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .thread_name(|index| format!("engine-payload-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Decodes a payload's transactions and computes their transactions root.
+///
+/// Both run before the block can be executed. On the payload pool, the task that
+/// decodes a transaction also re-encodes it in its canonical form, the value
+/// [`compute_transactions_root`] puts in its leaf, and hashes that leaf, which is most
+/// of the root's cost. The root is then combined from the leaf hashes. A payload that
+/// fails to decode reports its first undecodable transaction, as decoding them in
+/// order does.
+fn decode_transactions_with_root(
+    encoded_transactions: &[EncodedTransaction],
+) -> Result<(Vec<Transaction>, H256), RLPDecodeError> {
+    let crypto = &ethrex_crypto::NativeCrypto;
+    let pool = match payload_pool() {
+        Some(pool) if encoded_transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL => pool,
+        _ => {
+            let transactions = encoded_transactions
+                .iter()
+                .map(|encoded_tx| encoded_tx.decode())
+                .collect::<Result<Vec<_>, RLPDecodeError>>()?;
+            let transactions_root = compute_transactions_root(&transactions, crypto);
+            return Ok((transactions, transactions_root));
+        }
+    };
+    let trie = OrderedTrie::new(encoded_transactions.len());
+    let decoded: Vec<Result<(Transaction, NodeHash), RLPDecodeError>> = pool.install(|| {
+        encoded_transactions
+            .par_iter()
+            .enumerate()
+            .map(|(index, encoded_tx)| {
+                let tx = encoded_tx.decode()?;
+                let leaf_hash = trie.leaf_hash(index, tx.encode_canonical_to_vec(), crypto);
+                Ok((tx, leaf_hash))
+            })
+            .collect()
+    });
+    let mut transactions = Vec::with_capacity(decoded.len());
+    let mut leaf_hashes = Vec::with_capacity(decoded.len());
+    for decoded_tx in decoded {
+        let (tx, leaf_hash) = decoded_tx?;
+        transactions.push(tx);
+        leaf_hashes.push(leaf_hash);
+    }
+    Ok((transactions, trie.root(&leaf_hashes, crypto)))
+}
+
 impl ExecutionPayload {
     /// Converts an `ExecutionPayload` into a block (aka a BlockHeader and BlockBody)
     /// using the parentBeaconBlockRoot received along with the payload in the rpc call `engine_newPayloadV2/V3`
@@ -123,12 +198,9 @@ impl ExecutionPayload {
         requests_hash: Option<H256>,
         block_access_list_hash: Option<H256>,
     ) -> Result<Block, RLPDecodeError> {
+        let (transactions, transactions_root) = decode_transactions_with_root(&self.transactions)?;
         let body = BlockBody {
-            transactions: self
-                .transactions
-                .iter()
-                .map(|encoded_tx| encoded_tx.decode())
-                .collect::<Result<Vec<_>, RLPDecodeError>>()?,
+            transactions,
             ommers: vec![],
             withdrawals: self.withdrawals,
         };
@@ -137,10 +209,7 @@ impl ExecutionPayload {
             ommers_hash: *DEFAULT_OMMERS_HASH,
             coinbase: self.fee_recipient,
             state_root: self.state_root,
-            transactions_root: compute_transactions_root(
-                &body.transactions,
-                &ethrex_crypto::NativeCrypto,
-            ),
+            transactions_root,
             receipts_root: self.receipts_root,
             logs_bloom: self.logs_bloom,
             difficulty: 0.into(),
@@ -433,6 +502,202 @@ mod test {
         let json = r#"{"baseFeePerGas":"0x342770c0","blobGasUsed":"0x0","blockHash":"0x4029a2342bb6d54db91457bc8e442be22b3481df8edea24cc721f9d0649f65be","blockNumber":"0x1","excessBlobGas":"0x0","extraData":"0xd883010e06846765746888676f312e32322e34856c696e7578","feeRecipient":"0x8943545177806ed17b9f23f0a21ee5948ecaa776","gasLimit":"0x17dd79d","gasUsed":"0x401640","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","parentHash":"0x2971eefd1f71f3548728cad87c16cc91b979ef035054828c59a02e49ae300a84","prevRandao":"0x2971eefd1f71f3548728cad87c16cc91b979ef035054828c59a02e49ae300a84","receiptsRoot":"0x0185e8473b81c3a504c4919249a94a94965a2f61c06367ee6ffb88cb7a3ef02b","stateRoot":"0x0eb8fd0af53174e65bb660d0904e5016425a713d8f11c767c26148b526fc05f3","timestamp":"0x66846fb2","transactions":["0xf86d80843baa0c4082f618946177843db3138ae69679a54b95cf345ed759450d870aa87bee538000808360306ba0151ccc02146b9b11adf516e6787b59acae3e76544fdcd75e77e67c6b598ce65da064c5dd5aae2fbb535830ebbdad0234975cd7ece3562013b63ea18cc0df6c97d4","0xf86d01843baa0c4082f61894687704db07e902e9a8b3754031d168d46e3d586e870aa87bee538000808360306ba0f6c479c3e9135a61d7cca17b7354ddc311cda2d8df265d0378f940bdefd62b54a077786891b0b6bcd438d8c24d00fa6628bc2f1caa554f9dec0a96daa4f40eb0d7","0xf86d02843baa0c4082f6189415e6a5a2e131dd5467fa1ff3acd104f45ee5940b870aa87bee538000808360306ca084469ec8ee41e9104cbe3ad7e7fe4225de86076dd2783749b099a4d155900305a07e64e8848c692f0fc251e78e6f3c388eb303349f3e247481366517c2a5ae2d89","0xf86d03843baa0c4082f6189480c4c7125967139acaa931ee984a9db4100e0f3b870aa87bee538000808360306ba021d2d8a35b8da03d7e0b494f71c9ed1c28a195b94c298407b81d65163a79fbdaa024a9bfcf5bbe75ba35130fa784ab88cd21c12c4e7daf3464de91bc1ed07d1bf6","0xf86d04843baa0c4082f61894d08a63244fcd28b0aec5075052cdce31ba04fead870aa87bee538000808360306ca07ee42fee5e426595056ad406aa65a3c7adb1d3d77279f56ebe2410bcf5118b2ca07b8a0e1d21578e9043a7331f60bafc71d15788d1a2d70d00b3c46e0856ff56d2","0xf86d05843baa0c4082f618940b06ef8be65fcda88f2dbae5813480f997ee8e35870aa87bee538000808360306ba0620669c8d6a781d3131bca874152bf833622af0edcd2247eab1b086875d5242ba01632353388f46946b5ce037130e92128e5837fe35d6c7de2b9e56a0f8cc1f5e6", "0x02f8ef83301824048413f157f8842daf517a830186a094000000000000000000000000000000000000000080b8807a0a600060a0553db8600060c855c77fb29ecd7661d8aefe101a0db652a728af0fded622ff55d019b545d03a7532932a60ad52604260cd5360bf60ce53609460cf53603e60d05360f560d153bc596000609e55600060c6556000601f556000609155535660556057536055605853606e60595360e7605a5360d0605b5360eb60c080a03acb03b1fc20507bc66210f7e18ff5af65038fb22c626ae488ad9513d9b6debca05d38459e9d2a221eb345b0c2761b719b313d062ff1ea3d10cf5b8762c44385a6"],"withdrawals":[]}"#;
         let payload: ExecutionPayload = serde_json::from_str(json).unwrap();
         assert!(payload.into_block(Some(H256::zero()), None, None).is_ok());
+    }
+
+    /// Transactions of every type a payload carries on L1, with data sizes that vary
+    /// with `index` so the trie's leaves differ in size like a real block's.
+    fn sample_transaction(index: usize) -> Transaction {
+        use ethrex_common::types::{
+            AuthorizationTuple, EIP1559Transaction, EIP2930Transaction, EIP4844Transaction,
+            EIP7702Transaction, LegacyTransaction, TxKind,
+        };
+        let to = Address::repeat_byte(0x11);
+        let nonce = index as u64;
+        let data = Bytes::from(vec![(index % 251) as u8; (index * 53) % 900]);
+        let access_list = vec![(to, vec![H256::repeat_byte(3), H256::zero()])];
+        let r = U256::from_big_endian(&[0x7f; 32]);
+        let s = U256::from(0x1234_5678u64 + nonce);
+        match index % 5 {
+            0 => Transaction::LegacyTransaction(LegacyTransaction {
+                nonce,
+                gas_price: U256::from(1_000_000_000u64),
+                gas: 21_000,
+                to: TxKind::Call(to),
+                value: U256::from(nonce),
+                data,
+                v: U256::from(37u64),
+                r,
+                s,
+                ..Default::default()
+            }),
+            1 => Transaction::EIP2930Transaction(EIP2930Transaction {
+                chain_id: 1,
+                nonce,
+                gas_price: U256::from(7u64),
+                gas_limit: 50_000,
+                to: TxKind::Create,
+                data,
+                access_list,
+                signature_y_parity: U256::one(),
+                signature_r: r,
+                signature_s: s,
+                ..Default::default()
+            }),
+            2 => Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce,
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 200,
+                gas_limit: 100_000,
+                to: TxKind::Call(to),
+                value: U256::MAX,
+                data,
+                access_list,
+                signature_r: r,
+                signature_s: s,
+                ..Default::default()
+            }),
+            3 => Transaction::EIP4844Transaction(EIP4844Transaction {
+                chain_id: 1,
+                nonce,
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 200,
+                gas: 100_000,
+                to,
+                data,
+                access_list,
+                max_fee_per_blob_gas: U256::from(3u64),
+                blob_versioned_hashes: vec![H256::repeat_byte(1)],
+                signature_y_parity: U256::one(),
+                signature_r: r,
+                signature_s: s,
+                ..Default::default()
+            }),
+            _ => Transaction::EIP7702Transaction(EIP7702Transaction {
+                chain_id: 1,
+                nonce,
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 200,
+                gas_limit: 100_000,
+                to,
+                data,
+                access_list,
+                authorization_list: vec![AuthorizationTuple {
+                    chain_id: U256::one(),
+                    address: to,
+                    nonce,
+                    y_parity: U256::one(),
+                    r_signature: r,
+                    s_signature: s,
+                }],
+                signature_y_parity: U256::one(),
+                signature_r: r,
+                signature_s: s,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn payload_with_transactions(count: usize) -> ExecutionPayload {
+        let body = BlockBody {
+            transactions: (0..count).map(sample_transaction).collect(),
+            ommers: vec![],
+            withdrawals: Some(vec![]),
+        };
+        ExecutionPayload::from_block(Block::new(BlockHeader::default(), body), None)
+    }
+
+    /// Decoding a payload's transactions and hashing their trie on the payload pool must
+    /// build the same block as decoding them in order and computing the root with
+    /// `compute_transactions_root`, on both sides of the pool threshold and past the 128
+    /// and 256 index boundaries where the trie keys change length.
+    #[test]
+    fn into_block_matches_sequential_decoding_and_root() {
+        for count in [
+            0,
+            1,
+            MIN_TRANSACTIONS_FOR_PAYLOAD_POOL - 1,
+            MIN_TRANSACTIONS_FOR_PAYLOAD_POOL,
+            127,
+            128,
+            129,
+            257,
+            700,
+        ] {
+            let payload = payload_with_transactions(count);
+            let sequential: Vec<Transaction> = payload
+                .transactions
+                .iter()
+                .map(|encoded_tx| encoded_tx.decode().unwrap())
+                .collect();
+            let expected_root =
+                compute_transactions_root(&sequential, &ethrex_crypto::NativeCrypto);
+            let block = payload.into_block(None, None, None).unwrap();
+            assert_eq!(block.body.transactions, sequential, "{count} transactions");
+            assert_eq!(
+                block.header.transactions_root, expected_root,
+                "{count} transactions"
+            );
+        }
+    }
+
+    /// A payload with undecodable transactions is answered with the error of the first
+    /// one, as when they are decoded in order, even though they are decoded in parallel.
+    #[test]
+    fn into_block_reports_the_first_undecodable_transaction() {
+        let mut payload = payload_with_transactions(4 * MIN_TRANSACTIONS_FOR_PAYLOAD_POOL);
+        // An unassigned type byte, then a typed transaction with a truncated body.
+        payload.transactions[5] = EncodedTransaction(Bytes::from_static(&[0x05, 0xc0]));
+        payload.transactions[40] = EncodedTransaction(Bytes::from_static(&[0x02, 0xc1]));
+        let first_error = payload.transactions[5].decode().unwrap_err().to_string();
+        assert_ne!(
+            first_error,
+            payload.transactions[40].decode().unwrap_err().to_string()
+        );
+        let error = payload.into_block(None, None, None).unwrap_err();
+        assert_eq!(error.to_string(), first_error);
+    }
+
+    /// `into_block` runs on a tokio worker (the engine API handler builds the block
+    /// there), so its parallel work must not wait behind other work on rayon's global
+    /// pool, which can stay busy for tens of minutes (the post-snap-sync storage trie
+    /// validation keeps every worker busy). A caller outside the pool blocks until a
+    /// worker frees up, and once every tokio worker blocked like that the node stopped
+    /// answering RPC.
+    #[test]
+    fn into_block_does_not_wait_on_a_busy_global_pool() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let payload = payload_with_transactions(300);
+        let workers = rayon::current_num_threads();
+        let all_busy = Arc::new(Barrier::new(workers + 1));
+        let release = Arc::new(AtomicBool::new(false));
+        for _ in 0..workers {
+            let (all_busy, release) = (all_busy.clone(), release.clone());
+            rayon::spawn(move || {
+                all_busy.wait();
+                while !release.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+        all_busy.wait();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(payload.into_block(None, None, None).is_ok());
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(5));
+        release.store(true, Ordering::Relaxed);
+        assert_eq!(
+            outcome,
+            Ok(true),
+            "into_block waited on the busy global rayon pool"
+        );
     }
 
     #[test]
