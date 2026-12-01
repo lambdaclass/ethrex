@@ -738,15 +738,6 @@ impl Node {
         }
     }
 
-    /// Encodes the node directly into `buf` (appending), using already-memoized child hashes.
-    pub fn encode_into_vec(&self, buf: &mut Vec<u8>) {
-        match self {
-            Node::Branch(n) => n.encode_into_vec(buf),
-            Node::Extension(n) => n.encode(buf),
-            Node::Leaf(n) => n.encode(buf),
-        }
-    }
-
     /// Recursively memoizes the hashes of all nodes of the subtrie that has
     /// `self` as root (post-order traversal)
     pub fn memoize_hashes(&self, buf: &mut Vec<u8>, crypto: &(impl Crypto + ?Sized)) {
