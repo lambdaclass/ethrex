@@ -145,6 +145,7 @@ use rkyv::{
     with::Skip,
 };
 
+use ethereum_types::H256;
 use ethrex_crypto::{Crypto, NativeCrypto};
 
 use crate::{NodeRLP, TrieDB, error::TrieError, nibbles::Nibbles};
@@ -368,12 +369,132 @@ impl NodeRef {
     }
 
     pub fn memoize_hashes(&self, buf: &mut Vec<u8>, crypto: &(impl Crypto + ?Sized)) {
-        if let NodeRef::Node(node, hash) = &self
-            && hash.get().is_none()
-        {
-            node.memoize_hashes(buf, crypto);
-            let _ = hash.set(node.compute_hash_no_alloc(buf, crypto));
+        let NodeRef::Node(root_node, root_hash) = self else {
+            return;
+        };
+        if root_hash.get().is_some() {
+            return;
         }
+        // Fast path for a single leaf (no level-vector allocation).
+        if matches!(root_node.as_ref(), Node::Leaf(_)) {
+            let _ = root_hash.set(root_node.compute_hash_no_alloc(buf, crypto));
+            return;
+        }
+
+        // Collect all unhashed nodes with their tree depth in a single flat Vec so we avoid
+        // per-level heap allocations (many storage tries only have a handful of dirty nodes).
+        let mut collected: Vec<(u8, &Node, &OnceLock<NodeHash>)> = Vec::with_capacity(16);
+        let mut stack: Vec<(u8, &Node, &OnceLock<NodeHash>)> = Vec::with_capacity(16);
+        stack.push((0, root_node.as_ref(), root_hash));
+        let mut max_depth: usize = 0;
+        let mut depth_counts = [0usize; 66];
+        while let Some((depth, node, hash)) = stack.pop() {
+            let d = depth as usize;
+            if d > max_depth {
+                max_depth = d;
+            }
+            if d < depth_counts.len() {
+                depth_counts[d] += 1;
+            }
+            collected.push((depth, node, hash));
+            let next_depth = depth.saturating_add(1);
+            match node {
+                Node::Branch(b) => {
+                    for child in &b.choices {
+                        if let NodeRef::Node(cn, ch) = child
+                            && ch.get().is_none()
+                        {
+                            stack.push((next_depth, cn.as_ref(), ch));
+                        }
+                    }
+                }
+                Node::Extension(e) => {
+                    if let NodeRef::Node(cn, ch) = &e.child
+                        && ch.get().is_none()
+                    {
+                        stack.push((next_depth, cn.as_ref(), ch));
+                    }
+                }
+                Node::Leaf(_) => {}
+            }
+        }
+
+        // Fast path for tiny subtries (no level bucketing needed).
+        if collected.len() <= 2 || max_depth >= depth_counts.len() {
+            collected.sort_unstable_by_key(|a| core::cmp::Reverse(a.0));
+            for &(_, node, hash_lock) in &collected {
+                let _ = hash_lock.set(node.compute_hash_no_alloc(buf, crypto));
+            }
+            return;
+        }
+
+        // Counting-sort nodes by depth into one contiguous buffer (deepest levels first).
+        let mut offsets = [0usize; 67];
+        let mut total = 0usize;
+        for d in (0..=max_depth).rev() {
+            offsets[d] = total;
+            total += depth_counts[d];
+        }
+        let mut cursors = offsets;
+        let mut ordered: Vec<(&Node, &OnceLock<NodeHash>)> =
+            alloc::vec![(root_node.as_ref(), root_hash); total];
+        for (depth, node, hash) in collected {
+            let d = depth as usize;
+            ordered[cursors[d]] = (node, hash);
+            cursors[d] += 1;
+        }
+
+        // Hash bottom-up, batching up to 8 encoded nodes (>= 32 bytes) per SIMD Keccak call.
+        for d in (0..=max_depth).rev() {
+            let start_idx = offsets[d];
+            let end_idx = start_idx + depth_counts[d];
+            let level = &ordered[start_idx..end_idx];
+            for chunk in level.chunks(8) {
+                buf.clear();
+                let mut hash_ranges = [(0usize, 0usize); 8];
+                let mut hash_targets: [Option<&OnceLock<NodeHash>>; 8] = [None; 8];
+                let mut batch_len = 0usize;
+
+                for &(node, hash_lock) in chunk {
+                    let start = buf.len();
+                    node.encode_into_vec(buf);
+                    let end = buf.len();
+                    if end - start < 32 {
+                        let _ = hash_lock.set(NodeHash::from_slice(&buf[start..end]));
+                    } else {
+                        hash_ranges[batch_len] = (start, end);
+                        hash_targets[batch_len] = Some(hash_lock);
+                        batch_len += 1;
+                    }
+                }
+
+                if batch_len == 1 {
+                    let (start, end) = hash_ranges[0];
+                    let digest = crypto.keccak256(&buf[start..end]);
+                    if let Some(lock) = hash_targets[0] {
+                        let _ = lock.set(NodeHash::Hashed(H256(digest)));
+                    }
+                } else if batch_len > 1 {
+                    let mut slices: [&[u8]; 8] = [&[]; 8];
+                    for (slice, &(start, end)) in slices[..batch_len]
+                        .iter_mut()
+                        .zip(&hash_ranges[..batch_len])
+                    {
+                        *slice = &buf[start..end];
+                    }
+                    let mut digests = [[0u8; 32]; 8];
+                    crypto.keccak256_batch(&slices[..batch_len], &mut digests[..batch_len]);
+                    for (lock, digest) in
+                        hash_targets[..batch_len].iter().zip(&digests[..batch_len])
+                    {
+                        if let Some(lock) = lock {
+                            let _ = lock.set(NodeHash::Hashed(H256(*digest)));
+                        }
+                    }
+                }
+            }
+        }
+        buf.clear();
     }
 
     /// Resets the memoized hash of this Node
@@ -614,6 +735,15 @@ impl Node {
             Node::Branch(n) => n.compute_hash_no_alloc(buf, crypto),
             Node::Extension(n) => n.compute_hash_no_alloc(buf, crypto),
             Node::Leaf(n) => n.compute_hash_no_alloc(buf, crypto),
+        }
+    }
+
+    /// Encodes the node directly into `buf` (appending), using already-memoized child hashes.
+    pub fn encode_into_vec(&self, buf: &mut Vec<u8>) {
+        match self {
+            Node::Branch(n) => n.encode_into_vec(buf),
+            Node::Extension(n) => n.encode(buf),
+            Node::Leaf(n) => n.encode(buf),
         }
     }
 

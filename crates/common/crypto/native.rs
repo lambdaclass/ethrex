@@ -19,6 +19,10 @@ use crate::provider::{Crypto, CryptoError};
 pub struct NativeCrypto;
 
 impl Crypto for NativeCrypto {
+    fn keccak256_batch(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {
+        crate::keccak::keccak_hash_batch(inputs, outputs);
+    }
+
     #[cfg(feature = "aws-lc-rs")]
     fn secp256r1_verify(&self, msg: &[u8; 32], sig: &[u8; 64], pk: &[u8; 64]) -> bool {
         crate::p256_awslc::secp256r1_verify(msg, sig, pk)
