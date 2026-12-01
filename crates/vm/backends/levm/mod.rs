@@ -4339,9 +4339,14 @@ impl LEVM {
                                 continue;
                             }
                             // Checked before anything changed: warm it unchecked as before.
-                            Ok(Err(VMError::TxValidation(
-                                TxValidationError::InsufficientAccountFunds,
-                            ))) => db.tx_reads = None,
+                            Ok(Err(VMError::TxValidation(err)))
+                                if matches!(
+                                    err.as_ref(),
+                                    TxValidationError::InsufficientAccountFunds
+                                ) =>
+                            {
+                                db.tx_reads = None
+                            }
                             _ => {
                                 db.tx_reads = None;
                                 continue;
@@ -5603,9 +5608,9 @@ pub fn calculate_gas_price_for_tx(
         return Ok(tx.gas_price());
     };
 
-    let max_fee_per_gas = tx.max_fee_per_gas().ok_or(VMError::TxValidation(
-        TxValidationError::InsufficientMaxFeePerGas,
-    ))?;
+    let max_fee_per_gas = tx
+        .max_fee_per_gas()
+        .ok_or_else(|| VMError::from(TxValidationError::InsufficientMaxFeePerGas))?;
 
     if let VMType::L2(fee_config) = vm_type
         && let Some(operator_fee_config) = &fee_config.operator_fee_config

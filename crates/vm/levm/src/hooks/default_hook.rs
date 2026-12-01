@@ -78,12 +78,10 @@ impl Hook for DefaultHook {
                 && vm.env.config.fork >= Fork::Osaka
                 && vm.tx.gas_limit() > total_gas_cap
             {
-                return Err(VMError::TxValidation(
-                    TxValidationError::TxMaxGasLimitExceeded {
-                        tx_hash: vm.tx.hash(vm.crypto),
-                        tx_gas_limit: vm.tx.gas_limit(),
-                    },
-                ));
+                return Err(VMError::from(TxValidationError::TxMaxGasLimitExceeded {
+                    tx_hash: vm.tx.hash(vm.crypto),
+                    tx_gas_limit: vm.tx.gas_limit(),
+                }));
             }
         }
 
