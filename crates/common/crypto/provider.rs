@@ -187,6 +187,17 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         crate::keccak::keccak_hash(input)
     }
 
+    /// Batched Keccak-256 hash for multiple independent inputs.
+    ///
+    /// Computes `outputs[i] = keccak256(inputs[i])` for every `i`. Callers must pass
+    /// equal-length slices (`inputs.len() == outputs.len()`). Native x86_64 hosts override
+    /// this with 8-way AVX-512 / 4-way AVX2 lockstep hashing.
+    fn keccak256_batch(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {
+        for (input, output) in inputs.iter().zip(outputs.iter_mut()) {
+            *output = self.keccak256(input);
+        }
+    }
+
     /// SHA-256 hash. Used by SHA2-256 precompile (0x02) and KZG point evaluation.
     fn sha256(&self, input: &[u8]) -> [u8; 32] {
         sha2::Sha256::digest(input).into()

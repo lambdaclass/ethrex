@@ -294,13 +294,40 @@ impl Receipt {
 
 pub fn bloom_from_logs(logs: &[Log], crypto: &dyn Crypto) -> Bloom {
     let mut bloom = Bloom::zero();
-    for log in logs {
-        let address_hash = crypto.keccak256(log.address.as_bytes());
-        bloom.accrue(BloomInput::Hash(&address_hash));
-        for topic in log.topics.iter() {
-            let topic_hash = crypto.keccak256(topic.as_bytes());
-            bloom.accrue(BloomInput::Hash(&topic_hash));
+    let mut inputs: [&[u8]; 8] = [&[]; 8];
+    let mut hashes = [[0u8; 32]; 8];
+    let mut count = 0usize;
+
+    let flush = |inputs: &[&[u8]], hashes: &mut [[u8; 32]], bloom: &mut Bloom| {
+        if inputs.len() == 1 {
+            let h = crypto.keccak256(inputs[0]);
+            bloom.accrue(BloomInput::Hash(&h));
+        } else if !inputs.is_empty() {
+            crypto.keccak256_batch(inputs, hashes);
+            for hash in hashes.iter() {
+                bloom.accrue(BloomInput::Hash(hash));
+            }
         }
+    };
+
+    for log in logs {
+        inputs[count] = log.address.as_bytes();
+        count += 1;
+        if count == 8 {
+            flush(&inputs[..8], &mut hashes[..8], &mut bloom);
+            count = 0;
+        }
+        for topic in log.topics.iter() {
+            inputs[count] = topic.as_bytes();
+            count += 1;
+            if count == 8 {
+                flush(&inputs[..8], &mut hashes[..8], &mut bloom);
+                count = 0;
+            }
+        }
+    }
+    if count > 0 {
+        flush(&inputs[..count], &mut hashes[..count], &mut bloom);
     }
     bloom
 }
