@@ -1981,18 +1981,14 @@ impl Blockchain {
                                     let path = item.hashed_address.as_bytes();
 
                                     // Load existing account state
-                                    let mut account_state = match state_trie.get(path)? {
-                                        Some(rlp) => {
-                                            let state = AccountState::decode(&rlp)?;
-                                            // Re-insert to materialize the trie path so
-                                            // collect_changes_since_last_hash includes this
-                                            // node in the diff (needed for both updates and
-                                            // removals via collect_trie).
-                                            state_trie.insert(path.to_vec(), rlp)?;
-                                            state
-                                        }
-                                        None => AccountState::default(),
-                                    };
+                                    let (mut account_state, existing_rlp) =
+                                        match state_trie.get(path)? {
+                                            Some(rlp) => {
+                                                let state = AccountState::decode(&rlp)?;
+                                                (state, Some(rlp))
+                                            }
+                                            None => (AccountState::default(), None),
+                                        };
 
                                     if let Some(n) = item.nonce {
                                         account_state.nonce = n;
@@ -2013,6 +2009,11 @@ impl Blockchain {
                                         state_trie
                                             .insert(path.to_vec(), account_state.encode_to_vec())?;
                                     } else {
+                                        if let Some(rlp) = existing_rlp {
+                                            // Materialize the trie path before removal so
+                                            // collect_changes_since_last_hash records the diff.
+                                            state_trie.insert(path.to_vec(), rlp)?;
+                                        }
                                         state_trie.remove(path)?;
                                     }
                                 }
@@ -2760,6 +2761,34 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
         commit_depth: usize,
     ) -> Result<Option<BlockAccessList>, ChainError> {
+        self.add_block_pipeline_bounded_with_body_check(block, bal, commit_depth, BodyCheck::Verify)
+    }
+
+    /// Same as [`add_block_pipeline_bounded`] for callers that have already verified
+    /// `validate_block_body(&block.header, &block.body, &NativeCrypto)` (such as
+    /// `ethrex import` / `import-bench`), avoiding a second full transaction/withdrawal
+    /// trie rebuild.
+    pub fn add_block_pipeline_bounded_verified(
+        &self,
+        block: Block,
+        bal: Option<Arc<BlockAccessList>>,
+        commit_depth: usize,
+    ) -> Result<Option<BlockAccessList>, ChainError> {
+        self.add_block_pipeline_bounded_with_body_check(
+            block,
+            bal,
+            commit_depth,
+            BodyCheck::DerivedFromBody,
+        )
+    }
+
+    fn add_block_pipeline_bounded_with_body_check(
+        &self,
+        block: Block,
+        bal: Option<Arc<BlockAccessList>>,
+        commit_depth: usize,
+        body_check: BodyCheck,
+    ) -> Result<Option<BlockAccessList>, ChainError> {
         let fallback_block = bal.as_ref().map(|_| block.clone());
         let (produced_bal, _, result) = match self.add_block_pipeline_inner(
             block,
@@ -2767,7 +2796,7 @@ impl Blockchain {
             false,
             Some(commit_depth),
             None,
-            BodyCheck::Verify,
+            body_check,
         ) {
             Ok(outcome) => outcome,
             Err(ChainError::EvmError(EvmError::Custom(_))) if fallback_block.is_some() => {
@@ -2777,7 +2806,7 @@ impl Blockchain {
                     false,
                     Some(commit_depth),
                     None,
-                    BodyCheck::Verify,
+                    body_check,
                 )?;
                 result?;
                 return Ok(produced_bal);
@@ -3324,6 +3353,29 @@ impl Blockchain {
         bals: &[Option<BlockAccessList>],
         cancellation_token: CancellationToken,
     ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
+        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::Verify)
+            .await
+    }
+
+    /// Same as [`add_blocks_in_batch`] for callers that already ran `validate_block_body`
+    /// on every block in `blocks`.
+    pub async fn add_blocks_in_batch_verified(
+        &self,
+        blocks: Vec<Block>,
+        bals: &[Option<BlockAccessList>],
+        cancellation_token: CancellationToken,
+    ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
+        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::DerivedFromBody)
+            .await
+    }
+
+    async fn add_blocks_in_batch_inner(
+        &self,
+        blocks: Vec<Block>,
+        bals: &[Option<BlockAccessList>],
+        cancellation_token: CancellationToken,
+        body_check: BodyCheck,
+    ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
         debug_assert!(
             bals.is_empty() || bals.len() == blocks.len(),
             "bals must be empty or aligned with blocks (bals={}, blocks={})",
@@ -3376,7 +3428,12 @@ impl Blockchain {
             // stays bounded (~DB_COMMIT_THRESHOLD) instead of growing with the sync range.
             // The now per-block granularity is why this uses DB_COMMIT_THRESHOLD (128), not
             // the batch-layer threshold.
-            if let Err(err) = self.add_block_pipeline_bounded(block, bal, DB_COMMIT_THRESHOLD) {
+            if let Err(err) = self.add_block_pipeline_bounded_with_body_check(
+                block,
+                bal,
+                DB_COMMIT_THRESHOLD,
+                body_check,
+            ) {
                 return Err((
                     err,
                     Some(BatchBlockProcessingFailure {

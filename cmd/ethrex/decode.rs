@@ -1,7 +1,7 @@
 use anyhow::Error;
 use bytes::Bytes;
 use ethrex_common::types::Block;
-use ethrex_rlp::decode::RLPDecode as _;
+use ethrex_rlp::decode::{RLPDecode as _, get_item_with_prefix};
 use std::{
     fs::File,
     io::{BufReader, Read as _},
@@ -30,15 +30,30 @@ pub fn jwtsecret_file(file: &mut File) -> Bytes {
 /// Length in bytes of the Engine API JWT secret.
 pub const JWT_SECRET_LEN: usize = 32;
 pub fn chain_file(file: File) -> Result<Vec<Block>, Error> {
+    let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
     let mut chain_rlp_reader = BufReader::new(file);
-    let mut buf = vec![];
+    let mut buf = Vec::with_capacity(file_len);
     chain_rlp_reader.read_to_end(&mut buf)?;
-    let mut buf = buf.as_slice();
-    let mut blocks = Vec::new();
-    while !buf.is_empty() {
-        let (item, rest) = Block::decode_unfinished(buf)?;
-        blocks.push(item);
-        buf = rest;
+    let mut remaining = buf.as_slice();
+    let mut block_slices = Vec::new();
+    while !remaining.is_empty() {
+        let (item, rest) = get_item_with_prefix(remaining)?;
+        block_slices.push(item);
+        remaining = rest;
     }
-    Ok(blocks)
+    #[cfg(feature = "rayon")]
+    {
+        use rayon::prelude::*;
+        block_slices
+            .par_iter()
+            .map(|slice| Block::decode(slice).map_err(Error::from))
+            .collect()
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        block_slices
+            .into_iter()
+            .map(|slice| Block::decode(slice).map_err(Error::from))
+            .collect()
+    }
 }
