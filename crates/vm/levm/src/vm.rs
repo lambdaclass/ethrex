@@ -48,12 +48,20 @@ use std::{
 /// Storage mapping from slot key to value.
 pub type Storage = FxHashMap<U256, H256>;
 
+/// Per-slot warm flag + transaction-start original value, co-located in a single flat map so
+/// `SLOAD` takes 1 probe and `SSTORE` reads/sets warmth + captures original in 1 probe instead of 4.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SlotAccess {
+    pub warm: bool,
+    pub original: Option<U256>,
+}
+
 /// Addresses accessed by a transaction (EIP-2929). Seeded: contracts choose which
 /// addresses they touch.
 pub type AccessedAddresses = SeededHashSet<Address>;
-/// Storage slots accessed by a transaction, per address (EIP-2929). Seeded: contracts
-/// choose the slot keys.
-pub type AccessedStorageSlots = SeededHashMap<Address, SeededHashSet<H256>>;
+/// Storage slots accessed by a transaction (EIP-2929) co-located with their tx-start original
+/// value for SSTORE gas accounting. Seeded: contracts choose the slot keys.
+pub type AccessedStorageSlots = SeededHashMap<(Address, H256), SlotAccess>;
 
 /// Specifies whether the VM operates in L1 or L2 mode.
 #[derive(Debug, Clone, Copy, Default)]
@@ -204,8 +212,8 @@ impl Substate {
                             self.accessed_addresses.remove(&addr);
                         }
                         SubstateJournalEntry::AccessedSlot(addr, key) => {
-                            if let Some(set) = self.accessed_storage_slots.get_mut(&addr) {
-                                set.remove(&key);
+                            if let Some(slot) = self.accessed_storage_slots.get_mut(&(addr, key)) {
+                                slot.warm = false;
                             }
                         }
                         SubstateJournalEntry::CreatedAccount(addr) => {
@@ -251,12 +259,9 @@ impl Substate {
     /// Build an access list from all accessed storage slots.
     pub fn make_access_list(&self) -> Vec<AccessListEntry> {
         let mut entries = BTreeMap::<Address, BTreeSet<H256>>::new();
-        for (address, slot_set) in &self.accessed_storage_slots {
-            if !slot_set.is_empty() {
-                entries
-                    .entry(*address)
-                    .or_default()
-                    .extend(slot_set.iter().copied());
+        for (&(address, key), slot) in &self.accessed_storage_slots {
+            if slot.warm {
+                entries.entry(address).or_default().insert(key);
             }
         }
         entries
@@ -271,24 +276,53 @@ impl Substate {
     /// Mark a storage slot as accessed and return whether the slot was cold.
     #[inline]
     pub fn add_accessed_slot(&mut self, address: Address, key: H256) -> bool {
-        let inserted = self
+        let entry = self
             .accessed_storage_slots
-            .entry(address)
-            .or_default()
-            .insert(key);
-        if inserted && !self.checkpoints.is_empty() {
-            self.journal
-                .push(SubstateJournalEntry::AccessedSlot(address, key));
+            .entry((address, key))
+            .or_default();
+        let was_cold = !entry.warm;
+        if was_cold {
+            entry.warm = true;
+            if !self.checkpoints.is_empty() {
+                self.journal
+                    .push(SubstateJournalEntry::AccessedSlot(address, key));
+            }
         }
-        inserted
+        was_cold
+    }
+
+    /// Single-lookup SSTORE helper: marks `(address, key)` warm (recording undo if inside a
+    /// sub-call) and returns `(original_value, was_cold)`, capturing `current_value` as the
+    /// transaction-start original if not yet recorded.
+    #[inline]
+    pub fn access_slot_for_sstore(
+        &mut self,
+        address: Address,
+        key: H256,
+        current_value: U256,
+    ) -> (U256, bool) {
+        let entry = self
+            .accessed_storage_slots
+            .entry((address, key))
+            .or_default();
+        let was_cold = !entry.warm;
+        if was_cold {
+            entry.warm = true;
+            if !self.checkpoints.is_empty() {
+                self.journal
+                    .push(SubstateJournalEntry::AccessedSlot(address, key));
+            }
+        }
+        let original = *entry.original.get_or_insert(current_value);
+        (original, was_cold)
     }
 
     /// Return whether a storage slot has already been accessed.
     #[inline]
     pub fn is_slot_accessed(&self, address: &Address, key: &H256) -> bool {
         self.accessed_storage_slots
-            .get(address)
-            .is_some_and(|slot_set| slot_set.contains(key))
+            .get(&(*address, *key))
+            .is_some_and(|slot| slot.warm)
     }
 
     /// Returns all accessed storage slots for a given address.
@@ -296,8 +330,10 @@ impl Substate {
     /// "SELFDESTRUCT: Include modified/read storage keys as storage_read"
     pub fn get_accessed_storage_slots(&self, address: &Address) -> BTreeSet<H256> {
         let mut slots = BTreeSet::new();
-        if let Some(slot_set) = self.accessed_storage_slots.get(address) {
-            slots.extend(slot_set.iter().copied());
+        for (&(addr, key), slot) in &self.accessed_storage_slots {
+            if addr == *address && slot.warm {
+                slots.insert(key);
+            }
         }
         slots
     }
@@ -522,8 +558,8 @@ impl FrameTxContext {
 pub struct PrepareRegionBackupMarker {
     /// Addresses already backed up in `original_accounts_info` before the region.
     accounts: SeededHashSet<Address>,
-    /// Addresses already backed up in `original_account_storage_slots` before the region.
-    storage: SeededHashSet<Address>,
+    /// Slots already backed up in `original_account_storage_slots` before the region.
+    storage: SeededHashSet<(Address, H256)>,
     /// Length of `inserted_code_hashes` before the region.
     code_hashes_len: usize,
     /// Region-entry state of every account already backed up before the region
@@ -574,10 +610,6 @@ pub struct VM<'a> {
     /// Cached EIP-7623 / EIP-7976 floor gas from `validate_min_gas_limit`, reused in
     /// `finalize_execution` so calldata isn't re-scanned or cloned.
     pub cached_min_gas_used: Option<u64>,
-    /// Original storage values before transaction (for SSTORE gas calculation),
-    /// keyed first by account to avoid hashing the full tuple on each access.
-    /// Seeded: contracts choose the keys at both levels.
-    pub storage_original_values: SeededHashMap<Address, SeededHashMap<H256, U256>>,
     /// Call tracer for execution tracing.
     pub tracer: LevmCallTracer,
     /// Opcode (EIP-3155) tracer.  Disabled by default; zero overhead when inactive.
@@ -1039,7 +1071,6 @@ impl<'a> VM<'a> {
             tx,
             hooks,
             cached_min_gas_used: None,
-            storage_original_values: Default::default(),
             tracer,
             opcode_tracer: LevmOpcodeTracer::disabled(),
             validation_observer: ValidationObserver::disabled(),
@@ -1366,7 +1397,7 @@ impl<'a> VM<'a> {
         let backup = &self.current_call_frame.call_frame_backup;
         let accounts: SeededHashSet<Address> =
             backup.original_accounts_info.keys().copied().collect();
-        let storage: SeededHashSet<Address> = backup
+        let storage: SeededHashSet<(Address, H256)> = backup
             .original_account_storage_slots
             .keys()
             .copied()
@@ -1427,19 +1458,19 @@ impl<'a> VM<'a> {
         }
 
         // Restore + drop every storage backup entry added during the region.
-        let region_storage: Vec<Address> = backup
+        let region_storage: Vec<(Address, H256)> = backup
             .original_account_storage_slots
             .keys()
-            .filter(|address| !marker.storage.contains(*address))
+            .filter(|slot| !marker.storage.contains(*slot))
             .copied()
             .collect();
-        for address in region_storage {
-            if let Some(slots) = backup.original_account_storage_slots.remove(&address)
+        for (address, key) in region_storage {
+            if let Some(value) = backup
+                .original_account_storage_slots
+                .remove(&(address, key))
                 && let Some(current_account) = self.db.current_accounts_state.get_mut(&address)
             {
-                for (key, value) in slots {
-                    current_account.storage.insert(key, value);
-                }
+                current_account.storage.insert(key, value);
             }
         }
 
@@ -4029,10 +4060,14 @@ impl Substate {
         // the whole `Vec<(Address, Vec<H256>)>` per tx just to read it.
         for (address, keys) in tx.access_list() {
             initial_accessed_addresses.insert(*address);
-            // Access lists can have different entries even for the same address, that's why we check if there's an existing set instead of considering it empty
-            let warm_slots = initial_accessed_storage_slots.entry(*address).or_default();
             for slot in keys {
-                warm_slots.insert(*slot);
+                initial_accessed_storage_slots.insert(
+                    (*address, *slot),
+                    SlotAccess {
+                        warm: true,
+                        original: None,
+                    },
+                );
             }
         }
 
@@ -4104,7 +4139,6 @@ impl<'a> VM<'a> {
             tx,
             hooks: VmHooks::Empty,
             cached_min_gas_used: None,
-            storage_original_values: Default::default(),
             tracer: LevmCallTracer::disabled(),
             opcode_tracer: LevmOpcodeTracer::disabled(),
             debug_mode: DebugMode::disabled(),

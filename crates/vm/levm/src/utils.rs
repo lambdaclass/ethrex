@@ -85,7 +85,7 @@ pub fn restore_cache_state(
         }
     }
 
-    for (address, storage) in callframe_backup.original_account_storage_slots {
+    for ((address, key), value) in callframe_backup.original_account_storage_slots {
         // This call to `get_account_mut` should never return None, because we are looking up accounts
         // that had their storage modified, which means they should be in the cache. That's why
         // we return an internal error in case we haven't found it.
@@ -94,9 +94,7 @@ pub fn restore_cache_state(
             .get_mut(&address)
             .ok_or(InternalError::AccountNotFound)?;
 
-        for (key, value) in storage {
-            account.storage.insert(key, value);
-        }
+        account.storage.insert(key, value);
     }
 
     // Evict codes the reverted frame(s) deployed: a stale by-hash cache entry
