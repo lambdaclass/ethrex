@@ -685,6 +685,25 @@ pub fn tx_locations_merge(
     Some(list.encode_to_vec())
 }
 
+/// What opening storage tries at one state root takes from the store, taken once and
+/// shared by a batch of opens: a read view of the backend, the trie layer cache as of that
+/// moment, and the flat key-value frontier. [`Store::open_storage_trie`] takes all three
+/// anew on every call (two lock acquisitions, a read view and a copy of the frontier),
+/// while merkleizing a block opens one storage trie per account it changed.
+///
+/// The tries a session opens read the state as of the session's creation, as one
+/// [`Store::open_storage_trie`] call's trie does as of its own: layers committed to disk
+/// afterwards stay in the session's cache snapshot, and a frontier that has since moved
+/// on only sends more reads through the trie. Keep a session for one batch of work, such
+/// as one block's merkleization, not across blocks.
+#[derive(Clone)]
+pub struct StorageTrieSession {
+    state_root: H256,
+    read_view: Arc<dyn StorageReadView>,
+    cache: Arc<TrieLayerCache>,
+    last_written: Vec<u8>,
+}
+
 impl Store {
     /// Block until the persist worker has fully processed all previously-sent
     /// `Block` messages (staged, trie-layer built, flushed, evicted).
@@ -2956,6 +2975,9 @@ impl Store {
         let mut ret_storage_updates = Vec::new();
         let mut code_updates = Vec::new();
         let state_root = state_trie.hash_no_commit(&NativeCrypto);
+        // Every storage trie below opens at `state_root`: take what that needs from the
+        // store once, when the first one is opened.
+        let mut storage_trie_session = None;
         for update in account_updates {
             let hashed_address = hash_address_fixed(&update.address);
             if update.removed {
@@ -2983,8 +3005,16 @@ impl Store {
             }
             // Store the added storage in the account's storage trie and compute its new root
             if !update.added_storage.is_empty() {
-                let mut storage_trie =
-                    self.open_storage_trie(hashed_address, state_root, account_state.storage_root)?;
+                let session = match storage_trie_session.take() {
+                    Some(session) => session,
+                    None => self.storage_trie_session(state_root)?,
+                };
+                let mut storage_trie = self.open_storage_trie_in(
+                    &session,
+                    hashed_address,
+                    account_state.storage_root,
+                )?;
+                storage_trie_session = Some(session);
                 for (storage_key, storage_value) in &update.added_storage {
                     let hashed_key = hash_key(storage_key);
                     if storage_value.is_zero() {
@@ -3035,6 +3065,9 @@ impl Store {
         let mut ordered: Vec<&AccountUpdate> = account_updates.iter().collect();
         ordered.sort_unstable_by_key(|update| update.address);
 
+        // Every storage trie below opens at `state_root`: take what that needs from the
+        // store once, when the first one is opened.
+        let mut storage_trie_session = None;
         for update in ordered {
             let hashed_address = hash_address(&update.address);
 
@@ -3074,11 +3107,16 @@ impl Store {
                 let (_witness, storage_trie) = match storage_tries.entry(update.address) {
                     Entry::Occupied(value) => value.into_mut(),
                     Entry::Vacant(vacant) => {
-                        let trie = self.open_storage_trie(
+                        let session = match storage_trie_session.take() {
+                            Some(session) => session,
+                            None => self.storage_trie_session(state_root)?,
+                        };
+                        let trie = self.open_storage_trie_in(
+                            &session,
                             H256::from_slice(&hashed_address),
-                            state_root,
                             account_state.storage_root,
                         )?;
+                        storage_trie_session = Some(session);
                         vacant.insert(TrieLogger::open_trie(trie))
                     }
                 };
@@ -4540,6 +4578,38 @@ impl Store {
             Some(account_hash),
         );
         Ok(Trie::open(Box::new(trie_db), storage_root))
+    }
+
+    /// Takes, once, what opening a storage trie at `state_root` needs from the store; see
+    /// [`StorageTrieSession`].
+    pub fn storage_trie_session(&self, state_root: H256) -> Result<StorageTrieSession, StoreError> {
+        let read_view = self.backend.begin_read()?;
+        let cache = self.gated_snapshot(state_root)?;
+        let last_written = self.last_written()?;
+        Ok(StorageTrieSession {
+            state_root,
+            read_view,
+            cache,
+            last_written,
+        })
+    }
+
+    /// [`Self::open_storage_trie`] at the session's state root, with the session's
+    /// resources instead of taking them anew.
+    pub fn open_storage_trie_in(
+        &self,
+        session: &StorageTrieSession,
+        account_hash: H256,
+        storage_root: H256,
+    ) -> Result<Trie, StoreError> {
+        self.open_storage_trie_shared(
+            account_hash,
+            session.state_root,
+            storage_root,
+            session.read_view.clone(),
+            session.cache.clone(),
+            session.last_written.clone(),
+        )
     }
 
     /// Obtain a storage trie from the given address and storage_root.
@@ -9282,5 +9352,79 @@ mod state_view_tests {
     fn state_view_is_pinned_across_a_commit_rocksdb() {
         let dir = tempfile::tempdir().unwrap();
         state_view_is_pinned_across_a_commit(Store::new(dir.path(), EngineType::RocksDB).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod storage_trie_session_tests {
+    use super::*;
+
+    /// Two contracts with a few storage slots each, and an account with none.
+    fn genesis_with_storage() -> (Genesis, Vec<(Address, Vec<H256>)>) {
+        let mut genesis = Genesis::default();
+        let mut contracts = Vec::new();
+        for (byte, slots) in [(0xc1u8, 3u64), (0xc2, 40)] {
+            let address = Address::repeat_byte(byte);
+            let keys: Vec<H256> = (1..=slots).map(H256::from_low_u64_be).collect();
+            genesis.alloc.insert(
+                address,
+                GenesisAccount {
+                    code: Default::default(),
+                    storage: (1..=slots)
+                        .map(|slot| (U256::from(slot), U256::from(slot * 7)))
+                        .collect(),
+                    balance: U256::zero(),
+                    nonce: 1,
+                },
+            );
+            contracts.push((address, keys));
+        }
+        genesis.alloc.insert(
+            Address::repeat_byte(0xe0),
+            GenesisAccount {
+                code: Default::default(),
+                storage: Default::default(),
+                balance: U256::one(),
+                nonce: 0,
+            },
+        );
+        (genesis, contracts)
+    }
+
+    /// One session opens the storage trie of every account at its state root, and each
+    /// reads exactly what a directly opened one does.
+    #[tokio::test]
+    async fn session_tries_read_like_directly_opened_ones() {
+        let (genesis, contracts) = genesis_with_storage();
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let state_root = store.get_block_header(0).unwrap().unwrap().state_root;
+        let state_trie = store.open_state_trie(state_root).unwrap();
+        let session = store.storage_trie_session(state_root).unwrap();
+
+        for (address, keys) in contracts {
+            let account_hash = hash_address_fixed(&address);
+            let encoded = state_trie.get(account_hash.as_bytes()).unwrap().unwrap();
+            let storage_root = AccountState::decode(&encoded).unwrap().storage_root;
+            assert_ne!(storage_root, EMPTY_TRIE_HASH);
+
+            let direct = store
+                .open_storage_trie(account_hash, state_root, storage_root)
+                .unwrap();
+            let shared = store
+                .open_storage_trie_in(&session, account_hash, storage_root)
+                .unwrap();
+            assert_eq!(
+                shared.hash_no_commit(&NativeCrypto),
+                direct.hash_no_commit(&NativeCrypto)
+            );
+            for key in keys.iter().chain([&H256::repeat_byte(0xff)]) {
+                let hashed_key = hash_key(key);
+                assert_eq!(
+                    shared.get(&hashed_key).unwrap(),
+                    direct.get(&hashed_key).unwrap()
+                );
+            }
+        }
     }
 }

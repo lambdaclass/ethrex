@@ -103,8 +103,8 @@ use ethrex_rlp::constants::RLP_NULL;
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{
-    AccountUpdatesList, DB_COMMIT_THRESHOLD, Store, UpdateBatch, error::StoreError, hash_address,
-    hash_key,
+    AccountUpdatesList, DB_COMMIT_THRESHOLD, StorageTrieSession, Store, UpdateBatch,
+    error::StoreError, hash_address, hash_key,
 };
 use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode};
 use ethrex_trie::{Nibbles, Node, NodeRef, Trie, TrieError, TrieLogger, TrieNode};
@@ -4713,18 +4713,19 @@ fn collect_and_send(
     Ok(())
 }
 
-/// Open or get an existing storage trie for the given account prefix.
+/// Open or get an existing storage trie for the given account prefix, opening it at the
+/// session's state root.
 fn get_or_open_storage_trie<'a>(
     storage_tries: &'a mut FxHashMap<H256, Trie>,
     storage: &Store,
-    parent_state_root: H256,
+    session: &StorageTrieSession,
     prefix: H256,
     storage_root: H256,
 ) -> Result<&'a mut Trie, StoreError> {
     match storage_tries.entry(prefix) {
         Entry::Occupied(e) => Ok(e.into_mut()),
         Entry::Vacant(e) => {
-            Ok(e.insert(storage.open_storage_trie(prefix, parent_state_root, storage_root)?))
+            Ok(e.insert(storage.open_storage_trie_in(session, prefix, storage_root)?))
         }
     }
 }
@@ -4737,18 +4738,12 @@ fn get_or_open_storage_trie<'a>(
 fn flush_storage_buffer(
     storage_tries: &mut FxHashMap<H256, Trie>,
     storage: &Store,
-    parent_state_root: H256,
+    session: &StorageTrieSession,
     prefix: H256,
     storage_root: H256,
     mut slots: Vec<(H256, U256)>,
 ) -> Result<(), StoreError> {
-    let trie = get_or_open_storage_trie(
-        storage_tries,
-        storage,
-        parent_state_root,
-        prefix,
-        storage_root,
-    )?;
+    let trie = get_or_open_storage_trie(storage_tries, storage, session, prefix, storage_root)?;
     // `prefetch_sorted` requires ascending paths; slots arrive in routing order.
     // H256 sorts bytewise, matching nibble order, so sorting by key gives the
     // order `Nibbles::from_bytes` needs. The sort MUST be stable: the streaming
@@ -4785,6 +4780,9 @@ fn handle_subtrie(
     warming_done: &AtomicBool,
 ) -> Result<(), StoreError> {
     let mut state_trie = storage.open_state_trie(parent_state_root)?;
+    // This worker opens a storage trie for every account it is routed, all at the parent
+    // state root: take what opening one needs from the store once.
+    let storage_trie_session = storage.storage_trie_session(parent_state_root)?;
     let mut storage_nodes: Vec<(H256, Vec<TrieNode>)> = vec![];
     let mut accounts: FxHashMap<H256, AccountState> = Default::default();
     let mut expected_shards: FxHashMap<H256, u16> = Default::default();
@@ -4873,7 +4871,7 @@ fn handle_subtrie(
                                 flush_storage_buffer(
                                     &mut storage_tries,
                                     &storage,
-                                    parent_state_root,
+                                    &storage_trie_session,
                                     prefix,
                                     root,
                                     slots,
@@ -5005,7 +5003,7 @@ fn handle_subtrie(
                                 flush_storage_buffer(
                                     &mut storage_tries,
                                     &storage,
-                                    parent_state_root,
+                                    &storage_trie_session,
                                     prefix,
                                     root,
                                     slots,
@@ -5046,7 +5044,7 @@ fn handle_subtrie(
                     flush_storage_buffer(
                         &mut storage_tries,
                         &storage,
-                        parent_state_root,
+                        &storage_trie_session,
                         prefix,
                         root,
                         slots,
@@ -5082,7 +5080,7 @@ fn handle_subtrie(
                         flush_storage_buffer(
                             &mut storage_tries,
                             &storage,
-                            parent_state_root,
+                            &storage_trie_session,
                             prefix,
                             root,
                             slots,
@@ -5350,12 +5348,12 @@ fn collect_trie(index: u8, mut trie: Trie) -> Result<(Box<BranchNode>, Vec<TrieN
 /// serial path.
 fn serial_storage_root(
     storage: &Store,
-    parent_state_root: H256,
+    session: &StorageTrieSession,
     hashed_address: H256,
     storage_root: H256,
     hashed_storage: &[(H256, U256)],
 ) -> Result<(H256, Vec<TrieNode>), StoreError> {
-    let mut trie = storage.open_storage_trie(hashed_address, parent_state_root, storage_root)?;
+    let mut trie = storage.open_storage_trie_in(session, hashed_address, storage_root)?;
 
     // Both call sites (`compute_sharded_storage_root`'s `occupied <= 1` and
     // "storage emptied" fallbacks) pass an already key-sorted slice, so it is
@@ -5420,6 +5418,10 @@ pub fn compute_sharded_storage_root(
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let hashed_storage = sorted.as_slice();
 
+    // Every path below opens this account's storage trie at the parent state root, the
+    // sharded one once per shard: take what opening it needs from the store once.
+    let session = storage.storage_trie_session(parent_state_root)?;
+
     // Split slots into 16 buckets by the first nibble of the hashed key.
     let mut buckets: [Vec<(H256, U256)>; 16] = Default::default();
     for &(key, value) in hashed_storage {
@@ -5448,7 +5450,7 @@ pub fn compute_sharded_storage_root(
     if occupied <= 1 {
         return serial_storage_root(
             storage,
-            parent_state_root,
+            &session,
             hashed_address,
             storage_root,
             hashed_storage,
@@ -5457,6 +5459,7 @@ pub fn compute_sharded_storage_root(
 
     let mut root = BranchNode::default();
     let mut nodes: Vec<TrieNode> = Vec::new();
+    let session = &session;
 
     // All 16 shard threads spawn even for empty buckets (same rationale as
     // Stage C comment): each thread opens the storage trie and returns the
@@ -5471,9 +5474,9 @@ pub fn compute_sharded_storage_root(
                     .spawn_scoped(
                         s,
                         move || -> Result<(Box<BranchNode>, Vec<TrieNode>), StoreError> {
-                            let mut trie = storage.open_storage_trie(
+                            let mut trie = storage.open_storage_trie_in(
+                                session,
                                 hashed_address,
-                                parent_state_root,
                                 storage_root,
                             )?;
 
@@ -5530,7 +5533,7 @@ pub fn compute_sharded_storage_root(
         // recompute serially for a bit-identical result. Rare (full storage clear).
         return serial_storage_root(
             storage,
-            parent_state_root,
+            &session,
             hashed_address,
             storage_root,
             hashed_storage,
