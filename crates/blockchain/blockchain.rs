@@ -44,6 +44,7 @@
 
 pub mod call_bundle;
 pub mod constants;
+mod deferred_drop;
 pub mod error;
 pub mod fork_choice;
 mod glamsterdam;
@@ -979,9 +980,9 @@ impl Blockchain {
         let block_fork = chain_config.fork(block.header.timestamp);
         // Without a BAL, execution takes the warmer's result for each transaction that read
         // nothing an earlier transaction changed. Witness collection runs no warmer.
-        let warmed = (bal.is_none() && !collect_witness)
+        let warmed_txs = (bal.is_none() && !collect_witness)
             .then(|| ethrex_vm::backends::levm::WarmedTxs::new(block.body.transactions.len()));
-        let warmed = warmed.as_ref();
+        let warmed = warmed_txs.as_ref();
         if carry
             && let Ok(mut slot) = self.carried.0.lock()
             && let Some(state) = slot.take()
@@ -1476,6 +1477,9 @@ impl Blockchain {
         let accumulated_updates = streaming_witness;
 
         let exec_merkle_end_instant = Instant::now();
+
+        // The warmer's per-transaction results are spent; free them off the import path.
+        deferred_drop::drop_in_background(warmed_txs);
 
         Ok((
             execution_result,
@@ -2976,6 +2980,18 @@ impl Blockchain {
             )?
         };
 
+        // Execution is done with the VM's state. Its account, storage and code maps, and the
+        // caching layer's entries (already handed to the next block when carried), are the
+        // bulk of the block's memory: free them off the import path. Only memory moves; the
+        // database handles stay with `vm` and are released here as before.
+        deferred_drop::drop_in_background((
+            std::mem::take(&mut vm.db.current_accounts_state),
+            std::mem::take(&mut vm.db.initial_accounts_state),
+            std::mem::take(&mut vm.db.codes),
+            std::mem::take(&mut vm.db.code_metadata),
+            vm.db.store.take_entries(),
+        ));
+
         let (gas_used, gas_limit, block_number, transactions_count) = (
             block.header.gas_used,
             block.header.gas_limit,
@@ -3073,6 +3089,8 @@ impl Blockchain {
                 METRICS_BAL.slot_count.set(slot_count as i64);
             }
         );
+        // Free the block access list, when this is its last reference, off the import path.
+        deferred_drop::drop_in_background(input_bal);
 
         Ok((produced_bal, witness, result))
     }
