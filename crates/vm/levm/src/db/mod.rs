@@ -58,6 +58,11 @@ pub trait Database: Send + Sync {
     fn precompile_cache(&self) -> Option<&PrecompileCache> {
         None
     }
+    /// Whether reads through this database have observable side effects (e.g. witness
+    /// recording in `DatabaseLogger`) and must not be issued speculatively.
+    fn records_accesses(&self) -> bool {
+        false
+    }
     /// The account state this layer already holds in memory, without reading the backing
     /// store. Default: `None`, for layers that keep nothing.
     fn cached_account_state(&self, _address: Address) -> Option<AccountState> {
@@ -398,6 +403,10 @@ impl Database for CachingDatabase {
         // Block hashes don't benefit much from caching here
         // (they're already cached in StoreVmDatabase)
         self.inner.get_block_hash(block_number)
+    }
+
+    fn records_accesses(&self) -> bool {
+        self.inner.records_accesses()
     }
 
     fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {

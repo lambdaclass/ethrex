@@ -83,6 +83,10 @@ impl LevmDatabase for DatabaseLogger {
         self.store.as_ref().code_cache_budget_bytes()
     }
 
+    fn records_accesses(&self) -> bool {
+        true
+    }
+
     fn prefetch_codes(&self, code_hashes: &[CoreH256]) -> Result<u64, DatabaseError> {
         // Record before delegating, exactly as the per-hash path does, so a batched
         // read cannot leave the witness short of a bytecode it observed.
