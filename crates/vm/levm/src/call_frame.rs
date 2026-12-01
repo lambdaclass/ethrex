@@ -291,38 +291,40 @@ impl Hash for Stack {
 /// One context can trigger another with opcodes like CALL or CREATE.
 /// Call frames relationships can be thought of as a parent-child relation.
 pub struct CallFrame {
-    /// Max gas a callframe can use
-    pub gas_limit: u64,
+    // --- Hot per-opcode fields packed together for cache-line locality ---
+    /// Program Counter
+    pub pc: usize,
     /// Keeps track of the remaining gas in the current context.
     ///
     /// This is a i64 for performance reasons, to allow faster gas cost substraction and checks.
     ///
     /// Additionally, gas limit won't be a problem since https://eips.ethereum.org/EIPS/eip-7825 limits it to 2^24, which is lower than i64::MAX.
     pub gas_remaining: i64,
-    /// Program Counter
-    pub pc: usize,
+    pub stack: Stack,
+    /// Bytecode to execute.
+    /// Its hash field will be bogus for initcodes, as it is inaccessible to the VM
+    /// unless associated to an account, which doesn't happen for its initcode.
+    pub bytecode: Code,
+    pub memory: Memory,
+    /// Data sent along the transaction. Empty in CREATE transactions.
+    pub calldata: CallData,
+    /// Indicates if current context is static (if it is, it can't alter state)
+    pub is_static: bool,
+    /// Max gas a callframe can use
+    pub gas_limit: u64,
+    // --- Warm / per-call metadata ---
     /// Address of the account that sent the message
     pub msg_sender: Address,
     /// Address of the recipient of the message
     pub to: Address,
     /// Address of the code to execute. Usually the same as `to`, but can be different
     pub code_address: Address,
-    /// Bytecode to execute.
-    /// Its hash field will be bogus for initcodes, as it is inaccessible to the VM
-    /// unless associated to an account, which doesn't happen for its initcode.
-    pub bytecode: Code,
     /// Value sent along the transaction
     pub msg_value: U256,
-    pub stack: Stack,
-    pub memory: Memory,
-    /// Data sent along the transaction. Empty in CREATE transactions.
-    pub calldata: CallData,
     /// Return data of the CURRENT CONTEXT (see docs for more details)
     pub output: Bytes,
     /// Return data of the SUB-CONTEXT (see docs for more details)
     pub sub_return_data: Bytes,
-    /// Indicates if current context is static (if it is, it can't alter state)
-    pub is_static: bool,
     /// Call stack current depth
     pub depth: usize,
     /// This is set to true if the function that created this callframe is CREATE or CREATE2

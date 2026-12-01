@@ -1628,7 +1628,7 @@ impl<'a> VM<'a> {
         // EIP-8141 fork gating: reject frame transactions observed in a block or
         // submitted to any non-mempool entry point before Hegota activates.
         if self.env.config.fork < Fork::Hegota {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::FrameTxPreFork,
             ));
         }
@@ -1648,7 +1648,7 @@ impl<'a> VM<'a> {
 
         // Validate static constraints (frame count, reserved modes, atomic batch flags)
         if let Err(_e) = frame_tx.validate_static_constraints() {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
         }
@@ -1656,7 +1656,7 @@ impl<'a> VM<'a> {
         // Check nonce matches
         let sender_info = self.db.get_account(sender)?.info.clone();
         if sender_info.nonce != frame_tx.nonce {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::NonceMismatch {
                     expected: sender_info.nonce,
                     actual: frame_tx.nonce,
@@ -1666,7 +1666,7 @@ impl<'a> VM<'a> {
 
         // Check priority fee <= max fee
         if frame_tx.max_priority_fee_per_gas > frame_tx.max_fee_per_gas {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::PriorityGreaterThanMaxFeePerGas {
                     priority_fee: U256::from(frame_tx.max_priority_fee_per_gas),
                     max_fee_per_gas: U256::from(frame_tx.max_fee_per_gas),
@@ -1676,7 +1676,7 @@ impl<'a> VM<'a> {
 
         // Check max_fee >= base_fee
         if U256::from(frame_tx.max_fee_per_gas) < self.env.base_fee_per_gas {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InsufficientMaxFeePerGas,
             ));
         }
@@ -1691,7 +1691,7 @@ impl<'a> VM<'a> {
         if !frame_tx.blob_versioned_hashes.is_empty()
             && frame_tx.max_fee_per_blob_gas < self.env.base_blob_fee_per_gas
         {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InsufficientMaxFeePerBlobGas {
                     base_fee_per_blob_gas: self.env.base_blob_fee_per_gas,
                     tx_max_fee_per_blob_gas: frame_tx.max_fee_per_blob_gas,
@@ -1723,7 +1723,7 @@ impl<'a> VM<'a> {
             self.env.config.fork,
             self.crypto,
         ) {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
         }
@@ -1795,7 +1795,7 @@ impl<'a> VM<'a> {
             // not change it unilaterally — that would be a consensus divergence.
             if let Some(end_idx) = skip_until_batch_end {
                 if frame_idx <= end_idx {
-                    let ctx = self.frame_tx_context.as_mut().ok_or(VMError::Internal(
+                    let ctx = self.frame_tx_context.as_mut().ok_or(VMError::from(
                         InternalError::Custom("missing frame tx context".to_string()),
                     ))?;
                     ctx.current_frame_index = frame_idx;
@@ -1859,7 +1859,7 @@ impl<'a> VM<'a> {
             let ctx =
                 self.frame_tx_context
                     .as_mut()
-                    .ok_or(VMError::Internal(InternalError::Custom(
+                    .ok_or(VMError::from(InternalError::Custom(
                         "missing frame tx context".to_string(),
                     )))?;
             ctx.current_frame_index = frame_idx;
@@ -1873,7 +1873,7 @@ impl<'a> VM<'a> {
                 FrameMode::Verify => (entry_point, true),
                 FrameMode::Sender => {
                     // SENDER mode requires sender_approved
-                    let ctx = self.frame_tx_context.as_ref().ok_or(VMError::Internal(
+                    let ctx = self.frame_tx_context.as_ref().ok_or(VMError::from(
                         InternalError::Custom("missing frame tx context".to_string()),
                     ))?;
                     if !ctx.sender_approved {
@@ -2129,14 +2129,14 @@ impl<'a> VM<'a> {
 
             total_gas_used = total_gas_used
                 .checked_add(frame_gas_used)
-                .ok_or(VMError::Internal(InternalError::Overflow))?;
+                .ok_or(VMError::from(InternalError::Overflow))?;
             all_logs.extend(frame_logs.clone());
 
             // Store frame result in context
             let ctx =
                 self.frame_tx_context
                     .as_mut()
-                    .ok_or(VMError::Internal(InternalError::Custom(
+                    .ok_or(VMError::from(InternalError::Custom(
                         "missing frame tx context".to_string(),
                     )))?;
             let status_code = if frame_success {
@@ -2171,9 +2171,12 @@ impl<'a> VM<'a> {
                 // therefore stands as executed, and the failing frame keeps the gas
                 // the single-frame path already charged it (actual `gas_used` for a
                 // `REVERT`, the full `gas_limit` for an exceptional halt).
-                let ctx = self.frame_tx_context.as_mut().ok_or(VMError::Internal(
-                    InternalError::Custom("missing frame tx context".to_string()),
-                ))?;
+                let ctx =
+                    self.frame_tx_context
+                        .as_mut()
+                        .ok_or(VMError::from(InternalError::Custom(
+                            "missing frame tx context".to_string(),
+                        )))?;
                 for result in ctx
                     .frame_results
                     .get_mut(batch_start_idx..=frame_idx)
@@ -2233,12 +2236,12 @@ impl<'a> VM<'a> {
         // Post-execution, per EIP-8141: "verify that `payer` has been set
         // (i.e. `payer != None`). If `payer` is set, refund any unpaid gas to
         // the payer. If it is not, the whole transaction is invalid."
-        let ctx =
-            self.frame_tx_context
-                .as_ref()
-                .ok_or(VMError::Internal(InternalError::Custom(
-                    "missing frame tx context".to_string(),
-                )))?;
+        let ctx = self
+            .frame_tx_context
+            .as_ref()
+            .ok_or(VMError::from(InternalError::Custom(
+                "missing frame tx context".to_string(),
+            )))?;
         if ctx.payer_address.is_none() {
             tx_invalid = true;
         }
@@ -2252,7 +2255,7 @@ impl<'a> VM<'a> {
             // substate revert is needed.
             tx_level_backup.absorb(&self.current_call_frame.call_frame_backup);
             crate::utils::restore_cache_state(self.db, tx_level_backup)?;
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
         }
@@ -2261,7 +2264,7 @@ impl<'a> VM<'a> {
         let ctx = self
             .frame_tx_context
             .take()
-            .ok_or(VMError::Internal(InternalError::Custom(
+            .ok_or(VMError::from(InternalError::Custom(
                 "missing frame tx context".to_string(),
             )))?;
         let payer = ctx.payer_address.unwrap_or(sender);
@@ -2295,7 +2298,7 @@ impl<'a> VM<'a> {
         // -frame-gas refund: max·T + B − e·U − B = e·(T − U).
         let effective_gas_price = self.env.gas_price;
         let charged = crate::opcode_handlers::frame_tx::compute_tx_max_cost(&ctx)
-            .map_err(|_| VMError::Internal(InternalError::Overflow))?;
+            .map_err(|_| VMError::from(InternalError::Overflow))?;
         let blob_burn = crate::utils::calculate_blob_gas_cost(
             &ctx.tx.blob_versioned_hashes,
             self.env.base_blob_fee_per_gas,
@@ -2303,14 +2306,14 @@ impl<'a> VM<'a> {
         let owed = effective_gas_price
             .checked_mul(U256::from(total_gas_used))
             .and_then(|gas_owed| gas_owed.checked_add(blob_burn))
-            .ok_or(VMError::Internal(InternalError::Overflow))?;
+            .ok_or(VMError::from(InternalError::Overflow))?;
         // charged >= owed always: effective <= max_fee (by construction of the
         // effective price), the blob terms are identical, and total_gas_used <=
         // max_gas (frames are bounded by their limits, and the floor is charged
         // on both sides).
         let refund_amount = charged
             .checked_sub(owed)
-            .ok_or(VMError::Internal(InternalError::Underflow))?;
+            .ok_or(VMError::from(InternalError::Underflow))?;
 
         self.increase_account_balance(payer, refund_amount)?;
 
@@ -2325,7 +2328,7 @@ impl<'a> VM<'a> {
         let priority_fee = effective_gas_price.saturating_sub(self.env.base_fee_per_gas);
         let coinbase_fee = priority_fee
             .checked_mul(U256::from(total_gas_used))
-            .ok_or(VMError::Internal(InternalError::Overflow))?;
+            .ok_or(VMError::from(InternalError::Overflow))?;
         if !self.env.is_system_call
             && let Some(recorder) = self.db.bal_recorder.as_mut()
         {
@@ -2462,7 +2465,7 @@ impl<'a> VM<'a> {
         use crate::validation_observer::ValidationObserver;
 
         if self.env.config.fork < Fork::Hegota {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::FrameTxPreFork,
             ));
         }
@@ -2470,7 +2473,7 @@ impl<'a> VM<'a> {
         let frame_tx = match &self.tx {
             Transaction::FrameTransaction(ft) => ft.clone(),
             _ => {
-                return Err(VMError::Internal(InternalError::Custom(
+                return Err(VMError::from(InternalError::Custom(
                     "run_frame_validation_prefix called on non-frame tx".to_string(),
                 )));
             }
@@ -2479,14 +2482,14 @@ impl<'a> VM<'a> {
         let sender = frame_tx.sender;
 
         if frame_tx.validate_static_constraints().is_err() {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
         }
 
         let sender_info = self.db.get_account(sender)?.info.clone();
         if sender_info.nonce != frame_tx.nonce {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::NonceMismatch {
                     expected: sender_info.nonce,
                     actual: frame_tx.nonce,
@@ -2495,7 +2498,7 @@ impl<'a> VM<'a> {
         }
 
         if frame_tx.max_priority_fee_per_gas > frame_tx.max_fee_per_gas {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::PriorityGreaterThanMaxFeePerGas {
                     priority_fee: U256::from(frame_tx.max_priority_fee_per_gas),
                     max_fee_per_gas: U256::from(frame_tx.max_fee_per_gas),
@@ -2504,7 +2507,7 @@ impl<'a> VM<'a> {
         }
 
         if U256::from(frame_tx.max_fee_per_gas) < self.env.base_fee_per_gas {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InsufficientMaxFeePerGas,
             ));
         }
@@ -2530,7 +2533,7 @@ impl<'a> VM<'a> {
             self.env.config.fork,
             self.crypto,
         ) {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
         }
@@ -2570,7 +2573,7 @@ impl<'a> VM<'a> {
         let frame_tx = match &self.tx {
             Transaction::FrameTransaction(ft) => ft.clone(),
             _ => {
-                return Err(VMError::Internal(InternalError::Custom(
+                return Err(VMError::from(InternalError::Custom(
                     "simulate_validation_prefix called on non-frame tx".to_string(),
                 )));
             }
@@ -2603,7 +2606,7 @@ impl<'a> VM<'a> {
             let ctx =
                 self.frame_tx_context
                     .as_mut()
-                    .ok_or(VMError::Internal(InternalError::Custom(
+                    .ok_or(VMError::from(InternalError::Custom(
                         "missing frame tx context".to_string(),
                     )))?;
             ctx.current_frame_index = frame_idx;
@@ -2622,7 +2625,7 @@ impl<'a> VM<'a> {
                 FrameMode::Verify => (entry_point, true),
                 FrameMode::Sender => {
                     // Structural rules exclude SENDER frames from the prefix.
-                    return Err(VMError::Internal(InternalError::Custom(
+                    return Err(VMError::from(InternalError::Custom(
                         "SENDER frame in validation prefix".to_string(),
                     )));
                 }
@@ -2729,7 +2732,7 @@ impl<'a> VM<'a> {
 
             total_gas_used = total_gas_used
                 .checked_add(frame_gas_used)
-                .ok_or(VMError::Internal(InternalError::Overflow))?;
+                .ok_or(VMError::from(InternalError::Overflow))?;
 
             if !frame_success {
                 any_revert = true;
@@ -2754,12 +2757,12 @@ impl<'a> VM<'a> {
             }
         }
 
-        let ctx =
-            self.frame_tx_context
-                .as_ref()
-                .ok_or(VMError::Internal(InternalError::Custom(
-                    "missing frame tx context".to_string(),
-                )))?;
+        let ctx = self
+            .frame_tx_context
+            .as_ref()
+            .ok_or(VMError::from(InternalError::Custom(
+                "missing frame tx context".to_string(),
+            )))?;
 
         Ok(PrefixSimResult {
             any_revert,

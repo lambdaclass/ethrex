@@ -132,7 +132,7 @@ pub fn get_base_fee_per_blob_gas(
         excess_blob_gas.into(),
         base_fee_update_fraction,
     )
-    .map_err(|err| VMError::Internal(InternalError::FakeExponentialError(err)))
+    .map_err(|err| VMError::from(InternalError::FakeExponentialError(err)))
 }
 
 /// Gets the max blob gas cost for a transaction that a user is

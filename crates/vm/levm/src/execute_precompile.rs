@@ -46,7 +46,7 @@ pub fn execute_precompile(
     stateless_validator: Option<&dyn crate::StatelessValidator>,
 ) -> Result<Bytes, VMError> {
     let validator = stateless_validator.ok_or_else(|| {
-        VMError::Internal(InternalError::Custom(
+        VMError::from(InternalError::Custom(
             "EXECUTE precompile requires a StatelessValidator but none was provided".to_string(),
         ))
     })?;
@@ -102,7 +102,7 @@ fn run_execute(
 
     use ethrex_common::types::stateless_ssz::SszStatelessValidationResult;
     let parsed = SszStatelessValidationResult::from_ssz_bytes(&result).map_err(|e| {
-        VMError::Internal(InternalError::Custom(format!(
+        VMError::from(InternalError::Custom(format!(
             "EXECUTE: bad validation result: {e}"
         )))
     })?;

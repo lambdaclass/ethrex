@@ -550,7 +550,7 @@ pub fn execute_precompile(
     }
 
     if address[0..18] != [0u8; 18] {
-        return Err(VMError::Internal(InternalError::InvalidPrecompileAddress));
+        return Err(VMError::from(InternalError::InvalidPrecompileAddress));
     }
     let index = u16::from_be_bytes([address[18], address[19]]) as usize;
 
@@ -558,7 +558,7 @@ pub fn execute_precompile(
         .get(index)
         .copied()
         .flatten()
-        .ok_or(VMError::Internal(InternalError::InvalidPrecompileAddress))?;
+        .ok_or(VMError::from(InternalError::InvalidPrecompileAddress))?;
 
     // Check cache (skip identity -- copy is cheaper than lookup -- and large inputs)
     let cache = cache.filter(|_| {

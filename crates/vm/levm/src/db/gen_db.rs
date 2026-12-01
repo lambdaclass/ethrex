@@ -775,7 +775,7 @@ impl GeneralizedDatabase {
             // In case the account is not in immutable_cache (rare) we search for it in the actual database.
             let initial_state_account =
                 self.initial_accounts_state.get(address).ok_or_else(|| {
-                    VMError::Internal(InternalError::Custom(format!(
+                    VMError::from(InternalError::Custom(format!(
                         "Failed to get account {address} from immutable cache",
                     )))
                 })?;
@@ -799,7 +799,7 @@ impl GeneralizedDatabase {
                     self.codes
                         .get(&new_state_account.info.code_hash)
                         .ok_or_else(|| {
-                            VMError::Internal(InternalError::Custom(format!(
+                            VMError::from(InternalError::Custom(format!(
                                 "Failed to get code for account {address}"
                             )))
                         })?,
@@ -829,7 +829,7 @@ impl GeneralizedDatabase {
 
             for (key, new_value) in &new_state_account.storage {
                 let old_value = if !was_destroyed {
-                    initial_state_account.storage.get(key).ok_or_else(|| { VMError::Internal(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address:?}. For key: {key:?}")))})?
+                    initial_state_account.storage.get(key).ok_or_else(|| { VMError::from(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address:?}. For key: {key:?}")))})?
                 } else {
                     // There's not an "old value" if the contract was destroyed and re-created.
                     &ZERO_U256
@@ -888,7 +888,7 @@ impl GeneralizedDatabase {
             // [LIE] In case the account is not in immutable_cache (rare) we search for it in the actual database.
             let initial_state_account =
                 self.initial_accounts_state.get(&address).ok_or_else(|| {
-                    VMError::Internal(InternalError::Custom(format!(
+                    VMError::from(InternalError::Custom(format!(
                         "Failed to get account {address} from immutable cache",
                     )))
                 })?;
@@ -913,7 +913,7 @@ impl GeneralizedDatabase {
                         .get(&new_state_account.info.code_hash)
                         .cloned()
                         .ok_or_else(|| {
-                            VMError::Internal(InternalError::Custom(format!(
+                            VMError::from(InternalError::Custom(format!(
                                 "Failed to get code for account {address}"
                             )))
                         })?,
@@ -965,7 +965,7 @@ impl GeneralizedDatabase {
                         .copied()
                         .unwrap_or(ZERO_U256)
                 } else {
-                    *initial_state_account.storage.get(key).ok_or_else(|| { VMError::Internal(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address}")))})?
+                    *initial_state_account.storage.get(key).ok_or_else(|| { VMError::from(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address}")))})?
                 };
 
                 if *new_value != old_value {
