@@ -1239,18 +1239,11 @@ impl<'a> VM<'a> {
         address: Address,
         key: H256,
     ) -> Result<(U256, U256, bool), InternalError> {
-        let storage_slot_was_cold = self.substate.add_accessed_slot(address, key);
         // SSTORE pre-image flows transitively through get_storage_value, which consults lazy_bal.
         let current_value = self.get_storage_value(address, key)?;
-        let original_value = match self
-            .storage_original_values
-            .entry(address)
-            .or_default()
-            .entry(key)
-        {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => *entry.insert(current_value),
-        };
+        let (original_value, storage_slot_was_cold) =
+            self.substate
+                .access_slot_for_sstore(address, key, current_value);
         Ok((current_value, original_value, storage_slot_was_cold))
     }
 
@@ -1315,9 +1308,7 @@ impl<'a> VM<'a> {
         self.current_call_frame
             .call_frame_backup
             .original_account_storage_slots
-            .entry(address)
-            .or_default()
-            .entry(key)
+            .entry((address, key))
             .or_insert(current_value);
 
         Ok(())

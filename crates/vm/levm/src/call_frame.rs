@@ -357,7 +357,7 @@ pub struct CallFrameBackup {
     /// Both maps are seeded: the
     /// accounts and slots a frame touches are chosen by contract code.
     pub original_accounts_info: SeededHashMap<Address, LevmAccount>,
-    pub original_account_storage_slots: SeededHashMap<Address, SeededHashMap<H256, U256>>,
+    pub original_account_storage_slots: SeededHashMap<(Address, H256), U256>,
     /// BAL checkpoint for EIP-7928 - used to restore state changes on revert
     /// while preserving touched_addresses.
     pub bal_checkpoint: Option<BlockAccessListCheckpoint>,
@@ -400,14 +400,8 @@ impl CallFrameBackup {
     /// as `other` so the truly-original value is preserved (matches the
     /// `or_insert` semantic in `backup_storage_slot`).
     pub fn extend(&mut self, other: CallFrameBackup) {
-        // Per-slot merge: plain HashMap::extend would let `other`'s inner slot map
-        // replace `self`'s, dropping any slots `self` had for the same address.
-        for (address, other_storage) in other.original_account_storage_slots {
-            self.original_account_storage_slots
-                .entry(address)
-                .or_default()
-                .extend(other_storage);
-        }
+        self.original_account_storage_slots
+            .extend(other.original_account_storage_slots);
         self.original_accounts_info
             .extend(other.original_accounts_info);
         self.inserted_code_hashes.extend(other.inserted_code_hashes);
@@ -428,14 +422,10 @@ impl CallFrameBackup {
                 .entry(*address)
                 .or_insert_with(|| account.clone());
         }
-        for (address, storage) in other.original_account_storage_slots.iter() {
-            let slot = self
-                .original_account_storage_slots
-                .entry(*address)
-                .or_default();
-            for (key, value) in storage.iter() {
-                slot.entry(*key).or_insert(*value);
-            }
+        for (&slot_key, &value) in other.original_account_storage_slots.iter() {
+            self.original_account_storage_slots
+                .entry(slot_key)
+                .or_insert(value);
         }
     }
 }
@@ -614,17 +604,11 @@ impl<'a> VM<'a> {
             .current_call_frame
             .call_frame_backup
             .original_account_storage_slots;
-        for (address, storage) in child_call_frame_backup.original_account_storage_slots {
-            match parent_backup_storage.entry(address) {
-                std::collections::hash_map::Entry::Vacant(vacant) => {
-                    vacant.insert(storage);
-                }
-                std::collections::hash_map::Entry::Occupied(mut occupied) => {
-                    let parent_storage = occupied.get_mut();
-                    for (key, value) in storage {
-                        parent_storage.entry(key).or_insert(value);
-                    }
-                }
+        if parent_backup_storage.is_empty() {
+            *parent_backup_storage = child_call_frame_backup.original_account_storage_slots;
+        } else {
+            for (slot_key, value) in child_call_frame_backup.original_account_storage_slots {
+                parent_backup_storage.entry(slot_key).or_insert(value);
             }
         }
 
@@ -663,16 +647,12 @@ mod tests {
         let mut first = CallFrameBackup::default();
         first
             .original_account_storage_slots
-            .entry(addr)
-            .or_default()
-            .insert(H256::zero(), U256::from(10));
+            .insert((addr, H256::zero()), U256::from(10));
 
         let mut second = CallFrameBackup::default();
         second
             .original_account_storage_slots
-            .entry(addr)
-            .or_default()
-            .insert(H256::zero(), U256::from(20));
+            .insert((addr, H256::zero()), U256::from(20));
 
         acc.absorb(&first);
         acc.absorb(&second);
@@ -680,8 +660,7 @@ mod tests {
         // First-seen-wins: the earliest original (10) is preserved.
         let value = acc
             .original_account_storage_slots
-            .get(&addr)
-            .and_then(|slots| slots.get(&H256::zero()))
+            .get(&(addr, H256::zero()))
             .copied();
         assert_eq!(value, Some(U256::from(10)));
     }
