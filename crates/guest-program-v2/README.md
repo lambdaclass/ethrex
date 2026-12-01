@@ -1,160 +1,180 @@
-# ethrex-guest-program-v2
+# ethrex-guest v2
 
-A from-scratch Ethereum stateless-validator guest program for the ZisK zkVM, written in Rust.
-Given a block and the witness of the state it touches, it re-executes the block inside the zkVM
-and outputs whether the block is valid.
+**Ethereum execution, built from the ground up for proving.**
 
-- **Standards:** the [eth-act zkEVM standards](https://github.com/eth-act/zkevm-standards) and the
-  [guest program handbook](https://github.com/eth-act/zkevm-standards/blob/main/handbooks/guest-handbook.md).
-- **zkVM:** ZisK `v1.4.0-alpha`. Crypto sits behind one trait with a ZisK arm and a host arm, and
-  only `bin/zisk` links ZisK.
-- **Forks:** Amsterdam (the execution specs' stateless guest) and BPO2, the fork mainnet runs.
-- **Spec:** `ethereum/execution-specs` at `tests-zkevm@v21.0.7`.
+ethrex-guest is LambdaClass's Ethereum stateless validation guest, written from scratch in Rust for the computational and memory constraints of zkVMs. Given a block and a witness of the state it touches, it re-executes the block inside the zkVM and commits to the request, its validity, the chain ID and the schema ID. ZisK is the first proving backend.
 
-It is a standalone Cargo workspace, excluded from ethrex's root workspace; no other ethrex crate
-depends on it.
+We are building toward real-time Ethereum proving on accessible hardware, with an implementation that engineers can inspect, test and work toward formally verifying. The [initial integration, PR #7609](https://github.com/lambdaclass/ethrex/pull/7609), reports **38.3k lines of guest code**, **1,013 host tests** and **33,864 passing stateless conformance fixtures**. Its code count covers Rust in `crates/*/src` and `bin/zisk` outside test modules, with comments and blank lines counted separately.
 
-## Wire contract
+## Performance
 
-The guest implements the stateless guest of the execution specs at `tests-zkevm@v21.0.7`
-(`src/ethereum/forks/amsterdam/stateless_guest.py`). Its conformance fixtures are that release's
-`statelessInputBytes` and `statelessOutputBytes`.
+The following results come from the **experimental candidate `c006b4c`, benchmark ELF `e489fcb8`**. They are **not measurements of the revision merged in PR #7609**. The GPU report describes a build with byte-identical executable code (`.text`) and identical emulator cost to that benchmark ELF; it does not establish that the full ELFs are identical. See the [benchmark methodology](assets/benchmarks/README.md) for the exact builds and how each figure was measured.
 
-- **Input.** A 2-byte big-endian schema id, then the SSZ `StatelessInput`: a `NewPayloadRequest`,
-  the execution witness (trie nodes, codes and ancestor headers), and a chain id.
-  - `0x1501`: Amsterdam, the spec's own schema.
-  - `0x1401`: BPO2, in eth-act's Electra/Fulu layout. The spec defines no such schema, so the
-    guest validates it with the spec's BPO2 state transition (`src/ethereum/forks/bpo2/`). It has
-    no timestamp check: the consumer checks that the committed timestamp is in BPO2's range.
-- **Output.** 43 bytes: the `NewPayloadRequest` hash tree root (32 bytes), the validity byte (1
-  when the block is valid), the chain id (u64, little-endian) and the schema id (u16,
-  little-endian). An input that does not decode gives 43 zero bytes, the spec's sentinel. A valid
-  0x1401 block on mainnet ends in `01`, `01 00 00 00 00 00 00 00`, `01 14`: valid, chain id 1,
-  schema id 0x1401.
+### Mainnet blocks, one consumer GPU
 
-## Layout
+On a single **NVIDIA RTX 5090**, using **ZisK v1.4.0-alpha**, the candidate proved 99 sampled Ethereum Mainnet blocks with a **median latency of 8.05 seconds**. **95 of 99** finished in under 12 seconds, and all 99 proofs verified with the expected public output.
 
-| Path | What it is |
-|---|---|
-| `crates/primitives` | U256, fixed bytes, strict RLP, the bounded hash table |
-| `crates/ssz` | SSZ decoding of the input, the request's hash tree root, the output |
-| `crates/crypto` | the `Crypto` trait, its ZisK arm and its host arm |
-| `crates/trie` | the Merkle Patricia witness: decoding, reads and the post-state root |
-| `crates/evm` | the EVM: interpreter, state, calls, precompiles |
-| `crates/stateless` | the entry point that turns an input into the 43 bytes |
-| `bin/zisk` | the ZisK binary (its own workspace, the only crate that links `ziskos`) |
-| `conformance` | host runner: the guest over fixture sets, judged against their expected outputs |
-| `fuzz-diff` | differential fuzzer: the guest's EVM against LEVM, revm and geth, the spec deciding |
-| `docs/` | design documents ([docs/README.md](docs/README.md)) |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/proving-distribution.dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks/proving-distribution.light.svg">
+  <img src="assets/benchmarks/proving-distribution.light.svg" width="730" alt="Experimental c006b4c, benchmark ELF e489fcb8. ZisK v1.4.0-alpha on one RTX 5090: 99 Mainnet blocks, median 8.05 seconds, 81/99 under 10 seconds, 95/99 under 12 seconds, maximum 14.30 seconds. All 99 proofs verified. Histogram uses one-second bins.">
+</picture>
 
-How the crates depend on each other:
+The sample spans blocks **26,488,953–26,494,891**, sampled on November 25, 2026. The machine had one RTX 5090 with 32 GB VRAM, 32 CPU cores and 60 GB RAM. A persistent prover processed one block at a time; latency runs from **prepared input submission to proof receipt**, excluding input preparation, one-time ROM setup and subsequent proof verification. These results show progress toward real-time proving; this sample does not establish that Ethereum's full real-time proving requirements have been met.
 
-```mermaid
-flowchart TD
-    zisk["bin/zisk"] --> stateless
-    zisk --> crypto
-    zisk --> ziskos["ziskos (ZisK)"]
-    stateless --> ssz
-    stateless --> evm
-    stateless --> trie
-    evm --> trie
-    evm --> crypto
-    trie --> crypto
-    ssz --> crypto
-    crypto --> primitives
-```
+### Lower proving work across six guests
 
-Every library crate also depends on `primitives`, and `stateless` on `crypto`; the diagram omits
-those edges.
+The candidate had the **lowest aggregate ZisK TOTAL cost** among six evaluated guests at each tested gas limit: **60M, 100M, 150M and 200M**. It also had the lowest aggregate cost in each benchmark category at each limit: instructions, precompiles, scenarios and EIP-7928. Individual workloads vary.
 
-## Test
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/relative-total-cost.dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks/relative-total-cost.light.svg">
+  <img src="assets/benchmarks/relative-total-cost.light.svg" width="800" alt="Experimental c006b4c, ELF e489fcb8. Aggregate ZisK TOTAL cost on 4,769 workloads validated by all six guests, normalized to ethrex-guest at 1.00×: Nethermind 1.32×, zesu 1.83×, previous ethrex 2.52×, reth 2.69×, Nimbus 7.12×. Nimbus is included in the comparison but omitted from the bars for readability. Modeled proving work, not GPU time.">
+</picture>
 
-The library crates are `no_std` with `alloc`, and run on the host with the host crypto arm. They
-need Rust 1.95 or newer, and this directory's `rust-toolchain.toml` pins 1.97.1, so run cargo
-from here rather than from ethrex's root (which pins an older toolchain):
+All six guests ran the same unmodified `tests-zkevm-benchmark@v21.0.7` inputs, schema `0x1501`, on `ziskemu 1.4.0-alpha (64a1f16)`. Every output was compared with the fixture's expected **43 bytes**. The candidate validated all **4,891 workloads**; cost comparisons use only the **4,769 workloads successfully validated by all six guests**. For each guest, we sum TOTAL cost across those identical workloads and divide by the candidate's sum.
+
+**Nimbus remains part of that six-way common set:** its aggregate cost is **7.12×** the candidate's. The bars omit Nimbus for readability. The previous ethrex guest is `guest-program` at v33.0.0, not this crate's merged revision. ZisK TOTAL (`ziskemu -X`) models proving work; **the 2.52× cost ratio does not imply a GPU speedup of the same size**.
+
+### Memory headroom from 60M to 200M gas
+
+Peak observed guest heap utilization rose from **16.0% at 60M** to **20.3% at 200M**, with **zero heap exhaustion failures** for the candidate across the evaluated workloads.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/memory-headroom.dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks/memory-headroom.light.svg">
+  <img src="assets/benchmarks/memory-headroom.light.svg" width="740" alt="Experimental c006b4c, ELF e489fcb8. Peak guest heap use on successful workloads at 60M, 100M, 150M and 200M gas: ethrex-guest 16.0%, 16.0%, 17.9%, 20.3%; reth 63.5%, 86.2%, 87.2%, 93.4%; previous ethrex 78.3%, 87.4%, 90.2%, 99.0%. Separate heap exhaustion failures: ethrex-guest 0/0/0/0, reth 14/17/23/27, previous ethrex 1/4/26/31.">
+</picture>
+
+These are maxima over **each guest's successfully validated workloads**, not maxima over the six-way common set; different inputs may produce the peaks. Heap exhaustion failures appear separately in the figure. Nethermind, zesu and Nimbus do not expose comparable heap metrics in these builds. Guest heap use is distinct from the GPU prover's VRAM use.
+
+## Designed for provable execution
+
+An independent implementation lets us shape the execution engine around zkVM costs and memory limits:
+
+- **An EVM built for zkVMs:** a threaded interpreter, specialized instruction sequences, and accelerated arithmetic and cryptography behind the `Crypto` interface.
+- **Direct witness access:** zero-copy input decoding, indexed witness reads and post-state root reconstruction without importing a full node's storage machinery.
+- **Controlled memory use:** bounded hash tables, explicit frame management and reusable buffers, with allocation planned for the block.
+- **Explicit validation:** strict decoding of prover-supplied data, checks on prover hints, and failure outcomes that follow the execution specification.
+
+The six core libraries use `no_std` with `alloc`. This directory is a **standalone Cargo workspace**, excluded from ethrex's root workspace. In the initial integration, no other ethrex crate depends on it. The separate [`bin/zisk`](bin/zisk) workspace owns the runtime, I/O, allocator and its own lockfile.
+
+The ZisK ELF links only **three external crates directly**: `ziskos` and `zisk-definitions` at ZisK `v1.4.0-alpha`, and `zkvm-interface`, pinned by commit. Only `bin/zisk` links `ziskos`. Host cryptographic libraries and reference Ethereum implementations stay in non-zkVM dependencies, host features and test tools; they do not enter the guest ELF.
+
+## Getting started
+
+### Run the host tests
+
+The library workspace needs **Rust 1.95 or newer** and pins **1.97.1** in `rust-toolchain.toml`. Run Cargo from this directory so it uses that toolchain:
 
 ```bash
+cd crates/guest-program-v2
 cargo test --release --workspace
 ```
 
-The host arm and the tests use established implementations as oracles: `k256`, `p256`, `sha2`,
-`ripemd`, `tiny-keccak`, arkworks' BN254, `blst` and `c-kzg`. The SSZ tests check the 0x1401
-format against eth-act's schema crate. None of these is linked into the ZisK ELF.
-
-Run one input through the entry point on the host (`HostCrypto` needs the `crypto` crate's
-`host` feature):
+To execute an input natively, enable the `crypto` crate's `host` feature and use:
 
 ```rust
 let output: [u8; 43] = stateless::run(&input, &crypto::HostCrypto);
 ```
 
-## Conformance and differential fuzzing
+### Build and run on ZisK
 
-Two host-only tools check the guest beyond its unit tests. Neither is linked into the ZisK ELF.
+Use the [ZisK build and execution guide](bin/zisk/README.md#build) for **Linux x86-64**, **ZisK v1.4.0-alpha** and the **`zisk-4.1.0` toolchain**. It covers installation, the release ELF, `ziskemu` input framing and a worked example.
 
-- [conformance](conformance/README.md) runs the guest natively over the execution specs'
-  fixtures and compares each output with the expected one. The fixtures are the
-  `statelessInputBytes` and `statelessOutputBytes` of the `tests-zkevm@v21.0.7` release:
+Follow the complete reproducible build recipe there: its compiler flags enable unaligned scalar memory access and disable LLVM tail merging; a fixed build path and path remapping remove machine-specific paths. The pinned toolchain and recipe allow rebuilding the ELF from a given source revision. A bare `cargo-zisk build --release` without those settings is not the documented reproducible recipe.
 
-  ```bash
-  cargo run --release -p conformance -- --inputs <dir-of-bin-and-out-files>
-  ```
+## Correctness and security
 
-- [fuzz-diff](fuzz-diff/README.md) runs generated transactions on the guest's EVM and on ethrex's
-  LEVM, revm and geth's `evm t8n`, with the execution specs' t8n deciding when the oracles
-  disagree among themselves:
+The reference behavior is `ethereum/execution-specs` at **`tests-zkevm@v21.0.7`**. The [initial merge](https://github.com/lambdaclass/ethrex/pull/7609) reports **1,013 host tests** and **33,864 stateless conformance fixtures passing byte-for-byte output comparison**.
 
-  ```bash
-  cargo run --release -p fuzz-diff -- --target all --iterations 2000 --seed 1 \
-    --geth-evm <path-to-evm> --spec-python <python-with-execution-specs>
-  ```
+Host tests use established cryptographic implementations as oracles: `k256`, `p256`, `sha2`, `ripemd`, `tiny-keccak`, arkworks' BN254, `blst` and `c-kzg`. SSZ tests check `0x1401` against eth-act's schema crate. Differential fuzzing compares transactions with LEVM, revm and geth; the execution specifications adjudicate disagreements. The design documents describe [prover hints and their checks](docs/hints.md) and [memory bounds and failure outcomes](docs/memory-and-errors.md).
 
-Each README covers where the inputs come from and how results are judged.
+### Conformance testing
 
-## Build and run on ZisK
+Prepare the release's `statelessInputBytes` and `statelessOutputBytes` as paired `.bin` and `.out` files using the [conformance guide](conformance/README.md), then run from this directory:
 
-[bin/zisk/README.md](bin/zisk/README.md#build) has the ZisK installation, the build command, the
-input framing ziskemu expects, and a worked example. The ELF builds in `bin/zisk` with
-`cargo-zisk build --release` on Linux x86-64, with ZisK `v1.4.0-alpha` and its toolchain
-`zisk-4.1.0`. Use the recipe given there. Its `RUSTFLAGS` enable unaligned scalar memory access
-and disable LLVM's tail merging, which the intended build needs. Its fixed build path and path
-remapping make the ELF reproducible.
+```bash
+cargo run --release -p conformance -- \
+  --inputs <dir-of-bin-and-out-files> --compare full
+```
 
-## Design
+### Differential fuzzing
 
-[docs/README.md](docs/README.md) is the entry point to the design documents: the data flow of a
-run, ZisK's cost model and how it shaped the code, every hint and its check, and the memory model
-with its error outcomes. Each crate's README covers its own design, invariants and tests.
+Install the external oracles described in the [fuzzing guide](fuzz-diff/README.md), then exercise both supported forks:
 
-The main decisions:
+```bash
+cargo run --release -p fuzz-diff -- \
+  --target all --fork all --iterations 2000 --seed 1 \
+  --geth-evm <path-to-evm> \
+  --spec-python <python-with-execution-specs>
+```
 
-- **The spec is the contract.** Every check follows the spec's strictness, leniency and order.
-- **Every failure is a value.** Decode failures give the sentinel, and later failures give
-  validity false. The only halts are heap exhaustion outside the valid class and a failed hint
-  check.
-- **Never trust the prover.** The prover chooses every byte, the witness included, so every decode
-  is strict and every hint is checked.
-- **Never quadratic, never unbounded.** Hash tables bound their worst case whatever the keys, and
-  memory is planned per block because the allocator never frees.
-- **ZisK first.** The fork is chosen once and monomorphized, the input is never copied, and hot
-  paths are shaped by ZisK's prices. Everything ZisK-specific sits behind the `Crypto` trait or a
-  `cfg`, with a host arm tested against it.
+The host tools use LEVM at `v29.0.0`, revm `43.0.1`, geth's `evm` at `v1.17.8` and the specification's Python environment. Neither `conformance` nor `fuzz-diff` links into the ZisK ELF.
 
-## Dependencies
+## Architecture
 
-- The ZisK ELF links three external crates directly: `ziskos` and `zisk-definitions` (at ZisK's
-  `v1.4.0-alpha` tag) and `zkvm-interface` (eth-act's zkvm-standards, pinned by commit). Everything
-  else in the guest is written in this workspace.
-- Host-only crates, behind the crypto crate's `host` feature and in dev-dependencies, serve as test
-  oracles. They are declared for non-zkVM targets only, so no ZisK build can link them.
-- `fuzz-diff` adds ethrex's LEVM (tag `v29.0.0`) and revm (`43.0.1`) as in-process oracles, and
-  `conformance` adds eth-act's schema crate. Both are host-only binaries outside the ELF.
+| Component | Responsibility |
+|---|---|
+| [`primitives`](crates/primitives) | U256, fixed bytes, strict RLP and bounded hash tables |
+| [`ssz`](crates/ssz) | Input decoding, request hash tree root and public output |
+| [`crypto`](crates/crypto) | Cryptographic operations, checked hints and backend interface |
+| [`trie`](crates/trie) | Witness decoding and reads, state updates and post-state root |
+| [`evm`](crates/evm) | Interpreter, state, calls and precompiles |
+| [`stateless`](crates/stateless) | Stateless validation entry point |
+| [`bin/zisk`](bin/zisk) | Platform-specific I/O, allocator and runtime |
+| [`conformance`](conformance) / [`fuzz-diff`](fuzz-diff) | Host-only validation tools |
 
-## References
+Start with the [design overview](docs/README.md) and [data flow](docs/data-flow.md) for the execution path, module boundaries and invariants.
 
-- [ethereum/execution-specs](https://github.com/ethereum/execution-specs) at `tests-zkevm@v21.0.7`:
-  `src/ethereum/forks/amsterdam/stateless_guest.py`, `stateless.py`, and
-  `src/ethereum/forks/bpo2/` for BPO2.
-- [eth-act zkEVM standards](https://github.com/eth-act/zkevm-standards).
-- [ZisK](https://github.com/0xPolygonHermez/zisk) `v1.4.0-alpha` and its
-  [documentation](https://0xpolygonhermez.github.io/zisk/).
+## Wire contract
+
+The guest implements the execution specifications' Amsterdam stateless guest at `tests-zkevm@v21.0.7`, plus the BPO2 extension below, following the [eth-act zkEVM standards](https://github.com/eth-act/zkevm-standards) and [guest handbook](https://github.com/eth-act/zkevm-standards/blob/main/handbooks/guest-handbook.md).
+
+**Input:** a **2-byte big-endian schema ID**, followed by an SSZ `StatelessInput` containing a `NewPayloadRequest`, its execution witness (trie nodes, codes and ancestor headers), and the chain ID.
+
+- **`0x1501`: Amsterdam**, using the execution specification's schema.
+- **`0x1401`: BPO2**, using eth-act's Electra/Fulu layout. The specification defines no `0x1401` stateless schema; this guest applies the specification's BPO2 state transition to that layout. **The guest does not check the timestamp against BPO2's activation range. The consumer must check that the committed timestamp falls within that range.**
+
+**Public output:** exactly **43 bytes**, concatenated in this order:
+
+| Field | Bytes | Encoding |
+|---|---:|---|
+| `NewPayloadRequest` hash tree root | 32 | Raw root bytes |
+| Block validity | 1 | `01` for valid, `00` for invalid |
+| Chain ID | 8 | `u64`, little-endian |
+| Schema ID | 2 | `u16`, little-endian |
+
+A valid `0x1401` Mainnet block therefore ends in:
+
+```text
+01 | 01 00 00 00 00 00 00 00 | 01 14
+```
+
+The fields are validity, chain ID 1 and schema ID `0x1401`. An input that cannot be decoded produces the specification's **43-zero-byte sentinel**. Later validation failures produce a false validity result. Heap exhaustion outside the supported valid class and failed hint checks halt execution without producing a proof; see the [memory and error model](docs/memory-and-errors.md).
+
+## Roadmap
+
+The initial integration introduces this guest as an independent workspace. **Integration with ethrex's prover and ERE is planned subsequent work**, as are workspace CI jobs. Our priorities are to:
+
+- Reduce proving latency on the heaviest blocks and support higher block gas limits.
+- Integrate the guest into ethrex's proving infrastructure and ERE.
+- Add proving backends, including SP1 and OpenVM.
+- Advance formal verification of components, semantics-preserving optimizations and correspondence with the Ethereum execution specifications.
+- Follow protocol changes and the work on [EIP-8025: Optional Execution Proofs](https://eips.ethereum.org/EIPS/eip-8025).
+
+Formal verification remains a goal; this README does not claim that the guest is formally verified.
+
+## Documentation and references
+
+- [Design overview](docs/README.md) and [data flow](docs/data-flow.md)
+- [ZisK cost model](docs/zisk-cost-model.md)
+- [Prover hints and checks](docs/hints.md)
+- [Memory model and errors](docs/memory-and-errors.md)
+- [ZisK build and execution](bin/zisk/README.md)
+- [Conformance testing](conformance/README.md) and [differential fuzzing](fuzz-diff/README.md)
+- [Benchmark methodology](assets/benchmarks/README.md)
+- [Ethereum execution specifications](https://github.com/ethereum/execution-specs), release `tests-zkevm@v21.0.7`: `src/ethereum/forks/amsterdam/stateless_guest.py`, `stateless.py`, and `src/ethereum/forks/bpo2/`
+- [ZisK](https://github.com/0xPolygonHermez/zisk) and [ZisK documentation](https://0xpolygonhermez.github.io/zisk/)
+
+Built by [LambdaClass](https://github.com/lambdaclass) as part of [ethrex](https://github.com/lambdaclass/ethrex).
