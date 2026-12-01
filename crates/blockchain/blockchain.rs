@@ -320,6 +320,11 @@ impl std::fmt::Debug for CarriedCache {
     }
 }
 
+/// Accounts a transaction touches on average, for sizing a block's account tables before
+/// it runs: its sender and recipient, and about one more between the contracts it calls
+/// and the accounts they move value to (the coinbase is shared by the whole block).
+const ACCOUNTS_PER_TRANSACTION: usize = 3;
+
 /// Shallowest trie level read when prefetching the paths of a block's speculative writes. The
 /// top levels are shared by every path and stay cached, so probing them only spends lookups.
 #[cfg(feature = "rayon")]
@@ -958,9 +963,24 @@ impl Blockchain {
         // cores from execution.
         #[cfg(feature = "rayon")]
         let discovery = prewarmed.is_none();
-        let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> = match prewarmed {
-            Some(cache) => cache,
-            None => Arc::new(CachingDatabase::new(
+        let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> = match (prewarmed, &bal) {
+            (Some(cache), _) => cache,
+            // The block access list names every account and slot the block reads, so the
+            // tables can be sized once. Without one, the cache starts empty: on the
+            // sequential path the parent's carried tables are swapped in whole below.
+            (None, Some(bal)) => {
+                let accounts = bal.accounts().len();
+                let slots = usize::try_from(bal.item_count())
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(accounts);
+                Arc::new(CachingDatabase::with_capacity(
+                    original_store,
+                    self.options.precompile_cache_enabled,
+                    accounts,
+                    slots,
+                ))
+            }
+            (None, None) => Arc::new(CachingDatabase::new(
                 original_store,
                 self.options.precompile_cache_enabled,
             )),
@@ -2957,6 +2977,19 @@ impl Blockchain {
             let vm = self.new_evm(vm_db)?;
             (vm, None)
         };
+
+        // Size the VM's per-block account tables once: from the block access list when the
+        // block has one, which names every account it touches, else from an estimate of the
+        // accounts a transaction touches.
+        let expected_accounts = match &bal {
+            Some(bal) => bal.accounts().len(),
+            None => block
+                .body
+                .transactions
+                .len()
+                .saturating_mul(ACCOUNTS_PER_TRANSACTION),
+        };
+        vm.db.reserve_accounts(expected_accounts);
 
         // Keep a copy of the input BAL Arc for the post-execution BAL store call below.
         // `execute_block_pipeline` takes ownership; this clone is a cheap pointer bump.

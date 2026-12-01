@@ -222,6 +222,29 @@ impl CachingDatabase {
         }
     }
 
+    /// [`Self::new`] with its account and storage tables sized for `accounts` accounts and
+    /// `slots` storage slots, for a block whose reads are known before it runs (from its
+    /// block access list). Warming and execution then fill tables sized once instead of
+    /// rehashing them as they grow.
+    pub fn with_capacity(
+        inner: Arc<dyn Database>,
+        precompile_cache_enabled: bool,
+        accounts: usize,
+        slots: usize,
+    ) -> Self {
+        Self {
+            accounts: RwLock::new(AccountCache::with_capacity_and_hasher(
+                accounts,
+                Default::default(),
+            )),
+            storage: RwLock::new(StorageCache::with_capacity_and_hasher(
+                slots,
+                Default::default(),
+            )),
+            ..Self::new(inner, precompile_cache_enabled)
+        }
+    }
+
     fn read_accounts(&self) -> Result<RwLockReadGuard<'_, AccountCache>, DatabaseError> {
         self.accounts.read().map_err(poison_error_to_db_error)
     }
@@ -786,5 +809,32 @@ mod seeded_cache_tests {
         assert_seeded(cache.read_accounts().expect("account cache lock").hasher());
         assert_seeded(cache.read_storage().expect("storage cache lock").hasher());
         assert_seeded(cache.read_code().expect("code cache lock").hasher());
+    }
+
+    /// A cache sized from a block access list holds that much room from the start, keeps
+    /// its tables seeded, and serves reads as an unsized one does.
+    #[test]
+    fn presized_cache_is_seeded_and_serves_reads() {
+        let cache = CachingDatabase::with_capacity(Arc::new(EmptyStore), false, 300, 2_000);
+        let accounts = cache.read_accounts().expect("account cache lock");
+        assert!(accounts.capacity() >= 300);
+        assert_seeded(accounts.hasher());
+        drop(accounts);
+        let storage = cache.read_storage().expect("storage cache lock");
+        assert!(storage.capacity() >= 2_000);
+        assert_seeded(storage.hasher());
+        drop(storage);
+
+        let address = Address::repeat_byte(3);
+        assert_eq!(
+            cache.get_account_state(address).expect("account read"),
+            AccountState::default()
+        );
+        assert_eq!(
+            cache
+                .get_storage_value(address, H256::zero())
+                .expect("slot read"),
+            U256::zero()
+        );
     }
 }

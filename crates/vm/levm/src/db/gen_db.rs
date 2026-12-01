@@ -338,6 +338,18 @@ impl GeneralizedDatabase {
         }
     }
 
+    /// Reserves room in the per-block account and code tables for about `accounts`
+    /// accounts, so a block's execution fills tables sized once instead of rehashing them
+    /// as they grow. Code is reserved for a quarter as many entries, as most touched
+    /// accounts hold none. Only a hint: a wrong estimate changes when the tables grow,
+    /// never what they hold.
+    pub fn reserve_accounts(&mut self, accounts: usize) {
+        self.current_accounts_state.reserve(accounts);
+        self.initial_accounts_state.reserve(accounts);
+        self.codes.reserve(accounts / 4);
+        self.code_metadata.reserve(accounts / 4);
+    }
+
     /// Enables BAL recording for EIP-7928.
     /// After enabling, state changes will be recorded during execution.
     pub fn enable_bal_recording(&mut self) {
@@ -1377,5 +1389,28 @@ mod tx_reads_tests {
         assert_eq!(reads.accounts[&holder()].info.balance, U256::from(10));
         assert_eq!(reads.slots[&(holder(), key)], U256::from(5));
         assert!(!reads.accounts.contains_key(&Address::repeat_byte(2)));
+    }
+
+    /// Reserving room sizes the per-block tables and changes nothing they hold.
+    #[test]
+    fn reserving_accounts_sizes_the_tables_only() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.get_account_mut(holder()).unwrap().info.balance = U256::from(20);
+
+        db.reserve_accounts(1_000);
+
+        assert!(db.current_accounts_state.capacity() >= 1_000);
+        assert!(db.initial_accounts_state.capacity() >= 1_000);
+        assert!(db.codes.capacity() >= 250);
+        assert!(db.code_metadata.capacity() >= 250);
+        assert_eq!(db.current_accounts_state.len(), 1);
+        assert_eq!(
+            db.get_account(holder()).unwrap().info.balance,
+            U256::from(20)
+        );
+        assert_eq!(
+            db.initial_accounts_state[&holder()].info.balance,
+            U256::from(10)
+        );
     }
 }
