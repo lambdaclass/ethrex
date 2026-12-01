@@ -276,7 +276,7 @@ impl OpcodeHandler for OpSarHandler {
 /// opcode reads the slot with one 32-byte load, which cannot be forwarded from several
 /// narrower stores and waits for them to commit.
 #[inline(always)]
-fn store_u64(slot: &mut U256, value: u64) {
+pub(crate) fn store_u64(slot: &mut U256, value: u64) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
     #[expect(
         unsafe_code,

@@ -2911,12 +2911,521 @@ impl<'a> VM<'a> {
         // Copy the `&'static` table pointer once; it doesn't borrow `self`, so dispatch can still
         // pass `self` mutably to the handler without reloading the pointer each iteration.
         let opcode_table = self.opcode_table;
+        let has_push0 = self.env.config.fork >= Fork::Shanghai;
+        use crate::constants::STACK_LIMIT;
+        use crate::opcode_handlers::bitwise_comparison::store_u64;
 
         loop {
             // Capture pc BEFORE advance_pc() — this is the address of the current opcode.
             let pc_of_current_op = self.current_call_frame.pc;
             let opcode = self.current_call_frame.next_opcode();
             self.advance_pc();
+
+            // Inline direct-dispatch + superinstruction fast path for the common non-traced,
+            // non-validating execution mode. Handles the hottest 0-10 gas opcodes and common
+            // Solidity control-flow / memory patterns without an indirect function-pointer call.
+            // On any exceptional condition (OOG, stack under/overflow, invalid jump, memory
+            // growth), it leaves state untouched and falls through to `opcode_table` so errors
+            // match single-opcode execution identically.
+            #[cfg(not(feature = "perf_opcode_timings"))]
+            #[expect(
+                clippy::arithmetic_side_effects,
+                clippy::as_conversions,
+                reason = "gas, stack offset, and padded bytecode bounds are checked before every op"
+            )]
+            if !TRACED && !VALIDATING {
+                #[cfg(feature = "debug")]
+                let debug_enabled = self.debug_mode.enabled;
+                #[cfg(not(feature = "debug"))]
+                let debug_enabled = false;
+
+                let frame = &mut self.current_call_frame;
+                match opcode {
+                    // STOP (0x00)
+                    0x00 => {
+                        let result = self.handle_opcode_result()?;
+                        if self.is_initial_call_frame() {
+                            self.handle_state_backup(&result, !self.preserve_top_level_backup)?;
+                            return Ok(result);
+                        }
+                        self.handle_return(&result)?;
+                        continue;
+                    }
+                    // JUMPDEST (0x5B): 1 gas no-op
+                    0x5B if frame.gas_remaining >= 1 => {
+                        frame.gas_remaining -= 1;
+                        continue;
+                    }
+                    // POP (0x50): 2 gas
+                    0x50 if frame.gas_remaining >= 2 && frame.stack.offset < STACK_LIMIT => {
+                        frame.gas_remaining -= 2;
+                        frame.stack.offset += 1;
+                        continue;
+                    }
+                    // PUSH0 (0x5F, Shanghai+): 2 gas
+                    0x5F if has_push0 && frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
+                        frame.gas_remaining -= 2;
+                        let _ = frame.stack.push_zero();
+                        continue;
+                    }
+                    // PUSH1 (0x60) + superinstructions: PUSH1+MLOAD, PUSH1+MSTORE, PUSH1+JUMP, PUSH1+JUMPI
+                    0x60 => {
+                        let buf = frame.bytecode.dispatch_buf();
+                        let pc = frame.pc;
+                        #[expect(unsafe_code, reason = "padded bytecode has BYTECODE_PADDING > 32")]
+                        let (imm, next_op) = unsafe {
+                            (*buf.get_unchecked(pc) as usize, *buf.get_unchecked(pc + 1))
+                        };
+                        match next_op {
+                            // PUSH1 + MLOAD (e.g. Solidity free-memory pointer `PUSH1 0x40; MLOAD`)
+                            0x51 if frame.gas_remaining >= 6
+                                && frame.stack.offset > 0
+                                && imm + 32 <= frame.memory.len() =>
+                            {
+                                frame.gas_remaining -= 6;
+                                frame.pc = pc + 2;
+                                let val = frame.memory.load_word_in_bounds(imm);
+                                let _ = frame.stack.push(val);
+                                continue;
+                            }
+                            // PUSH1 + MSTORE
+                            0x52 if frame.gas_remaining >= 6
+                                && frame.stack.offset > 0
+                                && frame.stack.offset < STACK_LIMIT
+                                && imm + 32 <= frame.memory.len() =>
+                            {
+                                frame.gas_remaining -= 6;
+                                frame.pc = pc + 2;
+                                #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                                let val = unsafe {
+                                    *frame.stack.values.get_unchecked(frame.stack.offset)
+                                };
+                                frame.stack.offset += 1;
+                                frame.memory.store_word_in_bounds(imm, val);
+                                continue;
+                            }
+                            // PUSH1 + JUMP
+                            0x56 if !debug_enabled
+                                && frame.gas_remaining >= 11
+                                && frame.stack.offset > 0
+                                && frame.bytecode.is_valid_jumpdest(imm) =>
+                            {
+                                frame.gas_remaining -= 11;
+                                frame.pc = imm;
+                                continue;
+                            }
+                            // PUSH1 + JUMPI
+                            0x57 if !debug_enabled
+                                && frame.gas_remaining >= 13
+                                && frame.stack.offset > 0
+                                && frame.stack.offset < STACK_LIMIT =>
+                            {
+                                #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                                let cond_zero = unsafe {
+                                    frame
+                                        .stack
+                                        .values
+                                        .get_unchecked(frame.stack.offset)
+                                        .is_zero()
+                                };
+                                if cond_zero {
+                                    frame.gas_remaining -= 13;
+                                    frame.stack.offset += 1;
+                                    frame.pc = pc + 2;
+                                    continue;
+                                } else if frame.bytecode.is_valid_jumpdest(imm) {
+                                    frame.gas_remaining -= 13;
+                                    frame.stack.offset += 1;
+                                    frame.pc = imm;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if frame.gas_remaining >= 3 && frame.stack.offset > 0 {
+                            frame.gas_remaining -= 3;
+                            frame.pc = pc + 1;
+                            let _ = frame.stack.push_u64(imm as u64);
+                            continue;
+                        }
+                    }
+                    // PUSH2 (0x61) + superinstructions: PUSH2+JUMP, PUSH2+JUMPI
+                    0x61 => {
+                        let buf = frame.bytecode.dispatch_buf();
+                        let pc = frame.pc;
+                        #[expect(unsafe_code, reason = "padded bytecode has BYTECODE_PADDING > 32")]
+                        let (imm, next_op) = unsafe {
+                            let hi = *buf.get_unchecked(pc) as usize;
+                            let lo = *buf.get_unchecked(pc + 1) as usize;
+                            ((hi << 8) | lo, *buf.get_unchecked(pc + 2))
+                        };
+                        match next_op {
+                            // PUSH2 + JUMP
+                            0x56 if !debug_enabled
+                                && frame.gas_remaining >= 11
+                                && frame.stack.offset > 0
+                                && frame.bytecode.is_valid_jumpdest(imm) =>
+                            {
+                                frame.gas_remaining -= 11;
+                                frame.pc = imm;
+                                continue;
+                            }
+                            // PUSH2 + JUMPI
+                            0x57 if !debug_enabled
+                                && frame.gas_remaining >= 13
+                                && frame.stack.offset > 0
+                                && frame.stack.offset < STACK_LIMIT =>
+                            {
+                                #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                                let cond_zero = unsafe {
+                                    frame
+                                        .stack
+                                        .values
+                                        .get_unchecked(frame.stack.offset)
+                                        .is_zero()
+                                };
+                                if cond_zero {
+                                    frame.gas_remaining -= 13;
+                                    frame.stack.offset += 1;
+                                    frame.pc = pc + 3;
+                                    continue;
+                                } else if frame.bytecode.is_valid_jumpdest(imm) {
+                                    frame.gas_remaining -= 13;
+                                    frame.stack.offset += 1;
+                                    frame.pc = imm;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if frame.gas_remaining >= 3 && frame.stack.offset > 0 {
+                            frame.gas_remaining -= 3;
+                            frame.pc = pc + 2;
+                            let _ = frame.stack.push_u64(imm as u64);
+                            continue;
+                        }
+                    }
+                    // PUSH3 (0x62)
+                    0x62 if frame.gas_remaining >= 3 && frame.stack.offset > 0 => {
+                        let buf = frame.bytecode.dispatch_buf();
+                        let pc = frame.pc;
+                        #[expect(unsafe_code, reason = "padded bytecode has BYTECODE_PADDING > 32")]
+                        let val = unsafe {
+                            ((*buf.get_unchecked(pc) as u64) << 16)
+                                | ((*buf.get_unchecked(pc + 1) as u64) << 8)
+                                | (*buf.get_unchecked(pc + 2) as u64)
+                        };
+                        frame.gas_remaining -= 3;
+                        frame.pc = pc + 3;
+                        let _ = frame.stack.push_u64(val);
+                        continue;
+                    }
+                    // PUSH4 (0x63) — function selectors
+                    0x63 if frame.gas_remaining >= 3 && frame.stack.offset > 0 => {
+                        let buf = frame.bytecode.dispatch_buf();
+                        let pc = frame.pc;
+                        #[expect(unsafe_code, reason = "padded bytecode has BYTECODE_PADDING > 32")]
+                        let val = unsafe {
+                            u32::from_be_bytes([
+                                *buf.get_unchecked(pc),
+                                *buf.get_unchecked(pc + 1),
+                                *buf.get_unchecked(pc + 2),
+                                *buf.get_unchecked(pc + 3),
+                            ]) as u64
+                        };
+                        frame.gas_remaining -= 3;
+                        frame.pc = pc + 4;
+                        let _ = frame.stack.push_u64(val);
+                        continue;
+                    }
+                    // DUP1..DUP16 (0x80..=0x8F)
+                    0x80..=0x8F if frame.gas_remaining >= 3 => {
+                        let depth = (opcode - 0x80) as usize;
+                        if frame.stack.offset > 0 && frame.stack.offset + depth < STACK_LIMIT {
+                            frame.gas_remaining -= 3;
+                            let _ = frame.stack.dup_dyn(depth);
+                            continue;
+                        }
+                    }
+                    // SWAP1..SWAP16 (0x90..=0x9F), with SWAP1 + POP fusion
+                    0x90..=0x9F if frame.gas_remaining >= 3 => {
+                        if opcode == 0x90 {
+                            let buf = frame.bytecode.dispatch_buf();
+                            let pc = frame.pc;
+                            #[expect(
+                                unsafe_code,
+                                reason = "padded bytecode has BYTECODE_PADDING > 32"
+                            )]
+                            let next_op = unsafe { *buf.get_unchecked(pc) };
+                            if next_op == 0x50
+                                && frame.gas_remaining >= 5
+                                && frame.stack.offset + 1 < STACK_LIMIT
+                            {
+                                frame.gas_remaining -= 5;
+                                frame.pc = pc + 1;
+                                let off = frame.stack.offset;
+                                #[expect(unsafe_code, reason = "off + 1 < STACK_LIMIT checked")]
+                                unsafe {
+                                    let top = *frame.stack.values.get_unchecked(off);
+                                    *frame.stack.values.get_unchecked_mut(off + 1) = top;
+                                }
+                                frame.stack.offset = off + 1;
+                                continue;
+                            }
+                        }
+                        let depth = (opcode - 0x8F) as usize;
+                        if frame.stack.offset + depth < STACK_LIMIT {
+                            frame.gas_remaining -= 3;
+                            let _ = frame.stack.swap_dyn(depth);
+                            continue;
+                        }
+                    }
+                    // ISZERO (0x15) + superinstruction ISZERO + PUSH1/2 + JUMPI
+                    0x15 if frame.gas_remaining >= 3 && frame.stack.offset < STACK_LIMIT => {
+                        if !debug_enabled && frame.gas_remaining >= 16 && frame.stack.offset > 0 {
+                            let buf = frame.bytecode.dispatch_buf();
+                            let pc = frame.pc;
+                            #[expect(
+                                unsafe_code,
+                                reason = "padded bytecode has BYTECODE_PADDING > 32"
+                            )]
+                            let next_op = unsafe { *buf.get_unchecked(pc) };
+                            if next_op == 0x61 {
+                                #[expect(
+                                    unsafe_code,
+                                    reason = "padded bytecode has BYTECODE_PADDING > 32"
+                                )]
+                                let (imm, third_op) = unsafe {
+                                    let hi = *buf.get_unchecked(pc + 1) as usize;
+                                    let lo = *buf.get_unchecked(pc + 2) as usize;
+                                    ((hi << 8) | lo, *buf.get_unchecked(pc + 3))
+                                };
+                                if third_op == 0x57 {
+                                    #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                                    let cond_zero = unsafe {
+                                        frame
+                                            .stack
+                                            .values
+                                            .get_unchecked(frame.stack.offset)
+                                            .is_zero()
+                                    };
+                                    if !cond_zero {
+                                        // ISZERO produces 0 -> JUMPI not taken
+                                        frame.gas_remaining -= 16;
+                                        frame.stack.offset += 1;
+                                        frame.pc = pc + 4;
+                                        continue;
+                                    } else if frame.bytecode.is_valid_jumpdest(imm) {
+                                        // ISZERO produces 1 -> JUMPI taken
+                                        frame.gas_remaining -= 16;
+                                        frame.stack.offset += 1;
+                                        frame.pc = imm;
+                                        continue;
+                                    }
+                                }
+                            } else if next_op == 0x60 {
+                                #[expect(
+                                    unsafe_code,
+                                    reason = "padded bytecode has BYTECODE_PADDING > 32"
+                                )]
+                                let (imm, third_op) = unsafe {
+                                    (
+                                        *buf.get_unchecked(pc + 1) as usize,
+                                        *buf.get_unchecked(pc + 2),
+                                    )
+                                };
+                                if third_op == 0x57 {
+                                    #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                                    let cond_zero = unsafe {
+                                        frame
+                                            .stack
+                                            .values
+                                            .get_unchecked(frame.stack.offset)
+                                            .is_zero()
+                                    };
+                                    if !cond_zero {
+                                        frame.gas_remaining -= 16;
+                                        frame.stack.offset += 1;
+                                        frame.pc = pc + 3;
+                                        continue;
+                                    } else if frame.bytecode.is_valid_jumpdest(imm) {
+                                        frame.gas_remaining -= 16;
+                                        frame.stack.offset += 1;
+                                        frame.pc = imm;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        frame.gas_remaining -= 3;
+                        #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                        unsafe {
+                            let top = frame.stack.values.get_unchecked_mut(frame.stack.offset);
+                            store_u64(top, u64::from(top.is_zero()));
+                        }
+                        continue;
+                    }
+                    // ADD (0x01)
+                    0x01 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            *rhs = lhs.overflowing_add(*rhs).0;
+                            continue;
+                        }
+                    }
+                    // SUB (0x03)
+                    0x03 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            *rhs = lhs.overflowing_sub(*rhs).0;
+                            continue;
+                        }
+                    }
+                    // LT (0x10)
+                    0x10 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            store_u64(rhs, u64::from(lhs < *rhs));
+                            continue;
+                        }
+                    }
+                    // GT (0x11)
+                    0x11 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            store_u64(rhs, u64::from(lhs > *rhs));
+                            continue;
+                        }
+                    }
+                    // EQ (0x14)
+                    0x14 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            store_u64(rhs, u64::from(lhs == *rhs));
+                            continue;
+                        }
+                    }
+                    // AND (0x16)
+                    0x16 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            *rhs = lhs & *rhs;
+                            continue;
+                        }
+                    }
+                    // OR (0x17)
+                    0x17 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            *rhs = lhs | *rhs;
+                            continue;
+                        }
+                    }
+                    // XOR (0x18)
+                    0x18 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            *rhs = lhs ^ *rhs;
+                            continue;
+                        }
+                    }
+                    // NOT (0x19)
+                    0x19 if frame.gas_remaining >= 3 && frame.stack.offset < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                        unsafe {
+                            let top = frame.stack.values.get_unchecked_mut(frame.stack.offset);
+                            top.0[0] = !top.0[0];
+                            top.0[1] = !top.0[1];
+                            top.0[2] = !top.0[2];
+                            top.0[3] = !top.0[3];
+                        }
+                        continue;
+                    }
+                    // MLOAD (0x51) in-bounds fast path
+                    0x51 if frame.gas_remaining >= 3 && frame.stack.offset < STACK_LIMIT => {
+                        #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                        let top =
+                            unsafe { frame.stack.values.get_unchecked_mut(frame.stack.offset) };
+                        if top.0[1] == 0 && top.0[2] == 0 && top.0[3] == 0 {
+                            let offset = top.0[0] as usize;
+                            if offset
+                                .checked_add(32)
+                                .is_some_and(|end| end <= frame.memory.len())
+                            {
+                                frame.gas_remaining -= 3;
+                                *top = frame.memory.load_word_in_bounds(offset);
+                                continue;
+                            }
+                        }
+                    }
+                    // MSTORE (0x52) in-bounds fast path
+                    0x52 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        let off = frame.stack.offset;
+                        #[expect(unsafe_code, reason = "off + 1 < STACK_LIMIT checked")]
+                        let offset_u256 = unsafe { *frame.stack.values.get_unchecked(off) };
+                        if offset_u256.0[1] == 0 && offset_u256.0[2] == 0 && offset_u256.0[3] == 0 {
+                            let offset = offset_u256.0[0] as usize;
+                            if offset
+                                .checked_add(32)
+                                .is_some_and(|end| end <= frame.memory.len())
+                            {
+                                frame.gas_remaining -= 3;
+                                #[expect(unsafe_code, reason = "off + 1 < STACK_LIMIT checked")]
+                                let value = unsafe { *frame.stack.values.get_unchecked(off + 1) };
+                                frame.stack.offset = off + 2;
+                                frame.memory.store_word_in_bounds(offset, value);
+                                continue;
+                            }
+                        }
+                    }
+                    // JUMP (0x56) fast path
+                    0x56 if !debug_enabled
+                        && frame.gas_remaining >= 8
+                        && frame.stack.offset < STACK_LIMIT =>
+                    {
+                        #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                        let dest_u256 =
+                            unsafe { *frame.stack.values.get_unchecked(frame.stack.offset) };
+                        if dest_u256.0[1] == 0 && dest_u256.0[2] == 0 && dest_u256.0[3] == 0 {
+                            let dest = dest_u256.0[0] as usize;
+                            if frame.bytecode.is_valid_jumpdest(dest) {
+                                frame.gas_remaining -= 8;
+                                frame.stack.offset += 1;
+                                frame.pc = dest;
+                                continue;
+                            }
+                        }
+                    }
+                    // JUMPI (0x57) fast path
+                    0x57 if !debug_enabled
+                        && frame.gas_remaining >= 10
+                        && frame.stack.offset + 1 < STACK_LIMIT =>
+                    {
+                        let off = frame.stack.offset;
+                        #[expect(unsafe_code, reason = "off + 1 < STACK_LIMIT checked")]
+                        let cond_zero =
+                            unsafe { frame.stack.values.get_unchecked(off + 1).is_zero() };
+                        if cond_zero {
+                            frame.gas_remaining -= 10;
+                            frame.stack.offset = off + 2;
+                            continue;
+                        }
+                        #[expect(unsafe_code, reason = "off < STACK_LIMIT checked")]
+                        let dest_u256 = unsafe { *frame.stack.values.get_unchecked(off) };
+                        if dest_u256.0[1] == 0 && dest_u256.0[2] == 0 && dest_u256.0[3] == 0 {
+                            let dest = dest_u256.0[0] as usize;
+                            if frame.bytecode.is_valid_jumpdest(dest) {
+                                frame.gas_remaining -= 10;
+                                frame.stack.offset = off + 2;
+                                frame.pc = dest;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
 
             // EIP-8141 mempool validation-trace observer (single branch on the
             // fast path when inactive). Enforces the banned-opcode set and the

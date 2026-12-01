@@ -521,6 +521,41 @@ impl Memory {
         Ok(())
     }
 
+    /// Stores a 32-byte word at `offset`, assuming `offset + 32 <= self.len()`.
+    #[inline(always)]
+    pub fn store_word_in_bounds(&mut self, offset: usize, word: U256) {
+        debug_assert!(
+            offset
+                .checked_add(WORD_SIZE_IN_BYTES_USIZE)
+                .is_some_and(|end| end <= self.len)
+        );
+        let real_offset = self.current_base.wrapping_add(offset);
+        let bytes = u256_to_big_endian(word);
+        let buf = self.buf_mut();
+        #[expect(unsafe_code, reason = "caller verified offset + 32 <= self.len")]
+        unsafe {
+            buf.get_unchecked_mut(real_offset..real_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE))
+                .copy_from_slice(&bytes);
+        }
+    }
+
+    /// Loads a 32-byte word at `offset`, assuming `offset + 32 <= self.len()`.
+    #[inline(always)]
+    pub fn load_word_in_bounds(&self, offset: usize) -> U256 {
+        debug_assert!(
+            offset
+                .checked_add(WORD_SIZE_IN_BYTES_USIZE)
+                .is_some_and(|end| end <= self.len)
+        );
+        let real_offset = self.current_base.wrapping_add(offset);
+        let buf = self.buf();
+        #[expect(unsafe_code, reason = "caller verified offset + 32 <= self.len")]
+        let slice = unsafe {
+            buf.get_unchecked(real_offset..real_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE))
+        };
+        U256::from_big_endian(slice)
+    }
+
     /// [`store_word`] variant taking the pre-rounded memory size (see
     /// [`resize_prerounded`]) so the word-rounding is computed once by the
     /// caller instead of twice per MSTORE.
