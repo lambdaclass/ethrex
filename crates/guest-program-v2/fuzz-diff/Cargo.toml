@@ -1,0 +1,33 @@
+[package]
+name = "fuzz-diff"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Host only: the differential fuzzer runs the guest's EVM beside three oracles.
+# Nothing in bin/zisk depends on this crate, and its oracle crates are declared for non-zkVM
+# targets only, so no guest build can pull one in.
+[target.'cfg(not(target_os = "zkvm"))'.dependencies]
+crypto = { path = "../crates/crypto", features = ["host"] }
+evm = { path = "../crates/evm" }
+primitives = { path = "../crates/primitives" }
+# Signs the generated transactions and authorizations: the version crypto's host arm pins.
+k256 = "=0.14.0"
+# The precompile inputs' points, signatures and KZG proofs (`precompile_inputs`): the host-only
+# crates crypto's host arm already pins, at the same versions, so the lockfile gains none.
+ark-bn254 = "=0.6.0"
+ark-ec = "=0.6.0"
+ark-ff = "=0.6.0"
+blst = "=0.3.17"
+c-kzg = "=2.1.8"
+p256 = "=0.14.0"
+# Oracle 1: ethrex's LEVM at tag v29.0.0, with the precompile backends an ethrex L1 node builds
+# it with: c-kzg for POINT_EVALUATION and blst for BLS12-381 (ethrex-crypto's workspace entry
+# turns its defaults off; without them both fail every call).
+ethrex-levm = { git = "https://github.com/lambdaclass/ethrex", rev = "c292ba9b260622666bf16db19bb8b5ce6b5a3617", features = ["c-kzg"] }
+ethrex-common = { git = "https://github.com/lambdaclass/ethrex", rev = "c292ba9b260622666bf16db19bb8b5ce6b5a3617" }
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex", rev = "c292ba9b260622666bf16db19bb8b5ce6b5a3617", default-features = false, features = ["blst"] }
+# Oracle 2: revm, the version `REVM_VERSION` in src/lib.rs names. Oracle 3, geth's `evm t8n`, is a subprocess.
+revm = { version = "=43.0.1", default-features = false, features = ["std", "secp256k1", "portable", "c-kzg", "blst"] }
