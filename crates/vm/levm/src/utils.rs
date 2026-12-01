@@ -769,6 +769,9 @@ impl<'a> VM<'a> {
 
     /// Calculates the minimum gas to be consumed in the transaction.
     pub fn get_min_gas_used(&self) -> Result<u64, VMError> {
+        if let Some(cached) = self.cached_min_gas_used {
+            return Ok(cached);
+        }
         let fork = self.env.config.fork;
 
         // If the transaction is a CREATE transaction, the calldata is emptied and the bytecode is assigned.
@@ -1077,6 +1080,7 @@ pub fn account_to_levm_account(account: Account) -> (LevmAccount, Code) {
 
 /// Converts a U256 value into usize, returning an error if the value is over 32 bits
 /// This is generally used for memory offsets and sizes, 32 bits is more than enough for this purpose.
+#[inline(always)]
 #[expect(clippy::as_conversions)]
 pub fn u256_to_usize(val: U256) -> Result<usize, VMError> {
     // OR the three high limbs into one branch instead of a 4-way `||` chain,
@@ -1090,6 +1094,7 @@ pub fn u256_to_usize(val: U256) -> Result<usize, VMError> {
 
 /// Converts U256 size and offset to usize.
 /// If the size is zero, the offset will be zero regardless of its original value as it is not relevant
+#[inline(always)]
 pub fn size_offset_to_usize(size: U256, offset: U256) -> Result<(usize, usize), VMError> {
     if size.is_zero() {
         // Offset is irrelevant

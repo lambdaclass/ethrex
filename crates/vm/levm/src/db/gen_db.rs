@@ -405,16 +405,21 @@ impl GeneralizedDatabase {
     /// Loads account
     /// If it's the first time it's loaded store it in `initial_accounts_state` and also cache it in `current_accounts_state` for making changes to it
     fn load_account(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
-        if !self.reads_paused
+        let should_record = !self.reads_paused
             && self
                 .tx_reads
                 .as_ref()
-                .is_some_and(|reads| !reads.accounts.contains_key(&address))
-        {
-            let snapshot = AccountSnapshot::of(self.load_account_unrecorded(address)?);
+                .is_some_and(|reads| !reads.accounts.contains_key(&address));
+        if should_record {
+            let account = self.load_account_unrecorded(address)?;
+            let snapshot = AccountSnapshot::of(account);
             if let Some(reads) = self.tx_reads.as_mut() {
                 reads.accounts.insert(address, snapshot);
             }
+            return self
+                .current_accounts_state
+                .get_mut(&address)
+                .ok_or(InternalError::AccountNotFound);
         }
         self.load_account_unrecorded(address)
     }
@@ -794,16 +799,22 @@ impl GeneralizedDatabase {
 
             let code = if initial_state_account.info.code_hash != new_state_account.info.code_hash {
                 acc_info_updated = true;
-                // code should be in `codes`
-                Some(
-                    self.codes
-                        .get(&new_state_account.info.code_hash)
-                        .ok_or_else(|| {
-                            VMError::Internal(InternalError::Custom(format!(
-                                "Failed to get code for account {address}"
-                            )))
-                        })?,
-                )
+                if new_state_account.info.code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
+                {
+                    Some(Code::default())
+                } else {
+                    // code should be in `codes`
+                    Some(
+                        self.codes
+                            .get(&new_state_account.info.code_hash)
+                            .cloned()
+                            .ok_or_else(|| {
+                                VMError::Internal(InternalError::Custom(format!(
+                                    "Failed to get code for account {address}"
+                                )))
+                            })?,
+                    )
+                }
             } else {
                 None
             };
@@ -861,7 +872,7 @@ impl GeneralizedDatabase {
                 address: *address,
                 removed,
                 info,
-                code: code.cloned(),
+                code,
                 added_storage,
                 removed_storage,
             };
@@ -907,17 +918,22 @@ impl GeneralizedDatabase {
 
             let code = if initial_state_account.info.code_hash != new_state_account.info.code_hash {
                 acc_info_updated = true;
-                // code should be in `codes`
-                Some(
-                    self.codes
-                        .get(&new_state_account.info.code_hash)
-                        .cloned()
-                        .ok_or_else(|| {
-                            VMError::Internal(InternalError::Custom(format!(
-                                "Failed to get code for account {address}"
-                            )))
-                        })?,
-                )
+                if new_state_account.info.code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
+                {
+                    Some(Code::default())
+                } else {
+                    // code should be in `codes`
+                    Some(
+                        self.codes
+                            .get(&new_state_account.info.code_hash)
+                            .cloned()
+                            .ok_or_else(|| {
+                                VMError::Internal(InternalError::Custom(format!(
+                                    "Failed to get code for account {address}"
+                                )))
+                            })?,
+                    )
+                }
             } else {
                 None
             };
@@ -1066,13 +1082,13 @@ impl<'a> VM<'a> {
 
     */
     pub fn get_account_mut(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
-        // Backup must be taken before mark_modified flips `exists` to true.
-        let account = self.db.get_account(address)?;
+        // Single lookup: load once, take backup before mark_modified flips `exists` to true,
+        // then mark modified and return the same mutable reference.
+        let account = self.db.load_account(address)?;
         self.current_call_frame
             .call_frame_backup
             .backup_account_info(address, account)?;
-
-        let account = self.db.get_account_mut(address)?;
+        account.mark_modified();
         Ok(account)
     }
 
