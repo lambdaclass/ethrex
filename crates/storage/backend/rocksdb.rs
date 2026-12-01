@@ -208,6 +208,9 @@ impl RocksDBBackend {
             cf_opts.set_level_zero_file_num_compaction_trigger(4);
             cf_opts.set_level_zero_slowdown_writes_trigger(20);
             cf_opts.set_level_zero_stop_writes_trigger(36);
+            cf_opts.set_max_bytes_for_level_base(2 * 1024 * 1024 * 1024); // 2GB L1
+            cf_opts.set_max_bytes_for_level_multiplier(10.0);
+            cf_opts.set_level_compaction_dynamic_level_bytes(true);
 
             if compressible_tables.contains(&cf_name.as_str()) {
                 cf_opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
@@ -525,10 +528,21 @@ impl StorageBackend for RocksDBBackend {
         table_name: &'static str,
     ) -> Result<Box<dyn StorageLockedView>, StoreError> {
         let db = Box::leak(Box::new(self.db.clone()));
-        let lock = db.snapshot();
-        let cf = db
-            .cf_handle(table_name)
-            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table_name)))?;
+        let Some(cf) = db.cf_handle(table_name) else {
+            // SAFETY: no handle borrows `db`; reclaim the box before returning the error.
+            unsafe {
+                drop(Box::from_raw(
+                    db as *const Arc<DBWithThreadMode<MultiThreaded>>
+                        as *mut Arc<DBWithThreadMode<MultiThreaded>>,
+                ));
+            }
+            return Err(StoreError::Custom(format!(
+                "Table {} not found",
+                table_name
+            )));
+        };
+        let lock = ManuallyDrop::new(db.snapshot());
+        let cf = ManuallyDrop::new(cf);
 
         Ok(Box::new(RocksDBLocked { db, lock, cf }))
     }
@@ -871,25 +885,28 @@ impl Drop for RocksDBSnapshotReadTx {
 /// Locked snapshot for RocksDB
 /// This is used for batch read operations in snap sync
 pub struct RocksDBLocked {
-    /// Reference to database
+    /// Reference to database (leaked so `lock` and `cf` can borrow it for `'static`; reclaimed in `Drop`).
     db: &'static Arc<DBWithThreadMode<MultiThreaded>>,
-    /// Snapshot/locked transaction
-    lock: SnapshotWithThreadMode<'static, DBWithThreadMode<MultiThreaded>>,
-    /// Column family handle
-    cf: Arc<rocksdb::BoundColumnFamily<'static>>,
+    /// Snapshot/locked transaction; released in `Drop` before `db` is reclaimed.
+    lock: ManuallyDrop<SnapshotWithThreadMode<'static, DBWithThreadMode<MultiThreaded>>>,
+    /// Column family handle; released in `Drop` before `db` is reclaimed.
+    cf: ManuallyDrop<Arc<rocksdb::BoundColumnFamily<'static>>>,
 }
 
 impl StorageLockedView for RocksDBLocked {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.lock
-            .get_cf(&self.cf, key)
+            .get_cf(&*self.cf, key)
             .map_err(|e| StoreError::Custom(format!("Failed to get:{e:?}")))
     }
 }
 
 impl Drop for RocksDBLocked {
     fn drop(&mut self) {
+        // SAFETY: `lock` and `cf` borrow `db`, so they must be dropped before `db` is reclaimed.
         unsafe {
+            ManuallyDrop::drop(&mut self.lock);
+            ManuallyDrop::drop(&mut self.cf);
             drop(Box::from_raw(
                 self.db as *const Arc<DBWithThreadMode<MultiThreaded>>
                     as *mut Arc<DBWithThreadMode<MultiThreaded>>,
