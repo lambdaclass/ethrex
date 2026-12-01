@@ -698,6 +698,10 @@ pub fn apply_prefix(prefix: Option<H256>, path: Nibbles) -> Nibbles {
 }
 
 impl TrieDB for TrieWrapper {
+    fn supports_flatkeyvalue(&self) -> bool {
+        self.db.supports_flatkeyvalue()
+    }
+
     fn flatkeyvalue_computed(&self, key: Nibbles) -> bool {
         // While a deep-reorg overlay serves this root, flat-KV leaf reads must not
         // trust disk: journal entries written while the FKV generator was running
@@ -1358,6 +1362,9 @@ mod overlay_tests {
     fn flatkeyvalue_computed_is_disabled_while_overlay_serves() {
         struct AlwaysComputedDb;
         impl TrieDB for AlwaysComputedDb {
+            fn supports_flatkeyvalue(&self) -> bool {
+                true
+            }
             fn flatkeyvalue_computed(&self, _key: Nibbles) -> bool {
                 true
             }

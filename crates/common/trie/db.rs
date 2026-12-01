@@ -59,6 +59,15 @@ pub trait TrieDB: Send + Sync {
     fn flatkeyvalue_computed(&self, _key: Nibbles) -> bool {
         false
     }
+
+    /// Returns `true` if this DB implementation can ever return `true` from
+    /// [`flatkeyvalue_computed`](Self::flatkeyvalue_computed). In-memory / witness
+    /// DBs return `false`, allowing `Trie::get`/`insert` to skip `dirty` tracking
+    /// and avoid heap-allocating `Nibbles` on every lookup.
+    #[inline]
+    fn supports_flatkeyvalue(&self) -> bool {
+        false
+    }
 }
 
 // TODO: we should replace this with BackendTrieDB
