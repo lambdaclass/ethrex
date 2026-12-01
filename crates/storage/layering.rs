@@ -175,7 +175,12 @@ pub struct TrieLayerCache {
     ///
     /// Used to avoid looking up all layers when the given path doesn't exist in any
     /// layer, thus going directly to the database.
-    bloom: AtomicBloomFilter<SeededState>,
+    ///
+    /// Wrapped in `Arc` so cloning `TrieLayerCache` on RCU updates does not deep-copy the
+    /// multi-MB bitset. `put_batch` only sets bits monotonically via `AtomicBloomFilter::insert`
+    /// (preserving the no-false-negatives invariant for concurrent readers on older snapshots),
+    /// while `rebuild_bloom` swaps in a fresh `Arc`.
+    bloom: Arc<AtomicBloomFilter<SeededState>>,
     /// Keys the bloom filter still holds from layers removed since it was last rebuilt. They
     /// only cost false positives, so the filter is rebuilt once they are a large enough share.
     stale_keys: usize,
@@ -219,7 +224,7 @@ impl TrieLayerCache {
         safe_commit_root: Arc<RwLock<H256>>,
     ) -> Self {
         Self {
-            bloom: Self::create_filter(BLOOM_SIZE),
+            bloom: Arc::new(Self::create_filter(BLOOM_SIZE)),
             stale_keys: 0,
             last_id: 0,
             layers: Default::default(),
@@ -522,7 +527,7 @@ impl TrieLayerCache {
             }
         });
 
-        self.bloom = filter;
+        self.bloom = Arc::new(filter);
         self.stale_keys = 0;
     }
 

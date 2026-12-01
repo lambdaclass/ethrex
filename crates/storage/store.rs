@@ -5794,7 +5794,7 @@ fn commit_to_disk(
                 None
             } else {
                 result = write_tx.put(table, key, value);
-                Some(value.clone())
+                track_overlay.then(|| value.clone())
             };
             if result.is_err() {
                 break 'layers;
