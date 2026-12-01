@@ -153,6 +153,62 @@ impl Stack {
         Ok(())
     }
 
+    #[inline(always)]
+    pub fn push_u64(&mut self, value: u64) -> Result<(), ExceptionalHalt> {
+        let next_offset = self
+            .offset
+            .checked_sub(1)
+            .ok_or(ExceptionalHalt::StackOverflow)?;
+
+        #[expect(unsafe_code, reason = "next_offset == self.offset - 1 >= 0")]
+        unsafe {
+            crate::opcode_handlers::bitwise_comparison::store_u64(
+                self.values.get_unchecked_mut(next_offset),
+                value,
+            );
+        }
+        self.offset = next_offset;
+
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn dup_dyn(&mut self, depth: usize) -> Result<(), ExceptionalHalt> {
+        let index = self.offset.wrapping_add(depth);
+        if index >= self.values.len() {
+            return Err(ExceptionalHalt::StackUnderflow);
+        }
+        let next_offset = self
+            .offset
+            .checked_sub(1)
+            .ok_or(ExceptionalHalt::StackOverflow)?;
+
+        #[expect(unsafe_code, reason = "index < STACK_LIMIT, next_offset < STACK_LIMIT")]
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.values.get_unchecked(index).0.as_ptr(),
+                self.values.get_unchecked_mut(next_offset).0.as_mut_ptr(),
+                U64_PER_U256,
+            );
+        }
+        self.offset = next_offset;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn swap_dyn(&mut self, depth: usize) -> Result<(), ExceptionalHalt> {
+        let index = self.offset.wrapping_add(depth);
+        if index >= self.values.len() {
+            return Err(ExceptionalHalt::StackUnderflow);
+        }
+        #[expect(unsafe_code, reason = "self.offset < index < STACK_LIMIT")]
+        unsafe {
+            assert_unchecked(self.offset < STACK_LIMIT);
+        }
+        self.values.swap(self.offset, index);
+        Ok(())
+    }
+
     #[inline]
     pub fn push_zero(&mut self) -> Result<(), ExceptionalHalt> {
         // Since the stack grows downwards, when an offset underflow is detected the stack is

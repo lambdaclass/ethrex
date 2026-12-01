@@ -524,33 +524,41 @@ impl Memory {
         Ok(())
     }
 
-    /// Fast in-bounds 32-byte word load when the caller already verified `offset + 32 <= self.len`.
+    /// Stores a 32-byte word at `offset`, assuming `offset + 32 <= self.len()`.
+    #[inline(always)]
+    pub fn store_word_in_bounds(&mut self, offset: usize, word: U256) {
+        debug_assert!(
+            offset
+                .checked_add(WORD_SIZE_IN_BYTES_USIZE)
+                .is_some_and(|end| end <= self.len)
+        );
+        let real_offset = self.current_base.wrapping_add(offset);
+        let bytes = u256_to_big_endian(word);
+        let buf = self.buf_mut();
+        #[expect(unsafe_code, reason = "caller verified offset + 32 <= self.len")]
+        unsafe {
+            buf.get_unchecked_mut(real_offset..real_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE))
+                .copy_from_slice(&bytes);
+        }
+    }
+
+    /// Loads a 32-byte word at `offset`, assuming `offset + 32 <= self.len()`.
     #[inline(always)]
     pub fn load_word_in_bounds(&self, offset: usize) -> U256 {
-        let true_offset = self.current_base.wrapping_add(offset);
+        debug_assert!(
+            offset
+                .checked_add(WORD_SIZE_IN_BYTES_USIZE)
+                .is_some_and(|end| end <= self.len)
+        );
+        let real_offset = self.current_base.wrapping_add(offset);
         let buf = self.buf();
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "caller verified offset + 32 <= self.len")]
         let value: [u8; WORD_SIZE_IN_BYTES_USIZE] = unsafe {
-            *buf.get_unchecked(true_offset..(true_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE)))
+            *buf.get_unchecked(real_offset..real_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE))
                 .as_ptr()
                 .cast::<[u8; WORD_SIZE_IN_BYTES_USIZE]>()
         };
         u256_from_big_endian_const(value)
-    }
-
-    /// Fast in-bounds 32-byte word store when the caller already verified `offset + 32 <= self.len`.
-    #[inline(always)]
-    pub fn store_word_in_bounds(&mut self, offset: usize, word: U256) {
-        let true_offset = self.current_base.wrapping_add(offset);
-        let bytes = u256_to_big_endian(word);
-        let buf = self.buf_mut();
-        #[allow(unsafe_code)]
-        unsafe {
-            buf.get_unchecked_mut(
-                true_offset..(true_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE)),
-            )
-            .copy_from_slice(&bytes);
-        }
     }
 
     /// [`store_word`] variant taking the pre-rounded memory size (see
