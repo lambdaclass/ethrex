@@ -60,7 +60,7 @@ use ethrex_levm::db::gen_db::{
     LazyBalCursor, code_from_bal, post_value_at_or_before, seed_one_address_info_from_bal,
 };
 #[cfg(feature = "rayon")]
-use ethrex_levm::db::{Database, gen_db::CacheDB};
+use ethrex_levm::db::{CachingDatabase, Database, gen_db::CacheDB};
 use ethrex_levm::errors::{InternalError, TxValidationError};
 use ethrex_levm::memory::Memory;
 #[cfg(feature = "perf_opcode_timings")]
@@ -1293,114 +1293,319 @@ impl LEVM {
                     EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
                 })?;
 
-        for (tx_idx, (tx, tx_sender)) in transactions_with_sender.into_iter().enumerate() {
-            // Pre-tx gas limit guard:
-            // Pre-Amsterdam: reject tx if cumulative post-refund gas + tx.gas > block limit.
-            // Amsterdam+: skip — EIP-8037's 2D gas model means cumulative gas (regular +
-            // state) can legally exceed the block gas limit as long as
-            // max(sum_regular, sum_state) stays within it. Block-level overflow is
-            // detected post-execution.
-            if !is_amsterdam {
-                check_gas_limit(cumulative_gas_used, tx.gas_limit(), block.header.gas_limit)?;
+        #[cfg(feature = "rayon")]
+        let use_concurrent_speculation = !is_amsterdam
+            && !is_lstar
+            && matches!(vm_type, VMType::L1)
+            && stateless_validator.is_none()
+            && !db.store.records_accesses()
+            && n_txs >= 8
+            && transactions_with_sender.first().is_some_and(|&(_, first)| {
+                transactions_with_sender[1..]
+                    .iter()
+                    .any(|&(_, s)| s != first)
+            });
+
+        #[cfg_attr(not(feature = "rayon"), allow(unused_mut))]
+        let mut ran_concurrent = false;
+        #[cfg(feature = "rayon")]
+        if use_concurrent_speculation {
+            ran_concurrent = true;
+            // Temporarily wrap non-caching backing stores in a shared `CachingDatabase` so
+            // speculative workers and `WarmedTx::holds` share decoded accounts/slots/codes and
+            // precompile results without re-reading the underlying store.
+            let original_store = if db.store.precompile_cache().is_none() {
+                let orig = db.store.clone();
+                db.store = Arc::new(CachingDatabase::new(orig.clone(), true));
+                Some(orig)
+            } else {
+                None
+            };
+            let shared_store = db.store.clone();
+            let shared_base = Arc::new(db.current_accounts_state.clone());
+            let warmed = WarmedTxs::new(n_txs);
+            let cancelled = AtomicBool::new(false);
+
+            // Group transactions 1..n_txs by sender (main thread begins tx 0 immediately).
+            let tail_units = group_by_sender(&transactions_with_sender[1..]);
+            // Fix positions to 1-based block indices and order by first position.
+            let mut units: Vec<WarmUnit<'_>> = tail_units
+                .into_iter()
+                .map(|mut u| {
+                    for p in &mut u.positions {
+                        *p += 1;
+                    }
+                    u
+                })
+                .collect();
+            units.sort_by_key(WarmUnit::first_position);
+            let next_unit = AtomicUsize::new(0);
+
+            let exec_res: Result<(), EvmError> = std::thread::scope(|scope| {
+                let warmed_ref = &warmed;
+                let cancelled_ref = &cancelled;
+                let header_ref = &block.header;
+                let units_ref = &units;
+                let next_unit_ref = &next_unit;
+                let worker_handle = scope.spawn(move || {
+                    let workers = rayon::current_num_threads().clamp(1, units_ref.len());
+                    rayon::scope(|rs| {
+                        for _ in 0..workers {
+                            let store = shared_store.clone();
+                            let base = shared_base.clone();
+                            rs.spawn(move |_| {
+                                let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+                                let mut memory_pool = Vec::with_capacity(1);
+                                let mut initcode_pool = Vec::new();
+                                loop {
+                                    if cancelled_ref.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    let idx = next_unit_ref.fetch_add(1, Ordering::Relaxed);
+                                    let Some(unit) = units_ref.get(idx) else {
+                                        return;
+                                    };
+                                    if warmed_ref.passed(unit) {
+                                        continue;
+                                    }
+                                    let mut local_db = GeneralizedDatabase::new_with_shared_base(
+                                        store.clone(),
+                                        base.clone(),
+                                    );
+                                    for (tx, &position) in unit.txs.iter().zip(&unit.positions) {
+                                        if cancelled_ref.load(Ordering::Relaxed)
+                                            || warmed_ref.executed.load(Ordering::Relaxed)
+                                                > position
+                                        {
+                                            break;
+                                        }
+                                        if matches!(tx, Transaction::FrameTransaction(_)) {
+                                            break;
+                                        }
+                                        let Ok(coinbase_before) =
+                                            coinbase_balance(&mut local_db, header_ref.coinbase)
+                                        else {
+                                            break;
+                                        };
+                                        local_db.tx_reads = Some(TxReads::default());
+                                        let outcome = Self::run_tx_in_block(
+                                            tx,
+                                            unit.sender,
+                                            header_ref,
+                                            &mut local_db,
+                                            vm_type,
+                                            base_blob_fee_per_gas,
+                                            &mut stack_pool,
+                                            &mut memory_pool,
+                                            &mut initcode_pool,
+                                            false,
+                                            false,
+                                            crypto,
+                                            evm_config,
+                                            chain_id,
+                                            None,
+                                        );
+                                        match outcome {
+                                            Ok(Ok(report)) => {
+                                                if let Some(w) = WarmedTx::capture(
+                                                    &mut local_db,
+                                                    report,
+                                                    header_ref.coinbase,
+                                                    coinbase_before,
+                                                ) {
+                                                    warmed_ref.put(position, w);
+                                                }
+                                                local_db.tx_reads = None;
+                                            }
+                                            _ => {
+                                                local_db.tx_reads = None;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+
+                let loop_res: Result<(), EvmError> = (|| {
+                    for (tx_idx, &(tx, tx_sender)) in transactions_with_sender.iter().enumerate() {
+                        check_gas_limit(
+                            cumulative_gas_used,
+                            tx.gas_limit(),
+                            block.header.gas_limit,
+                        )?;
+
+                        let warmed_tx = if matches!(tx, Transaction::FrameTransaction(_)) {
+                            None
+                        } else {
+                            warmed.take(tx_idx)
+                        };
+                        let report = match warmed_tx {
+                            Some(warmed_tx) if warmed_tx.holds(db, tx, tx_sender)? => {
+                                warmed_tx.apply(db, block.header.coinbase)?
+                            }
+                            _ => Self::execute_tx_in_block(
+                                tx,
+                                tx_sender,
+                                &block.header,
+                                db,
+                                vm_type,
+                                base_blob_fee_per_gas,
+                                &mut shared_stack_pool,
+                                &mut shared_memory_pool,
+                                &mut shared_initcode_pool,
+                                false,
+                                false,
+                                crypto,
+                                evm_config,
+                                chain_id,
+                                stateless_validator,
+                            )?,
+                        };
+                        warmed.executed.store(tx_idx + 1, Ordering::Relaxed);
+
+                        tx_gas_breakdowns.push(TxGasBreakdown::from_report(
+                            tx_idx,
+                            tx.hash(crypto),
+                            &report,
+                        ));
+                        cumulative_gas_used += report.gas_spent;
+                        block_gas_used = block_gas_used.saturating_add(report.gas_used);
+                        let mut receipt = Receipt::new(
+                            tx.tx_type(),
+                            matches!(report.result, TxResult::Success),
+                            cumulative_gas_used,
+                            report.logs,
+                        );
+                        if matches!(tx, Transaction::FrameTransaction(_)) {
+                            receipt.payer = report.payer_address;
+                            receipt.frame_receipts = frame_receipts_from(report.frame_results);
+                        }
+                        receipts.push(receipt);
+                    }
+                    Ok(())
+                })();
+                cancelled.store(true, Ordering::Relaxed);
+                let _ = worker_handle.join();
+                loop_res
+            });
+            if let Some(orig) = original_store {
+                db.store = orig;
             }
-
-            // EIP-8037 (Amsterdam+, PR #2703): per-tx 2D inclusion check.
-            if is_amsterdam {
-                check_2d_gas_allowance(
-                    tx,
-                    block_regular_gas_used,
-                    block_state_gas_used,
-                    block.header.gas_limit,
-                )?;
-            }
-
-            // Set BAL index for this transaction (1-indexed per EIP-7928)
-            if is_amsterdam {
-                let bal_index = u32::try_from(tx_idx + 1).unwrap_or(u32::MAX);
-                db.set_bal_index(bal_index);
-
-                // Record tx sender for BAL. The recipient is recorded when the prepare
-                // region loads it (default_hook), per the EIP-7928 v7.1.0 update: an
-                // EIP-7702 auth halt before the recipient load must exclude it.
-                if let Some(recorder) = db.bal_recorder_mut() {
-                    recorder.record_touched_address(tx_sender);
+            exec_res?;
+        }
+        if !ran_concurrent {
+            for (tx_idx, (tx, tx_sender)) in transactions_with_sender.into_iter().enumerate() {
+                // Pre-tx gas limit guard:
+                // Pre-Amsterdam: reject tx if cumulative post-refund gas + tx.gas > block limit.
+                // Amsterdam+: skip — EIP-8037's 2D gas model means cumulative gas (regular +
+                // state) can legally exceed the block gas limit as long as
+                // max(sum_regular, sum_state) stays within it. Block-level overflow is
+                // detected post-execution.
+                if !is_amsterdam {
+                    check_gas_limit(cumulative_gas_used, tx.gas_limit(), block.header.gas_limit)?;
                 }
-            }
 
-            let report = Self::execute_tx_in_block(
-                tx,
-                tx_sender,
-                &block.header,
-                db,
-                vm_type,
-                base_blob_fee_per_gas,
-                &mut shared_stack_pool,
-                &mut shared_memory_pool,
-                &mut shared_initcode_pool,
-                false,
-                false,
-                crypto,
-                evm_config,
-                chain_id,
-                stateless_validator,
-            )?;
+                // EIP-8037 (Amsterdam+, PR #2703): per-tx 2D inclusion check.
+                if is_amsterdam {
+                    check_2d_gas_allowance(
+                        tx,
+                        block_regular_gas_used,
+                        block_state_gas_used,
+                        block.header.gas_limit,
+                    )?;
+                }
 
-            tx_gas_breakdowns.push(TxGasBreakdown::from_report(
-                tx_idx,
-                tx.hash(crypto),
-                &report,
-            ));
+                // Set BAL index for this transaction (1-indexed per EIP-7928)
+                if is_amsterdam {
+                    let bal_index = u32::try_from(tx_idx + 1).unwrap_or(u32::MAX);
+                    db.set_bal_index(bal_index);
 
-            // EIP-7778: gas_spent (POST-REFUND) for receipt cumulative_gas_used
-            cumulative_gas_used += report.gas_spent;
+                    // Record tx sender for BAL. The recipient is recorded when the prepare
+                    // region loads it (default_hook), per the EIP-7928 v7.1.0 update: an
+                    // EIP-7702 auth halt before the recipient load must exclude it.
+                    if let Some(recorder) = db.bal_recorder_mut() {
+                        recorder.record_touched_address(tx_sender);
+                    }
+                }
 
-            // EIP-8037 (Amsterdam+): block_gas_used = max(sum_regular, sum_state)
-            // For pre-Amsterdam, state_gas_used is always 0 so gas_used == regular_gas.
-            let tx_state_gas = report.state_gas_used;
-            let tx_regular_gas = report.gas_used.saturating_sub(tx_state_gas);
-            block_regular_gas_used = block_regular_gas_used.saturating_add(tx_regular_gas);
-            block_state_gas_used = block_state_gas_used.saturating_add(tx_state_gas);
+                let report = Self::execute_tx_in_block(
+                    tx,
+                    tx_sender,
+                    &block.header,
+                    db,
+                    vm_type,
+                    base_blob_fee_per_gas,
+                    &mut shared_stack_pool,
+                    &mut shared_memory_pool,
+                    &mut shared_initcode_pool,
+                    false,
+                    false,
+                    crypto,
+                    evm_config,
+                    chain_id,
+                    stateless_validator,
+                )?;
 
-            if is_amsterdam {
-                // Amsterdam+: block gas = max(regular_sum, state_sum)
-                block_gas_used = block_regular_gas_used.max(block_state_gas_used);
-                ::tracing::debug!(
-                    "EIP-8037 validate tx[{tx_idx}]: regular={tx_regular_gas} state={tx_state_gas} gas_used={} gas_spent={} block_regular={block_regular_gas_used} block_state={block_state_gas_used} block_max={block_gas_used}",
-                    report.gas_used,
-                    report.gas_spent,
+                tx_gas_breakdowns.push(TxGasBreakdown::from_report(
+                    tx_idx,
+                    tx.hash(crypto),
+                    &report,
+                ));
+
+                // EIP-7778: gas_spent (POST-REFUND) for receipt cumulative_gas_used
+                cumulative_gas_used += report.gas_spent;
+
+                // EIP-8037 (Amsterdam+): block_gas_used = max(sum_regular, sum_state)
+                // For pre-Amsterdam, state_gas_used is always 0 so gas_used == regular_gas.
+                let tx_state_gas = report.state_gas_used;
+                let tx_regular_gas = report.gas_used.saturating_sub(tx_state_gas);
+                block_regular_gas_used = block_regular_gas_used.saturating_add(tx_regular_gas);
+                block_state_gas_used = block_state_gas_used.saturating_add(tx_state_gas);
+
+                if is_amsterdam {
+                    // Amsterdam+: block gas = max(regular_sum, state_sum)
+                    block_gas_used = block_regular_gas_used.max(block_state_gas_used);
+                    ::tracing::debug!(
+                        "EIP-8037 validate tx[{tx_idx}]: regular={tx_regular_gas} state={tx_state_gas} gas_used={} gas_spent={} block_regular={block_regular_gas_used} block_state={block_state_gas_used} block_max={block_gas_used}",
+                        report.gas_used,
+                        report.gas_spent,
+                    );
+
+                    // DoS protection: early exit if either regular or state gas exceeds the limit.
+                    // Since block_gas_used = max(regular, state), if either component exceeds
+                    // the limit, we know the block is invalid and can safely reject without
+                    // violating EIP-8037 semantics.
+                    if block_regular_gas_used > block.header.gas_limit
+                        || block_state_gas_used > block.header.gas_limit
+                    {
+                        return Err(EvmError::Transaction(format!(
+                            "Gas allowance exceeded: Block gas used overflow: \
+                         block_gas_used {block_gas_used} > block_gas_limit {}",
+                            block.header.gas_limit
+                        )));
+                    }
+                } else {
+                    block_gas_used = block_gas_used.saturating_add(report.gas_used);
+                }
+
+                let mut receipt = Receipt::new(
+                    tx.tx_type(),
+                    matches!(report.result, TxResult::Success),
+                    cumulative_gas_used,
+                    report.logs,
                 );
 
-                // DoS protection: early exit if either regular or state gas exceeds the limit.
-                // Since block_gas_used = max(regular, state), if either component exceeds
-                // the limit, we know the block is invalid and can safely reject without
-                // violating EIP-8037 semantics.
-                if block_regular_gas_used > block.header.gas_limit
-                    || block_state_gas_used > block.header.gas_limit
-                {
-                    return Err(EvmError::Transaction(format!(
-                        "Gas allowance exceeded: Block gas used overflow: \
-                         block_gas_used {block_gas_used} > block_gas_limit {}",
-                        block.header.gas_limit
-                    )));
+                // For frame transactions, propagate payer and per-frame receipts
+                if matches!(tx, Transaction::FrameTransaction(_)) {
+                    receipt.payer = report.payer_address;
+                    receipt.frame_receipts = frame_receipts_from(report.frame_results);
                 }
-            } else {
-                block_gas_used = block_gas_used.saturating_add(report.gas_used);
+
+                receipts.push(receipt);
             }
-
-            let mut receipt = Receipt::new(
-                tx.tx_type(),
-                matches!(report.result, TxResult::Success),
-                cumulative_gas_used,
-                report.logs,
-            );
-
-            // For frame transactions, propagate payer and per-frame receipts
-            if matches!(tx, Transaction::FrameTransaction(_)) {
-                receipt.payer = report.payer_address;
-                receipt.frame_receipts = frame_receipts_from(report.frame_results);
-            }
-
-            receipts.push(receipt);
         }
 
         // EIP-7778 (Amsterdam+): block-level gas overflow check.
