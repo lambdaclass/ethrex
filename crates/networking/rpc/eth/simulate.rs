@@ -1190,6 +1190,30 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn gas_price_produces_legacy_without_chain_id() {
+        let result = simulate(json!([{
+            "returnFullTransactions": true,
+            "blockStateCalls": [{
+                "calls": [{
+                    "from": RICH,
+                    "to": FRESH_B,
+                    "value": "0x1",
+                    "gasPrice": "0x1",
+                }],
+            }],
+        }, "latest"]))
+        .await
+        .unwrap();
+        assert_eq!(result[0]["calls"][0]["status"], "0x1");
+        let tx = &result[0]["transactions"][0];
+        assert_eq!(tx["type"], "0x0");
+        assert_eq!(tx["v"], "0x0");
+        assert_eq!(tx["r"], "0x0");
+        assert_eq!(tx["s"], "0x0");
+        assert!(tx.get("chainId").is_none());
+    }
+
+    #[tokio::test]
     async fn gas_price_and_access_list_produce_eip2930() {
         let result = simulate(json!([{
             "returnFullTransactions": true,
