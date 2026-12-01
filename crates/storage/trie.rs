@@ -144,6 +144,11 @@ impl TrieDB for BackendTrieDB {
         self.last_computed_flatkeyvalue >= key
     }
 
+    #[inline]
+    fn supports_flatkeyvalue(&self) -> bool {
+        true
+    }
+
     fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
         let prefixed_key = self.make_key(key);
         let table = self.table_for_key(&prefixed_key);
@@ -246,6 +251,11 @@ impl BackendTrieDBLocked {
 impl TrieDB for BackendTrieDBLocked {
     fn flatkeyvalue_computed(&self, key: Nibbles) -> bool {
         self.last_computed_flatkeyvalue >= key
+    }
+
+    #[inline]
+    fn supports_flatkeyvalue(&self) -> bool {
+        true
     }
 
     fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {

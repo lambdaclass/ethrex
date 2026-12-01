@@ -74,35 +74,134 @@ impl RLPEncode for BranchNode {
     }
 }
 
+#[inline]
+fn rlp_bytes_encoded_len(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    if len == 1 && bytes[0] < 0x80 {
+        1
+    } else if len < 56 {
+        1 + len
+    } else {
+        let len_bytes = (usize::BITS as usize / 8) - (len.leading_zeros() as usize / 8);
+        1 + len_bytes + len
+    }
+}
+
+#[inline]
+fn push_rlp_list_header(payload_len: usize, buf: &mut Vec<u8>) {
+    if payload_len < 56 {
+        buf.push(0xc0 + payload_len as u8);
+    } else {
+        let be = payload_len.to_be_bytes();
+        let start = (payload_len.leading_zeros() / 8) as usize;
+        let len_bytes = be.len() - start;
+        buf.push(0xf7 + len_bytes as u8);
+        buf.extend_from_slice(&be[start..]);
+    }
+}
+
+#[inline]
+fn push_rlp_bytes(bytes: &[u8], buf: &mut Vec<u8>) {
+    let len = bytes.len();
+    if len == 1 && bytes[0] < 0x80 {
+        buf.push(bytes[0]);
+    } else if len < 56 {
+        buf.push(0x80 + len as u8);
+        buf.extend_from_slice(bytes);
+    } else {
+        let be = len.to_be_bytes();
+        let start = (len.leading_zeros() / 8) as usize;
+        let len_bytes = be.len() - start;
+        buf.push(0xb7 + len_bytes as u8);
+        buf.extend_from_slice(&be[start..]);
+        buf.extend_from_slice(bytes);
+    }
+}
+
+#[inline]
+fn push_node_hash(hash: &NodeHash, buf: &mut Vec<u8>) {
+    match hash {
+        NodeHash::Hashed(h) => {
+            buf.push(0xa0);
+            buf.extend_from_slice(&h.0);
+        }
+        NodeHash::Inline((_, 0)) => buf.push(RLP_NULL),
+        NodeHash::Inline((encoded, len)) => buf.extend_from_slice(&encoded[..*len as usize]),
+    }
+}
+
 impl BranchNode {
     /// Concrete-typed sibling of `<Self as RLPEncode>::encode`, appending into a
-    /// `Vec<u8>` rather than a `&mut dyn BufMut`.
-    ///
-    /// `RLPEncode::encode` must take a trait object, so hashing a branch paid a
-    /// vtable dispatch for each of its ~41 `put_u8`/`put_slice` calls. Hashing is
-    /// the hot consumer (every `memoize_hashes` walk re-encodes each dirty
-    /// branch), so it gets a monomorphic path; `RLPEncode::encode` is untouched
-    /// for every other caller.
+    /// `Vec<u8>` directly without `&mut dyn BufMut` vtable calls.
+    #[inline]
     pub fn encode_into_vec(&self, buf: &mut Vec<u8>) {
         let hashes: [&NodeHash; 16] =
             array::from_fn(|i| self.choices[i].compute_hash_ref(&NativeCrypto));
 
-        let value_len = <[u8] as RLPEncode>::length(&self.value);
+        let value_len = rlp_bytes_encoded_len(&self.value);
         let payload_len = hashes
             .iter()
             .fold(value_len, |acc, hash| acc + RLPEncode::length(*hash));
 
-        encode_length(payload_len, buf);
+        buf.reserve(payload_len + 3);
+        push_rlp_list_header(payload_len, buf);
         for hash in hashes {
-            match hash {
-                NodeHash::Hashed(hash) => hash.0.encode(&mut *buf),
-                NodeHash::Inline((_, 0)) => buf.push(RLP_NULL),
-                NodeHash::Inline((encoded, len)) => {
-                    buf.extend_from_slice(&encoded[..*len as usize])
-                }
-            }
+            push_node_hash(hash, buf);
         }
-        <[u8] as RLPEncode>::encode(&self.value, buf);
+        push_rlp_bytes(&self.value, buf);
+    }
+}
+
+impl ExtensionNode {
+    /// Zero-allocation monomorphic RLP encoding into `buf`.
+    #[inline]
+    pub fn encode_into_vec(&self, buf: &mut Vec<u8>) {
+        let child_hash = self.child.compute_hash_ref(&NativeCrypto);
+        let child_len = RLPEncode::length(child_hash);
+        let mut stack_compact = [0u8; 34];
+        let heap_compact;
+        let compact: &[u8] = if let Some(s) = self.prefix.encode_compact_into(&mut stack_compact) {
+            s
+        } else {
+            heap_compact = self.prefix.encode_compact();
+            &heap_compact
+        };
+        let payload_len = rlp_bytes_encoded_len(compact) + child_len;
+        buf.reserve(payload_len + 3);
+        push_rlp_list_header(payload_len, buf);
+        push_rlp_bytes(compact, buf);
+        push_node_hash(child_hash, buf);
+    }
+}
+
+impl LeafNode {
+    /// Zero-allocation monomorphic RLP encoding into `buf`.
+    #[inline]
+    pub fn encode_into_vec(&self, buf: &mut Vec<u8>) {
+        let mut stack_compact = [0u8; 34];
+        let heap_compact;
+        let compact: &[u8] = if let Some(s) = self.partial.encode_compact_into(&mut stack_compact) {
+            s
+        } else {
+            heap_compact = self.partial.encode_compact();
+            &heap_compact
+        };
+        let payload_len = rlp_bytes_encoded_len(compact) + rlp_bytes_encoded_len(&self.value);
+        buf.reserve(payload_len + 3);
+        push_rlp_list_header(payload_len, buf);
+        push_rlp_bytes(compact, buf);
+        push_rlp_bytes(&self.value, buf);
+    }
+}
+
+impl Node {
+    #[inline]
+    pub fn encode_into_vec(&self, buf: &mut Vec<u8>) {
+        match self {
+            Node::Branch(n) => n.encode_into_vec(buf),
+            Node::Extension(n) => n.encode_into_vec(buf),
+            Node::Leaf(n) => n.encode_into_vec(buf),
+        }
     }
 }
 
@@ -111,6 +210,12 @@ impl RLPEncode for ExtensionNode {
         let mut encoder = Encoder::new(buf).encode_bytes(&self.prefix.encode_compact());
         encoder = self.child.compute_hash(&NativeCrypto).encode(encoder);
         encoder.finish();
+    }
+
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        self.encode_into_vec(&mut buf);
+        buf
     }
 }
 
@@ -121,6 +226,12 @@ impl RLPEncode for LeafNode {
             .encode_bytes(&self.value)
             .finish()
     }
+
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        self.encode_into_vec(&mut buf);
+        buf
+    }
 }
 
 impl RLPEncode for Node {
@@ -130,6 +241,12 @@ impl RLPEncode for Node {
             Node::Extension(n) => n.encode(buf),
             Node::Leaf(n) => n.encode(buf),
         }
+    }
+
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        self.encode_into_vec(&mut buf);
+        buf
     }
 }
 

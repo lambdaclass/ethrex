@@ -214,15 +214,53 @@ impl NodeRef {
             NodeRef::Hash(hash @ NodeHash::Inline(_)) => {
                 Ok(Some(Arc::new(Node::decode(hash.as_ref())?)))
             }
+            NodeRef::Hash(hash @ NodeHash::Hashed(_)) => db
+                .get(path)?
+                .filter(|rlp| !rlp.is_empty())
+                .and_then(|rlp| match Node::decode(&rlp) {
+                    Ok(node) => (NodeHash::from_encoded(&rlp, &NativeCrypto) == *hash)
+                        .then_some(Ok(Arc::new(node))),
+                    Err(err) => Some(Err(TrieError::RLPDecode(err))),
+                })
+                .transpose(),
+        }
+    }
+
+    /// Like [`get_node_mut`](Self::get_node_mut), but computes the DB lookup `Nibbles` path
+    /// lazily only when this `NodeRef` is a `NodeRef::Hash(NodeHash::Hashed(_))`.
+    /// Avoids heap-allocating `path.current()` on every in-memory `NodeRef::Node` hit.
+    #[inline]
+    pub(crate) fn get_node_mut_lazy(
+        &mut self,
+        db: &dyn TrieDB,
+        path_fn: impl FnOnce() -> Nibbles,
+    ) -> Result<Option<&mut Node>, TrieError> {
+        match self {
+            NodeRef::Node(node, _) => Ok(Some(Arc::make_mut(node))),
+            NodeRef::Hash(hash @ NodeHash::Inline(_)) => {
+                let node = Node::decode(hash.as_ref())?;
+                *self = NodeRef::Node(Arc::new(node), OnceLock::from(*hash));
+                if let NodeRef::Node(node, _) = self {
+                    Ok(Some(Arc::make_mut(node)))
+                } else {
+                    unreachable!()
+                }
+            }
             NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
-                db.get(path)?
+                let Some(node) = db
+                    .get(path_fn())?
                     .filter(|rlp| !rlp.is_empty())
-                    .and_then(|rlp| match Node::decode(&rlp) {
-                        Ok(node) => (node.compute_hash(&NativeCrypto) == *hash)
-                            .then_some(Ok(Arc::new(node))),
-                        Err(err) => Some(Err(TrieError::RLPDecode(err))),
-                    })
-                    .transpose()
+                    .map(|rlp| Node::decode(&rlp).map_err(TrieError::RLPDecode))
+                    .transpose()?
+                else {
+                    return Ok(None);
+                };
+                *self = NodeRef::Node(Arc::new(node), OnceLock::from(*hash));
+                if let NodeRef::Node(node, _) = self {
+                    Ok(Some(Arc::make_mut(node)))
+                } else {
+                    unreachable!()
+                }
             }
         }
     }
@@ -278,19 +316,21 @@ impl NodeRef {
                 if let Some(hash) = hash.get() {
                     return *hash;
                 }
-                match Arc::make_mut(node) {
-                    Node::Branch(node) => {
-                        for (choice, node) in &mut node.choices.iter_mut().enumerate() {
-                            node.commit(path.append_new(choice as u8), acc, crypto);
+                if !matches!(node.as_ref(), Node::Leaf(_)) {
+                    match Arc::make_mut(node) {
+                        Node::Branch(node) => {
+                            for (choice, node) in &mut node.choices.iter_mut().enumerate() {
+                                node.commit(path.append_new(choice as u8), acc, crypto);
+                            }
                         }
+                        Node::Extension(node) => {
+                            node.child.commit(path.concat(&node.prefix), acc, crypto);
+                        }
+                        Node::Leaf(_) => {}
                     }
-                    Node::Extension(node) => {
-                        node.child.commit(path.concat(&node.prefix), acc, crypto);
-                    }
-                    Node::Leaf(_) => {}
                 }
                 let mut buf = Vec::new();
-                node.encode(&mut buf);
+                node.encode_into_vec(&mut buf);
                 let hash = *hash.get_or_init(|| NodeHash::from_encoded(&buf, crypto));
                 if let Node::Leaf(leaf) = node.as_ref() {
                     acc.push((path.concat(&leaf.partial), leaf.value.clone()));
@@ -457,6 +497,21 @@ impl Node {
         }
     }
 
+    /// Zero-allocation slice-cursor variant of [`get`](Self::get).
+    #[inline]
+    pub(crate) fn get_slice(
+        &self,
+        db: &dyn TrieDB,
+        full_path: &[u8],
+        pos: usize,
+    ) -> Result<Option<ValueRLP>, TrieError> {
+        match self {
+            Node::Branch(n) => n.get_slice(db, full_path, pos),
+            Node::Extension(n) => n.get_slice(db, full_path, pos),
+            Node::Leaf(n) => n.get_slice(&full_path[pos..]),
+        }
+    }
+
     /// Inserts a value into the subtrie originating from this node.
     pub fn insert(
         &mut self,
@@ -471,6 +526,29 @@ impl Node {
             }
             Node::Extension(n) => n.insert(db, path, value.into()),
             Node::Leaf(n) => n.insert(path, value.into()),
+        };
+        if let Some(new_node) = new_node? {
+            *self = new_node;
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation slice-cursor variant of [`insert`](Self::insert).
+    #[inline]
+    pub(crate) fn insert_slice(
+        &mut self,
+        db: &dyn TrieDB,
+        full_path: &[u8],
+        pos: usize,
+        value: ValueOrHash,
+    ) -> Result<(), TrieError> {
+        let new_node = match self {
+            Node::Branch(n) => {
+                n.insert_slice(db, full_path, pos, value)?;
+                Ok(None)
+            }
+            Node::Extension(n) => n.insert_slice(db, full_path, pos, value),
+            Node::Leaf(n) => n.insert_slice(&full_path[pos..], value),
         };
         if let Some(new_node) = new_node? {
             *self = new_node;

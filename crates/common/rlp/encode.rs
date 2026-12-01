@@ -322,12 +322,18 @@ impl RLPEncode for String {
 }
 
 impl RLPEncode for U256 {
+    #[inline]
     fn encode(&self, buf: &mut dyn BufMut) {
+        if self.is_zero() {
+            buf.put_u8(RLP_NULL);
+            return;
+        }
         let leading_zeros_in_bytes: usize = (self.leading_zeros() / 8) as usize;
         let bytes = self.to_big_endian();
         bytes[leading_zeros_in_bytes..].encode(buf)
     }
 
+    #[inline]
     fn length(&self) -> usize {
         let ilog = self.bits().saturating_sub(1);
         impl_length_integers(ilog as u32, (self.low_u32() & 0xff) as u8)
@@ -372,7 +378,7 @@ pub fn encode_length(total_len: usize, buf: &mut dyn BufMut) {
         buf.put_u8(0xc0 + total_len as u8);
     } else {
         let bytes = total_len.to_be_bytes();
-        let start = bytes.iter().position(|&x| x != 0).unwrap();
+        let start = (total_len.leading_zeros() / 8) as usize;
         let len = bytes.len() - start;
         buf.put_u8(0xf7 + len as u8);
         buf.put_slice(&bytes[start..]);

@@ -144,20 +144,45 @@ impl Trie {
 
     /// Retrieve an RLP-encoded value from the trie given its RLP-encoded path.
     pub fn get(&self, pathrlp: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
-        let path = Nibbles::from_bytes(pathrlp);
-
-        if !self.dirty.contains(&path) && self.db().flatkeyvalue_computed(path.clone()) {
-            let Some(value_rlp) = self.db.get(path)? else {
-                return Ok(None);
-            };
-            if value_rlp.is_empty() {
-                return Ok(None);
+        if self.db.supports_flatkeyvalue() {
+            let path = Nibbles::from_bytes(pathrlp);
+            if !self.dirty.contains(&path) && self.db().flatkeyvalue_computed(path.clone()) {
+                let Some(value_rlp) = self.db.get(path)? else {
+                    return Ok(None);
+                };
+                if value_rlp.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(value_rlp));
             }
-            return Ok(Some(value_rlp));
+            let slice = path.as_ref();
+            return Ok(match self.root {
+                NodeRef::Node(ref node, _) => node.get_slice(self.db.as_ref(), slice, 0)?,
+                NodeRef::Hash(hash) if hash.is_valid() => {
+                    Node::decode(&self.db.get(Nibbles::default())?.ok_or_else(|| {
+                        TrieError::InconsistentTree(Box::new(InconsistentTreeError::RootNotFound(
+                            hash.finalize(&NativeCrypto),
+                        )))
+                    })?)
+                    .map_err(TrieError::RLPDecode)?
+                    .get_slice(self.db.as_ref(), slice, 0)?
+                }
+                _ => None,
+            });
         }
 
+        let mut stack_nibbles = [0u8; 65];
+        let heap_nibbles;
+        let slice: &[u8] =
+            if let Some(len) = Nibbles::expand_bytes_into_stack(pathrlp, &mut stack_nibbles) {
+                &stack_nibbles[..len]
+            } else {
+                heap_nibbles = Nibbles::from_bytes(pathrlp);
+                heap_nibbles.as_ref()
+            };
+
         Ok(match self.root {
-            NodeRef::Node(ref node, _) => node.get(self.db.as_ref(), path)?,
+            NodeRef::Node(ref node, _) => node.get_slice(self.db.as_ref(), slice, 0)?,
             NodeRef::Hash(hash) if hash.is_valid() => {
                 Node::decode(&self.db.get(Nibbles::default())?.ok_or_else(|| {
                     TrieError::InconsistentTree(Box::new(InconsistentTreeError::RootNotFound(
@@ -165,7 +190,7 @@ impl Trie {
                     )))
                 })?)
                 .map_err(TrieError::RLPDecode)?
-                .get(self.db.as_ref(), path)?
+                .get_slice(self.db.as_ref(), slice, 0)?
             }
             _ => None,
         })
@@ -173,21 +198,37 @@ impl Trie {
 
     /// Insert an RLP-encoded value into the trie.
     pub fn insert(&mut self, path: PathRLP, value: ValueRLP) -> Result<(), TrieError> {
-        let path = Nibbles::from_bytes(&path);
-        self.pending_removal.remove(&path);
-        self.dirty.insert(path.clone());
+        let mut stack_nibbles = [0u8; 65];
+        let heap_nibbles;
+        let slice: &[u8] =
+            if let Some(len) = Nibbles::expand_bytes_into_stack(&path, &mut stack_nibbles) {
+                &stack_nibbles[..len]
+            } else {
+                heap_nibbles = Nibbles::from_bytes(&path);
+                heap_nibbles.as_ref()
+            };
+
+        if !self.pending_removal.is_empty() {
+            let nib = Nibbles::from_hex(slice.to_vec());
+            self.pending_removal.remove(&nib);
+            if self.db.supports_flatkeyvalue() {
+                self.dirty.insert(nib);
+            }
+        } else if self.db.supports_flatkeyvalue() {
+            self.dirty.insert(Nibbles::from_hex(slice.to_vec()));
+        }
 
         if self.root.is_valid() {
             // If the trie is not empty, call the root node's insertion logic.
             self.root
-                .get_node_mut(self.db.as_ref(), Nibbles::default())?
+                .get_node_mut_lazy(self.db.as_ref(), Nibbles::default)?
                 .ok_or_else(|| {
                     TrieError::InconsistentTree(Box::new(InconsistentTreeError::RootNotFoundNoHash))
                 })?
-                .insert(self.db.as_ref(), path, value)?
+                .insert_slice(self.db.as_ref(), slice, 0, value.into())?
         } else {
             // If the trie is empty, just add a leaf.
-            self.root = Node::from(LeafNode::new(path, value)).into()
+            self.root = Node::from(LeafNode::new(Nibbles::from_hex(slice.to_vec()), value)).into()
         };
         self.root.clear_hash();
 
@@ -285,11 +326,12 @@ impl Trie {
     /// Remove a value from the trie given its RLP-encoded path.
     /// Returns the value if it was succesfully removed or None if it wasn't part of the trie
     pub fn remove(&mut self, path: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
-        self.dirty.insert(Nibbles::from_bytes(path));
+        let nibbles = Nibbles::from_bytes(path);
+        self.dirty.insert(nibbles.clone());
         if !self.root.is_valid() {
             return Ok(None);
         }
-        self.pending_removal.insert(Nibbles::from_bytes(path));
+        self.pending_removal.insert(nibbles.clone());
 
         // If the trie is not empty, call the root node's removal logic.
         let (is_trie_empty, value) = self
@@ -298,7 +340,7 @@ impl Trie {
             .ok_or_else(|| {
                 TrieError::InconsistentTree(Box::new(InconsistentTreeError::RootNotFoundNoHash))
             })?
-            .remove(self.db.as_ref(), Nibbles::from_bytes(path))?;
+            .remove(self.db.as_ref(), nibbles)?;
         if is_trie_empty {
             self.root = NodeRef::default();
         } else {
