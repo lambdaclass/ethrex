@@ -357,6 +357,11 @@ pub struct CallFrame {
     pub gas_remaining: i64,
     /// Program Counter
     pub pc: usize,
+    /// Pointer to the padded dispatch buffer (`quickened` when `basic_blocks` is attached,
+    /// otherwise `bytecode.dispatch_buf()`). Always valid for `0..bytecode.len() + BYTECODE_PADDING`.
+    pub dispatch_ptr: *const u8,
+    /// Thread-local handle to the compiled basic-block table for `bytecode`.
+    pub basic_blocks: Option<crate::basic_block::BasicBlockHandle>,
     /// Address of the account that sent the message
     pub msg_sender: Address,
     /// Address of the recipient of the message
@@ -522,6 +527,7 @@ impl CallFrame {
         memory: Memory,
     ) -> Self {
         // Note: Do not use ..Default::default() because it has runtime cost.
+        let dispatch_ptr = bytecode.dispatch_buf().as_ptr();
 
         #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
         Self {
@@ -531,6 +537,8 @@ impl CallFrame {
             to,
             code_address,
             bytecode,
+            dispatch_ptr,
+            basic_blocks: None,
             msg_value,
             calldata,
             is_static,
@@ -564,6 +572,19 @@ impl CallFrame {
         }
     }
 
+    /// Reads the next opcode from the quickened dispatch buffer (with `0xEE` sentinels at
+    /// fused basic-block starts) in a single pointer load with zero branch overhead.
+    #[inline(always)]
+    pub fn next_quickened_opcode(&self) -> u8 {
+        // SAFETY: `dispatch_ptr` points to either `bytecode.dispatch_buf()` or
+        // `basic_blocks`'s `quickened` slice (same length `bytecode_len + BYTECODE_PADDING`),
+        // both kept alive by `self`.
+        #[expect(unsafe_code, reason = "pc bounded by padded bytecode len")]
+        unsafe {
+            *self.dispatch_ptr.add(self.pc)
+        }
+    }
+
     pub fn pc(&self) -> usize {
         self.pc
     }
@@ -594,6 +615,8 @@ impl CallFrame {
 
     pub fn set_code(&mut self, code: Code) -> Result<(), VMError> {
         self.bytecode = code;
+        self.basic_blocks = None;
+        self.dispatch_ptr = self.bytecode.dispatch_buf().as_ptr();
         Ok(())
     }
 }
@@ -615,6 +638,20 @@ impl<'a> VM<'a> {
                 &mut self.current_call_frame,
                 self.call_frames.last_mut().unwrap_unchecked(),
             );
+        }
+        self.ensure_current_frame_basic_blocks();
+    }
+
+    /// Populates `current_call_frame.basic_blocks` lazily from the global/thread-local cache.
+    #[inline]
+    pub fn ensure_current_frame_basic_blocks(&mut self) {
+        if self.current_call_frame.basic_blocks.is_none()
+            && self.current_call_frame.bytecode.len() >= 8
+            && let Some(handle) =
+                crate::basic_block::get_or_compile(&self.current_call_frame.bytecode)
+        {
+            self.current_call_frame.dispatch_ptr = handle.as_table().quickened_ptr();
+            self.current_call_frame.basic_blocks = Some(handle);
         }
     }
 

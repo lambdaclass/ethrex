@@ -2912,13 +2912,25 @@ impl<'a> VM<'a> {
         // pass `self` mutably to the handler without reloading the pointer each iteration.
         let opcode_table = self.opcode_table;
         let has_push0 = self.env.config.fork >= Fork::Shanghai;
+        #[cfg(not(feature = "perf_opcode_timings"))]
+        let use_quickened = !TRACED && !VALIDATING && has_push0;
+        #[cfg(feature = "perf_opcode_timings")]
+        let use_quickened = false;
+        #[cfg(not(feature = "perf_opcode_timings"))]
+        if use_quickened {
+            self.ensure_current_frame_basic_blocks();
+        }
         use crate::constants::STACK_LIMIT;
         use crate::opcode_handlers::bitwise_comparison::store_u64;
 
         loop {
             // Capture pc BEFORE advance_pc() — this is the address of the current opcode.
             let pc_of_current_op = self.current_call_frame.pc;
-            let opcode = self.current_call_frame.next_opcode();
+            let mut opcode = if use_quickened {
+                self.current_call_frame.next_quickened_opcode()
+            } else {
+                self.current_call_frame.next_opcode()
+            };
             self.advance_pc();
 
             // Inline direct-dispatch + superinstruction fast path for the common non-traced,
@@ -2941,6 +2953,40 @@ impl<'a> VM<'a> {
 
                 let frame = &mut self.current_call_frame;
                 match opcode {
+                    // Quickened fused basic-block sentinel (0xEE): zero overhead on all
+                    // non-fused opcodes; on gas/stack failure recovers the original opcode
+                    // so `opcode_table` reproduces the exact consensus halt.
+                    crate::basic_block::FUSED_BLOCK_SENTINEL if has_push0 => {
+                        if let Some(ref handle) = frame.basic_blocks
+                            && let Some(bb) = handle.as_table().get(pc_of_current_op)
+                        {
+                            let stack_len = STACK_LIMIT - frame.stack.offset;
+                            if frame.gas_remaining >= i64::from(bb.gas)
+                                && stack_len >= usize::from(bb.min_stack)
+                                && stack_len + usize::from(bb.max_growth) <= STACK_LIMIT
+                            {
+                                frame.gas_remaining -= i64::from(bb.gas);
+                                crate::basic_block::execute_fused_block(
+                                    frame,
+                                    pc_of_current_op,
+                                    bb.end_pc as usize,
+                                );
+                                continue;
+                            }
+                            #[expect(
+                                unsafe_code,
+                                reason = "pc_of_current_op bounded by padded bytecode len"
+                            )]
+                            {
+                                opcode = unsafe {
+                                    *frame
+                                        .bytecode
+                                        .dispatch_buf()
+                                        .get_unchecked(pc_of_current_op)
+                                };
+                            }
+                        }
+                    }
                     // STOP (0x00)
                     0x00 => {
                         let result = self.handle_opcode_result()?;
