@@ -1318,14 +1318,15 @@ fn validate_payload_v1_v2(block: &Block, context: &RpcApiContext) -> Result<(), 
 // This function is used to make sure neither the current block nor its parent have been invalidated
 async fn validate_ancestors(
     block: &Block,
+    claimed_header: &mut ClaimedBlockHeader,
     context: &RpcApiContext,
 ) -> Result<Option<PayloadStatus>, RpcErr> {
+    let (block_record, parent_record) = claimed_header
+        .invalid_records(block, &context.storage)
+        .await;
+
     // Check if the block has already been invalidated
-    if let Some(latest_valid_hash) = context
-        .storage
-        .get_latest_valid_ancestor(block.hash())
-        .await?
-    {
+    if let Some(latest_valid_hash) = block_record? {
         return Ok(Some(PayloadStatus::invalid_with(
             latest_valid_hash,
             "Header has been previously invalidated.".into(),
@@ -1333,11 +1334,7 @@ async fn validate_ancestors(
     }
 
     // Check if the parent block has already been invalidated
-    if let Some(latest_valid_hash) = context
-        .storage
-        .get_latest_valid_ancestor(block.header.parent_hash)
-        .await?
-    {
+    if let Some(latest_valid_hash) = parent_record? {
         // Invalidate child too
         context
             .storage
@@ -1355,7 +1352,7 @@ async fn validate_ancestors(
 async fn handle_new_payload_v1_v2(
     payload: &ExecutionPayload,
     block: Block,
-    claimed_header: ClaimedBlockHeader,
+    mut claimed_header: ClaimedBlockHeader,
     context: RpcApiContext,
     bal: Option<BlockAccessList>,
     make_witness: bool,
@@ -1371,7 +1368,7 @@ async fn handle_new_payload_v1_v2(
     }
 
     // Check for invalid ancestors
-    if let Some(status) = validate_ancestors(&block, &context).await? {
+    if let Some(status) = validate_ancestors(&block, &mut claimed_header, &context).await? {
         return Ok(status);
     }
 
@@ -1486,13 +1483,26 @@ fn get_block_from_payload(
     )
 }
 
-/// The stored header of the block a payload claims to be, looked up by the payload's
-/// claimed hash before that hash has been checked.
+/// What the store holds about the block a payload claims to be, looked up by the
+/// payload's claimed hashes before they have been checked: the block's stored header,
+/// and whether it or its parent is recorded as invalid.
 struct ClaimedBlockHeader {
     claimed_hash: H256,
+    /// The parent the payload names.
+    parent_hash: H256,
     /// `None` when the lookup was left for when the header is needed.
     lookup: Option<Result<Option<BlockHeader>, StoreError>>,
+    /// The invalid-chain records of the claimed block and of its parent, looked up
+    /// while the block is decoded. `None` once read.
+    invalid_records: Option<tokio::task::JoinHandle<InvalidRecords>>,
 }
+
+/// The invalid-chain records (`Store::get_latest_valid_ancestor`) of a block and of its
+/// parent, in that order: the latest valid ancestor of each one recorded as invalid.
+type InvalidRecords = (
+    Result<Option<H256>, StoreError>,
+    Result<Option<H256>, StoreError>,
+);
 
 impl ClaimedBlockHeader {
     /// The stored header of the block with hash `block_hash`: the earlier lookup when it
@@ -1506,6 +1516,38 @@ impl ClaimedBlockHeader {
             Some(lookup) if self.claimed_hash == block_hash => lookup,
             _ => storage.get_block_header_by_hash(block_hash),
         }
+    }
+
+    /// The invalid-chain records of `block` and of its parent: the lookups made while the
+    /// block was decoded, for each hash they were made with, and new lookups otherwise.
+    async fn invalid_records(&mut self, block: &Block, storage: &Store) -> InvalidRecords {
+        let (block_record, parent_record) = match self.invalid_records.take() {
+            Some(lookups) => match lookups.await {
+                Ok((block_record, parent_record)) => (Some(block_record), Some(parent_record)),
+                Err(error) => {
+                    let error = format!(
+                        "Failed to look up the invalid-chain records of block {:#x}: {error}",
+                        self.claimed_hash
+                    );
+                    (
+                        Some(Err(StoreError::Custom(error.clone()))),
+                        Some(Err(StoreError::Custom(error))),
+                    )
+                }
+            },
+            None => (None, None),
+        };
+        let block_hash = block.hash();
+        let block_record = match block_record {
+            Some(record) if self.claimed_hash == block_hash => record,
+            _ => storage.get_latest_valid_ancestor(block_hash).await,
+        };
+        let parent_hash = block.header.parent_hash;
+        let parent_record = match parent_record {
+            Some(record) if self.parent_hash == parent_hash => record,
+            _ => storage.get_latest_valid_ancestor(parent_hash).await,
+        };
+        (block_record, parent_record)
     }
 }
 
@@ -1522,6 +1564,11 @@ impl ClaimedBlockHeader {
 /// Handing the lookup to another thread costs a wake-up, which only a payload large
 /// enough to be decoded on the payload pool takes long enough to build to hide. A
 /// smaller one leaves the lookup for when the header is needed.
+///
+/// Whether the claimed block or its parent is recorded as invalid is looked up the same
+/// way, for every payload: each of those reads goes to a blocking thread anyway, so
+/// starting both at once, before the block is decoded, costs one task spawn and takes
+/// them off the path that validates the block.
 async fn get_block_and_claimed_header_from_payload(
     payload: &ExecutionPayload,
     parent_beacon_block_root: Option<H256>,
@@ -1530,6 +1577,16 @@ async fn get_block_and_claimed_header_from_payload(
     storage: &Store,
 ) -> Result<(Block, ClaimedBlockHeader), RLPDecodeError> {
     let claimed_hash = payload.block_hash;
+    let parent_hash = payload.parent_hash;
+    let invalid_records = {
+        let storage = storage.clone();
+        tokio::spawn(async move {
+            tokio::join!(
+                storage.get_latest_valid_ancestor(claimed_hash),
+                storage.get_latest_valid_ancestor(parent_hash),
+            )
+        })
+    };
     let lookup = (payload.transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
         let storage = storage.clone();
         tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
@@ -1552,7 +1609,9 @@ async fn get_block_and_claimed_header_from_payload(
         block,
         ClaimedBlockHeader {
             claimed_hash,
+            parent_hash,
             lookup,
+            invalid_records: Some(invalid_records),
         },
     ))
 }
@@ -2640,7 +2699,9 @@ mod tests {
         let genesis = store.get_block_header(0).unwrap().unwrap();
         let claimed = |lookup| ClaimedBlockHeader {
             claimed_hash: block.hash(),
+            parent_hash: block.header.parent_hash,
             lookup,
+            invalid_records: None,
         };
         let failed = || Some(Err(StoreError::Custom("lookup failed".to_string())));
         assert!(claimed(failed()).into_header(block.hash(), &store).is_err());
@@ -2689,6 +2750,75 @@ mod tests {
         let claimed = build(payload).await;
         assert_eq!(claimed.claimed_hash, genesis.hash());
         assert_eq!(claimed.lookup.unwrap().unwrap(), Some(genesis));
+    }
+
+    /// The invalid-chain records looked up while the block decodes stand only for the
+    /// hashes they were looked up with; for any other hash the store is asked again.
+    #[tokio::test]
+    async fn invalid_records_are_used_only_for_the_hashes_looked_up() {
+        let store = genesis_store().await;
+        let block = Block::default();
+        let (recorded_for_block, recorded_for_parent) =
+            (H256::repeat_byte(0x11), H256::repeat_byte(0x22));
+        let claimed = |claimed_hash, parent_hash| ClaimedBlockHeader {
+            claimed_hash,
+            parent_hash,
+            lookup: None,
+            invalid_records: Some(tokio::spawn(async move {
+                (Ok(Some(recorded_for_block)), Ok(Some(recorded_for_parent)))
+            })),
+        };
+
+        let (block_record, parent_record) = claimed(block.hash(), block.header.parent_hash)
+            .invalid_records(&block, &store)
+            .await;
+        assert_eq!(block_record.unwrap(), Some(recorded_for_block));
+        assert_eq!(parent_record.unwrap(), Some(recorded_for_parent));
+
+        // Looked up for other hashes: the store, which records nothing, answers.
+        let other = H256::repeat_byte(0x33);
+        let (block_record, parent_record) =
+            claimed(other, other).invalid_records(&block, &store).await;
+        assert_eq!(block_record.unwrap(), None);
+        assert_eq!(parent_record.unwrap(), None);
+    }
+
+    /// A payload whose parent is recorded as invalid is INVALID with the parent's latest
+    /// valid ancestor, and is itself recorded as invalid, so the same payload sent again
+    /// is answered from its own record.
+    #[tokio::test]
+    async fn new_payload_answers_from_the_invalid_chain_records() {
+        let (block, store) = prague_block_and_store().await;
+        let ctx = default_context_with_storage(store).await;
+        let payload = ExecutionPayload::from_block(block.clone(), None);
+        let latest_valid = H256::repeat_byte(0x44);
+        ctx.storage
+            .set_latest_valid_ancestor(block.header.parent_hash, latest_valid)
+            .await
+            .unwrap();
+
+        let response = new_payload_v4(&ctx, &payload).await;
+        assert_eq!(response["status"], "INVALID", "{response:?}");
+        assert_eq!(response["latestValidHash"], serde_json::json!(latest_valid));
+        assert_eq!(
+            response["validationError"],
+            "Parent header has been previously invalidated."
+        );
+        assert_eq!(
+            ctx.storage
+                .get_latest_valid_ancestor(block.hash())
+                .await
+                .unwrap(),
+            Some(latest_valid)
+        );
+
+        let response = new_payload_v4(&ctx, &payload).await;
+        assert_eq!(response["status"], "INVALID", "{response:?}");
+        assert_eq!(response["latestValidHash"], serde_json::json!(latest_valid));
+        assert_eq!(
+            response["validationError"],
+            "Header has been previously invalidated."
+        );
     }
 
     /// The params of an `engine_newPayloadV4` request for `payload`, as JSON text.
