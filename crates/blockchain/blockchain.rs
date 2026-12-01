@@ -1192,7 +1192,19 @@ impl Blockchain {
                                     }
                                 }
                                 warming_done_ref.store(true, Ordering::Relaxed);
-                                start.elapsed()
+                                let warming_duration = start.elapsed();
+                                // Storing the block indexes its transactions by hash, after
+                                // execution and merkleization are both done. Hash them here,
+                                // while execution still runs, so the store finds every hash
+                                // cached. A transaction not reached yet is hashed by whichever
+                                // side gets there first, once.
+                                for tx in &block.body.transactions {
+                                    if cancelled_ref.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let _ = tx.hash(&NativeCrypto);
+                                }
+                                warming_duration
                             })
                             .map_err(|e| {
                                 ChainError::Custom(format!("Failed to spawn warmer thread: {e}"))
