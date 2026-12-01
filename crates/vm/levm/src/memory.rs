@@ -94,13 +94,17 @@ impl CallData {
     #[inline]
     pub fn load_word(&self, offset: usize) -> Result<U256, VMError> {
         self.with_slice(|data| {
-            let mut word = [0u8; WORD_SIZE_IN_BYTES_USIZE];
             if let Some(tail) = data.get(offset..) {
-                let available = tail.len().min(WORD_SIZE_IN_BYTES_USIZE);
-                #[expect(clippy::indexing_slicing, reason = "available is within both slices")]
-                word[..available].copy_from_slice(&tail[..available]);
+                if let Some(chunk) = tail.first_chunk::<WORD_SIZE_IN_BYTES_USIZE>() {
+                    return u256_from_big_endian_const(*chunk);
+                }
+                let mut word = [0u8; WORD_SIZE_IN_BYTES_USIZE];
+                #[expect(clippy::indexing_slicing, reason = "tail.len() < 32")]
+                word[..tail.len()].copy_from_slice(tail);
+                u256_from_big_endian_const(word)
+            } else {
+                U256::zero()
             }
-            u256_from_big_endian_const(word)
         })
     }
 }
@@ -143,7 +147,7 @@ impl Memory {
     #[inline]
     pub fn next_memory(&self) -> Memory {
         let mut mem = self.clone();
-        mem.current_base = mem.buffer.borrow().len();
+        mem.current_base = self.buf().len();
         mem.len = 0;
         mem
     }
@@ -162,10 +166,9 @@ impl Memory {
         }
     }
 
-    /// Truncates the memory back to base. This is crucial for constrained
-    /// memory in zkVMs. The memory is not freed, but rather shrunk in `len`,
-    /// so that the already allocated `capacity` is reused.
-    #[cfg(target_arch = "riscv64")]
+    /// Truncates the memory back to base. The memory is not freed, only shrunk in `len`,
+    /// so that the already allocated `capacity` is reused by subsequent sibling calls
+    /// without unbounded monotonic growth or eager zeroing.
     #[inline]
     pub fn truncate_to_base(&self) {
         self.buf_mut().truncate(self.current_base);
@@ -521,9 +524,39 @@ impl Memory {
         Ok(())
     }
 
+    /// Fast in-bounds 32-byte word load when the caller already verified `offset + 32 <= self.len`.
+    #[inline(always)]
+    pub fn load_word_in_bounds(&self, offset: usize) -> U256 {
+        let true_offset = self.current_base.wrapping_add(offset);
+        let buf = self.buf();
+        #[allow(unsafe_code)]
+        let value: [u8; WORD_SIZE_IN_BYTES_USIZE] = unsafe {
+            *buf.get_unchecked(true_offset..(true_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE)))
+                .as_ptr()
+                .cast::<[u8; WORD_SIZE_IN_BYTES_USIZE]>()
+        };
+        u256_from_big_endian_const(value)
+    }
+
+    /// Fast in-bounds 32-byte word store when the caller already verified `offset + 32 <= self.len`.
+    #[inline(always)]
+    pub fn store_word_in_bounds(&mut self, offset: usize, word: U256) {
+        let true_offset = self.current_base.wrapping_add(offset);
+        let bytes = u256_to_big_endian(word);
+        let buf = self.buf_mut();
+        #[allow(unsafe_code)]
+        unsafe {
+            buf.get_unchecked_mut(
+                true_offset..(true_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE)),
+            )
+            .copy_from_slice(&bytes);
+        }
+    }
+
     /// [`store_word`] variant taking the pre-rounded memory size (see
     /// [`resize_prerounded`]) so the word-rounding is computed once by the
     /// caller instead of twice per MSTORE.
+    #[inline(always)]
     pub fn store_word_prerounded(
         &mut self,
         offset: usize,
@@ -531,29 +564,21 @@ impl Memory {
         new_memory_size: usize,
     ) -> Result<(), VMError> {
         self.resize_prerounded(new_memory_size)?;
-        self.store(&u256_to_big_endian(word), offset, WORD_SIZE_IN_BYTES_USIZE)?;
+        self.store_word_in_bounds(offset, word);
         Ok(())
     }
 
     /// [`load_word`] variant taking the pre-rounded memory size (see
     /// [`resize_prerounded`]) so MLOAD computes the word-rounding once (for its
     /// gas charge) instead of twice.
+    #[inline(always)]
     pub fn load_word_prerounded(
         &mut self,
         offset: usize,
         new_memory_size: usize,
     ) -> Result<U256, VMError> {
         self.resize_prerounded(new_memory_size)?;
-        let true_offset = offset.checked_add(self.current_base).ok_or(OutOfBounds)?;
-        let buf = self.buf();
-        // SAFETY: resize_prerounded above guarantees `true_offset + 32` is in bounds.
-        #[allow(unsafe_code)]
-        let value: [u8; WORD_SIZE_IN_BYTES_USIZE] = unsafe {
-            *buf.get_unchecked(true_offset..(true_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE)))
-                .as_ptr()
-                .cast::<[u8; WORD_SIZE_IN_BYTES_USIZE]>()
-        };
-        Ok(u256_from_big_endian_const(value))
+        Ok(self.load_word_in_bounds(offset))
     }
 
     /// Copies memory within 2 offsets. Like a memmove.

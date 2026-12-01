@@ -859,7 +859,8 @@ fn simulate_common_bridge_call(
         vm.crypto,
         None,
     )?;
-    new_vm.hooks = vec![];
+    new_vm.hooks = crate::hooks::hook::VmHooks::Empty;
+    new_vm.preserve_top_level_backup = false;
     default_hook::set_bytecode_and_code_address(&mut new_vm)?;
     let execution_result = new_vm.execute()?;
 

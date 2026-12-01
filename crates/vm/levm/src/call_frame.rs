@@ -600,40 +600,42 @@ impl<'a> VM<'a> {
     //   - Do the same for every individual storage slot.
     pub fn merge_call_frame_backup_with_parent(
         &mut self,
-        child_call_frame_backup: &CallFrameBackup,
+        child_call_frame_backup: CallFrameBackup,
     ) -> Result<(), VMError> {
         let parent_backup_accounts = &mut self
             .current_call_frame
             .call_frame_backup
             .original_accounts_info;
-        for (address, account) in child_call_frame_backup.original_accounts_info.iter() {
-            if parent_backup_accounts.get(address).is_none() {
-                parent_backup_accounts.insert(*address, account.clone());
-            }
+        for (address, account) in child_call_frame_backup.original_accounts_info {
+            parent_backup_accounts.entry(address).or_insert(account);
         }
 
         let parent_backup_storage = &mut self
             .current_call_frame
             .call_frame_backup
             .original_account_storage_slots;
-        for (address, storage) in child_call_frame_backup
-            .original_account_storage_slots
-            .iter()
-        {
-            let parent_storage = parent_backup_storage.entry(*address).or_default();
-            for (key, value) in storage {
-                if parent_storage.get(key).is_none() {
-                    parent_storage.insert(*key, *value);
+        for (address, storage) in child_call_frame_backup.original_account_storage_slots {
+            match parent_backup_storage.entry(address) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(storage);
+                }
+                std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                    let parent_storage = occupied.get_mut();
+                    for (key, value) in storage {
+                        parent_storage.entry(key).or_insert(value);
+                    }
                 }
             }
         }
 
         // Propagate code-cache insertions so a revert of the parent also
         // evicts codes deployed by the (committed) child frame.
-        self.current_call_frame
-            .call_frame_backup
-            .inserted_code_hashes
-            .extend(child_call_frame_backup.inserted_code_hashes.iter().copied());
+        if !child_call_frame_backup.inserted_code_hashes.is_empty() {
+            self.current_call_frame
+                .call_frame_backup
+                .inserted_code_hashes
+                .extend(child_call_frame_backup.inserted_code_hashes);
+        }
 
         Ok(())
     }

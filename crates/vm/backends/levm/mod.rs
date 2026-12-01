@@ -1063,9 +1063,11 @@ pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) {
 }
 
 /// Counts outstanding warming reads; the last one to finish (or unwind) wakes the waiter.
+/// Uses an atomic counter so non-final completions never contend on the mutex.
 #[cfg(feature = "rayon")]
 struct WarmIoLatch {
-    pending: std::sync::Mutex<usize>,
+    remaining: std::sync::atomic::AtomicUsize,
+    lock: std::sync::Mutex<()>,
     done: std::sync::Condvar,
 }
 
@@ -1075,11 +1077,14 @@ struct WarmIoLatchGuard(Arc<WarmIoLatch>);
 #[cfg(feature = "rayon")]
 impl Drop for WarmIoLatchGuard {
     fn drop(&mut self) {
-        if let Ok(mut pending) = self.0.pending.lock() {
-            *pending = pending.saturating_sub(1);
-            if *pending == 0 {
-                self.0.done.notify_all();
-            }
+        if self
+            .0
+            .remaining
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            let _guard = self.0.lock.lock();
+            self.0.done.notify_all();
         }
     }
 }
@@ -1202,8 +1207,12 @@ fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
         keys.into_iter().for_each(|key| read(store, key));
         return;
     };
+    if keys.is_empty() {
+        return;
+    }
     let latch = Arc::new(WarmIoLatch {
-        pending: std::sync::Mutex::new(keys.len()),
+        remaining: std::sync::atomic::AtomicUsize::new(keys.len()),
+        lock: std::sync::Mutex::new(()),
         done: std::sync::Condvar::new(),
     });
     for key in keys {
@@ -1217,10 +1226,12 @@ fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
             job();
         }
     }
-    if let Ok(mut pending) = latch.pending.lock() {
-        while *pending > 0 {
-            match latch.done.wait(pending) {
-                Ok(next) => pending = next,
+    if latch.remaining.load(std::sync::atomic::Ordering::Acquire) > 0
+        && let Ok(mut guard) = latch.lock.lock()
+    {
+        while latch.remaining.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            match latch.done.wait(guard) {
+                Ok(next) => guard = next,
                 Err(_) => return,
             }
         }

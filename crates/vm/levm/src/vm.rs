@@ -14,8 +14,8 @@ use crate::{
         cost_per_state_byte as compute_cost_per_state_byte,
     },
     hooks::{
-        backup_hook::BackupHook,
-        hook::{Hook, get_hooks},
+        default_hook::DefaultHook,
+        hook::{Hook, VmHooks},
     },
     memory::{CallData, Memory},
     opcode_tracer::LevmOpcodeTracer,
@@ -39,7 +39,7 @@ use ethrex_common::{
 use ethrex_crypto::Crypto;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     mem,
     rc::Rc,
@@ -84,13 +84,34 @@ pub enum VMType {
 ///
 /// Most fields are private by design. The backup mechanism only works correctly
 /// if data modifications are append-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubstateJournalEntry {
+    Selfdestruct(Address),
+    AccessedAddress(Address),
+    AccessedSlot(Address, H256),
+    CreatedAccount(Address),
+    TransientStorage {
+        key: (Address, U256),
+        prev: Option<U256>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubstateCheckpoint {
+    journal_len: usize,
+    logs_len: usize,
+    refunded_gas: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Substate {
-    /// Parent checkpoint for reverting on failure.
-    parent: Option<Box<Self>>,
+    /// Undo journal for reverting nested call-frame substate mutations on failure.
+    /// Committing a sub-call is O(1) (just pops a checkpoint); lookups are O(1) flat map hits.
+    journal: Vec<SubstateJournalEntry>,
+    /// Stack of active checkpoints pushed by `push_backup`.
+    checkpoints: Vec<SubstateCheckpoint>,
     /// Fork of the enclosing transaction. Lets the warmth helpers treat precompile addresses as
-    /// always-warm without occupying a hashset slot (EIP-2929). Constant for a tx, so it is
-    /// carried forward across `push_backup` checkpoints.
+    /// always-warm without occupying a hashset slot (EIP-2929). Constant for a tx.
     fork: Fork,
     /// Accounts marked for self-destruction (deleted at end of transaction).
     selfdestruct_set: FxHashSet<Address>,
@@ -116,7 +137,8 @@ impl Substate {
         accessed_storage_slots: AccessedStorageSlots,
     ) -> Self {
         Self {
-            parent: None,
+            journal: Vec::new(),
+            checkpoints: Vec::new(),
             fork,
             selfdestruct_set: FxHashSet::default(),
             accessed_addresses,
@@ -130,15 +152,8 @@ impl Substate {
 
     /// Whether `address` is a precompile that the EVM treats as warm from the start of the tx
     /// (EIP-2929), exactly matching the addresses `Substate::initialize` used to pre-seed.
-    ///
-    /// Replicates the pre-seed *precisely* — the contiguous range `0x01..=max_for_fork` plus the
-    /// post-Osaka P256VERIFY address `0x100` — and is intentionally `vm_type`-independent, since
-    /// the old pre-seed was too. (Using `precompiles::is_precompile`, which gates `0x100` on L2
-    /// for any fork, would change L2 pre-Osaka warmth — a consensus difference, not an opt.)
     #[inline]
     fn is_warm_precompile(&self, address: &Address) -> bool {
-        // Fast reject: every pre-seeded precompile has 18 leading zero bytes (max is `0x01_00`),
-        // so real contract/EOA addresses bail out here, off the hot warmth path.
         if address.0[..18] != [0u8; 18] {
             return false;
         }
@@ -153,34 +168,22 @@ impl Substate {
 
     /// Push a checkpoint that can be either reverted or committed. All data up to this point is
     /// still accessible.
+    #[inline]
     pub fn push_backup(&mut self) {
-        let parent = mem::take(self);
-        self.refunded_gas = parent.refunded_gas;
-        // Carry the fork forward so child checkpoints keep the same precompile-warmth view.
-        self.fork = parent.fork;
-        self.parent = Some(Box::new(parent));
+        self.checkpoints.push(SubstateCheckpoint {
+            journal_len: self.journal.len(),
+            logs_len: self.logs.len(),
+            refunded_gas: self.refunded_gas,
+        });
     }
 
     /// Pop and merge with the last backup.
     ///
     /// Does nothing if the substate has no backup.
+    #[inline]
     pub fn commit_backup(&mut self) {
-        if let Some(parent) = self.parent.as_mut() {
-            let mut delta = mem::take(parent);
-            mem::swap(self, &mut delta);
-
-            self.selfdestruct_set.extend(delta.selfdestruct_set);
-            self.accessed_addresses.extend(delta.accessed_addresses);
-            for (address, slot_set) in delta.accessed_storage_slots {
-                self.accessed_storage_slots
-                    .entry(address)
-                    .or_default()
-                    .extend(slot_set);
-            }
-            self.created_accounts.extend(delta.created_accounts);
-            self.refunded_gas = delta.refunded_gas;
-            self.transient_storage.extend(delta.transient_storage);
-            self.logs.extend(delta.logs);
+        if self.checkpoints.pop().is_some() && self.checkpoints.is_empty() {
+            self.journal.clear();
         }
     }
 
@@ -188,86 +191,74 @@ impl Substate {
     ///
     /// Does nothing if the substate has no backup.
     pub fn revert_backup(&mut self) {
-        if let Some(parent) = self.parent.as_mut() {
-            *self = mem::take(parent);
+        if let Some(cp) = self.checkpoints.pop() {
+            self.refunded_gas = cp.refunded_gas;
+            self.logs.truncate(cp.logs_len);
+            while self.journal.len() > cp.journal_len {
+                if let Some(entry) = self.journal.pop() {
+                    match entry {
+                        SubstateJournalEntry::Selfdestruct(addr) => {
+                            self.selfdestruct_set.remove(&addr);
+                        }
+                        SubstateJournalEntry::AccessedAddress(addr) => {
+                            self.accessed_addresses.remove(&addr);
+                        }
+                        SubstateJournalEntry::AccessedSlot(addr, key) => {
+                            if let Some(set) = self.accessed_storage_slots.get_mut(&addr) {
+                                set.remove(&key);
+                            }
+                        }
+                        SubstateJournalEntry::CreatedAccount(addr) => {
+                            self.created_accounts.remove(&addr);
+                        }
+                        SubstateJournalEntry::TransientStorage { key, prev } => match prev {
+                            Some(val) => {
+                                self.transient_storage.insert(key, val);
+                            }
+                            None => {
+                                self.transient_storage.remove(&key);
+                            }
+                        },
+                    }
+                }
+            }
         }
     }
 
     /// Return an iterator over all selfdestruct addresses.
+    #[inline]
     pub fn iter_selfdestruct(&self) -> impl Iterator<Item = &Address> {
-        struct Iter<'a> {
-            parent: Option<&'a Substate>,
-            iter: std::collections::hash_set::Iter<'a, Address>,
-        }
-
-        impl<'a> Iterator for Iter<'a> {
-            type Item = &'a Address;
-
-            fn next(&mut self) -> Option<Self::Item> {
-                let next_item = self.iter.next();
-                if next_item.is_none()
-                    && let Some(parent) = self.parent
-                {
-                    self.parent = parent.parent.as_deref();
-                    self.iter = parent.selfdestruct_set.iter();
-
-                    return self.next();
-                }
-
-                next_item
-            }
-        }
-
-        Iter {
-            parent: self.parent.as_deref(),
-            iter: self.selfdestruct_set.iter(),
-        }
+        self.selfdestruct_set.iter()
     }
 
     /// Mark an address as selfdestructed and return whether is was already marked.
+    #[inline]
     pub fn add_selfdestruct(&mut self, address: Address) -> bool {
-        if self.selfdestruct_set.contains(&address) {
-            return true;
+        let inserted = self.selfdestruct_set.insert(address);
+        if inserted && !self.checkpoints.is_empty() {
+            self.journal
+                .push(SubstateJournalEntry::Selfdestruct(address));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_selfdestruct(&address))
-            .unwrap_or_default();
-
-        is_present || !self.selfdestruct_set.insert(address)
+        !inserted
     }
 
     /// Return whether an address is already marked as selfdestructed.
+    #[inline]
     pub fn is_selfdestruct(&self, address: &Address) -> bool {
         self.selfdestruct_set.contains(address)
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_selfdestruct(address))
-                .unwrap_or_default()
     }
 
     /// Build an access list from all accessed storage slots.
     pub fn make_access_list(&self) -> Vec<AccessListEntry> {
         let mut entries = BTreeMap::<Address, BTreeSet<H256>>::new();
-
-        let mut current = self;
-        loop {
-            for (address, slot_set) in &current.accessed_storage_slots {
+        for (address, slot_set) in &self.accessed_storage_slots {
+            if !slot_set.is_empty() {
                 entries
                     .entry(*address)
                     .or_default()
                     .extend(slot_set.iter().copied());
             }
-
-            current = match current.parent.as_deref() {
-                Some(x) => x,
-                None => break,
-            };
         }
-
         entries
             .into_iter()
             .map(|(address, storage_keys)| AccessListEntry {
@@ -277,44 +268,27 @@ impl Substate {
             .collect()
     }
 
-    /// Mark an address as accessed and return whether the slot was cold.
+    /// Mark a storage slot as accessed and return whether the slot was cold.
+    #[inline]
     pub fn add_accessed_slot(&mut self, address: Address, key: H256) -> bool {
-        if self
+        let inserted = self
             .accessed_storage_slots
-            .get(&address)
-            .is_some_and(|set| set.contains(&key))
-        {
-            return false;
+            .entry(address)
+            .or_default()
+            .insert(key);
+        if inserted && !self.checkpoints.is_empty() {
+            self.journal
+                .push(SubstateJournalEntry::AccessedSlot(address, key));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_slot_accessed(&address, &key))
-            .unwrap_or_default();
-
-        // Note: Do not simplify this expression, it uses `||` to avoid executing the right hand
-        //   expression if not necessary.
-        #[expect(clippy::nonminimal_bool, reason = "order of evaluation matters")]
-        !(is_present
-            || !self
-                .accessed_storage_slots
-                .entry(address)
-                .or_default()
-                .insert(key))
+        inserted
     }
 
-    /// Return whether an address has already been accessed.
+    /// Return whether a storage slot has already been accessed.
+    #[inline]
     pub fn is_slot_accessed(&self, address: &Address, key: &H256) -> bool {
         self.accessed_storage_slots
             .get(address)
-            .map(|slot_set| slot_set.contains(key))
-            .unwrap_or_default()
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_slot_accessed(address, key))
-                .unwrap_or_default()
+            .is_some_and(|slot_set| slot_set.contains(key))
     }
 
     /// Returns all accessed storage slots for a given address.
@@ -322,137 +296,115 @@ impl Substate {
     /// "SELFDESTRUCT: Include modified/read storage keys as storage_read"
     pub fn get_accessed_storage_slots(&self, address: &Address) -> BTreeSet<H256> {
         let mut slots = BTreeSet::new();
-
-        // Collect from current substate
         if let Some(slot_set) = self.accessed_storage_slots.get(address) {
             slots.extend(slot_set.iter().copied());
         }
-
-        // Collect from parent substates recursively
-        if let Some(parent) = self.parent.as_ref() {
-            slots.extend(parent.get_accessed_storage_slots(address));
-        }
-
         slots
     }
 
     /// Mark an address as accessed and return whether the address was cold.
+    #[inline]
     pub fn add_accessed_address(&mut self, address: Address) -> bool {
-        // Precompiles are warm from tx start (EIP-2929) without occupying a hashset slot. Returns
-        // `false` (not cold) so cold-access gas is never charged — identical to the old pre-seed.
         if self.is_warm_precompile(&address) {
             return false;
         }
-
-        if self.accessed_addresses.contains(&address) {
-            return false;
+        let inserted = self.accessed_addresses.insert(address);
+        if inserted && !self.checkpoints.is_empty() {
+            self.journal
+                .push(SubstateJournalEntry::AccessedAddress(address));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_address_accessed(&address))
-            .unwrap_or_default();
-
-        // Note: Do not simplify this expression, it uses `||` to avoid executing the right hand
-        //   expression if not necessary.
-        #[expect(clippy::nonminimal_bool, reason = "order of evaluation matters")]
-        !(is_present || !self.accessed_addresses.insert(address))
+        inserted
     }
 
     /// Return whether an address has already been accessed.
+    #[inline]
     pub fn is_address_accessed(&self, address: &Address) -> bool {
-        // Precompiles are always warm; the chain shares one `fork`, so this is consistent across
-        // sub-frame substates.
-        self.is_warm_precompile(address)
-            || self.accessed_addresses.contains(address)
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_address_accessed(address))
-                .unwrap_or_default()
+        self.is_warm_precompile(address) || self.accessed_addresses.contains(address)
     }
 
     /// Mark an address as a new account and return whether is was already marked.
+    #[inline]
     pub fn add_created_account(&mut self, address: Address) -> bool {
-        if self.created_accounts.contains(&address) {
-            return true;
+        let inserted = self.created_accounts.insert(address);
+        if inserted && !self.checkpoints.is_empty() {
+            self.journal
+                .push(SubstateJournalEntry::CreatedAccount(address));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_account_created(&address))
-            .unwrap_or_default();
-
-        is_present || !self.created_accounts.insert(address)
+        !inserted
     }
 
     /// Return whether an address has already been marked as a new account.
+    #[inline]
     pub fn is_account_created(&self, address: &Address) -> bool {
         self.created_accounts.contains(address)
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_account_created(address))
-                .unwrap_or_default()
     }
 
     /// Return the data associated with a transient storage entry, or zero if not present.
+    #[inline]
     pub fn get_transient(&self, to: &Address, key: &U256) -> U256 {
         self.transient_storage
             .get(&(*to, *key))
             .copied()
-            .unwrap_or_else(|| {
-                self.parent
-                    .as_ref()
-                    .map(|parent| parent.get_transient(to, key))
-                    .unwrap_or_default()
-            })
+            .unwrap_or_default()
     }
 
-    /// Return the data associated with a transient storage entry, or zero if not present.
+    /// Set the data associated with a transient storage entry.
+    #[inline]
     pub fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
-        self.transient_storage.insert((*to, *key), value);
+        let prev = self.transient_storage.insert((*to, *key), value);
+        if !self.checkpoints.is_empty() {
+            self.journal.push(SubstateJournalEntry::TransientStorage {
+                key: (*to, *key),
+                prev,
+            });
+        }
     }
 
     /// Clear all transient storage (used between frames in frame transactions).
     pub fn clear_transient_storage(&mut self) {
-        self.transient_storage.clear();
+        if self.checkpoints.is_empty() {
+            self.transient_storage.clear();
+        } else {
+            for (key, val) in self.transient_storage.drain() {
+                self.journal.push(SubstateJournalEntry::TransientStorage {
+                    key,
+                    prev: Some(val),
+                });
+            }
+        }
     }
 
     /// Extract all logs in order.
+    #[inline]
     pub fn extract_logs(&self) -> Vec<Log> {
-        fn inner(substrate: &Substate, target: &mut Vec<Log>) {
-            if let Some(parent) = substrate.parent.as_deref() {
-                inner(parent, target);
-            }
-
-            target.extend_from_slice(&substrate.logs);
-        }
-
-        let mut logs = Vec::new();
-        inner(self, &mut logs);
-
-        logs
+        self.logs.clone()
     }
 
     /// Return a clone of the current sub-substate's logs only, excluding parent logs.
     /// Used by EIP-8141 frame execution to capture per-frame log deltas for
     /// `frame_receipts[i].logs`. Must be called after `push_backup()` and before
     /// `commit_backup()` to return only the logs emitted during the current scope.
+    #[inline]
     pub fn current_logs(&self) -> Vec<Log> {
-        self.logs.clone()
+        let start = self.checkpoints.last().map_or(0, |cp| cp.logs_len);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "checkpoint logs_len <= self.logs.len()"
+        )]
+        self.logs[start..].to_vec()
     }
 
     /// Number of logs in the current scope, without cloning them. Used to slice
     /// out a single frame's logs after `run_execution` has already committed the
     /// frame's backup up into this scope.
+    #[inline]
     pub fn logs_len(&self) -> usize {
-        self.logs.len()
+        let start = self.checkpoints.last().map_or(0, |cp| cp.logs_len);
+        self.logs.len().saturating_sub(start)
     }
 
     /// Push a log record.
+    #[inline]
     pub fn add_log(&mut self, log: Log) {
         self.logs.push(log);
     }
@@ -617,8 +569,11 @@ pub struct VM<'a> {
     /// The transaction being executed. Borrowed for the VM's lifetime (the caller owns it for at
     /// least that long), avoiding a per-tx deep clone of the access/authorization lists.
     pub tx: &'a Transaction,
-    /// Execution hooks for tracing and debugging.
-    pub hooks: Vec<Rc<RefCell<dyn Hook>>>,
+    /// Execution hooks for tracing and debugging (zero-alloc on L1).
+    pub hooks: VmHooks,
+    /// Cached EIP-7623 / EIP-7976 floor gas from `validate_min_gas_limit`, reused in
+    /// `finalize_execution` so calldata isn't re-scanned or cloned.
+    pub cached_min_gas_used: Option<u64>,
     /// Original storage values before transaction (for SSTORE gas calculation),
     /// keyed first by account to avoid hashing the full tuple on each access.
     /// Seeded: contracts choose the keys at both levels.
@@ -1074,10 +1029,8 @@ impl<'a> VM<'a> {
         // `BackupHook`, or L2 dropping it), and `add_hook` keeps it in sync for the `BackupHook`
         // that `stateless_execute` installs after construction. L1 block execution installs no
         // `BackupHook` (see `l1_hooks`), so the backup is dead once the cache is restored.
-        let hooks = get_hooks(&vm_type);
-        let preserve_top_level_backup = hooks
-            .iter()
-            .any(|hook| hook.borrow().reads_top_level_backup());
+        let hooks = VmHooks::from_vm_type(&vm_type);
+        let preserve_top_level_backup = hooks.reads_top_level_backup();
 
         let mut vm = Self {
             call_frames: Vec::new(),
@@ -1085,6 +1038,7 @@ impl<'a> VM<'a> {
             db,
             tx,
             hooks,
+            cached_min_gas_used: None,
             storage_original_values: Default::default(),
             tracer,
             opcode_tracer: LevmOpcodeTracer::disabled(),
@@ -1134,19 +1088,21 @@ impl<'a> VM<'a> {
             stateless_validator,
         };
 
-        let call_type = if is_create {
-            CallType::CREATE
-        } else {
-            CallType::CALL
-        };
-        vm.tracer.enter(
-            call_type,
-            vm.env.origin,
-            callee,
-            vm.tx.value(),
-            vm.env.gas_limit,
-            &vm.tx.data().clone().into(),
-        )?;
+        if vm.tracer.active {
+            let call_type = if is_create {
+                CallType::CREATE
+            } else {
+                CallType::CALL
+            };
+            vm.tracer.enter(
+                call_type,
+                vm.env.origin,
+                callee,
+                vm.tx.value(),
+                vm.env.gas_limit,
+                &vm.tx.data().clone().into(),
+            )?;
+        }
 
         #[cfg(feature = "debug")]
         {
@@ -1157,11 +1113,9 @@ impl<'a> VM<'a> {
         Ok(vm)
     }
 
-    fn add_hook(&mut self, hook: impl Hook + 'static) {
-        // Keep `preserve_top_level_backup` in sync: a hook added after construction (e.g. the
-        // `BackupHook` in `stateless_execute`) may read the top-level backup in `finalize_execution`.
-        self.preserve_top_level_backup |= hook.reads_top_level_backup();
-        self.hooks.push(Rc::new(RefCell::new(hook)));
+    fn enable_backup_hook(&mut self) {
+        self.hooks.enable_backup();
+        self.preserve_top_level_backup = self.hooks.reads_top_level_backup();
     }
 
     /// EIP-8037: Charge state gas, drawing from reservoir first, spilling to gas_remaining if exhausted.
@@ -2095,9 +2049,7 @@ impl<'a> VM<'a> {
                 // exit could not roll back this committed frame's state.
                 if result.0 {
                     if in_atomic_batch {
-                        self.merge_call_frame_backup_with_parent(
-                            &finished_frame.call_frame_backup,
-                        )?;
+                        self.merge_call_frame_backup_with_parent(finished_frame.call_frame_backup)?;
                     } else {
                         tx_level_backup.absorb(&finished_frame.call_frame_backup);
                     }
@@ -3345,10 +3297,8 @@ impl<'a> VM<'a> {
 
     /// Executes without making changes to the cache.
     pub fn stateless_execute(&mut self) -> Result<ExecutionReport, VMError> {
-        // Add backup hook to restore state after execution. `add_hook` flips
-        // `preserve_top_level_backup` on via `Hook::reads_top_level_backup`, so the backup is
-        // cloned (not moved out) on the revert paths even though this VM was built with L1 `vm_type`.
-        self.add_hook(BackupHook::default());
+        // Add backup hook to restore state after execution.
+        self.enable_backup_hook();
         let report = self.execute()?;
         // Restore cache to the state before execution.
         self.db.undo_last_transaction()?;
@@ -3356,45 +3306,54 @@ impl<'a> VM<'a> {
     }
 
     fn prepare_execution(&mut self) -> Result<(), VMError> {
-        // Clone each hook's `Rc` (cheap refcount bump) so the borrow on `self.hooks` is released
-        // and `self` can be passed mutably — without `self.hooks.clone()`'s per-tx `Vec` realloc.
-        // `self.hooks` is not mutated during the loop, so `get(i)` is always `Some` in range.
-        for i in 0..self.hooks.len() {
-            if let Some(hook) = self.hooks.get(i).map(Rc::clone) {
-                hook.borrow_mut().prepare_execution(self)?;
+        match mem::replace(&mut self.hooks, VmHooks::Empty) {
+            VmHooks::Empty => Ok(()),
+            VmHooks::L1 => {
+                self.hooks = VmHooks::L1;
+                DefaultHook.prepare_execution(self)
+            }
+            VmHooks::L1WithBackup(mut backup) => {
+                let res = DefaultHook
+                    .prepare_execution(self)
+                    .and_then(|()| backup.prepare_execution(self));
+                self.hooks = VmHooks::L1WithBackup(backup);
+                res
+            }
+            VmHooks::L2(mut pair) => {
+                let res = pair
+                    .0
+                    .prepare_execution(self)
+                    .and_then(|()| pair.1.prepare_execution(self));
+                self.hooks = VmHooks::L2(pair);
+                res
             }
         }
-
-        Ok(())
     }
 
     fn finalize_execution(
         &mut self,
         mut ctx_result: ContextResult,
     ) -> Result<ExecutionReport, VMError> {
-        // EIP-8037: On top-level tx failure (REVERT, ExceptionalHalt, or OOG), the
-        // execution portion of state gas has already been refilled into the reservoir by
-        // the top-frame `refill_frame_state_gas` (seeded at the post-intrinsic baseline in
-        // `add_intrinsic_gas` and fired on revert/halt in `handle_opcode_error` /
-        // `handle_opcode_result`). The intrinsic portion stays in `state_gas_used` so block
-        // accounting bills it. No reservoir-move is performed here. A create-tx collision
-        // rolls its own in-region `NEW_ACCOUNT` charge (if any) back to the frame's entry
-        // baseline inside `handle_create_transaction`'s collision branch, so there is
-        // nothing left to refill here either (see that function).
-        //
-        // EIP-8037: there is no longer a separate create-failure `NEW_ACCOUNT`
-        // refund here. The charge itself (`prepare_execution`) is now
-        // conditioned on `get_pre_state_account(created_addr) == EMPTY_ACCOUNT`, so it
-        // simply never fires for an already-alive target (positive balance implies
-        // non-empty pre-state) and is rolled back by `handle_create_transaction` on
-        // collision — matching EELS v7, which drops the created-target-alive output flag
-        // entirely because `prepare_dispatch` never runs for a colliding create.
-
-        // See `prepare_execution`: per-hook `Rc::clone` avoids the `self.hooks.clone()` realloc.
-        for i in 0..self.hooks.len() {
-            if let Some(hook) = self.hooks.get(i).map(Rc::clone) {
-                hook.borrow_mut()
-                    .finalize_execution(self, &mut ctx_result)?;
+        match mem::replace(&mut self.hooks, VmHooks::Empty) {
+            VmHooks::Empty => {}
+            VmHooks::L1 => {
+                self.hooks = VmHooks::L1;
+                DefaultHook.finalize_execution(self, &mut ctx_result)?;
+            }
+            VmHooks::L1WithBackup(mut backup) => {
+                let res = DefaultHook
+                    .finalize_execution(self, &mut ctx_result)
+                    .and_then(|()| backup.finalize_execution(self, &mut ctx_result));
+                self.hooks = VmHooks::L1WithBackup(backup);
+                res?;
+            }
+            VmHooks::L2(mut pair) => {
+                let res = pair
+                    .0
+                    .finalize_execution(self, &mut ctx_result)
+                    .and_then(|()| pair.1.finalize_execution(self, &mut ctx_result));
+                self.hooks = VmHooks::L2(pair);
+                res?;
             }
         }
 
@@ -3631,7 +3590,8 @@ impl<'a> VM<'a> {
             substate: Substate::default(),
             db,
             tx,
-            hooks: Vec::new(),
+            hooks: VmHooks::Empty,
+            cached_min_gas_used: None,
             storage_original_values: Default::default(),
             tracer: LevmCallTracer::disabled(),
             opcode_tracer: LevmOpcodeTracer::disabled(),
