@@ -1,0 +1,5 @@
+# This workspace needs Rust 1.95 or newer (`if let` match guards), so it pins its own toolchain
+# rather than inheriting ethrex's. bin/zisk builds with ZisK's own toolchain instead.
+[toolchain]
+channel = "1.97.1"
+profile = "default"

@@ -32,7 +32,9 @@ members = [
 # zkevm_bench is a standalone workspace: it hard-depends on zisk (lib-c),
 # which is x86-64-only (nasm + x86 asm) and cannot build on arm/macos. Keeping
 # it out of the root workspace keeps default builds, lint and Docker portable.
+# guest-program-v2 is a standalone workspace too, with its own lockfile.
 exclude = [
+  "crates/guest-program-v2",
   "crates/vm/levm/bench/revm_comparison",
   "tooling/zkevm_bench",
 ]
