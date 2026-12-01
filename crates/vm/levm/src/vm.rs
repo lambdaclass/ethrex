@@ -1491,11 +1491,12 @@ impl<'a> VM<'a> {
 
         // Evict codes the region inserted, mirroring `restore_cache_state`: a stale
         // by-hash cache entry would hide a later read of the same hash from the store.
+        // Codes the block access list provided are kept (see `evict_reverted_code`).
         for code_hash in backup
             .inserted_code_hashes
             .split_off(marker.code_hashes_len)
         {
-            self.db.codes.remove(&code_hash);
+            self.db.evict_reverted_code(&code_hash);
         }
 
         self.current_call_frame.call_frame_backup = backup;
@@ -1933,6 +1934,7 @@ impl<'a> VM<'a> {
             // SENDER frame kept the funds). Static validation guarantees only
             // SENDER frames reach here with a non-zero value.
             let value_transfer_reverted = if !frame.value.is_zero() {
+                self.db.observe_balance(sender);
                 let sender_balance = self.db.get_account(sender)?.info.balance;
                 frame_value_exceeds_balance(sender_balance, frame.value)
             } else {
@@ -2639,6 +2641,7 @@ impl<'a> VM<'a> {
             self.substate.push_backup();
 
             let value_transfer_reverted = if !frame.value.is_zero() {
+                self.db.observe_balance(sender);
                 let sender_balance = self.db.get_account(sender)?.info.balance;
                 frame_value_exceeds_balance(sender_balance, frame.value)
             } else {
