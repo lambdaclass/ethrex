@@ -354,9 +354,9 @@ impl RpcHandler for NewPayloadWithWitnessV4Request {
 /// and then parses that text again into the param's type: for a payload that is a second
 /// pass over hundreds of kilobytes. Parsing the params inside the envelope needs the method
 /// first, so only a single request object whose `method` comes before its `params` (the
-/// order consensus clients send) is parsed here. Any other body, every malformed one
-/// included, returns `None`, and the caller parses it the usual way, so the answer to it,
-/// and every error code, stays what it was.
+/// order Lighthouse, for one, serializes its requests in) is parsed here. Any other body,
+/// every malformed one included, returns `None`, and the caller parses it the usual way,
+/// so the answer to it, and every error code, stays what it was.
 pub(crate) fn parse_new_payload_v4_in_one_pass(
     body: &str,
 ) -> Option<(RpcRequestId, NewPayloadV4Request)> {
