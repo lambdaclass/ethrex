@@ -145,9 +145,9 @@ pub async fn run_ef_test_tx(
     // Build the tx first so it outlives the VM (the VM borrows it). The Type-4-create edge case
     // is detected here, before the VM exists, just as it was inside the old `prepare_vm_for_tx`.
     let levm_execution_result = match build_tx_for_vector(vector, test) {
-        Err(EFTestRunnerError::EIP7702ShouldNotBeCreateType) => Err(VMError::from(
-            TxValidationError::Type4TxContractCreation,
-        )),
+        Err(EFTestRunnerError::EIP7702ShouldNotBeCreateType) => {
+            Err(VMError::from(TxValidationError::Type4TxContractCreation))
+        }
         Err(error) => return Err(error),
         Ok(tx) => match prepare_vm_for_tx(&tx, vector, test, fork, &mut db) {
             Err(error) => return Err(error),
