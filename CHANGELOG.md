@@ -14,6 +14,7 @@
 
 ### 2026-11-30
 
+- Decode engine payload transactions, re-encode them and hash their transactions trie leaves in parallel on a 4-thread pool, and look the payload's block up in the store while it is built: on a 374-block replay of heavy mainnet blocks, newPayload time outside block execution 4.43 → 3.07 ms and −2.3% per block [#7597](https://github.com/lambdaclass/ethrex/pull/7597)
 - Resolve each state root's trie layer chain once, enable whole-key memtable bloom filters on the trie-node and flat key-value column families, and use a HyperClockCache for RocksDB's block cache: a 300-block mainnet replay with a warm page cache −5.9% per block (30.4 → 27.6 ms) and a 374-block replay of heavy mainnet blocks −4.4%, plus −2.0% from the HyperClockCache [#7596](https://github.com/lambdaclass/ethrex/pull/7596)
 
 ### 2026-11-27

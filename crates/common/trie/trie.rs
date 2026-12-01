@@ -20,6 +20,7 @@ pub mod logger;
 mod nibbles;
 pub mod node;
 mod node_hash;
+mod ordered;
 pub mod rkyv_utils;
 mod rlp;
 #[cfg(test)]
@@ -58,6 +59,7 @@ pub use self::db::{InMemoryTrieDB, TrieDB};
 #[cfg(feature = "std")]
 pub use self::logger::{TrieLogger, TrieWitness};
 pub use self::nibbles::Nibbles;
+pub use self::ordered::OrderedTrie;
 #[cfg(feature = "std")]
 pub use self::threadpool::ThreadPool;
 pub use self::verify_range::verify_range;
