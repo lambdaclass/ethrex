@@ -7,25 +7,35 @@ use ethrex_common::{
     },
 };
 use ethrex_crypto::Crypto;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Clone)]
 pub struct GuestProgramStateWrapper {
-    inner: Arc<Mutex<GuestProgramState>>,
+    inner: Arc<RwLock<GuestProgramState>>,
     crypto: Arc<dyn Crypto + Send + Sync>,
 }
 
 impl GuestProgramStateWrapper {
     pub fn new(db: GuestProgramState, crypto: Arc<dyn Crypto + Send + Sync>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(db)),
+            inner: Arc::new(RwLock::new(db)),
             crypto,
         }
     }
 
-    pub fn lock_mutex(&self) -> Result<MutexGuard<'_, GuestProgramState>, GuestProgramStateError> {
+    pub fn read_lock(
+        &self,
+    ) -> Result<RwLockReadGuard<'_, GuestProgramState>, GuestProgramStateError> {
         self.inner
-            .lock()
+            .read()
+            .map_err(|_| GuestProgramStateError::Database("Failed to lock DB".to_string()))
+    }
+
+    pub fn write_lock(
+        &self,
+    ) -> Result<RwLockWriteGuard<'_, GuestProgramState>, GuestProgramStateError> {
+        self.inner
+            .write()
             .map_err(|_| GuestProgramStateError::Database("Failed to lock DB".to_string()))
     }
 
@@ -33,16 +43,16 @@ impl GuestProgramStateWrapper {
         &mut self,
         account_updates: &[AccountUpdate],
     ) -> Result<(), GuestProgramStateError> {
-        self.lock_mutex()?
+        self.write_lock()?
             .apply_account_updates(account_updates, self.crypto.as_ref())
     }
 
     pub fn state_trie_root(&self) -> Result<H256, GuestProgramStateError> {
-        self.lock_mutex()?.state_trie_root(self.crypto.as_ref())
+        self.read_lock()?.state_trie_root(self.crypto.as_ref())
     }
 
     pub fn get_first_invalid_block_hash(&self) -> Result<Option<u64>, GuestProgramStateError> {
-        self.lock_mutex()?
+        self.read_lock()?
             .get_first_invalid_block_hash(self.crypto.as_ref())
     }
 
@@ -50,7 +60,7 @@ impl GuestProgramStateWrapper {
         &self,
         block_number: u64,
     ) -> Result<BlockHeader, GuestProgramStateError> {
-        self.lock_mutex()?
+        self.read_lock()?
             .get_block_parent_header(block_number)
             .cloned()
     }
@@ -59,49 +69,59 @@ impl GuestProgramStateWrapper {
         &self,
         blocks: &[Block],
     ) -> Result<(), GuestProgramStateError> {
-        self.lock_mutex()?
+        self.write_lock()?
             .initialize_block_header_hashes(blocks, self.crypto.as_ref())
     }
 }
 
 impl VmDatabase for GuestProgramStateWrapper {
     fn get_account_code(&self, code_hash: H256) -> Result<Code, EvmError> {
-        self.lock_mutex()
+        self.read_lock()
             .map_err(|_| EvmError::DB("Failed to lock db".to_string()))?
             .get_account_code(code_hash)
             .map_err(|e| EvmError::DB(e.to_string()))
     }
 
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
-        self.lock_mutex()
+        self.read_lock()
             .map_err(|_| EvmError::DB("Failed to lock db".to_string()))?
-            .get_account_state(address, self.crypto.as_ref())
+            .get_account_state_readonly(address, self.crypto.as_ref())
             .map_err(|e| EvmError::DB(e.to_string()))
     }
 
     fn get_block_hash(&self, block_number: u64) -> Result<H256, EvmError> {
-        self.lock_mutex()
+        self.read_lock()
             .map_err(|_| EvmError::DB("Failed to lock db".to_string()))?
             .get_block_hash(block_number, self.crypto.as_ref())
             .map_err(|e| EvmError::DB(e.to_string()))
     }
 
     fn get_chain_config(&self) -> Result<ChainConfig, EvmError> {
-        self.lock_mutex()
+        self.read_lock()
             .map_err(|_| EvmError::DB("Failed to lock db".to_string()))?
             .get_chain_config()
             .map_err(|e| EvmError::DB(e.to_string()))
     }
 
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
-        self.lock_mutex()
+        // Fast path: shared read lock once this account's storage trie root has been verified.
+        if let Some(value) = self
+            .read_lock()
+            .map_err(|_| EvmError::DB("Failed to lock db".to_string()))?
+            .try_get_storage_slot_readonly(address, key, self.crypto.as_ref())
+            .map_err(|e| EvmError::DB(e.to_string()))?
+        {
+            return Ok(value);
+        }
+        // Slow path (at most once per account): verify and record storage root under write lock.
+        self.write_lock()
             .map_err(|_| EvmError::DB("Failed to lock db".to_string()))?
             .get_storage_slot(address, key, self.crypto.as_ref())
             .map_err(|e| EvmError::DB(e.to_string()))
     }
 
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
-        self.lock_mutex()
+        self.read_lock()
             .map_err(|_| EvmError::DB("Failed to lock db".to_string()))?
             .get_code_metadata(code_hash)
             .map_err(|e| EvmError::DB(e.to_string()))
