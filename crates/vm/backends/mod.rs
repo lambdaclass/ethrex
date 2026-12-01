@@ -501,11 +501,11 @@ pub struct BlockExecutionResult {
 
 /// Per-tx gas-dimension snapshot captured at the block-execution boundary.
 /// All fields are pre-refund except `gas_spent` and `gas_refunded` which are
-/// the user-pays (post-refund) values.
+/// the user-pays (post-refund) values. The transaction is identified by its
+/// index in the block; its hash is only computed if the breakdown is logged.
 #[derive(Clone, Debug)]
 pub struct TxGasBreakdown {
     pub tx_index: usize,
-    pub tx_hash: ethrex_common::H256,
     pub status: TxStatus,
     /// Pre-refund gas used (block-level dimension under EIP-7778).
     pub gas_used: u64,
@@ -536,11 +536,7 @@ impl core::fmt::Display for TxStatus {
 }
 
 impl TxGasBreakdown {
-    pub fn from_report(
-        tx_index: usize,
-        tx_hash: ethrex_common::H256,
-        report: &ExecutionReport,
-    ) -> Self {
+    pub fn from_report(tx_index: usize, report: &ExecutionReport) -> Self {
         let status = match &report.result {
             TxResult::Success => TxStatus::Success,
             TxResult::Revert(err) if err.is_revert_opcode() => TxStatus::Revert,
@@ -548,7 +544,6 @@ impl TxGasBreakdown {
         };
         Self {
             tx_index,
-            tx_hash,
             status,
             gas_used: report.gas_used,
             gas_spent: report.gas_spent,
@@ -562,8 +557,12 @@ impl TxGasBreakdown {
 /// Emit a structured per-tx gas-dimension dump. Called from the block-validation
 /// site when `block_gas_used` disagrees with `header.gas_used`. If `breakdowns` is
 /// empty (paths that don't populate it, e.g. L2 producer), a one-liner is logged.
+/// `transactions` are the block's, which the breakdowns index into; their hashes
+/// are computed here, on this error path, rather than for every executed block.
 pub fn log_gas_used_mismatch(
     breakdowns: &[TxGasBreakdown],
+    transactions: &[Transaction],
+    crypto: &dyn Crypto,
     block_number: u64,
     actual: u64,
     expected: u64,
@@ -595,9 +594,13 @@ pub fn log_gas_used_mismatch(
         "block gas_used mismatch",
     );
     for b in breakdowns {
+        let tx_hash = transactions
+            .get(b.tx_index)
+            .map(|tx| tx.hash(crypto))
+            .unwrap_or_default();
         ::tracing::error!(
             tx_idx = b.tx_index,
-            tx_hash = %b.tx_hash,
+            tx_hash = %tx_hash,
             status = %b.status,
             gas_used = b.gas_used,
             regular = b.regular_gas_used,

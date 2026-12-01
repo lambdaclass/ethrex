@@ -821,6 +821,8 @@ impl Blockchain {
         if let Err(e) = validate_gas_used(execution_result.block_gas_used, &block.header) {
             ethrex_vm::log_gas_used_mismatch(
                 &execution_result.tx_gas_breakdowns,
+                &block.body.transactions,
+                &NativeCrypto,
                 block.header.number,
                 execution_result.block_gas_used,
                 block.header.gas_used,
@@ -1276,6 +1278,8 @@ impl Blockchain {
                         {
                             ethrex_vm::log_gas_used_mismatch(
                                 &execution_result.tx_gas_breakdowns,
+                                &block.body.transactions,
+                                &NativeCrypto,
                                 block.header.number,
                                 execution_result.block_gas_used,
                                 block.header.gas_used,
