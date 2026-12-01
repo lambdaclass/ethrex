@@ -424,9 +424,8 @@ pub async fn default_context_with_storage(storage: Store) -> TestContext {
     context_with(storage, syncer, peer_handler)
 }
 
-/// Like [`default_context_with_storage`], without a sync manager or peer handler.
-/// Their actor threads outlive the test (about 30 per context), so prefer this
-/// for tests that need neither.
+/// Like [`default_context_with_storage`], without a sync manager or peer handler, for
+/// tests that need neither.
 pub fn context_without_p2p(storage: Store) -> TestContext {
     context_with(storage, None, None)
 }
@@ -508,8 +507,12 @@ pub async fn dummy_peer_handler() -> PeerHandler {
 
 /// Creates a dummy RLPx initiator actor for tests
 /// This should only be used in tests
+///
+/// The actor runs on the caller's runtime and ends with it. On a thread of its own it
+/// kept a runtime alive for the rest of the test binary, two per test context, and the
+/// binary then hit the macOS CI runner's per-task thread cap.
 pub async fn dummy_actor(peer_table: PeerTable) -> ActorRef<RLPxInitiator> {
-    RLPxInitiator::spawn_on_thread(dummy_p2p_context(peer_table).await)
+    RLPxInitiator::spawn(dummy_p2p_context(peer_table).await)
 }
 
 /// Creates a dummy P2PContext for tests
