@@ -1,0 +1,5 @@
+[workspace]
+resolver = "3"
+# bin/zisk is its own workspace: it is the only crate that links ziskos, so the host
+# lockfile never carries ZisK's dependency tree.
+members = ["crates/*", "conformance", "fuzz-diff"]

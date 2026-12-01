@@ -1,0 +1,18 @@
+[package]
+name = "conformance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+crypto = { path = "../crates/crypto", features = ["host"] }
+evm = { path = "../crates/evm" }
+primitives = { path = "../crates/primitives" }
+ssz = { path = "../crates/ssz" }
+stateless = { path = "../crates/stateless" }
+trie = { path = "../crates/trie" }
+# The encoder of the 0x1401 inputs `emit-vectors bpo2-stateless` builds, the format only this
+# crate defines (host only; `stateless-validator-common` v0.18.1 of `ere-guests`).
+stateless-validator-common = { git = "https://github.com/eth-act/ere-guests", rev = "9ef4d98dcec2aed0f5b3bba7fbecf025679ec949" }
