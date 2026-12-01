@@ -44,7 +44,6 @@
 
 pub mod call_bundle;
 pub mod constants;
-mod deferred_drop;
 pub mod error;
 pub mod fork_choice;
 mod glamsterdam;
@@ -1498,8 +1497,8 @@ impl Blockchain {
 
         let exec_merkle_end_instant = Instant::now();
 
-        // The warmer's per-transaction results are spent; free them off the import path.
-        deferred_drop::drop_in_background(warmed_txs);
+        // The warmer's per-transaction results are spent; free them on the drop thread.
+        let _ = DROP_SENDER.send(Box::new(warmed_txs));
 
         Ok((
             execution_result,
@@ -3015,15 +3014,16 @@ impl Blockchain {
 
         // Execution is done with the VM's state. Its account, storage and code maps, and the
         // caching layer's entries (already handed to the next block when carried), are the
-        // bulk of the block's memory: free them off the import path. Only memory moves; the
-        // database handles stay with `vm` and are released here as before.
-        deferred_drop::drop_in_background((
+        // bulk of the block's memory: free them on the drop thread. Only memory moves; the
+        // database handles stay with `vm` and are released here as before, so no store
+        // reference outlives the import.
+        let _ = DROP_SENDER.send(Box::new((
             std::mem::take(&mut vm.db.current_accounts_state),
             std::mem::take(&mut vm.db.initial_accounts_state),
             std::mem::take(&mut vm.db.codes),
             std::mem::take(&mut vm.db.code_metadata),
             vm.db.store.take_entries(),
-        ));
+        )));
 
         let (gas_used, gas_limit, block_number, transactions_count) = (
             block.header.gas_used,
@@ -3122,8 +3122,8 @@ impl Blockchain {
                 METRICS_BAL.slot_count.set(slot_count as i64);
             }
         );
-        // Free the block access list, when this is its last reference, off the import path.
-        deferred_drop::drop_in_background(input_bal);
+        // Free the block access list, when this is its last reference, on the drop thread.
+        let _ = DROP_SENDER.send(Box::new(input_bal));
 
         Ok((produced_bal, witness, result))
     }
