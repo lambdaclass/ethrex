@@ -5533,7 +5533,7 @@ pub fn compute_sharded_storage_root(
         // recompute serially for a bit-identical result. Rare (full storage clear).
         return serial_storage_root(
             storage,
-            &session,
+            session,
             hashed_address,
             storage_root,
             hashed_storage,
