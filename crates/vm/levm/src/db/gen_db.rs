@@ -799,16 +799,22 @@ impl GeneralizedDatabase {
 
             let code = if initial_state_account.info.code_hash != new_state_account.info.code_hash {
                 acc_info_updated = true;
-                // code should be in `codes`
-                Some(
-                    self.codes
-                        .get(&new_state_account.info.code_hash)
-                        .ok_or_else(|| {
-                            VMError::Internal(InternalError::Custom(format!(
-                                "Failed to get code for account {address}"
-                            )))
-                        })?,
-                )
+                if new_state_account.info.code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
+                {
+                    Some(Code::default())
+                } else {
+                    // code should be in `codes`
+                    Some(
+                        self.codes
+                            .get(&new_state_account.info.code_hash)
+                            .cloned()
+                            .ok_or_else(|| {
+                                VMError::Internal(InternalError::Custom(format!(
+                                    "Failed to get code for account {address}"
+                                )))
+                            })?,
+                    )
+                }
             } else {
                 None
             };
@@ -866,7 +872,7 @@ impl GeneralizedDatabase {
                 address: *address,
                 removed,
                 info,
-                code: code.cloned(),
+                code,
                 added_storage,
                 removed_storage,
             };
@@ -912,17 +918,22 @@ impl GeneralizedDatabase {
 
             let code = if initial_state_account.info.code_hash != new_state_account.info.code_hash {
                 acc_info_updated = true;
-                // code should be in `codes`
-                Some(
-                    self.codes
-                        .get(&new_state_account.info.code_hash)
-                        .cloned()
-                        .ok_or_else(|| {
-                            VMError::Internal(InternalError::Custom(format!(
-                                "Failed to get code for account {address}"
-                            )))
-                        })?,
-                )
+                if new_state_account.info.code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
+                {
+                    Some(Code::default())
+                } else {
+                    // code should be in `codes`
+                    Some(
+                        self.codes
+                            .get(&new_state_account.info.code_hash)
+                            .cloned()
+                            .ok_or_else(|| {
+                                VMError::Internal(InternalError::Custom(format!(
+                                    "Failed to get code for account {address}"
+                                )))
+                            })?,
+                    )
+                }
             } else {
                 None
             };
