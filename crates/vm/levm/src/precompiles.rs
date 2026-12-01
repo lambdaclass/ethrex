@@ -274,7 +274,71 @@ pub fn precompiles_for_fork(fork: Fork) -> impl Iterator<Item = Precompile> {
         .filter(move |precompile| precompile.active_since_fork <= fork)
 }
 
+/// Number of [`Fork`] variants: `Fork` is `repr(u8)` with discriminants `0..=LStar`.
+#[expect(
+    clippy::as_conversions,
+    reason = "fieldless repr(u8) enum discriminant"
+)]
+const FORK_COUNT: usize = Fork::LStar as usize + 1;
+
+/// For each fork, bit `n` is set when the precompile at address `n` (below 32) is active
+/// at that fork. Built from [`PRECOMPILES`], so the two cannot disagree.
+#[expect(
+    clippy::as_conversions,
+    clippy::indexing_slicing,
+    reason = "const evaluation over fixed-size arrays, every index in bounds"
+)]
+const LOW_PRECOMPILES_BY_FORK: [u32; FORK_COUNT] = {
+    let mut table = [0u32; FORK_COUNT];
+    let mut fork = 0;
+    while fork < FORK_COUNT {
+        let mut i = 0;
+        while i < PRECOMPILES.len() {
+            let precompile = &PRECOMPILES[i];
+            let bytes = precompile.address.0;
+            let mut low = bytes[19] < 32;
+            let mut j = 0;
+            while j < 19 {
+                low = low && bytes[j] == 0;
+                j += 1;
+            }
+            if low && precompile.active_since_fork as usize <= fork {
+                table[fork] |= 1 << bytes[19];
+            }
+            i += 1;
+        }
+        fork += 1;
+    }
+    table
+};
+
+/// Whether `address` dispatches as a precompile at `fork`.
+///
+/// Every precompile address is zero but for its last two bytes, so nearly every call
+/// target is rejected by its first bytes alone; the addresses below 32 are a bit test
+/// against [`LOW_PRECOMPILES_BY_FORK`].
+#[inline]
 pub fn is_precompile(address: &Address, fork: Fork, vm_type: VMType) -> bool {
+    if address.0[..18] != [0u8; 18] {
+        return false;
+    }
+    let index = u16::from_be_bytes([address.0[18], address.0[19]]);
+    if index < 32 {
+        #[expect(
+            clippy::as_conversions,
+            reason = "fieldless repr(u8) enum discriminant"
+        )]
+        let mask = LOW_PRECOMPILES_BY_FORK
+            .get(fork as usize)
+            .copied()
+            .unwrap_or_default();
+        return (mask >> index) & 1 == 1;
+    }
+    is_precompile_by_table(address, fork, vm_type)
+}
+
+/// [`is_precompile`] by a scan of the precompile table, for the addresses at or above 32.
+fn is_precompile_by_table(address: &Address, fork: Fork, vm_type: VMType) -> bool {
     if fork >= Fork::LStar && matches!(vm_type, VMType::L1) && *address == EXECUTE.address {
         return true;
     }
@@ -1844,6 +1908,105 @@ mod tests {
         ));
         // LStar on L1: is a precompile.
         assert!(is_precompile(&execute_addr, Fork::LStar, VMType::L1));
+    }
+
+    const ALL_FORKS: [Fork; FORK_COUNT] = [
+        Fork::Frontier,
+        Fork::FrontierThawing,
+        Fork::Homestead,
+        Fork::DaoFork,
+        Fork::Tangerine,
+        Fork::SpuriousDragon,
+        Fork::Byzantium,
+        Fork::Constantinople,
+        Fork::Petersburg,
+        Fork::Istanbul,
+        Fork::MuirGlacier,
+        Fork::Berlin,
+        Fork::London,
+        Fork::ArrowGlacier,
+        Fork::GrayGlacier,
+        Fork::Paris,
+        Fork::Shanghai,
+        Fork::Cancun,
+        Fork::Prague,
+        Fork::Osaka,
+        Fork::BPO1,
+        Fork::BPO2,
+        Fork::BPO3,
+        Fork::BPO4,
+        Fork::BPO5,
+        Fork::Amsterdam,
+        Fork::Hegota,
+        Fork::LStar,
+    ];
+
+    /// Addresses an `is_precompile` check can see: every address up to `0x200`, each
+    /// precompile with one of its leading bytes set, and pseudo-random addresses.
+    fn addresses_to_check() -> Vec<Address> {
+        let mut addresses = Vec::new();
+        for index in 0u16..=0x200 {
+            let mut bytes = [0u8; 20];
+            bytes[18..].copy_from_slice(&index.to_be_bytes());
+            addresses.push(Address::from(bytes));
+        }
+        for precompile in PRECOMPILES.iter().chain([&EXECUTE]) {
+            for byte in 0..18 {
+                let mut bytes = precompile.address.0;
+                bytes[byte] = 1;
+                addresses.push(Address::from(bytes));
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..20_000 {
+            let mut bytes = [0u8; 20];
+            for byte in bytes.iter_mut() {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                *byte = state.to_be_bytes()[0];
+            }
+            addresses.push(Address::from(bytes));
+        }
+        addresses
+    }
+
+    /// The constant-time check agrees with the scan of the precompile table for every
+    /// fork, on L1 and L2, at every address it may be asked about.
+    #[test]
+    fn is_precompile_matches_the_precompile_table() {
+        assert_eq!(ALL_FORKS.last().copied(), Some(Fork::LStar));
+        let addresses = addresses_to_check();
+        for fork in ALL_FORKS {
+            for vm_type in [VMType::L1, VMType::L2(Default::default())] {
+                for address in &addresses {
+                    assert_eq!(
+                        is_precompile(address, fork, vm_type),
+                        is_precompile_by_table(address, fork, vm_type),
+                        "{address:#x} at {fork:?} on {vm_type:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The active set at the forks where it changes, counted from the bit table.
+    #[test]
+    fn low_precompiles_by_fork_counts() {
+        let count = |fork: Fork| {
+            (0u16..32)
+                .filter(|index| {
+                    let mut bytes = [0u8; 20];
+                    bytes[18..].copy_from_slice(&index.to_be_bytes());
+                    is_precompile(&Address::from(bytes), fork, VMType::L1)
+                })
+                .count()
+        };
+        assert_eq!(count(Fork::GrayGlacier), 0);
+        assert_eq!(count(Fork::Paris), 9);
+        assert_eq!(count(Fork::Cancun), 10);
+        assert_eq!(count(Fork::Prague), 17);
+        assert_eq!(count(Fork::LStar), 17);
     }
 }
 
