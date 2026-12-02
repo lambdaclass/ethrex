@@ -932,6 +932,7 @@ impl<'a> VM<'a> {
             stateless_validator,
             Stack::default(),
             Memory::default(),
+            None,
         )
     }
 
@@ -959,6 +960,37 @@ impl<'a> VM<'a> {
         memory_pool: &mut Vec<Memory>,
         initcode_pool: &mut Vec<InitcodeBuffer>,
     ) -> Result<Self, VMError> {
+        Self::new_pooled_with_substate(
+            env,
+            db,
+            tx,
+            tracer,
+            vm_type,
+            crypto,
+            stateless_validator,
+            stack_pool,
+            memory_pool,
+            initcode_pool,
+            None,
+        )
+    }
+
+    /// Like [`VM::new_pooled`], additionally reusing a cleared [`Substate`] across transactions
+    /// in the same block to avoid per-tx HashMap/HashSet/Vec heap allocation churn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_pooled_with_substate(
+        env: Environment,
+        db: &'a mut GeneralizedDatabase,
+        tx: &'a Transaction,
+        tracer: LevmCallTracer,
+        vm_type: VMType,
+        crypto: &'a dyn Crypto,
+        stateless_validator: Option<&'a dyn crate::StatelessValidator>,
+        stack_pool: &mut Vec<Stack>,
+        memory_pool: &mut Vec<Memory>,
+        initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: Option<&mut Option<Substate>>,
+    ) -> Result<Self, VMError> {
         // Reuse a pooled stack for the root frame. `clear()` only resets the offset (no zeroing),
         // which is sound because the EVM never reads stack slots it didn't write — the same
         // invariant that already makes sub-frame pooling safe.
@@ -969,6 +1001,7 @@ impl<'a> VM<'a> {
         // the root buffer is pooled: sub-frame memories are `Rc` clones of it (`next_memory`).
         let mut root_memory = memory_pool.pop().unwrap_or_default();
         root_memory.reset_for_reuse();
+        let pooled_substate = substate_pool.and_then(Option::take);
         let mut vm = Self::new_with_root_stack(
             env,
             db,
@@ -979,6 +1012,7 @@ impl<'a> VM<'a> {
             stateless_validator,
             root_stack,
             root_memory,
+            pooled_substate,
         )?;
         // Adopt the caller's pooled stacks for sub-frames; returned via `reclaim_into`.
         mem::swap(&mut vm.stack_pool, stack_pool);
@@ -995,14 +1029,30 @@ impl<'a> VM<'a> {
     /// pooled initcode buffers to `initcode_pool`.
     /// Must run on both the success and error paths of [`VM::execute`].
     pub fn reclaim_into(
-        mut self,
+        self,
         stack_pool: &mut Vec<Stack>,
         memory_pool: &mut Vec<Memory>,
         initcode_pool: &mut Vec<InitcodeBuffer>,
     ) {
+        self.reclaim_into_with_substate(stack_pool, memory_pool, initcode_pool, None);
+    }
+
+    /// Like [`VM::reclaim_into`], also returning the VM's [`Substate`] to `substate_pool`
+    /// so the next transaction reuses its hash tables and journal buffers.
+    pub fn reclaim_into_with_substate(
+        mut self,
+        stack_pool: &mut Vec<Stack>,
+        memory_pool: &mut Vec<Memory>,
+        initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: Option<&mut Option<Substate>>,
+    ) {
         // Hand the internal sub-frame pool back to the caller first.
         mem::swap(&mut self.stack_pool, stack_pool);
         mem::swap(&mut self.initcode_pool, initcode_pool);
+        if let Some(pool) = substate_pool {
+            self.substate.clear_for_pool();
+            *pool = Some(self.substate);
+        }
         // Then reclaim the root frame's stack. Moving it out by value (VM/CallFrame have no Drop)
         // avoids leaving a fresh 32 KB `Stack::default()` placeholder behind — which a
         // `mem::take`/`mem::replace` against an empty pool would force, defeating the win on
@@ -1044,10 +1094,17 @@ impl<'a> VM<'a> {
         stateless_validator: Option<&'a dyn crate::StatelessValidator>,
         root_stack: Stack,
         root_memory: Memory,
+        pooled_substate: Option<Substate>,
     ) -> Result<Self, VMError> {
         db.tx_backup = None; // If BackupHook is enabled, it will contain backup at the end of tx execution.
 
-        let mut substate = Substate::initialize(&env, tx)?;
+        let mut substate = match pooled_substate {
+            Some(mut s) => {
+                s.reset_for_reuse(&env, tx);
+                s
+            }
+            None => Substate::initialize(&env, tx)?,
+        };
 
         let (callee, is_create) = Self::get_tx_callee(tx, db, &env, &mut substate)?;
 
@@ -4183,6 +4240,76 @@ impl Substate {
 
         Ok(substate)
     }
+
+    /// Clears all per-transaction entries while retaining bounded buffer capacities so the
+    /// allocation can be parked in a per-block pool without retaining unbounded memory from
+    /// unusually large transactions.
+    pub(crate) fn clear_for_pool(&mut self) {
+        self.journal.clear();
+        if self.journal.capacity() > 1024 {
+            self.journal.shrink_to(256);
+        }
+        self.checkpoints.clear();
+        if self.checkpoints.capacity() > 64 {
+            self.checkpoints.shrink_to(16);
+        }
+        self.selfdestruct_set.clear();
+        if self.selfdestruct_set.capacity() > 64 {
+            self.selfdestruct_set.shrink_to(0);
+        }
+        self.accessed_addresses.clear();
+        if self.accessed_addresses.capacity() > 256 {
+            self.accessed_addresses.shrink_to(64);
+        }
+        self.accessed_storage_slots.clear();
+        if self.accessed_storage_slots.capacity() > 512 {
+            self.accessed_storage_slots.shrink_to(64);
+        }
+        self.initial_access_list_addresses.clear();
+        if self.initial_access_list_addresses.capacity() > 64 {
+            self.initial_access_list_addresses.shrink_to(0);
+        }
+        self.created_accounts.clear();
+        if self.created_accounts.capacity() > 64 {
+            self.created_accounts.shrink_to(0);
+        }
+        self.refunded_gas = 0;
+        self.transient_storage.clear();
+        if self.transient_storage.capacity() > 64 {
+            self.transient_storage.shrink_to(0);
+        }
+        self.logs.clear();
+        if self.logs.capacity() > 64 {
+            self.logs.shrink_to(0);
+        }
+    }
+
+    /// Resets a pooled `Substate` to the exact initial state produced by [`Substate::initialize`].
+    pub(crate) fn reset_for_reuse(&mut self, env: &Environment, tx: &Transaction) {
+        self.clear_for_pool();
+        let fork = env.config.fork;
+        self.fork = fork;
+
+        self.accessed_addresses.insert(env.origin);
+        if fork >= Fork::Shanghai {
+            self.accessed_addresses.insert(env.coinbase);
+        }
+        for (address, keys) in tx.access_list() {
+            self.accessed_addresses.insert(*address);
+            if keys.is_empty() {
+                self.initial_access_list_addresses.push(*address);
+            }
+            for slot in keys {
+                self.accessed_storage_slots.insert(
+                    (*address, *slot),
+                    SlotAccess {
+                        warm: true,
+                        original: None,
+                    },
+                );
+            }
+        }
+    }
 }
 
 // Test-support surface for the EIP-8037 state-gas reservoir/clamp-spill unit tests, which live
@@ -4305,5 +4432,97 @@ impl<'a> VM<'a> {
     }
     pub fn frame_state_gas_spilled(&self) -> u64 {
         self.current_call_frame.frame_state_gas_spilled
+    }
+}
+
+#[cfg(test)]
+mod substate_pool_tests {
+    use super::*;
+    use ethrex_common::types::{EIP2930Transaction, TxKind};
+
+    #[test]
+    fn substate_reset_for_reuse_matches_fresh_initialize() -> Result<(), VMError> {
+        let env = Environment {
+            origin: Address::from_low_u64_be(0x1111),
+            coinbase: Address::from_low_u64_be(0x2222),
+            config: crate::EVMConfig {
+                fork: Fork::Osaka,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let access_addr_empty = Address::from_low_u64_be(0x3333);
+        let access_addr_slots = Address::from_low_u64_be(0x4444);
+        let slot1 = H256::from_low_u64_be(0xAA);
+        let slot2 = H256::from_low_u64_be(0xBB);
+
+        let tx = Transaction::EIP2930Transaction(EIP2930Transaction {
+            to: TxKind::Call(Address::from_low_u64_be(0x5555)),
+            access_list: vec![
+                (access_addr_empty, vec![]),
+                (access_addr_slots, vec![slot1, slot2]),
+            ],
+            ..Default::default()
+        });
+
+        let fresh = Substate::initialize(&env, &tx)?;
+
+        // Dirty an existing substate with every kind of mutation before resetting.
+        let mut pooled = Substate::initialize(&env, &tx)?;
+        pooled.push_backup();
+        pooled.add_selfdestruct(Address::from_low_u64_be(0x9999));
+        pooled.add_accessed_address(Address::from_low_u64_be(0x8888));
+        pooled.add_accessed_slot(
+            Address::from_low_u64_be(0x8888),
+            H256::from_low_u64_be(0x77),
+        );
+        pooled.add_created_account(Address::from_low_u64_be(0x7777));
+        pooled.transient_storage.insert(
+            (Address::from_low_u64_be(0x8888), U256::from(1u64)),
+            U256::from(42u64),
+        );
+        pooled.add_log(Log {
+            address: Address::from_low_u64_be(0x8888),
+            topics: vec![],
+            data: Bytes::from_static(b"dirty"),
+        });
+        pooled.refunded_gas = 123_456;
+
+        pooled.reset_for_reuse(&env, &tx);
+
+        assert_eq!(pooled.fork, fresh.fork);
+        assert_eq!(pooled.refunded_gas, 0);
+        assert!(pooled.journal.is_empty());
+        assert!(pooled.checkpoints.is_empty());
+        assert!(pooled.selfdestruct_set.is_empty());
+        assert!(pooled.created_accounts.is_empty());
+        assert!(pooled.transient_storage.is_empty());
+        assert!(pooled.logs.is_empty());
+        assert_eq!(
+            pooled.initial_access_list_addresses,
+            fresh.initial_access_list_addresses
+        );
+        assert_eq!(
+            pooled.accessed_addresses.len(),
+            fresh.accessed_addresses.len()
+        );
+        for a in &fresh.accessed_addresses {
+            assert!(pooled.accessed_addresses.contains(a));
+        }
+        assert_eq!(
+            pooled.accessed_storage_slots.len(),
+            fresh.accessed_storage_slots.len()
+        );
+        for (k, v) in &fresh.accessed_storage_slots {
+            assert_eq!(
+                pooled
+                    .accessed_storage_slots
+                    .get(k)
+                    .map(|pv| (pv.warm, pv.original)),
+                Some((v.warm, v.original))
+            );
+        }
+        Ok(())
     }
 }
