@@ -274,12 +274,37 @@ pub fn precompiles_for_fork(fork: Fork) -> impl Iterator<Item = Precompile> {
         .filter(move |precompile| precompile.active_since_fork <= fork)
 }
 
+#[inline]
 pub fn is_precompile(address: &Address, fork: Fork, vm_type: VMType) -> bool {
-    if fork >= Fork::LStar && matches!(vm_type, VMType::L1) && *address == EXECUTE.address {
+    // All Ethereum precompiles live in 0x00..0001..0x0101; reject normal addresses in 3 instructions.
+    if address.0[..18] != [0u8; 18] {
+        return false;
+    }
+    let n = u16::from_be_bytes([address.0[18], address.0[19]]);
+    if n == 0 {
+        return false;
+    }
+    let max_contiguous: u16 = if fork >= Fork::Prague {
+        17
+    } else if fork >= Fork::Cancun {
+        10
+    } else if fork >= Fork::Istanbul {
+        9
+    } else if fork >= Fork::Byzantium {
+        8
+    } else {
+        4
+    };
+    if n <= max_contiguous {
         return true;
     }
-    (matches!(vm_type, VMType::L2(_)) && *address == P256VERIFY.address)
-        || precompiles_for_fork(fork).any(|precompile| precompile.address == *address)
+    if n == 0x100 {
+        return fork >= Fork::Osaka || matches!(vm_type, VMType::L2(_));
+    }
+    if n == 0x101 {
+        return fork >= Fork::LStar && matches!(vm_type, VMType::L1);
+    }
+    false
 }
 
 /// Precompile-dispatch changes requested by a geth State Override Set. Simulation-only:
@@ -550,7 +575,7 @@ pub fn execute_precompile(
     }
 
     if address[0..18] != [0u8; 18] {
-        return Err(VMError::Internal(InternalError::InvalidPrecompileAddress));
+        return Err(VMError::from(InternalError::InvalidPrecompileAddress));
     }
     let index = u16::from_be_bytes([address[18], address[19]]) as usize;
 
@@ -558,7 +583,7 @@ pub fn execute_precompile(
         .get(index)
         .copied()
         .flatten()
-        .ok_or(VMError::Internal(InternalError::InvalidPrecompileAddress))?;
+        .ok_or_else(|| VMError::from(InternalError::InvalidPrecompileAddress))?;
 
     // Check cache (skip identity -- copy is cheaper than lookup -- and large inputs)
     let cache = cache.filter(|_| {

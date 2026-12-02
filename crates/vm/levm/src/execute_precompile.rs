@@ -46,7 +46,7 @@ pub fn execute_precompile(
     stateless_validator: Option<&dyn crate::StatelessValidator>,
 ) -> Result<Bytes, VMError> {
     let validator = stateless_validator.ok_or_else(|| {
-        VMError::Internal(InternalError::Custom(
+        VMError::from(InternalError::Custom(
             "EXECUTE precompile requires a StatelessValidator but none was provided".to_string(),
         ))
     })?;
@@ -70,7 +70,7 @@ fn run_execute(
     // attacker-controlled, hence CALL-level failures rather than invariants.
     let (schema_bytes, body) = calldata
         .split_first_chunk::<STATELESS_INPUT_SCHEMA_ID_SIZE>()
-        .ok_or(VMError::from(PrecompileError::ExecuteInvalidInput))?;
+        .ok_or_else(|| VMError::from(PrecompileError::ExecuteInvalidInput))?;
     let schema_id = u16::from_be_bytes(*schema_bytes);
     if schema_id != STATELESS_INPUT_SCHEMA_ID {
         return Err(VMError::from(PrecompileError::ExecuteInvalidInput));
@@ -102,7 +102,7 @@ fn run_execute(
 
     use ethrex_common::types::stateless_ssz::SszStatelessValidationResult;
     let parsed = SszStatelessValidationResult::from_ssz_bytes(&result).map_err(|e| {
-        VMError::Internal(InternalError::Custom(format!(
+        VMError::from(InternalError::Custom(format!(
             "EXECUTE: bad validation result: {e}"
         )))
     })?;

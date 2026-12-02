@@ -100,7 +100,7 @@ pub fn apply_approve(
             match vm.decrease_account_balance(frame_target, tx_cost) {
                 Ok(()) => {}
                 Err(InternalError::Underflow) => return Err(VMError::RevertOpcode),
-                Err(e) => return Err(VMError::Internal(e)),
+                Err(e) => return Err(VMError::from(e)),
             }
 
             let ctx = vm
@@ -147,7 +147,7 @@ pub fn apply_approve(
             match vm.decrease_account_balance(frame_target, tx_cost) {
                 Ok(()) => {}
                 Err(InternalError::Underflow) => return Err(VMError::RevertOpcode),
-                Err(e) => return Err(VMError::Internal(e)),
+                Err(e) => return Err(VMError::from(e)),
             }
 
             let ctx = vm

@@ -2992,55 +2992,155 @@ impl Store {
         state_trie: &mut Trie,
         account_updates: impl IntoIterator<Item = &'a AccountUpdate>,
     ) -> Result<AccountUpdatesList, StoreError> {
-        let mut ret_storage_updates = Vec::new();
-        let mut code_updates = Vec::new();
+        let updates: Vec<&'a AccountUpdate> = account_updates.into_iter().collect();
         let state_root = state_trie.hash_no_commit(&NativeCrypto);
-        for update in account_updates {
-            let hashed_address = hash_address_fixed(&update.address);
-            if update.removed {
-                // Remove account from trie
-                state_trie.remove(hashed_address.as_bytes())?;
-                continue;
+
+        // Parallelize per-account storage trie updates when addresses are unique and at least
+        // two accounts touch storage; fall back to sequential execution otherwise (e.g. if a
+        // caller passes multiple updates for the same address in order).
+        let mut seen =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(updates.len(), Default::default());
+        let mut all_unique = true;
+        let mut storage_accounts = 0usize;
+        for update in &updates {
+            if !seen.insert(update.address) {
+                all_unique = false;
+                break;
             }
-            // Add or update AccountState in the trie
-            // Fetch current state or create a new state to be inserted
-            let mut account_state = match state_trie.get(hashed_address.as_bytes())? {
-                Some(encoded_state) => AccountState::decode(&encoded_state)?,
-                None => AccountState::default(),
-            };
-            if update.removed_storage {
-                account_state.storage_root = EMPTY_TRIE_HASH;
+            if !update.removed && !update.added_storage.is_empty() {
+                storage_accounts += 1;
             }
-            if let Some(info) = &update.info {
-                account_state.nonce = info.nonce;
-                account_state.balance = info.balance;
-                account_state.code_hash = info.code_hash;
-                // Store updated code in DB
-                if let Some(code) = &update.code {
-                    code_updates.push((info.code_hash, code.clone()));
+        }
+
+        let mut ret_storage_updates = Vec::with_capacity(storage_accounts);
+        let mut code_updates = Vec::new();
+
+        if all_unique && storage_accounts > 1 {
+            let mut storage_work = Vec::with_capacity(storage_accounts);
+            for update in updates {
+                let hashed_address = hash_address_fixed(&update.address);
+                if update.removed {
+                    state_trie.remove(hashed_address.as_bytes())?;
+                    continue;
                 }
-            }
-            // Store the added storage in the account's storage trie and compute its new root
-            if !update.added_storage.is_empty() {
-                let mut storage_trie =
-                    self.open_storage_trie(hashed_address, state_root, account_state.storage_root)?;
-                for (storage_key, storage_value) in &update.added_storage {
-                    let hashed_key = hash_key(storage_key);
-                    if storage_value.is_zero() {
-                        storage_trie.remove(&hashed_key)?;
-                    } else {
-                        storage_trie.insert(hashed_key, storage_value.encode_to_vec())?;
+                let mut account_state = match state_trie.get(hashed_address.as_bytes())? {
+                    Some(encoded_state) => AccountState::decode(&encoded_state)?,
+                    None => AccountState::default(),
+                };
+                if update.removed_storage {
+                    account_state.storage_root = EMPTY_TRIE_HASH;
+                }
+                if let Some(info) = &update.info {
+                    account_state.nonce = info.nonce;
+                    account_state.balance = info.balance;
+                    account_state.code_hash = info.code_hash;
+                    if let Some(code) = &update.code {
+                        code_updates.push((info.code_hash, code.clone()));
                     }
                 }
-                let (storage_hash, storage_updates) =
-                    storage_trie.collect_changes_since_last_hash(&NativeCrypto);
-                account_state.storage_root = storage_hash;
-                ret_storage_updates.push((hashed_address, storage_updates));
+                if !update.added_storage.is_empty() {
+                    storage_work.push((hashed_address, account_state, &update.added_storage));
+                } else {
+                    state_trie.insert(
+                        hashed_address.as_bytes().to_vec(),
+                        account_state.encode_to_vec(),
+                    )?;
+                }
             }
-            state_trie.insert(
-                hashed_address.as_bytes().to_vec(),
-                account_state.encode_to_vec(),
-            )?;
+
+            // Acquire layer cache BEFORE opening the storage read view (matching serial
+            // `open_storage_trie`) so a concurrent layer flush cannot pair an older DB
+            // view with a pruned cache.
+            let cache = self.gated_snapshot(state_root)?;
+            let read_view = self.backend.begin_read()?;
+            let last_written = self.last_written()?;
+
+            let computed = storage_work
+                .into_par_iter()
+                .map(|(hashed_address, mut account_state, added_storage)| {
+                    let mut storage_trie = self.open_storage_trie_shared(
+                        hashed_address,
+                        state_root,
+                        account_state.storage_root,
+                        read_view.clone(),
+                        cache.clone(),
+                        last_written.clone(),
+                    )?;
+                    for (storage_key, storage_value) in added_storage {
+                        let hashed_key = hash_key_fixed(storage_key);
+                        if storage_value.is_zero() {
+                            storage_trie.remove(&hashed_key)?;
+                        } else {
+                            storage_trie
+                                .insert(hashed_key.to_vec(), storage_value.encode_to_vec())?;
+                        }
+                    }
+                    let (storage_hash, storage_updates) =
+                        storage_trie.collect_changes_since_last_hash(&NativeCrypto);
+                    account_state.storage_root = storage_hash;
+                    Ok((hashed_address, account_state, storage_updates))
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
+
+            for (hashed_address, account_state, storage_updates) in computed {
+                ret_storage_updates.push((hashed_address, storage_updates));
+                state_trie.insert(
+                    hashed_address.as_bytes().to_vec(),
+                    account_state.encode_to_vec(),
+                )?;
+            }
+        } else {
+            for update in updates {
+                let hashed_address = hash_address_fixed(&update.address);
+                if update.removed {
+                    // Remove account from trie
+                    state_trie.remove(hashed_address.as_bytes())?;
+                    continue;
+                }
+                // Add or update AccountState in the trie
+                // Fetch current state or create a new state to be inserted
+                let mut account_state = match state_trie.get(hashed_address.as_bytes())? {
+                    Some(encoded_state) => AccountState::decode(&encoded_state)?,
+                    None => AccountState::default(),
+                };
+                if update.removed_storage {
+                    account_state.storage_root = EMPTY_TRIE_HASH;
+                }
+                if let Some(info) = &update.info {
+                    account_state.nonce = info.nonce;
+                    account_state.balance = info.balance;
+                    account_state.code_hash = info.code_hash;
+                    // Store updated code in DB
+                    if let Some(code) = &update.code {
+                        code_updates.push((info.code_hash, code.clone()));
+                    }
+                }
+                // Store the added storage in the account's storage trie and compute its new root
+                if !update.added_storage.is_empty() {
+                    let mut storage_trie = self.open_storage_trie(
+                        hashed_address,
+                        state_root,
+                        account_state.storage_root,
+                    )?;
+                    for (storage_key, storage_value) in &update.added_storage {
+                        let hashed_key = hash_key_fixed(storage_key);
+                        if storage_value.is_zero() {
+                            storage_trie.remove(&hashed_key)?;
+                        } else {
+                            storage_trie
+                                .insert(hashed_key.to_vec(), storage_value.encode_to_vec())?;
+                        }
+                    }
+                    let (storage_hash, storage_updates) =
+                        storage_trie.collect_changes_since_last_hash(&NativeCrypto);
+                    account_state.storage_root = storage_hash;
+                    ret_storage_updates.push((hashed_address, storage_updates));
+                }
+                state_trie.insert(
+                    hashed_address.as_bytes().to_vec(),
+                    account_state.encode_to_vec(),
+                )?;
+            }
         }
         let (state_trie_hash, state_updates) =
             state_trie.collect_changes_since_last_hash(&NativeCrypto);
@@ -9518,5 +9618,48 @@ mod state_view_tests {
     fn state_view_is_pinned_across_a_commit_rocksdb() {
         let dir = tempfile::tempdir().unwrap();
         state_view_is_pinned_across_a_commit(Store::new(dir.path(), EngineType::RocksDB).unwrap());
+    }
+
+    #[test]
+    fn parallel_storage_trie_merkleization_matches_sequential() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let mut updates = Vec::new();
+        for i in 1..=24u64 {
+            let mut added_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+            for s in 1..=8u64 {
+                added_storage.insert(H256::from_low_u64_be(s), U256::from(i * 100 + s));
+            }
+            updates.push(AccountUpdate {
+                address: Address::from_low_u64_be(i),
+                removed: false,
+                info: Some(AccountInfo {
+                    nonce: i,
+                    balance: U256::from(i * 1000),
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                }),
+                code: None,
+                added_storage,
+                removed_storage: false,
+            });
+        }
+
+        // Parallel path (24 unique accounts with storage updates).
+        let mut par_trie = store.open_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let par_res = store
+            .apply_account_updates_from_trie_batch(&mut par_trie, &updates)
+            .unwrap();
+
+        // Force sequential path by applying one account at a time onto an identical trie.
+        let mut seq_trie = store.open_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let mut seq_root = EMPTY_TRIE_HASH;
+        for u in &updates {
+            let step = store
+                .apply_account_updates_from_trie_batch(&mut seq_trie, std::iter::once(u))
+                .unwrap();
+            seq_root = step.state_trie_hash;
+        }
+
+        assert_eq!(par_res.state_trie_hash, seq_root);
+        assert_eq!(par_res.storage_updates.len(), 24);
     }
 }

@@ -128,11 +128,11 @@ impl OpcodeHandler for OpIsZeroHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::ISZERO)?;
 
-        // In-place top mutation: no pop/push, no `offset` write.
+        // In-place top mutation with `store_u64` (avoids AVX store-forwarding stall on ISZERO -> JUMPI).
         let slot = vm.current_call_frame.stack.top_mut()?;
         #[expect(clippy::as_conversions, reason = "safe")]
         let z = slot.is_zero() as u64;
-        *slot = z.into();
+        store_u64(slot, z);
 
         Ok(OpcodeResult::Continue)
     }
@@ -204,14 +204,18 @@ impl OpcodeHandler for OpByteHandler {
             .increase_consumed_gas(gas_cost::BYTE)?;
 
         let (&index, slot) = vm.current_call_frame.stack.pop1_and_top_mut()?;
-        *slot = match u8::try_from(index) {
-            #[expect(
-                clippy::arithmetic_side_effects,
-                reason = "x < 32 guard prevents overflow"
-            )]
-            Ok(x) if x < 32 => U256::from(shift_right(slot, 8 * (31 - x), 0).0[0] & 0xff),
-            _ => U256::zero(),
+        let byte_val: u64 = if (index.0[1] | index.0[2] | index.0[3]) == 0 && index.0[0] < 32 {
+            #[expect(clippy::as_conversions, reason = "index.0[0] < 32")]
+            let idx = index.0[0] as usize;
+            #[expect(clippy::arithmetic_side_effects, reason = "idx < 32")]
+            let le_byte = 31 - idx;
+            #[expect(clippy::indexing_slicing, reason = "le_byte / 8 < 4")]
+            let limb = slot.0[le_byte >> 3];
+            (limb >> ((le_byte & 7) << 3)) & 0xff
+        } else {
+            0
         };
+        store_u64(slot, byte_val);
 
         Ok(OpcodeResult::Continue)
     }
@@ -276,7 +280,7 @@ impl OpcodeHandler for OpSarHandler {
 /// opcode reads the slot with one 32-byte load, which cannot be forwarded from several
 /// narrower stores and waits for them to commit.
 #[inline(always)]
-fn store_u64(slot: &mut U256, value: u64) {
+pub(crate) fn store_u64(slot: &mut U256, value: u64) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
     #[expect(
         unsafe_code,
@@ -304,7 +308,7 @@ fn store_u64(slot: &mut U256, value: u64) {
 /// stays in registers: a limb index computed at run time sends it through a stack
 /// temporary, which the next load has to wait on.
 #[inline(always)]
-fn shift_right(value: &U256, shift: u8, fill: u64) -> U256 {
+pub(crate) fn shift_right(value: &U256, shift: u8, fill: u64) -> U256 {
     let bits = u32::from(shift % 64);
     match shift / 64 {
         0 => shift_right_words::<0>(&value.0, bits, fill),
@@ -316,7 +320,7 @@ fn shift_right(value: &U256, shift: u8, fill: u64) -> U256 {
 
 /// `value << shift`, see [`shift_right`].
 #[inline(always)]
-fn shift_left(value: &U256, shift: u8) -> U256 {
+pub(crate) fn shift_left(value: &U256, shift: u8) -> U256 {
     let bits = u32::from(shift % 64);
     match shift / 64 {
         0 => shift_left_words::<0>(&value.0, bits),

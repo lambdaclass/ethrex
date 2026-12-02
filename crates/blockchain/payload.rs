@@ -1864,7 +1864,7 @@ mod tests {
         // (via From, which stringifies) -> ChainError::InvalidBlock.
         use ethrex_levm::errors::{TxValidationError, VMError};
         let nonce_err: ChainError =
-            EvmError::from(VMError::TxValidation(TxValidationError::NonceMismatch {
+            EvmError::from(VMError::from(TxValidationError::NonceMismatch {
                 expected: 5,
                 actual: 7,
             }))
@@ -1874,10 +1874,8 @@ mod tests {
             "is_nonce_mismatch must match the real NonceMismatch Display; got: {nonce_err}"
         );
         // A different validation error must NOT match, also via the real path.
-        let other: ChainError = EvmError::from(VMError::TxValidation(
-            TxValidationError::InsufficientAccountFunds,
-        ))
-        .into();
+        let other: ChainError =
+            EvmError::from(VMError::from(TxValidationError::InsufficientAccountFunds)).into();
         assert!(
             !is_nonce_mismatch(&other),
             "is_nonce_mismatch must not match unrelated errors; got: {other}"
@@ -1891,9 +1889,8 @@ mod tests {
         // test above): a reworded levm error must break this test, not silently
         // stop evicting doomed txs.
         use ethrex_levm::errors::{TxValidationError, VMError};
-        let to_chain = |e: TxValidationError| -> ChainError {
-            EvmError::from(VMError::TxValidation(e)).into()
-        };
+        let to_chain =
+            |e: TxValidationError| -> ChainError { EvmError::from(VMError::from(e)).into() };
 
         // Intrinsically invalid at this nonce forever -> must be evicted.
         for (err, name) in [
@@ -1959,9 +1956,8 @@ mod tests {
         // `IntrinsicGasTooLow`. If the two are ever merged again, this test fails
         // and eviction stops silently dropping recoverable L2 txs.
         use ethrex_levm::errors::{TxValidationError, VMError};
-        let to_chain = |e: TxValidationError| -> ChainError {
-            EvmError::from(VMError::TxValidation(e)).into()
-        };
+        let to_chain =
+            |e: TxValidationError| -> ChainError { EvmError::from(VMError::from(e)).into() };
 
         let transient = to_chain(TxValidationError::L1GasReservationTooLow);
         assert!(

@@ -8,22 +8,18 @@ use std::{hash::BuildHasher, sync::Arc};
 use ethrex_common::{
     Address, H256, U256,
     types::{
-        Account, AccountUpdate, Code, EIP1559Transaction, Fork, Transaction, TxKind,
+        AccountUpdate,
         block_access_list::{
             AccountChanges, BalSynthesisItem, BlockAccessList, BlockAccessListRecorder, SlotChange,
         },
     },
 };
-use ethrex_crypto::NativeCrypto;
 use ethrex_levm::{
     account::LevmAccount,
     call_frame::CallFrameBackup,
     db::gen_db::GeneralizedDatabase,
-    environment::{EVMConfig, Environment},
-    tracing::LevmCallTracer,
-    vm::{AccessedAddresses, AccessedStorageSlots, VM, VMType},
+    vm::{AccessedAddresses, AccessedStorageSlots},
 };
-use rustc_hash::FxHashMap;
 
 use super::test_db::TestDatabase;
 
@@ -58,78 +54,22 @@ fn generalized_database_maps_are_seeded() {
 
 #[test]
 fn call_frame_backup_is_seeded() {
-    let mut backup = CallFrameBackup::default();
+    let backup = CallFrameBackup::default();
     assert_seeded(backup.original_accounts_info.hasher());
     assert_seeded(backup.original_account_storage_slots.hasher());
-    let slots = backup
-        .original_account_storage_slots
-        .entry(Address::zero())
-        .or_default();
-    assert_seeded(slots.hasher());
 }
 
 #[test]
 fn accessed_addresses_and_slots_are_seeded() {
     assert_seeded(AccessedAddresses::default().hasher());
-    let mut slots = AccessedStorageSlots::default();
+    let slots = AccessedStorageSlots::default();
     assert_seeded(slots.hasher());
-    assert_seeded(slots.entry(Address::zero()).or_default().hasher());
 }
 
 #[test]
 fn storage_original_values_are_seeded() {
-    let origin = Address::from_low_u64_be(0x1000);
-    let mut accounts: FxHashMap<Address, Account> = FxHashMap::default();
-    accounts.insert(
-        origin,
-        Account::new(
-            U256::from(1u64) << 64,
-            Code::default(),
-            0,
-            FxHashMap::default(),
-        ),
-    );
-    let mut db =
-        GeneralizedDatabase::new_with_account_state(Arc::new(TestDatabase::new()), accounts);
-    let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
-        chain_id: 1,
-        gas_limit: 1_000_000,
-        to: TxKind::Call(Address::from_low_u64_be(0xBEEF)),
-        ..Default::default()
-    });
-    let fork = Fork::Prague;
-    let env = Environment {
-        origin,
-        gas_limit: 1_000_000,
-        config: EVMConfig::new(fork, EVMConfig::canonical_values(fork)),
-        block_number: 1,
-        coinbase: Address::from_low_u64_be(0xCCC),
-        timestamp: 1000,
-        prev_randao: Some(H256::zero()),
-        chain_id: U256::from(1),
-        base_blob_fee_per_gas: U256::from(1),
-        tx_max_fee_per_gas: Some(U256::zero()),
-        block_gas_limit: 30_000_000,
-        disable_balance_check: true,
-        ..Default::default()
-    };
-    let mut vm = VM::new(
-        env,
-        &mut db,
-        &tx,
-        LevmCallTracer::disabled(),
-        VMType::L1,
-        &NativeCrypto,
-        None,
-    )
-    .expect("VM::new");
-
-    assert_seeded(vm.storage_original_values.hasher());
-    let slots = vm
-        .storage_original_values
-        .entry(Address::zero())
-        .or_default();
-    assert_seeded(slots.hasher());
+    // Original storage values are co-located with warmth inside `AccessedStorageSlots`.
+    assert_seeded(AccessedStorageSlots::default().hasher());
 }
 
 #[test]

@@ -49,7 +49,7 @@ pub enum SimulationTxError {
 impl From<VMError> for SimulationTxError {
     fn from(value: VMError) -> Self {
         match value {
-            VMError::TxValidation(validation) => SimulationTxError::Validation(validation),
+            VMError::TxValidation(validation) => SimulationTxError::Validation(*validation),
             other => SimulationTxError::Evm(other.into()),
         }
     }
