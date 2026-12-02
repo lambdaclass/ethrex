@@ -1363,13 +1363,14 @@ pub(crate) async fn handle_http_request(
 pub(crate) async fn handle_authrpc_request(
     State(service_context): State<RpcApiContext>,
     body: String,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Response, StatusCode> {
     let wrapper: RpcRequestWrapper = match serde_json::from_str(&body) {
         Ok(w) => w,
         Err(_) => {
             return Ok(Json(null_id_error(RpcErr::InvalidRequest(
                 "could not parse JSON-RPC request body".to_string(),
-            ))));
+            )))
+            .into_response());
         }
     };
     // The parsed request owns copies of its params, so the body text is not needed while
@@ -1378,11 +1379,41 @@ pub(crate) async fn handle_authrpc_request(
 
     // Reject empty / oversize batches before any dispatch work.
     if let Some(err) = validate_batch(&wrapper) {
-        return Ok(Json(err));
+        return Ok(Json(err).into_response());
     }
 
     let res = match wrapper {
         RpcRequestWrapper::Single(req) => {
+            if matches!(
+                req.method.as_str(),
+                "engine_getBlobsV1" | "engine_getBlobsV2" | "engine_getBlobsV3"
+            ) && let Some(raw_res) = record_async_duration(
+                "engine",
+                req.method.as_str(),
+                Box::pin(async {
+                    crate::engine::blobs::try_handle_get_blobs_raw_json(&req, &service_context)
+                }),
+            )
+            .await
+            {
+                let outcome = match &raw_res {
+                    Ok(_) => RpcOutcome::Success,
+                    Err(err) => RpcOutcome::Error(get_error_kind(err)),
+                };
+                record_rpc_outcome("engine", req.method.as_str(), outcome);
+                return match raw_res {
+                    Ok(json_bytes) => Ok((
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        json_bytes,
+                    )
+                        .into_response()),
+                    Err(err) => Ok(Json(
+                        rpc_response(req.id, Err(err)).map_err(|_| StatusCode::BAD_REQUEST)?,
+                    )
+                    .into_response()),
+                };
+            }
             let res = map_authrpc_requests(&req, service_context).await;
             rpc_response(req.id, res).map_err(|_| StatusCode::BAD_REQUEST)?
         }
@@ -1395,7 +1426,7 @@ pub(crate) async fn handle_authrpc_request(
             serde_json::to_value(responses).map_err(|_| StatusCode::BAD_REQUEST)?
         }
     };
-    Ok(Json(res))
+    Ok(Json(res).into_response())
 }
 
 /// Handle a WebSocket connection.

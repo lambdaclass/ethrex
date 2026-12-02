@@ -174,9 +174,11 @@ fn decode_transactions_with_root(
             let mut leaf_hashes = Vec::with_capacity(encoded_transactions.len());
             for (index, encoded_tx) in encoded_transactions.iter().enumerate() {
                 let tx = encoded_tx.decode()?;
-                let canonical = tx.encode_canonical_to_vec();
-                tx.seed_hash_from_canonical(&canonical, crypto);
-                leaf_hashes.push(trie.leaf_hash(index, canonical, crypto));
+                let leaf_hash = tx.with_canonical_bytes(|canonical| {
+                    tx.seed_hash_from_canonical(canonical, crypto);
+                    trie.leaf_hash_ref(index, canonical, crypto)
+                });
+                leaf_hashes.push(leaf_hash);
                 transactions.push(tx);
             }
             let transactions_root = trie.root(&leaf_hashes, crypto);
@@ -190,9 +192,10 @@ fn decode_transactions_with_root(
             .enumerate()
             .map(|(index, encoded_tx)| {
                 let tx = encoded_tx.decode()?;
-                let canonical = tx.encode_canonical_to_vec();
-                tx.seed_hash_from_canonical(&canonical, crypto);
-                let leaf_hash = trie.leaf_hash(index, canonical, crypto);
+                let leaf_hash = tx.with_canonical_bytes(|canonical| {
+                    tx.seed_hash_from_canonical(canonical, crypto);
+                    trie.leaf_hash_ref(index, canonical, crypto)
+                });
                 Ok((tx, leaf_hash))
             })
             .collect()
@@ -247,6 +250,54 @@ impl ExecutionPayload {
             excess_blob_gas: self.excess_blob_gas,
             parent_beacon_block_root,
             // TODO: set the value properly
+            requests_hash,
+            slot_number: self.slot_number,
+            block_access_list_hash,
+            burned_fees: self.burned_fees,
+            ..Default::default()
+        };
+
+        Ok(Block::new(header, body))
+    }
+
+    /// Borrowing variant of [`Self::into_block`] that avoids cloning `transactions` and
+    /// `block_access_list` when the caller retains the payload.
+    pub fn to_block(
+        &self,
+        parent_beacon_block_root: Option<H256>,
+        requests_hash: Option<H256>,
+        block_access_list_hash: Option<H256>,
+    ) -> Result<Block, RLPDecodeError> {
+        let (transactions, transactions_root) = decode_transactions_with_root(&self.transactions)?;
+        let body = BlockBody {
+            transactions,
+            ommers: vec![],
+            withdrawals: self.withdrawals.clone(),
+        };
+        let header = BlockHeader {
+            parent_hash: self.parent_hash,
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            coinbase: self.fee_recipient,
+            state_root: self.state_root,
+            transactions_root,
+            receipts_root: self.receipts_root,
+            logs_bloom: self.logs_bloom,
+            difficulty: 0.into(),
+            number: self.block_number,
+            gas_limit: self.gas_limit,
+            gas_used: self.gas_used,
+            timestamp: self.timestamp,
+            extra_data: self.extra_data.clone(),
+            prev_randao: self.prev_randao,
+            nonce: 0,
+            base_fee_per_gas: Some(self.base_fee_per_gas),
+            withdrawals_root: body
+                .withdrawals
+                .as_ref()
+                .map(|w| compute_withdrawals_root(w, &ethrex_crypto::NativeCrypto)),
+            blob_gas_used: self.blob_gas_used,
+            excess_blob_gas: self.excess_blob_gas,
+            parent_beacon_block_root,
             requests_hash,
             slot_number: self.slot_number,
             block_access_list_hash,

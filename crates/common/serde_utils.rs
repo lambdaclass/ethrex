@@ -601,6 +601,26 @@ pub mod bool {
     }
 }
 
+/// Appends `"0x"` followed by lowercase SIMD-encoded hex for `bytes` into `out`.
+pub fn push_hex_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(b"0x");
+    let start = out.len();
+    out.resize(start + bytes.len() * 2, 0);
+    let _ = hex_simd::encode(
+        bytes,
+        hex_simd::Out::from_slice(&mut out[start..]),
+        hex_simd::AsciiCase::Lower,
+    );
+}
+
+/// Encodes `bytes` into a `"0x"`-prefixed lowercase hex `String` in a single allocation using SIMD.
+pub fn encode_hex_prefixed(bytes: &[u8]) -> String {
+    let mut buf = Vec::with_capacity(2 + bytes.len() * 2);
+    push_hex_prefixed(&mut buf, bytes);
+    // `b"0x"` and lowercase ASCII hex digits emitted by `hex_simd::encode` are always valid UTF-8.
+    String::from_utf8(buf).expect("hex_simd emits valid ASCII")
+}
+
 pub mod bytes48 {
     use super::*;
 
@@ -608,7 +628,16 @@ pub mod bytes48 {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&format!("0x{}", hex::encode(value)))
+        let mut buf = [0u8; 2 + 48 * 2];
+        buf[0] = b'0';
+        buf[1] = b'x';
+        let _ = hex_simd::encode(
+            value,
+            hex_simd::Out::from_slice(&mut buf[2..]),
+            hex_simd::AsciiCase::Lower,
+        );
+        let hex = std::str::from_utf8(&buf).expect("hex_simd emits valid ASCII");
+        serializer.serialize_str(hex)
     }
 
     pub mod vec {
@@ -653,7 +682,7 @@ pub mod blob {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&format!("0x{}", hex::encode(value)))
+        serializer.serialize_str(&encode_hex_prefixed(value))
     }
 
     pub mod vec {
@@ -700,8 +729,13 @@ fn serialize_vec_of_hex_encodables<S: Serializer, T: std::convert::AsRef<[u8]>>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     let mut seq_serializer = serializer.serialize_seq(Some(value.len()))?;
+    let mut buf = Vec::new();
     for encoded in value {
-        seq_serializer.serialize_element(&format!("0x{}", hex::encode(encoded)))?;
+        let bytes = encoded.as_ref();
+        buf.clear();
+        push_hex_prefixed(&mut buf, bytes);
+        let hex = std::str::from_utf8(&buf).expect("hex_simd emits valid ASCII");
+        seq_serializer.serialize_element(hex)?;
     }
     seq_serializer.end()
 }
