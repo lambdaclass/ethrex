@@ -142,8 +142,11 @@ const PAYLOAD_POOL_THREADS: usize = 4;
 fn payload_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(PAYLOAD_POOL_THREADS, |cpus| {
+            cpus.get().min(PAYLOAD_POOL_THREADS)
+        });
         rayon::ThreadPoolBuilder::new()
-            .num_threads(PAYLOAD_POOL_THREADS)
+            .num_threads(threads)
             .thread_name(|index| format!("engine-payload-{index}"))
             .build()
             .ok()

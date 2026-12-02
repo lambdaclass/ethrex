@@ -1576,6 +1576,8 @@ impl Blockchain {
         // (dispatching messages, collecting results) runs on the calling thread
         // via in_place_scope, so it executes concurrently with the pool tasks.
         let watcher_error: Arc<std::sync::Mutex<Option<StoreError>>> = Default::default();
+        let merkle_gate = MerkleConcurrencyGate::for_host();
+        let merkle_gate_ref = merkle_gate.as_ref();
         let result = self.merkle_pool().in_place_scope(|s| {
             // Spawn 16 unified workers (each gets clone of all 16 senders)
             for (i, rx) in workers_rx.into_iter().enumerate() {
@@ -1593,6 +1595,7 @@ impl Blockchain {
                             all_senders,
                             shutdown_rx,
                             warming_done,
+                            merkle_gate_ref,
                         )
                     }));
                     let result = match result {
@@ -1681,6 +1684,12 @@ impl Blockchain {
                 }
             }
 
+            // Execution has finished streaming updates; lift the overlap concurrency cap so
+            // all available cores can finish the final merkle tail without oversubscribing.
+            if let Some(gate) = merkle_gate_ref {
+                gate.release_overlap_cap();
+            }
+
             // Send FinishRouting — workers self-synchronize via RoutingDone exchange.
             for tx in &workers_tx {
                 tx.send(WorkerRequest::FinishRouting)
@@ -1732,7 +1741,8 @@ impl Blockchain {
             let collapsed = self.collapse_root_node(parent_header, None, root)?;
             let state_trie_hash = if let Some(root) = collapsed {
                 let mut root = NodeRef::from(root);
-                let hash = root.commit(Nibbles::default(), &mut state_updates, &NativeCrypto);
+                let hash =
+                    root.commit_sequential(Nibbles::default(), &mut state_updates, &NativeCrypto);
                 let _ = DROP_SENDER.send(Box::new(root));
                 hash.finalize(&NativeCrypto)
             } else {
@@ -2070,7 +2080,8 @@ impl Blockchain {
         let state_trie_hash =
             if let Some(root) = self.collapse_root_node(parent_header, None, root)? {
                 let mut root = NodeRef::from(root);
-                let hash = root.commit(Nibbles::default(), &mut state_updates, &NativeCrypto);
+                let hash =
+                    root.commit_sequential(Nibbles::default(), &mut state_updates, &NativeCrypto);
                 let _ = DROP_SENDER.send(Box::new(root));
                 hash.finalize(&NativeCrypto)
             } else {
@@ -4709,6 +4720,74 @@ fn collapse_root_node(
     }))
 }
 
+/// Deadlock-free concurrency gate for the 16-shard streaming merkleizer on hosts with
+/// fewer than 20 logical CPUs.
+///
+/// The merkle pool must stay at 17 threads so all 16 shard workers remain resident for
+/// cross-worker channels, but letting all 16 workers burn CPU simultaneously on a 4–8-thread
+/// NUC starves the single-threaded block executor (Core 0). Acquiring a permit ONLY around
+/// pure local CPU/DB work (never across any channel `send`/`recv`) caps active merkle threads
+/// during execution overlap and lifts the cap to `cpus` during the final merkle tail.
+struct MerkleConcurrencyGate {
+    state: std::sync::Mutex<(usize, usize)>,
+    drain_limit: usize,
+    cvar: std::sync::Condvar,
+}
+
+struct MerkleConcurrencyPermit<'a>(&'a MerkleConcurrencyGate);
+
+impl Drop for MerkleConcurrencyPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.0 = state.0.saturating_sub(1);
+        self.0.cvar.notify_one();
+    }
+}
+
+impl MerkleConcurrencyGate {
+    fn for_host() -> Option<Self> {
+        let cpus = ethrex_common::utils::effective_fast_cpus();
+        if cpus >= 20 {
+            return None;
+        }
+        let overlap_limit = (cpus / 2).clamp(2, 8);
+        let drain_limit = cpus.clamp(2, 16);
+        Some(Self {
+            state: std::sync::Mutex::new((0, overlap_limit)),
+            drain_limit,
+            cvar: std::sync::Condvar::new(),
+        })
+    }
+
+    fn acquire(&self) -> MerkleConcurrencyPermit<'_> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.0 >= state.1 {
+            state = self
+                .cvar
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state.0 += 1;
+        MerkleConcurrencyPermit(self)
+    }
+
+    fn release_overlap_cap(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.1 = self.drain_limit;
+        self.cvar.notify_all();
+    }
+}
+
 /// Collect the state trie shard, merge pre-collected nodes, and send results.
 fn collect_and_send(
     index: u8,
@@ -4716,8 +4795,12 @@ fn collect_and_send(
     pre_collected_state: &mut Vec<TrieNode>,
     storage_nodes: &mut Vec<(H256, Vec<TrieNode>)>,
     tx: Sender<CollectedStateMsg>,
+    gate: Option<&MerkleConcurrencyGate>,
 ) -> Result<(), StoreError> {
-    let (subroot, mut state_nodes) = collect_trie(index, std::mem::take(state_trie))?;
+    let (subroot, mut state_nodes) = {
+        let _permit = gate.map(MerkleConcurrencyGate::acquire);
+        collect_trie(index, std::mem::take(state_trie))?
+    };
     if !pre_collected_state.is_empty() {
         let mut pre = std::mem::take(pre_collected_state);
         pre.extend(state_nodes);
@@ -4806,6 +4889,7 @@ fn flush_storage_buffer(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_subtrie(
     storage: Store,
     rx: cb::Receiver<WorkerRequest>,
@@ -4814,6 +4898,7 @@ fn handle_subtrie(
     worker_senders: Vec<cb::Sender<WorkerRequest>>,
     shutdown_rx: cb::Receiver<()>,
     warming_done: &AtomicBool,
+    gate: Option<&MerkleConcurrencyGate>,
 ) -> Result<(), StoreError> {
     let mut state_trie = storage.open_state_trie(parent_state_root)?;
     let mut storage_nodes: Vec<(H256, Vec<TrieNode>)> = vec![];
@@ -4851,7 +4936,10 @@ fn handle_subtrie(
                 let senders = worker_senders
                     .as_ref()
                     .expect("collecting after senders dropped");
-                let (root, mut nodes) = collect_trie(index, trie)?;
+                let (root, mut nodes) = {
+                    let _permit = gate.map(MerkleConcurrencyGate::acquire);
+                    collect_trie(index, trie)?
+                };
                 if let Some(mut pre_nodes) = pre_collected_storage.remove(&prefix) {
                     pre_nodes.extend(nodes);
                     nodes = pre_nodes;
@@ -4879,6 +4967,7 @@ fn handle_subtrie(
                         &mut pre_collected_state,
                         &mut storage_nodes,
                         tx,
+                        gate,
                     )?;
                     break;
                 }
@@ -4897,6 +4986,7 @@ fn handle_subtrie(
                         return Err(StoreError::Custom("shard worker shutdown".into()));
                     }
                     if dirty {
+                        let _permit = gate.map(MerkleConcurrencyGate::acquire);
                         // Once warming is done, apply the buffered slots while execution
                         // still runs, so the drain after its last update only has what
                         // arrived since. Batches of one trie apply in arrival order, so the
@@ -4918,7 +5008,8 @@ fn handle_subtrie(
                         // collection too, since StorageShard resolution only
                         // dirties specific paths that get re-committed later.
                         if state_dirty {
-                            let mut nodes = state_trie.commit_without_storing(&NativeCrypto);
+                            let mut nodes =
+                                state_trie.commit_without_storing_sequential(&NativeCrypto);
                             nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
                             pre_collected_state.extend(nodes);
                             state_dirty = false;
@@ -4927,7 +5018,8 @@ fn handle_subtrie(
                             // Pre-collect only storage tries modified since the last idle flush.
                             for prefix in dirty_storage_tries.drain() {
                                 if let Some(trie) = storage_tries.get_mut(&prefix) {
-                                    let mut nodes = trie.commit_without_storing(&NativeCrypto);
+                                    let mut nodes =
+                                        trie.commit_without_storing_sequential(&NativeCrypto);
                                     nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
                                     if !nodes.is_empty() {
                                         pre_collected_storage
@@ -4967,36 +5059,41 @@ fn handle_subtrie(
                     .as_ref()
                     .expect("ProcessAccount after collection started");
 
-                // Always load account to warm state trie during execution overlap
-                match accounts.entry(prefix) {
-                    Entry::Occupied(_) => {}
-                    Entry::Vacant(vacant_entry) => {
-                        let account_state = match state_trie.get(prefix.as_bytes())? {
-                            Some(rlp) => {
-                                let state = AccountState::decode(&rlp)?;
-                                state_trie.insert(prefix.as_bytes().to_vec(), rlp)?;
-                                state_dirty = true;
-                                state
-                            }
-                            None => AccountState::default(),
-                        };
-                        vacant_entry.insert(account_state);
+                // Always load account and apply account-trie updates under the concurrency gate
+                // (released before any cross-worker channel sends) so account-heavy blocks cannot
+                // wake all 16 shard workers simultaneously during execution overlap on low-core hosts.
+                {
+                    let _permit = gate.map(MerkleConcurrencyGate::acquire);
+                    match accounts.entry(prefix) {
+                        Entry::Occupied(_) => {}
+                        Entry::Vacant(vacant_entry) => {
+                            let account_state = match state_trie.get(prefix.as_bytes())? {
+                                Some(rlp) => {
+                                    let state = AccountState::decode(&rlp)?;
+                                    state_trie.insert(prefix.as_bytes().to_vec(), rlp)?;
+                                    state_dirty = true;
+                                    state
+                                }
+                                None => AccountState::default(),
+                            };
+                            vacant_entry.insert(account_state);
+                        }
                     }
-                }
 
-                // Apply info immediately and insert into trie
-                if let Some(info) = info {
-                    let acct = accounts.get_mut(&prefix).expect("just loaded");
-                    acct.nonce = info.nonce;
-                    acct.balance = info.balance;
-                    acct.code_hash = info.code_hash;
-                    let path = prefix.as_bytes();
-                    if *acct != AccountState::default() {
-                        state_trie.insert(path.to_vec(), acct.encode_to_vec())?;
-                    } else {
-                        state_trie.remove(path)?;
+                    // Apply info immediately and insert into trie
+                    if let Some(info) = info {
+                        let acct = accounts.get_mut(&prefix).expect("just loaded");
+                        acct.nonce = info.nonce;
+                        acct.balance = info.balance;
+                        acct.code_hash = info.code_hash;
+                        let path = prefix.as_bytes();
+                        if *acct != AccountState::default() {
+                            state_trie.insert(path.to_vec(), acct.encode_to_vec())?;
+                        } else {
+                            state_trie.remove(path)?;
+                        }
+                        state_dirty = true;
                     }
-                    state_dirty = true;
                 }
 
                 if removed || removed_storage {
@@ -5044,6 +5141,7 @@ fn handle_subtrie(
                                 let (root, slots) = storage_buffer
                                     .remove(&prefix)
                                     .expect("buffer just inserted");
+                                let _permit = gate.map(MerkleConcurrencyGate::acquire);
                                 flush_storage_buffer(
                                     &mut storage_tries,
                                     &storage,
@@ -5086,6 +5184,7 @@ fn handle_subtrie(
                     let (root, slots) = storage_buffer
                         .remove(&prefix)
                         .expect("buffer just inserted");
+                    let _permit = gate.map(MerkleConcurrencyGate::acquire);
                     flush_storage_buffer(
                         &mut storage_tries,
                         &storage,
@@ -5123,15 +5222,18 @@ fn handle_subtrie(
                     // Routing is done: no more slots will arrive, so flush every
                     // remaining buffer into its storage trie before draining for
                     // collection. Missing this would silently drop buffered slots.
-                    for (prefix, (root, slots)) in storage_buffer.drain() {
-                        flush_storage_buffer(
-                            &mut storage_tries,
-                            &storage,
-                            parent_state_root,
-                            prefix,
-                            root,
-                            slots,
-                        )?;
+                    if !storage_buffer.is_empty() {
+                        let _permit = gate.map(MerkleConcurrencyGate::acquire);
+                        for (prefix, (root, slots)) in storage_buffer.drain() {
+                            flush_storage_buffer(
+                                &mut storage_tries,
+                                &storage,
+                                parent_state_root,
+                                prefix,
+                                root,
+                                slots,
+                            )?;
+                        }
                     }
                     collecting_storages = true;
                     routing_complete = true;
@@ -5168,14 +5270,18 @@ fn handle_subtrie(
                     // All shards received — resolve storage root
                     let mut state = storage_state.remove(&prefix).expect("shard without state");
                     let new_storage_root = if let Some(mut root) = state.storage_root {
+                        let _permit = gate.map(MerkleConcurrencyGate::acquire);
                         // Children from other shards need clear_hash to be re-committed.
                         root.choices.iter_mut().for_each(NodeRef::clear_hash);
                         let collapsed =
                             collapse_root_node(&storage, parent_state_root, Some(prefix), *root)?;
                         if let Some(root) = collapsed {
                             let mut root = NodeRef::from(root);
-                            let hash =
-                                root.commit(Nibbles::default(), &mut state.nodes, &NativeCrypto);
+                            let hash = root.commit_sequential(
+                                Nibbles::default(),
+                                &mut state.nodes,
+                                &NativeCrypto,
+                            );
                             let _ = DROP_SENDER.send(Box::new(root));
                             hash.finalize(&NativeCrypto)
                         } else {
@@ -5211,6 +5317,7 @@ fn handle_subtrie(
                             &mut pre_collected_state,
                             &mut storage_nodes,
                             tx,
+                            gate,
                         )?;
                         break;
                     }
@@ -5224,6 +5331,7 @@ fn handle_subtrie(
                         &mut pre_collected_state,
                         &mut storage_nodes,
                         tx,
+                        gate,
                     )?;
                     break;
                 }
@@ -5379,7 +5487,7 @@ fn collect_trie(index: u8, mut trie: Trie) -> Result<(Box<BranchNode>, Vec<TrieN
             .unwrap_or_else(|| Node::Branch(Box::default())),
     );
     trie.root = Node::Branch(root).into();
-    let (_, mut nodes) = trie.collect_changes_since_last_hash(&NativeCrypto);
+    let (_, mut nodes) = trie.collect_changes_since_last_hash_sequential(&NativeCrypto);
     nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
 
     let Some(Node::Branch(root)) = trie.root_node()?.map(Arc::unwrap_or_clone) else {

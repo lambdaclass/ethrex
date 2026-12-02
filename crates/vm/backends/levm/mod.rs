@@ -1727,11 +1727,6 @@ impl CommittedOverlay {
         }
         self.waiters.fetch_sub(1, Ordering::AcqRel);
     }
-
-    fn latest_nonce(&self, address: Address, max_cid: usize) -> Option<u64> {
-        let log = self.log.read().ok()?;
-        log.latest_account(address, max_cid).map(|a| a.nonce)
-    }
 }
 
 /// RAII guard that notifies sleeping Wave-2 warmer workers when block execution finishes or errors.
@@ -1876,6 +1871,16 @@ struct WarmedSlot {
     needs_overlay_warm: bool,
 }
 
+#[derive(Default)]
+struct WarmedSlotEntry {
+    slot: Mutex<WarmedSlot>,
+    cvar: Condvar,
+    #[cfg(feature = "rayon")]
+    checked_cid: AtomicUsize,
+    #[cfg(feature = "rayon")]
+    ready_for_wave2: AtomicBool,
+}
+
 /// Panic-safe generation-guarded lease that marks a transaction slot `in_flight` while a warmer
 /// worker executes it, waking execution once the result is published or aborted. Comparing
 /// `generation` prevents Wave 1 and Wave 2 from clearing each other's ownership or overwriting
@@ -1892,8 +1897,8 @@ struct InFlightGuard<'a> {
 impl<'a> InFlightGuard<'a> {
     fn finish(mut self, warmed: Option<WarmedTx>) {
         self.completed = true;
-        if let Some((lock, cvar)) = self.results.slots.get(self.position) {
-            let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = self.results.slots.get(self.position) {
+            let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.generation != self.generation {
                 return;
             }
@@ -1902,7 +1907,10 @@ impl<'a> InFlightGuard<'a> {
                 slot.tx = Some(warmed);
                 slot.needs_overlay_warm = false;
             }
-            cvar.notify_all();
+            let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
+                && slot.rewarm_count < MAX_CONFLICT_REWARMS;
+            entry.ready_for_wave2.store(ready, Ordering::Release);
+            entry.cvar.notify_all();
         }
     }
 }
@@ -1911,12 +1919,15 @@ impl<'a> InFlightGuard<'a> {
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         if !self.completed
-            && let Some((lock, cvar)) = self.results.slots.get(self.position)
+            && let Some(entry) = self.results.slots.get(self.position)
         {
-            let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.generation == self.generation {
                 slot.in_flight = false;
-                cvar.notify_all();
+                let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
+                    && slot.rewarm_count < MAX_CONFLICT_REWARMS;
+                entry.ready_for_wave2.store(ready, Ordering::Release);
+                entry.cvar.notify_all();
             }
         }
     }
@@ -1924,7 +1935,7 @@ impl Drop for InFlightGuard<'_> {
 
 /// One slot per transaction of a block, filled by the warmer and taken by execution.
 pub struct WarmedTxs {
-    slots: Box<[(Mutex<WarmedSlot>, Condvar)]>,
+    slots: Box<[WarmedSlotEntry]>,
     /// How many of the block's transactions execution has finished.
     executed: AtomicUsize,
     /// Live committed intra-block state published by execution so idle warmer cores can
@@ -1941,7 +1952,7 @@ impl WarmedTxs {
     pub fn new(transactions: usize) -> Self {
         Self {
             slots: (0..transactions)
-                .map(|_| (Mutex::new(WarmedSlot::default()), Condvar::new()))
+                .map(|_| WarmedSlotEntry::default())
                 .collect(),
             executed: AtomicUsize::new(0),
             #[cfg(feature = "rayon")]
@@ -2000,11 +2011,12 @@ impl WarmedTxs {
             if let Some((warmed, bytes)) = inner.map.remove(&tx_hash) {
                 inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
                 if warmed.prewarm_env_compatible(header, base_blob_fee_per_gas, tx)
-                    && let Some((lock, _)) = self.slots.get(pos)
+                    && let Some(entry) = self.slots.get(pos)
                 {
-                    let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
                     if slot.tx.is_none() && !slot.in_flight {
                         slot.tx = Some(warmed);
+                        entry.ready_for_wave2.store(true, Ordering::Release);
                         seeded += 1;
                     }
                 }
@@ -2015,8 +2027,10 @@ impl WarmedTxs {
 
     #[cfg(feature = "rayon")]
     fn has_warmed(&self, position: usize) -> bool {
-        self.slots.get(position).is_some_and(|(lock, _)| {
-            lock.lock()
+        self.slots.get(position).is_some_and(|entry| {
+            entry
+                .slot
+                .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .tx
                 .is_some()
@@ -2025,21 +2039,25 @@ impl WarmedTxs {
 
     #[cfg(feature = "rayon")]
     fn mark_needs_overlay_warm(&self, position: usize) {
-        if let Some((lock, _)) = self.slots.get(position) {
-            let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = self.slots.get(position) {
+            let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             slot.needs_overlay_warm = true;
+            if !slot.in_flight && slot.rewarm_count < MAX_CONFLICT_REWARMS {
+                entry.ready_for_wave2.store(true, Ordering::Release);
+            }
         }
     }
 
     #[cfg(feature = "rayon")]
     fn try_begin_in_flight(&self, position: usize) -> Option<InFlightGuard<'_>> {
-        let (lock, _) = self.slots.get(position)?;
-        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = self.slots.get(position)?;
+        let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.in_flight || slot.tx.is_some() {
             return None;
         }
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
+        entry.ready_for_wave2.store(false, Ordering::Release);
         Some(InFlightGuard {
             results: self,
             position,
@@ -2050,31 +2068,60 @@ impl WarmedTxs {
 
     /// Atomically checks whether `slots[position]` holds a `WarmedTx` that is stale relative to
     /// `overlay` at `cid` — or is a split heavy-sender transaction waiting for its sender's
-    /// committed nonce — and, if so, claims it for Wave-2 re-warming. Acquires `overlay.log`
-    /// before `slots[position]` to keep a strict lock order.
+    /// committed nonce — and, if so, claims it for Wave-2 re-warming. Performs a lock-free
+    /// pre-check on `ready_for_wave2` and `checked_cid` before touching `overlay.log`, and
+    /// acquires `overlay.log` once before `slots[position]` to keep a strict lock order.
     #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
     fn try_claim_stale(
         &self,
         position: usize,
         cid: usize,
+        tx_sender: Address,
+        tx_nonce: u64,
+        store: &dyn Database,
         coinbase: Address,
         max_rewarms: u8,
-        exact_sender_nonce_committed: bool,
     ) -> Option<InFlightGuard<'_>> {
+        let entry = self.slots.get(position)?;
+        if !entry.ready_for_wave2.load(Ordering::Acquire)
+            || entry.checked_cid.load(Ordering::Acquire) >= cid
+        {
+            return None;
+        }
         let log = self.overlay.log.read().ok()?;
-        let (lock, _) = self.slots.get(position)?;
-        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let known_nonce = log
+            .latest_account(tx_sender, cid)
+            .map(|a| a.nonce)
+            .or_else(|| store.cached_account_state(tx_sender).map(|a| a.nonce));
+        let exact_sender_nonce_committed = known_nonce == Some(tx_nonce);
+        let sender_nonce_ok = known_nonce.is_none_or(|n| n == tx_nonce);
+        let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.in_flight || slot.rewarm_count >= max_rewarms || slot.checked_cid >= cid {
+            if slot.rewarm_count >= max_rewarms {
+                entry.ready_for_wave2.store(false, Ordering::Release);
+            }
+            return None;
+        }
+        if !sender_nonce_ok {
+            slot.checked_cid = cid;
+            entry.checked_cid.store(cid, Ordering::Release);
             return None;
         }
         if slot.tx.is_none() {
             if !slot.needs_overlay_warm || !exact_sender_nonce_committed {
+                if known_nonce.is_some() {
+                    slot.checked_cid = cid;
+                    entry.checked_cid.store(cid, Ordering::Release);
+                }
                 return None;
             }
             slot.checked_cid = cid;
+            entry.checked_cid.store(cid, Ordering::Release);
             slot.generation = slot.generation.wrapping_add(1);
             slot.in_flight = true;
             slot.rewarm_count = slot.rewarm_count.saturating_add(1);
+            entry.ready_for_wave2.store(false, Ordering::Release);
             return Some(InFlightGuard {
                 results: self,
                 position,
@@ -2087,6 +2134,7 @@ impl WarmedTxs {
             .as_ref()
             .is_some_and(|w| w.is_stale_with_log(&log, cid, coinbase));
         slot.checked_cid = cid;
+        entry.checked_cid.store(cid, Ordering::Release);
         if !is_stale {
             return None;
         }
@@ -2094,6 +2142,7 @@ impl WarmedTxs {
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
         slot.rewarm_count = slot.rewarm_count.saturating_add(1);
+        entry.ready_for_wave2.store(false, Ordering::Release);
         Some(InFlightGuard {
             results: self,
             position,
@@ -2104,21 +2153,24 @@ impl WarmedTxs {
 
     #[cfg(feature = "rayon")]
     fn put(&self, position: usize, warmed: WarmedTx) {
-        if let Some((lock, cvar)) = self.slots.get(position) {
-            let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = self.slots.get(position) {
+            let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             slot.tx = Some(warmed);
             slot.in_flight = false;
-            cvar.notify_all();
+            entry
+                .ready_for_wave2
+                .store(slot.rewarm_count < MAX_CONFLICT_REWARMS, Ordering::Release);
+            entry.cvar.notify_all();
         }
     }
 
     #[cfg(feature = "rayon")]
     fn take(&self, position: usize) -> Option<WarmedTx> {
-        let (lock, _) = self.slots.get(position)?;
-        lock.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .tx
-            .take()
+        let entry = self.slots.get(position)?;
+        let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = slot.tx.take();
+        entry.ready_for_wave2.store(false, Ordering::Release);
+        taken
     }
 
     /// Marks block execution finished and wakes any waiting Wave-2 re-warming workers.
@@ -2143,8 +2195,8 @@ impl WarmedTxs {
         if rayon::current_thread_index().is_some() {
             return self.take(position);
         }
-        let (lock, cvar) = self.slots.get(position)?;
-        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = self.slots.get(position)?;
+        let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
         let deadline = std::time::Instant::now() + timeout;
         while slot.tx.is_none() && slot.in_flight {
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
@@ -2153,7 +2205,8 @@ impl WarmedTxs {
             if remaining.is_zero() {
                 break;
             }
-            let (next, wait_res) = cvar
+            let (next, wait_res) = entry
+                .cvar
                 .wait_timeout(slot, remaining)
                 .unwrap_or_else(PoisonError::into_inner);
             slot = next;
@@ -2161,6 +2214,8 @@ impl WarmedTxs {
                 break;
             }
         }
+        #[cfg(feature = "rayon")]
+        entry.ready_for_wave2.store(false, Ordering::Release);
         slot.tx.take()
     }
 
@@ -2348,8 +2403,11 @@ const WAVE2_LOOKAHEAD_WINDOW: usize = 64;
 fn wave2_rewarm_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads =
-            std::thread::available_parallelism().map_or(4, |cpus| (cpus.get() / 4).clamp(2, 4));
+        let threads = match ethrex_common::utils::effective_fast_cpus() {
+            0..=12 => 1,
+            13..=16 => 2,
+            _ => 4,
+        };
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("warm-rewarm-{i}"))
@@ -2535,7 +2593,12 @@ fn warm_io_queue() -> Option<&'static std::sync::mpsc::Sender<WarmIoJob>> {
     static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::Sender<WarmIoJob>>> =
         std::sync::OnceLock::new();
     QUEUE
-        .get_or_init(|| spawn_io_threads("warm-io", WARM_IO_THREADS))
+        .get_or_init(|| {
+            let threads = ethrex_common::utils::effective_fast_cpus()
+                .saturating_mul(4)
+                .clamp(16, WARM_IO_THREADS);
+            spawn_io_threads("warm-io", threads)
+        })
         .as_ref()
 }
 
@@ -2549,7 +2612,11 @@ fn background_io_queue() -> Option<&'static std::sync::mpsc::Sender<WarmIoJob>> 
     static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::Sender<WarmIoJob>>> =
         std::sync::OnceLock::new();
     QUEUE
-        .get_or_init(|| spawn_io_threads("warm-bg", BACKGROUND_IO_THREADS))
+        .get_or_init(|| {
+            let threads =
+                ethrex_common::utils::effective_fast_cpus().clamp(4, BACKGROUND_IO_THREADS);
+            spawn_io_threads("warm-bg", threads)
+        })
         .as_ref()
 }
 
@@ -5971,11 +6038,18 @@ impl LEVM {
         let chain_id = chain_config.chain_id;
         let base_blob_fee_per_gas = get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_config)?;
 
+        let fast_cpus = ethrex_common::utils::effective_fast_cpus();
         let discover = discovery && store_reads_are_cold();
-        // On a warm store the warmer is not competing for cold NVMe IOPS, so release the
-        // concurrent merkleizer immediately to flush storage tries in parallel with execution
-        // instead of buffering them until Wave 1 completes.
-        if !discover && let Some(done) = wave1_done {
+        // On a warm store with plenty of fast cores (>= 20), the warmer is not competing for cold
+        // NVMe IOPS or starving Core 0, so release the concurrent merkleizer immediately to flush
+        // storage tries in parallel with execution instead of buffering until Wave 1 winds down.
+        // On lower-core and hybrid P/E-core hosts (e.g. Intel i7 NUCs and 16-thread AX52s), keep
+        // the merkleizer buffered until `wave1_signal_at` so 16 shard workers do not pile onto
+        // Wave 1 + Core 0.
+        if !discover
+            && fast_cpus >= 20
+            && let Some(done) = wave1_done
+        {
             done.store(true, Ordering::Release);
         }
         // Trie paths are only worth reading ahead while reads come from the disk; from a warm
@@ -6194,8 +6268,18 @@ impl LEVM {
             .map(|_| std::sync::atomic::AtomicBool::new(false))
             .collect();
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
-        let num_workers = rayon::current_num_threads();
-        let heavy_lane_workers = (num_workers / 2).clamp(3, 8);
+        // Reserve fast-CPU headroom for Core 0 (single-threaded block executor) and the streaming
+        // receipts hasher so Wave-1 workers never oversubscribe low-core or hybrid P/E-core hosts
+        // (e.g. 14-core Intel i7 NUCs) or starve the critical-path execution thread on 16-32t servers.
+        let wave1_budget = if fast_cpus <= 4 {
+            fast_cpus.saturating_sub(1).max(1)
+        } else if fast_cpus <= 16 {
+            fast_cpus.saturating_sub(2).max(1)
+        } else {
+            fast_cpus.saturating_sub(1).max(1)
+        };
+        let num_workers = rayon::current_num_threads().min(wave1_budget).max(1);
+        let heavy_lane_workers = (num_workers / 2).clamp(1, 8).min(num_workers);
         let wave1_finished = AtomicUsize::new(0);
         let wave1_signal_at = (num_workers / 2).max(1);
         let n_txs = txs_with_sender.len();
@@ -6329,22 +6413,14 @@ impl LEVM {
                                 }
                                 let cur_cid = results.overlay.commit_id.load(Ordering::Acquire);
                                 let (tx, tx_sender) = txs_with_sender[pos];
-                                let known_nonce =
-                                    results.overlay.latest_nonce(tx_sender, cur_cid).or_else(
-                                        || store.cached_account_state(tx_sender).map(|a| a.nonce),
-                                    );
-                                let sender_nonce_ok = known_nonce.is_none_or(|n| n == tx.nonce());
-                                if !sender_nonce_ok {
-                                    pos += stride;
-                                    continue;
-                                }
-                                let exact_sender_nonce_committed = known_nonce == Some(tx.nonce());
                                 if let Some(guard) = results.try_claim_stale(
                                     pos,
                                     cur_cid,
+                                    tx_sender,
+                                    tx.nonce(),
+                                    store.as_ref(),
                                     header.coinbase,
                                     MAX_CONFLICT_REWARMS,
-                                    exact_sender_nonce_committed,
                                 ) {
                                     did_work = true;
                                     let overlay_db: Arc<dyn Database> = Arc::new(OverlayDb::new(
@@ -6402,20 +6478,29 @@ impl LEVM {
                 }
             });
         };
-        // Run Wave-2 conflict re-warming on its own small dedicated pool concurrently with Wave 1
-        // so conflicts begin re-warming as soon as `commit_id > 0` without waiting on the slowest
-        // heavy Wave-1 straggler transaction.
+        // On >= 16-CPU hosts, run Wave-2 conflict re-warming on its own small dedicated pool
+        // concurrently with Wave 1 so conflicts begin re-warming as soon as `commit_id > 0`
+        // without waiting on the slowest heavy Wave-1 straggler. On lower-core hosts (e.g.
+        // 4-8-thread NUCs), run Wave 2 sequentially after Wave 1 so it never competes with
+        // Wave 1 + Core 0 for scarce physical cores.
         if let Some(results) = results
             && n_txs > 4
             && !should_stop()
             && !results.overlay.done.load(Ordering::Acquire)
         {
-            std::thread::scope(|scope| {
-                let _ = std::thread::Builder::new()
-                    .name("warm-wave2-coord".to_string())
-                    .spawn_scoped(scope, || run_wave2(results));
+            if fast_cpus >= 16 {
+                std::thread::scope(|scope| {
+                    let _ = std::thread::Builder::new()
+                        .name("warm-wave2-coord".to_string())
+                        .spawn_scoped(scope, || run_wave2(results));
+                    run_wave1();
+                });
+            } else {
                 run_wave1();
-            });
+                if !should_stop() && !results.overlay.done.load(Ordering::Acquire) {
+                    run_wave2(results);
+                }
+            }
         } else {
             run_wave1();
         }
@@ -10116,7 +10201,7 @@ mod reuse_tests {
         slots
             .overlay
             .publish(&[(pool(), destroyed_credited)], &[], &[]);
-        let view3 = OverlayDb::new(base, slots.overlay.clone(), 3);
+        let view3 = OverlayDb::new(base.clone(), slots.overlay.clone(), 3);
         assert_eq!(
             view3.get_storage_value(pool(), key()).unwrap(),
             U256::zero()
@@ -10125,18 +10210,42 @@ mod reuse_tests {
         // `try_claim_stale` claims slot 1 once at cid=2, marks it in_flight, and returns None
         // if another worker tries concurrently.
         let guard = slots
-            .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS, false)
+            .try_claim_stale(
+                1,
+                2,
+                sender(),
+                0,
+                base.as_ref(),
+                coinbase(),
+                MAX_CONFLICT_REWARMS,
+            )
             .expect("stale slot should be claimed");
         assert!(
             slots
-                .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS, false)
+                .try_claim_stale(
+                    1,
+                    2,
+                    sender(),
+                    0,
+                    base.as_ref(),
+                    coinbase(),
+                    MAX_CONFLICT_REWARMS
+                )
                 .is_none()
         );
         guard.finish(Some(warmed()));
         // Already checked at cid=2 so should not re-claim until cid advances to 3.
         assert!(
             slots
-                .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS, false)
+                .try_claim_stale(
+                    1,
+                    2,
+                    sender(),
+                    0,
+                    base.as_ref(),
+                    coinbase(),
+                    MAX_CONFLICT_REWARMS
+                )
                 .is_none()
         );
     }

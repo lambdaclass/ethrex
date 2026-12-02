@@ -545,6 +545,17 @@ impl Trie {
         (ret_hash, updates)
     }
 
+    /// Single-threaded variant of [`Self::collect_changes_since_last_hash`] for callers
+    /// already running inside a parallel shard worker.
+    pub fn collect_changes_since_last_hash_sequential(
+        &mut self,
+        crypto: &(impl Crypto + ?Sized),
+    ) -> (H256, Vec<TrieNode>) {
+        let updates = self.commit_without_storing_sequential(crypto);
+        let ret_hash = self.hash_no_commit(crypto);
+        (ret_hash, updates)
+    }
+
     /// Compute the hash of the root node and flush any changes into the database.
     ///
     /// This method will also compute the hash of all internal nodes indirectly. It will not clear
@@ -565,6 +576,25 @@ impl Trie {
         let mut acc = Vec::new();
         if self.root.is_valid() {
             self.root.commit(Nibbles::default(), &mut acc, crypto);
+        }
+        if self.root.compute_hash(crypto) == NodeHash::Hashed(EMPTY_TRIE_HASH) {
+            acc.push((Nibbles::default(), vec![RLP_NULL]))
+        }
+        acc.extend(self.pending_removal.drain().map(|nib| (nib, vec![])));
+
+        acc
+    }
+
+    /// Single-threaded variant of [`Self::commit_without_storing`] for callers already
+    /// parallelized across subtrie shards.
+    pub fn commit_without_storing_sequential(
+        &mut self,
+        crypto: &(impl Crypto + ?Sized),
+    ) -> Vec<TrieNode> {
+        let mut acc = Vec::new();
+        if self.root.is_valid() {
+            self.root
+                .commit_sequential(Nibbles::default(), &mut acc, crypto);
         }
         if self.root.compute_hash(crypto) == NodeHash::Hashed(EMPTY_TRIE_HASH) {
             acc.push((Nibbles::default(), vec![RLP_NULL]))

@@ -239,9 +239,9 @@ impl MempoolPrewarmer {
         }
         #[cfg(feature = "rayon")]
         {
-            // Half the available cores: plenty for warming while leaving
+            // Half the available fast cores: plenty for warming while leaving
             // headroom for the rest of the node during the idle window.
-            let threads = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).max(1);
+            let threads = (ethrex_common::utils::effective_fast_cpus() / 2).max(1);
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|i| format!("prewarm-{i}"))
