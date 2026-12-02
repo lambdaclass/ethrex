@@ -934,12 +934,17 @@ impl<'a> VM<'a> {
 
         // Get account info of deployer
         let deployer = self.current_call_frame.to;
-        self.db.observe_balance(deployer);
         self.db.observe_nonce(deployer);
         let (deployer_balance, deployer_nonce) = {
             let deployer_account = self.db.get_account(deployer)?;
             (deployer_account.info.balance, deployer_account.info.nonce)
         };
+        if deployer_balance < value {
+            self.db.observe_balance(deployer);
+        } else if !value.is_zero() {
+            self.db
+                .observe_balance_at_least(deployer, deployer_balance, value);
+        }
 
         // Calculate create address
         let new_address = match salt {
@@ -1231,14 +1236,16 @@ impl<'a> VM<'a> {
 
         // Validate sender has enough value
         if should_transfer_value && !value.is_zero() {
-            self.db.observe_balance(msg_sender);
             let sender_balance = self.db.get_account(msg_sender)?.info.balance;
             if sender_balance < value {
+                self.db.observe_balance(msg_sender);
                 // EIP-8037: no account is created, refund the new-account state gas.
                 self.refund_new_account_state_gas(new_account_charged)?;
                 self.early_revert_message_call(gas_limit, "OutOfFund".to_string())?;
                 return Ok(OpcodeResult::Continue);
             }
+            self.db
+                .observe_balance_at_least(msg_sender, sender_balance, value);
         }
 
         // Validate max depth has not been reached yet.

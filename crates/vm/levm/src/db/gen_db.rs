@@ -218,9 +218,17 @@ pub fn code_from_bal(new_code: &bytes::Bytes) -> (H256, Option<Code>) {
 pub struct TxReads {
     pub accounts: SeededHashMap<Address, AccountSnapshot>,
     pub slots: SeededHashMap<(Address, H256), U256>,
-    /// Accounts whose exact balance the transaction used, rather than only whether it is zero
-    /// or what it added to it.
+    /// Accounts whose exact balance the transaction used (e.g. `BALANCE`, `SELFBALANCE`,
+    /// `SELFDESTRUCT`, or a failed affordability check), rather than only a lower bound or
+    /// whether it is zero.
     pub balances: SeededHashSet<Address>,
+    /// Lower bound on each account's initial balance required for every affordability check
+    /// (upfront gas+value validation, `CALL`/`CREATE` value transfers, and balance deductions)
+    /// that succeeded during execution.
+    pub min_balances: SeededHashMap<Address, U256>,
+    /// Maximum positive balance increase above the account's initial balance reached at any
+    /// point during execution, so replay can verify no intermediate credit overflows `U256::MAX`.
+    pub max_balance_increases: SeededHashMap<Address, U256>,
     /// Accounts whose exact nonce the transaction used (e.g. sender, CREATE/CREATE2 deployer,
     /// EIP-7702 authority, or any account whose nonce it incremented), rather than only whether
     /// it is zero (emptiness).
@@ -636,6 +644,47 @@ impl GeneralizedDatabase {
             && let Some(reads) = self.tx_reads.as_mut()
         {
             reads.balances.insert(address);
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, that a balance affordability check
+    /// `current_balance >= required` succeeded for `address`, constraining its initial balance
+    /// to at least `before.balance - (current_balance - required)`.
+    pub fn observe_balance_at_least(
+        &mut self,
+        address: Address,
+        current_balance: U256,
+        required: U256,
+    ) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+            && let Some(before) = reads.accounts.get(&address)
+        {
+            let slack = current_balance.saturating_sub(required);
+            let needed = before.info.balance.saturating_sub(slack);
+            let entry = reads.min_balances.entry(address).or_insert(U256::zero());
+            if needed > *entry {
+                *entry = needed;
+            }
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, the maximum positive delta above `address`'s
+    /// initial balance reached during execution so replay can guard against `U256` overflow.
+    pub fn observe_balance_increase(&mut self, address: Address, new_balance: U256) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+            && let Some(before) = reads.accounts.get(&address)
+            && new_balance > before.info.balance
+        {
+            let delta = new_balance - before.info.balance;
+            let entry = reads
+                .max_balance_increases
+                .entry(address)
+                .or_insert(U256::zero());
+            if delta > *entry {
+                *entry = delta;
+            }
         }
     }
 
@@ -1126,6 +1175,7 @@ impl<'a> VM<'a> {
             .checked_add(increase)
             .ok_or(InternalError::Overflow)?;
         let new_balance = account.info.balance;
+        self.db.observe_balance_increase(address, new_balance);
 
         // Record initial and changed balance for BAL
         if let Some(recorder) = self.db.bal_recorder.as_mut() {
@@ -1156,6 +1206,8 @@ impl<'a> VM<'a> {
             .checked_sub(decrease)
             .ok_or(InternalError::Underflow)?;
         let new_balance = account.info.balance;
+        self.db
+            .observe_balance_at_least(address, initial_balance, decrease);
 
         // Record initial and changed balance for BAL
         if let Some(recorder) = self.db.bal_recorder.as_mut() {
