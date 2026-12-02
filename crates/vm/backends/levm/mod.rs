@@ -1078,33 +1078,6 @@ pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Counts outstanding warming reads; the last one to finish (or unwind) wakes the waiter.
-/// Uses an atomic counter so non-final completions never contend on the mutex.
-#[cfg(feature = "rayon")]
-struct WarmIoLatch {
-    remaining: std::sync::atomic::AtomicUsize,
-    lock: std::sync::Mutex<()>,
-    done: std::sync::Condvar,
-}
-
-#[cfg(feature = "rayon")]
-struct WarmIoLatchGuard(Arc<WarmIoLatch>);
-
-#[cfg(feature = "rayon")]
-impl Drop for WarmIoLatchGuard {
-    fn drop(&mut self) {
-        if self
-            .0
-            .remaining
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
-            == 1
-        {
-            let _guard = self.0.lock.lock();
-            self.0.done.notify_all();
-        }
-    }
-}
-
 /// Called with the storage slots and accounts a warming unit wrote, as it finishes.
 #[cfg(feature = "rayon")]
 pub type WarmWritesSink<'a> = &'a (dyn Fn(Vec<(Address, H256)>, Vec<Address>) + Sync);
@@ -1173,10 +1146,9 @@ fn store_reads_are_cold() -> bool {
 /// Reads every missed key through `store`, which keeps what it reads, using batched sorted
 /// `multi_get` (`io_uring` `async_io` when enabled) for accounts, bytecodes, and storage slots.
 /// Accounts+codes and storage slots target separate RocksDB CFs, so when both are non-empty
-/// storage runs on the dedicated warming I/O pool while accounts+codes run inline (leaving
-/// Rayon threads free for execution/merkle work; the storage batch paths use `std::thread::scope`
-/// rather than the global Rayon pool so no wait cycle is possible). Errors are dropped: a key
-/// that fails here is read again by whoever needs it.
+/// they run concurrently via `rayon::join` (work-stealing on the same pool guarantees no
+/// Rayon <-> I/O wait cycle even when a freshly-initialized store falls back to parallel trie
+/// walks). Errors are dropped: a key that fails here is read again by whoever needs it.
 #[cfg(feature = "rayon")]
 fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
     let accounts: Vec<Address> = misses.accounts.into_iter().collect();
@@ -1251,36 +1223,10 @@ fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
     };
 
     if has_acct_or_code && has_slots {
-        if let Some(queue) = warm_io_queue() {
-            let latch = Arc::new(WarmIoLatch {
-                remaining: std::sync::atomic::AtomicUsize::new(1),
-                lock: std::sync::Mutex::new(()),
-                done: std::sync::Condvar::new(),
-            });
-            let store_slots = store.clone();
-            let guard = WarmIoLatchGuard(latch.clone());
-            let job: WarmIoJob = Box::new(move || {
-                let _guard = guard;
-                fetch_slots(&store_slots, slots);
-            });
-            if let Err(std::sync::mpsc::SendError(job)) = queue.send(job) {
-                job();
-            }
-            fetch_accounts_and_codes(store, accounts, codes, code_lengths);
-            if latch.remaining.load(std::sync::atomic::Ordering::Acquire) > 0
-                && let Ok(mut guard) = latch.lock.lock()
-            {
-                while latch.remaining.load(std::sync::atomic::Ordering::Acquire) > 0 {
-                    match latch.done.wait(guard) {
-                        Ok(next) => guard = next,
-                        Err(_) => return,
-                    }
-                }
-            }
-            return;
-        }
-        fetch_accounts_and_codes(store, accounts, codes, code_lengths);
-        fetch_slots(store, slots);
+        rayon::join(
+            || fetch_accounts_and_codes(store, accounts, codes, code_lengths),
+            || fetch_slots(store, slots),
+        );
     } else if has_acct_or_code {
         fetch_accounts_and_codes(store, accounts, codes, code_lengths);
     } else {
