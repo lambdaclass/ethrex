@@ -715,6 +715,15 @@ impl TrieLayerCache {
     /// index has no entry for its hash and no layer of the chain is below the watermark.
     fn find(&self, state_root: H256, key: &[u8]) -> Option<&Vec<u8>> {
         let entry = self.layers.get(&state_root)?;
+        // The layer at the root holds every node on the paths its block rewrote, which the
+        // lookups from that root traverse first, so it answers a large share of them, and every
+        // lookup from the root probes it, so its map is likely in cache. Answering those from it
+        // skips the index's reads (the shard, its entry, the ids of a key many layers wrote).
+        // The walk starts at this layer too, so answering from it first returns what the walk
+        // returns.
+        if let Some(value) = entry.layer.nodes.get(key) {
+            return Some(value);
+        }
         let chain = entry.chain.get_or_init(|| self.resolve_chain(state_root));
         let hash = self.index.hash(key);
         let shard = self
