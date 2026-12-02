@@ -1,10 +1,8 @@
 use crate::{
     errors::{ContextResult, VMError},
-    hooks::{L2Hook, backup_hook::BackupHook, default_hook::DefaultHook},
+    hooks::{L2Hook, backup_hook::BackupHook},
     vm::{VM, VMType},
 };
-use ethrex_common::types::fee_config::FeeConfig;
-use std::{cell::RefCell, rc::Rc};
 
 pub trait Hook {
     fn prepare_execution(&mut self, vm: &mut VM<'_>) -> Result<(), VMError>;
@@ -24,20 +22,36 @@ pub trait Hook {
     }
 }
 
-pub fn get_hooks(vm_type: &VMType) -> Vec<Rc<RefCell<dyn Hook + 'static>>> {
-    match vm_type {
-        VMType::L1 => l1_hooks(),
-        VMType::L2(fee_config) => l2_hooks(*fee_config),
+/// Static-dispatch hook set replacing `Vec<Rc<RefCell<dyn Hook>>>`.
+/// On L1 (`VmHooks::L1`), this performs zero heap allocations per transaction.
+pub enum VmHooks {
+    Empty,
+    L1,
+    L1WithBackup(Box<BackupHook>),
+    L2(Box<(L2Hook, BackupHook)>),
+}
+
+impl VmHooks {
+    #[inline]
+    pub fn from_vm_type(vm_type: &VMType) -> Self {
+        match vm_type {
+            VMType::L1 => Self::L1,
+            VMType::L2(fee_config) => {
+                Self::L2(Box::new((L2Hook::new(*fee_config), BackupHook::default())))
+            }
+        }
     }
-}
 
-pub fn l1_hooks() -> Vec<Rc<RefCell<dyn Hook + 'static>>> {
-    vec![Rc::new(RefCell::new(DefaultHook))]
-}
+    #[inline]
+    pub fn reads_top_level_backup(&self) -> bool {
+        matches!(self, Self::L1WithBackup(_) | Self::L2(_))
+    }
 
-pub fn l2_hooks(fee_config: FeeConfig) -> Vec<Rc<RefCell<dyn Hook + 'static>>> {
-    vec![
-        Rc::new(RefCell::new(L2Hook::new(fee_config))),
-        Rc::new(RefCell::new(BackupHook::default())),
-    ]
+    #[inline]
+    pub fn enable_backup(&mut self) {
+        match self {
+            Self::L1 | Self::Empty => *self = Self::L1WithBackup(Box::default()),
+            Self::L1WithBackup(_) | Self::L2(_) => {}
+        }
+    }
 }

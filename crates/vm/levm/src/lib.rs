@@ -64,6 +64,7 @@
 //! }
 //! ```
 
+pub mod basic_block;
 pub mod call_frame;
 pub mod constants;
 pub mod db;

@@ -551,18 +551,22 @@ pub fn log(
         .ok_or(OutOfGas.into())
 }
 
+#[inline(always)]
 pub fn mload(new_memory_size: usize, current_memory_size: usize) -> Result<u64, VMError> {
     mem_expansion_behavior(new_memory_size, current_memory_size, MLOAD_STATIC)
 }
 
+#[inline(always)]
 pub fn mstore(new_memory_size: usize, current_memory_size: usize) -> Result<u64, VMError> {
     mem_expansion_behavior(new_memory_size, current_memory_size, MSTORE_STATIC)
 }
 
+#[inline(always)]
 pub fn mstore8(new_memory_size: usize, current_memory_size: usize) -> Result<u64, VMError> {
     mem_expansion_behavior(new_memory_size, current_memory_size, MSTORE8_STATIC)
 }
 
+#[inline(always)]
 fn mem_expansion_behavior(
     new_memory_size: usize,
     current_memory_size: usize,
