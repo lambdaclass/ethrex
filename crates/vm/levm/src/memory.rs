@@ -225,6 +225,13 @@ impl Memory {
             .unwrap_or_default()
     }
 
+    /// Returns the base address of the underlying shared backing allocation.
+    /// Useful in tests asserting that buffer reallocation preserves caller views.
+    #[inline]
+    pub fn buffer_addr(&self) -> usize {
+        self.buffer.borrow().as_ptr().addr()
+    }
+
     /// Resizes the from the current base to fit the memory specified at new_memory_size.
     ///
     /// Note: new_memory_size is increased to the next 32 byte multiple.
