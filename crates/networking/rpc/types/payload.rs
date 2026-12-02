@@ -10,8 +10,7 @@ use ethrex_common::{
     serde_utils,
     types::{
         BlobsBundle, Block, BlockBody, BlockHash, BlockHeader, Transaction, Withdrawal,
-        block_access_list::BlockAccessList, compute_transactions_root, compute_withdrawals_root,
-        requests::EncodedRequests,
+        block_access_list::BlockAccessList, compute_withdrawals_root, requests::EncodedRequests,
     },
 };
 
@@ -167,11 +166,17 @@ fn decode_transactions_with_root(
     let pool = match payload_pool() {
         Some(pool) if encoded_transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL => pool,
         _ => {
-            let transactions = encoded_transactions
-                .iter()
-                .map(|encoded_tx| encoded_tx.decode())
-                .collect::<Result<Vec<_>, RLPDecodeError>>()?;
-            let transactions_root = compute_transactions_root(&transactions, crypto);
+            let trie = OrderedTrie::new(encoded_transactions.len());
+            let mut transactions = Vec::with_capacity(encoded_transactions.len());
+            let mut leaf_hashes = Vec::with_capacity(encoded_transactions.len());
+            for (index, encoded_tx) in encoded_transactions.iter().enumerate() {
+                let tx = encoded_tx.decode()?;
+                let canonical = tx.encode_canonical_to_vec();
+                tx.seed_hash_from_canonical(&canonical, crypto);
+                leaf_hashes.push(trie.leaf_hash(index, canonical, crypto));
+                transactions.push(tx);
+            }
+            let transactions_root = trie.root(&leaf_hashes, crypto);
             return Ok((transactions, transactions_root));
         }
     };
@@ -182,7 +187,9 @@ fn decode_transactions_with_root(
             .enumerate()
             .map(|(index, encoded_tx)| {
                 let tx = encoded_tx.decode()?;
-                let leaf_hash = trie.leaf_hash(index, tx.encode_canonical_to_vec(), crypto);
+                let canonical = tx.encode_canonical_to_vec();
+                tx.seed_hash_from_canonical(&canonical, crypto);
+                let leaf_hash = trie.leaf_hash(index, canonical, crypto);
                 Ok((tx, leaf_hash))
             })
             .collect()
@@ -638,8 +645,10 @@ mod test {
                 .iter()
                 .map(|encoded_tx| encoded_tx.decode().unwrap())
                 .collect();
-            let expected_root =
-                compute_transactions_root(&sequential, &ethrex_crypto::NativeCrypto);
+            let expected_root = ethrex_common::types::compute_transactions_root(
+                &sequential,
+                &ethrex_crypto::NativeCrypto,
+            );
             let block = payload.into_block(None, None, None).unwrap();
             assert_eq!(block.body.transactions, sequential, "{count} transactions");
             assert_eq!(

@@ -1198,9 +1198,7 @@ impl<'a> VM<'a> {
         // Single lookup: load once, take backup before mark_modified flips `exists` to true,
         // then mark modified and return the same mutable reference.
         let account = self.db.load_account(address)?;
-        self.current_call_frame
-            .call_frame_backup
-            .backup_account_info(address, account)?;
+        self.state_journal.record_account(address, account);
         account.mark_modified();
         Ok(account)
     }
@@ -1315,10 +1313,7 @@ impl<'a> VM<'a> {
             // Track the insertion so a frame revert evicts it: a stale entry
             // would serve a later read of the same hash from the cache,
             // hiding the store read from execution-witness recording.
-            self.current_call_frame
-                .call_frame_backup
-                .inserted_code_hashes
-                .push(code_hash);
+            self.state_journal.record_inserted_code(code_hash);
         }
         Ok(())
     }
@@ -1423,18 +1418,14 @@ impl<'a> VM<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     pub fn backup_storage_slot(
         &mut self,
         address: Address,
         key: H256,
         current_value: U256,
     ) -> Result<(), InternalError> {
-        self.current_call_frame
-            .call_frame_backup
-            .original_account_storage_slots
-            .entry((address, key))
-            .or_insert(current_value);
-
+        self.state_journal.record_slot(address, key, current_value);
         Ok(())
     }
 }

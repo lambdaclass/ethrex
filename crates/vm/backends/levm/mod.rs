@@ -1864,6 +1864,8 @@ struct WarmedSlot {
     tx: Option<WarmedTx>,
     in_flight: bool,
     #[cfg(feature = "rayon")]
+    generation: u32,
+    #[cfg(feature = "rayon")]
     checked_cid: usize,
     #[cfg(feature = "rayon")]
     rewarm_count: u8,
@@ -1874,12 +1876,15 @@ struct WarmedSlot {
     needs_overlay_warm: bool,
 }
 
-/// Panic-safe guard that marks a transaction slot `in_flight` while a warmer worker executes
-/// it directly against the store, waking execution once the result is published or aborted.
+/// Panic-safe generation-guarded lease that marks a transaction slot `in_flight` while a warmer
+/// worker executes it, waking execution once the result is published or aborted. Comparing
+/// `generation` prevents Wave 1 and Wave 2 from clearing each other's ownership or overwriting
+/// newer results.
 #[cfg(feature = "rayon")]
 struct InFlightGuard<'a> {
     results: &'a WarmedTxs,
     position: usize,
+    generation: u32,
     completed: bool,
 }
 
@@ -1889,6 +1894,9 @@ impl<'a> InFlightGuard<'a> {
         self.completed = true;
         if let Some((lock, cvar)) = self.results.slots.get(self.position) {
             let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.generation != self.generation {
+                return;
+            }
             slot.in_flight = false;
             if let Some(warmed) = warmed {
                 slot.tx = Some(warmed);
@@ -1906,8 +1914,10 @@ impl Drop for InFlightGuard<'_> {
             && let Some((lock, cvar)) = self.results.slots.get(self.position)
         {
             let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            slot.in_flight = false;
-            cvar.notify_all();
+            if slot.generation == self.generation {
+                slot.in_flight = false;
+                cvar.notify_all();
+            }
         }
     }
 }
@@ -1975,12 +1985,9 @@ impl WarmedTxs {
         else {
             return 0;
         };
-        let hashes: Vec<H256> = if txs.len() >= 16 {
-            use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
-            txs.par_iter().map(|tx| tx.hash(crypto)).collect()
-        } else {
-            txs.iter().map(|tx| tx.hash(crypto)).collect()
-        };
+        // Transaction hashes are already seeded on the dedicated engine-payload pool during
+        // payload decoding; compute any missing hashes outside the `prewarmed.inner` lock.
+        let hashes: Vec<H256> = txs.iter().map(|tx| tx.hash(crypto)).collect();
         let mut inner = prewarmed
             .inner
             .lock()
@@ -2025,16 +2032,20 @@ impl WarmedTxs {
     }
 
     #[cfg(feature = "rayon")]
-    fn begin_in_flight(&self, position: usize) -> InFlightGuard<'_> {
-        if let Some((lock, _)) = self.slots.get(position) {
-            let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            slot.in_flight = true;
+    fn try_begin_in_flight(&self, position: usize) -> Option<InFlightGuard<'_>> {
+        let (lock, _) = self.slots.get(position)?;
+        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.in_flight || slot.tx.is_some() {
+            return None;
         }
-        InFlightGuard {
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.in_flight = true;
+        Some(InFlightGuard {
             results: self,
             position,
+            generation: slot.generation,
             completed: false,
-        }
+        })
     }
 
     /// Atomically checks whether `slots[position]` holds a `WarmedTx` that is stale relative to
@@ -2061,11 +2072,13 @@ impl WarmedTxs {
                 return None;
             }
             slot.checked_cid = cid;
+            slot.generation = slot.generation.wrapping_add(1);
             slot.in_flight = true;
             slot.rewarm_count = slot.rewarm_count.saturating_add(1);
             return Some(InFlightGuard {
                 results: self,
                 position,
+                generation: slot.generation,
                 completed: false,
             });
         }
@@ -2078,11 +2091,13 @@ impl WarmedTxs {
             return None;
         }
         slot.tx = None;
+        slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
         slot.rewarm_count = slot.rewarm_count.saturating_add(1);
         Some(InFlightGuard {
             results: self,
             position,
+            generation: slot.generation,
             completed: false,
         })
     }
@@ -6019,7 +6034,7 @@ impl LEVM {
                         // The balance check stays on: turning it off also skips charging the
                         // sender, which would leave its balance wrong.
                         let in_flight = if publish {
-                            results.map(|results| results.begin_in_flight(position))
+                            results.and_then(|results| results.try_begin_in_flight(position))
                         } else {
                             None
                         };
@@ -6061,7 +6076,7 @@ impl LEVM {
                                 });
                                 if let Some(guard) = in_flight {
                                     guard.finish(captured);
-                                } else if let Some(result) = captured {
+                                } else if !publish && let Some(result) = captured {
                                     warmed.push((position, result));
                                 }
                                 db.tx_reads = None;
@@ -10017,7 +10032,7 @@ mod reuse_tests {
 
         // Case 1: worker publishes after delay; take_or_wait blocks and wakes on notification
         // well before the timeout.
-        let guard0 = slots.begin_in_flight(0);
+        let guard0 = slots.try_begin_in_flight(0).unwrap();
         let slots_reader = slots.clone();
         let reader = std::thread::spawn(move || {
             let start = std::time::Instant::now();
@@ -10034,7 +10049,7 @@ mod reuse_tests {
 
         // Case 2: worker drops guard without publishing; take_or_wait wakes on notification
         // well before the timeout and returns None.
-        let guard1 = slots.begin_in_flight(1);
+        let guard1 = slots.try_begin_in_flight(1).unwrap();
         let slots_reader = slots.clone();
         let reader = std::thread::spawn(move || {
             let start = std::time::Instant::now();
@@ -10051,7 +10066,7 @@ mod reuse_tests {
 
         // Case 3: slow/unreplayable in-flight run exceeds budget; take_or_wait returns None
         // promptly instead of blocking indefinitely.
-        let _guard2 = slots.begin_in_flight(2);
+        let _guard2 = slots.try_begin_in_flight(2).unwrap();
         let res = slots.take_or_wait_timeout(2, std::time::Duration::from_millis(5));
         assert!(res.is_none());
     }

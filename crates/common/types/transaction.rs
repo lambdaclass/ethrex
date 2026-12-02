@@ -1666,6 +1666,24 @@ impl Transaction {
         *inner_hash.get_or_init(|| self.compute_hash(crypto))
     }
 
+    /// Pre-populates the cached transaction hash from already-computed canonical bytes
+    /// (identical to `self.encode_canonical_to_vec()`), avoiding a second canonical RLP
+    /// re-encoding when the caller already serialized the transaction (e.g. for the
+    /// transactions trie root). No-op for `PrivilegedL2Transaction`, which uses its own hash.
+    pub fn seed_hash_from_canonical(&self, canonical: &[u8], crypto: &dyn Crypto) {
+        let inner_hash = match self {
+            Transaction::LegacyTransaction(tx) => &tx.inner_hash,
+            Transaction::EIP2930Transaction(tx) => &tx.inner_hash,
+            Transaction::EIP1559Transaction(tx) => &tx.inner_hash,
+            Transaction::EIP4844Transaction(tx) => &tx.inner_hash,
+            Transaction::EIP7702Transaction(tx) => &tx.inner_hash,
+            Transaction::PrivilegedL2Transaction(_) => return,
+            Transaction::FeeTokenTransaction(tx) => &tx.inner_hash,
+            Transaction::FrameTransaction(tx) => &tx.inner_hash,
+        };
+        let _ = inner_hash.get_or_init(|| H256(crypto.keccak256(canonical)));
+    }
+
     pub fn gas_tip_cap(&self) -> U256 {
         self.max_priority_fee()
             .map(U256::from)

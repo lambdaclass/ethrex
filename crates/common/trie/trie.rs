@@ -408,31 +408,32 @@ impl Trie {
     /// nodes for keys that later diverge during insert is safe for the same
     /// reason: an unmodified, hash-preserved node is never re-emitted.
     ///
-    /// No-op if `sorted_paths` is empty or if the trie's root isn't a
-    /// `NodeRef::Hash(NodeHash::Hashed(_))` (empty trie, inline root, or a
-    /// root that's already resolved — nothing left to batch).
+    /// No-op if `sorted_paths` is empty or if the trie's root is empty/inline.
+    /// Continues batch-fetching unresolved descendants even when `self.root` is
+    /// already resolved by an earlier streaming batch.
     pub fn prefetch_sorted(&mut self, sorted_paths: &[Nibbles]) -> Result<(), TrieError> {
         if sorted_paths.is_empty() {
             return Ok(());
         }
-        if !matches!(self.root, NodeRef::Hash(NodeHash::Hashed(_))) {
-            return Ok(());
+        match &self.root {
+            NodeRef::Hash(NodeHash::Hashed(_)) => {
+                // Resolve the root itself first, exactly like the first `insert`
+                // would (a single `db.get`).
+                if self
+                    .root
+                    .get_node_mut(self.db.as_ref(), Nibbles::default())?
+                    .is_none()
+                {
+                    // Root hash points to a node that isn't in the DB. Let the real
+                    // insert/remove loop hit (and report) this inconsistency;
+                    // prefetching can't fix it and shouldn't hide it.
+                    return Ok(());
+                }
+            }
+            NodeRef::Node(_, _) => {}
+            _ => return Ok(()),
         }
 
-        // Resolve the root itself first, exactly like the first `insert`
-        // would (a single `db.get`).
-        if self
-            .root
-            .get_node_mut(self.db.as_ref(), Nibbles::default())?
-            .is_none()
-        {
-            // Root hash points to a node that isn't in the DB. Let the real
-            // insert/remove loop hit (and report) this inconsistency;
-            // prefetching can't fix it and shouldn't hide it.
-            return Ok(());
-        }
-
-        let all_indices: Vec<usize> = (0..sorted_paths.len()).collect();
         // Defensive guard against a malformed/cyclic trie: legitimate paths
         // are at most 65 nibbles (64 nibbles + leaf terminator) deep.
         const MAX_LEVELS: usize = 68;
@@ -448,13 +449,7 @@ impl Trie {
             };
 
             let mut to_fetch: Vec<Nibbles> = Vec::new();
-            collect_prefetch_targets(
-                &root_node,
-                &Nibbles::default(),
-                &all_indices,
-                sorted_paths,
-                &mut to_fetch,
-            );
+            collect_prefetch_targets(&root_node, &Nibbles::default(), sorted_paths, &mut to_fetch);
             // Release the extra strong ref to the root before the mutable
             // install pass, so `Arc::make_mut` below sees strong count 1 (the
             // common single-owner case) and does not clone the resolved path.
@@ -469,13 +464,7 @@ impl Trie {
                 break;
             };
             let root_mut = Arc::make_mut(root_arc);
-            install_prefetch_targets(
-                root_mut,
-                &Nibbles::default(),
-                &all_indices,
-                sorted_paths,
-                &mut results,
-            )?;
+            install_prefetch_targets(root_mut, &Nibbles::default(), sorted_paths, &mut results)?;
         }
 
         Ok(())
@@ -1158,60 +1147,70 @@ impl Trie {
     }
 }
 
+/// Returns the contiguous subslice of `sorted_paths` whose nibbles starting at `depth`
+/// match `prefix`. Because `sorted_paths` is lexicographically sorted and every element
+/// already shares the same prefix up to `depth`, matching paths are always contiguous.
+#[inline]
+fn matching_prefix_subslice<'a>(
+    sorted_paths: &'a [Nibbles],
+    depth: usize,
+    prefix: &[u8],
+) -> &'a [Nibbles] {
+    let start = sorted_paths.partition_point(|n| {
+        let p = n.as_ref();
+        p.len() <= depth || &p[depth..] < prefix
+    });
+    if start >= sorted_paths.len() {
+        return &[];
+    }
+    let rest = &sorted_paths[start..];
+    let len = rest.partition_point(|n| n.as_ref()[depth..].starts_with(prefix));
+    &rest[..len]
+}
+
 /// Immutable BFS-boundary scan used by [`Trie::prefetch_sorted`]: given an
-/// already-resolved node and the set of key indices routed to it, finds every
+/// already-resolved node and the sorted slice of keys routed to it, finds every
 /// `NodeRef::Hash` child that lies on the path of at least one of those keys,
 /// stopping the recursion at the first unresolved node in each branch
 /// (already-resolved descendants, if any, are explored further in the same
-/// call). Mirrors the descent performed by `Node::get`/`BranchNode::insert`/
-/// `ExtensionNode::insert`.
+/// call). Uses contiguous subslices of `sorted_paths` with zero heap allocations.
 fn collect_prefetch_targets(
     node: &Node,
     path: &Nibbles,
-    key_indices: &[usize],
     sorted_paths: &[Nibbles],
     out: &mut Vec<Nibbles>,
 ) {
     match node {
         Node::Branch(branch) => {
             let depth = path.len();
-            let mut buckets: [Vec<usize>; 16] = core::array::from_fn(|_| Vec::new());
-            for &i in key_indices {
-                let p = sorted_paths[i].as_ref();
-                if depth >= p.len() {
-                    continue;
+            let mut idx = sorted_paths.partition_point(|n| n.as_ref().len() <= depth);
+            while idx < sorted_paths.len() {
+                let nibble = sorted_paths[idx].as_ref()[depth];
+                let mut end = idx + 1;
+                while end < sorted_paths.len() && sorted_paths[end].as_ref()[depth] == nibble {
+                    end += 1;
                 }
-                let nibble = p[depth];
                 if nibble < 16 {
-                    buckets[nibble as usize].push(i);
-                }
-            }
-            for (nibble, indices) in buckets.iter().enumerate() {
-                if indices.is_empty() {
-                    continue;
-                }
-                let child_path = path.append_new(nibble as u8);
-                match &branch.choices[nibble] {
-                    NodeRef::Hash(NodeHash::Hashed(_)) => out.push(child_path),
-                    NodeRef::Node(child, _) => {
-                        collect_prefetch_targets(child, &child_path, indices, sorted_paths, out)
+                    let child_path = path.append_new(nibble);
+                    match &branch.choices[nibble as usize] {
+                        NodeRef::Hash(NodeHash::Hashed(_)) => out.push(child_path),
+                        NodeRef::Node(child, _) => {
+                            collect_prefetch_targets(
+                                child,
+                                &child_path,
+                                &sorted_paths[idx..end],
+                                out,
+                            );
+                        }
+                        // Inline (embedded, no separate disk node) or invalid/empty: nothing to fetch.
+                        _ => {}
                     }
-                    // Inline (embedded, no separate disk node) or invalid/empty: nothing to fetch.
-                    _ => {}
                 }
+                idx = end;
             }
         }
         Node::Extension(ext) => {
-            let depth = path.len();
-            let prefix = ext.prefix.as_ref();
-            let matched: Vec<usize> = key_indices
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    let p = sorted_paths[i].as_ref();
-                    depth + prefix.len() <= p.len() && &p[depth..depth + prefix.len()] == prefix
-                })
-                .collect();
+            let matched = matching_prefix_subslice(sorted_paths, path.len(), ext.prefix.as_ref());
             if matched.is_empty() {
                 // No key continues through this prefix: they diverge and will
                 // cause the extension to be restructured on insert; nothing
@@ -1222,7 +1221,7 @@ fn collect_prefetch_targets(
             match &ext.child {
                 NodeRef::Hash(NodeHash::Hashed(_)) => out.push(child_path),
                 NodeRef::Node(child, _) => {
-                    collect_prefetch_targets(child, &child_path, &matched, sorted_paths, out)
+                    collect_prefetch_targets(child, &child_path, matched, out);
                 }
                 _ => {}
             }
@@ -1242,68 +1241,52 @@ fn collect_prefetch_targets(
 fn install_prefetch_targets(
     node: &mut Node,
     path: &Nibbles,
-    key_indices: &[usize],
     sorted_paths: &[Nibbles],
     results: &mut alloc::vec::IntoIter<Result<Option<Vec<u8>>, TrieError>>,
 ) -> Result<(), TrieError> {
     match node {
         Node::Branch(branch) => {
             let depth = path.len();
-            let mut buckets: [Vec<usize>; 16] = core::array::from_fn(|_| Vec::new());
-            for &i in key_indices {
-                let p = sorted_paths[i].as_ref();
-                if depth >= p.len() {
-                    continue;
+            let mut idx = sorted_paths.partition_point(|n| n.as_ref().len() <= depth);
+            while idx < sorted_paths.len() {
+                let nibble = sorted_paths[idx].as_ref()[depth];
+                let mut end = idx + 1;
+                while end < sorted_paths.len() && sorted_paths[end].as_ref()[depth] == nibble {
+                    end += 1;
                 }
-                let nibble = p[depth];
                 if nibble < 16 {
-                    buckets[nibble as usize].push(i);
-                }
-            }
-            for (nibble, indices) in buckets.iter().enumerate() {
-                if indices.is_empty() {
-                    continue;
-                }
-                let child_path = path.append_new(nibble as u8);
-                let slot = &mut branch.choices[nibble];
-                match slot {
-                    NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
-                        let hash = *hash;
-                        let bytes = results.next().ok_or_else(|| {
-                            TrieError::DbError(anyhow::anyhow!(
-                                "prefetch_sorted: multi_get returned fewer results than requested"
-                            ))
-                        })??;
-                        if let Some(bytes) = bytes.filter(|b| !b.is_empty()) {
-                            let decoded = Node::decode(&bytes).map_err(TrieError::RLPDecode)?;
-                            *slot = NodeRef::Node(Arc::new(decoded), OnceLock::from(hash));
+                    let child_path = path.append_new(nibble);
+                    let slot = &mut branch.choices[nibble as usize];
+                    match slot {
+                        NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
+                            let hash = *hash;
+                            let bytes = results.next().ok_or_else(|| {
+                                TrieError::DbError(anyhow::anyhow!(
+                                    "prefetch_sorted: multi_get returned fewer results than requested"
+                                ))
+                            })??;
+                            if let Some(bytes) = bytes.filter(|b| !b.is_empty()) {
+                                let decoded = Node::decode(&bytes).map_err(TrieError::RLPDecode)?;
+                                *slot = NodeRef::Node(Arc::new(decoded), OnceLock::from(hash));
+                            }
                         }
+                        NodeRef::Node(child, _) => {
+                            let child_mut = Arc::make_mut(child);
+                            install_prefetch_targets(
+                                child_mut,
+                                &child_path,
+                                &sorted_paths[idx..end],
+                                results,
+                            )?;
+                        }
+                        _ => {}
                     }
-                    NodeRef::Node(child, _) => {
-                        let child_mut = Arc::make_mut(child);
-                        install_prefetch_targets(
-                            child_mut,
-                            &child_path,
-                            indices,
-                            sorted_paths,
-                            results,
-                        )?;
-                    }
-                    _ => {}
                 }
+                idx = end;
             }
         }
         Node::Extension(ext) => {
-            let depth = path.len();
-            let prefix = ext.prefix.as_ref();
-            let matched: Vec<usize> = key_indices
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    let p = sorted_paths[i].as_ref();
-                    depth + prefix.len() <= p.len() && &p[depth..depth + prefix.len()] == prefix
-                })
-                .collect();
+            let matched = matching_prefix_subslice(sorted_paths, path.len(), ext.prefix.as_ref());
             if matched.is_empty() {
                 return Ok(());
             }
@@ -1324,13 +1307,7 @@ fn install_prefetch_targets(
                 }
                 NodeRef::Node(child, _) => {
                     let child_mut = Arc::make_mut(child);
-                    install_prefetch_targets(
-                        child_mut,
-                        &child_path,
-                        &matched,
-                        sorted_paths,
-                        results,
-                    )?;
+                    install_prefetch_targets(child_mut, &child_path, matched, results)?;
                 }
                 _ => {}
             }
