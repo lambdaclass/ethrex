@@ -713,7 +713,15 @@ impl WarmedTx {
             } else {
                 account.info.balance.is_zero() == before.info.balance.is_zero()
             };
-            if account.info.nonce != before.info.nonce
+            // Similarly, a non-sender account's exact nonce only matters when the transaction
+            // explicitly observed or incremented it (CREATE/CREATE2 deployer, EIP-7702 authority);
+            // otherwise only whether it is zero (EIP-161 emptiness / CREATE collision) matters.
+            let nonce_holds = if *address == sender || self.reads.nonces.contains(address) {
+                account.info.nonce == before.info.nonce
+            } else {
+                (account.info.nonce == 0) == (before.info.nonce == 0)
+            };
+            if !nonce_holds
                 || account.info.code_hash != before.info.code_hash
                 || !balance_holds
                 || account.has_storage != before.has_storage
@@ -742,12 +750,12 @@ impl WarmedTx {
         coinbase: Address,
     ) -> Result<ExecutionReport, EvmError> {
         for (address, after) in self.accounts {
-            let before = self
-                .reads
-                .accounts
-                .get(&address)
-                .map(|before| before.info.balance)
-                .ok_or_else(|| EvmError::Custom("warmed change without its read".to_string()))?;
+            let before_acct =
+                self.reads.accounts.get(&address).ok_or_else(|| {
+                    EvmError::Custom("warmed change without its read".to_string())
+                })?;
+            let before = before_acct.info.balance;
+            let before_nonce = before_acct.info.nonce;
             let account = db.get_account_mut(address)?;
             // The transaction's change to the balance, on top of the balance execution has.
             let balance = if after.info.balance >= before {
@@ -762,8 +770,16 @@ impl WarmedTx {
                     .checked_sub(before - after.info.balance)
             }
             .ok_or_else(|| EvmError::Custom("warmed balance change out of range".to_string()))?;
+            // Preserve the account's current nonce when this transaction did not modify it
+            // (e.g. crediting a hot wallet that also sent an earlier tx in the same block).
+            let nonce = if after.info.nonce != before_nonce {
+                after.info.nonce
+            } else {
+                account.info.nonce
+            };
             account.info = ethrex_common::types::AccountInfo {
                 balance,
+                nonce,
                 ..after.info
             };
             account.has_storage = after.has_storage;
@@ -1062,28 +1078,6 @@ pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Counts outstanding warming reads; the last one to finish (or unwind) wakes the waiter.
-#[cfg(feature = "rayon")]
-struct WarmIoLatch {
-    pending: std::sync::Mutex<usize>,
-    done: std::sync::Condvar,
-}
-
-#[cfg(feature = "rayon")]
-struct WarmIoLatchGuard(Arc<WarmIoLatch>);
-
-#[cfg(feature = "rayon")]
-impl Drop for WarmIoLatchGuard {
-    fn drop(&mut self) {
-        if let Ok(mut pending) = self.0.pending.lock() {
-            *pending = pending.saturating_sub(1);
-            if *pending == 0 {
-                self.0.done.notify_all();
-            }
-        }
-    }
-}
-
 /// Called with the storage slots and accounts a warming unit wrote, as it finishes.
 #[cfg(feature = "rayon")]
 pub type WarmWritesSink<'a> = &'a (dyn Fn(Vec<(Address, H256)>, Vec<Address>) + Sync);
@@ -1114,14 +1108,6 @@ fn speculative_writes(db: &GeneralizedDatabase) -> (Vec<(Address, H256)>, Vec<Ad
         }
     }
     (slots, accounts)
-}
-
-#[cfg(feature = "rayon")]
-enum WarmKey {
-    Account(Address),
-    Slot(Address, H256),
-    Code(H256),
-    CodeLength(H256),
 }
 
 /// Share of recent warming reads that went to the disk, in parts per million: a moving average
@@ -1157,73 +1143,88 @@ fn store_reads_are_cold() -> bool {
     DISK_READ_SHARE_PPM.load(Ordering::Relaxed) > COLD_STORE_SHARE_PPM
 }
 
-#[cfg(feature = "rayon")]
-fn read_warm_key(store: &Arc<dyn Database>, key: WarmKey) {
-    match key {
-        WarmKey::Account(address) => {
-            // A transaction reads an account's code right after the account when it
-            // calls it; fetching both here saves a pass per call level.
-            if let Ok(state) = store.get_account_state(address)
-                && state.code_hash != *EMPTY_KECCAK_HASH
-            {
-                let _ = store.get_account_code(state.code_hash);
-            }
-        }
-        WarmKey::Slot(address, slot) => {
-            let _ = store.get_storage_value(address, slot);
-        }
-        WarmKey::Code(hash) => {
-            let _ = store.get_account_code(hash);
-        }
-        WarmKey::CodeLength(hash) => {
-            let _ = store.get_code_metadata(hash);
-        }
-    }
-}
-
-/// Reads every missed key through `store`, which keeps what it reads, one read in flight per
-/// I/O thread. Errors are dropped: a key that fails here is read again by whoever needs it.
+/// Reads every missed key through `store`, which keeps what it reads, using batched sorted
+/// `multi_get` (`io_uring` `async_io` when enabled) for accounts, bytecodes, and storage slots.
+/// Accounts+codes and storage slots target separate RocksDB CFs, so when both are non-empty
+/// they run concurrently via `rayon::join` (avoiding blocking Rayon workers on a separate queue
+/// if storage trie fallback needs the Rayon pool). Errors are dropped: a key that fails here is
+/// read again by whoever needs it.
 #[cfg(feature = "rayon")]
 fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
-    let keys: Vec<WarmKey> = misses
-        .accounts
-        .into_iter()
-        .map(WarmKey::Account)
-        .chain(misses.slots.into_iter().map(|(a, k)| WarmKey::Slot(a, k)))
-        .chain(misses.codes.into_iter().map(WarmKey::Code))
-        .chain(misses.code_lengths.into_iter().map(WarmKey::CodeLength))
-        .collect();
-    let read = |store: &Arc<dyn Database>, key: WarmKey| {
-        let start = std::time::Instant::now();
-        read_warm_key(store, key);
-        record_read_latency(start.elapsed());
-    };
-    let Some(queue) = warm_io_queue() else {
-        keys.into_iter().for_each(|key| read(store, key));
+    let accounts: Vec<Address> = misses.accounts.into_iter().collect();
+    let slots: Vec<(Address, H256)> = misses.slots.into_iter().collect();
+    let codes: Vec<H256> = misses.codes.into_iter().collect();
+    let code_lengths: Vec<H256> = misses.code_lengths.into_iter().collect();
+
+    let has_acct_or_code = !accounts.is_empty() || !codes.is_empty() || !code_lengths.is_empty();
+    let has_slots = !slots.is_empty();
+    if !has_acct_or_code && !has_slots {
         return;
-    };
-    let latch = Arc::new(WarmIoLatch {
-        pending: std::sync::Mutex::new(keys.len()),
-        done: std::sync::Condvar::new(),
-    });
-    for key in keys {
-        let store = store.clone();
-        let guard = WarmIoLatchGuard(latch.clone());
-        let job: WarmIoJob = Box::new(move || {
-            let _guard = guard;
-            read(&store, key);
-        });
-        if let Err(std::sync::mpsc::SendError(job)) = queue.send(job) {
-            job();
-        }
     }
-    if let Ok(mut pending) = latch.pending.lock() {
-        while *pending > 0 {
-            match latch.done.wait(pending) {
-                Ok(next) => pending = next,
-                Err(_) => return,
-            }
+
+    fn sample_batch(elapsed: std::time::Duration, count: usize) {
+        if count == 0 {
+            return;
         }
+        // A cold batch amortizes NVMe latency across keys (>= ~15 us/key even under concurrent
+        // io_uring), whereas a warm RAM/page-cache batch of N keys takes ~1-4 us/key even when
+        // total elapsed exceeds DISK_READ_NANOS.
+        const BATCH_DISK_PER_KEY_NANOS: u128 = 15_000;
+        let elapsed_ns = elapsed.as_nanos();
+        let per_key_ns = elapsed_ns / (count as u128);
+        let hit_disk = elapsed_ns > DISK_READ_NANOS && per_key_ns >= BATCH_DISK_PER_KEY_NANOS;
+        let sample: u64 = if hit_disk { 1_000_000 } else { 0 };
+        let steps = count.min(8);
+        let _ =
+            DISK_READ_SHARE_PPM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |mut share| {
+                for _ in 0..steps {
+                    share = share - share / 64 + sample / 64;
+                }
+                Some(share)
+            });
+    }
+
+    fn fetch_slots(store: &Arc<dyn Database>, slots: Vec<(Address, H256)>) {
+        let n = slots.len();
+        let start = std::time::Instant::now();
+        let _ = store.prefetch_storage_batched(&slots);
+        sample_batch(start.elapsed(), n);
+    }
+
+    let fetch_accounts_and_codes = |store: &Arc<dyn Database>,
+                                    accounts: Vec<Address>,
+                                    mut codes: Vec<H256>,
+                                    code_lengths: Vec<H256>| {
+        if !accounts.is_empty() {
+            let n = accounts.len();
+            let start = std::time::Instant::now();
+            if let Ok(acct_codes) = store.prefetch_accounts_batched(&accounts) {
+                codes.extend(acct_codes);
+            }
+            sample_batch(start.elapsed(), n);
+        }
+        if !codes.is_empty() {
+            let n = codes.len();
+            let start = std::time::Instant::now();
+            let _ = store.prefetch_codes(&codes);
+            sample_batch(start.elapsed(), n);
+        }
+        for hash in code_lengths {
+            let start = std::time::Instant::now();
+            let _ = store.get_code_metadata(hash);
+            record_read_latency(start.elapsed());
+        }
+    };
+
+    if has_acct_or_code && has_slots {
+        rayon::join(
+            || fetch_accounts_and_codes(store, accounts, codes, code_lengths),
+            || fetch_slots(store, slots),
+        );
+    } else if has_acct_or_code {
+        fetch_accounts_and_codes(store, accounts, codes, code_lengths);
+    } else {
+        fetch_slots(store, slots);
     }
 }
 
@@ -4561,6 +4562,7 @@ impl LEVM {
             store
                 .prefetch_accounts(&addresses)
                 .map_err(|e| EvmError::Custom(format!("prefetch_accounts: {e}")))?;
+            let mut code_hashes = Vec::new();
             for address in addresses {
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(());
@@ -4568,8 +4570,11 @@ impl LEVM {
                 if let Ok(state) = store.get_account_state(address)
                     && state.code_hash != *EMPTY_KECCAK_HASH
                 {
-                    let _ = store.get_account_code(state.code_hash);
+                    code_hashes.push(state.code_hash);
                 }
+            }
+            if !cancelled.load(Ordering::Relaxed) && !code_hashes.is_empty() {
+                let _ = store.prefetch_codes(&code_hashes);
             }
             Ok(())
         };
@@ -7371,6 +7376,53 @@ mod reuse_tests {
             db.current_accounts_state[&pool()].info.balance,
             U256::from(530)
         );
+    }
+
+    /// A non-sender account whose exact nonce the transaction did not observe (e.g. a hot wallet
+    /// credited after sending an earlier tx in the same block) may have a different non-zero
+    /// nonce, and `apply` preserves that current nonce instead of clobbering it.
+    #[test]
+    fn holds_and_apply_preserve_unobserved_recipient_nonce() {
+        let with_pool_nonce = |nonce: u64| {
+            let mut db = db();
+            db.get_account_mut(pool()).unwrap().info.nonce = nonce;
+            db
+        };
+
+        // Unobserved non-zero -> non-zero nonce change holds; non-zero -> zero does not.
+        assert!(
+            warmed()
+                .holds(&mut with_pool_nonce(5), &tx(4), sender())
+                .unwrap()
+        );
+        assert!(
+            !warmed()
+                .holds(&mut with_pool_nonce(0), &tx(4), sender())
+                .unwrap()
+        );
+
+        // Once the nonce was explicitly observed (CREATE deployer / EIP-7702 authority),
+        // any nonce change invalidates reuse.
+        let mut observed = warmed();
+        observed.reads.nonces.insert(pool());
+        assert!(
+            !observed
+                .holds(&mut with_pool_nonce(5), &tx(4), sender())
+                .unwrap()
+        );
+
+        // Crediting `pool()` must preserve its incremented nonce (5) while applying +30 balance.
+        let mut w = warmed();
+        let mut credited = snapshot(4, 130);
+        credited.info.nonce = 4;
+        w.accounts.push((pool(), credited));
+        let mut db = with_pool_nonce(5);
+        db.get_account_mut(pool()).unwrap().info.balance = U256::from(500);
+        assert!(w.holds(&mut db, &tx(4), sender()).unwrap());
+        w.apply(&mut db, coinbase()).unwrap();
+        let pool_after = &db.current_accounts_state[&pool()];
+        assert_eq!(pool_after.info.nonce, 5);
+        assert_eq!(pool_after.info.balance, U256::from(530));
     }
 
     #[test]
