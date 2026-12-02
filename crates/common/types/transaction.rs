@@ -212,7 +212,7 @@ impl RLPDecode for WrappedEIP4844Transaction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct LegacyTransaction {
     pub nonce: u64,
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
@@ -237,7 +237,21 @@ pub struct LegacyTransaction {
     pub sender_cache: OnceCell<Address>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for LegacyTransaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.nonce == other.nonce
+            && self.gas_price == other.gas_price
+            && self.gas == other.gas
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.v == other.v
+            && self.r == other.r
+            && self.s == other.s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP2930Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -265,7 +279,23 @@ pub struct EIP2930Transaction {
     pub cached_canonical: OnceCell<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for EIP2930Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.gas_price == other.gas_price
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP1559Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -293,7 +323,24 @@ pub struct EIP1559Transaction {
     pub cached_canonical: OnceCell<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for EIP1559Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP4844Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -326,7 +373,26 @@ pub struct EIP4844Transaction {
     pub cached_canonical: OnceCell<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for EIP4844Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas == other.gas
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.max_fee_per_blob_gas == other.max_fee_per_blob_gas
+            && self.blob_versioned_hashes == other.blob_versioned_hashes
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP7702Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -355,7 +421,26 @@ pub struct EIP7702Transaction {
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+
+impl PartialEq for EIP7702Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.authorization_list == other.authorization_list
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct PrivilegedL2Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -377,6 +462,21 @@ pub struct PrivilegedL2Transaction {
     pub sender_cache: OnceCell<Address>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+}
+
+impl PartialEq for PrivilegedL2Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.from == other.from
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1820,7 +1920,7 @@ impl PrivilegedL2Transaction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct FeeTokenTransaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -1848,6 +1948,24 @@ pub struct FeeTokenTransaction {
     pub sender_cache: OnceCell<Address>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+}
+
+impl PartialEq for FeeTokenTransaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.fee_token == other.fee_token
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
 }
 
 /// EIP-8141 Frame Transaction mode
@@ -2036,7 +2154,7 @@ impl RLPDecode for FrameSignature {
 /// EIP-8141 Frame Transaction
 /// A transaction whose validity and gas payment are defined abstractly via frames.
 /// No ECDSA signature — sender is explicit. Authentication happens via APPROVE opcode.
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct FrameTransaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -2056,6 +2174,20 @@ pub struct FrameTransaction {
     pub inner_hash: OnceCell<H256>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+}
+
+impl PartialEq for FrameTransaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.sender == other.sender
+            && self.frames == other.frames
+            && self.signatures == other.signatures
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.max_fee_per_blob_gas == other.max_fee_per_blob_gas
+            && self.blob_versioned_hashes == other.blob_versioned_hashes
+    }
 }
 
 /// Intrinsic gas cost for frame transactions (EIP-8141)
