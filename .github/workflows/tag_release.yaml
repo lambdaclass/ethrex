@@ -10,6 +10,13 @@ on:
       - main
   workflow_dispatch:
 
+# Ensure back-to-back merges to `main` cancel superseded `:main` image builds so an
+# older run can never finish last and overwrite `ghcr.io/lambdaclass/ethrex:main`.
+# Tag releases (`refs/tags/v*`) use distinct per-tag groups and are never cancelled.
+concurrency:
+  group: ethrex-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
 permissions:
   contents: write
   packages: write
