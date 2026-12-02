@@ -146,10 +146,6 @@ fn finalize_non_privileged_execution(
     // EIP-7778: pre-refund gas for block accounting
     let total_gas_pre_refund = ctx_result.gas_used;
 
-    // Save the execution backup (contains storage slot backups from SSTORE, etc.)
-    // before clearing, so BackupHook can include it in the tx-level undo snapshot.
-    let execution_backup = std::mem::take(&mut vm.current_call_frame.call_frame_backup);
-
     // === Phase 1: Fallible computations (no state mutations) ===
     // Perform contract calls and conversions that can fail BEFORE any
     // mutations, so an error here leaves the DB state unchanged.
@@ -173,10 +169,9 @@ fn finalize_non_privileged_execution(
     };
 
     // === Phase 2: State mutations (with rollback on error) ===
-    // Mutations record original values in call_frame_backup via
-    // backup_account_info / backup_storage_slot. If any step fails,
-    // we restore the cache to undo all partial mutations.
-    // The call_frame_backup is empty here so rollback only undoes Phase 2.
+    // Take a checkpoint before Phase 2 mutations so on error we undo only Phase 2 while
+    // preserving earlier execution-time journal entries for BackupHook on success.
+    let phase2_cp = vm.state_journal.checkpoint(None);
     let result = apply_finalize_mutations(
         vm,
         ctx_result,
@@ -196,15 +191,9 @@ fn finalize_non_privileged_execution(
         // the substate parent was already consumed by handle_state_backup()
         // during run_execution(). This is safe because the Err propagates to
         // the caller, which discards the entire VM context.
-        vm.restore_cache_state()?;
+        vm.state_journal.rollback(phase2_cp, vm.db)?;
         return Err(e);
     }
-
-    // Merge the saved execution backup back so BackupHook can capture
-    // both execution-time and finalize-time state for tx-level undo.
-    vm.current_call_frame
-        .call_frame_backup
-        .extend(execution_backup);
 
     Ok(())
 }

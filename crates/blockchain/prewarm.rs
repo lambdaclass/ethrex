@@ -239,9 +239,9 @@ impl MempoolPrewarmer {
         }
         #[cfg(feature = "rayon")]
         {
-            // Half the available cores: plenty for warming while leaving
+            // Half the available fast cores: plenty for warming while leaving
             // headroom for the rest of the node during the idle window.
-            let threads = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).max(1);
+            let threads = (ethrex_common::utils::effective_fast_cpus() / 2).max(1);
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|i| format!("prewarm-{i}"))
@@ -369,11 +369,13 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     // hands over whatever it warmed; entries written by an in-flight delta
     // after cancellation are still valid parent-state reads.
     let warmed_fork = config.fork(header.timestamp);
+    let prewarmed_txs = Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new());
     if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
         *slot = Some(PrewarmedEntry {
             parent_hash: parent.hash(),
             fork: warmed_fork,
             cache: cache_dyn.clone(),
+            prewarmed_txs: prewarmed_txs.clone(),
         });
     }
 
@@ -446,13 +448,14 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                 let view: Vec<(&Transaction, Address)> =
                     warm_set.iter().map(|(tx, s)| (tx, *s)).collect();
                 let result = pool.install(|| {
-                    LEVM::warm_txs(
+                    LEVM::warm_txs_capturing(
                         &view,
                         &header,
                         cache_dyn.clone(),
                         VMType::L1,
                         &NativeCrypto,
                         &should_stop,
+                        Some(&prewarmed_txs),
                     )
                 });
                 any_err |= result.is_err();

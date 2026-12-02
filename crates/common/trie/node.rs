@@ -343,17 +343,31 @@ impl NodeRef {
         crypto: &(impl Crypto + ?Sized),
     ) -> NodeHash {
         self.ensure_unique_dirty();
-        self.commit_ref(path, acc, crypto)
+        self.commit_ref(path, acc, crypto, true)
+    }
+
+    /// Single-threaded variant of [`Self::commit`] for callers that are already parallelized
+    /// across subtrie shards (e.g. the 16-shard streaming merkleizer), avoiding nested Rayon
+    /// fan-out and work-stealing contention on a saturated thread pool.
+    pub fn commit_sequential(
+        &mut self,
+        path: Nibbles,
+        acc: &mut Vec<(Nibbles, Vec<u8>)>,
+        crypto: &(impl Crypto + ?Sized),
+    ) -> NodeHash {
+        self.ensure_unique_dirty();
+        self.commit_ref(path, acc, crypto, false)
     }
 
     /// Commits all unhashed nodes in this subtrie without re-cloning uniquely owned
-    /// `Arc<Node>`s, batching Keccak-256 via SIMD (`keccak256_batch`) and
+    /// `Arc<Node>`s, batching Keccak-256 via SIMD (`keccak256_batch`) and optionally
     /// parallelizing across dirty root branch children on multi-threaded native hosts.
     fn commit_ref(
         &self,
         path: Nibbles,
         acc: &mut Vec<(Nibbles, Vec<u8>)>,
         crypto: &(impl Crypto + ?Sized),
+        allow_parallel: bool,
     ) -> NodeHash {
         let NodeRef::Node(root_node, root_hash) = self else {
             return match self {
@@ -373,8 +387,11 @@ impl NodeRef {
             return h;
         }
 
+        #[cfg(not(all(feature = "std", not(target_os = "zkvm"))))]
+        let _ = allow_parallel;
+
         #[cfg(all(feature = "std", not(target_os = "zkvm")))]
-        if let Node::Branch(branch) = root_node.as_ref() {
+        if allow_parallel && let Node::Branch(branch) = root_node.as_ref() {
             let dirty = branch
                 .choices
                 .iter()

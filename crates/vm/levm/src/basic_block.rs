@@ -69,14 +69,14 @@ impl BasicBlockHandle {
     }
 }
 
-/// Number of global cache sets (power of two; indexed by low 10 bits of `code.hash`).
-const GLOBAL_SETS: usize = 1024;
-/// Associativity of each global cache set (`1024 * 8 = 8,192` deployed contracts).
+/// Number of global cache sets (power of two; indexed by low 12 bits of `code.hash`).
+const GLOBAL_SETS: usize = 4096;
+/// Associativity of each global cache set (`4096 * 8 = 32,768` deployed contracts).
 const GLOBAL_WAYS: usize = 8;
 /// Number of direct-mapped slots in each thread's lock-free L1 cache (power of two).
-const TL_SLOTS: usize = 256;
-/// Hard byte budget across the process-wide quickening cache (64 MiB).
-const MAX_GLOBAL_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const TL_SLOTS: usize = 1024;
+/// Hard byte budget across the process-wide quickening cache (256 MiB).
+const MAX_GLOBAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum bytecode length eligible for shared quickening cache (64 KiB; covers both 24 KiB
 /// Mainnet and 48 KiB Amsterdam contracts while keeping oversized synthetic RPC overrides out).
 const MAX_QUICKENED_CODE_LEN: usize = 65_536;
@@ -134,43 +134,91 @@ impl GlobalSet {
             }
         }
         let new_bytes = entry_bytes(&entry);
-        let under_budget = GLOBAL_BB_CACHE_BYTES
-            .load(Ordering::Relaxed)
-            .saturating_add(new_bytes)
-            <= MAX_GLOBAL_CACHE_BYTES;
-        if under_budget {
+        // Atomically reserve `new_bytes` before inserting into an empty slot so concurrent sets
+        // cannot overshoot `MAX_GLOBAL_CACHE_BYTES`.
+        let mut cur = GLOBAL_BB_CACHE_BYTES.load(Ordering::Relaxed);
+        let mut reserved_empty = false;
+        while cur.saturating_add(new_bytes) <= MAX_GLOBAL_CACHE_BYTES {
+            match GLOBAL_BB_CACHE_BYTES.compare_exchange_weak(
+                cur,
+                cur.saturating_add(new_bytes),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    reserved_empty = true;
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+        if reserved_empty {
             for slot in &mut self.slots {
                 if slot.hash.is_zero() {
                     slot.hash = hash;
                     slot.entry = entry.clone();
-                    GLOBAL_BB_CACHE_BYTES.fetch_add(new_bytes, Ordering::Relaxed);
                     return entry;
                 }
             }
-        }
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "next_victim masked to 0..GLOBAL_WAYS"
-        )]
-        let victim = &mut self.slots[usize::from(self.next_victim) & (GLOBAL_WAYS - 1)];
-        self.next_victim = self.next_victim.wrapping_add(1);
-        let old_bytes = entry_bytes(&victim.entry);
-        if new_bytes >= old_bytes {
-            GLOBAL_BB_CACHE_BYTES.fetch_add(new_bytes.wrapping_sub(old_bytes), Ordering::Relaxed);
-        } else {
-            let delta = old_bytes.wrapping_sub(new_bytes);
+            // No empty slot available in this set; release the empty-slot reservation before
+            // replacing a victim below.
             let mut cur = GLOBAL_BB_CACHE_BYTES.load(Ordering::Relaxed);
             while let Err(next) = GLOBAL_BB_CACHE_BYTES.compare_exchange_weak(
                 cur,
-                cur.saturating_sub(delta),
+                cur.saturating_sub(new_bytes),
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
                 cur = next;
             }
         }
-        victim.hash = hash;
-        victim.entry = entry.clone();
+        // Try `next_victim` first, then scan the remaining ways in the set so a small victim
+        // never permanently blocks caching larger tables when another way in the set fits.
+        let start = usize::from(self.next_victim) & (GLOBAL_WAYS - 1);
+        for offset in 0..GLOBAL_WAYS {
+            let way = (start.wrapping_add(offset)) & (GLOBAL_WAYS - 1);
+            #[expect(clippy::indexing_slicing, reason = "way masked to 0..GLOBAL_WAYS")]
+            let victim = &mut self.slots[way];
+            let old_bytes = entry_bytes(&victim.entry);
+            if new_bytes > old_bytes {
+                let delta = new_bytes.wrapping_sub(old_bytes);
+                let mut cur = GLOBAL_BB_CACHE_BYTES.load(Ordering::Relaxed);
+                let mut reserved = false;
+                while cur.saturating_add(delta) <= MAX_GLOBAL_CACHE_BYTES {
+                    match GLOBAL_BB_CACHE_BYTES.compare_exchange_weak(
+                        cur,
+                        cur.saturating_add(delta),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            reserved = true;
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                if !reserved {
+                    continue;
+                }
+            } else if old_bytes > new_bytes {
+                let delta = old_bytes.wrapping_sub(new_bytes);
+                let mut cur = GLOBAL_BB_CACHE_BYTES.load(Ordering::Relaxed);
+                while let Err(next) = GLOBAL_BB_CACHE_BYTES.compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(delta),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    cur = next;
+                }
+            }
+            self.next_victim = u8::try_from(way).unwrap_or(0).wrapping_add(1);
+            victim.hash = hash;
+            victim.entry = entry.clone();
+            return entry;
+        }
+        self.next_victim = self.next_victim.wrapping_add(1);
         entry
     }
 }
@@ -223,7 +271,7 @@ pub fn get_or_compile(code: &Code) -> Option<BasicBlockHandle> {
         return None;
     }
     let hash = code.hash;
-    let tl_idx = usize::from(hash.0[0]) & (TL_SLOTS - 1);
+    let tl_idx = (usize::from(hash.0[0]) | (usize::from(hash.0[1]) << 8)) & (TL_SLOTS - 1);
 
     if let Some(hit) = TL_BB_CACHE.with(|tl| {
         let mut cache = tl.borrow_mut();

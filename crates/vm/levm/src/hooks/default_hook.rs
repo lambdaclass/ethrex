@@ -576,9 +576,7 @@ pub fn delete_self_destruct_accounts(vm: &mut VM<'_>) -> Result<(), VMError> {
     for address in &addresses {
         // Backup must be taken before mark_modified flips `exists` to true.
         let account_snapshot = vm.db.get_account(*address)?;
-        vm.current_call_frame
-            .call_frame_backup
-            .backup_account_info(*address, account_snapshot)?;
+        vm.state_journal.record_account(*address, account_snapshot);
 
         if vm.env.config.fork >= Fork::Amsterdam {
             // EIP-8246: preserve balance; clear nonce, code, and storage.

@@ -96,10 +96,13 @@ impl RocksDBBackend {
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
 
+        let cpus = ethrex_common::utils::effective_fast_cpus();
         opts.set_max_open_files(-1);
-        opts.set_max_file_opening_threads(16);
+        opts.set_max_file_opening_threads(cpus.clamp(4, 16) as i32);
 
-        opts.set_max_background_jobs(8);
+        // Scale background compaction/flush threads with available fast CPUs so low-core and
+        // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
+        opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
 
         opts.set_level_zero_file_num_compaction_trigger(2);
         opts.set_level_zero_slowdown_writes_trigger(10);
@@ -126,6 +129,20 @@ impl RocksDBBackend {
         opts.set_compaction_readahead_size(4 * 1024 * 1024); // 4MB
         opts.set_advise_random_on_open(false);
         opts.set_compression_type(rocksdb::DBCompressionType::None);
+
+        // Keep foreground reads in the OS page cache (`use_direct_reads = false`) while
+        // bypassing the OS page cache for background flushes and compactions when supported
+        // by the filesystem (`use_direct_io_for_flush_and_compaction = true`), so multi-GB
+        // compactions do not evict hot Ethereum state from RAM (especially on 32-64 GiB NUCs).
+        let direct_compaction = match std::env::var("ETHREX_ROCKSDB_DIRECT_COMPACTION") {
+            Ok(raw) => match raw.trim().parse::<u64>() {
+                Ok(n) => n != 0,
+                Err(_) => raw.trim().parse::<bool>().unwrap_or(true),
+            },
+            Err(_) => ethrex_common::utils::supports_direct_io(path.as_ref()),
+        };
+        opts.set_use_direct_reads(false);
+        opts.set_use_direct_io_for_flush_and_compaction(direct_compaction);
 
         // Opt-in RocksDB statistics (block-cache hit/miss tickers) for DB
         // observability. Off by default to avoid the per-operation counter

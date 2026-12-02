@@ -259,7 +259,7 @@ pub struct OpSLoadHandler;
 impl OpcodeHandler for OpSLoadHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        let storage_slot_key = vm.current_call_frame.stack.pop1()?;
+        let storage_slot_key = *vm.current_call_frame.stack.top_mut()?;
         let address = vm.current_call_frame.to;
         let key = {
             #[expect(unsafe_code)]
@@ -285,7 +285,7 @@ impl OpcodeHandler for OpSLoadHandler {
         }
 
         let value = vm.get_storage_value(address, key)?;
-        vm.current_call_frame.stack.push(value)?;
+        *vm.current_call_frame.stack.top_mut()? = value;
 
         Ok(OpcodeResult::Continue)
     }

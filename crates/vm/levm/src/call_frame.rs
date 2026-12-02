@@ -1,16 +1,17 @@
 use crate::{
-    account::LevmAccount,
+    account::{AccountStatus, LevmAccount},
     constants::STACK_LIMIT,
+    db::gen_db::GeneralizedDatabase,
     errors::{ExceptionalHalt, InternalError, VMError},
     memory::{CallData, Memory},
-    utils::restore_cache_state,
     vm::VM,
 };
 use bytes::Bytes;
 use ethrex_common::seeded_hash::SeededHashMap;
-use ethrex_common::types::block_access_list::BlockAccessListCheckpoint;
+use ethrex_common::types::{AccountInfo, block_access_list::BlockAccessListCheckpoint};
 use ethrex_common::{Address, H256, U256, types::Code};
 use std::{
+    cell::RefCell,
     fmt,
     hash::{Hash, Hasher},
     hint::assert_unchecked,
@@ -392,8 +393,10 @@ pub struct CallFrame {
     pub depth: usize,
     /// This is set to true if the function that created this callframe is CREATE or CREATE2
     pub is_create: bool,
-    /// Everytime we want to write an account during execution of a callframe we store the pre-write state so that we can restore if it reverts
-    pub call_frame_backup: CallFrameBackup,
+    /// Checkpoint into `VM::state_journal` marking where this call frame's state mutations begin,
+    /// so reverting the frame replays and pops only its journal tail in O(writes) without
+    /// per-frame HashMaps or parent merges on success.
+    pub journal_checkpoint: StateJournalCheckpoint,
     /// Return data offset
     pub ret_offset: usize,
     /// Return data size
@@ -415,6 +418,269 @@ pub struct CallFrame {
     /// (value transfer to an empty account). Refunded on child revert/error,
     /// mirroring EELS `generic_call` `credit_state_gas_refund(NEW_ACCOUNT)`.
     pub new_account_state_gas_charged: bool,
+}
+
+/// Compact account-metadata snapshot stored in [`StateJournal`] without an embedded
+/// `SeededHashMap` for storage (eliminating per-backup `RandomState` initialization).
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct AccountBackupSnapshot {
+    pub info: AccountInfo,
+    pub status: AccountStatus,
+    pub has_storage: bool,
+    pub exists: bool,
+}
+
+impl AccountBackupSnapshot {
+    #[inline(always)]
+    pub fn from_account(account: &LevmAccount) -> Self {
+        Self {
+            info: account.info.clone(),
+            status: account.status.clone(),
+            has_storage: account.has_storage,
+            exists: account.exists,
+        }
+    }
+}
+
+/// O(1) Copy checkpoint into [`StateJournal`], replacing per-frame `CallFrameBackup` HashMaps
+/// and `PrepareRegionBackupMarker` sets.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct StateJournalCheckpoint {
+    pub accounts_len: usize,
+    pub slots_len: usize,
+    pub codes_len: usize,
+    pub bal_checkpoint: Option<BlockAccessListCheckpoint>,
+}
+
+/// Flat chronological undo journal owned by [`VM`].
+///
+/// - Entering a call frame / prepare region / atomic batch takes a `Copy` [`StateJournalCheckpoint`]
+///   (zero heap allocations, zero `RandomState` seeding).
+/// - Returning successfully from a child frame is an O(1) no-op: the child's entries stay on the
+///   journal tail so any ancestor revert rolls them back in reverse chronological order.
+/// - Reverting drains the journal tail back to the checkpoint in reverse order, restoring exact
+///   pre-checkpoint values (mathematically equivalent to first-write-wins `CallFrameBackup`).
+#[derive(Debug, Default)]
+pub struct StateJournal {
+    pub accounts: Vec<(Address, AccountBackupSnapshot)>,
+    pub slots: Vec<(Address, H256, U256)>,
+    pub inserted_code_hashes: Vec<H256>,
+    /// Minimum index past which duplicate writes to the same key may be elided
+    /// without crossing any live checkpoint.
+    dedup_floor_accounts: usize,
+    dedup_floor_slots: usize,
+    /// Monotonic epoch bumped on every checkpoint/rollback so `slot_dedup` bounds per-frame
+    /// slot journal entries to 1 per distinct slot without clearing on every frame.
+    dedup_epoch: u32,
+    /// Lazily initialized only when a single frame writes more than `LINEAR_DEDUP_LIMIT`
+    /// distinct slots between checkpoints (zero `RandomState` cost for typical frames).
+    slot_dedup: Option<SeededHashMap<(Address, H256), u32>>,
+}
+
+thread_local! {
+    static STATE_JOURNAL_POOL: RefCell<Option<StateJournal>> = const { RefCell::new(None) };
+}
+
+impl StateJournal {
+    const MAX_POOLED_CAP: usize = 4_096;
+    const LINEAR_DEDUP_LIMIT: usize = 8;
+
+    #[inline]
+    pub fn take_pooled() -> Self {
+        STATE_JOURNAL_POOL
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn return_to_pool(mut self) {
+        self.clear();
+        if self.accounts.capacity() > Self::MAX_POOLED_CAP {
+            self.accounts.shrink_to(256);
+        }
+        if self.slots.capacity() > Self::MAX_POOLED_CAP {
+            self.slots.shrink_to(256);
+        }
+        if self.inserted_code_hashes.capacity() > Self::MAX_POOLED_CAP {
+            self.inserted_code_hashes.shrink_to(64);
+        }
+        if let Some(map) = self.slot_dedup.as_mut()
+            && map.capacity() > Self::MAX_POOLED_CAP
+        {
+            map.clear();
+            map.shrink_to(256);
+        }
+        let _ = STATE_JOURNAL_POOL.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = Some(self);
+            }
+        });
+    }
+
+    #[inline(always)]
+    fn bump_epoch(&mut self) {
+        self.dedup_epoch = self.dedup_epoch.wrapping_add(1);
+        if self.dedup_epoch == 0 {
+            self.dedup_epoch = 1;
+            if let Some(map) = self.slot_dedup.as_mut() {
+                map.clear();
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn checkpoint(
+        &mut self,
+        bal_checkpoint: Option<BlockAccessListCheckpoint>,
+    ) -> StateJournalCheckpoint {
+        self.dedup_floor_accounts = self.accounts.len();
+        self.dedup_floor_slots = self.slots.len();
+        self.bump_epoch();
+        StateJournalCheckpoint {
+            accounts_len: self.accounts.len(),
+            slots_len: self.slots.len(),
+            codes_len: self.inserted_code_hashes.len(),
+            bal_checkpoint,
+        }
+    }
+
+    #[inline(always)]
+    pub fn record_account(&mut self, address: Address, account: &LevmAccount) {
+        if self.accounts.len() > self.dedup_floor_accounts
+            && self.accounts.last().is_some_and(|(a, _)| *a == address)
+        {
+            return;
+        }
+        self.accounts
+            .push((address, AccountBackupSnapshot::from_account(account)));
+    }
+
+    #[inline(always)]
+    pub fn record_slot(&mut self, address: Address, key: H256, current_value: U256) {
+        let floor = self.dedup_floor_slots;
+        let frame_slots = self.slots.get(floor..).unwrap_or_default();
+        if frame_slots.len() <= Self::LINEAR_DEDUP_LIMIT {
+            if frame_slots
+                .iter()
+                .any(|(a, k, _)| *a == address && *k == key)
+            {
+                return;
+            }
+            if frame_slots.len() == Self::LINEAR_DEDUP_LIMIT {
+                if self.dedup_epoch == 0 {
+                    self.dedup_epoch = 1;
+                }
+                let epoch = self.dedup_epoch;
+                let map = self.slot_dedup.get_or_insert_with(Default::default);
+                for &(a, k, _) in frame_slots {
+                    map.insert((a, k), epoch);
+                }
+                map.insert((address, key), epoch);
+            }
+            self.slots.push((address, key, current_value));
+            return;
+        }
+        if self.dedup_epoch == 0 {
+            self.dedup_epoch = 1;
+        }
+        let epoch = self.dedup_epoch;
+        let map = self.slot_dedup.get_or_insert_with(Default::default);
+        if map.get(&(address, key)).copied() == Some(epoch) {
+            return;
+        }
+        map.insert((address, key), epoch);
+        self.slots.push((address, key, current_value));
+    }
+
+    #[inline(always)]
+    pub fn record_inserted_code(&mut self, code_hash: H256) {
+        self.inserted_code_hashes.push(code_hash);
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.accounts.clear();
+        self.slots.clear();
+        self.inserted_code_hashes.clear();
+        self.dedup_floor_accounts = 0;
+        self.dedup_floor_slots = 0;
+        self.bump_epoch();
+    }
+
+    /// Reverts all mutations recorded since `checkpoint` in reverse chronological order.
+    pub fn rollback(
+        &mut self,
+        checkpoint: StateJournalCheckpoint,
+        db: &mut GeneralizedDatabase,
+    ) -> Result<(), VMError> {
+        for (address, account) in self.accounts.drain(checkpoint.accounts_len..).rev() {
+            if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
+                current_account.info = account.info;
+                current_account.status = account.status;
+                current_account.has_storage = account.has_storage;
+                current_account.exists = account.exists;
+            }
+        }
+        for (address, key, value) in self.slots.drain(checkpoint.slots_len..).rev() {
+            let account = db
+                .current_accounts_state
+                .get_mut(&address)
+                .ok_or(InternalError::AccountNotFound)?;
+            account.storage.insert(key, value);
+        }
+        for code_hash in self
+            .inserted_code_hashes
+            .drain(checkpoint.codes_len..)
+            .rev()
+        {
+            db.evict_reverted_code(&code_hash);
+        }
+        self.dedup_floor_accounts = self.dedup_floor_accounts.min(checkpoint.accounts_len);
+        self.dedup_floor_slots = self.dedup_floor_slots.min(checkpoint.slots_len);
+        self.bump_epoch();
+        if let Some(bal_cp) = checkpoint.bal_checkpoint
+            && let Some(recorder) = db.bal_recorder.as_mut()
+        {
+            recorder.restore(bal_cp);
+        }
+        Ok(())
+    }
+
+    /// Exports the current journal as a first-write-wins [`CallFrameBackup`] for cold-path
+    /// consumers (`BackupHook`, `GeneralizedDatabase::tx_backup`).
+    pub fn to_call_frame_backup(
+        &self,
+        bal_checkpoint: Option<BlockAccessListCheckpoint>,
+    ) -> CallFrameBackup {
+        let mut backup = CallFrameBackup {
+            bal_checkpoint,
+            ..Default::default()
+        };
+        for (address, snap) in &self.accounts {
+            backup
+                .original_accounts_info
+                .entry(*address)
+                .or_insert_with(|| LevmAccount {
+                    info: snap.info.clone(),
+                    storage: Default::default(),
+                    status: snap.status.clone(),
+                    has_storage: snap.has_storage,
+                    exists: snap.exists,
+                });
+        }
+        for &(address, key, value) in &self.slots {
+            backup
+                .original_account_storage_slots
+                .entry((address, key))
+                .or_insert(value);
+        }
+        backup
+            .inserted_code_hashes
+            .extend_from_slice(&self.inserted_code_hashes);
+        backup
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
@@ -543,7 +809,7 @@ impl CallFrame {
             ret_size,
             stack,
             memory,
-            call_frame_backup: CallFrameBackup::default(),
+            journal_checkpoint: StateJournalCheckpoint::default(),
             output: Bytes::default(),
             pc: 0,
             sub_return_data: Bytes::default(),
@@ -669,63 +935,17 @@ impl<'a> VM<'a> {
         self.call_frames.is_empty()
     }
 
-    /// Restores the cache state to the state before changes made during a callframe.
+    /// Restores the cache state to the state before changes made during the current callframe.
     pub fn restore_cache_state(&mut self) -> Result<(), VMError> {
-        let callframe_backup = self.current_call_frame.call_frame_backup.clone();
-        restore_cache_state(self.db, callframe_backup)
+        let checkpoint = self.current_call_frame.journal_checkpoint.clone();
+        self.state_journal.rollback(checkpoint, self.db)
     }
 
-    /// Like [`Self::restore_cache_state`] but moves the current frame's backup out instead of
-    /// cloning it. Only sound when nothing reads `call_frame_backup` afterward: the inner-call
-    /// revert in `handle_return` (the frame is popped right after, so its backup is dead), and
-    /// the top-level / invalid-tx revert when no `BackupHook` is installed (normal L1 block
-    /// execution, gated on `VM::preserve_top_level_backup`).
-    ///
-    /// When a `BackupHook` IS present (L2 / stateless) the top-level paths must keep cloning,
-    /// because `BackupHook::finalize` reads the backup to build the tx-level undo snapshot.
+    /// Consuming alias for [`Self::restore_cache_state`]; with the flat [`StateJournal`],
+    /// rollback always drains the frame's journal tail in place with zero cloning.
     pub fn restore_cache_state_consuming(&mut self) -> Result<(), VMError> {
-        let callframe_backup = std::mem::take(&mut self.current_call_frame.call_frame_backup);
-        restore_cache_state(self.db, callframe_backup)
-    }
-
-    // The CallFrameBackup of the current callframe has to be merged with the backup of its parent, in the following way:
-    //   - For every account that's present in the parent backup, do nothing (i.e. keep the one that's already there).
-    //   - For every account that's NOT present in the parent backup but is on the child backup, add the child backup to it.
-    //   - Do the same for every individual storage slot.
-    pub fn merge_call_frame_backup_with_parent(
-        &mut self,
-        child_call_frame_backup: CallFrameBackup,
-    ) -> Result<(), VMError> {
-        let parent_backup_accounts = &mut self
-            .current_call_frame
-            .call_frame_backup
-            .original_accounts_info;
-        for (address, account) in child_call_frame_backup.original_accounts_info {
-            parent_backup_accounts.entry(address).or_insert(account);
-        }
-
-        let parent_backup_storage = &mut self
-            .current_call_frame
-            .call_frame_backup
-            .original_account_storage_slots;
-        if parent_backup_storage.is_empty() {
-            *parent_backup_storage = child_call_frame_backup.original_account_storage_slots;
-        } else {
-            for (slot_key, value) in child_call_frame_backup.original_account_storage_slots {
-                parent_backup_storage.entry(slot_key).or_insert(value);
-            }
-        }
-
-        // Propagate code-cache insertions so a revert of the parent also
-        // evicts codes deployed by the (committed) child frame.
-        if !child_call_frame_backup.inserted_code_hashes.is_empty() {
-            self.current_call_frame
-                .call_frame_backup
-                .inserted_code_hashes
-                .extend(child_call_frame_backup.inserted_code_hashes);
-        }
-
-        Ok(())
+        let checkpoint = std::mem::take(&mut self.current_call_frame.journal_checkpoint);
+        self.state_journal.rollback(checkpoint, self.db)
     }
 
     #[inline(always)]
