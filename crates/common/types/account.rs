@@ -867,13 +867,33 @@ impl RLPDecode for AccountInfo {
 }
 
 impl RLPEncode for AccountState {
+    #[inline]
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
-        Encoder::new(buf)
-            .encode_field(&self.nonce)
-            .encode_field(&self.balance)
-            .encode_field(&self.storage_root)
-            .encode_field(&self.code_hash)
-            .finish();
+        let payload_len = self.nonce.length()
+            + self.balance.length()
+            + self.storage_root.length()
+            + self.code_hash.length();
+        ethrex_rlp::encode::encode_length(payload_len, buf);
+        self.nonce.encode(buf);
+        self.balance.encode(buf);
+        self.storage_root.encode(buf);
+        self.code_hash.encode(buf);
+    }
+
+    #[inline]
+    fn length(&self) -> usize {
+        let payload_len = self.nonce.length()
+            + self.balance.length()
+            + self.storage_root.length()
+            + self.code_hash.length();
+        ethrex_rlp::encode::list_length(payload_len)
+    }
+
+    #[inline]
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.length());
+        self.encode(&mut buf);
+        buf
     }
 }
 
