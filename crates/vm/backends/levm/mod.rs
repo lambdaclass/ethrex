@@ -6040,16 +6040,12 @@ impl LEVM {
 
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
         let discover = discovery && store_reads_are_cold();
-        // On a warm store with plenty of fast cores (>= 20), the warmer is not competing for cold
-        // NVMe IOPS or starving Core 0, so release the concurrent merkleizer immediately to flush
-        // storage tries in parallel with execution instead of buffering until Wave 1 winds down.
-        // On lower-core and hybrid P/E-core hosts (e.g. Intel i7 NUCs and 16-thread AX52s), keep
-        // the merkleizer buffered until `wave1_signal_at` so 16 shard workers do not pile onto
-        // Wave 1 + Core 0.
-        if !discover
-            && fast_cpus >= 20
-            && let Some(done) = wave1_done
-        {
+        // On a warm store the warmer is not competing for cold NVMe IOPS, so release the
+        // concurrent merkleizer immediately to flush storage tries in parallel with execution
+        // instead of dumping all storage flushes into the post-exec drain. On low-core and
+        // hybrid hosts (`fast_cpus < 20`), `MerkleConcurrencyGate` bounds active merkle
+        // concurrency during overlap so releasing early does not starve Core 0.
+        if !discover && let Some(done) = wave1_done {
             done.store(true, Ordering::Release);
         }
         // Trie paths are only worth reading ahead while reads come from the disk; from a warm
