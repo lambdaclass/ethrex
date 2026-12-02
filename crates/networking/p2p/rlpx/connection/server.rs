@@ -1621,15 +1621,15 @@ async fn account_tx_answer(
     requested_hashes: &[H256],
     delivered: &HashMap<H256, usize>,
 ) -> Result<(), PeerConnectionError> {
-    if !is_short_tx_answer(requested_hashes, delivered) {
-        state.short_tx_answer_strikes = state.short_tx_answer_strikes.saturating_sub(1);
-        return Ok(());
-    }
     let undelivered: Vec<H256> = requested_hashes
         .iter()
         .filter(|hash| !delivered.contains_key(*hash))
         .copied()
         .collect();
+    if undelivered.is_empty() {
+        state.short_tx_answer_strikes = state.short_tx_answer_strikes.saturating_sub(1);
+        return Ok(());
+    }
     let settled: HashSet<H256> = state
         .blockchain
         .mempool
@@ -1640,6 +1640,17 @@ async fn account_tx_answer(
         let settled: Vec<H256> = settled.iter().copied().collect();
         state.blockchain.mempool.forget_alternates(&settled)?;
     }
+    let withheld: Vec<H256> = undelivered
+        .into_iter()
+        .filter(|hash| !settled.contains(hash))
+        .collect();
+    if !is_short_tx_answer(requested_hashes, delivered) {
+        state.short_tx_answer_strikes = state.short_tx_answer_strikes.saturating_sub(1);
+        if !withheld.is_empty() {
+            retry_on_alternates(&state.blockchain, &state.peer_table, &withheld).await;
+        }
+        return Ok(());
+    }
     let wanted: Vec<H256> = requested_hashes
         .iter()
         .filter(|hash| !settled.contains(*hash))
@@ -1647,14 +1658,13 @@ async fn account_tx_answer(
         .collect();
     if !is_short_tx_answer(&wanted, delivered) {
         state.short_tx_answer_strikes = state.short_tx_answer_strikes.saturating_sub(1);
+        if !withheld.is_empty() {
+            retry_on_alternates(&state.blockchain, &state.peer_table, &withheld).await;
+        }
         return Ok(());
     }
     state.short_tx_answer_strikes += 1;
     if state.short_tx_answer_strikes < MAX_SHORT_TX_ANSWER_STRIKES {
-        let withheld: Vec<H256> = undelivered
-            .into_iter()
-            .filter(|hash| !settled.contains(hash))
-            .collect();
         retry_on_alternates(&state.blockchain, &state.peer_table, &withheld).await;
         return Ok(());
     }
@@ -2948,12 +2958,31 @@ async fn flush_pending_tx_requests(state: &mut Established) -> Result<(), PeerCo
         all_sizes.extend(announcement.transaction_sizes);
     }
 
-    // Send in chunks of MAX_HASHES_PER_REQUEST per the devp2p spec.
+    // Send in chunks bounded by both MAX_HASHES_PER_REQUEST (256, devp2p spec) and
+    // MAX_POOLED_RESPONSE_BYTES (2 MiB, peer response soft cap). Without the byte bound,
+    // batching multiple large blob transactions into one request causes honest peers to
+    // truncate the response at 2 MiB and omit the remaining blob transactions.
+    // Pace at most MAX_REQUESTS_PER_FLUSH requests per flush tick so a large mixed
+    // announcement cannot burst past a remote peer's serving rate limit or turn one
+    // partial flush into MAX_SHORT_TX_ANSWER_STRIKES consecutive strikes.
     const MAX_HASHES_PER_REQUEST: usize = 256;
-    for (i, chunk) in all_hashes.chunks(MAX_HASHES_PER_REQUEST).enumerate() {
-        let offset = i * MAX_HASHES_PER_REQUEST;
-        let chunk_types = &all_types[offset..offset + chunk.len()];
-        let chunk_sizes = &all_sizes[offset..offset + chunk.len()];
+    const MAX_REQUESTS_PER_FLUSH: usize = 8;
+    let mut offset = 0usize;
+    let mut requests_sent = 0usize;
+    while offset < all_hashes.len() && requests_sent < MAX_REQUESTS_PER_FLUSH {
+        let mut end = offset;
+        let mut bytes_budget = 0usize;
+        while end < all_hashes.len() && end - offset < MAX_HASHES_PER_REQUEST {
+            let tx_size = all_sizes[end];
+            if end > offset && bytes_budget.saturating_add(tx_size) > MAX_POOLED_RESPONSE_BYTES {
+                break;
+            }
+            bytes_budget = bytes_budget.saturating_add(tx_size);
+            end += 1;
+        }
+        let chunk = &all_hashes[offset..end];
+        let chunk_types = &all_types[offset..end];
+        let chunk_sizes = &all_sizes[offset..end];
 
         let announcement = NewPooledTransactionHashes::from_raw(
             chunk_types.to_vec().into(),
@@ -2982,6 +3011,20 @@ async fn flush_pending_tx_requests(state: &mut Established) -> Result<(), PeerCo
         state
             .requested_pooled_txs
             .insert(request_id, (announcement, chunk.to_vec(), Instant::now()));
+        offset = end;
+        requests_sent += 1;
+    }
+
+    if offset < all_hashes.len() {
+        let remaining_hashes = all_hashes[offset..].to_vec();
+        let remaining_announcement = NewPooledTransactionHashes::from_raw(
+            all_types[offset..].to_vec().into(),
+            all_sizes[offset..].to_vec(),
+            remaining_hashes.clone(),
+        );
+        state
+            .pending_tx_requests
+            .push((remaining_announcement, remaining_hashes));
     }
 
     Ok(())
@@ -3740,6 +3783,58 @@ mod tx_announcement_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn flush_pending_tx_requests_chunks_by_response_byte_budget() {
+        let (mut state, mut outbound) = session(68);
+        let hashes: Vec<H256> = (1..=4).map(H256::from_low_u64_be).collect();
+        let types = vec![3u8; 4];
+        // 4 × 800 KiB = 3.2 MiB > MAX_POOLED_RESPONSE_BYTES (2 MiB); at most 2 fit per 2 MiB budget.
+        let sizes = vec![800 * 1024; 4];
+        let msg = Message::NewPooledTransactionHashes(NewPooledTransactionHashes::from_raw(
+            types.into(),
+            sizes,
+            hashes.clone(),
+        ));
+        handle_incoming_message(&mut state, msg).await.unwrap();
+        let sent = flush_requests(&mut state, &mut outbound).await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].1, hashes[..2]);
+        assert_eq!(sent[1].1, hashes[2..]);
+    }
+
+    #[tokio::test]
+    async fn non_short_partial_answer_retries_undelivered_hashes_without_strike() {
+        let (mut state, mut outbound) = session(68);
+        let announced = txs(0, 4);
+        let hashes: Vec<H256> = announced.iter().map(|tx| tx.compute_hash()).collect();
+        handle_incoming_message(&mut state, announcement(68, &announced))
+            .await
+            .unwrap();
+        let fallback = H256::from_low_u64_be(0xfa12);
+        state
+            .blockchain
+            .mempool
+            .reserve_unknown_hashes(&hashes, &[2; 4], &[100; 4], fallback)
+            .unwrap();
+        let (id, _) = flush_requests(&mut state, &mut outbound).await[0];
+
+        // Peer delivers 3 of 4 transactions (75% => not a short answer), omitting hashes[3].
+        handle_incoming_message(&mut state, answer(68, id, announced[..3].to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(state.short_tx_answer_strikes, 0);
+        // The undelivered hash's fallback announcer must have been consumed by retry_on_alternates
+        // instead of being silently abandoned.
+        assert!(
+            state
+                .blockchain
+                .mempool
+                .pop_alternate(hashes[3])
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
