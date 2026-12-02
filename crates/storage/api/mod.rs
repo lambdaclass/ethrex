@@ -73,6 +73,16 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// Opens a new read view.
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError>;
 
+    /// Zero-copy point lookup without allocating a `StorageReadView` wrapper or copying the value.
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.begin_read()?.get_pinned_with(table, key, f)
+    }
+
     /// Opens a read view pinned to the database as it is now: writes committed
     /// after it opens are not visible through it. For reads that must not see a
     /// commit land partway through, such as checking that a state root is held
@@ -117,6 +127,33 @@ pub trait StorageBackend: Debug + Send + Sync {
 pub trait StorageReadView: Send + Sync {
     /// Retrieves a value by key from the specified table.
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Zero-copy point lookup: invokes `f` with the value slice if present, returning whether a
+    /// key existed. Backends supporting pinned slices (e.g. RocksDB `get_pinned_cf`) override this
+    /// to avoid copying the value into a `Vec<u8>`.
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        match self.get(table, key)? {
+            Some(v) => {
+                f(&v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Warming-only batched read: populates backend caches and returns the number of keys found
+    /// without copying every value into a `Vec<u8>`.
+    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+        self.multi_get(table, keys)
+            .into_iter()
+            .filter(|r| matches!(r, Ok(Some(_))))
+            .count()
+    }
 
     /// Retrieves multiple values by key from the specified table.
     /// Returns results in the same order as the input keys.
