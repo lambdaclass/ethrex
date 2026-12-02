@@ -27,10 +27,12 @@ use ethrex_common::{
 };
 use std::{
     cell::RefCell,
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hasher},
     ptr::NonNull,
     rc::Rc,
     sync::{
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -69,19 +71,124 @@ impl BasicBlockHandle {
     }
 }
 
-/// Number of global cache sets (power of two; indexed by low 12 bits of `code.hash`).
+/// Number of global cache sets (power of two).
 const GLOBAL_SETS: usize = 4096;
 /// Associativity of each global cache set (`4096 * 8 = 32,768` deployed contracts).
 const GLOBAL_WAYS: usize = 8;
 /// Number of direct-mapped slots in each thread's lock-free L1 cache (power of two).
-const TL_SLOTS: usize = 1024;
-/// Hard byte budget across the process-wide quickening cache (256 MiB).
+const TL_SLOTS: usize = 128;
+/// Hard byte budget across all live quickened tables process-wide (256 MiB), tracked until
+/// the final `Drop` of each `BasicBlockTable` across global cache, TLS caches, and live frames.
 const MAX_GLOBAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Per-thread byte cap for `TL_BB_CACHE` (1 MiB) so even long-idle threads cannot pin a
+/// large fraction of `MAX_GLOBAL_CACHE_BYTES`.
+const MAX_TL_CACHE_BYTES: usize = 1024 * 1024;
+/// Maximum rotating cross-set eviction probes per miss when the global byte budget is full.
+const CROSS_SET_EVICT_PROBES: usize = 16;
 /// Maximum bytecode length eligible for shared quickening cache (64 KiB; covers both 24 KiB
 /// Mainnet and 48 KiB Amsterdam contracts while keeping oversized synthetic RPC overrides out).
 const MAX_QUICKENED_CODE_LEN: usize = 65_536;
 
 static GLOBAL_BB_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static NEXT_EVICT_SET: AtomicUsize = AtomicUsize::new(0);
+/// Epoch bumped when global eviction cannot free enough bytes so active threads drop pinned
+/// thread-local handles on their next lookup.
+static TL_CACHE_EPOCH: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn bb_hash_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(0x517c_c1b7_2722_0a95);
+        hasher.finish()
+    })
+}
+
+/// Derives per-process randomized `(global_set_idx, tl_slot_idx)` from `code.hash` so
+/// offline-mined bytecode hashes cannot collide into a single cache set.
+#[inline(always)]
+fn cache_indices(hash: &H256) -> (usize, usize) {
+    let w0 = u64::from_le_bytes([
+        hash.0[0], hash.0[1], hash.0[2], hash.0[3], hash.0[4], hash.0[5], hash.0[6], hash.0[7],
+    ]);
+    let w1 = u64::from_le_bytes([
+        hash.0[8], hash.0[9], hash.0[10], hash.0[11], hash.0[12], hash.0[13], hash.0[14],
+        hash.0[15],
+    ]);
+    let seed = bb_hash_seed();
+    let mixed = (w0 ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (w1.rotate_left(17) ^ seed.rotate_right(13)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mixed = mixed ^ (mixed >> 30);
+    let set_idx =
+        usize::try_from((mixed >> 16) & u64::try_from(GLOBAL_SETS - 1).unwrap_or(0)).unwrap_or(0);
+    let tl_idx =
+        usize::try_from((mixed >> 40) & u64::try_from(TL_SLOTS - 1).unwrap_or(0)).unwrap_or(0);
+    (set_idx, tl_idx)
+}
+
+#[inline]
+fn try_reserve_global_bytes(bytes: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let mut cur = GLOBAL_BB_CACHE_BYTES.load(Ordering::Relaxed);
+    while cur.saturating_add(bytes) <= MAX_GLOBAL_CACHE_BYTES {
+        match GLOBAL_BB_CACHE_BYTES.compare_exchange_weak(
+            cur,
+            cur.saturating_add(bytes),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}
+
+#[inline]
+fn release_global_bytes(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let mut cur = GLOBAL_BB_CACHE_BYTES.load(Ordering::Relaxed);
+    while let Err(next) = GLOBAL_BB_CACHE_BYTES.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(bytes),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = next;
+    }
+}
+
+/// Evicts occupied entries from rotating global sets (without holding the caller's set lock)
+/// until `needed` bytes can be reserved or the probe budget is exhausted.
+fn evict_cross_set_for_budget(needed: usize, skip_set: usize) -> bool {
+    if try_reserve_global_bytes(needed) {
+        return true;
+    }
+    for _ in 0..CROSS_SET_EVICT_PROBES {
+        let idx = NEXT_EVICT_SET.fetch_add(1, Ordering::Relaxed) & (GLOBAL_SETS - 1);
+        if idx == skip_set {
+            continue;
+        }
+        #[expect(clippy::indexing_slicing, reason = "idx masked to 0..GLOBAL_SETS")]
+        let evicted = if let Ok(mut guard) = GLOBAL_BB_CACHE[idx].try_write() {
+            guard.evict_one_occupied()
+        } else {
+            None
+        };
+        // Drop outside the set write lock so `BasicBlockTable::drop` decrements
+        // `GLOBAL_BB_CACHE_BYTES` without holding any shard lock.
+        drop(evicted);
+        if try_reserve_global_bytes(needed) {
+            return true;
+        }
+    }
+    false
+}
 
 type SharedEntry = Option<Arc<BasicBlockTable>>;
 type LocalEntry = Option<BasicBlockHandle>;
@@ -126,132 +233,179 @@ impl GlobalSet {
         None
     }
 
+    fn evict_one_occupied(&mut self) -> SharedEntry {
+        let start = usize::from(self.next_victim) & (GLOBAL_WAYS - 1);
+        for offset in 0..GLOBAL_WAYS {
+            let way = (start.wrapping_add(offset)) & (GLOBAL_WAYS - 1);
+            #[expect(clippy::indexing_slicing, reason = "way masked to 0..GLOBAL_WAYS")]
+            let slot = &mut self.slots[way];
+            if slot.entry.is_some() {
+                slot.hash = H256::zero();
+                self.next_victim = u8::try_from(way).unwrap_or(0).wrapping_add(1);
+                return slot.entry.take();
+            }
+        }
+        None
+    }
+
+    /// Inserts `entry` into this set if admitted within `MAX_GLOBAL_CACHE_BYTES`.
+    /// Returns `(Some(entry_to_use), true)` when the entry is cached (existing or newly admitted),
+    /// or `(None, false)` when admission was rejected due to the global byte cap.
     #[inline]
-    fn insert_or_get(&mut self, hash: H256, entry: SharedEntry) -> SharedEntry {
+    fn insert_or_get(
+        &mut self,
+        hash: H256,
+        entry: SharedEntry,
+        pre_reserved: bool,
+    ) -> (SharedEntry, bool) {
+        let new_bytes = entry_bytes(&entry);
         for slot in &self.slots {
             if slot.hash == hash {
-                return slot.entry.clone();
-            }
-        }
-        let new_bytes = entry_bytes(&entry);
-        // Atomically reserve `new_bytes` before inserting into an empty slot so concurrent sets
-        // cannot overshoot `MAX_GLOBAL_CACHE_BYTES`.
-        let mut cur = GLOBAL_BB_CACHE_BYTES.load(Ordering::Relaxed);
-        let mut reserved_empty = false;
-        while cur.saturating_add(new_bytes) <= MAX_GLOBAL_CACHE_BYTES {
-            match GLOBAL_BB_CACHE_BYTES.compare_exchange_weak(
-                cur,
-                cur.saturating_add(new_bytes),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    reserved_empty = true;
-                    break;
+                if pre_reserved {
+                    release_global_bytes(new_bytes);
                 }
-                Err(actual) => cur = actual,
+                return (slot.entry.clone(), true);
             }
         }
-        if reserved_empty {
+        let mut reserved = pre_reserved || try_reserve_global_bytes(new_bytes);
+        if reserved {
+            if let Some(table) = &entry {
+                table.tracked_bytes.store(new_bytes, Ordering::Relaxed);
+            }
             for slot in &mut self.slots {
                 if slot.hash.is_zero() {
                     slot.hash = hash;
                     slot.entry = entry.clone();
-                    return entry;
+                    return (entry, true);
                 }
             }
-            // No empty slot available in this set; release the empty-slot reservation before
-            // replacing a victim below.
-            let mut cur = GLOBAL_BB_CACHE_BYTES.load(Ordering::Relaxed);
-            while let Err(next) = GLOBAL_BB_CACHE_BYTES.compare_exchange_weak(
-                cur,
-                cur.saturating_sub(new_bytes),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                cur = next;
-            }
+            let way = usize::from(self.next_victim) & (GLOBAL_WAYS - 1);
+            self.next_victim = self.next_victim.wrapping_add(1);
+            #[expect(clippy::indexing_slicing, reason = "way masked to 0..GLOBAL_WAYS")]
+            let victim = &mut self.slots[way];
+            victim.hash = hash;
+            victim.entry = entry.clone();
+            return (entry, true);
         }
-        // Try `next_victim` first, then scan the remaining ways in the set so a small victim
-        // never permanently blocks caching larger tables when another way in the set fits.
+
+        // Budget is full: try evicting a victim within this set to free room immediately.
         let start = usize::from(self.next_victim) & (GLOBAL_WAYS - 1);
         for offset in 0..GLOBAL_WAYS {
             let way = (start.wrapping_add(offset)) & (GLOBAL_WAYS - 1);
             #[expect(clippy::indexing_slicing, reason = "way masked to 0..GLOBAL_WAYS")]
             let victim = &mut self.slots[way];
-            let old_bytes = entry_bytes(&victim.entry);
-            if new_bytes > old_bytes {
-                let delta = new_bytes.wrapping_sub(old_bytes);
-                let mut cur = GLOBAL_BB_CACHE_BYTES.load(Ordering::Relaxed);
-                let mut reserved = false;
-                while cur.saturating_add(delta) <= MAX_GLOBAL_CACHE_BYTES {
-                    match GLOBAL_BB_CACHE_BYTES.compare_exchange_weak(
-                        cur,
-                        cur.saturating_add(delta),
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => {
-                            reserved = true;
-                            break;
-                        }
-                        Err(actual) => cur = actual,
-                    }
-                }
-                if !reserved {
-                    continue;
-                }
-            } else if old_bytes > new_bytes {
-                let delta = old_bytes.wrapping_sub(new_bytes);
-                let mut cur = GLOBAL_BB_CACHE_BYTES.load(Ordering::Relaxed);
-                while let Err(next) = GLOBAL_BB_CACHE_BYTES.compare_exchange_weak(
-                    cur,
-                    cur.saturating_sub(delta),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    cur = next;
-                }
+            if victim.entry.is_none() {
+                continue;
             }
-            self.next_victim = u8::try_from(way).unwrap_or(0).wrapping_add(1);
-            victim.hash = hash;
-            victim.entry = entry.clone();
-            return entry;
+            let old = victim.entry.take();
+            victim.hash = H256::zero();
+            drop(old);
+            if try_reserve_global_bytes(new_bytes) {
+                reserved = true;
+                if let Some(table) = &entry {
+                    table.tracked_bytes.store(new_bytes, Ordering::Relaxed);
+                }
+                victim.hash = hash;
+                victim.entry = entry.clone();
+                self.next_victim = u8::try_from(way).unwrap_or(0).wrapping_add(1);
+                break;
+            }
         }
-        self.next_victim = self.next_victim.wrapping_add(1);
-        entry
+        if reserved {
+            (entry, true)
+        } else {
+            self.next_victim = self.next_victim.wrapping_add(1);
+            (None, false)
+        }
     }
 }
 
 /// Const-initialized static global cache in `.bss`: zero heap allocation and zero dynamic
-/// table resizing, with 1,024 independent shards.
+/// table resizing, with 4,096 independent shards.
 static GLOBAL_BB_CACHE: [RwLock<GlobalSet>; GLOBAL_SETS] =
     [const { RwLock::new(GlobalSet::EMPTY) }; GLOBAL_SETS];
 
 struct TlSlot {
     hash: H256,
     entry: LocalEntry,
+    bytes: usize,
 }
 
 impl TlSlot {
     const EMPTY: Self = Self {
         hash: H256::zero(),
         entry: None,
+        bytes: 0,
     };
 }
 
 struct TlCache {
+    epoch: usize,
     last_hash: H256,
     last_entry: LocalEntry,
+    total_bytes: usize,
     slots: [TlSlot; TL_SLOTS],
 }
 
 impl TlCache {
     const EMPTY: Self = Self {
+        epoch: 0,
         last_hash: H256::zero(),
         last_entry: None,
+        total_bytes: 0,
         slots: [const { TlSlot::EMPTY }; TL_SLOTS],
     };
+
+    #[inline]
+    fn clear_all(&mut self, new_epoch: usize) {
+        for slot in &mut self.slots {
+            slot.hash = H256::zero();
+            slot.entry = None;
+            slot.bytes = 0;
+        }
+        self.total_bytes = 0;
+        self.last_hash = H256::zero();
+        self.last_entry = None;
+        self.epoch = new_epoch;
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self) {
+        let global_epoch = TL_CACHE_EPOCH.load(Ordering::Relaxed);
+        if self.epoch != global_epoch {
+            self.clear_all(global_epoch);
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, tl_idx: usize, hash: H256, local: LocalEntry) {
+        self.sync_epoch();
+        let new_bytes = local.as_ref().map_or(0, |h| h.as_table().byte_size());
+        #[expect(clippy::indexing_slicing, reason = "tl_idx masked to 0..TL_SLOTS")]
+        let old_bytes = self.slots[tl_idx].bytes;
+        let next_total = self
+            .total_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        if next_total > MAX_TL_CACHE_BYTES {
+            let epoch = self.epoch;
+            self.clear_all(epoch);
+            if new_bytes > MAX_TL_CACHE_BYTES {
+                return;
+            }
+        } else {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
+        self.last_hash = hash;
+        self.last_entry = local.clone();
+        #[expect(clippy::indexing_slicing, reason = "tl_idx masked to 0..TL_SLOTS")]
+        {
+            self.slots[tl_idx].hash = hash;
+            self.slots[tl_idx].entry = local;
+            self.slots[tl_idx].bytes = new_bytes;
+        }
+    }
 }
 
 thread_local! {
@@ -271,10 +425,11 @@ pub fn get_or_compile(code: &Code) -> Option<BasicBlockHandle> {
         return None;
     }
     let hash = code.hash;
-    let tl_idx = (usize::from(hash.0[0]) | (usize::from(hash.0[1]) << 8)) & (TL_SLOTS - 1);
+    let (set_idx, tl_idx) = cache_indices(&hash);
 
     if let Some(hit) = TL_BB_CACHE.with(|tl| {
         let mut cache = tl.borrow_mut();
+        cache.sync_epoch();
         if cache.last_hash == hash {
             return Some(cache.last_entry.clone());
         }
@@ -291,36 +446,48 @@ pub fn get_or_compile(code: &Code) -> Option<BasicBlockHandle> {
         return hit.filter(|h| h.as_table().code_len() == len);
     }
 
-    let set_idx = (usize::from(hash.0[0]) | (usize::from(hash.0[1]) << 8)) & (GLOBAL_SETS - 1);
     #[expect(clippy::indexing_slicing, reason = "set_idx masked to 0..GLOBAL_SETS")]
     let set = &GLOBAL_BB_CACHE[set_idx];
-    let shared: SharedEntry = {
+    let (shared, admitted): (SharedEntry, bool) = {
         if let Ok(guard) = set.read()
             && let Some(existing) = guard.get(&hash)
         {
-            existing
+            (existing, true)
         } else {
             let compiled = BasicBlockTable::analyze_padded(code.dispatch_buf(), len).map(Arc::new);
+            let needed = entry_bytes(&compiled);
+            let mut pre_reserved = evict_cross_set_for_budget(needed, set_idx);
+            if !pre_reserved {
+                // Evicted global entries may still be pinned by thread-local caches; bump the
+                // TLS epoch and flush our own TLS cache immediately, then retry reservation.
+                let new_epoch = TL_CACHE_EPOCH
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                TL_BB_CACHE.with(|tl| tl.borrow_mut().clear_all(new_epoch));
+                pre_reserved = try_reserve_global_bytes(needed);
+            }
             if let Ok(mut guard) = set.write() {
-                guard.insert_or_get(hash, compiled)
+                guard.insert_or_get(hash, compiled, pre_reserved)
             } else {
-                compiled
+                if pre_reserved {
+                    release_global_bytes(needed);
+                }
+                (None, false)
             }
         }
     };
+
+    if !admitted {
+        // Global byte budget is saturated; fall back to standard dispatch without pinning
+        // unbudgeted tables in `TL_BB_CACHE`.
+        return None;
+    }
 
     let local = shared
         .filter(|t| t.code_len() == len)
         .map(BasicBlockHandle::from_arc);
     TL_BB_CACHE.with(|tl| {
-        let mut cache = tl.borrow_mut();
-        cache.last_hash = hash;
-        cache.last_entry = local.clone();
-        #[expect(clippy::indexing_slicing, reason = "tl_idx masked to 0..TL_SLOTS")]
-        {
-            cache.slots[tl_idx].hash = hash;
-            cache.slots[tl_idx].entry = local.clone();
-        }
+        tl.borrow_mut().insert(tl_idx, hash, local.clone());
     });
 
     local
@@ -347,7 +514,7 @@ pub struct BasicBlockMeta {
 pub const FUSED_BLOCK_SENTINEL: u8 = 0xEE;
 
 /// Compact per-bytecode lookup table of fused basic blocks plus a quickened dispatch buffer.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BasicBlockTable {
     /// Quickened copy of `Code::dispatch_buf()` (same length including `BYTECODE_PADDING` zeros)
     /// where `quickened[start_pc] = FUSED_BLOCK_SENTINEL` for every fused basic block.
@@ -355,6 +522,29 @@ pub struct BasicBlockTable {
     /// `index[pc]` is `0` if `pc` does not start a fused block, or `1 + idx` into `blocks`.
     index: Box<[u16]>,
     blocks: Box<[BasicBlockMeta]>,
+    /// Bytes reserved in `GLOBAL_BB_CACHE_BYTES` for this table; released on final `Drop`
+    /// so every live reference (global cache, TLS caches, and active frames) stays budgeted.
+    tracked_bytes: AtomicUsize,
+}
+
+impl Clone for BasicBlockTable {
+    fn clone(&self) -> Self {
+        Self {
+            quickened: self.quickened.clone(),
+            index: self.index.clone(),
+            blocks: self.blocks.clone(),
+            tracked_bytes: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Drop for BasicBlockTable {
+    fn drop(&mut self) {
+        let bytes = *self.tracked_bytes.get_mut();
+        if bytes > 0 {
+            release_global_bytes(bytes);
+        }
+    }
 }
 
 /// Maximum number of opcodes fused into a single basic block (caps `gas`, `min_stack`, `max_growth`).
@@ -530,6 +720,7 @@ impl BasicBlockTable {
             quickened: quickened.into_boxed_slice(),
             index: index.into_boxed_slice(),
             blocks: blocks.into_boxed_slice(),
+            tracked_bytes: AtomicUsize::new(0),
         })
     }
 

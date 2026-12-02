@@ -626,6 +626,10 @@ pub struct VM<'a> {
     pub vm_type: VMType,
     /// Frame transaction context (EIP-8141). Set when executing a frame tx.
     pub frame_tx_context: Option<FrameTxContext>,
+    /// Optional cooperative cancellation callback checked on control-flow jumps (`JUMP`/`JUMPI`).
+    /// Always `None` during canonical execution (zero overhead); set by speculative warmers so
+    /// CPU-heavy transactions abort immediately once canonical execution finishes.
+    pub cancel_check: Option<&'a (dyn Fn() -> bool + Sync)>,
 
     /// Whether the top-level call-frame backup must be PRESERVED (deep-cloned) on the
     /// revert / invalid-tx paths because a `BackupHook` will read it in `finalize_execution`
@@ -1131,6 +1135,7 @@ impl<'a> VM<'a> {
             stack_pool: Vec::new(),
             initcode_pool: Vec::new(),
             vm_type,
+            cancel_check: None,
             preserve_top_level_backup,
             state_gas_used: 0,
             state_gas_reservoir: 0,
@@ -1952,10 +1957,12 @@ impl<'a> VM<'a> {
                 // false because the deferred `do_frame_value_transfer!()` below
                 // (invoked after the frame swap) owns the transfer — the inner
                 // CALL machinery must not move the funds a second time.
+                let mut frame_stack = self.stack_pool.pop().unwrap_or_default();
+                frame_stack.clear();
                 let mut call_frame = CallFrame::new(
-                    caller,                                    // msg_sender
-                    target,                                    // to (delegator; ADDRESS/storage)
-                    code_address,                              // code_address (delegatee when 7702)
+                    caller,                    // msg_sender
+                    target,                    // to (delegator; ADDRESS/storage)
+                    code_address,              // code_address (delegatee when 7702)
                     bytecode,                  // bytecode (delegatee's code when 7702)
                     frame.value,               // msg_value -- CALLVALUE
                     frame.data.clone().into(), // calldata
@@ -1966,7 +1973,7 @@ impl<'a> VM<'a> {
                     false, // is_create
                     0,     // ret_offset
                     0,     // ret_size
-                    self.stack_pool.pop().unwrap_or_default(), // stack
+                    frame_stack,
                     Memory::default(), // memory
                 );
                 call_frame.journal_checkpoint = frame_checkpoint;
@@ -2020,11 +2027,13 @@ impl<'a> VM<'a> {
                 };
 
                 // Restore call frame state
-                let finished_frame = mem::replace(&mut self.current_call_frame, saved_call_frame);
+                let mut finished_frame =
+                    mem::replace(&mut self.current_call_frame, saved_call_frame);
                 self.call_frames = saved_call_frames;
                 // Successful frame entries already remain on `self.state_journal` after both
                 // the outer batch checkpoint and `tx_level_checkpoint`; no merge/absorb needed.
 
+                finished_frame.stack.clear();
                 self.stack_pool.push(finished_frame.stack);
 
                 result
@@ -2596,6 +2605,8 @@ impl<'a> VM<'a> {
                 }
             } else {
                 // Normal code execution via a child CallFrame.
+                let mut frame_stack = self.stack_pool.pop().unwrap_or_default();
+                frame_stack.clear();
                 let mut call_frame = CallFrame::new(
                     caller,
                     target,
@@ -2610,7 +2621,7 @@ impl<'a> VM<'a> {
                     false,
                     0,
                     0,
-                    self.stack_pool.pop().unwrap_or_default(),
+                    frame_stack,
                     Memory::default(),
                 );
                 call_frame.journal_checkpoint = prefix_frame_cp.clone();
@@ -2640,8 +2651,10 @@ impl<'a> VM<'a> {
                     }
                 };
 
-                let finished_frame = mem::replace(&mut self.current_call_frame, saved_call_frame);
+                let mut finished_frame =
+                    mem::replace(&mut self.current_call_frame, saved_call_frame);
                 self.call_frames = saved_call_frames;
+                finished_frame.stack.clear();
                 self.stack_pool.push(finished_frame.stack);
 
                 result
@@ -2845,6 +2858,9 @@ impl<'a> VM<'a> {
         #[cfg(not(feature = "perf_opcode_timings"))]
         use crate::opcode_handlers::bitwise_comparison::store_u64;
 
+        #[cfg(not(feature = "perf_opcode_timings"))]
+        let cancel_check = self.cancel_check;
+
         loop {
             // Capture pc BEFORE advance_pc() — this is the address of the current opcode.
             let pc_of_current_op = self.current_call_frame.pc;
@@ -2985,6 +3001,11 @@ impl<'a> VM<'a> {
                                 && frame.stack.offset > 0
                                 && frame.bytecode.is_valid_jumpdest(imm) =>
                             {
+                                if cancel_check.is_some_and(|check| check()) {
+                                    return Err(VMError::from(InternalError::Custom(
+                                        "execution cancelled".to_string(),
+                                    )));
+                                }
                                 frame.gas_remaining -= 11;
                                 frame.pc = imm;
                                 continue;
@@ -3009,6 +3030,11 @@ impl<'a> VM<'a> {
                                     frame.pc = pc + 2;
                                     continue;
                                 } else if frame.bytecode.is_valid_jumpdest(imm) {
+                                    if cancel_check.is_some_and(|check| check()) {
+                                        return Err(VMError::from(InternalError::Custom(
+                                            "execution cancelled".to_string(),
+                                        )));
+                                    }
                                     frame.gas_remaining -= 13;
                                     frame.stack.offset += 1;
                                     frame.pc = imm;
@@ -3041,6 +3067,11 @@ impl<'a> VM<'a> {
                                 && frame.stack.offset > 0
                                 && frame.bytecode.is_valid_jumpdest(imm) =>
                             {
+                                if cancel_check.is_some_and(|check| check()) {
+                                    return Err(VMError::from(InternalError::Custom(
+                                        "execution cancelled".to_string(),
+                                    )));
+                                }
                                 frame.gas_remaining -= 11;
                                 frame.pc = imm;
                                 continue;
@@ -3065,6 +3096,11 @@ impl<'a> VM<'a> {
                                     frame.pc = pc + 3;
                                     continue;
                                 } else if frame.bytecode.is_valid_jumpdest(imm) {
+                                    if cancel_check.is_some_and(|check| check()) {
+                                        return Err(VMError::from(InternalError::Custom(
+                                            "execution cancelled".to_string(),
+                                        )));
+                                    }
                                     frame.gas_remaining -= 13;
                                     frame.stack.offset += 1;
                                     frame.pc = imm;
@@ -3392,6 +3428,11 @@ impl<'a> VM<'a> {
                         {
                             let dest = dest_u256.0[0] as usize;
                             if frame.bytecode.is_valid_jumpdest(dest) {
+                                if cancel_check.is_some_and(|check| check()) {
+                                    return Err(VMError::from(InternalError::Custom(
+                                        "execution cancelled".to_string(),
+                                    )));
+                                }
                                 frame.gas_remaining -= 8;
                                 frame.stack.offset += 1;
                                 frame.pc = dest;
@@ -3422,6 +3463,11 @@ impl<'a> VM<'a> {
                         {
                             let dest = dest_u256.0[0] as usize;
                             if frame.bytecode.is_valid_jumpdest(dest) {
+                                if cancel_check.is_some_and(|check| check()) {
+                                    return Err(VMError::from(InternalError::Custom(
+                                        "execution cancelled".to_string(),
+                                    )));
+                                }
                                 frame.gas_remaining -= 10;
                                 frame.stack.offset = off + 2;
                                 frame.pc = dest;
@@ -4263,7 +4309,14 @@ impl<'a> VM<'a> {
             stateless_validator: None,
             validation_observer: ValidationObserver::disabled(),
             frame_tx_context: None,
+            cancel_check: None,
         }
+    }
+
+    /// Returns true if an optional cooperative cancellation callback has fired.
+    #[inline(always)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel_check.is_some_and(|check| check())
     }
 
     pub fn state_gas_reservoir(&self) -> u64 {

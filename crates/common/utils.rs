@@ -92,10 +92,8 @@ fn parse_linux_cpulist(raw: &str) -> Option<usize> {
         if let Some((start, end)) = part.split_once('-') {
             let start: usize = start.parse().ok()?;
             let end: usize = end.parse().ok()?;
-            if end < start {
-                return None;
-            }
-            total = total.checked_add(end - start + 1)?;
+            let span = end.checked_sub(start)?.checked_add(1)?;
+            total = total.checked_add(span)?;
         } else {
             let _: usize = part.parse().ok()?;
             total = total.checked_add(1)?;
@@ -131,24 +129,49 @@ pub fn effective_fast_cpus() -> usize {
 }
 
 /// Returns whether `dir` supports `O_DIRECT` (Linux) / `F_NOCACHE` (macOS) for RocksDB
-/// flush and compaction I/O without failing on filesystems such as `tmpfs`.
+/// flush and compaction I/O without failing on filesystems such as `tmpfs` or `ext4 data=journal`.
 pub fn supports_direct_io(dir: &std::path::Path) -> bool {
     #[cfg(target_os = "linux")]
     {
+        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[repr(align(4096))]
+        struct AlignedPage([u8; 4096]);
+
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
         if std::fs::create_dir_all(dir).is_err() {
             return false;
         }
-        let probe = dir.join(format!(".ethrex_direct_io_probe_{}", std::process::id()));
-        let ok = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(&probe)
-            .is_ok();
-        let _ = std::fs::remove_file(&probe);
-        ok
+        for _ in 0..8 {
+            let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let probe = dir.join(format!(
+                ".ethrex_direct_io_probe_{}_{}",
+                std::process::id(),
+                seq
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&probe)
+            {
+                Ok(mut file) => {
+                    // Actually perform a 4 KiB aligned write: some filesystems (e.g. `ext4 data=journal`
+                    // or FUSE/overlayfs mounts) accept `open(O_DIRECT)` but fail on the first write.
+                    let page = AlignedPage([0u8; 4096]);
+                    let ok = file.write_all(&page.0).is_ok();
+                    drop(file);
+                    let _ = std::fs::remove_file(&probe);
+                    return ok;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return false,
+            }
+        }
+        false
     }
     #[cfg(target_os = "macos")]
     {

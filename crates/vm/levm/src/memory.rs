@@ -114,12 +114,19 @@ impl CallData {
 /// When a new callframe is created a RC clone of this memory is made, with the current base offset at the length of the buffer at that time.
 #[derive(Debug, Clone)]
 pub struct Memory {
-    pub buffer: Rc<RefCell<Vec<u8>>>,
+    pub(crate) buffer: Rc<RefCell<Vec<u8>>>,
     pub len: usize,
     current_base: usize,
 }
 
 impl Memory {
+    /// Returns a copy of the active frame's memory slice `[0..self.len]`.
+    pub fn copy_contents(&self) -> Vec<u8> {
+        let buf = self.buffer.borrow();
+        let end = self.current_base.saturating_add(self.len).min(buf.len());
+        let start = self.current_base.min(end);
+        buf.get(start..end).unwrap_or_default().to_vec()
+    }
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -170,7 +177,7 @@ impl Memory {
     /// so that the already allocated `capacity` is reused by subsequent sibling calls
     /// without unbounded monotonic growth or eager zeroing.
     #[inline]
-    pub fn truncate_to_base(&self) {
+    pub(crate) fn truncate_to_base(&self) {
         self.buf_mut().truncate(self.current_base);
     }
 
