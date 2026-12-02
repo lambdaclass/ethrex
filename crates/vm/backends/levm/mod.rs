@@ -5414,6 +5414,8 @@ impl LEVM {
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
         let num_workers = rayon::current_num_threads();
         let heavy_lane_workers = (num_workers / 2).clamp(3, 8);
+        let wave1_finished = AtomicUsize::new(0);
+        let wave1_signal_at = (num_workers / 2).max(1);
         let n_txs = txs_with_sender.len();
         let worker = |lane: usize| {
             let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
@@ -5476,6 +5478,14 @@ impl LEVM {
                     break;
                 }
                 take(i);
+            }
+            // As soon as half the workers finish Wave 1, all units have been claimed and
+            // spare global Rayon cores are free — release the concurrent merkleizer immediately
+            // rather than waiting on a single straggler heavy transaction.
+            if wave1_finished.fetch_add(1, Ordering::AcqRel) + 1 == wave1_signal_at
+                && let Some(done) = wave1_done
+            {
+                done.store(true, Ordering::Release);
             }
         };
         rayon::scope(|scope| {
