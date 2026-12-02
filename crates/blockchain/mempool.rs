@@ -1318,6 +1318,23 @@ impl Mempool {
         Ok(())
     }
 
+    /// Removes all included block transactions and records them in `recently_included` under a
+    /// single mempool write lock instead of acquiring the lock once per transaction.
+    pub fn remove_included_transactions(&self, hashes: Vec<H256>) -> Result<(), StoreError> {
+        let mut inner = self.write()?;
+        for hash in &hashes {
+            inner.remove_transaction_with_lock(hash)?;
+        }
+        let now = Instant::now();
+        inner
+            .recently_included
+            .retain(|_, noted| now.saturating_duration_since(*noted) < RECENTLY_INCLUDED_TTL);
+        inner
+            .recently_included
+            .extend(hashes.into_iter().map(|hash| (hash, now)));
+        Ok(())
+    }
+
     /// Applies the filter and returns a set of suitable transactions from the mempool.
     /// These transactions will be grouped by sender and sorted by nonce
     pub fn filter_transactions(

@@ -296,6 +296,36 @@ pub struct Blockchain {
     /// State cache entries left by the last executed block, brought up to its post-state,
     /// for its child to start from; see `CarriedCache`.
     carried: CarriedCache,
+    /// Single bounded latest-head coalesced worker for post-FCU mempool housekeeping
+    /// (`remove_stale_txs` + EIP-8141 frame-tx revalidation), keeping full-pool scans off
+    /// the synchronous `engine_forkchoiceUpdated` response path.
+    fcu_maintenance: FcuPoolMaintenance,
+}
+
+#[derive(Default)]
+struct FcuMaintenanceState {
+    generation: u64,
+    pending: Option<(u64, Block)>,
+    running: bool,
+}
+
+#[derive(Default)]
+struct FcuPoolMaintenance {
+    eviction_lock: std::sync::Mutex<()>,
+    state: std::sync::Mutex<FcuMaintenanceState>,
+}
+
+impl std::fmt::Debug for FcuPoolMaintenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (generation, running) = match self.state.lock() {
+            Ok(state) => (state.generation, state.running),
+            Err(_) => (0, false),
+        };
+        f.debug_struct("FcuPoolMaintenance")
+            .field("generation", &generation)
+            .field("running", &running)
+            .finish()
+    }
 }
 
 /// A block's state cache entries carried to its child. Keyed like [`PrewarmedEntry`] by
@@ -657,6 +687,7 @@ impl Blockchain {
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
             carried: CarriedCache::default(),
+            fcu_maintenance: FcuPoolMaintenance::default(),
         }
     }
 
@@ -686,6 +717,7 @@ impl Blockchain {
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
             carried: CarriedCache::default(),
+            fcu_maintenance: FcuPoolMaintenance::default(),
         }
     }
 
@@ -737,6 +769,7 @@ impl Blockchain {
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
             carried: CarriedCache::default(),
+            fcu_maintenance: FcuPoolMaintenance::default(),
         }
     }
 
@@ -3735,10 +3768,120 @@ impl Blockchain {
             .iter()
             .map(|tx| tx.hash(&NativeCrypto))
             .collect();
-        for hash in &hashes {
-            self.mempool.remove_transaction(hash)?;
+        self.mempool.remove_included_transactions(hashes)
+    }
+
+    /// Advances the FCU mempool-maintenance generation immediately upon a canonical head
+    /// transition (holding `eviction_lock` so any in-flight sweep from an older head cannot
+    /// evict transactions after a reorg) and drops any stale queued maintenance work.
+    pub fn invalidate_fcu_pool_maintenance(&self) -> u64 {
+        let _evict = self
+            .fcu_maintenance
+            .eviction_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .fcu_maintenance
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = None;
+        state.generation
+    }
+
+    /// Schedules best-effort post-FCU mempool housekeeping (`remove_stale_txs` and EIP-8141
+    /// frame-tx revalidation) on a single coalesced background blocking worker for the head
+    /// transition identified by `generation` (obtained from [`Self::invalidate_fcu_pool_maintenance`]).
+    ///
+    /// Ignores stale generations so an older enqueue can never overwrite a newer head, and
+    /// guarantees at most one worker is ever running concurrently.
+    pub fn enqueue_fcu_pool_maintenance(self: &Arc<Self>, generation: u64, block: Block) {
+        let should_spawn = {
+            let mut state = self
+                .fcu_maintenance
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation != generation {
+                return;
+            }
+            state.pending = Some((generation, block));
+            if state.running {
+                false
+            } else {
+                state.running = true;
+                true
+            }
+        };
+        if should_spawn {
+            let blockchain = Arc::clone(self);
+            tokio::task::spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
         }
-        self.mempool.note_included_txs(hashes)
+    }
+
+    fn current_fcu_generation(&self) -> u64 {
+        self.fcu_maintenance
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
+    fn run_fcu_pool_maintenance_loop(self: Arc<Self>) {
+        struct RunningPanicGuard<'a> {
+            state: &'a std::sync::Mutex<FcuMaintenanceState>,
+            disarmed: bool,
+        }
+        impl Drop for RunningPanicGuard<'_> {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.running = false;
+                }
+            }
+        }
+        let mut guard = RunningPanicGuard {
+            state: &self.fcu_maintenance.state,
+            disarmed: false,
+        };
+
+        loop {
+            let next = {
+                let mut state = self
+                    .fcu_maintenance
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match state.pending.take() {
+                    Some(item) => Some(item),
+                    None => {
+                        state.running = false;
+                        guard.disarmed = true;
+                        None
+                    }
+                }
+            };
+            let Some((generation, block)) = next else {
+                return;
+            };
+
+            if let Err(err) = self.remove_stale_txs_for_generation(&block.header, Some(generation))
+            {
+                warn!("Failed to prune stale txs from mempool after fork choice: {err}");
+            }
+            if self.current_fcu_generation() != generation {
+                continue;
+            }
+            if let Err(err) = self.revalidate_frame_txs_for_generation(&block, Some(generation)) {
+                warn!(
+                    "Failed to revalidate pending frame txs from mempool after fork choice: {err}"
+                );
+            }
+        }
     }
 
     /// Drop pool txs with nonce below the sender's on-chain nonce at `head`.
@@ -3752,6 +3895,19 @@ impl Blockchain {
     /// L1 only: L2 privileged txs don't use the account nonce, so their nonce
     /// says nothing about whether they are stale.
     pub fn remove_stale_txs(&self, head: &BlockHeader) -> Result<(), StoreError> {
+        self.remove_stale_txs_for_generation(head, None)
+    }
+
+    fn remove_stale_txs_for_generation(
+        &self,
+        head: &BlockHeader,
+        expected_generation: Option<u64>,
+    ) -> Result<(), StoreError> {
+        if let Some(expected_gen) = expected_generation
+            && self.current_fcu_generation() != expected_gen
+        {
+            return Ok(());
+        }
         let lowest_nonces = self.mempool.lowest_nonce_by_sender()?;
         if lowest_nonces.is_empty() {
             return Ok(());
@@ -3772,6 +3928,17 @@ impl Blockchain {
             .collect();
         if stale.is_empty() {
             return Ok(());
+        }
+        if let Some(expected_gen) = expected_generation {
+            let _evict = self
+                .fcu_maintenance
+                .eviction_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.current_fcu_generation() != expected_gen {
+                return Ok(());
+            }
+            return self.mempool.remove_txs_below_nonce(&stale);
         }
         self.mempool.remove_txs_below_nonce(&stale)
     }
@@ -3798,6 +3965,14 @@ impl Blockchain {
     /// reconstructed (ties to existing TODO #797). A subsequent re-submission
     /// re-runs full admission and re-reserves.
     pub fn revalidate_frame_txs_after_block(&self, block: &Block) -> Result<(), StoreError> {
+        self.revalidate_frame_txs_for_generation(block, None)
+    }
+
+    fn revalidate_frame_txs_for_generation(
+        &self,
+        block: &Block,
+        expected_generation: Option<u64>,
+    ) -> Result<(), StoreError> {
         let pending = self.mempool.pending_frame_txs()?;
         // No-op when no frame tx is pending.
         if pending.is_empty() {
@@ -3836,7 +4011,30 @@ impl Blockchain {
             }
         };
 
+        let remove_if_current = |hash: &H256| -> Result<bool, StoreError> {
+            if let Some(expected_gen) = expected_generation {
+                let _evict = self
+                    .fcu_maintenance
+                    .eviction_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.current_fcu_generation() != expected_gen {
+                    return Ok(false);
+                }
+                self.mempool.remove_transaction(hash)?;
+                Ok(true)
+            } else {
+                self.mempool.remove_transaction(hash)?;
+                Ok(true)
+            }
+        };
+
         for (hash, _sender, paymaster) in pending {
+            if let Some(expected_gen) = expected_generation
+                && self.current_fcu_generation() != expected_gen
+            {
+                return Ok(());
+            }
             let Some(mempool_tx) = self.mempool.get_mempool_transaction_by_hash(hash)? else {
                 continue;
             };
@@ -3850,7 +4048,9 @@ impl Blockchain {
                 .expiry_deadline()
                 .is_some_and(|deadline| deadline < block.header.timestamp)
             {
-                self.mempool.remove_transaction(&hash)?;
+                if !remove_if_current(&hash)? {
+                    return Ok(());
+                }
                 continue;
             }
 
@@ -3859,7 +4059,9 @@ impl Blockchain {
                 Ok(prefix) => prefix,
                 Err(_) => {
                     // Structurally invalid against the current rules: evict.
-                    self.mempool.remove_transaction(&hash)?;
+                    if !remove_if_current(&hash)? {
+                        return Ok(());
+                    }
                     continue;
                 }
             };
@@ -3919,8 +4121,8 @@ impl Blockchain {
                 Err(_) => true,
             };
 
-            if evict {
-                self.mempool.remove_transaction(&hash)?;
+            if evict && !remove_if_current(&hash)? {
+                return Ok(());
             }
         }
 

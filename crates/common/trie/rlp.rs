@@ -174,23 +174,29 @@ impl ExtensionNode {
     }
 }
 
+/// Zero-allocation monomorphic RLP encoding of a leaf `(partial, value)` directly into `buf`.
+#[inline]
+pub(crate) fn encode_leaf_into_vec(partial: &Nibbles, value: &[u8], buf: &mut Vec<u8>) {
+    let mut stack_compact = [0u8; 34];
+    let heap_compact;
+    let compact: &[u8] = if let Some(s) = partial.encode_compact_into(&mut stack_compact) {
+        s
+    } else {
+        heap_compact = partial.encode_compact();
+        &heap_compact
+    };
+    let payload_len = rlp_bytes_encoded_len(compact) + rlp_bytes_encoded_len(value);
+    buf.reserve(payload_len + 3);
+    push_rlp_list_header(payload_len, buf);
+    push_rlp_bytes(compact, buf);
+    push_rlp_bytes(value, buf);
+}
+
 impl LeafNode {
     /// Zero-allocation monomorphic RLP encoding into `buf`.
     #[inline]
     pub fn encode_into_vec(&self, buf: &mut Vec<u8>) {
-        let mut stack_compact = [0u8; 34];
-        let heap_compact;
-        let compact: &[u8] = if let Some(s) = self.partial.encode_compact_into(&mut stack_compact) {
-            s
-        } else {
-            heap_compact = self.partial.encode_compact();
-            &heap_compact
-        };
-        let payload_len = rlp_bytes_encoded_len(compact) + rlp_bytes_encoded_len(&self.value);
-        buf.reserve(payload_len + 3);
-        push_rlp_list_header(payload_len, buf);
-        push_rlp_bytes(compact, buf);
-        push_rlp_bytes(&self.value, buf);
+        encode_leaf_into_vec(&self.partial, &self.value, buf);
     }
 }
 

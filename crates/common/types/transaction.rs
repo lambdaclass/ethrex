@@ -657,10 +657,26 @@ impl RLPEncode for Transaction {
         match self {
             Transaction::LegacyTransaction(t) => t.encode(buf),
             _ => {
-                let canonical = self.encode_canonical_to_vec();
-                <[u8] as RLPEncode>::encode(canonical.as_slice(), buf)
+                self.with_canonical_bytes(|canonical| {
+                    <[u8] as RLPEncode>::encode(canonical, buf);
+                });
             }
-        };
+        }
+    }
+
+    fn length(&self) -> usize {
+        match self {
+            Transaction::LegacyTransaction(t) => t.length(),
+            _ => {
+                let canonical_len = self
+                    .cached_canonical_cell()
+                    .and_then(|cell| cell.get().map(Vec::len))
+                    .unwrap_or_else(|| self.encode_canonical_len());
+                // Non-legacy EIP-2718 canonical bytes always have length >= 2 (1-byte type prefix
+                // + RLP list), so `bytes_length` never takes the single-byte <= 0x7f shortcut.
+                ethrex_rlp::encode::bytes_length(canonical_len, 0x80)
+            }
+        }
     }
 }
 
@@ -2921,6 +2937,22 @@ mod canonic_encoding {
                 Transaction::PrivilegedL2Transaction(t) => t.encode(buf),
                 Transaction::FrameTransaction(t) => t.encode(buf),
             };
+        }
+
+        /// Invokes `f` with the canonical (EIP-2718) encoded bytes of this transaction,
+        /// borrowing the cached buffer without cloning for typed transactions.
+        pub fn with_canonical_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+            if let Some(cell) = self.cached_canonical_cell() {
+                let bytes = cell.get_or_init(|| {
+                    let mut buf = Vec::new();
+                    self.encode_canonical(&mut buf);
+                    buf
+                });
+                return f(bytes.as_slice());
+            }
+            let mut buf = Vec::new();
+            self.encode_canonical(&mut buf);
+            f(buf.as_slice())
         }
 
         /// Encodes a transaction in canonical format into a newly created buffer
