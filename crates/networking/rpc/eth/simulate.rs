@@ -1221,6 +1221,25 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn difficulty_override_is_rejected_after_the_merge() {
+        // `ethSimulate-difficulty-override-after-merge-32602.io`.
+        let err = simulate(json!([{
+            "blockStateCalls": [{
+                "blockOverrides": {"difficulty": "0x1"},
+                "calls": [{"from": FRESH_A, "to": FRESH_B}],
+            }],
+        }, "latest"]))
+        .await
+        .unwrap_err();
+        let metadata = RpcErrorMetadata::from(err);
+        assert_eq!(metadata.code, -32602);
+        assert_eq!(
+            metadata.message,
+            "block 1: difficulty override is not allowed after the merge"
+        );
+    }
+
+    #[tokio::test]
     async fn mixed_legacy_and_dynamic_fees_are_rejected() {
         let err = simulate(json!([{
             "blockStateCalls": [{
