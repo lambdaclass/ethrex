@@ -235,6 +235,14 @@ pub struct TxReads {
     pub nonces: SeededHashSet<Address>,
 }
 
+/// Accounts and storage slots mutated during a transaction, recorded as flat append-only
+/// lists so the block pipeline can publish committed writes to the warmer overlay in O(writes).
+#[derive(Clone, Debug, Default)]
+pub struct TxTouched {
+    pub accounts: Vec<Address>,
+    pub slots: Vec<(Address, H256)>,
+}
+
 /// An account as a transaction can observe it, without its storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountSnapshot {
@@ -289,7 +297,7 @@ pub struct GeneralizedDatabase {
     pub reads_paused: bool,
     /// When set, appends every account and storage slot mutated during the current transaction
     /// so the block pipeline can publish committed writes to the shared warmer overlay in O(writes).
-    pub tx_touched: Option<(Vec<Address>, Vec<(Address, H256)>)>,
+    pub tx_touched: Option<TxTouched>,
     /// Optional BAL cursor for lazy per-read prefix materialization.
     /// When set, account loads and storage reads consult the BAL before hitting the store.
     pub lazy_bal: Option<LazyBalCursor>,
@@ -572,8 +580,8 @@ impl GeneralizedDatabase {
     /// Gets mutable reference of an account
     /// Warning: Use directly only if outside of the EVM, otherwise use `vm.get_account_mut` because it contemplates call frame backups.
     pub fn get_account_mut(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
-        if let Some((addrs, _)) = self.tx_touched.as_mut() {
-            addrs.push(address);
+        if let Some(touched) = self.tx_touched.as_mut() {
+            touched.accounts.push(address);
         }
         let acc = self.load_account(address)?;
         acc.mark_modified();
@@ -686,7 +694,7 @@ impl GeneralizedDatabase {
             && let Some(before) = reads.accounts.get(&address)
             && new_balance > before.info.balance
         {
-            let delta = new_balance - before.info.balance;
+            let delta = new_balance.saturating_sub(before.info.balance);
             let entry = reads
                 .max_balance_increases
                 .entry(address)
@@ -1154,8 +1162,8 @@ impl<'a> VM<'a> {
 
     */
     pub fn get_account_mut(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
-        if let Some((addrs, _)) = self.db.tx_touched.as_mut() {
-            addrs.push(address);
+        if let Some(touched) = self.db.tx_touched.as_mut() {
+            touched.accounts.push(address);
         }
         // Single lookup: load once, take backup before mark_modified flips `exists` to true,
         // then mark modified and return the same mutable reference.
@@ -1375,8 +1383,8 @@ impl<'a> VM<'a> {
             }
         }
 
-        if let Some((_, slots)) = self.db.tx_touched.as_mut() {
-            slots.push((address, key));
+        if let Some(touched) = self.db.tx_touched.as_mut() {
+            touched.slots.push((address, key));
         }
         let account = self.get_account_mut(address)?;
         account.storage.insert(key, new_value);
