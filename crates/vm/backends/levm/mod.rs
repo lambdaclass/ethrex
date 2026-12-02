@@ -2354,10 +2354,8 @@ impl Database for DiscoveryDb {
         code_hash: H256,
     ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError> {
         if code_hash != *EMPTY_KECCAK_HASH {
-            if let Some(code) = self.cache.cached_account_code(code_hash) {
-                return Ok(ethrex_common::types::CodeMetadata {
-                    length: u64::try_from(code.len()).unwrap_or(u64::MAX),
-                });
+            if let Some(meta) = self.cache.cached_code_metadata(code_hash) {
+                return Ok(meta);
             }
             self.record(|misses| {
                 misses.code_lengths.insert(code_hash);
@@ -2392,6 +2390,18 @@ const HEAVY_DISCOVERY_GAS: u64 = 500_000;
 /// Maximum discovery passes for heavy units when the store is cold.
 #[cfg(feature = "rayon")]
 const HEAVY_DISCOVERY_PASSES: usize = 3;
+
+/// Gas limit above which an unseeded transaction still runs up to [`WARM_HEAVY_DISCOVERY_PASSES`]
+/// `DiscoveryDb` prefetch passes on a warm store. When all reads are already cached, pass 1 finds
+/// zero misses and publishes immediately (zero extra passes); when a heavy batch-CREATE2 or
+/// cold-storage transaction touches dozens/hundreds of uncached random keys, discovery fetches
+/// them in one parallel `batched_multi_get` instead of stalling serially on NVMe.
+#[cfg(feature = "rayon")]
+const WARM_HEAVY_DISCOVERY_GAS: u64 = 2_000_000;
+
+/// Maximum discovery passes for very heavy units (`>= WARM_HEAVY_DISCOVERY_GAS`) on a warm store.
+#[cfg(feature = "rayon")]
+const WARM_HEAVY_DISCOVERY_PASSES: usize = 2;
 
 /// Maximum Wave-2 conflict re-warm attempts per transaction slot so pathological chains stay bounded.
 #[cfg(feature = "rayon")]
@@ -6267,6 +6277,15 @@ impl LEVM {
                 let pass_elapsed = pass_start.elapsed();
                 let misses = view.take_misses();
                 if misses.is_empty() {
+                    // For a single-tx unit once earlier transactions have already committed
+                    // intra-block state (`cid > 0`), fall through to the direct `OverlayDb` run
+                    // below instead of publishing a parent-state snapshot that may be stale.
+                    let has_live_overlay = unit.txs.len() == 1
+                        && !unit.split
+                        && results.is_some_and(|r| r.overlay.commit_id.load(Ordering::Acquire) > 0);
+                    if has_live_overlay {
+                        break;
+                    }
                     // Every read came from the cache, so these ran on the parent state.
                     if let Some(results) = results {
                         warmed
@@ -6379,6 +6398,8 @@ impl LEVM {
                     } else {
                         DISCOVERY_PASSES
                     }
+                } else if unit_gas >= WARM_HEAVY_DISCOVERY_GAS {
+                    WARM_HEAVY_DISCOVERY_PASSES
                 } else if discovery
                     && i.is_multiple_of(DISCOVERY_PROBE_EVERY)
                     && unit_gas < WARM_PROBE_MAX_GAS

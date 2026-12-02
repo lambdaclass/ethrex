@@ -74,6 +74,11 @@ pub trait Database: Send + Sync {
     fn cached_account_code(&self, _code_hash: H256) -> Option<Code> {
         None
     }
+    /// The code metadata (length) this layer already holds in memory, without reading the
+    /// backing store. Default: `None`.
+    fn cached_code_metadata(&self, _code_hash: H256) -> Option<CodeMetadata> {
+        None
+    }
     /// Records state changes the block's execution made, as it sends them to the
     /// merkleizer. Default: dropped.
     fn record_block_writes(&self, _updates: &[AccountUpdate]) {}
@@ -217,6 +222,8 @@ pub struct CachingDatabase {
     storage: RwLock<StorageCache>,
     /// Cached contract code
     code: RwLock<CodeCache>,
+    /// Cached code lengths for accounts whose bytecode has not been loaded into `code`.
+    code_metadata: RwLock<SeededHashMap<H256, CodeMetadata>>,
     /// Sum of [`Code::size`] over `code`. Nothing is evicted from the map, so a long-lived
     /// instance (the mempool prewarmer keeps one for a whole slot) uses this to bound
     /// how much bytecode it keeps.
@@ -238,6 +245,7 @@ impl CachingDatabase {
             accounts: RwLock::new(AccountCache::default()),
             storage: RwLock::new(StorageCache::default()),
             code: RwLock::new(CodeCache::default()),
+            code_metadata: RwLock::new(SeededHashMap::default()),
             code_bytes: AtomicU64::new(0),
             precompile_cache: precompile_cache_enabled.then(PrecompileCache::new),
             chain_config: OnceLock::new(),
@@ -459,7 +467,20 @@ impl Database for CachingDatabase {
                 length: u64::try_from(code.len()).unwrap_or(u64::MAX),
             });
         }
-        self.inner.get_code_metadata(code_hash)
+        if let Some(meta) = self
+            .code_metadata
+            .read()
+            .map_err(poison_error_to_db_error)?
+            .get(&code_hash)
+            .copied()
+        {
+            return Ok(meta);
+        }
+        let meta = self.inner.get_code_metadata(code_hash)?;
+        if let Ok(mut guard) = self.code_metadata.write() {
+            guard.insert(code_hash, meta);
+        }
+        Ok(meta)
     }
 
     fn precompile_cache(&self) -> Option<&PrecompileCache> {
@@ -476,6 +497,15 @@ impl Database for CachingDatabase {
 
     fn cached_account_code(&self, code_hash: H256) -> Option<Code> {
         self.read_code().ok()?.get(&code_hash).cloned()
+    }
+
+    fn cached_code_metadata(&self, code_hash: H256) -> Option<CodeMetadata> {
+        if let Some(code) = self.read_code().ok()?.get(&code_hash) {
+            return Some(CodeMetadata {
+                length: u64::try_from(code.len()).unwrap_or(u64::MAX),
+            });
+        }
+        self.code_metadata.read().ok()?.get(&code_hash).copied()
     }
 
     fn record_block_writes(&self, updates: &[AccountUpdate]) {
