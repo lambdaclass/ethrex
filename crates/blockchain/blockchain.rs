@@ -1730,7 +1730,6 @@ impl Blockchain {
         let parent_state_root = parent_header.state_root;
 
         // Build code updates and batch-hash addresses via SIMD Keccak-256.
-        use ethrex_crypto::Crypto as _;
         let mut code_updates: Vec<(H256, Code)> = Vec::new();
         let mut raw_entries: Vec<(Address, BalSynthesisItem)> = Vec::with_capacity(prepared.len());
         for (addr, item) in prepared {
