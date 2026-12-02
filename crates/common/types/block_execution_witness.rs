@@ -941,6 +941,74 @@ impl GuestProgramState {
             .ok_or(GuestProgramStateError::MissingParentHeaderOf(block_number))
     }
 
+    /// Read-only account state lookup for concurrent readers (e.g. `RwLock`-backed witness DB).
+    ///
+    /// Uses `account_hashes_by_address` if already populated, otherwise hashes `address` on the
+    /// fly without requiring `&mut self`.
+    pub fn get_account_state_readonly(
+        &self,
+        address: Address,
+        crypto: &dyn Crypto,
+    ) -> Result<Option<AccountState>, GuestProgramStateError> {
+        let hashed_address = self
+            .account_hashes_by_address
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| hash_address(&address, crypto));
+
+        let encoded_state = match self.state_trie.get(hashed_address.as_bytes()) {
+            Ok(None) => return Ok(None),
+            Ok(Some(encoded_state)) => encoded_state,
+            Err(e) => return Err(GuestProgramStateError::Database(e.to_string())),
+        };
+        let state = AccountState::decode(&encoded_state).map_err(|_| {
+            GuestProgramStateError::Database("Failed to get decode account from trie".to_string())
+        })?;
+
+        Ok(Some(state))
+    }
+
+    /// Read-only storage slot lookup for concurrent readers when `address`'s storage trie root
+    /// has already been verified. Returns `Ok(None)` if the caller must take a write lock once
+    /// to verify and record `verified_storage_roots[hashed_address]`.
+    pub fn try_get_storage_slot_readonly(
+        &self,
+        address: Address,
+        key: H256,
+        crypto: &dyn Crypto,
+    ) -> Result<Option<Option<U256>>, GuestProgramStateError> {
+        let hashed_address = self
+            .account_hashes_by_address
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| hash_address(&address, crypto));
+
+        if !self
+            .verified_storage_roots
+            .get(&hashed_address)
+            .copied()
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+
+        let Some(storage_trie) = self.storage_tries.get(&hashed_address) else {
+            return Ok(Some(None));
+        };
+        let hashed_key = hash_key(&key, crypto);
+        if let Some(encoded_key) = storage_trie
+            .get(&hashed_key)
+            .map_err(|e| GuestProgramStateError::Database(e.to_string()))?
+        {
+            let val = U256::decode(&encoded_key).map_err(|_| {
+                GuestProgramStateError::Database("failed to read storage from trie".to_string())
+            })?;
+            Ok(Some(Some(val)))
+        } else {
+            Ok(Some(None))
+        }
+    }
+
     /// Retrieves the account state from the state trie.
     /// Returns an error if decoding the account state fails.
     pub fn get_account_state(

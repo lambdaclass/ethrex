@@ -218,9 +218,29 @@ pub fn code_from_bal(new_code: &bytes::Bytes) -> (H256, Option<Code>) {
 pub struct TxReads {
     pub accounts: SeededHashMap<Address, AccountSnapshot>,
     pub slots: SeededHashMap<(Address, H256), U256>,
-    /// Accounts whose exact balance the transaction used, rather than only whether it is zero
-    /// or what it added to it.
+    /// Accounts whose exact balance the transaction used (e.g. `BALANCE`, `SELFBALANCE`,
+    /// `SELFDESTRUCT`, or a failed affordability check), rather than only a lower bound or
+    /// whether it is zero.
     pub balances: SeededHashSet<Address>,
+    /// Lower bound on each account's initial balance required for every affordability check
+    /// (upfront gas+value validation, `CALL`/`CREATE` value transfers, and balance deductions)
+    /// that succeeded during execution.
+    pub min_balances: SeededHashMap<Address, U256>,
+    /// Maximum positive balance increase above the account's initial balance reached at any
+    /// point during execution, so replay can verify no intermediate credit overflows `U256::MAX`.
+    pub max_balance_increases: SeededHashMap<Address, U256>,
+    /// Accounts whose exact nonce the transaction used (e.g. sender, CREATE/CREATE2 deployer,
+    /// EIP-7702 authority, or any account whose nonce it incremented), rather than only whether
+    /// it is zero (emptiness).
+    pub nonces: SeededHashSet<Address>,
+}
+
+/// Accounts and storage slots mutated during a transaction, recorded as flat append-only
+/// lists so the block pipeline can publish committed writes to the warmer overlay in O(writes).
+#[derive(Clone, Debug, Default)]
+pub struct TxTouched {
+    pub accounts: Vec<Address>,
+    pub slots: Vec<(Address, H256)>,
 }
 
 /// An account as a transaction can observe it, without its storage.
@@ -275,6 +295,9 @@ pub struct GeneralizedDatabase {
     pub tx_reads: Option<TxReads>,
     /// Stops `tx_reads` from recording, for reads that are not the transaction's own.
     pub reads_paused: bool,
+    /// When set, appends every account and storage slot mutated during the current transaction
+    /// so the block pipeline can publish committed writes to the shared warmer overlay in O(writes).
+    pub tx_touched: Option<TxTouched>,
     /// Optional BAL cursor for lazy per-read prefix materialization.
     /// When set, account loads and storage reads consult the BAL before hitting the store.
     pub lazy_bal: Option<LazyBalCursor>,
@@ -299,6 +322,7 @@ impl GeneralizedDatabase {
             accessed_accounts: None,
             tx_reads: None,
             reads_paused: false,
+            tx_touched: None,
             lazy_bal: None,
             precompile_moves: None,
         }
@@ -333,6 +357,7 @@ impl GeneralizedDatabase {
             accessed_accounts: None,
             tx_reads: None,
             reads_paused: false,
+            tx_touched: None,
             lazy_bal: None,
             precompile_moves: None,
         }
@@ -396,6 +421,7 @@ impl GeneralizedDatabase {
             accessed_accounts: None,
             tx_reads: None,
             reads_paused: false,
+            tx_touched: None,
             lazy_bal: None,
             precompile_moves: None,
         }
@@ -554,6 +580,11 @@ impl GeneralizedDatabase {
     /// Gets mutable reference of an account
     /// Warning: Use directly only if outside of the EVM, otherwise use `vm.get_account_mut` because it contemplates call frame backups.
     pub fn get_account_mut(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
+        if let Some(touched) = self.tx_touched.as_mut()
+            && touched.accounts.last() != Some(&address)
+        {
+            touched.accounts.push(address);
+        }
         let acc = self.load_account(address)?;
         acc.mark_modified();
         Ok(acc)
@@ -632,6 +663,57 @@ impl GeneralizedDatabase {
             && let Some(reads) = self.tx_reads.as_mut()
         {
             reads.balances.insert(address);
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, that a balance affordability check
+    /// `current_balance >= required` succeeded for `address`, constraining its initial balance
+    /// to at least `before.balance - (current_balance - required)`.
+    pub fn observe_balance_at_least(
+        &mut self,
+        address: Address,
+        current_balance: U256,
+        required: U256,
+    ) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+            && let Some(before) = reads.accounts.get(&address)
+        {
+            let slack = current_balance.saturating_sub(required);
+            let needed = before.info.balance.saturating_sub(slack);
+            let entry = reads.min_balances.entry(address).or_insert(U256::zero());
+            if needed > *entry {
+                *entry = needed;
+            }
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, the maximum positive delta above `address`'s
+    /// initial balance reached during execution so replay can guard against `U256` overflow.
+    pub fn observe_balance_increase(&mut self, address: Address, new_balance: U256) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+            && let Some(before) = reads.accounts.get(&address)
+            && new_balance > before.info.balance
+        {
+            let delta = new_balance.saturating_sub(before.info.balance);
+            let entry = reads
+                .max_balance_increases
+                .entry(address)
+                .or_insert(U256::zero());
+            if delta > *entry {
+                *entry = delta;
+            }
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, that the transaction uses `address`'s exact
+    /// nonce (not only whether it is zero).
+    pub fn observe_nonce(&mut self, address: Address) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+        {
+            reads.nonces.insert(address);
         }
     }
 
@@ -1082,6 +1164,11 @@ impl<'a> VM<'a> {
 
     */
     pub fn get_account_mut(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
+        if let Some(touched) = self.db.tx_touched.as_mut()
+            && touched.accounts.last() != Some(&address)
+        {
+            touched.accounts.push(address);
+        }
         // Single lookup: load once, take backup before mark_modified flips `exists` to true,
         // then mark modified and return the same mutable reference.
         let account = self.db.load_account(address)?;
@@ -1112,6 +1199,7 @@ impl<'a> VM<'a> {
             .checked_add(increase)
             .ok_or(InternalError::Overflow)?;
         let new_balance = account.info.balance;
+        self.db.observe_balance_increase(address, new_balance);
 
         // Record initial and changed balance for BAL
         if let Some(recorder) = self.db.bal_recorder.as_mut() {
@@ -1142,6 +1230,8 @@ impl<'a> VM<'a> {
             .checked_sub(decrease)
             .ok_or(InternalError::Underflow)?;
         let new_balance = account.info.balance;
+        self.db
+            .observe_balance_at_least(address, initial_balance, decrease);
 
         // Record initial and changed balance for BAL
         if let Some(recorder) = self.db.bal_recorder.as_mut() {
@@ -1215,6 +1305,9 @@ impl<'a> VM<'a> {
     /// - Deployed contracts
     /// - EIP-7702 authorities
     pub fn increment_account_nonce(&mut self, address: Address) -> Result<u64, InternalError> {
+        if address != self.env.origin {
+            self.db.observe_nonce(address);
+        }
         let account = self.get_account_mut(address)?;
         account.info.nonce = account
             .info
@@ -1294,6 +1387,11 @@ impl<'a> VM<'a> {
             }
         }
 
+        if let Some(touched) = self.db.tx_touched.as_mut()
+            && touched.slots.last() != Some(&(address, key))
+        {
+            touched.slots.push((address, key));
+        }
         let account = self.get_account_mut(address)?;
         account.storage.insert(key, new_value);
         Ok(())
@@ -1384,5 +1482,21 @@ mod tx_reads_tests {
         assert_eq!(reads.accounts[&holder()].info.balance, U256::from(10));
         assert_eq!(reads.slots[&(holder(), key)], U256::from(5));
         assert!(!reads.accounts.contains_key(&Address::repeat_byte(2)));
+    }
+
+    #[test]
+    fn tx_touched_deduplicates_consecutive_account_mutations() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.tx_touched = Some(TxTouched::default());
+        let other = Address::repeat_byte(2);
+
+        db.get_account_mut(holder()).unwrap();
+        db.get_account_mut(holder()).unwrap();
+        db.get_account_mut(other).unwrap();
+        db.get_account_mut(other).unwrap();
+        db.get_account_mut(holder()).unwrap();
+
+        let touched = db.tx_touched.take().unwrap();
+        assert_eq!(touched.accounts, vec![holder(), other, holder()]);
     }
 }

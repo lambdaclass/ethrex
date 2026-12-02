@@ -38,14 +38,15 @@ This is a WIP document and it requires better descriptions; it's supposed to be 
 | Try out PEVM | | 0 | Done. Simple integration caused regression. | Benchmark again against pevm |
 | Inline Hot Opcodes | #5752 | 0 | Done. 0 to 20% speedup depending on the time. | Opcodes call a function in a jump table when some of the most used ones could perform better being inlined instead |
 | Test ECPairing libraries | #5758 | 0 | Done (#5792). Used Arkworks. 2x speedup on those specific operations. | Benchmark arkworks pairing in levm|
-| PGO/BOLT | #5759 | 0 | In progress (#5775) | Try out both [PGO](https://doc.rust-lang.org/beta/rustc/profile-guided-optimization.html) and [BOLT](https://github.com/llvm/llvm-project/tree/main/bolt) to see if we can improve perf |
+| PGO/BOLT | #5759 | 0 | In progress (#5775, profiling `ethrex-wave54` on Mainnet replay) | Try out both [PGO](https://doc.rust-lang.org/beta/rustc/profile-guided-optimization.html) and [BOLT](https://github.com/llvm/llvm-project/tree/main/bolt) to see if we can improve perf |
 | Use an arena allocator for substate tracking | #5754 | 0 | Discarded (#5791). Regression of 10% in mainnet. | Substates are currently a linked list allocated through boxing. Consider using an arena allocator (e.g. bumpalo) for them |
 | ruint  | #5760 | 0 | Discarded simple approach. Regression. | Try out [ruint](https://github.com/recmo/uint) as the `U256` library to see if it improves performance. Part of SIMD initiative |
+| Speculative warmer reuse + Wave-2 overlay re-warming | | 0 | Done (Wave 4–5, live on Mainnet tip; PR pending) | Bounded heavy discovery, in-flight wait, coinbase-tip & balance-floor reuse, compiled `WarmedTx` checks, versioned `CommittedOverlay` + dedicated Wave-2 re-warming pool, immediate warm merkle release: +17–23% warm exec (1.78–1.85 Ggas/s), 2.3–2.6× on heavy block `#26539889`, +6–8% cold NVMe |
 | Nibbles | #5801 | 1 | Measure #5912 and #5932 | Nibbles are currently stored as a byte (`u8`), when they could be stored compactly as actual nibbles in memory and reduce by half their representation size. Also we may stack-allocate their buffers instead of heap-allocated vecs. |
-| RLP Duplication | #5949 | 1 | Pending | Check whether we are encoding/decoding something twice (clearly unnecessary) |
-| Object pooling | #5934 | 2 | Pending | Reuse EVM stack frames to reduce allocations and improve performance |
+| RLP Duplication | #5949 | 1 | In PR (#7616) | Zero-alloc MPT/RLP encoding and slice cursors |
+| Object pooling | #5934 | 2 | In PR (#7617) | Reuse EVM stack, memory, initcode, and Substate buffers across transactions in a block |
 | Avoid clones in hot path | #5753 | 2 | Measure #5809 on mainnet | Avoid Clone on Account Load and check rest of the hot path |
-| SIMD Everywhere | | 2 | Pending | There are some libraries that can be replaced by others that use SIMD instructions for better performance |
+| SIMD Everywhere | | 2 | In PR (#7616) | AVX-512 / AVX2 batched Keccak-256 for MPT hashing and log blooms |
 | EXTCODESIZE without full bytecode | | 1 | Done (#6034). Improvement of 25%. | EXTCODESIZE loads entire bytecode just to get length. Add `get_account_code_size()` or store code length alongside code (`crates/vm/levm/src/opcode_handlers/environment.rs:260-274`) |
 | TransactionQueue data structure | | 1 | Discarded. It is not significant within the critical path. | `TransactionQueue` uses `Vec` with `remove(0)` which is O(n). Replace with `BinaryHeap`/`BTreeSet` or `VecDeque` for O(log n) or O(1) operations (`crates/blockchain/payload.rs:708-820`) |
 
