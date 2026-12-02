@@ -972,21 +972,22 @@ impl WarmedTx {
         false
     }
 
-    /// Writes the transaction's changes to `db`, which [`Self::holds`] its reads, publishes
-    /// the resulting post-tx state into `overlay` if present, and returns its report.
+    /// Writes the transaction's changes to `db`, which [`Self::holds`] its reads, appends any
+    /// modified account snapshots to `pending_overlay_accts` and flushes to `overlay` when
+    /// storage/code changed (or periodically), and returns its report.
     fn apply(
         self,
         db: &mut GeneralizedDatabase,
         coinbase: Address,
-        #[cfg(feature = "rayon")] overlay: Option<&CommittedOverlay>,
+        #[cfg(feature = "rayon")] overlay: Option<(
+            &CommittedOverlay,
+            &mut Vec<(Address, OverlayAccount)>,
+            &mut usize,
+        )>,
         #[cfg(not(feature = "rayon"))] _overlay: Option<&()>,
     ) -> Result<ExecutionReport, EvmError> {
         #[cfg(feature = "rayon")]
-        let mut overlay_accts = if overlay.is_some() {
-            Vec::with_capacity(self.accounts.len() + 1)
-        } else {
-            Vec::new()
-        };
+        let mut overlay_state = overlay;
         for write in self.accounts {
             let address = write.address;
             let before = write.before_balance;
@@ -1021,8 +1022,8 @@ impl WarmedTx {
             account.has_storage = after.has_storage;
             account.exists = after.exists;
             #[cfg(feature = "rayon")]
-            if overlay.is_some() {
-                overlay_accts.push((address, OverlayAccount::of(account)));
+            if let Some((_, pending_accts, _)) = overlay_state.as_mut() {
+                pending_accts.push((address, OverlayAccount::of(account)));
             }
         }
         for &((address, key), value) in &self.slots {
@@ -1041,13 +1042,24 @@ impl WarmedTx {
                 .checked_add(self.coinbase_credit)
                 .ok_or_else(|| EvmError::Custom("coinbase balance overflow".to_string()))?;
             #[cfg(feature = "rayon")]
-            if overlay.is_some() {
-                overlay_accts.push((coinbase, OverlayAccount::of(account)));
+            if let Some((_, pending_accts, _)) = overlay_state.as_mut() {
+                pending_accts.push((coinbase, OverlayAccount::of(account)));
             }
         }
         #[cfg(feature = "rayon")]
-        if let Some(overlay) = overlay {
-            overlay.publish(&overlay_accts, &self.slots, &self.codes);
+        if let Some((overlay, pending_accts, acct_only_count)) = overlay_state {
+            if !self.slots.is_empty() || !self.codes.is_empty() {
+                overlay.publish(pending_accts, &self.slots, &self.codes);
+                pending_accts.clear();
+                *acct_only_count = 0;
+            } else {
+                *acct_only_count += 1;
+                if *acct_only_count >= 16 {
+                    overlay.publish(pending_accts, &[], &[]);
+                    pending_accts.clear();
+                    *acct_only_count = 0;
+                }
+            }
         }
         Ok(self.report)
     }
@@ -1457,6 +1469,15 @@ impl WarmedTxs {
     }
 
     #[cfg(feature = "rayon")]
+    fn is_ready_or_in_flight(&self, position: usize) -> bool {
+        let Some((lock, _)) = self.slots.get(position) else {
+            return false;
+        };
+        let slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.tx.is_some() || slot.in_flight
+    }
+
+    #[cfg(feature = "rayon")]
     fn begin_in_flight(&self, position: usize) -> InFlightGuard<'_> {
         if let Some((lock, _)) = self.slots.get(position) {
             let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1707,6 +1728,27 @@ const HEAVY_DISCOVERY_PASSES: usize = 3;
 /// Maximum Wave-2 conflict re-warm attempts per transaction slot so pathological chains stay bounded.
 #[cfg(feature = "rayon")]
 const MAX_CONFLICT_REWARMS: u8 = 3;
+
+/// Bounded lookahead window (in transactions ahead of execution) scanned by Wave-2 workers
+/// so high-tx-count blocks never incur O(N^2) lock contention.
+#[cfg(feature = "rayon")]
+const WAVE2_LOOKAHEAD_WINDOW: usize = 64;
+
+/// Dedicated small thread pool for Wave-2 conflict re-warming so waiting/scanning never
+/// occupies global Rayon workers needed by the concurrent merkleizer.
+#[cfg(feature = "rayon")]
+fn wave2_rewarm_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |cpus| (cpus.get() / 4).clamp(2, 4));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("warm-rewarm-{i}"))
+            .build()
+            .expect("Failed to create Wave-2 re-warm thread pool")
+    })
+}
 
 /// If a discovery pass spends at least this long in EVM execution and finds fewer than
 /// [`DISCOVERY_MIN_SLOW_PASS_MISSES`] new keys, exit discovery early and run directly.
@@ -2546,7 +2588,9 @@ impl LEVM {
         #[cfg(feature = "rayon")]
         let mut touched_slots_buf: Vec<(Address, H256)> = Vec::with_capacity(32);
         #[cfg(feature = "rayon")]
-        let mut overlay_accts_buf: Vec<(Address, OverlayAccount)> = Vec::with_capacity(16);
+        let mut overlay_accts_buf: Vec<(Address, OverlayAccount)> = Vec::with_capacity(64);
+        #[cfg(feature = "rayon")]
+        let mut overlay_acct_only_count = 0_usize;
         #[cfg(feature = "rayon")]
         let mut overlay_slots_buf: Vec<((Address, H256), U256)> = Vec::with_capacity(32);
         #[cfg(feature = "rayon")]
@@ -2608,10 +2652,16 @@ impl LEVM {
                 Some(warmed_tx) if warmed_tx.holds(db, tx, block.header.coinbase)? => {
                     reused_txs += 1;
                     #[cfg(feature = "rayon")]
-                    let overlay_ref = warmed.map(|w| w.overlay.as_ref());
+                    let overlay_arg = warmed.map(|w| {
+                        (
+                            w.overlay.as_ref(),
+                            &mut overlay_accts_buf,
+                            &mut overlay_acct_only_count,
+                        )
+                    });
                     #[cfg(not(feature = "rayon"))]
-                    let overlay_ref: Option<&()> = None;
-                    warmed_tx.apply(db, block.header.coinbase, overlay_ref)?
+                    let overlay_arg: Option<&()> = None;
+                    warmed_tx.apply(db, block.header.coinbase, overlay_arg)?
                 }
                 _ => {
                     #[cfg(feature = "rayon")]
@@ -2651,12 +2701,14 @@ impl LEVM {
                     let report = exec_res?;
                     #[cfg(feature = "rayon")]
                     if let Some(warmed) = warmed {
-                        overlay_accts_buf.clear();
                         overlay_slots_buf.clear();
                         overlay_codes_buf.clear();
+                        let mut any_destroyed = false;
                         for &addr in &touched_addrs_buf {
                             if let Some(acct) = db.current_accounts_state.get(&addr) {
-                                overlay_accts_buf.push((addr, OverlayAccount::of(acct)));
+                                let oa = OverlayAccount::of(acct);
+                                any_destroyed |= oa.destroyed;
+                                overlay_accts_buf.push((addr, oa));
                                 if acct.info.code_hash != *EMPTY_KECCAK_HASH
                                     && let Some(code) = db.codes.get(&acct.info.code_hash)
                                 {
@@ -2673,11 +2725,25 @@ impl LEVM {
                                 overlay_slots_buf.push(((addr, key), *val));
                             }
                         }
-                        warmed.overlay.publish(
-                            &overlay_accts_buf,
-                            &overlay_slots_buf,
-                            &overlay_codes_buf,
-                        );
+                        if !overlay_slots_buf.is_empty()
+                            || !overlay_codes_buf.is_empty()
+                            || any_destroyed
+                        {
+                            warmed.overlay.publish(
+                                &overlay_accts_buf,
+                                &overlay_slots_buf,
+                                &overlay_codes_buf,
+                            );
+                            overlay_accts_buf.clear();
+                            overlay_acct_only_count = 0;
+                        } else {
+                            overlay_acct_only_count += 1;
+                            if overlay_acct_only_count >= 16 {
+                                warmed.overlay.publish(&overlay_accts_buf, &[], &[]);
+                                overlay_accts_buf.clear();
+                                overlay_acct_only_count = 0;
+                            }
+                        }
                     }
                     report
                 }
@@ -4961,18 +5027,105 @@ impl LEVM {
         // flushing storage tries immediately while spare cores run Wave-2 conflict re-warming.
         wave1_done: Option<&AtomicBool>,
     ) -> Result<(), EvmError> {
-        let txs_with_sender = block
-            .body
-            .get_transactions_with_sender(crypto)
-            .map_err(|error| {
-                EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
-            })?;
+        let should_stop = || cancelled.load(Ordering::Relaxed);
+        // On blocks with > 64 txs, the first 64 senders were pre-recovered during
+        // `validate_block_body`. Warm the front-of-block distinct-sender transactions (0..16)
+        // in parallel with recovering the tail senders (64..N) so `exec` hits warmed slots
+        // right from tx[1..16] without adding ecrecover latency to `validate`.
+        let txs_with_sender = if block.body.transactions.len() > 64 && results.is_some() {
+            let chain_config = store.get_chain_config()?;
+            let evm_config = EVMConfig::new_from_chain_config(&chain_config, &block.header);
+            let chain_id = chain_config.chain_id;
+            let base_blob_fee_per_gas =
+                get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
+            let mut head_txs: Vec<(usize, &Transaction, Address)> = Vec::with_capacity(16);
+            let mut seen_senders = [Address::zero(); 16];
+            let mut seen_len = 0usize;
+            for (pos, tx) in block.body.transactions.iter().take(16).enumerate() {
+                if let Ok(sender) = tx.sender(crypto)
+                    && !seen_senders[..seen_len].contains(&sender)
+                {
+                    seen_senders[seen_len] = sender;
+                    seen_len += 1;
+                    head_txs.push((pos, tx, sender));
+                }
+            }
+            let (recovered, _) = rayon::join(
+                || {
+                    block
+                        .body
+                        .get_transactions_with_sender(crypto)
+                        .map_err(|error| {
+                            EvmError::Transaction(format!(
+                                "Couldn't recover addresses with error: {error}"
+                            ))
+                        })
+                },
+                || {
+                    if let Some(results) = results {
+                        head_txs.into_par_iter().for_each(|(pos, tx, sender)| {
+                            if should_stop() || results.executed.load(Ordering::Relaxed) > pos {
+                                return;
+                            }
+                            let _ = tx.hash(crypto);
+                            let guard = results.begin_in_flight(pos);
+                            let mut db = GeneralizedDatabase::new(store.clone());
+                            let coinbase_before = coinbase_balance(&mut db, block.header.coinbase).ok();
+                            db.tx_reads = Some(TxReads::default());
+                            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+                            let mut memory_pool = Vec::with_capacity(1);
+                            let mut initcode_pool = Vec::new();
+                            let mut substate_pool: Option<Substate> = None;
+                            let res = Self::run_tx_in_block(
+                                tx,
+                                sender,
+                                &block.header,
+                                &mut db,
+                                vm_type,
+                                base_blob_fee_per_gas,
+                                &mut stack_pool,
+                                &mut memory_pool,
+                                &mut initcode_pool,
+                                &mut substate_pool,
+                                false,
+                                false,
+                                crypto,
+                                evm_config,
+                                chain_id,
+                                None,
+                            );
+                            let captured = match res {
+                                Ok(Ok(report)) => coinbase_before.and_then(|cb| {
+                                    WarmedTx::capture(
+                                        &mut db,
+                                        report,
+                                        sender,
+                                        block.header.coinbase,
+                                        cb,
+                                    )
+                                }),
+                                _ => None,
+                            };
+                            db.tx_reads = None;
+                            guard.finish(captured);
+                        });
+                    }
+                },
+            );
+            recovered?
+        } else {
+            block
+                .body
+                .get_transactions_with_sender(crypto)
+                .map_err(|error| {
+                    EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
+                })?
+        };
 
         let units = split_heavy_sender_groups(
             group_by_sender(&txs_with_sender),
             rayon::current_num_threads(),
         );
-        let should_stop = || cancelled.load(Ordering::Relaxed);
         // The coinbase and withdrawal recipients are written after the transactions; fetch
         // them alongside the transactions' warming rather than after it.
         let mut recipients = WarmMisses::default();
@@ -5261,8 +5414,6 @@ impl LEVM {
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
         let num_workers = rayon::current_num_threads();
         let heavy_lane_workers = (num_workers / 2).clamp(3, 8);
-        let wave2_workers = (num_workers / 2).clamp(2, 8);
-        let wave1_remaining = AtomicUsize::new(num_workers);
         let n_txs = txs_with_sender.len();
         let worker = |lane: usize| {
             let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
@@ -5275,6 +5426,11 @@ impl LEVM {
                 }
                 let unit = &units[i];
                 if passed(unit) {
+                    return;
+                }
+                if unit.txs.len() == 1
+                    && results.is_some_and(|r| r.is_ready_or_in_flight(unit.positions[0]))
+                {
                     return;
                 }
                 // While reads come from memory, a discovery pass only reruns transactions to
@@ -5321,115 +5477,6 @@ impl LEVM {
                 }
                 take(i);
             }
-            // Signal Wave-1 completion as soon as all workers leave Wave 1 so concurrent
-            // merkleization starts flushing storage tries immediately.
-            if wave1_remaining.fetch_sub(1, Ordering::AcqRel) == 1
-                && let Some(done) = wave1_done
-            {
-                done.store(true, Ordering::Release);
-            }
-            // Wave-2 conflict re-warming: keep up to half the workers alive while execution
-            // finishes the block, re-executing ahead-of-execution transactions whose cached
-            // reads were invalidated by committed intra-block writes.
-            let Some(results) = results else {
-                return;
-            };
-            if lane >= wave2_workers || n_txs <= 4 {
-                return;
-            }
-            loop {
-                if should_stop() || results.overlay.done.load(Ordering::Acquire) {
-                    return;
-                }
-                let exec_pos = results.executed.load(Ordering::Relaxed);
-                if exec_pos + 2 >= n_txs {
-                    return;
-                }
-                let cid = results.overlay.commit_id.load(Ordering::Acquire);
-                if cid == 0 {
-                    results.overlay.wait_for_update(0, should_stop);
-                    continue;
-                }
-                let mut did_work = false;
-                // Stagger each Wave-2 lane's scan offset so lanes spread across stale slots.
-                let start_pos = exec_pos + 2;
-                let span = n_txs - start_pos;
-                let stride = wave2_workers.min(span).max(1);
-                let mut pos = start_pos + (lane % stride);
-                while pos < n_txs {
-                    if should_stop() || results.overlay.done.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if results.executed.load(Ordering::Relaxed) + 1 >= pos {
-                        pos += stride;
-                        continue;
-                    }
-                    let cur_cid = results.overlay.commit_id.load(Ordering::Acquire);
-                    let (tx, tx_sender) = txs_with_sender[pos];
-                    // Skip if sender's committed/cached nonce does not yet match `tx.nonce()`.
-                    let sender_nonce_ok = results
-                        .overlay
-                        .latest_nonce(tx_sender, cur_cid)
-                        .or_else(|| store.cached_account_state(tx_sender).map(|a| a.nonce))
-                        .is_none_or(|n| n == tx.nonce());
-                    if !sender_nonce_ok {
-                        pos += stride;
-                        continue;
-                    }
-                    if let Some(guard) = results.try_claim_stale(
-                        pos,
-                        cur_cid,
-                        header.coinbase,
-                        MAX_CONFLICT_REWARMS,
-                    ) {
-                        did_work = true;
-                        let overlay_db: Arc<dyn Database> = Arc::new(OverlayDb::new(
-                            store.clone(),
-                            results.overlay.clone(),
-                            cur_cid,
-                        ));
-                        let mut db = GeneralizedDatabase::new(overlay_db);
-                        let coinbase_before = coinbase_balance(&mut db, header.coinbase).ok();
-                        db.tx_reads = Some(TxReads::default());
-                        let result = Self::run_tx_in_block(
-                            tx,
-                            tx_sender,
-                            header,
-                            &mut db,
-                            vm_type,
-                            base_blob_fee_per_gas,
-                            &mut stack_pool,
-                            &mut memory_pool,
-                            &mut initcode_pool,
-                            &mut substate_pool,
-                            false,
-                            false,
-                            crypto,
-                            evm_config,
-                            chain_id,
-                            None,
-                        );
-                        let captured = match result {
-                            Ok(Ok(report)) => coinbase_before.and_then(|cb| {
-                                WarmedTx::capture(
-                                    &mut db,
-                                    report,
-                                    tx_sender,
-                                    header.coinbase,
-                                    cb,
-                                )
-                            }),
-                            _ => None,
-                        };
-                        db.tx_reads = None;
-                        guard.finish(captured);
-                    }
-                    pos += stride;
-                }
-                if !did_work {
-                    results.overlay.wait_for_update(cid, should_stop);
-                }
-            }
         };
         rayon::scope(|scope| {
             for i in 0..num_workers {
@@ -5437,6 +5484,126 @@ impl LEVM {
                 scope.spawn(move |_| worker(i));
             }
         });
+        // Release the global Rayon pool immediately for the concurrent merkleizer.
+        if let Some(done) = wave1_done {
+            done.store(true, Ordering::Release);
+        }
+        // Wave-2 conflict re-warming runs on its own small dedicated pool so it never starves
+        // the global Rayon pool used by concurrent merkleization.
+        if let Some(results) = results
+            && n_txs > 4
+            && !should_stop()
+            && !results.overlay.done.load(Ordering::Acquire)
+        {
+            let pool = wave2_rewarm_pool();
+            let wave2_workers = pool.current_num_threads();
+            pool.scope(|scope| {
+                for lane in 0..wave2_workers {
+                    let store = store.clone();
+                    scope.spawn(move |_| {
+                        let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+                        let mut memory_pool = Vec::with_capacity(1);
+                        let mut initcode_pool = Vec::new();
+                        let mut substate_pool: Option<Substate> = None;
+                        loop {
+                            if should_stop() || results.overlay.done.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let exec_pos = results.executed.load(Ordering::Relaxed);
+                            if exec_pos + 2 >= n_txs {
+                                return;
+                            }
+                            let cid = results.overlay.commit_id.load(Ordering::Acquire);
+                            if cid == 0 {
+                                results.overlay.wait_for_update(0, should_stop);
+                                continue;
+                            }
+                            let mut did_work = false;
+                            let start_pos = exec_pos + 2;
+                            let end_pos = (start_pos + WAVE2_LOOKAHEAD_WINDOW).min(n_txs);
+                            let span = end_pos - start_pos;
+                            let stride = wave2_workers.min(span).max(1);
+                            let mut pos = start_pos + (lane % stride);
+                            while pos < end_pos {
+                                if should_stop() || results.overlay.done.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if results.executed.load(Ordering::Relaxed) + 1 >= pos {
+                                    pos += stride;
+                                    continue;
+                                }
+                                let cur_cid = results.overlay.commit_id.load(Ordering::Acquire);
+                                let (tx, tx_sender) = txs_with_sender[pos];
+                                let sender_nonce_ok = results
+                                    .overlay
+                                    .latest_nonce(tx_sender, cur_cid)
+                                    .or_else(|| {
+                                        store.cached_account_state(tx_sender).map(|a| a.nonce)
+                                    })
+                                    .is_none_or(|n| n == tx.nonce());
+                                if !sender_nonce_ok {
+                                    pos += stride;
+                                    continue;
+                                }
+                                if let Some(guard) = results.try_claim_stale(
+                                    pos,
+                                    cur_cid,
+                                    header.coinbase,
+                                    MAX_CONFLICT_REWARMS,
+                                ) {
+                                    did_work = true;
+                                    let overlay_db: Arc<dyn Database> = Arc::new(OverlayDb::new(
+                                        store.clone(),
+                                        results.overlay.clone(),
+                                        cur_cid,
+                                    ));
+                                    let mut db = GeneralizedDatabase::new(overlay_db);
+                                    let coinbase_before =
+                                        coinbase_balance(&mut db, header.coinbase).ok();
+                                    db.tx_reads = Some(TxReads::default());
+                                    let result = Self::run_tx_in_block(
+                                        tx,
+                                        tx_sender,
+                                        header,
+                                        &mut db,
+                                        vm_type,
+                                        base_blob_fee_per_gas,
+                                        &mut stack_pool,
+                                        &mut memory_pool,
+                                        &mut initcode_pool,
+                                        &mut substate_pool,
+                                        false,
+                                        false,
+                                        crypto,
+                                        evm_config,
+                                        chain_id,
+                                        None,
+                                    );
+                                    let captured = match result {
+                                        Ok(Ok(report)) => coinbase_before.and_then(|cb| {
+                                            WarmedTx::capture(
+                                                &mut db,
+                                                report,
+                                                tx_sender,
+                                                header.coinbase,
+                                                cb,
+                                            )
+                                        }),
+                                        _ => None,
+                                    };
+                                    db.tx_reads = None;
+                                    guard.finish(captured);
+                                }
+                                pos += stride;
+                            }
+                            if !did_work {
+                                results.overlay.wait_for_update(cid, should_stop);
+                            }
+                        }
+                    });
+                }
+            });
+        }
         Ok(())
     }
 
