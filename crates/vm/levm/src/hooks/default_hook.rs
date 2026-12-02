@@ -94,7 +94,6 @@ impl Hook for DefaultHook {
             .checked_mul(vm.env.gas_limit.into())
             .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
 
-        vm.db.observe_balance(sender_address);
         validate_sender_balance(vm, sender_info.balance)?;
 
         // (2) INSUFFICIENT_MAX_FEE_PER_BLOB_GAS
@@ -893,6 +892,8 @@ pub fn validate_sender_balance(vm: &mut VM<'_>, sender_balance: U256) -> Result<
     if sender_balance < balance_for_valid_tx {
         return Err(TxValidationError::InsufficientAccountFunds.into());
     }
+    vm.db
+        .observe_balance_at_least(vm.env.origin, sender_balance, balance_for_valid_tx);
 
     Ok(())
 }

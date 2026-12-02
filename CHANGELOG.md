@@ -12,6 +12,10 @@
 
 ## Perf
 
+### 2026-12-02
+
+- Upgrade speculative block warming and execution reuse (Wave 4–5): bound heavy-tx discovery passes (`HEAVY_DISCOVERY_PASSES`), wait up to 15 ms for in-flight speculative runs instead of duplicating work, allow replay of EOA coinbase-tip transfers (with nonce-class and intermediate-overflow guards) and balance-floor reuse (`min_balances` / `max_balance_increases`), compile `WarmedTx` read predicates into flat cache-friendly slices, add a versioned `CommittedOverlay` + dedicated small Wave-2 re-warming pool to re-warm conflicting transactions ahead of execution, and release the concurrent merkleizer immediately on warm stores (`!discover`): on a 128-block Mainnet replay (496 GiB RocksDB FlatKV DB, 125 `exKZG` blocks), warm `exec` improves 2,477–2,582 → 2,117–2,127 ms (1.47–1.53 → 1.78–1.79 Ggas/s, +17–21%; up to 2,045 ms / 1.85 Ggas/s on an idle host), warm total block time improves 2,617–2,722 → 2,335–2,344 ms (+14–17%), worst heavy-tx block `#26539889` (7.7 Mgas) drops 213–239 → 90–104 ms (2.3–2.4× faster), and cold NVMe `exec` improves 5,116–5,247 → 4,763–4,854 ms (+6–8%, `p50` −15%); deployed live on Mainnet tip (~1.9–2.1 Ggas/s, 98–99% merkle overlap)
+
 ### 2026-11-30
 
 - Decode engine payload transactions, re-encode them and hash their transactions trie leaves in parallel on a 4-thread pool, and look the payload's block up in the store while it is built: on a 374-block replay of heavy mainnet blocks, newPayload time outside block execution 4.43 → 3.07 ms and −2.3% per block [#7597](https://github.com/lambdaclass/ethrex/pull/7597)

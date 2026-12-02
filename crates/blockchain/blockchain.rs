@@ -1151,6 +1151,7 @@ impl Blockchain {
                                             None,
                                             None,
                                             false,
+                                            None,
                                         ) {
                                             debug!("Block warming failed (non-fatal): {e}");
                                         }
@@ -1185,6 +1186,7 @@ impl Blockchain {
                                         Some(&warm_trie_paths),
                                         warmed,
                                         discovery,
+                                        Some(warming_done_ref),
                                     ) {
                                         debug!("Block warming failed (non-fatal): {e}");
                                     }
@@ -1201,6 +1203,24 @@ impl Blockchain {
                 if warm_handle.is_none() {
                     warming_done_ref.store(true, Ordering::Relaxed);
                 }
+                // Guarantee the warmer (including Wave-2 conflict re-warming) is cancelled and
+                // woken if spawning subsequent scoped threads fails, returns early, or panics.
+                struct WarmCancelGuard<'a> {
+                    cancelled: &'a AtomicBool,
+                    warmed: Option<&'a ethrex_vm::backends::levm::WarmedTxs>,
+                }
+                impl Drop for WarmCancelGuard<'_> {
+                    fn drop(&mut self) {
+                        self.cancelled.store(true, Ordering::Release);
+                        if let Some(warmed) = self.warmed {
+                            warmed.finish();
+                        }
+                    }
+                }
+                let _warm_cancel_guard = WarmCancelGuard {
+                    cancelled: cancelled_ref,
+                    warmed,
+                };
 
                 // Warm the merkleizer's trie-node reads concurrently with execution
                 // instead of up front. Touches different CFs than execution, so no
@@ -1255,6 +1275,10 @@ impl Blockchain {
                 let execution_handle = std::thread::Builder::new()
                     .name("block_executor_execution".to_string())
                     .spawn_scoped(s, move || -> Result<_, ChainError> {
+                        let _exec_cancel_guard = WarmCancelGuard {
+                            cancelled: cancelled_ref,
+                            warmed,
+                        };
                         // Cheap Arc pointer bump: `execute_block_pipeline` takes
                         // ownership, but the header-commitment check below still needs
                         // the input BAL on the parallel path (produced_bal == None).
@@ -1267,7 +1291,7 @@ impl Blockchain {
                             bal_parallel_exec_enabled,
                             warmed,
                         );
-                        cancelled_ref.store(true, Ordering::Relaxed);
+                        drop(_exec_cancel_guard);
                         let (execution_result, produced_bal) = result?;
 
                         // Validate execution went alright
