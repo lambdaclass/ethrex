@@ -1729,20 +1729,22 @@ impl Blockchain {
         const STORAGE_SHARD_THRESHOLD: usize = 2048;
         let parent_state_root = parent_header.state_root;
 
-        // Build code updates and work items with pre-hashed addresses from the
-        // pre-synthesized map. No Stage A drain needed: the synthesis happened
-        // pre-scope at the call site.
+        // Build code updates and batch-hash addresses via SIMD Keccak-256.
+        use ethrex_crypto::Crypto as _;
         let mut code_updates: Vec<(H256, Code)> = Vec::new();
-        let mut accounts: Vec<(H256, BalSynthesisItem)> = Vec::with_capacity(prepared.len());
+        let mut raw_entries: Vec<(Address, BalSynthesisItem)> = Vec::with_capacity(prepared.len());
         for (addr, item) in prepared {
-            let hashed = keccak(addr);
             if let Some(ch) = item.code_hash
                 && let Some(ref code) = item.code
             {
                 code_updates.push((ch, code.clone()));
             }
-            accounts.push((hashed, item));
+            raw_entries.push((addr, item));
         }
+        let accounts: Vec<(H256, BalSynthesisItem)> = raw_entries
+            .into_iter()
+            .map(|(addr, item)| (keccak(addr), item))
+            .collect();
 
         // === Stage B: Parallel per-account storage root computation ===
 
@@ -1795,103 +1797,86 @@ impl Blockchain {
             bin_weights[min_bin] += weight;
         }
 
-        // Compute storage roots in parallel
+        // Compute storage roots in parallel on the persistent `merkle_pool` (avoiding per-block OS
+        // thread spawns) with SIMD batched storage-key Keccak-256.
         let mut storage_roots: Vec<Option<H256>> = vec![None; accounts.len()];
         let mut storage_updates: Vec<(H256, Vec<TrieNode>)> = Vec::new();
 
-        std::thread::scope(|s| -> Result<(), StoreError> {
+        let active_bins: Vec<Vec<usize>> = bins.into_iter().filter(|b| !b.is_empty()).collect();
+        if !active_bins.is_empty() {
+            use rayon::prelude::*;
             let accounts_ref = &accounts;
-            let handles: Vec<_> = bins
-                .into_iter()
-                .enumerate()
-                .filter_map(|(worker_id, bin)| {
-                    if bin.is_empty() {
-                        return None;
-                    }
-                    Some(
-                        std::thread::Builder::new()
-                            .name(format!("bal_storage_worker_{worker_id}"))
-                            .spawn_scoped(
-                                s,
-                                move || -> Result<Vec<(usize, H256, Vec<TrieNode>)>, StoreError> {
-                                    let mut results: Vec<(usize, H256, Vec<TrieNode>)> = Vec::new();
-                                    // Open one state trie per worker for storage root lookups
-                                    let state_trie =
-                                        self.storage.open_state_trie(parent_state_root)?;
-                                    for idx in bin {
-                                        let (hashed_address, item) = &accounts_ref[idx];
-                                        if item.added_storage.is_empty() {
-                                            continue;
-                                        }
+            let bin_results: Vec<Vec<(usize, H256, Vec<TrieNode>)>> =
+                self.merkle_pool().install(|| {
+                    active_bins
+                        .into_par_iter()
+                        .map(
+                            |bin| -> Result<Vec<(usize, H256, Vec<TrieNode>)>, StoreError> {
+                                let mut results: Vec<(usize, H256, Vec<TrieNode>)> = Vec::new();
+                                // Open one state trie per worker for storage root lookups
+                                let state_trie = self.storage.open_state_trie(parent_state_root)?;
+                                for idx in bin {
+                                    let (hashed_address, item) = &accounts_ref[idx];
+                                    if item.added_storage.is_empty() {
+                                        continue;
+                                    }
 
-                                        let storage_root = match state_trie
-                                            .get(hashed_address.as_bytes())?
-                                        {
+                                    let storage_root =
+                                        match state_trie.get(hashed_address.as_bytes())? {
                                             Some(rlp) => AccountState::decode(&rlp)?.storage_root,
                                             None => *EMPTY_TRIE_HASH,
                                         };
-                                        let mut trie = self.storage.open_storage_trie(
-                                            *hashed_address,
-                                            parent_state_root,
-                                            storage_root,
-                                        )?;
+                                    let mut trie = self.storage.open_storage_trie(
+                                        *hashed_address,
+                                        parent_state_root,
+                                        storage_root,
+                                    )?;
 
-                                        // Pre-hash and sort by trie path so per-slot inserts
-                                        // walk the node arena in order, improving cache locality.
-                                        let mut hashed_storage: Vec<(H256, U256)> = item
-                                            .added_storage
+                                    // Pre-hash (SIMD batched when >= 2 slots) and sort by trie path
+                                    // so per-slot inserts walk the node arena in order.
+                                    let mut hashed_storage: Vec<(H256, U256)> = item
+                                        .added_storage
+                                        .iter()
+                                        .map(|(k, v)| (keccak(k), *v))
+                                        .collect();
+                                    hashed_storage.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+                                    if hashed_storage.len() >= STORAGE_PREFETCH_THRESHOLD {
+                                        let paths: Vec<Nibbles> = hashed_storage
                                             .iter()
-                                            .map(|(k, v)| (keccak(k), *v))
+                                            .map(|(k, _)| Nibbles::from_bytes(k.as_bytes()))
                                             .collect();
-                                        hashed_storage.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-                                        // Warm the touched subtrie breadth-first before the
-                                        // serial insert/remove loop below, using the same
-                                        // sorted key set/order the loop iterates. Hash-preserving
-                                        // (see `Trie::prefetch_sorted`); does not affect the
-                                        // resulting root or persisted node set.
-                                        if hashed_storage.len() >= STORAGE_PREFETCH_THRESHOLD {
-                                            let paths: Vec<Nibbles> = hashed_storage
-                                                .iter()
-                                                .map(|(k, _)| Nibbles::from_bytes(k.as_bytes()))
-                                                .collect();
-                                            trie.prefetch_sorted(&paths)?;
-                                        }
-
-                                        for (hashed_key, value) in &hashed_storage {
-                                            if value.is_zero() {
-                                                trie.remove(hashed_key.as_bytes())?;
-                                            } else {
-                                                trie.insert(
-                                                    hashed_key.as_bytes().to_vec(),
-                                                    value.encode_to_vec(),
-                                                )?;
-                                            }
-                                        }
-
-                                        let (root_hash, nodes) =
-                                            trie.collect_changes_since_last_hash(&NativeCrypto);
-                                        results.push((idx, root_hash, nodes));
+                                        trie.prefetch_sorted(&paths)?;
                                     }
-                                    Ok(results)
-                                },
-                            )
-                            .map_err(|e| StoreError::Custom(format!("spawn failed: {e}"))),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
 
-            for handle in handles {
-                let results = handle
-                    .join()
-                    .map_err(|_| StoreError::Custom("storage worker panicked".to_string()))??;
+                                    for (hashed_key, value) in &hashed_storage {
+                                        if value.is_zero() {
+                                            trie.remove(hashed_key.as_bytes())?;
+                                        } else {
+                                            trie.insert(
+                                                hashed_key.as_bytes().to_vec(),
+                                                value.encode_to_vec(),
+                                            )?;
+                                        }
+                                    }
+
+                                    let (root_hash, nodes) =
+                                        trie.collect_changes_since_last_hash(&NativeCrypto);
+                                    results.push((idx, root_hash, nodes));
+                                }
+                                Ok(results)
+                            },
+                        )
+                        .collect::<Result<Vec<_>, _>>()
+                })?;
+
+            for results in bin_results {
                 for (idx, root_hash, nodes) in results {
                     storage_roots[idx] = Some(root_hash);
-                    storage_updates.push((accounts_ref[idx].0, nodes));
+                    storage_updates.push((accounts[idx].0, nodes));
                 }
             }
-            Ok(())
-        })?;
+        }
 
         // === Stage B.5: Sharded storage root for hot accounts ===
         // Each call to compute_sharded_storage_root already saturates 16 cores,
@@ -1944,97 +1929,83 @@ impl Blockchain {
         let mut root = BranchNode::default();
         let mut state_updates = Vec::new();
 
-        // All 16 shard threads must run, even for empty shards: each worker
-        // opens the parent state trie and returns its existing subtree so the
-        // root can be correctly assembled via `collect_trie`. Skipping unchanged
-        // shards (unlike Stage B's filter_map) would leave holes in the root.
-        std::thread::scope(|s| -> Result<(), StoreError> {
-            let handles: Vec<_> = shards
-                .into_iter()
-                .enumerate()
-                .map(|(index, shard_items)| {
-                    std::thread::Builder::new()
-                        .name(format!("bal_state_shard_{index}"))
-                        .spawn_scoped(
-                            s,
-                            move || -> Result<(Box<BranchNode>, Vec<TrieNode>), StoreError> {
-                                let mut state_trie =
-                                    self.storage.open_state_trie(parent_state_root)?;
+        // All 16 shard tasks must run on the persistent `merkle_pool`, even for empty shards:
+        // each worker opens the parent state trie and returns its existing subtree so the root
+        // can be correctly assembled via `collect_trie`.
+        let shard_results: Vec<(Box<BranchNode>, Vec<TrieNode>)> = {
+            use rayon::prelude::*;
+            self.merkle_pool().install(|| {
+                shards
+                    .into_par_iter()
+                    .enumerate()
+                    .map(
+                        |(index, shard_items)| -> Result<(Box<BranchNode>, Vec<TrieNode>), StoreError> {
+                            let mut state_trie = self.storage.open_state_trie(parent_state_root)?;
 
-                                // Breadth-first batch-prefetch the account-trie nodes for
-                                // this shard's accounts before the serial get/insert loop,
-                                // so cold state-trie reads are issued per level instead of
-                                // one dependent read at a time. Sorted so adjacent paths
-                                // share fetched nodes; warming only, root is unchanged.
-                                if shard_items.len() >= STATE_SHARD_PREFETCH_THRESHOLD {
-                                    let mut addrs: Vec<H256> =
-                                        shard_items.iter().map(|i| i.hashed_address).collect();
-                                    addrs.sort_unstable();
-                                    let paths: Vec<Nibbles> = addrs
-                                        .iter()
-                                        .map(|a| Nibbles::from_bytes(a.as_bytes()))
-                                        .collect();
-                                    state_trie.prefetch_sorted(&paths)?;
-                                }
+                            if shard_items.len() >= STATE_SHARD_PREFETCH_THRESHOLD {
+                                let mut addrs: Vec<H256> =
+                                    shard_items.iter().map(|i| i.hashed_address).collect();
+                                addrs.sort_unstable();
+                                let paths: Vec<Nibbles> = addrs
+                                    .iter()
+                                    .map(|a| Nibbles::from_bytes(a.as_bytes()))
+                                    .collect();
+                                state_trie.prefetch_sorted(&paths)?;
+                            }
 
-                                for item in &shard_items {
-                                    let path = item.hashed_address.as_bytes();
+                            for item in &shard_items {
+                                let path = item.hashed_address.as_bytes();
 
-                                    // Load existing account state
-                                    let (mut account_state, existing_rlp) =
-                                        match state_trie.get(path)? {
-                                            Some(rlp) => {
-                                                let state = AccountState::decode(&rlp)?;
-                                                (state, Some(rlp))
-                                            }
-                                            None => (AccountState::default(), None),
-                                        };
-
-                                    if let Some(n) = item.nonce {
-                                        account_state.nonce = n;
-                                    }
-                                    if let Some(b) = item.balance {
-                                        account_state.balance = b;
-                                    }
-                                    if let Some(ch) = item.code_hash {
-                                        account_state.code_hash = ch;
-                                    }
-                                    if let Some(storage_root) = item.storage_root {
-                                        account_state.storage_root = storage_root;
-                                    }
-
-                                    // EIP-161: remove empty accounts (zero nonce, zero balance,
-                                    // empty code, empty storage) from the state trie.
-                                    if account_state != AccountState::default() {
-                                        state_trie
-                                            .insert(path.to_vec(), account_state.encode_to_vec())?;
-                                    } else {
-                                        if let Some(rlp) = existing_rlp {
-                                            // Materialize the trie path before removal so
-                                            // collect_changes_since_last_hash records the diff.
-                                            state_trie.insert(path.to_vec(), rlp)?;
+                                // Load existing account state
+                                let (mut account_state, existing_rlp) =
+                                    match state_trie.get(path)? {
+                                        Some(rlp) => {
+                                            let state = AccountState::decode(&rlp)?;
+                                            (state, Some(rlp))
                                         }
-                                        state_trie.remove(path)?;
-                                    }
+                                        None => (AccountState::default(), None),
+                                    };
+
+                                if let Some(n) = item.nonce {
+                                    account_state.nonce = n;
+                                }
+                                if let Some(b) = item.balance {
+                                    account_state.balance = b;
+                                }
+                                if let Some(ch) = item.code_hash {
+                                    account_state.code_hash = ch;
+                                }
+                                if let Some(storage_root) = item.storage_root {
+                                    account_state.storage_root = storage_root;
                                 }
 
-                                collect_trie(index as u8, state_trie)
-                                    .map_err(|e| StoreError::Custom(format!("{e}")))
-                            },
-                        )
-                        .map_err(|e| StoreError::Custom(format!("spawn failed: {e}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                                // EIP-161: remove empty accounts (zero nonce, zero balance,
+                                // empty code, empty storage) from the state trie.
+                                if account_state != AccountState::default() {
+                                    state_trie
+                                        .insert(path.to_vec(), account_state.encode_to_vec())?;
+                                } else {
+                                    if let Some(rlp) = existing_rlp {
+                                        // Materialize the trie path before removal so
+                                        // collect_changes_since_last_hash records the diff.
+                                        state_trie.insert(path.to_vec(), rlp)?;
+                                    }
+                                    state_trie.remove(path)?;
+                                }
+                            }
 
-            for (i, handle) in handles.into_iter().enumerate() {
-                let (subroot, state_nodes) = handle
-                    .join()
-                    .map_err(|_| StoreError::Custom("state shard worker panicked".to_string()))??;
-                state_updates.extend(state_nodes);
-                root.choices[i] = subroot.choices[i].clone();
-            }
-            Ok(())
-        })?;
+                            collect_trie(index as u8, state_trie)
+                                .map_err(|e| StoreError::Custom(format!("{e}")))
+                        },
+                    )
+                    .collect::<Result<Vec<_>, _>>()
+            })?
+        };
+
+        for (i, (subroot, state_nodes)) in shard_results.into_iter().enumerate() {
+            state_updates.extend(state_nodes);
+            root.choices[i] = subroot.choices[i].clone();
+        }
 
         // === Stage D: Finalize root ===
         let state_trie_hash =
