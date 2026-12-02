@@ -54,7 +54,9 @@ use ethrex_levm::call_frame::Stack;
 use ethrex_levm::constants::{
     POST_OSAKA_GAS_LIMIT_CAP, STACK_LIMIT, SYS_CALL_GAS_LIMIT, TX_MAX_GAS_LIMIT_AMSTERDAM,
 };
-use ethrex_levm::db::gen_db::{AccountSnapshot, GeneralizedDatabase, TxReads};
+use ethrex_levm::db::gen_db::{AccountSnapshot, GeneralizedDatabase};
+#[cfg(any(feature = "rayon", test))]
+use ethrex_levm::db::gen_db::TxReads;
 #[cfg(feature = "rayon")]
 use ethrex_levm::db::gen_db::{
     LazyBalCursor, code_from_bal, post_value_at_or_before, seed_one_address_info_from_bal,
@@ -616,13 +618,38 @@ pub fn carry_block_writes(mut entries: CarriedEntries) -> CarriedEntries {
     entries
 }
 
+/// Pre-compiled per-account read predicate built in parallel by the warmer so `holds()` and
+/// `is_stale()` scan a flat contiguous slice with zero secondary hash-table lookups.
+struct AccountReadCheck {
+    address: Address,
+    before: AccountSnapshot,
+    is_sender: bool,
+    exact_balance: bool,
+    min_balance: Option<U256>,
+    max_balance_increase: Option<U256>,
+    exact_nonce: bool,
+}
+
+/// Pre-compiled per-account write entry carrying the before balance/nonce so `apply()` needs
+/// zero map lookups into read sets.
+struct AccountWrite {
+    address: Address,
+    before_balance: U256,
+    before_nonce: u64,
+    after: AccountSnapshot,
+}
+
 /// A transaction the block warmer ran after its sender's earlier transactions of the block,
 /// kept so execution can take its result instead of running it again: what it read, what it
 /// changed, and its outcome.
 pub struct WarmedTx {
-    reads: TxReads,
-    /// Accounts the transaction changed, as it left them.
-    accounts: Vec<(Address, AccountSnapshot)>,
+    sender_nonce: Option<u64>,
+    account_reads: Vec<AccountReadCheck>,
+    /// Storage reads grouped by account address so `holds()` probes `db.current_accounts_state`
+    /// once per contract instead of once per slot.
+    slot_reads: Vec<(Address, Vec<(H256, U256)>)>,
+    /// Accounts the transaction changed, with pre-captured before balance/nonce.
+    accounts: Vec<AccountWrite>,
     /// Slots the transaction changed, with their new values.
     slots: Vec<((Address, H256), U256)>,
     /// Code the transaction deployed.
@@ -636,7 +663,92 @@ pub struct WarmedTx {
     report: ExecutionReport,
 }
 
+impl AccountReadCheck {
+    #[inline]
+    fn matches_fields(
+        &self,
+        nonce: u64,
+        balance: U256,
+        code_hash: H256,
+        has_storage: bool,
+        exists: bool,
+        destroyed: bool,
+    ) -> bool {
+        let balance_holds = if self.exact_balance {
+            balance == self.before.info.balance
+        } else if self.is_sender {
+            let zero_matches = balance.is_zero() == self.before.info.balance.is_zero();
+            let floor_holds = self.min_balance.is_some_and(|min| balance >= min);
+            let overflow_safe = self
+                .max_balance_increase
+                .is_none_or(|max_inc| balance.checked_add(max_inc).is_some());
+            balance == self.before.info.balance || (zero_matches && floor_holds && overflow_safe)
+        } else {
+            let zero_matches = balance.is_zero() == self.before.info.balance.is_zero();
+            let floor_holds = self.min_balance.is_none_or(|min| balance >= min);
+            let overflow_safe = self
+                .max_balance_increase
+                .is_none_or(|max_inc| balance.checked_add(max_inc).is_some());
+            zero_matches && floor_holds && overflow_safe
+        };
+        let nonce_holds = if self.exact_nonce {
+            nonce == self.before.info.nonce
+        } else {
+            (nonce == 0) == (self.before.info.nonce == 0)
+        };
+        nonce_holds
+            && code_hash == self.before.info.code_hash
+            && balance_holds
+            && has_storage == self.before.has_storage
+            && exists == self.before.exists
+            && !destroyed
+    }
+}
+
 impl WarmedTx {
+    /// Compiles raw `TxReads` into flat, cache-friendly check vectors.
+    #[cfg(any(feature = "rayon", test))]
+    fn compile_reads(
+        reads: TxReads,
+        sender: Address,
+    ) -> (
+        Option<u64>,
+        Vec<AccountReadCheck>,
+        Vec<(Address, Vec<(H256, U256)>)>,
+    ) {
+        let sender_nonce = reads.accounts.get(&sender).map(|a| a.info.nonce);
+        let mut account_reads = Vec::with_capacity(reads.accounts.len());
+        for (address, before) in reads.accounts {
+            let is_sender = address == sender;
+            let exact_balance = reads.balances.contains(&address);
+            let min_balance = reads.min_balances.get(&address).copied();
+            let max_balance_increase = reads.max_balance_increases.get(&address).copied();
+            let exact_nonce = is_sender || reads.nonces.contains(&address);
+            account_reads.push(AccountReadCheck {
+                address,
+                before,
+                is_sender,
+                exact_balance,
+                min_balance,
+                max_balance_increase,
+                exact_nonce,
+            });
+        }
+        let mut slots_flat: Vec<((Address, H256), U256)> = reads.slots.into_iter().collect();
+        slots_flat.sort_unstable_by_key(|((addr, _), _)| *addr);
+        let mut slot_reads: Vec<(Address, Vec<(H256, U256)>)> = Vec::new();
+        for ((addr, key), val) in slots_flat {
+            if let Some(last) = slot_reads.last_mut()
+                && last.0 == addr
+            {
+                last.1.push((key, val));
+            } else {
+                slot_reads.push((addr, vec![(key, val)]));
+            }
+        }
+        (sender_nonce, account_reads, slot_reads)
+    }
+
     /// Takes the result of the transaction that just ran on `db` with `db.tx_reads` on, or
     /// `None` when it can't be replayed from its reads: the transaction depended on the
     /// coinbase's exact balance/nonce/code/storage, or touched an account whose storage a
@@ -696,7 +808,12 @@ impl WarmedTx {
             if after.info.code_hash != before.info.code_hash {
                 codes.push(db.codes.get(&after.info.code_hash)?.clone());
             }
-            accounts.push((*address, after));
+            accounts.push(AccountWrite {
+                address: *address,
+                before_balance: before.info.balance,
+                before_nonce: before.info.nonce,
+                after,
+            });
         }
         let mut slots = Vec::new();
         for (&(address, key), before) in &reads.slots {
@@ -706,12 +823,16 @@ impl WarmedTx {
             }
         }
         let coinbase_after = coinbase_balance(db, coinbase).ok()?;
+        let coinbase_credit = coinbase_after.checked_sub(coinbase_before)?;
+        let (sender_nonce, account_reads, slot_reads) = Self::compile_reads(reads, sender);
         Some(Self {
-            reads,
+            sender_nonce,
+            account_reads,
+            slot_reads,
             accounts,
             slots,
             codes,
-            coinbase_credit: coinbase_after.checked_sub(coinbase_before)?,
+            coinbase_credit,
             coinbase_touched_has_storage,
             report,
         })
@@ -723,16 +844,10 @@ impl WarmedTx {
         &self,
         db: &mut GeneralizedDatabase,
         tx: &Transaction,
-        sender: Address,
         coinbase: Address,
     ) -> Result<bool, EvmError> {
         // The warmer ran it with the nonce check off.
-        if self
-            .reads
-            .accounts
-            .get(&sender)
-            .is_none_or(|account| account.info.nonce != tx.nonce())
-        {
+        if self.sender_nonce != Some(tx.nonce()) {
             return Ok(false);
         }
         if let Some(expected_has_storage) = self.coinbase_touched_has_storage {
@@ -750,84 +865,133 @@ impl WarmedTx {
                 return Ok(false);
             }
         }
-        for (address, before) in &self.reads.accounts {
-            let account = db.get_account(*address)?;
-            // A balance the transaction only credited, checked against a lower bound
-            // (affordability / upfront gas+value), or tested against zero may differ: its
-            // delta is applied on top. Any balance observed exactly must match.
-            let balance_holds = if self.reads.balances.contains(address) {
-                account.info.balance == before.info.balance
-            } else if *address == sender {
-                let zero_matches = account.info.balance.is_zero() == before.info.balance.is_zero();
-                let floor_holds = self
-                    .reads
-                    .min_balances
-                    .get(address)
-                    .is_some_and(|min| account.info.balance >= *min);
-                let overflow_safe = self
-                    .reads
-                    .max_balance_increases
-                    .get(address)
-                    .is_none_or(|max_inc| account.info.balance.checked_add(*max_inc).is_some());
-                account.info.balance == before.info.balance
-                    || (zero_matches && floor_holds && overflow_safe)
-            } else {
-                let zero_matches = account.info.balance.is_zero() == before.info.balance.is_zero();
-                let floor_holds = self
-                    .reads
-                    .min_balances
-                    .get(address)
-                    .is_none_or(|min| account.info.balance >= *min);
-                let overflow_safe = self
-                    .reads
-                    .max_balance_increases
-                    .get(address)
-                    .is_none_or(|max_inc| account.info.balance.checked_add(*max_inc).is_some());
-                zero_matches && floor_holds && overflow_safe
-            };
-            // Similarly, a non-sender account's exact nonce only matters when the transaction
-            // explicitly observed or incremented it (CREATE/CREATE2 deployer, EIP-7702 authority);
-            // otherwise only whether it is zero (EIP-161 emptiness / CREATE collision) matters.
-            let nonce_holds = if *address == sender || self.reads.nonces.contains(address) {
-                account.info.nonce == before.info.nonce
-            } else {
-                (account.info.nonce == 0) == (before.info.nonce == 0)
-            };
-            if !nonce_holds
-                || account.info.code_hash != before.info.code_hash
-                || !balance_holds
-                || account.has_storage != before.has_storage
-                || account.exists != before.exists
-                || matches!(
+        for read in &self.account_reads {
+            let account = db.get_account(read.address)?;
+            let destroyed = matches!(
+                account.status,
+                AccountStatus::Destroyed | AccountStatus::DestroyedModified
+            );
+            if !read.matches_fields(
+                account.info.nonce,
+                account.info.balance,
+                account.info.code_hash,
+                account.has_storage,
+                account.exists,
+                destroyed,
+            ) {
+                return Ok(false);
+            }
+        }
+        for (address, slots) in &self.slot_reads {
+            // Fast path: check already-cached slots for this contract in a single account lookup.
+            let mut missing_idx = None;
+            if let Some(account) = db.current_accounts_state.get(address)
+                && !matches!(
                     account.status,
                     AccountStatus::Destroyed | AccountStatus::DestroyedModified
                 )
             {
-                return Ok(false);
+                for (idx, (key, before)) in slots.iter().enumerate() {
+                    if let Some(val) = account.storage.get(key) {
+                        if *val != *before {
+                            return Ok(false);
+                        }
+                    } else {
+                        missing_idx = Some(idx);
+                        break;
+                    }
+                }
+            } else {
+                missing_idx = Some(0);
             }
-        }
-        for (&(address, key), before) in &self.reads.slots {
-            if db.storage_value(address, key)? != *before {
-                return Ok(false);
+            if let Some(start) = missing_idx {
+                for &(key, before) in &slots[start..] {
+                    if db.storage_value(*address, key)? != before {
+                        return Ok(false);
+                    }
+                }
             }
         }
         Ok(true)
     }
 
-    /// Writes the transaction's changes to `db`, which [`Self::holds`] its reads, and returns
-    /// its report.
+    /// Fast staleness check against committed writes in `overlay` up to `cid`: returns `true`
+    /// if any read account or storage slot already diverges from `overlay`, so a Wave-2 worker
+    /// should re-warm this transaction against `cid` before execution reaches it.
+    #[cfg(feature = "rayon")]
+    fn is_stale(&self, overlay: &CommittedOverlay, cid: usize, coinbase: Address) -> bool {
+        let Ok(log) = overlay.log.read() else {
+            return false;
+        };
+        for (address, slots) in &self.slot_reads {
+            let cleared = log
+                .cleared_storage
+                .get(address)
+                .copied()
+                .filter(|&c| c <= cid);
+            for &(key, before) in slots {
+                if let Some((slot_cid, val)) = log.latest_slot(*address, key, cid) {
+                    let effective = if cleared.is_none_or(|c| slot_cid >= c) {
+                        val
+                    } else {
+                        U256::zero()
+                    };
+                    if effective != before {
+                        return true;
+                    }
+                } else if cleared.is_some() && !before.is_zero() {
+                    return true;
+                }
+            }
+        }
+        for read in &self.account_reads {
+            if let Some(acct) = log.latest_account(read.address, cid)
+                && !read.matches_fields(
+                    acct.nonce,
+                    acct.balance,
+                    acct.code_hash,
+                    acct.has_storage,
+                    acct.exists,
+                    acct.destroyed,
+                )
+            {
+                return true;
+            }
+        }
+        if let Some(expected_has_storage) = self.coinbase_touched_has_storage
+            && let Some(cb) = log.latest_account(coinbase, cid)
+            && (cb.code_hash != *EMPTY_KECCAK_HASH
+                || !cb.exists
+                || cb.balance.is_zero()
+                || cb.has_storage != expected_has_storage
+                || cb.destroyed
+                || cb.balance.checked_add(self.coinbase_credit).is_none())
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Writes the transaction's changes to `db`, which [`Self::holds`] its reads, publishes
+    /// the resulting post-tx state into `overlay` if present, and returns its report.
     fn apply(
         self,
         db: &mut GeneralizedDatabase,
         coinbase: Address,
+        #[cfg(feature = "rayon")] overlay: Option<&CommittedOverlay>,
+        #[cfg(not(feature = "rayon"))] _overlay: Option<&()>,
     ) -> Result<ExecutionReport, EvmError> {
-        for (address, after) in self.accounts {
-            let before_acct =
-                self.reads.accounts.get(&address).ok_or_else(|| {
-                    EvmError::Custom("warmed change without its read".to_string())
-                })?;
-            let before = before_acct.info.balance;
-            let before_nonce = before_acct.info.nonce;
+        #[cfg(feature = "rayon")]
+        let mut overlay_accts = if overlay.is_some() {
+            Vec::with_capacity(self.accounts.len() + 1)
+        } else {
+            Vec::new()
+        };
+        for write in self.accounts {
+            let address = write.address;
+            let before = write.before_balance;
+            let before_nonce = write.before_nonce;
+            let after = write.after;
             let account = db.get_account_mut(address)?;
             // The transaction's change to the balance, on top of the balance execution has.
             let balance = if after.info.balance >= before {
@@ -856,12 +1020,16 @@ impl WarmedTx {
             };
             account.has_storage = after.has_storage;
             account.exists = after.exists;
+            #[cfg(feature = "rayon")]
+            if overlay.is_some() {
+                overlay_accts.push((address, OverlayAccount::of(account)));
+            }
         }
-        for ((address, key), value) in self.slots {
+        for &((address, key), value) in &self.slots {
             db.get_account_mut(address)?.storage.insert(key, value);
         }
-        for code in self.codes {
-            db.codes.entry(code.hash).or_insert(code);
+        for code in &self.codes {
+            db.codes.entry(code.hash).or_insert_with(|| code.clone());
         }
         if self.coinbase_credit.is_zero() {
             db.get_account(coinbase)?;
@@ -872,8 +1040,337 @@ impl WarmedTx {
                 .balance
                 .checked_add(self.coinbase_credit)
                 .ok_or_else(|| EvmError::Custom("coinbase balance overflow".to_string()))?;
+            #[cfg(feature = "rayon")]
+            if overlay.is_some() {
+                overlay_accts.push((coinbase, OverlayAccount::of(account)));
+            }
+        }
+        #[cfg(feature = "rayon")]
+        if let Some(overlay) = overlay {
+            overlay.publish(&overlay_accts, &self.slots, &self.codes);
         }
         Ok(self.report)
+    }
+}
+
+/// Compact account state stored in [`CommittedOverlay`] for torn-free Wave-2 re-warming.
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy)]
+struct OverlayAccount {
+    nonce: u64,
+    balance: U256,
+    code_hash: H256,
+    has_storage: bool,
+    exists: bool,
+    destroyed: bool,
+}
+
+#[cfg(feature = "rayon")]
+impl OverlayAccount {
+    #[inline]
+    fn of(account: &ethrex_levm::account::LevmAccount) -> Self {
+        Self {
+            nonce: account.info.nonce,
+            balance: account.info.balance,
+            code_hash: account.info.code_hash,
+            has_storage: account.has_storage,
+            exists: account.exists,
+            destroyed: matches!(
+                account.status,
+                AccountStatus::Destroyed | AccountStatus::DestroyedModified
+            ),
+        }
+    }
+
+    #[inline]
+    fn to_account_state(self) -> ethrex_common::types::AccountState {
+        if !self.exists || self.destroyed {
+            ethrex_common::types::AccountState::default()
+        } else {
+            ethrex_common::types::AccountState {
+                nonce: self.nonce,
+                balance: self.balance,
+                storage_root: if self.has_storage {
+                    H256::repeat_byte(1)
+                } else {
+                    *EMPTY_TRIE_HASH
+                },
+                code_hash: self.code_hash,
+            }
+        }
+    }
+}
+
+/// Append-only versioned log of committed intra-block state mutations. Readers snapshot
+/// `commit_id` once before re-warming a transaction, giving a consistent point-in-time view
+/// without cloning maps or causing torn reads.
+#[cfg(feature = "rayon")]
+#[derive(Default)]
+struct OverlayLog {
+    commit_id: usize,
+    accounts: FxHashMap<Address, Vec<(usize, OverlayAccount)>>,
+    slots: FxHashMap<(Address, H256), Vec<(usize, U256)>>,
+    codes: FxHashMap<H256, Code>,
+    cleared_storage: FxHashMap<Address, usize>,
+}
+
+#[cfg(feature = "rayon")]
+impl OverlayLog {
+    #[inline]
+    fn latest_account(&self, address: Address, max_cid: usize) -> Option<OverlayAccount> {
+        let history = self.accounts.get(&address)?;
+        for &(cid, acct) in history.iter().rev() {
+            if cid <= max_cid {
+                return Some(acct);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn latest_slot(&self, address: Address, key: H256, max_cid: usize) -> Option<(usize, U256)> {
+        let history = self.slots.get(&(address, key))?;
+        for &(cid, val) in history.iter().rev() {
+            if cid <= max_cid {
+                return Some((cid, val));
+            }
+        }
+        None
+    }
+}
+
+/// Shared committed-state overlay published incrementally by `execute_block_pipeline` and read
+/// by warmer workers so conflicting transactions are re-warmed in parallel on idle cores.
+#[cfg(feature = "rayon")]
+struct CommittedOverlay {
+    log: std::sync::RwLock<OverlayLog>,
+    commit_id: AtomicUsize,
+    waiters: AtomicUsize,
+    notify_lock: Mutex<()>,
+    notify_cvar: Condvar,
+    done: AtomicBool,
+}
+
+#[cfg(feature = "rayon")]
+impl Default for CommittedOverlay {
+    fn default() -> Self {
+        Self {
+            log: std::sync::RwLock::new(OverlayLog::default()),
+            commit_id: AtomicUsize::new(0),
+            waiters: AtomicUsize::new(0),
+            notify_lock: Mutex::new(()),
+            notify_cvar: Condvar::new(),
+            done: AtomicBool::new(false),
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl CommittedOverlay {
+    fn publish(
+        &self,
+        accounts: &[(Address, OverlayAccount)],
+        slots: &[((Address, H256), U256)],
+        codes: &[Code],
+    ) {
+        if accounts.is_empty() && slots.is_empty() && codes.is_empty() {
+            return;
+        }
+        let has_slot_or_code = !slots.is_empty() || !codes.is_empty();
+        if let Ok(mut log) = self.log.write() {
+            let cid = log.commit_id + 1;
+            log.commit_id = cid;
+            for &(addr, acct) in accounts {
+                if acct.destroyed {
+                    log.cleared_storage.insert(addr, cid);
+                }
+                let entry = log.accounts.entry(addr).or_default();
+                if let Some(last) = entry.last_mut()
+                    && last.0 == cid
+                {
+                    last.1 = acct;
+                } else {
+                    entry.push((cid, acct));
+                }
+            }
+            for &(key, val) in slots {
+                let entry = log.slots.entry(key).or_default();
+                if let Some(last) = entry.last_mut()
+                    && last.0 == cid
+                {
+                    last.1 = val;
+                } else {
+                    entry.push((cid, val));
+                }
+            }
+            for code in codes {
+                log.codes.entry(code.hash).or_insert_with(|| code.clone());
+            }
+            self.commit_id.store(cid, Ordering::Release);
+        }
+        // Wake sleeping Wave-2 workers only when slots/codes changed (95%+ of conflicts) and
+        // at least one worker is waiting, keeping core-0 overhead near zero.
+        if has_slot_or_code && self.waiters.load(Ordering::Acquire) > 0 {
+            let _guard = self
+                .notify_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.notify_cvar.notify_all();
+        }
+    }
+
+    fn finish(&self) {
+        self.done.store(true, Ordering::Release);
+        let _guard = self
+            .notify_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.notify_cvar.notify_all();
+    }
+
+    fn wait_for_update(&self, seen_cid: usize, should_stop: &(dyn Fn() -> bool + Sync)) {
+        if self.done.load(Ordering::Acquire)
+            || should_stop()
+            || self.commit_id.load(Ordering::Acquire) > seen_cid
+        {
+            return;
+        }
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        let guard = self
+            .notify_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.done.load(Ordering::Acquire)
+            && !should_stop()
+            && self.commit_id.load(Ordering::Acquire) == seen_cid
+        {
+            let _ = self
+                .notify_cvar
+                .wait_timeout(guard, std::time::Duration::from_millis(1));
+        }
+        self.waiters.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn latest_nonce(&self, address: Address, max_cid: usize) -> Option<u64> {
+        let log = self.log.read().ok()?;
+        log.latest_account(address, max_cid).map(|a| a.nonce)
+    }
+}
+
+/// RAII guard that notifies sleeping Wave-2 warmer workers when block execution finishes or errors.
+#[cfg(feature = "rayon")]
+struct OverlayFinishGuard<'a>(&'a WarmedTxs);
+
+#[cfg(feature = "rayon")]
+impl Drop for OverlayFinishGuard<'_> {
+    fn drop(&mut self) {
+        self.0.overlay.finish();
+    }
+}
+
+/// Point-in-time view over `base` overlaid with committed intra-block state up to `snap_id`.
+#[cfg(feature = "rayon")]
+struct OverlayDb {
+    base: Arc<dyn Database>,
+    overlay: Arc<CommittedOverlay>,
+    snap_id: usize,
+}
+
+#[cfg(feature = "rayon")]
+impl OverlayDb {
+    fn new(base: Arc<dyn Database>, overlay: Arc<CommittedOverlay>, snap_id: usize) -> Self {
+        Self {
+            base,
+            overlay,
+            snap_id,
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl Database for OverlayDb {
+    fn get_account_state(
+        &self,
+        address: Address,
+    ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError> {
+        if let Ok(log) = self.overlay.log.read()
+            && let Some(acct) = log.latest_account(address, self.snap_id)
+        {
+            return Ok(acct.to_account_state());
+        }
+        self.base.get_account_state(address)
+    }
+
+    fn get_storage_value(
+        &self,
+        address: Address,
+        key: H256,
+    ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+        if let Ok(log) = self.overlay.log.read() {
+            let cleared = log
+                .cleared_storage
+                .get(&address)
+                .copied()
+                .filter(|&c| c <= self.snap_id);
+            if let Some((slot_cid, val)) = log.latest_slot(address, key, self.snap_id) {
+                return Ok(if cleared.is_none_or(|c| slot_cid >= c) {
+                    val
+                } else {
+                    U256::zero()
+                });
+            }
+            if cleared.is_some() {
+                return Ok(U256::zero());
+            }
+        }
+        self.base.get_storage_value(address, key)
+    }
+
+    fn get_block_hash(
+        &self,
+        block_number: u64,
+    ) -> Result<H256, ethrex_levm::errors::DatabaseError> {
+        self.base.get_block_hash(block_number)
+    }
+
+    fn get_chain_config(
+        &self,
+    ) -> Result<ethrex_common::types::ChainConfig, ethrex_levm::errors::DatabaseError> {
+        self.base.get_chain_config()
+    }
+
+    fn get_account_code(
+        &self,
+        code_hash: H256,
+    ) -> Result<Code, ethrex_levm::errors::DatabaseError> {
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Code::default());
+        }
+        if let Ok(log) = self.overlay.log.read()
+            && let Some(code) = log.codes.get(&code_hash)
+        {
+            return Ok(code.clone());
+        }
+        self.base.get_account_code(code_hash)
+    }
+
+    fn get_code_metadata(
+        &self,
+        code_hash: H256,
+    ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError> {
+        if code_hash != *EMPTY_KECCAK_HASH
+            && let Ok(log) = self.overlay.log.read()
+            && let Some(code) = log.codes.get(&code_hash)
+        {
+            return Ok(ethrex_common::types::CodeMetadata {
+                length: u64::try_from(code.len()).unwrap_or(u64::MAX),
+            });
+        }
+        self.base.get_code_metadata(code_hash)
+    }
+
+    fn precompile_cache(&self) -> Option<&ethrex_levm::precompiles::PrecompileCache> {
+        self.base.precompile_cache()
     }
 }
 
@@ -893,6 +1390,10 @@ fn coinbase_balance(
 struct WarmedSlot {
     tx: Option<WarmedTx>,
     in_flight: bool,
+    #[cfg(feature = "rayon")]
+    checked_cid: usize,
+    #[cfg(feature = "rayon")]
+    rewarm_count: u8,
 }
 
 /// Panic-safe guard that marks a transaction slot `in_flight` while a warmer worker executes
@@ -937,6 +1438,10 @@ pub struct WarmedTxs {
     slots: Box<[(Mutex<WarmedSlot>, Condvar)]>,
     /// How many of the block's transactions execution has finished.
     executed: AtomicUsize,
+    /// Live committed intra-block state published by execution so idle warmer cores can
+    /// re-warm conflicting transactions ahead of execution.
+    #[cfg(feature = "rayon")]
+    overlay: Arc<CommittedOverlay>,
 }
 
 impl WarmedTxs {
@@ -946,6 +1451,8 @@ impl WarmedTxs {
                 .map(|_| (Mutex::new(WarmedSlot::default()), Condvar::new()))
                 .collect(),
             executed: AtomicUsize::new(0),
+            #[cfg(feature = "rayon")]
+            overlay: Arc::new(CommittedOverlay::default()),
         }
     }
 
@@ -962,6 +1469,40 @@ impl WarmedTxs {
         }
     }
 
+    /// Atomically checks whether `slots[position]` holds a `WarmedTx` that is stale relative to
+    /// `overlay` at `cid` and, if so, claims it for Wave-2 re-warming (taking the stale entry
+    /// out and marking `in_flight = true`).
+    #[cfg(feature = "rayon")]
+    fn try_claim_stale(
+        &self,
+        position: usize,
+        cid: usize,
+        coinbase: Address,
+        max_rewarms: u8,
+    ) -> Option<InFlightGuard<'_>> {
+        let (lock, _) = self.slots.get(position)?;
+        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.in_flight || slot.rewarm_count >= max_rewarms || slot.checked_cid >= cid {
+            return None;
+        }
+        let is_stale = slot
+            .tx
+            .as_ref()
+            .is_some_and(|w| w.is_stale(&self.overlay, cid, coinbase));
+        slot.checked_cid = cid;
+        if !is_stale {
+            return None;
+        }
+        slot.tx = None;
+        slot.in_flight = true;
+        slot.rewarm_count = slot.rewarm_count.saturating_add(1);
+        Some(InFlightGuard {
+            results: self,
+            position,
+            completed: false,
+        })
+    }
+
     #[cfg(feature = "rayon")]
     fn put(&self, position: usize, warmed: WarmedTx) {
         if let Some((lock, cvar)) = self.slots.get(position) {
@@ -972,6 +1513,7 @@ impl WarmedTxs {
         }
     }
 
+    #[cfg(feature = "rayon")]
     fn take(&self, position: usize) -> Option<WarmedTx> {
         let (lock, _) = self.slots.get(position)?;
         lock.lock().unwrap_or_else(PoisonError::into_inner).tx.take()
@@ -1160,7 +1702,11 @@ const HEAVY_DISCOVERY_GAS: u64 = 500_000;
 
 /// Maximum discovery passes for heavy units when the store is cold.
 #[cfg(feature = "rayon")]
-const HEAVY_DISCOVERY_PASSES: usize = 4;
+const HEAVY_DISCOVERY_PASSES: usize = 3;
+
+/// Maximum Wave-2 conflict re-warm attempts per transaction slot so pathological chains stay bounded.
+#[cfg(feature = "rayon")]
+const MAX_CONFLICT_REWARMS: u8 = 3;
 
 /// If a discovery pass spends at least this long in EVM execution and finds fewer than
 /// [`DISCOVERY_MIN_SLOW_PASS_MISSES`] new keys, exit discovery early and run directly.
@@ -1286,11 +1832,11 @@ static DISK_READ_SHARE_PPM: std::sync::atomic::AtomicU64 =
 
 /// Read time above which a read is taken to have gone to the disk rather than to memory.
 #[cfg(feature = "rayon")]
-const DISK_READ_NANOS: u128 = 50_000;
+const DISK_READ_NANOS: u128 = 120_000;
 
 /// Share of disk reads above which warming runs discovery passes.
 #[cfg(feature = "rayon")]
-const COLD_STORE_SHARE_PPM: u64 = 50_000;
+const COLD_STORE_SHARE_PPM: u64 = 250_000;
 
 #[cfg(feature = "rayon")]
 fn record_read_latency(elapsed: std::time::Duration) {
@@ -1340,8 +1886,8 @@ fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
         // > 200 us for 4+ keys, > 15-40 us/key for larger batches). Weight the EWMA by count
         // (capped at 64) so warm blocks disable discovery promptly.
         let threshold_nanos = (DISK_READ_NANOS
-            + (count.saturating_sub(1).min(4) as u128).saturating_mul(20_000))
-        .max((count as u128).saturating_mul(12_000));
+            + (count.saturating_sub(1).min(4) as u128).saturating_mul(30_000))
+        .max((count as u128).saturating_mul(25_000));
         let sample: u64 = if elapsed.as_nanos() > threshold_nanos {
             1_000_000
         } else {
@@ -1993,6 +2539,18 @@ impl LEVM {
         // The value itself can be safely changed.
         let mut tx_since_last_flush = 2;
         let mut reused_txs = 0_usize;
+        #[cfg(feature = "rayon")]
+        let _overlay_finish = warmed.map(OverlayFinishGuard);
+        #[cfg(feature = "rayon")]
+        let mut touched_addrs_buf: Vec<Address> = Vec::with_capacity(16);
+        #[cfg(feature = "rayon")]
+        let mut touched_slots_buf: Vec<(Address, H256)> = Vec::with_capacity(32);
+        #[cfg(feature = "rayon")]
+        let mut overlay_accts_buf: Vec<(Address, OverlayAccount)> = Vec::with_capacity(16);
+        #[cfg(feature = "rayon")]
+        let mut overlay_slots_buf: Vec<((Address, H256), U256)> = Vec::with_capacity(32);
+        #[cfg(feature = "rayon")]
+        let mut overlay_codes_buf: Vec<Code> = Vec::new();
 
         for (tx_idx, tx) in block.body.transactions.iter().enumerate() {
             // Senders are recovered as execution reaches them rather than all up front. The
@@ -2047,28 +2605,82 @@ impl LEVM {
                 })
                 .and_then(|warmed| warmed.take_or_wait(tx_idx));
             let report = match warmed_tx {
-                Some(warmed_tx) if warmed_tx.holds(db, tx, tx_sender, block.header.coinbase)? => {
+                Some(warmed_tx) if warmed_tx.holds(db, tx, block.header.coinbase)? => {
                     reused_txs += 1;
-                    warmed_tx.apply(db, block.header.coinbase)?
+                    #[cfg(feature = "rayon")]
+                    let overlay_ref = warmed.map(|w| w.overlay.as_ref());
+                    #[cfg(not(feature = "rayon"))]
+                    let overlay_ref: Option<&()> = None;
+                    warmed_tx.apply(db, block.header.coinbase, overlay_ref)?
                 }
-                _ => Self::execute_tx_in_block(
-                    tx,
-                    tx_sender,
-                    &block.header,
-                    db,
-                    vm_type,
-                    base_blob_fee_per_gas,
-                    &mut shared_stack_pool,
-                    &mut shared_memory_pool,
-                    &mut shared_initcode_pool,
-                    &mut shared_substate_pool,
-                    false,
-                    false,
-                    crypto,
-                    evm_config,
-                    chain_id,
-                    stateless_validator,
-                )?,
+                _ => {
+                    #[cfg(feature = "rayon")]
+                    let publish_overlay = warmed.is_some();
+                    #[cfg(feature = "rayon")]
+                    if publish_overlay {
+                        touched_addrs_buf.clear();
+                        touched_slots_buf.clear();
+                        db.tx_touched = Some((
+                            std::mem::take(&mut touched_addrs_buf),
+                            std::mem::take(&mut touched_slots_buf),
+                        ));
+                    }
+                    let exec_res = Self::execute_tx_in_block(
+                        tx,
+                        tx_sender,
+                        &block.header,
+                        db,
+                        vm_type,
+                        base_blob_fee_per_gas,
+                        &mut shared_stack_pool,
+                        &mut shared_memory_pool,
+                        &mut shared_initcode_pool,
+                        &mut shared_substate_pool,
+                        false,
+                        false,
+                        crypto,
+                        evm_config,
+                        chain_id,
+                        stateless_validator,
+                    );
+                    #[cfg(feature = "rayon")]
+                    if let Some((addrs, slots)) = db.tx_touched.take() {
+                        touched_addrs_buf = addrs;
+                        touched_slots_buf = slots;
+                    }
+                    let report = exec_res?;
+                    #[cfg(feature = "rayon")]
+                    if let Some(warmed) = warmed {
+                        overlay_accts_buf.clear();
+                        overlay_slots_buf.clear();
+                        overlay_codes_buf.clear();
+                        for &addr in &touched_addrs_buf {
+                            if let Some(acct) = db.current_accounts_state.get(&addr) {
+                                overlay_accts_buf.push((addr, OverlayAccount::of(acct)));
+                                if acct.info.code_hash != *EMPTY_KECCAK_HASH
+                                    && let Some(code) = db.codes.get(&acct.info.code_hash)
+                                {
+                                    overlay_codes_buf.push(code.clone());
+                                }
+                            }
+                        }
+                        for &(addr, key) in &touched_slots_buf {
+                            if let Some(val) = db
+                                .current_accounts_state
+                                .get(&addr)
+                                .and_then(|acct| acct.storage.get(&key))
+                            {
+                                overlay_slots_buf.push(((addr, key), *val));
+                            }
+                        }
+                        warmed.overlay.publish(
+                            &overlay_accts_buf,
+                            &overlay_slots_buf,
+                            &overlay_codes_buf,
+                        );
+                    }
+                    report
+                }
             };
 
             if let Some(warmed) = warmed {
@@ -4345,6 +4957,9 @@ impl LEVM {
         results: Option<&WarmedTxs>,
         // Whether units may run discovery passes while the store reads from the disk.
         discovery: bool,
+        // Signaled as soon as Wave-1 warming completes so concurrent merkleizers can start
+        // flushing storage tries immediately while spare cores run Wave-2 conflict re-warming.
+        wave1_done: Option<&AtomicBool>,
     ) -> Result<(), EvmError> {
         let txs_with_sender = block
             .body
@@ -4375,6 +4990,7 @@ impl LEVM {
             || {
                 Self::warm_units_discovering(
                     units,
+                    &txs_with_sender,
                     &block.header,
                     store.clone(),
                     vm_type,
@@ -4383,6 +4999,7 @@ impl LEVM {
                     writes,
                     results,
                     discovery,
+                    wave1_done,
                 )
             },
         );
@@ -4427,6 +5044,7 @@ impl LEVM {
     #[allow(clippy::too_many_arguments)]
     fn warm_units_discovering(
         units: Vec<WarmUnit<'_>>,
+        txs_with_sender: &[(&Transaction, Address)],
         header: &BlockHeader,
         store: Arc<dyn Database>,
         vm_type: VMType,
@@ -4435,6 +5053,7 @@ impl LEVM {
         writes: Option<WarmWritesSink<'_>>,
         results: Option<&WarmedTxs>,
         discovery: bool,
+        wave1_done: Option<&AtomicBool>,
     ) -> Result<(), EvmError> {
         let chain_config = store.get_chain_config()?;
         let evm_config = EVMConfig::new_from_chain_config(&chain_config, header);
@@ -4478,6 +5097,11 @@ impl LEVM {
                 for (tx, &position) in unit.txs.iter().zip(&unit.positions) {
                     if should_stop() {
                         break;
+                    }
+                    // Pre-populate `tx.hash`'s OnceLock on parallel warmer threads so execution
+                    // does not pay serial Keccak hashing for every transaction's breakdown.
+                    if publish {
+                        let _ = tx.hash(crypto);
                     }
                     if keep_results {
                         // The balance check stays on: turning it off also skips charging the
@@ -4598,7 +5222,23 @@ impl LEVM {
                     break;
                 }
             }
-            let mut db = GeneralizedDatabase::new(store.clone());
+            let mut db = if let Some(results) = results
+                && unit.txs.len() == 1
+                && !unit.split
+            {
+                let cid = results.overlay.commit_id.load(Ordering::Acquire);
+                if cid > 0 {
+                    GeneralizedDatabase::new(Arc::new(OverlayDb::new(
+                        store.clone(),
+                        results.overlay.clone(),
+                        cid,
+                    )))
+                } else {
+                    GeneralizedDatabase::new(store.clone())
+                }
+            } else {
+                GeneralizedDatabase::new(store.clone())
+            };
             run(&mut db, unit.split, true);
             if let Some(writes) = writes
                 && !should_stop()
@@ -4619,7 +5259,11 @@ impl LEVM {
             .map(|_| std::sync::atomic::AtomicBool::new(false))
             .collect();
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
-        let heavy_lane_workers = (rayon::current_num_threads() / 2).clamp(3, 8);
+        let num_workers = rayon::current_num_threads();
+        let heavy_lane_workers = (num_workers / 2).clamp(3, 8);
+        let wave2_workers = (num_workers / 2).clamp(2, 8);
+        let wave1_remaining = AtomicUsize::new(num_workers);
+        let n_txs = txs_with_sender.len();
         let worker = |lane: usize| {
             let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
             let mut memory_pool = Vec::with_capacity(1);
@@ -4665,7 +5309,7 @@ impl LEVM {
             if lane < heavy_lane_workers {
                 while let Some(&i) = heavy.get(next_heavy.fetch_add(1, Ordering::Relaxed)) {
                     if should_stop() {
-                        return;
+                        break;
                     }
                     take(i);
                 }
@@ -4673,13 +5317,122 @@ impl LEVM {
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= units.len() || should_stop() {
-                    return;
+                    break;
                 }
                 take(i);
             }
+            // Signal Wave-1 completion as soon as all workers leave Wave 1 so concurrent
+            // merkleization starts flushing storage tries immediately.
+            if wave1_remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                && let Some(done) = wave1_done
+            {
+                done.store(true, Ordering::Release);
+            }
+            // Wave-2 conflict re-warming: keep up to half the workers alive while execution
+            // finishes the block, re-executing ahead-of-execution transactions whose cached
+            // reads were invalidated by committed intra-block writes.
+            let Some(results) = results else {
+                return;
+            };
+            if lane >= wave2_workers || n_txs <= 4 {
+                return;
+            }
+            loop {
+                if should_stop() || results.overlay.done.load(Ordering::Acquire) {
+                    return;
+                }
+                let exec_pos = results.executed.load(Ordering::Relaxed);
+                if exec_pos + 2 >= n_txs {
+                    return;
+                }
+                let cid = results.overlay.commit_id.load(Ordering::Acquire);
+                if cid == 0 {
+                    results.overlay.wait_for_update(0, should_stop);
+                    continue;
+                }
+                let mut did_work = false;
+                // Stagger each Wave-2 lane's scan offset so lanes spread across stale slots.
+                let start_pos = exec_pos + 2;
+                let span = n_txs - start_pos;
+                let stride = wave2_workers.min(span).max(1);
+                let mut pos = start_pos + (lane % stride);
+                while pos < n_txs {
+                    if should_stop() || results.overlay.done.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if results.executed.load(Ordering::Relaxed) + 1 >= pos {
+                        pos += stride;
+                        continue;
+                    }
+                    let cur_cid = results.overlay.commit_id.load(Ordering::Acquire);
+                    let (tx, tx_sender) = txs_with_sender[pos];
+                    // Skip if sender's committed/cached nonce does not yet match `tx.nonce()`.
+                    let sender_nonce_ok = results
+                        .overlay
+                        .latest_nonce(tx_sender, cur_cid)
+                        .or_else(|| store.cached_account_state(tx_sender).map(|a| a.nonce))
+                        .is_none_or(|n| n == tx.nonce());
+                    if !sender_nonce_ok {
+                        pos += stride;
+                        continue;
+                    }
+                    if let Some(guard) = results.try_claim_stale(
+                        pos,
+                        cur_cid,
+                        header.coinbase,
+                        MAX_CONFLICT_REWARMS,
+                    ) {
+                        did_work = true;
+                        let overlay_db: Arc<dyn Database> = Arc::new(OverlayDb::new(
+                            store.clone(),
+                            results.overlay.clone(),
+                            cur_cid,
+                        ));
+                        let mut db = GeneralizedDatabase::new(overlay_db);
+                        let coinbase_before = coinbase_balance(&mut db, header.coinbase).ok();
+                        db.tx_reads = Some(TxReads::default());
+                        let result = Self::run_tx_in_block(
+                            tx,
+                            tx_sender,
+                            header,
+                            &mut db,
+                            vm_type,
+                            base_blob_fee_per_gas,
+                            &mut stack_pool,
+                            &mut memory_pool,
+                            &mut initcode_pool,
+                            &mut substate_pool,
+                            false,
+                            false,
+                            crypto,
+                            evm_config,
+                            chain_id,
+                            None,
+                        );
+                        let captured = match result {
+                            Ok(Ok(report)) => coinbase_before.and_then(|cb| {
+                                WarmedTx::capture(
+                                    &mut db,
+                                    report,
+                                    tx_sender,
+                                    header.coinbase,
+                                    cb,
+                                )
+                            }),
+                            _ => None,
+                        };
+                        db.tx_reads = None;
+                        guard.finish(captured);
+                    }
+                    pos += stride;
+                }
+                if !did_work {
+                    results.overlay.wait_for_update(cid, should_stop);
+                }
+            }
         };
         rayon::scope(|scope| {
-            for i in 0..rayon::current_num_threads() {
+            for i in 0..num_workers {
                 let worker = &worker;
                 scope.spawn(move |_| worker(i));
             }
@@ -7500,14 +8253,18 @@ mod reuse_tests {
     }
 
     /// The sender at nonce 4 paid 10 and moved the pool's slot from 5 to 6.
-    fn warmed() -> WarmedTx {
-        let mut reads = TxReads::default();
-        reads.accounts.insert(sender(), snapshot(4, 100));
-        reads.accounts.insert(pool(), snapshot(4, 100));
-        reads.slots.insert((pool(), key()), U256::from(5));
+    fn warmed_with_reads(reads: TxReads) -> WarmedTx {
+        let (sender_nonce, account_reads, slot_reads) = WarmedTx::compile_reads(reads, sender());
         WarmedTx {
-            reads,
-            accounts: vec![(sender(), snapshot(5, 90))],
+            sender_nonce,
+            account_reads,
+            slot_reads,
+            accounts: vec![AccountWrite {
+                address: sender(),
+                before_balance: U256::from(100),
+                before_nonce: 4,
+                after: snapshot(5, 90),
+            }],
             slots: vec![((pool(), key()), U256::from(6))],
             codes: Vec::new(),
             coinbase_credit: U256::from(3),
@@ -7526,6 +8283,18 @@ mod reuse_tests {
         }
     }
 
+    fn base_reads() -> TxReads {
+        let mut reads = TxReads::default();
+        reads.accounts.insert(sender(), snapshot(4, 100));
+        reads.accounts.insert(pool(), snapshot(4, 100));
+        reads.slots.insert((pool(), key()), U256::from(5));
+        reads
+    }
+
+    fn warmed() -> WarmedTx {
+        warmed_with_reads(base_reads())
+    }
+
     fn tx(nonce: u64) -> Transaction {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
@@ -7539,17 +8308,9 @@ mod reuse_tests {
 
     #[test]
     fn holds_only_where_every_read_is_unchanged() {
-        assert!(
-            warmed()
-                .holds(&mut db(), &tx(4), sender(), coinbase())
-                .unwrap()
-        );
+        assert!(warmed().holds(&mut db(), &tx(4), coinbase()).unwrap());
         // Run with the nonce check off, so the nonce is checked here.
-        assert!(
-            !warmed()
-                .holds(&mut db(), &tx(5), sender(), coinbase())
-                .unwrap()
-        );
+        assert!(!warmed().holds(&mut db(), &tx(5), coinbase()).unwrap());
 
         let mut changed_slot = db();
         changed_slot.get_account(pool()).unwrap();
@@ -7560,7 +8321,7 @@ mod reuse_tests {
             .insert(key(), U256::from(8));
         assert!(
             !warmed()
-                .holds(&mut changed_slot, &tx(4), sender(), coinbase())
+                .holds(&mut changed_slot, &tx(4), coinbase())
                 .unwrap()
         );
 
@@ -7572,19 +8333,20 @@ mod reuse_tests {
         // A balance the transaction did not read exactly may differ, but not whether it is zero.
         assert!(
             warmed()
-                .holds(&mut with_pool_balance(1), &tx(4), sender(), coinbase())
+                .holds(&mut with_pool_balance(1), &tx(4), coinbase())
                 .unwrap()
         );
         assert!(
             !warmed()
-                .holds(&mut with_pool_balance(0), &tx(4), sender(), coinbase())
+                .holds(&mut with_pool_balance(0), &tx(4), coinbase())
                 .unwrap()
         );
-        let mut read_exactly = warmed();
-        read_exactly.reads.balances.insert(pool());
+        let mut reads = base_reads();
+        reads.balances.insert(pool());
+        let read_exactly = warmed_with_reads(reads);
         assert!(
             !read_exactly
-                .holds(&mut with_pool_balance(1), &tx(4), sender(), coinbase())
+                .holds(&mut with_pool_balance(1), &tx(4), coinbase())
                 .unwrap()
         );
         // Without a recorded balance floor, the sender's balance must match exactly.
@@ -7596,7 +8358,7 @@ mod reuse_tests {
             .balance = U256::from(99);
         assert!(
             !warmed()
-                .holds(&mut sender_balance, &tx(4), sender(), coinbase())
+                .holds(&mut sender_balance, &tx(4), coinbase())
                 .unwrap()
         );
     }
@@ -7611,12 +8373,17 @@ mod reuse_tests {
             db.get_account(pool()).unwrap().clone()
         });
         credited.info.balance = U256::from(130);
-        warmed.accounts.push((pool(), credited));
+        warmed.accounts.push(AccountWrite {
+            address: pool(),
+            before_balance: U256::from(100),
+            before_nonce: 4,
+            after: credited,
+        });
         let mut db = db();
         db.get_account_mut(pool()).unwrap().info.balance = U256::from(500);
 
-        assert!(warmed.holds(&mut db, &tx(4), sender(), coinbase()).unwrap());
-        warmed.apply(&mut db, coinbase()).unwrap();
+        assert!(warmed.holds(&mut db, &tx(4), coinbase()).unwrap());
+        warmed.apply(&mut db, coinbase(), None).unwrap();
         assert_eq!(
             db.current_accounts_state[&pool()].info.balance,
             U256::from(530)
@@ -7637,22 +8404,23 @@ mod reuse_tests {
         // Unobserved non-zero -> non-zero nonce change holds; non-zero -> zero does not.
         assert!(
             warmed()
-                .holds(&mut with_pool_nonce(5), &tx(4), sender(), coinbase())
+                .holds(&mut with_pool_nonce(5), &tx(4), coinbase())
                 .unwrap()
         );
         assert!(
             !warmed()
-                .holds(&mut with_pool_nonce(0), &tx(4), sender(), coinbase())
+                .holds(&mut with_pool_nonce(0), &tx(4), coinbase())
                 .unwrap()
         );
 
         // Once the nonce was explicitly observed (CREATE deployer / EIP-7702 authority),
         // any nonce change invalidates reuse.
-        let mut observed = warmed();
-        observed.reads.nonces.insert(pool());
+        let mut reads = base_reads();
+        reads.nonces.insert(pool());
+        let observed = warmed_with_reads(reads);
         assert!(
             !observed
-                .holds(&mut with_pool_nonce(5), &tx(4), sender(), coinbase())
+                .holds(&mut with_pool_nonce(5), &tx(4), coinbase())
                 .unwrap()
         );
 
@@ -7660,11 +8428,16 @@ mod reuse_tests {
         let mut w = warmed();
         let mut credited = snapshot(4, 130);
         credited.info.nonce = 4;
-        w.accounts.push((pool(), credited));
+        w.accounts.push(AccountWrite {
+            address: pool(),
+            before_balance: U256::from(100),
+            before_nonce: 4,
+            after: credited,
+        });
         let mut db = with_pool_nonce(5);
         db.get_account_mut(pool()).unwrap().info.balance = U256::from(500);
-        assert!(w.holds(&mut db, &tx(4), sender(), coinbase()).unwrap());
-        w.apply(&mut db, coinbase()).unwrap();
+        assert!(w.holds(&mut db, &tx(4), coinbase()).unwrap());
+        w.apply(&mut db, coinbase(), None).unwrap();
         let pool_after = &db.current_accounts_state[&pool()];
         assert_eq!(pool_after.info.nonce, 5);
         assert_eq!(pool_after.info.balance, U256::from(530));
@@ -7674,8 +8447,8 @@ mod reuse_tests {
     fn apply_writes_the_changes_and_credits_the_coinbase() {
         let mut db = db();
         let warmed = warmed();
-        assert!(warmed.holds(&mut db, &tx(4), sender(), coinbase()).unwrap());
-        let report = warmed.apply(&mut db, coinbase()).unwrap();
+        assert!(warmed.holds(&mut db, &tx(4), coinbase()).unwrap());
+        let report = warmed.apply(&mut db, coinbase(), None).unwrap();
 
         assert_eq!(report.gas_used, 21_000);
         let sender_after = &db.current_accounts_state[&sender()];
@@ -7701,48 +8474,48 @@ mod reuse_tests {
 
     #[test]
     fn holds_and_apply_reuse_sender_and_pool_with_balance_floor() {
-        let mut w = warmed();
+        let mut r1 = base_reads();
         // Sender needed at least 20 wei upfront (spent 10) and pool needed at least 50 wei.
-        w.reads.min_balances.insert(sender(), U256::from(20));
-        w.reads.min_balances.insert(pool(), U256::from(50));
-        w.reads
-            .max_balance_increases
-            .insert(pool(), U256::from(100));
+        r1.min_balances.insert(sender(), U256::from(20));
+        r1.min_balances.insert(pool(), U256::from(50));
+        r1.max_balance_increases.insert(pool(), U256::from(100));
+        let w = warmed_with_reads(r1);
 
         // Sender credited to 250 (>= 20) and pool changed to 75 (>= 50): holds and applies -10 delta.
         let mut d = db();
         d.get_account_mut(sender()).unwrap().info.balance = U256::from(250);
         d.get_account_mut(pool()).unwrap().info.balance = U256::from(75);
-        assert!(w.holds(&mut d, &tx(4), sender(), coinbase()).unwrap());
-        w.apply(&mut d, coinbase()).unwrap();
+        assert!(w.holds(&mut d, &tx(4), coinbase()).unwrap());
+        w.apply(&mut d, coinbase(), None).unwrap();
         assert_eq!(
             d.current_accounts_state[&sender()].info.balance,
             U256::from(240)
         );
 
         // Below sender floor (19 < 20) fails holds.
-        let mut w2 = warmed();
-        w2.reads.min_balances.insert(sender(), U256::from(20));
+        let mut r2 = base_reads();
+        r2.min_balances.insert(sender(), U256::from(20));
+        let w2 = warmed_with_reads(r2);
         let mut low_sender = db();
         low_sender.get_account_mut(sender()).unwrap().info.balance = U256::from(19);
-        assert!(!w2.holds(&mut low_sender, &tx(4), sender(), coinbase()).unwrap());
+        assert!(!w2.holds(&mut low_sender, &tx(4), coinbase()).unwrap());
 
         // Pool overflow guard (U256::MAX + 100 overflows) fails holds.
-        let mut w3 = warmed();
-        w3.reads
-            .max_balance_increases
-            .insert(pool(), U256::from(100));
+        let mut r3 = base_reads();
+        r3.max_balance_increases.insert(pool(), U256::from(100));
+        let w3 = warmed_with_reads(r3);
         let mut high_pool = db();
         high_pool.get_account_mut(pool()).unwrap().info.balance = U256::MAX;
-        assert!(!w3.holds(&mut high_pool, &tx(4), sender(), coinbase()).unwrap());
+        assert!(!w3.holds(&mut high_pool, &tx(4), coinbase()).unwrap());
 
         // Exact balance observation overrides min_balances.
-        let mut w4 = warmed();
-        w4.reads.min_balances.insert(sender(), U256::from(20));
-        w4.reads.balances.insert(sender());
+        let mut r4 = base_reads();
+        r4.min_balances.insert(sender(), U256::from(20));
+        r4.balances.insert(sender());
+        let w4 = warmed_with_reads(r4);
         let mut high_sender = db();
         high_sender.get_account_mut(sender()).unwrap().info.balance = U256::from(250);
-        assert!(!w4.holds(&mut high_sender, &tx(4), sender(), coinbase()).unwrap());
+        assert!(!w4.holds(&mut high_sender, &tx(4), coinbase()).unwrap());
     }
 
     #[cfg(feature = "rayon")]
@@ -7765,12 +8538,8 @@ mod reuse_tests {
         // Replay when earlier txs already increased coinbase balance from 100 to 500.
         let mut exec_db = db();
         exec_db.get_account_mut(coinbase()).unwrap().info.balance = U256::from(500);
-        assert!(
-            captured
-                .holds(&mut exec_db, &tx(4), sender(), coinbase())
-                .unwrap()
-        );
-        captured.apply(&mut exec_db, coinbase()).unwrap();
+        assert!(captured.holds(&mut exec_db, &tx(4), coinbase()).unwrap());
+        captured.apply(&mut exec_db, coinbase(), None).unwrap();
         assert_eq!(
             exec_db.current_accounts_state[&coinbase()].info.balance,
             U256::from(515)
@@ -7808,5 +8577,42 @@ mod reuse_tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         drop(guard1);
         assert!(!reader.join().unwrap());
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn overlay_db_and_stale_claim_are_versioned_and_torn_free() {
+        let slots = WarmedTxs::new(2);
+        slots.put(1, warmed());
+        let base: Arc<dyn Database> = Arc::new(Store);
+
+        // Commit 1 writes pool slot to 42; slot 1 (which read 5) becomes stale.
+        slots.overlay.publish(&[], &[((pool(), key()), U256::from(42))], &[]);
+        assert_eq!(slots.overlay.commit_id.load(Ordering::Acquire), 1);
+
+        // Commit 2 writes pool slot to 99; a snapshot pinned to cid=1 must still read 42!
+        slots.overlay.publish(&[], &[((pool(), key()), U256::from(99))], &[]);
+        let view1 = OverlayDb::new(base.clone(), slots.overlay.clone(), 1);
+        let view2 = OverlayDb::new(base, slots.overlay.clone(), 2);
+        assert_eq!(view1.get_storage_value(pool(), key()).unwrap(), U256::from(42));
+        assert_eq!(view2.get_storage_value(pool(), key()).unwrap(), U256::from(99));
+
+        // `try_claim_stale` claims slot 1 once at cid=2, marks it in_flight, and returns None
+        // if another worker tries concurrently.
+        let guard = slots
+            .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS)
+            .expect("stale slot should be claimed");
+        assert!(
+            slots
+                .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS)
+                .is_none()
+        );
+        guard.finish(Some(warmed()));
+        // Already checked at cid=2 so should not re-claim until cid advances to 3.
+        assert!(
+            slots
+                .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS)
+                .is_none()
+        );
     }
 }

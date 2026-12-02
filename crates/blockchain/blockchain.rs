@@ -900,8 +900,26 @@ impl Blockchain {
         validate_block_pre_execution(block, parent_header, &chain_config, ELASTICITY_MULTIPLIER)?;
         self.validate_l1_transaction_types(block)?;
         match body_check {
-            BodyCheck::Verify => validate_block_body(&block.header, &block.body, &NativeCrypto)
-                .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?,
+            BodyCheck::Verify => {
+                // Overlap parallel sender recovery with tx/withdrawal root verification on the
+                // non-BAL sequential path so `warm_block` starts executing tx[0..N] immediately
+                // with all `OnceLock` senders already cached instead of stalling ~1 ms on ecrecover.
+                #[cfg(feature = "rayon")]
+                let body_res = if bal.is_none() && !collect_witness {
+                    let (res, _) = rayon::join(
+                        || validate_block_body(&block.header, &block.body, &NativeCrypto),
+                        || {
+                            let _ = block.body.get_transactions_with_sender(&NativeCrypto);
+                        },
+                    );
+                    res
+                } else {
+                    validate_block_body(&block.header, &block.body, &NativeCrypto)
+                };
+                #[cfg(not(feature = "rayon"))]
+                let body_res = validate_block_body(&block.header, &block.body, &NativeCrypto);
+                body_res.map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?;
+            }
             // The header's body commitments were computed from this body, so they
             // match by construction. Debug builds still compare them, so a caller
             // that marks a block assembled any other way fails loudly in tests.
@@ -1151,6 +1169,7 @@ impl Blockchain {
                                             None,
                                             None,
                                             false,
+                                            None,
                                         ) {
                                             debug!("Block warming failed (non-fatal): {e}");
                                         }
@@ -1185,6 +1204,7 @@ impl Blockchain {
                                         Some(&warm_trie_paths),
                                         warmed,
                                         discovery,
+                                        Some(warming_done_ref),
                                     ) {
                                         debug!("Block warming failed (non-fatal): {e}");
                                     }
