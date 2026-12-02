@@ -12,9 +12,9 @@ use crate::error::MempoolError;
 use ethrex_common::{
     Address, H160, H256, U256,
     types::{
-        BYTES_PER_CELL, BlobTuple, BlobsBundle, BlockHeader, CELLS_PER_EXT_BLOB, ChainConfig,
-        FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, Fork, MempoolTransaction, Transaction, TxType,
-        kzg_commitment_to_versioned_hash,
+        BYTES_PER_CELL, Blob, BlobTuple, BlobsBundle, BlockHeader, CELLS_PER_EXT_BLOB, ChainConfig,
+        Commitment, FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, Fork, MempoolTransaction, Proof,
+        Transaction, TxType, kzg_commitment_to_versioned_hash,
     },
     utils::keccak,
 };
@@ -1741,26 +1741,48 @@ impl Mempool {
         Ok(blobs_bundle_pool.values().cloned().collect())
     }
 
+    /// Invokes `f` with borrowed blob tuples for `versioned_hashes` under a single read lock,
+    /// avoiding copying 128 KiB blobs and proof vectors when callers serialize directly.
+    pub fn with_blobs_data_by_versioned_hashes<T, F>(
+        &self,
+        versioned_hashes: &[H256],
+        f: F,
+    ) -> Result<T, MempoolError>
+    where
+        F: FnOnce(&[Option<(&Blob, &Commitment, &[Proof])>]) -> T,
+    {
+        let mempool = self.read()?;
+        let blobs_bundle_pool = &mempool.blobs_bundle_pool;
+        let blobs_bundle_by_versioned_hash = &mempool.blobs_bundle_by_versioned_hash;
+        let mut refs = Vec::with_capacity(versioned_hashes.len());
+        for vh in versioned_hashes {
+            let entry = blobs_bundle_by_versioned_hash
+                .get(vh)
+                .and_then(|h| h.iter().next())
+                .and_then(|(found_hash, inner_pos)| {
+                    blobs_bundle_pool
+                        .get(found_hash)
+                        .and_then(|b| b.get_blob_tuple_ref_by_index(*inner_pos))
+                });
+            refs.push(entry);
+        }
+        Ok(f(&refs))
+    }
+
     /// Returns blobs data (blob, commitment, proof) associated with the versioned hashes
     pub fn get_blobs_data_by_versioned_hashes(
         &self,
         versioned_hashes: &[H256],
     ) -> Result<Vec<Option<BlobTuple>>, MempoolError> {
-        let mempool = self.read()?;
-        let blobs_bundle_pool = &mempool.blobs_bundle_pool;
-        let blobs_bundle_by_versioned_hash = &mempool.blobs_bundle_by_versioned_hash;
-        let mut res = vec![None; versioned_hashes.len()];
-        for (idx, vh) in versioned_hashes.iter().enumerate() {
-            if let Some((found_hash, inner_pos)) = blobs_bundle_by_versioned_hash
-                .get(vh)
-                .and_then(|h| h.iter().next())
-            {
-                res[idx] = blobs_bundle_pool
-                    .get(found_hash)
-                    .and_then(|b| b.get_blob_tuple_by_index(*inner_pos))
-            }
-        }
-        Ok(res)
+        self.with_blobs_data_by_versioned_hashes(versioned_hashes, |refs| {
+            refs.iter()
+                .map(|entry| {
+                    entry.map(|(blob, commitment, proofs)| {
+                        (Box::new(*blob), *commitment, proofs.to_vec())
+                    })
+                })
+                .collect()
+        })
     }
 
     /// Return a cell for a specific `(tx_hash, blob_idx, column)` triple, or `None`
