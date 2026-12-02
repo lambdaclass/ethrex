@@ -1078,6 +1078,33 @@ pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Counts outstanding warming reads; the last one to finish (or unwind) wakes the waiter.
+/// Uses an atomic counter so non-final completions never contend on the mutex.
+#[cfg(feature = "rayon")]
+struct WarmIoLatch {
+    remaining: std::sync::atomic::AtomicUsize,
+    lock: std::sync::Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+#[cfg(feature = "rayon")]
+struct WarmIoLatchGuard(Arc<WarmIoLatch>);
+
+#[cfg(feature = "rayon")]
+impl Drop for WarmIoLatchGuard {
+    fn drop(&mut self) {
+        if self
+            .0
+            .remaining
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            let _guard = self.0.lock.lock();
+            self.0.done.notify_all();
+        }
+    }
+}
+
 /// Called with the storage slots and accounts a warming unit wrote, as it finishes.
 #[cfg(feature = "rayon")]
 pub type WarmWritesSink<'a> = &'a (dyn Fn(Vec<(Address, H256)>, Vec<Address>) + Sync);
@@ -1146,9 +1173,10 @@ fn store_reads_are_cold() -> bool {
 /// Reads every missed key through `store`, which keeps what it reads, using batched sorted
 /// `multi_get` (`io_uring` `async_io` when enabled) for accounts, bytecodes, and storage slots.
 /// Accounts+codes and storage slots target separate RocksDB CFs, so when both are non-empty
-/// they run concurrently via `rayon::join` (avoiding blocking Rayon workers on a separate queue
-/// if storage trie fallback needs the Rayon pool). Errors are dropped: a key that fails here is
-/// read again by whoever needs it.
+/// storage runs on the dedicated warming I/O pool while accounts+codes run inline (leaving
+/// Rayon threads free for execution/merkle work; the storage batch paths use `std::thread::scope`
+/// rather than the global Rayon pool so no wait cycle is possible). Errors are dropped: a key
+/// that fails here is read again by whoever needs it.
 #[cfg(feature = "rayon")]
 fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
     let accounts: Vec<Address> = misses.accounts.into_iter().collect();
@@ -1166,15 +1194,21 @@ fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
         if count == 0 {
             return;
         }
-        // A cold batch amortizes NVMe latency across keys (>= ~15 us/key even under concurrent
-        // io_uring), whereas a warm RAM/page-cache batch of N keys takes ~1-4 us/key even when
-        // total elapsed exceeds DISK_READ_NANOS.
-        const BATCH_DISK_PER_KEY_NANOS: u128 = 15_000;
-        let elapsed_ns = elapsed.as_nanos();
-        let per_key_ns = elapsed_ns / (count as u128);
-        let hit_disk = elapsed_ns > DISK_READ_NANOS && per_key_ns >= BATCH_DISK_PER_KEY_NANOS;
-        let sample: u64 = if hit_disk { 1_000_000 } else { 0 };
-        let steps = count.min(8);
+        // A warm RAM/page-cache batch takes ~1-2 us/key (< 200 us for small batches), while a
+        // cold NVMe batch under io_uring takes >= 1 NVMe RTT (> 50 us for 1 key, > 200 us for
+        // 4+ keys, and ~4-12 us/key for large batches). Scaling the threshold with
+        // max(DISK_READ_NANOS * count.min(4), count * 3_000) keeps cold io_uring batches of any
+        // size classified as disk reads while classifying warm RAM batches of any size as hits.
+        // Weight the EWMA by count (capped at 64) so warm blocks disable discovery immediately.
+        let threshold_nanos = DISK_READ_NANOS
+            .saturating_mul((count.min(4)) as u128)
+            .max((count as u128).saturating_mul(3_000));
+        let sample: u64 = if elapsed.as_nanos() > threshold_nanos {
+            1_000_000
+        } else {
+            0
+        };
+        let steps = count.min(64);
         let _ =
             DISK_READ_SHARE_PPM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |mut share| {
                 for _ in 0..steps {
@@ -1217,10 +1251,36 @@ fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
     };
 
     if has_acct_or_code && has_slots {
-        rayon::join(
-            || fetch_accounts_and_codes(store, accounts, codes, code_lengths),
-            || fetch_slots(store, slots),
-        );
+        if let Some(queue) = warm_io_queue() {
+            let latch = Arc::new(WarmIoLatch {
+                remaining: std::sync::atomic::AtomicUsize::new(1),
+                lock: std::sync::Mutex::new(()),
+                done: std::sync::Condvar::new(),
+            });
+            let store_slots = store.clone();
+            let guard = WarmIoLatchGuard(latch.clone());
+            let job: WarmIoJob = Box::new(move || {
+                let _guard = guard;
+                fetch_slots(&store_slots, slots);
+            });
+            if let Err(std::sync::mpsc::SendError(job)) = queue.send(job) {
+                job();
+            }
+            fetch_accounts_and_codes(store, accounts, codes, code_lengths);
+            if latch.remaining.load(std::sync::atomic::Ordering::Acquire) > 0
+                && let Ok(mut guard) = latch.lock.lock()
+            {
+                while latch.remaining.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    match latch.done.wait(guard) {
+                        Ok(next) => guard = next,
+                        Err(_) => return,
+                    }
+                }
+            }
+            return;
+        }
+        fetch_accounts_and_codes(store, accounts, codes, code_lengths);
+        fetch_slots(store, slots);
     } else if has_acct_or_code {
         fetch_accounts_and_codes(store, accounts, codes, code_lengths);
     } else {
@@ -4559,20 +4619,9 @@ impl LEVM {
                 return Ok(());
             }
             let addresses: Vec<Address> = chunk.iter().map(|ac| ac.address).collect();
-            store
-                .prefetch_accounts(&addresses)
-                .map_err(|e| EvmError::Custom(format!("prefetch_accounts: {e}")))?;
-            let mut code_hashes = Vec::new();
-            for address in addresses {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if let Ok(state) = store.get_account_state(address)
-                    && state.code_hash != *EMPTY_KECCAK_HASH
-                {
-                    code_hashes.push(state.code_hash);
-                }
-            }
+            let code_hashes = store
+                .prefetch_accounts_batched(&addresses)
+                .map_err(|e| EvmError::Custom(format!("prefetch_accounts_batched: {e}")))?;
             if !cancelled.load(Ordering::Relaxed) && !code_hashes.is_empty() {
                 let _ = store.prefetch_codes(&code_hashes);
             }
