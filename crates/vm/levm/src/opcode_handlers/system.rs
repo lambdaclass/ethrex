@@ -1432,10 +1432,6 @@ impl<'a> VM<'a> {
             ..
         } = executed_call_frame;
 
-        #[cfg(not(target_arch = "riscv64"))]
-        old_callframe_memory.clean_from_base();
-
-        #[cfg(target_arch = "riscv64")]
         old_callframe_memory.truncate_to_base();
 
         let parent_call_frame = &mut self.current_call_frame;
@@ -1468,7 +1464,7 @@ impl<'a> VM<'a> {
         match &ctx_result.result {
             TxResult::Success => {
                 self.current_call_frame.stack.push(SUCCESS)?;
-                self.merge_call_frame_backup_with_parent(&call_frame_backup)?;
+                self.merge_call_frame_backup_with_parent(call_frame_backup)?;
                 // EIP-8037: on success, child's state_gas_used is already
                 // accumulated into the VM-level field (signed sum handles refunds).
                 // No pending flush needed — credits were applied inline.
@@ -1524,10 +1520,6 @@ impl<'a> VM<'a> {
             ..
         } = executed_call_frame;
 
-        #[cfg(not(target_arch = "riscv64"))]
-        old_callframe_memory.clean_from_base();
-
-        #[cfg(target_arch = "riscv64")]
         old_callframe_memory.truncate_to_base();
 
         // Return unused gas
@@ -1544,7 +1536,7 @@ impl<'a> VM<'a> {
         match ctx_result.result.clone() {
             TxResult::Success => {
                 self.current_call_frame.stack.push(address_to_word(to))?;
-                self.merge_call_frame_backup_with_parent(&call_frame_backup)?;
+                self.merge_call_frame_backup_with_parent(call_frame_backup)?;
                 // EIP-8037: on success, child's state_gas_used is already
                 // accumulated into the VM-level field (signed sum handles refunds).
                 // No pending flush needed — credits were applied inline.

@@ -14,8 +14,8 @@ use crate::{
         cost_per_state_byte as compute_cost_per_state_byte,
     },
     hooks::{
-        backup_hook::BackupHook,
-        hook::{Hook, get_hooks},
+        default_hook::DefaultHook,
+        hook::{Hook, VmHooks},
     },
     memory::{CallData, Memory},
     opcode_tracer::LevmOpcodeTracer,
@@ -39,7 +39,7 @@ use ethrex_common::{
 use ethrex_crypto::Crypto;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     mem,
     rc::Rc,
@@ -48,12 +48,20 @@ use std::{
 /// Storage mapping from slot key to value.
 pub type Storage = FxHashMap<U256, H256>;
 
+/// Per-slot warm flag + transaction-start original value, co-located in a single flat map so
+/// `SLOAD` takes 1 probe and `SSTORE` reads/sets warmth + captures original in 1 probe instead of 4.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SlotAccess {
+    pub warm: bool,
+    pub original: Option<U256>,
+}
+
 /// Addresses accessed by a transaction (EIP-2929). Seeded: contracts choose which
 /// addresses they touch.
 pub type AccessedAddresses = SeededHashSet<Address>;
-/// Storage slots accessed by a transaction, per address (EIP-2929). Seeded: contracts
-/// choose the slot keys.
-pub type AccessedStorageSlots = SeededHashMap<Address, SeededHashSet<H256>>;
+/// Storage slots accessed by a transaction (EIP-2929) co-located with their tx-start original
+/// value for SSTORE gas accounting. Seeded: contracts choose the slot keys.
+pub type AccessedStorageSlots = SeededHashMap<(Address, H256), SlotAccess>;
 
 /// Specifies whether the VM operates in L1 or L2 mode.
 #[derive(Debug, Clone, Copy, Default)]
@@ -84,13 +92,34 @@ pub enum VMType {
 ///
 /// Most fields are private by design. The backup mechanism only works correctly
 /// if data modifications are append-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubstateJournalEntry {
+    Selfdestruct(Address),
+    AccessedAddress(Address),
+    AccessedSlot(Address, H256),
+    CreatedAccount(Address),
+    TransientStorage {
+        key: (Address, U256),
+        prev: Option<U256>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubstateCheckpoint {
+    journal_len: usize,
+    logs_len: usize,
+    refunded_gas: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Substate {
-    /// Parent checkpoint for reverting on failure.
-    parent: Option<Box<Self>>,
+    /// Undo journal for reverting nested call-frame substate mutations on failure.
+    /// Committing a sub-call is O(1) (just pops a checkpoint); lookups are O(1) flat map hits.
+    journal: Vec<SubstateJournalEntry>,
+    /// Stack of active checkpoints pushed by `push_backup`.
+    checkpoints: Vec<SubstateCheckpoint>,
     /// Fork of the enclosing transaction. Lets the warmth helpers treat precompile addresses as
-    /// always-warm without occupying a hashset slot (EIP-2929). Constant for a tx, so it is
-    /// carried forward across `push_backup` checkpoints.
+    /// always-warm without occupying a hashset slot (EIP-2929). Constant for a tx.
     fork: Fork,
     /// Accounts marked for self-destruction (deleted at end of transaction).
     selfdestruct_set: FxHashSet<Address>,
@@ -99,6 +128,9 @@ pub struct Substate {
     accessed_addresses: AccessedAddresses,
     /// Storage slots accessed per address (for EIP-2929 warm/cold gas costs).
     accessed_storage_slots: AccessedStorageSlots,
+    /// Addresses supplied in the transaction's initial EIP-2930 access list (preserved in
+    /// `make_access_list` even when they have no accessed storage keys).
+    initial_access_list_addresses: Vec<Address>,
     /// Accounts created during this transaction.
     created_accounts: FxHashSet<Address>,
     /// Accumulated gas refund (e.g., from storage clears).
@@ -115,12 +147,23 @@ impl Substate {
         accessed_addresses: AccessedAddresses,
         accessed_storage_slots: AccessedStorageSlots,
     ) -> Self {
+        Self::from_accesses_with_list(fork, accessed_addresses, accessed_storage_slots, Vec::new())
+    }
+
+    fn from_accesses_with_list(
+        fork: Fork,
+        accessed_addresses: AccessedAddresses,
+        accessed_storage_slots: AccessedStorageSlots,
+        initial_access_list_addresses: Vec<Address>,
+    ) -> Self {
         Self {
-            parent: None,
+            journal: Vec::new(),
+            checkpoints: Vec::new(),
             fork,
             selfdestruct_set: FxHashSet::default(),
             accessed_addresses,
             accessed_storage_slots,
+            initial_access_list_addresses,
             created_accounts: FxHashSet::default(),
             refunded_gas: 0,
             transient_storage: TransientStorage::default(),
@@ -130,15 +173,8 @@ impl Substate {
 
     /// Whether `address` is a precompile that the EVM treats as warm from the start of the tx
     /// (EIP-2929), exactly matching the addresses `Substate::initialize` used to pre-seed.
-    ///
-    /// Replicates the pre-seed *precisely* — the contiguous range `0x01..=max_for_fork` plus the
-    /// post-Osaka P256VERIFY address `0x100` — and is intentionally `vm_type`-independent, since
-    /// the old pre-seed was too. (Using `precompiles::is_precompile`, which gates `0x100` on L2
-    /// for any fork, would change L2 pre-Osaka warmth — a consensus difference, not an opt.)
     #[inline]
     fn is_warm_precompile(&self, address: &Address) -> bool {
-        // Fast reject: every pre-seeded precompile has 18 leading zero bytes (max is `0x01_00`),
-        // so real contract/EOA addresses bail out here, off the hot warmth path.
         if address.0[..18] != [0u8; 18] {
             return false;
         }
@@ -153,34 +189,22 @@ impl Substate {
 
     /// Push a checkpoint that can be either reverted or committed. All data up to this point is
     /// still accessible.
+    #[inline]
     pub fn push_backup(&mut self) {
-        let parent = mem::take(self);
-        self.refunded_gas = parent.refunded_gas;
-        // Carry the fork forward so child checkpoints keep the same precompile-warmth view.
-        self.fork = parent.fork;
-        self.parent = Some(Box::new(parent));
+        self.checkpoints.push(SubstateCheckpoint {
+            journal_len: self.journal.len(),
+            logs_len: self.logs.len(),
+            refunded_gas: self.refunded_gas,
+        });
     }
 
     /// Pop and merge with the last backup.
     ///
     /// Does nothing if the substate has no backup.
+    #[inline]
     pub fn commit_backup(&mut self) {
-        if let Some(parent) = self.parent.as_mut() {
-            let mut delta = mem::take(parent);
-            mem::swap(self, &mut delta);
-
-            self.selfdestruct_set.extend(delta.selfdestruct_set);
-            self.accessed_addresses.extend(delta.accessed_addresses);
-            for (address, slot_set) in delta.accessed_storage_slots {
-                self.accessed_storage_slots
-                    .entry(address)
-                    .or_default()
-                    .extend(slot_set);
-            }
-            self.created_accounts.extend(delta.created_accounts);
-            self.refunded_gas = delta.refunded_gas;
-            self.transient_storage.extend(delta.transient_storage);
-            self.logs.extend(delta.logs);
+        if self.checkpoints.pop().is_some() && self.checkpoints.is_empty() {
+            self.journal.clear();
         }
     }
 
@@ -188,86 +212,74 @@ impl Substate {
     ///
     /// Does nothing if the substate has no backup.
     pub fn revert_backup(&mut self) {
-        if let Some(parent) = self.parent.as_mut() {
-            *self = mem::take(parent);
+        if let Some(cp) = self.checkpoints.pop() {
+            self.refunded_gas = cp.refunded_gas;
+            self.logs.truncate(cp.logs_len);
+            while self.journal.len() > cp.journal_len {
+                if let Some(entry) = self.journal.pop() {
+                    match entry {
+                        SubstateJournalEntry::Selfdestruct(addr) => {
+                            self.selfdestruct_set.remove(&addr);
+                        }
+                        SubstateJournalEntry::AccessedAddress(addr) => {
+                            self.accessed_addresses.remove(&addr);
+                        }
+                        SubstateJournalEntry::AccessedSlot(addr, key) => {
+                            if let Some(slot) = self.accessed_storage_slots.get_mut(&(addr, key)) {
+                                slot.warm = false;
+                            }
+                        }
+                        SubstateJournalEntry::CreatedAccount(addr) => {
+                            self.created_accounts.remove(&addr);
+                        }
+                        SubstateJournalEntry::TransientStorage { key, prev } => match prev {
+                            Some(val) => {
+                                self.transient_storage.insert(key, val);
+                            }
+                            None => {
+                                self.transient_storage.remove(&key);
+                            }
+                        },
+                    }
+                }
+            }
         }
     }
 
     /// Return an iterator over all selfdestruct addresses.
+    #[inline]
     pub fn iter_selfdestruct(&self) -> impl Iterator<Item = &Address> {
-        struct Iter<'a> {
-            parent: Option<&'a Substate>,
-            iter: std::collections::hash_set::Iter<'a, Address>,
-        }
-
-        impl<'a> Iterator for Iter<'a> {
-            type Item = &'a Address;
-
-            fn next(&mut self) -> Option<Self::Item> {
-                let next_item = self.iter.next();
-                if next_item.is_none()
-                    && let Some(parent) = self.parent
-                {
-                    self.parent = parent.parent.as_deref();
-                    self.iter = parent.selfdestruct_set.iter();
-
-                    return self.next();
-                }
-
-                next_item
-            }
-        }
-
-        Iter {
-            parent: self.parent.as_deref(),
-            iter: self.selfdestruct_set.iter(),
-        }
+        self.selfdestruct_set.iter()
     }
 
     /// Mark an address as selfdestructed and return whether is was already marked.
+    #[inline]
     pub fn add_selfdestruct(&mut self, address: Address) -> bool {
-        if self.selfdestruct_set.contains(&address) {
-            return true;
+        let inserted = self.selfdestruct_set.insert(address);
+        if inserted && !self.checkpoints.is_empty() {
+            self.journal
+                .push(SubstateJournalEntry::Selfdestruct(address));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_selfdestruct(&address))
-            .unwrap_or_default();
-
-        is_present || !self.selfdestruct_set.insert(address)
+        !inserted
     }
 
     /// Return whether an address is already marked as selfdestructed.
+    #[inline]
     pub fn is_selfdestruct(&self, address: &Address) -> bool {
         self.selfdestruct_set.contains(address)
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_selfdestruct(address))
-                .unwrap_or_default()
     }
 
-    /// Build an access list from all accessed storage slots.
+    /// Build an access list from all accessed storage slots and initial access-list addresses.
     pub fn make_access_list(&self) -> Vec<AccessListEntry> {
         let mut entries = BTreeMap::<Address, BTreeSet<H256>>::new();
-
-        let mut current = self;
-        loop {
-            for (address, slot_set) in &current.accessed_storage_slots {
-                entries
-                    .entry(*address)
-                    .or_default()
-                    .extend(slot_set.iter().copied());
-            }
-
-            current = match current.parent.as_deref() {
-                Some(x) => x,
-                None => break,
-            };
+        for &address in &self.initial_access_list_addresses {
+            entries.entry(address).or_default();
         }
-
+        for (&(address, key), slot) in &self.accessed_storage_slots {
+            if slot.warm {
+                entries.entry(address).or_default().insert(key);
+            }
+        }
         entries
             .into_iter()
             .map(|(address, storage_keys)| AccessListEntry {
@@ -277,44 +289,56 @@ impl Substate {
             .collect()
     }
 
-    /// Mark an address as accessed and return whether the slot was cold.
+    /// Mark a storage slot as accessed and return whether the slot was cold.
+    #[inline]
     pub fn add_accessed_slot(&mut self, address: Address, key: H256) -> bool {
-        if self
+        let entry = self
             .accessed_storage_slots
-            .get(&address)
-            .is_some_and(|set| set.contains(&key))
-        {
-            return false;
+            .entry((address, key))
+            .or_default();
+        let was_cold = !entry.warm;
+        if was_cold {
+            entry.warm = true;
+            if !self.checkpoints.is_empty() {
+                self.journal
+                    .push(SubstateJournalEntry::AccessedSlot(address, key));
+            }
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_slot_accessed(&address, &key))
-            .unwrap_or_default();
-
-        // Note: Do not simplify this expression, it uses `||` to avoid executing the right hand
-        //   expression if not necessary.
-        #[expect(clippy::nonminimal_bool, reason = "order of evaluation matters")]
-        !(is_present
-            || !self
-                .accessed_storage_slots
-                .entry(address)
-                .or_default()
-                .insert(key))
+        was_cold
     }
 
-    /// Return whether an address has already been accessed.
+    /// Single-lookup SSTORE helper: marks `(address, key)` warm (recording undo if inside a
+    /// sub-call) and returns `(original_value, was_cold)`, capturing `current_value` as the
+    /// transaction-start original if not yet recorded.
+    #[inline]
+    pub fn access_slot_for_sstore(
+        &mut self,
+        address: Address,
+        key: H256,
+        current_value: U256,
+    ) -> (U256, bool) {
+        let entry = self
+            .accessed_storage_slots
+            .entry((address, key))
+            .or_default();
+        let was_cold = !entry.warm;
+        if was_cold {
+            entry.warm = true;
+            if !self.checkpoints.is_empty() {
+                self.journal
+                    .push(SubstateJournalEntry::AccessedSlot(address, key));
+            }
+        }
+        let original = *entry.original.get_or_insert(current_value);
+        (original, was_cold)
+    }
+
+    /// Return whether a storage slot has already been accessed.
+    #[inline]
     pub fn is_slot_accessed(&self, address: &Address, key: &H256) -> bool {
         self.accessed_storage_slots
-            .get(address)
-            .map(|slot_set| slot_set.contains(key))
-            .unwrap_or_default()
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_slot_accessed(address, key))
-                .unwrap_or_default()
+            .get(&(*address, *key))
+            .is_some_and(|slot| slot.warm)
     }
 
     /// Returns all accessed storage slots for a given address.
@@ -322,137 +346,117 @@ impl Substate {
     /// "SELFDESTRUCT: Include modified/read storage keys as storage_read"
     pub fn get_accessed_storage_slots(&self, address: &Address) -> BTreeSet<H256> {
         let mut slots = BTreeSet::new();
-
-        // Collect from current substate
-        if let Some(slot_set) = self.accessed_storage_slots.get(address) {
-            slots.extend(slot_set.iter().copied());
+        for (&(addr, key), slot) in &self.accessed_storage_slots {
+            if addr == *address && slot.warm {
+                slots.insert(key);
+            }
         }
-
-        // Collect from parent substates recursively
-        if let Some(parent) = self.parent.as_ref() {
-            slots.extend(parent.get_accessed_storage_slots(address));
-        }
-
         slots
     }
 
     /// Mark an address as accessed and return whether the address was cold.
+    #[inline]
     pub fn add_accessed_address(&mut self, address: Address) -> bool {
-        // Precompiles are warm from tx start (EIP-2929) without occupying a hashset slot. Returns
-        // `false` (not cold) so cold-access gas is never charged — identical to the old pre-seed.
         if self.is_warm_precompile(&address) {
             return false;
         }
-
-        if self.accessed_addresses.contains(&address) {
-            return false;
+        let inserted = self.accessed_addresses.insert(address);
+        if inserted && !self.checkpoints.is_empty() {
+            self.journal
+                .push(SubstateJournalEntry::AccessedAddress(address));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_address_accessed(&address))
-            .unwrap_or_default();
-
-        // Note: Do not simplify this expression, it uses `||` to avoid executing the right hand
-        //   expression if not necessary.
-        #[expect(clippy::nonminimal_bool, reason = "order of evaluation matters")]
-        !(is_present || !self.accessed_addresses.insert(address))
+        inserted
     }
 
     /// Return whether an address has already been accessed.
+    #[inline]
     pub fn is_address_accessed(&self, address: &Address) -> bool {
-        // Precompiles are always warm; the chain shares one `fork`, so this is consistent across
-        // sub-frame substates.
-        self.is_warm_precompile(address)
-            || self.accessed_addresses.contains(address)
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_address_accessed(address))
-                .unwrap_or_default()
+        self.is_warm_precompile(address) || self.accessed_addresses.contains(address)
     }
 
     /// Mark an address as a new account and return whether is was already marked.
+    #[inline]
     pub fn add_created_account(&mut self, address: Address) -> bool {
-        if self.created_accounts.contains(&address) {
-            return true;
+        let inserted = self.created_accounts.insert(address);
+        if inserted && !self.checkpoints.is_empty() {
+            self.journal
+                .push(SubstateJournalEntry::CreatedAccount(address));
         }
-
-        let is_present = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.is_account_created(&address))
-            .unwrap_or_default();
-
-        is_present || !self.created_accounts.insert(address)
+        !inserted
     }
 
     /// Return whether an address has already been marked as a new account.
+    #[inline]
     pub fn is_account_created(&self, address: &Address) -> bool {
         self.created_accounts.contains(address)
-            || self
-                .parent
-                .as_ref()
-                .map(|parent| parent.is_account_created(address))
-                .unwrap_or_default()
     }
 
     /// Return the data associated with a transient storage entry, or zero if not present.
+    #[inline]
     pub fn get_transient(&self, to: &Address, key: &U256) -> U256 {
         self.transient_storage
             .get(&(*to, *key))
             .copied()
-            .unwrap_or_else(|| {
-                self.parent
-                    .as_ref()
-                    .map(|parent| parent.get_transient(to, key))
-                    .unwrap_or_default()
-            })
+            .unwrap_or_default()
     }
 
-    /// Return the data associated with a transient storage entry, or zero if not present.
+    /// Set the data associated with a transient storage entry.
+    #[inline]
     pub fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
-        self.transient_storage.insert((*to, *key), value);
+        let prev = self.transient_storage.insert((*to, *key), value);
+        if !self.checkpoints.is_empty() {
+            self.journal.push(SubstateJournalEntry::TransientStorage {
+                key: (*to, *key),
+                prev,
+            });
+        }
     }
 
     /// Clear all transient storage (used between frames in frame transactions).
     pub fn clear_transient_storage(&mut self) {
-        self.transient_storage.clear();
+        if self.checkpoints.is_empty() {
+            self.transient_storage.clear();
+        } else {
+            for (key, val) in self.transient_storage.drain() {
+                self.journal.push(SubstateJournalEntry::TransientStorage {
+                    key,
+                    prev: Some(val),
+                });
+            }
+        }
     }
 
     /// Extract all logs in order.
+    #[inline]
     pub fn extract_logs(&self) -> Vec<Log> {
-        fn inner(substrate: &Substate, target: &mut Vec<Log>) {
-            if let Some(parent) = substrate.parent.as_deref() {
-                inner(parent, target);
-            }
-
-            target.extend_from_slice(&substrate.logs);
-        }
-
-        let mut logs = Vec::new();
-        inner(self, &mut logs);
-
-        logs
+        self.logs.clone()
     }
 
     /// Return a clone of the current sub-substate's logs only, excluding parent logs.
     /// Used by EIP-8141 frame execution to capture per-frame log deltas for
     /// `frame_receipts[i].logs`. Must be called after `push_backup()` and before
     /// `commit_backup()` to return only the logs emitted during the current scope.
+    #[inline]
     pub fn current_logs(&self) -> Vec<Log> {
-        self.logs.clone()
+        let start = self.checkpoints.last().map_or(0, |cp| cp.logs_len);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "checkpoint logs_len <= self.logs.len()"
+        )]
+        self.logs[start..].to_vec()
     }
 
     /// Number of logs in the current scope, without cloning them. Used to slice
     /// out a single frame's logs after `run_execution` has already committed the
     /// frame's backup up into this scope.
+    #[inline]
     pub fn logs_len(&self) -> usize {
-        self.logs.len()
+        let start = self.checkpoints.last().map_or(0, |cp| cp.logs_len);
+        self.logs.len().saturating_sub(start)
     }
 
     /// Push a log record.
+    #[inline]
     pub fn add_log(&mut self, log: Log) {
         self.logs.push(log);
     }
@@ -570,8 +574,8 @@ impl FrameTxContext {
 pub struct PrepareRegionBackupMarker {
     /// Addresses already backed up in `original_accounts_info` before the region.
     accounts: SeededHashSet<Address>,
-    /// Addresses already backed up in `original_account_storage_slots` before the region.
-    storage: SeededHashSet<Address>,
+    /// Slots already backed up in `original_account_storage_slots` before the region.
+    storage: SeededHashSet<(Address, H256)>,
     /// Length of `inserted_code_hashes` before the region.
     code_hashes_len: usize,
     /// Region-entry state of every account already backed up before the region
@@ -617,12 +621,11 @@ pub struct VM<'a> {
     /// The transaction being executed. Borrowed for the VM's lifetime (the caller owns it for at
     /// least that long), avoiding a per-tx deep clone of the access/authorization lists.
     pub tx: &'a Transaction,
-    /// Execution hooks for tracing and debugging.
-    pub hooks: Vec<Rc<RefCell<dyn Hook>>>,
-    /// Original storage values before transaction (for SSTORE gas calculation),
-    /// keyed first by account to avoid hashing the full tuple on each access.
-    /// Seeded: contracts choose the keys at both levels.
-    pub storage_original_values: SeededHashMap<Address, SeededHashMap<H256, U256>>,
+    /// Execution hooks for tracing and debugging (zero-alloc on L1).
+    pub hooks: VmHooks,
+    /// Cached EIP-7623 / EIP-7976 floor gas from `validate_min_gas_limit`, reused in
+    /// `finalize_execution` so calldata isn't re-scanned or cloned.
+    pub cached_min_gas_used: Option<u64>,
     /// Call tracer for execution tracing.
     pub tracer: LevmCallTracer,
     /// Opcode (EIP-3155) tracer.  Disabled by default; zero overhead when inactive.
@@ -929,6 +932,7 @@ impl<'a> VM<'a> {
             stateless_validator,
             Stack::default(),
             Memory::default(),
+            None,
         )
     }
 
@@ -956,6 +960,37 @@ impl<'a> VM<'a> {
         memory_pool: &mut Vec<Memory>,
         initcode_pool: &mut Vec<InitcodeBuffer>,
     ) -> Result<Self, VMError> {
+        Self::new_pooled_with_substate(
+            env,
+            db,
+            tx,
+            tracer,
+            vm_type,
+            crypto,
+            stateless_validator,
+            stack_pool,
+            memory_pool,
+            initcode_pool,
+            None,
+        )
+    }
+
+    /// Like [`VM::new_pooled`], additionally reusing a cleared [`Substate`] across transactions
+    /// in the same block to avoid per-tx HashMap/HashSet/Vec heap allocation churn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_pooled_with_substate(
+        env: Environment,
+        db: &'a mut GeneralizedDatabase,
+        tx: &'a Transaction,
+        tracer: LevmCallTracer,
+        vm_type: VMType,
+        crypto: &'a dyn Crypto,
+        stateless_validator: Option<&'a dyn crate::StatelessValidator>,
+        stack_pool: &mut Vec<Stack>,
+        memory_pool: &mut Vec<Memory>,
+        initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: Option<&mut Option<Substate>>,
+    ) -> Result<Self, VMError> {
         // Reuse a pooled stack for the root frame. `clear()` only resets the offset (no zeroing),
         // which is sound because the EVM never reads stack slots it didn't write — the same
         // invariant that already makes sub-frame pooling safe.
@@ -966,6 +1001,7 @@ impl<'a> VM<'a> {
         // the root buffer is pooled: sub-frame memories are `Rc` clones of it (`next_memory`).
         let mut root_memory = memory_pool.pop().unwrap_or_default();
         root_memory.reset_for_reuse();
+        let pooled_substate = substate_pool.and_then(Option::take);
         let mut vm = Self::new_with_root_stack(
             env,
             db,
@@ -976,6 +1012,7 @@ impl<'a> VM<'a> {
             stateless_validator,
             root_stack,
             root_memory,
+            pooled_substate,
         )?;
         // Adopt the caller's pooled stacks for sub-frames; returned via `reclaim_into`.
         mem::swap(&mut vm.stack_pool, stack_pool);
@@ -992,14 +1029,30 @@ impl<'a> VM<'a> {
     /// pooled initcode buffers to `initcode_pool`.
     /// Must run on both the success and error paths of [`VM::execute`].
     pub fn reclaim_into(
-        mut self,
+        self,
         stack_pool: &mut Vec<Stack>,
         memory_pool: &mut Vec<Memory>,
         initcode_pool: &mut Vec<InitcodeBuffer>,
     ) {
+        self.reclaim_into_with_substate(stack_pool, memory_pool, initcode_pool, None);
+    }
+
+    /// Like [`VM::reclaim_into`], also returning the VM's [`Substate`] to `substate_pool`
+    /// so the next transaction reuses its hash tables and journal buffers.
+    pub fn reclaim_into_with_substate(
+        mut self,
+        stack_pool: &mut Vec<Stack>,
+        memory_pool: &mut Vec<Memory>,
+        initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: Option<&mut Option<Substate>>,
+    ) {
         // Hand the internal sub-frame pool back to the caller first.
         mem::swap(&mut self.stack_pool, stack_pool);
         mem::swap(&mut self.initcode_pool, initcode_pool);
+        if let Some(pool) = substate_pool {
+            self.substate.clear_for_pool();
+            *pool = Some(self.substate);
+        }
         // Then reclaim the root frame's stack. Moving it out by value (VM/CallFrame have no Drop)
         // avoids leaving a fresh 32 KB `Stack::default()` placeholder behind — which a
         // `mem::take`/`mem::replace` against an empty pool would force, defeating the win on
@@ -1041,10 +1094,17 @@ impl<'a> VM<'a> {
         stateless_validator: Option<&'a dyn crate::StatelessValidator>,
         root_stack: Stack,
         root_memory: Memory,
+        pooled_substate: Option<Substate>,
     ) -> Result<Self, VMError> {
         db.tx_backup = None; // If BackupHook is enabled, it will contain backup at the end of tx execution.
 
-        let mut substate = Substate::initialize(&env, tx)?;
+        let mut substate = match pooled_substate {
+            Some(mut s) => {
+                s.reset_for_reuse(&env, tx);
+                s
+            }
+            None => Substate::initialize(&env, tx)?,
+        };
 
         let (callee, is_create) = Self::get_tx_callee(tx, db, &env, &mut substate)?;
 
@@ -1074,10 +1134,8 @@ impl<'a> VM<'a> {
         // `BackupHook`, or L2 dropping it), and `add_hook` keeps it in sync for the `BackupHook`
         // that `stateless_execute` installs after construction. L1 block execution installs no
         // `BackupHook` (see `l1_hooks`), so the backup is dead once the cache is restored.
-        let hooks = get_hooks(&vm_type);
-        let preserve_top_level_backup = hooks
-            .iter()
-            .any(|hook| hook.borrow().reads_top_level_backup());
+        let hooks = VmHooks::from_vm_type(&vm_type);
+        let preserve_top_level_backup = hooks.reads_top_level_backup();
 
         let mut vm = Self {
             call_frames: Vec::new(),
@@ -1085,7 +1143,7 @@ impl<'a> VM<'a> {
             db,
             tx,
             hooks,
-            storage_original_values: Default::default(),
+            cached_min_gas_used: None,
             tracer,
             opcode_tracer: LevmOpcodeTracer::disabled(),
             validation_observer: ValidationObserver::disabled(),
@@ -1134,19 +1192,21 @@ impl<'a> VM<'a> {
             stateless_validator,
         };
 
-        let call_type = if is_create {
-            CallType::CREATE
-        } else {
-            CallType::CALL
-        };
-        vm.tracer.enter(
-            call_type,
-            vm.env.origin,
-            callee,
-            vm.tx.value(),
-            vm.env.gas_limit,
-            &vm.tx.data().clone().into(),
-        )?;
+        if vm.tracer.active {
+            let call_type = if is_create {
+                CallType::CREATE
+            } else {
+                CallType::CALL
+            };
+            vm.tracer.enter(
+                call_type,
+                vm.env.origin,
+                callee,
+                vm.tx.value(),
+                vm.env.gas_limit,
+                &vm.tx.data().clone().into(),
+            )?;
+        }
 
         #[cfg(feature = "debug")]
         {
@@ -1157,11 +1217,9 @@ impl<'a> VM<'a> {
         Ok(vm)
     }
 
-    fn add_hook(&mut self, hook: impl Hook + 'static) {
-        // Keep `preserve_top_level_backup` in sync: a hook added after construction (e.g. the
-        // `BackupHook` in `stateless_execute`) may read the top-level backup in `finalize_execution`.
-        self.preserve_top_level_backup |= hook.reads_top_level_backup();
-        self.hooks.push(Rc::new(RefCell::new(hook)));
+    fn enable_backup_hook(&mut self) {
+        self.hooks.enable_backup();
+        self.preserve_top_level_backup = self.hooks.reads_top_level_backup();
     }
 
     /// EIP-8037: Charge state gas, drawing from reservoir first, spilling to gas_remaining if exhausted.
@@ -1412,7 +1470,7 @@ impl<'a> VM<'a> {
         let backup = &self.current_call_frame.call_frame_backup;
         let accounts: SeededHashSet<Address> =
             backup.original_accounts_info.keys().copied().collect();
-        let storage: SeededHashSet<Address> = backup
+        let storage: SeededHashSet<(Address, H256)> = backup
             .original_account_storage_slots
             .keys()
             .copied()
@@ -1473,19 +1531,19 @@ impl<'a> VM<'a> {
         }
 
         // Restore + drop every storage backup entry added during the region.
-        let region_storage: Vec<Address> = backup
+        let region_storage: Vec<(Address, H256)> = backup
             .original_account_storage_slots
             .keys()
-            .filter(|address| !marker.storage.contains(*address))
+            .filter(|slot| !marker.storage.contains(*slot))
             .copied()
             .collect();
-        for address in region_storage {
-            if let Some(slots) = backup.original_account_storage_slots.remove(&address)
+        for (address, key) in region_storage {
+            if let Some(value) = backup
+                .original_account_storage_slots
+                .remove(&(address, key))
                 && let Some(current_account) = self.db.current_accounts_state.get_mut(&address)
             {
-                for (key, value) in slots {
-                    current_account.storage.insert(key, value);
-                }
+                current_account.storage.insert(key, value);
             }
         }
 
@@ -1628,7 +1686,7 @@ impl<'a> VM<'a> {
         // EIP-8141 fork gating: reject frame transactions observed in a block or
         // submitted to any non-mempool entry point before Hegota activates.
         if self.env.config.fork < Fork::Hegota {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::FrameTxPreFork,
             ));
         }
@@ -1648,7 +1706,7 @@ impl<'a> VM<'a> {
 
         // Validate static constraints (frame count, reserved modes, atomic batch flags)
         if let Err(_e) = frame_tx.validate_static_constraints() {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
         }
@@ -1656,7 +1714,7 @@ impl<'a> VM<'a> {
         // Check nonce matches
         let sender_info = self.db.get_account(sender)?.info.clone();
         if sender_info.nonce != frame_tx.nonce {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::NonceMismatch {
                     expected: sender_info.nonce,
                     actual: frame_tx.nonce,
@@ -1666,7 +1724,7 @@ impl<'a> VM<'a> {
 
         // Check priority fee <= max fee
         if frame_tx.max_priority_fee_per_gas > frame_tx.max_fee_per_gas {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::PriorityGreaterThanMaxFeePerGas {
                     priority_fee: U256::from(frame_tx.max_priority_fee_per_gas),
                     max_fee_per_gas: U256::from(frame_tx.max_fee_per_gas),
@@ -1676,7 +1734,7 @@ impl<'a> VM<'a> {
 
         // Check max_fee >= base_fee
         if U256::from(frame_tx.max_fee_per_gas) < self.env.base_fee_per_gas {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InsufficientMaxFeePerGas,
             ));
         }
@@ -1691,7 +1749,7 @@ impl<'a> VM<'a> {
         if !frame_tx.blob_versioned_hashes.is_empty()
             && frame_tx.max_fee_per_blob_gas < self.env.base_blob_fee_per_gas
         {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InsufficientMaxFeePerBlobGas {
                     base_fee_per_blob_gas: self.env.base_blob_fee_per_gas,
                     tx_max_fee_per_blob_gas: frame_tx.max_fee_per_blob_gas,
@@ -1723,7 +1781,7 @@ impl<'a> VM<'a> {
             self.env.config.fork,
             self.crypto,
         ) {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
         }
@@ -1795,9 +1853,11 @@ impl<'a> VM<'a> {
             // not change it unilaterally — that would be a consensus divergence.
             if let Some(end_idx) = skip_until_batch_end {
                 if frame_idx <= end_idx {
-                    let ctx = self.frame_tx_context.as_mut().ok_or(VMError::Internal(
-                        InternalError::Custom("missing frame tx context".to_string()),
-                    ))?;
+                    let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
+                        VMError::from(InternalError::Custom(
+                            "missing frame tx context".to_string(),
+                        ))
+                    })?;
                     ctx.current_frame_index = frame_idx;
                     ctx.frame_results.push((
                         ethrex_common::types::FRAME_RECEIPT_STATUS_SKIPPED,
@@ -1856,12 +1916,11 @@ impl<'a> VM<'a> {
                     .unwrap_or((false, None));
             }
 
-            let ctx =
-                self.frame_tx_context
-                    .as_mut()
-                    .ok_or(VMError::Internal(InternalError::Custom(
-                        "missing frame tx context".to_string(),
-                    )))?;
+            let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
+                VMError::from(InternalError::Custom(
+                    "missing frame tx context".to_string(),
+                ))
+            })?;
             ctx.current_frame_index = frame_idx;
             ctx.approve_called_in_current_frame = false;
 
@@ -1873,9 +1932,11 @@ impl<'a> VM<'a> {
                 FrameMode::Verify => (entry_point, true),
                 FrameMode::Sender => {
                     // SENDER mode requires sender_approved
-                    let ctx = self.frame_tx_context.as_ref().ok_or(VMError::Internal(
-                        InternalError::Custom("missing frame tx context".to_string()),
-                    ))?;
+                    let ctx = self.frame_tx_context.as_ref().ok_or_else(|| {
+                        VMError::from(InternalError::Custom(
+                            "missing frame tx context".to_string(),
+                        ))
+                    })?;
                     if !ctx.sender_approved {
                         tx_invalid = true;
                         break;
@@ -2095,9 +2156,7 @@ impl<'a> VM<'a> {
                 // exit could not roll back this committed frame's state.
                 if result.0 {
                     if in_atomic_batch {
-                        self.merge_call_frame_backup_with_parent(
-                            &finished_frame.call_frame_backup,
-                        )?;
+                        self.merge_call_frame_backup_with_parent(finished_frame.call_frame_backup)?;
                     } else {
                         tx_level_backup.absorb(&finished_frame.call_frame_backup);
                     }
@@ -2129,16 +2188,15 @@ impl<'a> VM<'a> {
 
             total_gas_used = total_gas_used
                 .checked_add(frame_gas_used)
-                .ok_or(VMError::Internal(InternalError::Overflow))?;
+                .ok_or_else(|| VMError::from(InternalError::Overflow))?;
             all_logs.extend(frame_logs.clone());
 
             // Store frame result in context
-            let ctx =
-                self.frame_tx_context
-                    .as_mut()
-                    .ok_or(VMError::Internal(InternalError::Custom(
-                        "missing frame tx context".to_string(),
-                    )))?;
+            let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
+                VMError::from(InternalError::Custom(
+                    "missing frame tx context".to_string(),
+                ))
+            })?;
             let status_code = if frame_success {
                 ethrex_common::types::FRAME_RECEIPT_STATUS_SUCCESS
             } else {
@@ -2171,9 +2229,11 @@ impl<'a> VM<'a> {
                 // therefore stands as executed, and the failing frame keeps the gas
                 // the single-frame path already charged it (actual `gas_used` for a
                 // `REVERT`, the full `gas_limit` for an exceptional halt).
-                let ctx = self.frame_tx_context.as_mut().ok_or(VMError::Internal(
-                    InternalError::Custom("missing frame tx context".to_string()),
-                ))?;
+                let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
+                    VMError::from(InternalError::Custom(
+                        "missing frame tx context".to_string(),
+                    ))
+                })?;
                 for result in ctx
                     .frame_results
                     .get_mut(batch_start_idx..=frame_idx)
@@ -2233,12 +2293,11 @@ impl<'a> VM<'a> {
         // Post-execution, per EIP-8141: "verify that `payer` has been set
         // (i.e. `payer != None`). If `payer` is set, refund any unpaid gas to
         // the payer. If it is not, the whole transaction is invalid."
-        let ctx =
-            self.frame_tx_context
-                .as_ref()
-                .ok_or(VMError::Internal(InternalError::Custom(
-                    "missing frame tx context".to_string(),
-                )))?;
+        let ctx = self.frame_tx_context.as_ref().ok_or_else(|| {
+            VMError::from(InternalError::Custom(
+                "missing frame tx context".to_string(),
+            ))
+        })?;
         if ctx.payer_address.is_none() {
             tx_invalid = true;
         }
@@ -2252,18 +2311,17 @@ impl<'a> VM<'a> {
             // substate revert is needed.
             tx_level_backup.absorb(&self.current_call_frame.call_frame_backup);
             crate::utils::restore_cache_state(self.db, tx_level_backup)?;
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
         }
 
         // Take ownership of frame context
-        let ctx = self
-            .frame_tx_context
-            .take()
-            .ok_or(VMError::Internal(InternalError::Custom(
+        let ctx = self.frame_tx_context.take().ok_or_else(|| {
+            VMError::from(InternalError::Custom(
                 "missing frame tx context".to_string(),
-            )))?;
+            ))
+        })?;
         let payer = ctx.payer_address.unwrap_or(sender);
 
         // EIP-8141 gas finalization. EIP-3529 storage refunds accumulate into a
@@ -2295,7 +2353,7 @@ impl<'a> VM<'a> {
         // -frame-gas refund: max·T + B − e·U − B = e·(T − U).
         let effective_gas_price = self.env.gas_price;
         let charged = crate::opcode_handlers::frame_tx::compute_tx_max_cost(&ctx)
-            .map_err(|_| VMError::Internal(InternalError::Overflow))?;
+            .map_err(|_| VMError::from(InternalError::Overflow))?;
         let blob_burn = crate::utils::calculate_blob_gas_cost(
             &ctx.tx.blob_versioned_hashes,
             self.env.base_blob_fee_per_gas,
@@ -2303,14 +2361,14 @@ impl<'a> VM<'a> {
         let owed = effective_gas_price
             .checked_mul(U256::from(total_gas_used))
             .and_then(|gas_owed| gas_owed.checked_add(blob_burn))
-            .ok_or(VMError::Internal(InternalError::Overflow))?;
+            .ok_or_else(|| VMError::from(InternalError::Overflow))?;
         // charged >= owed always: effective <= max_fee (by construction of the
         // effective price), the blob terms are identical, and total_gas_used <=
         // max_gas (frames are bounded by their limits, and the floor is charged
         // on both sides).
         let refund_amount = charged
             .checked_sub(owed)
-            .ok_or(VMError::Internal(InternalError::Underflow))?;
+            .ok_or_else(|| VMError::from(InternalError::Underflow))?;
 
         self.increase_account_balance(payer, refund_amount)?;
 
@@ -2325,7 +2383,7 @@ impl<'a> VM<'a> {
         let priority_fee = effective_gas_price.saturating_sub(self.env.base_fee_per_gas);
         let coinbase_fee = priority_fee
             .checked_mul(U256::from(total_gas_used))
-            .ok_or(VMError::Internal(InternalError::Overflow))?;
+            .ok_or_else(|| VMError::from(InternalError::Overflow))?;
         if !self.env.is_system_call
             && let Some(recorder) = self.db.bal_recorder.as_mut()
         {
@@ -2462,7 +2520,7 @@ impl<'a> VM<'a> {
         use crate::validation_observer::ValidationObserver;
 
         if self.env.config.fork < Fork::Hegota {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::FrameTxPreFork,
             ));
         }
@@ -2470,7 +2528,7 @@ impl<'a> VM<'a> {
         let frame_tx = match &self.tx {
             Transaction::FrameTransaction(ft) => ft.clone(),
             _ => {
-                return Err(VMError::Internal(InternalError::Custom(
+                return Err(VMError::from(InternalError::Custom(
                     "run_frame_validation_prefix called on non-frame tx".to_string(),
                 )));
             }
@@ -2479,14 +2537,14 @@ impl<'a> VM<'a> {
         let sender = frame_tx.sender;
 
         if frame_tx.validate_static_constraints().is_err() {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
         }
 
         let sender_info = self.db.get_account(sender)?.info.clone();
         if sender_info.nonce != frame_tx.nonce {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::NonceMismatch {
                     expected: sender_info.nonce,
                     actual: frame_tx.nonce,
@@ -2495,7 +2553,7 @@ impl<'a> VM<'a> {
         }
 
         if frame_tx.max_priority_fee_per_gas > frame_tx.max_fee_per_gas {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::PriorityGreaterThanMaxFeePerGas {
                     priority_fee: U256::from(frame_tx.max_priority_fee_per_gas),
                     max_fee_per_gas: U256::from(frame_tx.max_fee_per_gas),
@@ -2504,7 +2562,7 @@ impl<'a> VM<'a> {
         }
 
         if U256::from(frame_tx.max_fee_per_gas) < self.env.base_fee_per_gas {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InsufficientMaxFeePerGas,
             ));
         }
@@ -2530,7 +2588,7 @@ impl<'a> VM<'a> {
             self.env.config.fork,
             self.crypto,
         ) {
-            return Err(VMError::TxValidation(
+            return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
         }
@@ -2570,7 +2628,7 @@ impl<'a> VM<'a> {
         let frame_tx = match &self.tx {
             Transaction::FrameTransaction(ft) => ft.clone(),
             _ => {
-                return Err(VMError::Internal(InternalError::Custom(
+                return Err(VMError::from(InternalError::Custom(
                     "simulate_validation_prefix called on non-frame tx".to_string(),
                 )));
             }
@@ -2600,12 +2658,11 @@ impl<'a> VM<'a> {
             // so a later frame's failure only reverts its own effects.
             self.current_call_frame.call_frame_backup.clear();
 
-            let ctx =
-                self.frame_tx_context
-                    .as_mut()
-                    .ok_or(VMError::Internal(InternalError::Custom(
-                        "missing frame tx context".to_string(),
-                    )))?;
+            let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
+                VMError::from(InternalError::Custom(
+                    "missing frame tx context".to_string(),
+                ))
+            })?;
             ctx.current_frame_index = frame_idx;
             ctx.approve_called_in_current_frame = false;
 
@@ -2622,7 +2679,7 @@ impl<'a> VM<'a> {
                 FrameMode::Verify => (entry_point, true),
                 FrameMode::Sender => {
                     // Structural rules exclude SENDER frames from the prefix.
-                    return Err(VMError::Internal(InternalError::Custom(
+                    return Err(VMError::from(InternalError::Custom(
                         "SENDER frame in validation prefix".to_string(),
                     )));
                 }
@@ -2729,7 +2786,7 @@ impl<'a> VM<'a> {
 
             total_gas_used = total_gas_used
                 .checked_add(frame_gas_used)
-                .ok_or(VMError::Internal(InternalError::Overflow))?;
+                .ok_or_else(|| VMError::from(InternalError::Overflow))?;
 
             if !frame_success {
                 any_revert = true;
@@ -2754,12 +2811,11 @@ impl<'a> VM<'a> {
             }
         }
 
-        let ctx =
-            self.frame_tx_context
-                .as_ref()
-                .ok_or(VMError::Internal(InternalError::Custom(
-                    "missing frame tx context".to_string(),
-                )))?;
+        let ctx = self.frame_tx_context.as_ref().ok_or_else(|| {
+            VMError::from(InternalError::Custom(
+                "missing frame tx context".to_string(),
+            ))
+        })?;
 
         Ok(PrefixSimResult {
             any_revert,
@@ -2911,12 +2967,607 @@ impl<'a> VM<'a> {
         // Copy the `&'static` table pointer once; it doesn't borrow `self`, so dispatch can still
         // pass `self` mutably to the handler without reloading the pointer each iteration.
         let opcode_table = self.opcode_table;
+        #[cfg(not(feature = "perf_opcode_timings"))]
+        let has_push0 = self.env.config.fork >= Fork::Shanghai;
+        #[cfg(not(feature = "perf_opcode_timings"))]
+        let use_quickened = !TRACED && !VALIDATING && has_push0;
+        #[cfg(feature = "perf_opcode_timings")]
+        let use_quickened = false;
+        #[cfg(not(feature = "perf_opcode_timings"))]
+        if use_quickened {
+            self.ensure_current_frame_basic_blocks();
+        }
+        #[cfg(not(feature = "perf_opcode_timings"))]
+        use crate::constants::STACK_LIMIT;
+        #[cfg(not(feature = "perf_opcode_timings"))]
+        use crate::opcode_handlers::bitwise_comparison::store_u64;
 
         loop {
             // Capture pc BEFORE advance_pc() — this is the address of the current opcode.
             let pc_of_current_op = self.current_call_frame.pc;
-            let opcode = self.current_call_frame.next_opcode();
+            #[cfg_attr(feature = "perf_opcode_timings", allow(unused_mut))]
+            let mut opcode = if use_quickened {
+                self.current_call_frame.next_quickened_opcode()
+            } else {
+                self.current_call_frame.next_opcode()
+            };
             self.advance_pc();
+
+            // Inline direct-dispatch + superinstruction fast path for the common non-traced,
+            // non-validating execution mode. Handles the hottest 0-10 gas opcodes and common
+            // Solidity control-flow / memory patterns without an indirect function-pointer call.
+            // On any exceptional condition (OOG, stack under/overflow, invalid jump, memory
+            // growth), it leaves state untouched and falls through to `opcode_table` so errors
+            // match single-opcode execution identically.
+            #[cfg(not(feature = "perf_opcode_timings"))]
+            #[expect(
+                clippy::arithmetic_side_effects,
+                clippy::as_conversions,
+                reason = "gas, stack offset, and padded bytecode bounds are checked before every op"
+            )]
+            if !TRACED && !VALIDATING {
+                #[cfg(feature = "debug")]
+                let debug_enabled = self.debug_mode.enabled;
+                #[cfg(not(feature = "debug"))]
+                let debug_enabled = false;
+
+                let frame = &mut self.current_call_frame;
+                match opcode {
+                    // Quickened fused basic-block sentinel (0xEE): zero overhead on all
+                    // non-fused opcodes; on gas/stack failure recovers the original opcode
+                    // so `opcode_table` reproduces the exact consensus halt.
+                    crate::basic_block::FUSED_BLOCK_SENTINEL if has_push0 => {
+                        if let Some(ref handle) = frame.basic_blocks
+                            && let Some(bb) = handle.as_table().get(pc_of_current_op)
+                        {
+                            let stack_len = STACK_LIMIT - frame.stack.offset;
+                            if frame.gas_remaining >= i64::from(bb.gas)
+                                && stack_len >= usize::from(bb.min_stack)
+                                && stack_len + usize::from(bb.max_growth) <= STACK_LIMIT
+                            {
+                                frame.gas_remaining -= i64::from(bb.gas);
+                                crate::basic_block::execute_fused_block(
+                                    frame,
+                                    pc_of_current_op,
+                                    bb.end_pc as usize,
+                                );
+                                continue;
+                            }
+                            #[expect(
+                                unsafe_code,
+                                reason = "pc_of_current_op bounded by padded bytecode len"
+                            )]
+                            {
+                                opcode = unsafe {
+                                    *frame
+                                        .bytecode
+                                        .dispatch_buf()
+                                        .get_unchecked(pc_of_current_op)
+                                };
+                            }
+                        }
+                    }
+                    // STOP (0x00)
+                    0x00 => {
+                        let result = self.handle_opcode_result()?;
+                        if self.is_initial_call_frame() {
+                            self.handle_state_backup(&result, !self.preserve_top_level_backup)?;
+                            return Ok(result);
+                        }
+                        self.handle_return(&result)?;
+                        continue;
+                    }
+                    // JUMPDEST (0x5B): 1 gas no-op
+                    0x5B if frame.gas_remaining >= 1 => {
+                        frame.gas_remaining -= 1;
+                        continue;
+                    }
+                    // POP (0x50): 2 gas
+                    0x50 if frame.gas_remaining >= 2 && frame.stack.offset < STACK_LIMIT => {
+                        frame.gas_remaining -= 2;
+                        frame.stack.offset += 1;
+                        continue;
+                    }
+                    // PUSH0 (0x5F, Shanghai+): 2 gas
+                    0x5F if has_push0 && frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
+                        frame.gas_remaining -= 2;
+                        let _ = frame.stack.push_zero();
+                        continue;
+                    }
+                    // PUSH1 (0x60) + superinstructions: PUSH1+MLOAD, PUSH1+MSTORE, PUSH1+JUMP, PUSH1+JUMPI
+                    0x60 => {
+                        let buf = frame.bytecode.dispatch_buf();
+                        let pc = frame.pc;
+                        #[expect(unsafe_code, reason = "padded bytecode has BYTECODE_PADDING > 32")]
+                        let (imm, next_op) = unsafe {
+                            (*buf.get_unchecked(pc) as usize, *buf.get_unchecked(pc + 1))
+                        };
+                        match next_op {
+                            // PUSH1 + MLOAD (e.g. Solidity free-memory pointer `PUSH1 0x40; MLOAD`)
+                            0x51 if frame.gas_remaining >= 6
+                                && frame.stack.offset > 0
+                                && imm + 32 <= frame.memory.len() =>
+                            {
+                                frame.gas_remaining -= 6;
+                                frame.pc = pc + 2;
+                                #[expect(unsafe_code, reason = "imm + 32 <= memory.len() checked")]
+                                let val = unsafe { frame.memory.load_word_in_bounds(imm) };
+                                let _ = frame.stack.push(val);
+                                continue;
+                            }
+                            // PUSH1 + MSTORE
+                            0x52 if !debug_enabled
+                                && frame.gas_remaining >= 6
+                                && frame.stack.offset > 0
+                                && frame.stack.offset < STACK_LIMIT
+                                && imm + 32 <= frame.memory.len() =>
+                            {
+                                frame.gas_remaining -= 6;
+                                frame.pc = pc + 2;
+                                #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                                let val = unsafe {
+                                    *frame.stack.values.get_unchecked(frame.stack.offset)
+                                };
+                                frame.stack.offset += 1;
+                                #[expect(unsafe_code, reason = "imm + 32 <= memory.len() checked")]
+                                unsafe {
+                                    frame.memory.store_word_in_bounds(imm, val);
+                                }
+                                continue;
+                            }
+                            // PUSH1 + JUMP
+                            0x56 if !debug_enabled
+                                && frame.gas_remaining >= 11
+                                && frame.stack.offset > 0
+                                && frame.bytecode.is_valid_jumpdest(imm) =>
+                            {
+                                frame.gas_remaining -= 11;
+                                frame.pc = imm;
+                                continue;
+                            }
+                            // PUSH1 + JUMPI
+                            0x57 if !debug_enabled
+                                && frame.gas_remaining >= 13
+                                && frame.stack.offset > 0
+                                && frame.stack.offset < STACK_LIMIT =>
+                            {
+                                #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                                let cond_zero = unsafe {
+                                    frame
+                                        .stack
+                                        .values
+                                        .get_unchecked(frame.stack.offset)
+                                        .is_zero()
+                                };
+                                if cond_zero {
+                                    frame.gas_remaining -= 13;
+                                    frame.stack.offset += 1;
+                                    frame.pc = pc + 2;
+                                    continue;
+                                } else if frame.bytecode.is_valid_jumpdest(imm) {
+                                    frame.gas_remaining -= 13;
+                                    frame.stack.offset += 1;
+                                    frame.pc = imm;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if frame.gas_remaining >= 3 && frame.stack.offset > 0 {
+                            frame.gas_remaining -= 3;
+                            frame.pc = pc + 1;
+                            let _ = frame.stack.push_u64(imm as u64);
+                            continue;
+                        }
+                    }
+                    // PUSH2 (0x61) + superinstructions: PUSH2+JUMP, PUSH2+JUMPI
+                    0x61 => {
+                        let buf = frame.bytecode.dispatch_buf();
+                        let pc = frame.pc;
+                        #[expect(unsafe_code, reason = "padded bytecode has BYTECODE_PADDING > 32")]
+                        let (imm, next_op) = unsafe {
+                            let hi = *buf.get_unchecked(pc) as usize;
+                            let lo = *buf.get_unchecked(pc + 1) as usize;
+                            ((hi << 8) | lo, *buf.get_unchecked(pc + 2))
+                        };
+                        match next_op {
+                            // PUSH2 + JUMP
+                            0x56 if !debug_enabled
+                                && frame.gas_remaining >= 11
+                                && frame.stack.offset > 0
+                                && frame.bytecode.is_valid_jumpdest(imm) =>
+                            {
+                                frame.gas_remaining -= 11;
+                                frame.pc = imm;
+                                continue;
+                            }
+                            // PUSH2 + JUMPI
+                            0x57 if !debug_enabled
+                                && frame.gas_remaining >= 13
+                                && frame.stack.offset > 0
+                                && frame.stack.offset < STACK_LIMIT =>
+                            {
+                                #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                                let cond_zero = unsafe {
+                                    frame
+                                        .stack
+                                        .values
+                                        .get_unchecked(frame.stack.offset)
+                                        .is_zero()
+                                };
+                                if cond_zero {
+                                    frame.gas_remaining -= 13;
+                                    frame.stack.offset += 1;
+                                    frame.pc = pc + 3;
+                                    continue;
+                                } else if frame.bytecode.is_valid_jumpdest(imm) {
+                                    frame.gas_remaining -= 13;
+                                    frame.stack.offset += 1;
+                                    frame.pc = imm;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if frame.gas_remaining >= 3 && frame.stack.offset > 0 {
+                            frame.gas_remaining -= 3;
+                            frame.pc = pc + 2;
+                            let _ = frame.stack.push_u64(imm as u64);
+                            continue;
+                        }
+                    }
+                    // PUSH3 (0x62)
+                    0x62 if frame.gas_remaining >= 3 && frame.stack.offset > 0 => {
+                        let buf = frame.bytecode.dispatch_buf();
+                        let pc = frame.pc;
+                        #[expect(unsafe_code, reason = "padded bytecode has BYTECODE_PADDING > 32")]
+                        let val = unsafe {
+                            ((*buf.get_unchecked(pc) as u64) << 16)
+                                | ((*buf.get_unchecked(pc + 1) as u64) << 8)
+                                | (*buf.get_unchecked(pc + 2) as u64)
+                        };
+                        frame.gas_remaining -= 3;
+                        frame.pc = pc + 3;
+                        let _ = frame.stack.push_u64(val);
+                        continue;
+                    }
+                    // PUSH4 (0x63) — function selectors
+                    0x63 if frame.gas_remaining >= 3 && frame.stack.offset > 0 => {
+                        let buf = frame.bytecode.dispatch_buf();
+                        let pc = frame.pc;
+                        #[expect(unsafe_code, reason = "padded bytecode has BYTECODE_PADDING > 32")]
+                        let val = unsafe {
+                            u32::from_be_bytes([
+                                *buf.get_unchecked(pc),
+                                *buf.get_unchecked(pc + 1),
+                                *buf.get_unchecked(pc + 2),
+                                *buf.get_unchecked(pc + 3),
+                            ]) as u64
+                        };
+                        frame.gas_remaining -= 3;
+                        frame.pc = pc + 4;
+                        let _ = frame.stack.push_u64(val);
+                        continue;
+                    }
+                    // DUP1..DUP16 (0x80..=0x8F)
+                    0x80..=0x8F if frame.gas_remaining >= 3 => {
+                        let depth = (opcode - 0x80) as usize;
+                        if frame.stack.offset > 0 && frame.stack.offset + depth < STACK_LIMIT {
+                            frame.gas_remaining -= 3;
+                            let _ = frame.stack.dup_dyn(depth);
+                            continue;
+                        }
+                    }
+                    // SWAP1..SWAP16 (0x90..=0x9F), with SWAP1 + POP fusion
+                    0x90..=0x9F if frame.gas_remaining >= 3 => {
+                        if opcode == 0x90 {
+                            let buf = frame.bytecode.dispatch_buf();
+                            let pc = frame.pc;
+                            #[expect(
+                                unsafe_code,
+                                reason = "padded bytecode has BYTECODE_PADDING > 32"
+                            )]
+                            let next_op = unsafe { *buf.get_unchecked(pc) };
+                            if next_op == 0x50
+                                && frame.gas_remaining >= 5
+                                && frame.stack.offset + 1 < STACK_LIMIT
+                            {
+                                frame.gas_remaining -= 5;
+                                frame.pc = pc + 1;
+                                let off = frame.stack.offset;
+                                #[expect(unsafe_code, reason = "off + 1 < STACK_LIMIT checked")]
+                                unsafe {
+                                    let top = *frame.stack.values.get_unchecked(off);
+                                    *frame.stack.values.get_unchecked_mut(off + 1) = top;
+                                }
+                                frame.stack.offset = off + 1;
+                                continue;
+                            }
+                        }
+                        let depth = (opcode - 0x8F) as usize;
+                        if frame.stack.offset + depth < STACK_LIMIT {
+                            frame.gas_remaining -= 3;
+                            let _ = frame.stack.swap_dyn(depth);
+                            continue;
+                        }
+                    }
+                    // ISZERO (0x15) + superinstruction ISZERO + PUSH1/2 + JUMPI
+                    0x15 if frame.gas_remaining >= 3 && frame.stack.offset < STACK_LIMIT => {
+                        if !debug_enabled && frame.gas_remaining >= 16 && frame.stack.offset > 0 {
+                            let buf = frame.bytecode.dispatch_buf();
+                            let pc = frame.pc;
+                            #[expect(
+                                unsafe_code,
+                                reason = "padded bytecode has BYTECODE_PADDING > 32"
+                            )]
+                            let next_op = unsafe { *buf.get_unchecked(pc) };
+                            if next_op == 0x61 {
+                                #[expect(
+                                    unsafe_code,
+                                    reason = "padded bytecode has BYTECODE_PADDING > 32"
+                                )]
+                                let (imm, third_op) = unsafe {
+                                    let hi = *buf.get_unchecked(pc + 1) as usize;
+                                    let lo = *buf.get_unchecked(pc + 2) as usize;
+                                    ((hi << 8) | lo, *buf.get_unchecked(pc + 3))
+                                };
+                                if third_op == 0x57 {
+                                    #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                                    let cond_zero = unsafe {
+                                        frame
+                                            .stack
+                                            .values
+                                            .get_unchecked(frame.stack.offset)
+                                            .is_zero()
+                                    };
+                                    if !cond_zero {
+                                        // ISZERO produces 0 -> JUMPI not taken
+                                        frame.gas_remaining -= 16;
+                                        frame.stack.offset += 1;
+                                        frame.pc = pc + 4;
+                                        continue;
+                                    } else if frame.bytecode.is_valid_jumpdest(imm) {
+                                        // ISZERO produces 1 -> JUMPI taken
+                                        frame.gas_remaining -= 16;
+                                        frame.stack.offset += 1;
+                                        frame.pc = imm;
+                                        continue;
+                                    }
+                                }
+                            } else if next_op == 0x60 {
+                                #[expect(
+                                    unsafe_code,
+                                    reason = "padded bytecode has BYTECODE_PADDING > 32"
+                                )]
+                                let (imm, third_op) = unsafe {
+                                    (
+                                        *buf.get_unchecked(pc + 1) as usize,
+                                        *buf.get_unchecked(pc + 2),
+                                    )
+                                };
+                                if third_op == 0x57 {
+                                    #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                                    let cond_zero = unsafe {
+                                        frame
+                                            .stack
+                                            .values
+                                            .get_unchecked(frame.stack.offset)
+                                            .is_zero()
+                                    };
+                                    if !cond_zero {
+                                        frame.gas_remaining -= 16;
+                                        frame.stack.offset += 1;
+                                        frame.pc = pc + 3;
+                                        continue;
+                                    } else if frame.bytecode.is_valid_jumpdest(imm) {
+                                        frame.gas_remaining -= 16;
+                                        frame.stack.offset += 1;
+                                        frame.pc = imm;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        frame.gas_remaining -= 3;
+                        #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                        unsafe {
+                            let top = frame.stack.values.get_unchecked_mut(frame.stack.offset);
+                            store_u64(top, u64::from(top.is_zero()));
+                        }
+                        continue;
+                    }
+                    // ADD (0x01)
+                    0x01 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            *rhs = lhs.overflowing_add(*rhs).0;
+                            continue;
+                        }
+                    }
+                    // SUB (0x03)
+                    0x03 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            *rhs = lhs.overflowing_sub(*rhs).0;
+                            continue;
+                        }
+                    }
+                    // LT (0x10)
+                    0x10 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            store_u64(rhs, u64::from(lhs < *rhs));
+                            continue;
+                        }
+                    }
+                    // GT (0x11)
+                    0x11 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            store_u64(rhs, u64::from(lhs > *rhs));
+                            continue;
+                        }
+                    }
+                    // EQ (0x14)
+                    0x14 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            store_u64(rhs, u64::from(lhs == *rhs));
+                            continue;
+                        }
+                    }
+                    // AND (0x16)
+                    0x16 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            *rhs = lhs & *rhs;
+                            continue;
+                        }
+                    }
+                    // OR (0x17)
+                    0x17 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            *rhs = lhs | *rhs;
+                            continue;
+                        }
+                    }
+                    // XOR (0x18)
+                    0x18 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
+                            *rhs = lhs ^ *rhs;
+                            continue;
+                        }
+                    }
+                    // NOT (0x19)
+                    0x19 if frame.gas_remaining >= 3 && frame.stack.offset < STACK_LIMIT => {
+                        frame.gas_remaining -= 3;
+                        #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                        unsafe {
+                            let top = frame.stack.values.get_unchecked_mut(frame.stack.offset);
+                            top.0[0] = !top.0[0];
+                            top.0[1] = !top.0[1];
+                            top.0[2] = !top.0[2];
+                            top.0[3] = !top.0[3];
+                        }
+                        continue;
+                    }
+                    // MLOAD (0x51) in-bounds fast path
+                    0x51 if frame.gas_remaining >= 3 && frame.stack.offset < STACK_LIMIT => {
+                        #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                        let top =
+                            unsafe { frame.stack.values.get_unchecked_mut(frame.stack.offset) };
+                        if top.0[1] == 0
+                            && top.0[2] == 0
+                            && top.0[3] == 0
+                            && top.0[0] <= u64::from(u32::MAX)
+                        {
+                            let offset = top.0[0] as usize;
+                            if offset
+                                .checked_add(32)
+                                .is_some_and(|end| end <= frame.memory.len())
+                            {
+                                frame.gas_remaining -= 3;
+                                #[expect(
+                                    unsafe_code,
+                                    reason = "offset + 32 <= memory.len() checked"
+                                )]
+                                {
+                                    *top = unsafe { frame.memory.load_word_in_bounds(offset) };
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    // MSTORE (0x52) in-bounds fast path
+                    0x52 if !debug_enabled
+                        && frame.gas_remaining >= 3
+                        && frame.stack.offset + 1 < STACK_LIMIT =>
+                    {
+                        let off = frame.stack.offset;
+                        #[expect(unsafe_code, reason = "off + 1 < STACK_LIMIT checked")]
+                        let offset_u256 = unsafe { *frame.stack.values.get_unchecked(off) };
+                        if offset_u256.0[1] == 0
+                            && offset_u256.0[2] == 0
+                            && offset_u256.0[3] == 0
+                            && offset_u256.0[0] <= u64::from(u32::MAX)
+                        {
+                            let offset = offset_u256.0[0] as usize;
+                            if offset
+                                .checked_add(32)
+                                .is_some_and(|end| end <= frame.memory.len())
+                            {
+                                frame.gas_remaining -= 3;
+                                #[expect(unsafe_code, reason = "off + 1 < STACK_LIMIT checked")]
+                                let value = unsafe { *frame.stack.values.get_unchecked(off + 1) };
+                                frame.stack.offset = off + 2;
+                                #[expect(
+                                    unsafe_code,
+                                    reason = "offset + 32 <= memory.len() checked"
+                                )]
+                                unsafe {
+                                    frame.memory.store_word_in_bounds(offset, value);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    // JUMP (0x56) fast path
+                    0x56 if !debug_enabled
+                        && frame.gas_remaining >= 8
+                        && frame.stack.offset < STACK_LIMIT =>
+                    {
+                        #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
+                        let dest_u256 =
+                            unsafe { *frame.stack.values.get_unchecked(frame.stack.offset) };
+                        if dest_u256.0[1] == 0
+                            && dest_u256.0[2] == 0
+                            && dest_u256.0[3] == 0
+                            && dest_u256.0[0] <= u64::from(u32::MAX)
+                        {
+                            let dest = dest_u256.0[0] as usize;
+                            if frame.bytecode.is_valid_jumpdest(dest) {
+                                frame.gas_remaining -= 8;
+                                frame.stack.offset += 1;
+                                frame.pc = dest;
+                                continue;
+                            }
+                        }
+                    }
+                    // JUMPI (0x57) fast path
+                    0x57 if !debug_enabled
+                        && frame.gas_remaining >= 10
+                        && frame.stack.offset + 1 < STACK_LIMIT =>
+                    {
+                        let off = frame.stack.offset;
+                        #[expect(unsafe_code, reason = "off + 1 < STACK_LIMIT checked")]
+                        let cond_zero =
+                            unsafe { frame.stack.values.get_unchecked(off + 1).is_zero() };
+                        if cond_zero {
+                            frame.gas_remaining -= 10;
+                            frame.stack.offset = off + 2;
+                            continue;
+                        }
+                        #[expect(unsafe_code, reason = "off < STACK_LIMIT checked")]
+                        let dest_u256 = unsafe { *frame.stack.values.get_unchecked(off) };
+                        if dest_u256.0[1] == 0
+                            && dest_u256.0[2] == 0
+                            && dest_u256.0[3] == 0
+                            && dest_u256.0[0] <= u64::from(u32::MAX)
+                        {
+                            let dest = dest_u256.0[0] as usize;
+                            if frame.bytecode.is_valid_jumpdest(dest) {
+                                frame.gas_remaining -= 10;
+                                frame.stack.offset = off + 2;
+                                frame.pc = dest;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
 
             // EIP-8141 mempool validation-trace observer (single branch on the
             // fast path when inactive). Enforces the banned-opcode set and the
@@ -3345,10 +3996,8 @@ impl<'a> VM<'a> {
 
     /// Executes without making changes to the cache.
     pub fn stateless_execute(&mut self) -> Result<ExecutionReport, VMError> {
-        // Add backup hook to restore state after execution. `add_hook` flips
-        // `preserve_top_level_backup` on via `Hook::reads_top_level_backup`, so the backup is
-        // cloned (not moved out) on the revert paths even though this VM was built with L1 `vm_type`.
-        self.add_hook(BackupHook::default());
+        // Add backup hook to restore state after execution.
+        self.enable_backup_hook();
         let report = self.execute()?;
         // Restore cache to the state before execution.
         self.db.undo_last_transaction()?;
@@ -3356,45 +4005,54 @@ impl<'a> VM<'a> {
     }
 
     fn prepare_execution(&mut self) -> Result<(), VMError> {
-        // Clone each hook's `Rc` (cheap refcount bump) so the borrow on `self.hooks` is released
-        // and `self` can be passed mutably — without `self.hooks.clone()`'s per-tx `Vec` realloc.
-        // `self.hooks` is not mutated during the loop, so `get(i)` is always `Some` in range.
-        for i in 0..self.hooks.len() {
-            if let Some(hook) = self.hooks.get(i).map(Rc::clone) {
-                hook.borrow_mut().prepare_execution(self)?;
+        match mem::replace(&mut self.hooks, VmHooks::Empty) {
+            VmHooks::Empty => Ok(()),
+            VmHooks::L1 => {
+                self.hooks = VmHooks::L1;
+                DefaultHook.prepare_execution(self)
+            }
+            VmHooks::L1WithBackup(mut backup) => {
+                let res = DefaultHook
+                    .prepare_execution(self)
+                    .and_then(|()| backup.prepare_execution(self));
+                self.hooks = VmHooks::L1WithBackup(backup);
+                res
+            }
+            VmHooks::L2(mut pair) => {
+                let res = pair
+                    .0
+                    .prepare_execution(self)
+                    .and_then(|()| pair.1.prepare_execution(self));
+                self.hooks = VmHooks::L2(pair);
+                res
             }
         }
-
-        Ok(())
     }
 
     fn finalize_execution(
         &mut self,
         mut ctx_result: ContextResult,
     ) -> Result<ExecutionReport, VMError> {
-        // EIP-8037: On top-level tx failure (REVERT, ExceptionalHalt, or OOG), the
-        // execution portion of state gas has already been refilled into the reservoir by
-        // the top-frame `refill_frame_state_gas` (seeded at the post-intrinsic baseline in
-        // `add_intrinsic_gas` and fired on revert/halt in `handle_opcode_error` /
-        // `handle_opcode_result`). The intrinsic portion stays in `state_gas_used` so block
-        // accounting bills it. No reservoir-move is performed here. A create-tx collision
-        // rolls its own in-region `NEW_ACCOUNT` charge (if any) back to the frame's entry
-        // baseline inside `handle_create_transaction`'s collision branch, so there is
-        // nothing left to refill here either (see that function).
-        //
-        // EIP-8037: there is no longer a separate create-failure `NEW_ACCOUNT`
-        // refund here. The charge itself (`prepare_execution`) is now
-        // conditioned on `get_pre_state_account(created_addr) == EMPTY_ACCOUNT`, so it
-        // simply never fires for an already-alive target (positive balance implies
-        // non-empty pre-state) and is rolled back by `handle_create_transaction` on
-        // collision — matching EELS v7, which drops the created-target-alive output flag
-        // entirely because `prepare_dispatch` never runs for a colliding create.
-
-        // See `prepare_execution`: per-hook `Rc::clone` avoids the `self.hooks.clone()` realloc.
-        for i in 0..self.hooks.len() {
-            if let Some(hook) = self.hooks.get(i).map(Rc::clone) {
-                hook.borrow_mut()
-                    .finalize_execution(self, &mut ctx_result)?;
+        match mem::replace(&mut self.hooks, VmHooks::Empty) {
+            VmHooks::Empty => {}
+            VmHooks::L1 => {
+                self.hooks = VmHooks::L1;
+                DefaultHook.finalize_execution(self, &mut ctx_result)?;
+            }
+            VmHooks::L1WithBackup(mut backup) => {
+                let res = DefaultHook
+                    .finalize_execution(self, &mut ctx_result)
+                    .and_then(|()| backup.finalize_execution(self, &mut ctx_result));
+                self.hooks = VmHooks::L1WithBackup(backup);
+                res?;
+            }
+            VmHooks::L2(mut pair) => {
+                let res = pair
+                    .0
+                    .finalize_execution(self, &mut ctx_result)
+                    .and_then(|()| pair.1.finalize_execution(self, &mut ctx_result));
+                self.hooks = VmHooks::L2(pair);
+                res?;
             }
         }
 
@@ -3556,22 +4214,101 @@ impl Substate {
         // Add access lists contents to accessed accounts and accessed storage slots.
         // Iterate by reference (`Address`/`H256` are `Copy`); the old `.clone()` deep-copied
         // the whole `Vec<(Address, Vec<H256>)>` per tx just to read it.
+        let mut initial_access_list_addresses = Vec::new();
         for (address, keys) in tx.access_list() {
             initial_accessed_addresses.insert(*address);
-            // Access lists can have different entries even for the same address, that's why we check if there's an existing set instead of considering it empty
-            let warm_slots = initial_accessed_storage_slots.entry(*address).or_default();
+            if keys.is_empty() {
+                initial_access_list_addresses.push(*address);
+            }
             for slot in keys {
-                warm_slots.insert(*slot);
+                initial_accessed_storage_slots.insert(
+                    (*address, *slot),
+                    SlotAccess {
+                        warm: true,
+                        original: None,
+                    },
+                );
             }
         }
 
-        let substate = Substate::from_accesses(
+        let substate = Substate::from_accesses_with_list(
             fork,
             initial_accessed_addresses,
             initial_accessed_storage_slots,
+            initial_access_list_addresses,
         );
 
         Ok(substate)
+    }
+
+    /// Clears all per-transaction entries while retaining bounded buffer capacities so the
+    /// allocation can be parked in a per-block pool without retaining unbounded memory from
+    /// unusually large transactions.
+    pub(crate) fn clear_for_pool(&mut self) {
+        self.journal.clear();
+        if self.journal.capacity() > 1024 {
+            self.journal.shrink_to(256);
+        }
+        self.checkpoints.clear();
+        if self.checkpoints.capacity() > 64 {
+            self.checkpoints.shrink_to(16);
+        }
+        self.selfdestruct_set.clear();
+        if self.selfdestruct_set.capacity() > 64 {
+            self.selfdestruct_set.shrink_to(0);
+        }
+        self.accessed_addresses.clear();
+        if self.accessed_addresses.capacity() > 256 {
+            self.accessed_addresses.shrink_to(64);
+        }
+        self.accessed_storage_slots.clear();
+        if self.accessed_storage_slots.capacity() > 512 {
+            self.accessed_storage_slots.shrink_to(64);
+        }
+        self.initial_access_list_addresses.clear();
+        if self.initial_access_list_addresses.capacity() > 64 {
+            self.initial_access_list_addresses.shrink_to(0);
+        }
+        self.created_accounts.clear();
+        if self.created_accounts.capacity() > 64 {
+            self.created_accounts.shrink_to(0);
+        }
+        self.refunded_gas = 0;
+        self.transient_storage.clear();
+        if self.transient_storage.capacity() > 64 {
+            self.transient_storage.shrink_to(0);
+        }
+        self.logs.clear();
+        if self.logs.capacity() > 64 {
+            self.logs.shrink_to(0);
+        }
+    }
+
+    /// Resets a pooled `Substate` to the exact initial state produced by [`Substate::initialize`].
+    pub(crate) fn reset_for_reuse(&mut self, env: &Environment, tx: &Transaction) {
+        self.clear_for_pool();
+        let fork = env.config.fork;
+        self.fork = fork;
+
+        self.accessed_addresses.insert(env.origin);
+        if fork >= Fork::Shanghai {
+            self.accessed_addresses.insert(env.coinbase);
+        }
+        for (address, keys) in tx.access_list() {
+            self.accessed_addresses.insert(*address);
+            if keys.is_empty() {
+                self.initial_access_list_addresses.push(*address);
+            }
+            for slot in keys {
+                self.accessed_storage_slots.insert(
+                    (*address, *slot),
+                    SlotAccess {
+                        warm: true,
+                        original: None,
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -3631,8 +4368,8 @@ impl<'a> VM<'a> {
             substate: Substate::default(),
             db,
             tx,
-            hooks: Vec::new(),
-            storage_original_values: Default::default(),
+            hooks: VmHooks::Empty,
+            cached_min_gas_used: None,
             tracer: LevmCallTracer::disabled(),
             opcode_tracer: LevmOpcodeTracer::disabled(),
             debug_mode: DebugMode::disabled(),
@@ -3695,5 +4432,97 @@ impl<'a> VM<'a> {
     }
     pub fn frame_state_gas_spilled(&self) -> u64 {
         self.current_call_frame.frame_state_gas_spilled
+    }
+}
+
+#[cfg(test)]
+mod substate_pool_tests {
+    use super::*;
+    use ethrex_common::types::{EIP2930Transaction, TxKind};
+
+    #[test]
+    fn substate_reset_for_reuse_matches_fresh_initialize() -> Result<(), VMError> {
+        let env = Environment {
+            origin: Address::from_low_u64_be(0x1111),
+            coinbase: Address::from_low_u64_be(0x2222),
+            config: crate::EVMConfig {
+                fork: Fork::Osaka,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let access_addr_empty = Address::from_low_u64_be(0x3333);
+        let access_addr_slots = Address::from_low_u64_be(0x4444);
+        let slot1 = H256::from_low_u64_be(0xAA);
+        let slot2 = H256::from_low_u64_be(0xBB);
+
+        let tx = Transaction::EIP2930Transaction(EIP2930Transaction {
+            to: TxKind::Call(Address::from_low_u64_be(0x5555)),
+            access_list: vec![
+                (access_addr_empty, vec![]),
+                (access_addr_slots, vec![slot1, slot2]),
+            ],
+            ..Default::default()
+        });
+
+        let fresh = Substate::initialize(&env, &tx)?;
+
+        // Dirty an existing substate with every kind of mutation before resetting.
+        let mut pooled = Substate::initialize(&env, &tx)?;
+        pooled.push_backup();
+        pooled.add_selfdestruct(Address::from_low_u64_be(0x9999));
+        pooled.add_accessed_address(Address::from_low_u64_be(0x8888));
+        pooled.add_accessed_slot(
+            Address::from_low_u64_be(0x8888),
+            H256::from_low_u64_be(0x77),
+        );
+        pooled.add_created_account(Address::from_low_u64_be(0x7777));
+        pooled.transient_storage.insert(
+            (Address::from_low_u64_be(0x8888), U256::from(1u64)),
+            U256::from(42u64),
+        );
+        pooled.add_log(Log {
+            address: Address::from_low_u64_be(0x8888),
+            topics: vec![],
+            data: Bytes::from_static(b"dirty"),
+        });
+        pooled.refunded_gas = 123_456;
+
+        pooled.reset_for_reuse(&env, &tx);
+
+        assert_eq!(pooled.fork, fresh.fork);
+        assert_eq!(pooled.refunded_gas, 0);
+        assert!(pooled.journal.is_empty());
+        assert!(pooled.checkpoints.is_empty());
+        assert!(pooled.selfdestruct_set.is_empty());
+        assert!(pooled.created_accounts.is_empty());
+        assert!(pooled.transient_storage.is_empty());
+        assert!(pooled.logs.is_empty());
+        assert_eq!(
+            pooled.initial_access_list_addresses,
+            fresh.initial_access_list_addresses
+        );
+        assert_eq!(
+            pooled.accessed_addresses.len(),
+            fresh.accessed_addresses.len()
+        );
+        for a in &fresh.accessed_addresses {
+            assert!(pooled.accessed_addresses.contains(a));
+        }
+        assert_eq!(
+            pooled.accessed_storage_slots.len(),
+            fresh.accessed_storage_slots.len()
+        );
+        for (k, v) in &fresh.accessed_storage_slots {
+            assert_eq!(
+                pooled
+                    .accessed_storage_slots
+                    .get(k)
+                    .map(|pv| (pv.warm, pv.original)),
+                Some((v.warm, v.original))
+            );
+        }
+        Ok(())
     }
 }

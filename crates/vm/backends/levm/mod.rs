@@ -69,7 +69,7 @@ use ethrex_levm::tracing::LevmCallTracer;
 use ethrex_levm::utils::get_base_fee_per_blob_gas;
 use ethrex_levm::utils::intrinsic_gas_floor;
 use ethrex_levm::validation_observer::FrameSimViolation;
-use ethrex_levm::vm::VMType;
+use ethrex_levm::vm::{Substate, VMType};
 use ethrex_levm::{
     Environment,
     errors::{ExecutionReport, TxResult, VMError},
@@ -1269,11 +1269,12 @@ impl LEVM {
         let chain_id = chain_config.chain_id;
         let base_blob_fee_per_gas =
             get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
-        // Stack, memory and initcode buffer pools reused across txs (each tx draws from them and
-        // reclaims into them).
+        // Stack, memory, initcode, and substate buffer pools reused across txs (each tx draws from
+        // them and reclaims into them).
         let mut shared_stack_pool = Vec::with_capacity(STACK_LIMIT);
         let mut shared_memory_pool = Vec::with_capacity(1);
         let mut shared_initcode_pool = Vec::new();
+        let mut shared_substate_pool: Option<Substate> = None;
 
         let n_txs = block.body.transactions.len();
         let mut receipts = Vec::with_capacity(n_txs);
@@ -1337,6 +1338,7 @@ impl LEVM {
                 &mut shared_stack_pool,
                 &mut shared_memory_pool,
                 &mut shared_initcode_pool,
+                &mut shared_substate_pool,
                 false,
                 false,
                 crypto,
@@ -1801,6 +1803,8 @@ impl LEVM {
         let mut shared_memory_pool = Vec::with_capacity(1);
         // CREATE initcode buffers, reused across txs like the stacks.
         let mut shared_initcode_pool = Vec::new();
+        // Reusable per-tx Substate hash tables / journal buffers.
+        let mut shared_substate_pool: Option<Substate> = None;
 
         let n_txs = block.body.transactions.len();
         let mut receipts = Vec::with_capacity(n_txs);
@@ -1884,6 +1888,7 @@ impl LEVM {
                     &mut shared_stack_pool,
                     &mut shared_memory_pool,
                     &mut shared_initcode_pool,
+                    &mut shared_substate_pool,
                     false,
                     false,
                     crypto,
@@ -2620,6 +2625,7 @@ impl LEVM {
                 let mut memory_pool = Vec::with_capacity(1);
                 // Per-tx like the pools above: buffers are reused only within this tx.
                 let mut initcode_pool = Vec::new();
+                let mut substate_pool: Option<Substate> = None;
 
                 // Enable accessed_accounts tracker (coarse) for `unaccessed_pure_accounts`
                 // diagnostics. Safe to over-report: used only to REMOVE entries from a
@@ -2653,6 +2659,7 @@ impl LEVM {
                     &mut stack_pool,
                     &mut memory_pool,
                     &mut initcode_pool,
+                    &mut substate_pool,
                     false,
                     false,
                     crypto,
@@ -4279,6 +4286,7 @@ impl LEVM {
             // transaction ends; a discovery pass only knows at its end whether it read the
             // parent state.
             let mut initcode_pool = Vec::new();
+            let mut substate_pool: Option<Substate> = None;
             let mut run = |db: &mut GeneralizedDatabase,
                            disable_nonce_check: bool,
                            publish: bool| {
@@ -4302,6 +4310,7 @@ impl LEVM {
                             stack_pool,
                             &mut memory_pool,
                             &mut initcode_pool,
+                            &mut substate_pool,
                             false,
                             disable_nonce_check,
                             crypto,
@@ -4328,9 +4337,14 @@ impl LEVM {
                                 continue;
                             }
                             // Checked before anything changed: warm it unchecked as before.
-                            Ok(Err(VMError::TxValidation(
-                                TxValidationError::InsufficientAccountFunds,
-                            ))) => db.tx_reads = None,
+                            Ok(Err(VMError::TxValidation(err)))
+                                if matches!(
+                                    err.as_ref(),
+                                    TxValidationError::InsufficientAccountFunds
+                                ) =>
+                            {
+                                db.tx_reads = None
+                            }
                             _ => {
                                 db.tx_reads = None;
                                 continue;
@@ -4347,6 +4361,7 @@ impl LEVM {
                         stack_pool,
                         &mut memory_pool,
                         &mut initcode_pool,
+                        &mut substate_pool,
                         true,
                         disable_nonce_check,
                         crypto,
@@ -4483,6 +4498,7 @@ impl LEVM {
                 let mut memory_pool = Vec::with_capacity(1);
                 // Local to the unit like `memory_pool`, reused across the unit's txs.
                 let mut initcode_pool = Vec::new();
+                let mut substate_pool: Option<Substate> = None;
                 // Each unit gets its own db instance for state propagation
                 let mut group_db = GeneralizedDatabase::new(store.clone());
                 for tx in unit.txs {
@@ -4499,6 +4515,7 @@ impl LEVM {
                         stack_pool,
                         &mut memory_pool,
                         &mut initcode_pool,
+                        &mut substate_pool,
                         true,
                         unit.split,
                         crypto,
@@ -4778,6 +4795,7 @@ impl LEVM {
         stack_pool: &mut Vec<Stack>,
         memory_pool: &mut Vec<Memory>,
         initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: &mut Option<Substate>,
         disable_balance_check: bool,
         // Only warming sets this, for a transaction run out of order against the parent state.
         disable_nonce_check: bool,
@@ -4796,6 +4814,7 @@ impl LEVM {
             stack_pool,
             memory_pool,
             initcode_pool,
+            substate_pool,
             disable_balance_check,
             disable_nonce_check,
             crypto,
@@ -4819,6 +4838,7 @@ impl LEVM {
         stack_pool: &mut Vec<Stack>,
         memory_pool: &mut Vec<Memory>,
         initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: &mut Option<Substate>,
         disable_balance_check: bool,
         disable_nonce_check: bool,
         crypto: &dyn Crypto,
@@ -4837,11 +4857,10 @@ impl LEVM {
         )?;
         env.disable_balance_check = disable_balance_check;
         env.disable_nonce_check = disable_nonce_check;
-        // Draw the root frame's stack and memory buffer from the shared pools (and adopt the
-        // stacks and the initcode buffers for sub-frames), then return them
-        // afterwards so the next tx reuses them instead of allocating + zeroing a fresh 32 KB
-        // stack and a fresh memory buffer per transaction.
-        let mut vm = VM::new_pooled(
+        // Draw the root frame's stack, memory, and substate buffers from the shared pools (and
+        // adopt the stacks and initcode buffers for sub-frames), then return them afterwards so
+        // the next tx reuses them instead of allocating per transaction.
+        let mut vm = VM::new_pooled_with_substate(
             env,
             db,
             tx,
@@ -4852,10 +4871,11 @@ impl LEVM {
             stack_pool,
             memory_pool,
             initcode_pool,
+            Some(substate_pool),
         )?;
         let result = vm.execute();
         // Runs on both success and error paths (execute borrowed `vm` mutably but left it intact).
-        vm.reclaim_into(stack_pool, memory_pool, initcode_pool);
+        vm.reclaim_into_with_substate(stack_pool, memory_pool, initcode_pool, Some(substate_pool));
         Ok(result)
     }
 
@@ -5592,9 +5612,9 @@ pub fn calculate_gas_price_for_tx(
         return Ok(tx.gas_price());
     };
 
-    let max_fee_per_gas = tx.max_fee_per_gas().ok_or(VMError::TxValidation(
-        TxValidationError::InsufficientMaxFeePerGas,
-    ))?;
+    let max_fee_per_gas = tx
+        .max_fee_per_gas()
+        .ok_or_else(|| VMError::from(TxValidationError::InsufficientMaxFeePerGas))?;
 
     if let VMType::L2(fee_config) = vm_type
         && let Some(operator_fee_config) = &fee_config.operator_fee_config

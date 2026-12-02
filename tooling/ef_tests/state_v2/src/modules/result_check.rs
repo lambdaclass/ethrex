@@ -153,78 +153,81 @@ fn exception_matches_expected(
     expected_exceptions: Vec<TransactionExpectedException>,
     returned_error: VMError,
 ) -> bool {
+    let VMError::TxValidation(returned_error) = &returned_error else {
+        return false;
+    };
     expected_exceptions.iter().any(|exception| {
         matches!(
-            (exception, &returned_error),
+            (exception, returned_error.as_ref()),
             (
                 TransactionExpectedException::IntrinsicGasTooLow,
-                VMError::TxValidation(TxValidationError::IntrinsicGasTooLow)
+                TxValidationError::IntrinsicGasTooLow
             ) | (
                 TransactionExpectedException::IntrinsicGasBelowFloorGasCost,
-                VMError::TxValidation(TxValidationError::IntrinsicGasBelowFloorGasCost)
+                TxValidationError::IntrinsicGasBelowFloorGasCost
             ) | (
                 TransactionExpectedException::InsufficientAccountFunds,
-                VMError::TxValidation(TxValidationError::InsufficientAccountFunds)
+                TxValidationError::InsufficientAccountFunds
             ) | (
                 TransactionExpectedException::PriorityGreaterThanMaxFeePerGas,
-                VMError::TxValidation(TxValidationError::PriorityGreaterThanMaxFeePerGas {
+                TxValidationError::PriorityGreaterThanMaxFeePerGas {
                     priority_fee: _,
                     max_fee_per_gas: _
-                })
+                }
             ) | (
                 TransactionExpectedException::GasLimitPriceProductOverflow,
-                VMError::TxValidation(TxValidationError::GasLimitPriceProductOverflow)
+                TxValidationError::GasLimitPriceProductOverflow
             ) | (
                 TransactionExpectedException::SenderNotEoa,
-                VMError::TxValidation(TxValidationError::SenderNotEOA(_))
+                TxValidationError::SenderNotEOA(_)
             ) | (
                 TransactionExpectedException::InsufficientMaxFeePerGas,
-                VMError::TxValidation(TxValidationError::InsufficientMaxFeePerGas)
+                TxValidationError::InsufficientMaxFeePerGas
             ) | (
                 TransactionExpectedException::NonceIsMax,
-                VMError::TxValidation(TxValidationError::NonceIsMax)
+                TxValidationError::NonceIsMax
             ) | (
                 TransactionExpectedException::GasAllowanceExceeded,
-                VMError::TxValidation(TxValidationError::GasAllowanceExceeded {
+                TxValidationError::GasAllowanceExceeded {
                     block_gas_limit: _,
                     tx_gas_limit: _
-                })
+                }
             ) | (
                 TransactionExpectedException::Type3TxPreFork,
-                VMError::TxValidation(TxValidationError::Type3TxPreFork)
+                TxValidationError::Type3TxPreFork
             ) | (
                 TransactionExpectedException::Type3TxBlobCountExceeded,
-                VMError::TxValidation(TxValidationError::Type3TxBlobCountExceeded {
+                TxValidationError::Type3TxBlobCountExceeded {
                     max_blob_count: _,
                     actual_blob_count: _
-                })
+                }
             ) | (
                 TransactionExpectedException::Type3TxZeroBlobs,
-                VMError::TxValidation(TxValidationError::Type3TxZeroBlobs)
+                TxValidationError::Type3TxZeroBlobs
             ) | (
                 TransactionExpectedException::Type3TxContractCreation,
-                VMError::TxValidation(TxValidationError::Type3TxContractCreation)
+                TxValidationError::Type3TxContractCreation
             ) | (
                 TransactionExpectedException::Type3TxInvalidBlobVersionedHash,
-                VMError::TxValidation(TxValidationError::Type3TxInvalidBlobVersionedHash)
+                TxValidationError::Type3TxInvalidBlobVersionedHash
             ) | (
                 TransactionExpectedException::InsufficientMaxFeePerBlobGas,
-                VMError::TxValidation(TxValidationError::InsufficientMaxFeePerBlobGas {
+                TxValidationError::InsufficientMaxFeePerBlobGas {
                     base_fee_per_blob_gas: _,
                     tx_max_fee_per_blob_gas: _
-                })
+                }
             ) | (
                 TransactionExpectedException::InitcodeSizeExceeded,
-                VMError::TxValidation(TxValidationError::InitcodeSizeExceeded {
+                TxValidationError::InitcodeSizeExceeded {
                     max_size: _,
                     actual_size: _
-                })
+                }
             ) | (
                 TransactionExpectedException::Type4TxContractCreation,
-                VMError::TxValidation(TxValidationError::Type4TxContractCreation)
+                TxValidationError::Type4TxContractCreation
             ) | (
                 TransactionExpectedException::Other,
-                VMError::TxValidation(_) //TODO: Decide whether to support more specific errors, I think this is enough.
+                _ //TODO: Decide whether to support more specific errors, I think this is enough.
             )
         )
     })
