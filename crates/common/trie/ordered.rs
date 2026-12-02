@@ -8,7 +8,8 @@ use ethrex_rlp::encode::RLPEncode;
 
 use crate::{
     EMPTY_TRIE_HASH, Nibbles, NodeHash, NodeRef, ValueRLP,
-    node::{BranchNode, ExtensionNode, LeafNode},
+    node::{BranchNode, ExtensionNode},
+    rlp::encode_leaf_into_vec,
 };
 
 /// The shape of an ordered trie with a given number of items.
@@ -67,9 +68,22 @@ impl OrderedTrie {
         value: ValueRLP,
         crypto: &(impl Crypto + ?Sized),
     ) -> NodeHash {
+        self.leaf_hash_ref(index, &value, crypto)
+    }
+
+    /// Borrowing variant of [`Self::leaf_hash`] that hashes the RLP-encoded leaf directly
+    /// from `value` without cloning the value bytes.
+    pub fn leaf_hash_ref(
+        &self,
+        index: usize,
+        value: &[u8],
+        crypto: &(impl Crypto + ?Sized),
+    ) -> NodeHash {
         let key = &self.keys[index];
         let partial = key.slice(self.leaf_depths[index], key.len());
-        LeafNode::new(partial, value).compute_hash(crypto)
+        let mut buf = Vec::with_capacity(64 + value.len());
+        encode_leaf_into_vec(&partial, value, &mut buf);
+        NodeHash::from_encoded(&buf, crypto)
     }
 
     /// The root hash of the trie whose leaves have the given hashes, by index.

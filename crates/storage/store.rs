@@ -2132,6 +2132,35 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Looks up invalid-chain entries for two block hashes (typically a child and its parent)
+    /// in a single blocking DB roundtrip on the Engine API hot path.
+    pub async fn get_latest_valid_ancestors_pair(
+        &self,
+        first: BlockHash,
+        second: BlockHash,
+    ) -> Result<(Option<BlockHash>, Option<BlockHash>), StoreError> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let txn = backend.begin_read()?;
+            let first_val = txn
+                .get(INVALID_CHAINS, first.as_bytes())?
+                .map(|bytes| H256::decode(bytes.as_slice()))
+                .transpose()
+                .map_err(StoreError::from)?;
+            let second_val = if first == second {
+                first_val
+            } else {
+                txn.get(INVALID_CHAINS, second.as_bytes())?
+                    .map(|bytes| H256::decode(bytes.as_slice()))
+                    .transpose()
+                    .map_err(StoreError::from)?
+            };
+            Ok((first_val, second_val))
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
+    }
+
     /// Records a block that failed validation so it can be served by
     /// `debug_getBadBlocks`. The list is bounded to [`MAX_BAD_BLOCKS`] entries,
     /// kept sorted by descending block number, with the oldest dropped once the

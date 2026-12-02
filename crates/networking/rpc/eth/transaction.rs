@@ -166,33 +166,42 @@ impl RpcHandler for CallRequest {
             Some(bo) => Some(bo.apply_to(header.clone(), &chain_config)?),
             None => None,
         };
-        let env_header = effective_header.as_ref().unwrap_or(&header);
-        let state_overrides = convert_state_overrides(
-            self.state_overrides.clone(),
-            &context.blockchain,
-            &chain_config,
-            env_header,
-        )?;
-        // Bounded by the node's RPC gas cap, whatever the request asks for.
-        let mut transaction = self.transaction.clone();
-        transaction.gas = Some(simulation_gas_limit(
-            transaction.gas,
-            env_header,
-            chain_config.fork(env_header.timestamp),
-            context.rpc_gas_cap,
-        ));
-        // Nothing an `eth_call` runs is ever submitted, so after Amsterdam it may spend its
-        // whole gas limit on execution, as geth lets it (the EIP-8037 execution cap is lifted).
-        let result = simulate_tx_with_overrides(
-            &transaction,
-            &header,
-            effective_header.as_ref(),
-            context.storage,
-            context.blockchain,
-            state_overrides.as_ref(),
-            ExecutionGasCap::Lifted,
-        )?;
-        serde_json::to_value(format!("0x{:#x}", result.output()))
+        let state_overrides_req = self.state_overrides.clone();
+        let transaction_req = self.transaction.clone();
+        let storage = context.storage;
+        let blockchain = context.blockchain;
+        let rpc_gas_cap = context.rpc_gas_cap;
+        let output = crate::eth::run_rpc_evm_blocking(move || {
+            let env_header = effective_header.as_ref().unwrap_or(&header);
+            let state_overrides = convert_state_overrides(
+                state_overrides_req,
+                &blockchain,
+                &chain_config,
+                env_header,
+            )?;
+            // Bounded by the node's RPC gas cap, whatever the request asks for.
+            let mut transaction = transaction_req;
+            transaction.gas = Some(simulation_gas_limit(
+                transaction.gas,
+                env_header,
+                chain_config.fork(env_header.timestamp),
+                rpc_gas_cap,
+            ));
+            // Nothing an `eth_call` runs is ever submitted, so after Amsterdam it may spend its
+            // whole gas limit on execution, as geth lets it (the EIP-8037 execution cap is lifted).
+            let result = simulate_tx_with_overrides(
+                &transaction,
+                &header,
+                effective_header.as_ref(),
+                storage,
+                blockchain,
+                state_overrides.as_ref(),
+                ExecutionGasCap::Lifted,
+            )?;
+            Ok(result.output())
+        })
+        .await?;
+        serde_json::to_value(format!("0x{output:#x}"))
             .map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
