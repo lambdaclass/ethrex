@@ -33,6 +33,7 @@ indexmap.workspace = true
 [features]
 default = []
 rocksdb = ["dep:rocksdb"]
+rocksdb-io-uring = ["rocksdb", "rocksdb/io-uring"]
 testing = []
 
 [dev-dependencies]
