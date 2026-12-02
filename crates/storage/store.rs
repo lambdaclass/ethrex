@@ -3895,20 +3895,49 @@ impl Store {
 
         if !trie_indices.is_empty() {
             // Fall back to the regular trie path for any addresses whose path
-            // hasn't been swept by the FKV generator yet. Parallelized to
-            // recover the per-address fan-out the pre-batch `par_iter` path
-            // had, which matters during initial sync when most addresses
-            // miss FKV.
+            // hasn't been swept by the FKV generator yet. Uses `std::thread::scope`
+            // (matching the FKV branch above) rather than the global Rayon pool so
+            // callers on dedicated I/O pools cannot form a Rayon wait cycle.
             let state_trie = self.open_state_trie(state_root)?;
-            let fetched: Result<Vec<(usize, Option<AccountState>)>, StoreError> = trie_indices
-                .par_iter()
-                .map(|&i| {
-                    self.get_account_state_from_trie(&state_trie, addresses[i])
-                        .map(|s| (i, s))
-                })
-                .collect();
-            for (i, s) in fetched? {
-                results[i] = s;
+            if trie_indices.len() <= 1 {
+                let i = trie_indices[0];
+                results[i] = self.get_account_state_from_trie(&state_trie, addresses[i])?;
+            } else {
+                let workers = trie_indices.len().min(8);
+                let chunk = trie_indices.len().div_ceil(workers);
+                let fetched: Result<Vec<(usize, Option<AccountState>)>, StoreError> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = trie_indices
+                            .chunks(chunk)
+                            .map(|ck| {
+                                let trie_ref = &state_trie;
+                                scope.spawn(move || {
+                                    let mut local = Vec::with_capacity(ck.len());
+                                    for &i in ck {
+                                        local.push((
+                                            i,
+                                            self.get_account_state_from_trie(
+                                                trie_ref,
+                                                addresses[i],
+                                            )?,
+                                        ));
+                                    }
+                                    Ok::<_, StoreError>(local)
+                                })
+                            })
+                            .collect();
+                        let mut all = Vec::with_capacity(trie_indices.len());
+                        for h in handles {
+                            let part = h.join().map_err(|_| {
+                                StoreError::Custom("account trie prefetch worker panicked".into())
+                            })??;
+                            all.extend(part);
+                        }
+                        Ok(all)
+                    });
+                for (i, s) in fetched? {
+                    results[i] = s;
+                }
             }
         }
 
@@ -4062,27 +4091,56 @@ impl Store {
 
         if !trie_indices.is_empty() {
             // Fall back to the regular single-slot path for any slot whose path
-            // hasn't been swept by the FKV generator yet. Reusing
-            // `get_storage_at_root_with_known_storage_root` guarantees the
-            // trie-walk fallback is byte-identical to the unbatched read,
-            // including its own per-slot FKV / EMPTY_TRIE_HASH handling.
-            // Parallelized to recover the per-slot fan-out the pre-batch
-            // `par_iter` prefetch path had.
-            let fetched: Result<Vec<(usize, Option<U256>)>, StoreError> = trie_indices
-                .par_iter()
-                .map(|&i| {
-                    let (account_hash, storage_root, slot) = slots[i];
-                    self.get_storage_at_root_with_known_storage_root(
-                        state_root,
-                        account_hash,
-                        storage_root,
-                        slot,
-                    )
-                    .map(|v| (i, v))
-                })
-                .collect();
-            for (i, v) in fetched? {
-                results[i] = v;
+            // hasn't been swept by the FKV generator yet. Uses `std::thread::scope`
+            // (matching the FKV branch above) rather than the global Rayon pool so
+            // callers on dedicated I/O pools cannot form a Rayon wait cycle.
+            if trie_indices.len() <= 1 {
+                let i = trie_indices[0];
+                let (account_hash, storage_root, slot) = slots[i];
+                results[i] = self.get_storage_at_root_with_known_storage_root(
+                    state_root,
+                    account_hash,
+                    storage_root,
+                    slot,
+                )?;
+            } else {
+                let workers = trie_indices.len().min(8);
+                let chunk = trie_indices.len().div_ceil(workers);
+                let fetched: Result<Vec<(usize, Option<U256>)>, StoreError> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = trie_indices
+                            .chunks(chunk)
+                            .map(|ck| {
+                                scope.spawn(move || {
+                                    let mut local = Vec::with_capacity(ck.len());
+                                    for &i in ck {
+                                        let (account_hash, storage_root, slot) = slots[i];
+                                        local.push((
+                                            i,
+                                            self.get_storage_at_root_with_known_storage_root(
+                                                state_root,
+                                                account_hash,
+                                                storage_root,
+                                                slot,
+                                            )?,
+                                        ));
+                                    }
+                                    Ok::<_, StoreError>(local)
+                                })
+                            })
+                            .collect();
+                        let mut all = Vec::with_capacity(trie_indices.len());
+                        for h in handles {
+                            let part = h.join().map_err(|_| {
+                                StoreError::Custom("storage trie prefetch worker panicked".into())
+                            })??;
+                            all.extend(part);
+                        }
+                        Ok(all)
+                    });
+                for (i, v) in fetched? {
+                    results[i] = v;
+                }
             }
         }
 

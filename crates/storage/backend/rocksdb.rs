@@ -613,7 +613,10 @@ impl StorageReadView for RocksDBReadTx {
                 .collect();
         };
         let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
-        let read_opts = ReadOptions::default();
+        #[cfg_attr(not(feature = "rocksdb-io-uring"), expect(unused_mut))]
+        let mut read_opts = ReadOptions::default();
+        #[cfg(feature = "rocksdb-io-uring")]
+        read_opts.set_async_io(true);
         self.db
             .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
             .into_iter()
@@ -857,6 +860,8 @@ impl StorageReadView for RocksDBSnapshotReadTx {
         let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
         let mut read_opts = ReadOptions::default();
         read_opts.set_snapshot(&self.snapshot);
+        #[cfg(feature = "rocksdb-io-uring")]
+        read_opts.set_async_io(true);
         self.db_ref()
             .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
             .into_iter()
