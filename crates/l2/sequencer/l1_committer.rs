@@ -938,6 +938,7 @@ impl L1Committer {
                         block_gas_used: potential_batch_block.header.gas_used,
                         burned_fees: None,
                         tx_gas_breakdowns: Vec::new(),
+                        precomputed_receipts_root_and_bloom: None,
                     },
                 )?;
             } else {

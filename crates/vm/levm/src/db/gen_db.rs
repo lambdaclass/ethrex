@@ -575,7 +575,9 @@ impl GeneralizedDatabase {
     /// Gets mutable reference of an account
     /// Warning: Use directly only if outside of the EVM, otherwise use `vm.get_account_mut` because it contemplates call frame backups.
     pub fn get_account_mut(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
-        if let Some(touched) = self.tx_touched.as_mut() {
+        if let Some(touched) = self.tx_touched.as_mut()
+            && touched.accounts.last() != Some(&address)
+        {
             touched.accounts.push(address);
         }
         let acc = self.load_account(address)?;
@@ -1146,7 +1148,9 @@ impl<'a> VM<'a> {
 
     */
     pub fn get_account_mut(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
-        if let Some(touched) = self.db.tx_touched.as_mut() {
+        if let Some(touched) = self.db.tx_touched.as_mut()
+            && touched.accounts.last() != Some(&address)
+        {
             touched.accounts.push(address);
         }
         // Backup must be taken before mark_modified flips `exists` to true.
@@ -1374,7 +1378,9 @@ impl<'a> VM<'a> {
             }
         }
 
-        if let Some(touched) = self.db.tx_touched.as_mut() {
+        if let Some(touched) = self.db.tx_touched.as_mut()
+            && touched.slots.last() != Some(&(address, key))
+        {
             touched.slots.push((address, key));
         }
         let account = self.get_account_mut(address)?;
@@ -1469,5 +1475,21 @@ mod tx_reads_tests {
         assert_eq!(reads.accounts[&holder()].info.balance, U256::from(10));
         assert_eq!(reads.slots[&(holder(), key)], U256::from(5));
         assert!(!reads.accounts.contains_key(&Address::repeat_byte(2)));
+    }
+
+    #[test]
+    fn tx_touched_deduplicates_consecutive_account_mutations() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.tx_touched = Some(TxTouched::default());
+        let other = Address::repeat_byte(2);
+
+        db.get_account_mut(holder()).unwrap();
+        db.get_account_mut(holder()).unwrap();
+        db.get_account_mut(other).unwrap();
+        db.get_account_mut(other).unwrap();
+        db.get_account_mut(holder()).unwrap();
+
+        let touched = db.tx_touched.take().unwrap();
+        assert_eq!(touched.accounts, vec![holder(), other, holder()]);
     }
 }

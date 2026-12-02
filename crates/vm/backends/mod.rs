@@ -497,6 +497,10 @@ pub struct BlockExecutionResult {
     /// re-derived data. Used by `validate_gas_used` mismatch logging to localize
     /// which tx and which dimension caused the divergence.
     pub tx_gas_breakdowns: Vec<TxGasBreakdown>,
+    /// Optional `(receipts_root, logs_bloom)` streamed concurrently during block execution.
+    /// When `Some`, callers may validate directly against the block header instead of
+    /// rehashing all receipts serially after execution completes.
+    pub precomputed_receipts_root_and_bloom: Option<(ethrex_common::H256, ethrex_common::Bloom)>,
 }
 
 /// Per-tx gas-dimension snapshot captured at the block-execution boundary.
