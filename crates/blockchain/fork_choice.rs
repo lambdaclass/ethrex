@@ -111,36 +111,49 @@ pub async fn apply_fork_choice(
     };
 
     let latest = store.get_latest_block_number()?;
-    let head_is_canonical = is_canonical(store, head.number, head_hash).await?;
+    let direct_child_of_latest = head.number == latest.saturating_add(1)
+        && store
+            .get_block_header(latest)?
+            .is_some_and(|latest_header| latest_header.hash() == head.parent_hash);
 
-    // execution-apis PR 786: the no-reorg skip is only allowed when there is a known
-    // finalized block and the head is at or below it on the canonical chain. Skipping for
-    // unfinalized canonical ancestors is no longer permitted - those must trigger a reorg.
-    //
-    // `head.number < latest` is the strict-ancestor check; equality (head IS the current
-    // canonical head) falls through to normal FCU so the CL can still build a payload on
-    // top, mirroring geth's `head == current_head` carve-out in `eth/catalyst/api.go`.
-    //
-    // Also require that head's state is actually reachable from disk. After enough
-    // commits past head, the head's state root is no longer present in the trie
-    // (the disk root has moved forward). Treating that FCU as a no-op would let the
-    // CL move on and then fail downstream during `engine_getPayload` with a confusing
-    // "state root missing" error. Falling through here lets the regular path detect
-    // the missing state via the `has_state_root` check below and route the FCU into
-    // the deep-reorg apply path, which installs the overlay that makes head's state
-    // readable again.
-    if let Some(stored_finalized) = store.get_finalized_block_number().await?
-        && head.number < latest
-        && head.number <= stored_finalized
-        && head_is_canonical
-        && store.has_state_root(head.state_root)?
-    {
-        return Err(InvalidForkChoice::NewHeadAlreadyCanonical);
-    }
+    let (head_is_canonical, new_canonical_blocks) = if direct_child_of_latest {
+        // Common Engine API path (normal head extension): `head` is a direct child of the
+        // current canonical head, so it is not yet canonical, cannot be below finalized,
+        // links directly to `latest`, and has reorg_depth == 0.
+        (false, vec![(head.number, head_hash)])
+    } else {
+        let head_is_canonical = is_canonical(store, head.number, head_hash).await?;
 
-    // Find blocks that will be part of the new canonical chain.
-    let Some(new_canonical_blocks) = find_link_with_canonical_chain(store, &head).await? else {
-        return Err(InvalidForkChoice::UnlinkedHead);
+        // execution-apis PR 786: the no-reorg skip is only allowed when there is a known
+        // finalized block and the head is at or below it on the canonical chain. Skipping for
+        // unfinalized canonical ancestors is no longer permitted - those must trigger a reorg.
+        //
+        // `head.number < latest` is the strict-ancestor check; equality (head IS the current
+        // canonical head) falls through to normal FCU so the CL can still build a payload on
+        // top, mirroring geth's `head == current_head` carve-out in `eth/catalyst/api.go`.
+        //
+        // Also require that head's state is actually reachable from disk. After enough
+        // commits past head, the head's state root is no longer present in the trie
+        // (the disk root has moved forward). Treating that FCU as a no-op would let the
+        // CL move on and then fail downstream during `engine_getPayload` with a confusing
+        // "state root missing" error. Falling through here lets the regular path detect
+        // the missing state via the `has_state_root` check below and route the FCU into
+        // the deep-reorg apply path, which installs the overlay that makes head's state
+        // readable again.
+        if let Some(stored_finalized) = store.get_finalized_block_number().await?
+            && head.number < latest
+            && head.number <= stored_finalized
+            && head_is_canonical
+            && store.has_state_root(head.state_root)?
+        {
+            return Err(InvalidForkChoice::NewHeadAlreadyCanonical);
+        }
+
+        // Find blocks that will be part of the new canonical chain.
+        let Some(new_canonical_blocks) = find_link_with_canonical_chain(store, &head).await? else {
+            return Err(InvalidForkChoice::UnlinkedHead);
+        };
+        (head_is_canonical, new_canonical_blocks)
     };
 
     let (link_block_number, link_block_hash) = match new_canonical_blocks.last() {
@@ -173,12 +186,14 @@ pub async fn apply_fork_choice(
             .saturating_sub(1)
     };
     let reorg_depth = latest.saturating_sub(canonical_link_height);
-    let ceiling = compute_reorg_ceiling(store, latest, max_reorg_depth).await?;
-    if reorg_depth > ceiling {
-        return Err(InvalidForkChoice::TooDeepReorg {
-            reorg_depth,
-            limit: ceiling,
-        });
+    if reorg_depth > 0 {
+        let ceiling = compute_reorg_ceiling(store, latest, max_reorg_depth).await?;
+        if reorg_depth > ceiling {
+            return Err(InvalidForkChoice::TooDeepReorg {
+                reorg_depth,
+                limit: ceiling,
+            });
+        }
     }
 
     // Check that finalized and safe blocks are part of the new canonical chain.

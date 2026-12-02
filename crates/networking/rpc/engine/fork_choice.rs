@@ -326,11 +326,29 @@ async fn handle_forkchoice(
         "New fork choice update",
     );
 
-    if let Some(latest_valid_hash) = context
+    let head_block = context
         .storage
-        .get_latest_valid_ancestor(fork_choice_state.head_block_hash)
-        .await?
-    {
+        .get_block_header_by_hash(fork_choice_state.head_block_hash)?;
+    let (head_invalid, parent_invalid) = match &head_block {
+        Some(head_block) => {
+            context
+                .storage
+                .get_latest_valid_ancestors_pair(
+                    fork_choice_state.head_block_hash,
+                    head_block.parent_hash,
+                )
+                .await?
+        }
+        None => (
+            context
+                .storage
+                .get_latest_valid_ancestor(fork_choice_state.head_block_hash)
+                .await?,
+            None,
+        ),
+    };
+
+    if let Some(latest_valid_hash) = head_invalid {
         return Ok((
             None,
             ForkChoiceResponse::from(PayloadStatus::invalid_with(
@@ -341,13 +359,8 @@ async fn handle_forkchoice(
     }
 
     // Check parent block hash in invalid_ancestors (if head block exists)
-    if let Some(head_block) = context
-        .storage
-        .get_block_header_by_hash(fork_choice_state.head_block_hash)?
-        && let Some(latest_valid_hash) = context
-            .storage
-            .get_latest_valid_ancestor(head_block.parent_hash)
-            .await?
+    if let Some(head_block) = head_block
+        && let Some(latest_valid_hash) = parent_invalid
     {
         // Invalidate the child too
         context
@@ -381,60 +394,26 @@ async fn handle_forkchoice(
     .await
     {
         Ok(head) => {
+            // Immediately invalidate any in-flight mempool sweep from an older canonical head
+            // before fetching the block body or modifying the pool (also covers missing bodies).
+            let fcu_generation = context.blockchain.invalidate_fcu_pool_maintenance();
             // Fork Choice was succesful, the node is up to date with the current chain
             context.blockchain.set_synced();
             // Remove included transactions from the mempool after we accept the fork choice
             // TODO(#797): The remove of transactions from the mempool could be incomplete (i.e. REORGS)
             match context.storage.get_block_by_hash(head.hash()).await {
                 Ok(Some(block)) => {
-                    // Remove executed transactions from mempool
+                    // Remove executed transactions from mempool under a single write lock.
                     context
                         .blockchain
                         .remove_block_transactions_from_pool(&block)?;
-                    // Reset the pool against on-chain nonces (head-block pruning
-                    // above misses txs mined in non-head blocks and txs that lost
-                    // to a same-nonce replacement). This batch-reads every pooled
-                    // sender's account, so it is offloaded to the blocking pool.
-                    // Best-effort housekeeping: a state-read failure here must
-                    // not fail an otherwise-successful FCU, so log and continue
-                    // rather than propagating. The next FCU re-runs the sweep.
-                    let blockchain = context.blockchain.clone();
-                    let head_header = block.header.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        blockchain.remove_stale_txs(&head_header)
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            warn!("Failed to prune stale txs from mempool after fork choice: {err}")
-                        }
-                        Err(err) => {
-                            warn!("Stale-tx pruning task failed to join after fork choice: {err}")
-                        }
-                    }
-                    // Re-simulate pending frame txs (EIP-8141) whose validity may
-                    // have changed because of this block, evicting any that no
-                    // longer pass. This runs an EVM validation-prefix simulation
-                    // per pending frame tx, so it is offloaded to the blocking
-                    // pool to avoid stalling the async FCU worker. Best-effort
-                    // housekeeping (local peer policy): a failure must not fail an
-                    // otherwise-successful FCU, so log and continue. (Running it
-                    // fully outside the FCU handler is a deferred follow-up.)
-                    let blockchain = context.blockchain.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        blockchain.revalidate_frame_txs_after_block(&block)
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => warn!(
-                            "Failed to revalidate pending frame txs from mempool after fork choice: {err}"
-                        ),
-                        Err(err) => warn!(
-                            "Frame-tx revalidation task failed to join after fork choice: {err}"
-                        ),
-                    }
+                    // Run full-pool stale-nonce pruning and EIP-8141 frame-tx revalidation
+                    // on a single bounded latest-head background worker (generation-guarded
+                    // against reorgs) so FCU responds immediately without awaiting full-pool
+                    // RocksDB batch reads or EVM frame re-simulations.
+                    context
+                        .blockchain
+                        .enqueue_fcu_pool_maintenance(fcu_generation, block);
                 }
                 Ok(None) => {
                     warn!(
