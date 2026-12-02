@@ -504,6 +504,11 @@ impl OpcodeHandler for OpJumpIHandler {
 /// dispatch would have logged.
 #[inline(always)]
 fn jump(vm: &mut VM<'_>, target: usize, parent_gas_cost: u64) -> Result<(), VMError> {
+    if vm.is_cancelled() {
+        return Err(VMError::from(crate::errors::InternalError::Custom(
+            "execution cancelled".to_string(),
+        )));
+    }
     // Check target address validity: the target has to be a JUMPDEST that is not part
     // of a literal (aka. a PUSH immediate). Both are answered by the bitmap, which only
     // has bits set for JUMPDESTs reached by the opcode walk.

@@ -595,7 +595,16 @@ impl NodeRef {
 
     pub fn compute_hash_ref(&self, crypto: &(impl Crypto + ?Sized)) -> &NodeHash {
         match self {
-            NodeRef::Node(node, hash) => hash.get_or_init(|| node.compute_hash(crypto)),
+            NodeRef::Node(node, hash) => {
+                if let Some(h) = hash.get() {
+                    return h;
+                }
+                // Run (potentially parallel) child memoization before entering `OnceLock::get_or_init`
+                // so Rayon work-stealing cannot re-enter the same lock and deadlock.
+                let mut buf = Vec::new();
+                node.memoize_hashes(&mut buf, crypto);
+                hash.get_or_init(|| node.compute_hash(crypto))
+            }
             NodeRef::Hash(hash) => hash,
         }
     }

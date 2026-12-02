@@ -734,7 +734,7 @@ pub struct PrewarmedTxMap {
 #[cfg(feature = "rayon")]
 #[derive(Default)]
 struct PrewarmedTxMapInner {
-    map: FxHashMap<H256, (WarmedTx, usize)>,
+    map: SeededHashMap<H256, (WarmedTx, usize)>,
     total_bytes: usize,
 }
 
@@ -1072,23 +1072,28 @@ impl WarmedTx {
     /// Approximate heap footprint in bytes for bounding retained pre-slot snapshots.
     #[cfg(feature = "rayon")]
     fn estimated_bytes(&self) -> usize {
+        // Include map-entry overhead plus Vec capacities and full `Code::size()` (padded
+        // dispatch buffer + jumpdest bitmap) so the 32 MiB cap does not undercount.
         let mut bytes = std::mem::size_of::<Self>()
-            + self.account_reads.len() * std::mem::size_of::<AccountReadCheck>()
-            + self.accounts.len() * std::mem::size_of::<AccountWrite>()
-            + self.slots.len() * std::mem::size_of::<SlotWrite>()
-            + self.cold_checked_addresses.len() * std::mem::size_of::<Address>()
+            + 64
+            + self.account_reads.capacity() * std::mem::size_of::<AccountReadCheck>()
+            + self.accounts.capacity() * std::mem::size_of::<AccountWrite>()
+            + self.slots.capacity() * std::mem::size_of::<SlotWrite>()
+            + self.cold_checked_addresses.capacity() * std::mem::size_of::<Address>()
+            + self.slot_reads.capacity() * std::mem::size_of::<(Address, Vec<(H256, U256)>)>()
+            + self.codes.capacity() * std::mem::size_of::<Code>()
             + self.report.output.len();
         for (_, slots) in &self.slot_reads {
-            bytes += std::mem::size_of::<(Address, Vec<(H256, U256)>)>()
-                + slots.len() * std::mem::size_of::<(H256, U256)>();
+            bytes = bytes.saturating_add(slots.capacity() * std::mem::size_of::<(H256, U256)>());
         }
         for code in &self.codes {
-            bytes += code.len();
+            bytes = bytes.saturating_add(code.size());
         }
+        bytes = bytes.saturating_add(self.report.logs.capacity() * std::mem::size_of::<Log>());
         for log in &self.report.logs {
-            bytes += std::mem::size_of::<Log>()
-                + log.topics.len() * std::mem::size_of::<H256>()
-                + log.data.len();
+            bytes = bytes.saturating_add(
+                log.topics.capacity() * std::mem::size_of::<H256>() + log.data.len(),
+            );
         }
         bytes
     }
@@ -1562,12 +1567,12 @@ impl OverlayAccount {
 #[derive(Default)]
 struct OverlayLog {
     commit_id: usize,
-    accounts: FxHashMap<Address, Vec<(usize, OverlayAccount)>>,
-    slots: FxHashMap<(Address, H256), Vec<(usize, U256)>>,
-    codes: FxHashMap<H256, Code>,
+    accounts: SeededHashMap<Address, Vec<(usize, OverlayAccount)>>,
+    slots: SeededHashMap<(Address, H256), Vec<(usize, U256)>>,
+    codes: SeededHashMap<H256, Code>,
     /// Commit IDs at which each address's storage was cleared by destruction, kept in
     /// ascending order so point-in-time snapshots always see the latest clear `<= snap_id`.
-    cleared_storage: FxHashMap<Address, Vec<usize>>,
+    cleared_storage: SeededHashMap<Address, Vec<usize>>,
 }
 
 #[cfg(feature = "rayon")]
@@ -2028,12 +2033,8 @@ impl WarmedTxs {
     #[cfg(feature = "rayon")]
     fn has_warmed(&self, position: usize) -> bool {
         self.slots.get(position).is_some_and(|entry| {
-            entry
-                .slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .tx
-                .is_some()
+            let slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.tx.is_some() || slot.in_flight || slot.rewarm_count > 0
         })
     }
 
@@ -2155,8 +2156,12 @@ impl WarmedTxs {
     fn put(&self, position: usize, warmed: WarmedTx) {
         if let Some(entry) = self.slots.get(position) {
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            // Never overwrite a slot that Wave-2 has already claimed (`in_flight`), already
+            // populated, or already re-warmed against a newer committed overlay.
+            if slot.in_flight || slot.tx.is_some() || slot.rewarm_count > 0 {
+                return;
+            }
             slot.tx = Some(warmed);
-            slot.in_flight = false;
             entry
                 .ready_for_wave2
                 .store(slot.rewarm_count < MAX_CONFLICT_REWARMS, Ordering::Release);
@@ -2400,35 +2405,49 @@ const WAVE2_LOOKAHEAD_WINDOW: usize = 64;
 /// Dedicated small thread pool for Wave-2 conflict re-warming so waiting/scanning never
 /// occupies global Rayon workers needed by the concurrent merkleizer.
 #[cfg(feature = "rayon")]
-fn wave2_rewarm_pool() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+fn wave2_rewarm_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let threads = match ethrex_common::utils::effective_fast_cpus() {
             0..=12 => 1,
             13..=16 => 2,
             _ => 4,
         };
-        rayon::ThreadPoolBuilder::new()
+        match rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("warm-rewarm-{i}"))
             .build()
-            .expect("Failed to create Wave-2 re-warm thread pool")
+        {
+            Ok(pool) => Some(pool),
+            Err(err) => {
+                ::tracing::warn!("Failed to create Wave-2 re-warm thread pool: {err}");
+                None
+            }
+        }
     })
+    .as_ref()
 }
 
 /// Dedicated 1-thread pool for streaming receipt trie & logs-bloom hashing during block execution.
 /// Keeping it at 1 thread ensures `Node::memoize_hashes` uses single-threaded 8-way AVX2 SIMD
 /// Keccak without spawning onto or contending with the global Rayon / merkleizer pools.
 #[cfg(feature = "rayon")]
-fn receipts_hasher_pool() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+fn receipts_hasher_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
+        match rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .thread_name(|_| "receipts-hasher".to_string())
             .build()
-            .expect("Failed to create streaming receipts hasher pool")
+        {
+            Ok(pool) => Some(pool),
+            Err(err) => {
+                ::tracing::warn!("Failed to create streaming receipts hasher pool: {err}");
+                None
+            }
+        }
     })
+    .as_ref()
 }
 
 #[cfg(feature = "rayon")]
@@ -2464,6 +2483,7 @@ impl StreamingReceiptsHasher {
     /// another block is concurrently streaming so independent imports fall back to batch hashing
     /// instead of blocking behind one another.
     fn try_start(capacity: usize) -> Option<Self> {
+        let pool = receipts_hasher_pool()?;
         if RECEIPTS_HASHER_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -2475,7 +2495,7 @@ impl StreamingReceiptsHasher {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<(Vec<Receipt>, H256, Bloom)>();
         let aborted = Arc::new(AtomicBool::new(false));
         let worker_aborted = aborted.clone();
-        receipts_hasher_pool().spawn(move || {
+        pool.spawn(move || {
             let _lease = lease;
             let mut receipts = Vec::with_capacity(capacity);
             let mut builder = ReceiptsTrieBuilder::new();
@@ -3360,6 +3380,25 @@ impl LEVM {
         #[cfg(feature = "rayon")]
         let _overlay_finish = warmed.map(OverlayFinishGuard);
         Self::prepare_block(block, db, vm_type, crypto)?;
+        // Publish system-contract writes (EIP-4788 / EIP-2935) into the committed overlay
+        // so Wave-2 workers re-warming transactions that read those slots see the updated values.
+        #[cfg(feature = "rayon")]
+        if let Some(warmed) = warmed
+            && (!db.current_accounts_state.is_empty() || !db.codes.is_empty())
+        {
+            let mut prep_accounts = Vec::with_capacity(db.current_accounts_state.len());
+            let mut prep_slots = Vec::new();
+            for (&addr, acc) in &db.current_accounts_state {
+                prep_accounts.push((addr, OverlayAccount::of(acc)));
+                for (&slot_key, &val) in &acc.storage {
+                    prep_slots.push(((addr, slot_key), val));
+                }
+            }
+            let prep_codes: Vec<Code> = db.codes.values().cloned().collect();
+            warmed
+                .overlay
+                .publish(&prep_accounts, &prep_slots, &prep_codes);
+        }
 
         // Compute base blob fee once for the entire block (block-invariant).
         let base_blob_fee_per_gas =
@@ -6068,6 +6107,8 @@ impl LEVM {
                 }
             }
         }
+        let discovery_gas_spent = std::sync::atomic::AtomicU64::new(0);
+        let discovery_gas_budget = header.gas_limit.saturating_mul(3).max(60_000_000);
         let passed = |unit: &WarmUnit<'_>| results.is_some_and(|results| results.passed(unit));
         let warm_one = |stack_pool: &mut Vec<Stack>,
                         memory_pool: &mut Vec<Memory>,
@@ -6110,7 +6151,7 @@ impl LEVM {
                         };
                         let coinbase_before = coinbase_balance(db, header.coinbase).ok();
                         db.tx_reads = Some(TxReads::default());
-                        let result = Self::run_tx_in_block(
+                        let result = Self::run_tx_in_block_with_cancel(
                             tx,
                             unit.sender,
                             header,
@@ -6127,6 +6168,7 @@ impl LEVM {
                             evm_config,
                             chain_id,
                             None,
+                            Some(should_stop),
                         );
                         match result {
                             Ok(Ok(report)) => {
@@ -6171,7 +6213,7 @@ impl LEVM {
                             }
                         }
                     }
-                    let _ = Self::execute_tx_in_block(
+                    let _ = Self::run_tx_in_block_with_cancel(
                         tx,
                         unit.sender,
                         header,
@@ -6188,13 +6230,34 @@ impl LEVM {
                         evm_config,
                         chain_id,
                         None,
+                        Some(should_stop),
                     );
                 }
                 warmed
             };
+            let unit_gas = unit.gas_limit();
             for _ in 0..passes {
                 if should_stop() || passed(unit) {
                     return;
+                }
+                let mut reserved = false;
+                let mut cur = discovery_gas_spent.load(Ordering::Relaxed);
+                while cur.saturating_add(unit_gas) <= discovery_gas_budget {
+                    match discovery_gas_spent.compare_exchange_weak(
+                        cur,
+                        cur.saturating_add(unit_gas),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            reserved = true;
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                if !reserved {
+                    break;
                 }
                 let pass_start = std::time::Instant::now();
                 let view = Arc::new(DiscoveryDb::new(store.clone()));
@@ -6370,7 +6433,9 @@ impl LEVM {
             }
         };
         let run_wave2 = |results: &WarmedTxs| {
-            let pool = wave2_rewarm_pool();
+            let Some(pool) = wave2_rewarm_pool() else {
+                return;
+            };
             let wave2_workers = pool.current_num_threads();
             pool.scope(|scope| {
                 for lane in 0..wave2_workers {
@@ -6428,7 +6493,7 @@ impl LEVM {
                                     let coinbase_before =
                                         coinbase_balance(&mut db, header.coinbase).ok();
                                     db.tx_reads = Some(TxReads::default());
-                                    let result = Self::run_tx_in_block(
+                                    let result = Self::run_tx_in_block_with_cancel(
                                         tx,
                                         tx_sender,
                                         header,
@@ -6445,6 +6510,7 @@ impl LEVM {
                                         evm_config,
                                         chain_id,
                                         None,
+                                        Some(should_stop),
                                     );
                                     let captured = match result {
                                         Ok(Ok(report)) => coinbase_before.and_then(|cb| {
@@ -6563,7 +6629,7 @@ impl LEVM {
                     {
                         let coinbase_before = coinbase_balance(&mut group_db, header.coinbase).ok();
                         group_db.tx_reads = Some(TxReads::default());
-                        let res = Self::run_tx_in_block(
+                        let res = Self::run_tx_in_block_with_cancel(
                             tx,
                             unit.sender,
                             header,
@@ -6580,6 +6646,7 @@ impl LEVM {
                             evm_config,
                             chain_id,
                             None,
+                            Some(should_stop),
                         );
                         match res {
                             Ok(Ok(report)) => {
@@ -6617,7 +6684,7 @@ impl LEVM {
                             }
                         }
                     }
-                    let _ = Self::execute_tx_in_block(
+                    let _ = Self::run_tx_in_block_with_cancel(
                         tx,
                         unit.sender,
                         header,
@@ -6636,6 +6703,7 @@ impl LEVM {
                         // Warming discards results; the EXECUTE precompile is not run
                         // here (the real execution path carries the validator).
                         None,
+                        Some(should_stop),
                     );
                 }
             });
@@ -6951,6 +7019,47 @@ impl LEVM {
         chain_id: u64,
         stateless_validator: Option<&dyn StatelessValidator>,
     ) -> Result<Result<ExecutionReport, VMError>, EvmError> {
+        Self::run_tx_in_block_with_cancel(
+            tx,
+            tx_sender,
+            block_header,
+            db,
+            vm_type,
+            base_blob_fee_per_gas,
+            stack_pool,
+            memory_pool,
+            initcode_pool,
+            substate_pool,
+            disable_balance_check,
+            disable_nonce_check,
+            crypto,
+            config,
+            chain_id,
+            stateless_validator,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_tx_in_block_with_cancel(
+        tx: &Transaction,
+        tx_sender: Address,
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        base_blob_fee_per_gas: U256,
+        stack_pool: &mut Vec<Stack>,
+        memory_pool: &mut Vec<Memory>,
+        initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: &mut Option<Substate>,
+        disable_balance_check: bool,
+        disable_nonce_check: bool,
+        crypto: &dyn Crypto,
+        config: EVMConfig,
+        chain_id: u64,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Result<ExecutionReport, VMError>, EvmError> {
         let mut env = Self::setup_env_with_config(
             tx,
             tx_sender,
@@ -6978,6 +7087,7 @@ impl LEVM {
             initcode_pool,
             Some(substate_pool),
         )?;
+        vm.cancel_check = cancel_check;
         let result = vm.execute();
         // Runs on both success and error paths (execute borrowed `vm` mutably but left it intact).
         vm.reclaim_into_with_substate(stack_pool, memory_pool, initcode_pool, Some(substate_pool));

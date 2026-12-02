@@ -415,6 +415,19 @@ impl Trie {
         if sorted_paths.is_empty() {
             return Ok(());
         }
+        // `collect_prefetch_targets` / `install_prefetch_targets` rely on lexicographic ordering
+        // to align `multi_get` results with trie branches; enforce it defensively for `pub` callers.
+        let owned_sorted;
+        let paths = if sorted_paths.windows(2).all(|w| w[0] <= w[1]) {
+            sorted_paths
+        } else {
+            owned_sorted = {
+                let mut v = sorted_paths.to_vec();
+                v.sort_unstable();
+                v
+            };
+            owned_sorted.as_slice()
+        };
         match &self.root {
             NodeRef::Hash(NodeHash::Hashed(_)) => {
                 // Resolve the root itself first, exactly like the first `insert`
@@ -449,7 +462,7 @@ impl Trie {
             };
 
             let mut to_fetch: Vec<Nibbles> = Vec::new();
-            collect_prefetch_targets(&root_node, &Nibbles::default(), sorted_paths, &mut to_fetch);
+            collect_prefetch_targets(&root_node, &Nibbles::default(), paths, &mut to_fetch);
             // Release the extra strong ref to the root before the mutable
             // install pass, so `Arc::make_mut` below sees strong count 1 (the
             // common single-owner case) and does not clone the resolved path.
@@ -464,7 +477,7 @@ impl Trie {
                 break;
             };
             let root_mut = Arc::make_mut(root_arc);
-            install_prefetch_targets(root_mut, &Nibbles::default(), sorted_paths, &mut results)?;
+            install_prefetch_targets(root_mut, &Nibbles::default(), paths, &mut results)?;
         }
 
         Ok(())

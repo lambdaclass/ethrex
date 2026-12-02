@@ -185,13 +185,13 @@ impl Stack {
             .checked_sub(1)
             .ok_or(ExceptionalHalt::StackOverflow)?;
 
-        #[expect(unsafe_code, reason = "index < STACK_LIMIT, next_offset < STACK_LIMIT")]
+        #[expect(
+            unsafe_code,
+            reason = "index < STACK_LIMIT, next_offset < STACK_LIMIT, index != next_offset"
+        )]
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.values.get_unchecked(index).0.as_ptr(),
-                self.values.get_unchecked_mut(next_offset).0.as_mut_ptr(),
-                U64_PER_U256,
-            );
+            let base = self.values.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(base.add(index), base.add(next_offset), 1);
         }
         self.offset = next_offset;
         Ok(())
@@ -296,13 +296,13 @@ impl Stack {
             .checked_sub(1)
             .ok_or(ExceptionalHalt::StackOverflow)?;
 
-        #[expect(unsafe_code, reason = "index < size, offset-1 >= 0")]
+        #[expect(
+            unsafe_code,
+            reason = "index < STACK_LIMIT, self.offset < STACK_LIMIT, index != self.offset"
+        )]
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.values.get_unchecked_mut(index).0.as_mut_ptr(),
-                self.values.get_unchecked_mut(self.offset).0.as_mut_ptr(),
-                U64_PER_U256,
-            );
+            let base = self.values.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(base.add(index), base.add(self.offset), 1);
         }
         Ok(())
     }
@@ -366,7 +366,8 @@ pub struct CallFrame {
     /// Bytecode to execute.
     /// Its hash field will be bogus for initcodes, as it is inaccessible to the VM
     /// unless associated to an account, which doesn't happen for its initcode.
-    pub bytecode: Code,
+    /// Kept `pub(crate)` so external callers cannot overwrite it without refreshing `dispatch_ptr`.
+    pub(crate) bytecode: Code,
     /// Thread-local handle to the compiled basic-block table for `bytecode`.
     pub(crate) basic_blocks: Option<crate::basic_block::BasicBlockHandle>,
     pub memory: Memory,
@@ -835,7 +836,7 @@ impl CallFrame {
     /// Reads the next opcode from the quickened dispatch buffer (with `0xEE` sentinels at
     /// fused basic-block starts) in a single pointer load with zero branch overhead.
     #[inline(always)]
-    pub fn next_quickened_opcode(&self) -> u8 {
+    pub(crate) fn next_quickened_opcode(&self) -> u8 {
         // SAFETY: `dispatch_ptr` points to either `bytecode.dispatch_buf()` or
         // `basic_blocks`'s `quickened` slice (same length `bytecode_len + BYTECODE_PADDING`),
         // both kept alive by `self`.

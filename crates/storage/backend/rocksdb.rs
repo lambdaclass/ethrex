@@ -135,9 +135,16 @@ impl RocksDBBackend {
         // by the filesystem (`use_direct_io_for_flush_and_compaction = true`), so multi-GB
         // compactions do not evict hot Ethereum state from RAM (especially on 32-64 GiB NUCs).
         let direct_compaction = match std::env::var("ETHREX_ROCKSDB_DIRECT_COMPACTION") {
-            Ok(raw) => match raw.trim().parse::<u64>() {
-                Ok(n) => n != 0,
-                Err(_) => raw.trim().parse::<bool>().unwrap_or(true),
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                value => {
+                    warn!(
+                        value,
+                        "Ignoring unparseable ETHREX_ROCKSDB_DIRECT_COMPACTION; expected 1/0, true/false, yes/no, or on/off"
+                    );
+                    ethrex_common::utils::supports_direct_io(path.as_ref())
+                }
             },
             Err(_) => ethrex_common::utils::supports_direct_io(path.as_ref()),
         };
@@ -671,6 +678,8 @@ impl StorageReadView for RocksDBReadTx {
         let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
         #[cfg_attr(not(feature = "rocksdb-io-uring"), expect(unused_mut))]
         let mut read_opts = ReadOptions::default();
+        // `warm_multi_get` is only called by bounded warmer I/O worker threads, keeping
+        // per-thread `io_uring` ring allocation bounded under `rocksdb-io-uring`.
         #[cfg(feature = "rocksdb-io-uring")]
         read_opts.set_async_io(true);
         self.db
@@ -695,10 +704,11 @@ impl StorageReadView for RocksDBReadTx {
                 .collect();
         };
         let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
-        #[cfg_attr(not(feature = "rocksdb-io-uring"), expect(unused_mut))]
-        let mut read_opts = ReadOptions::default();
-        #[cfg(feature = "rocksdb-io-uring")]
-        read_opts.set_async_io(true);
+        // Do not enable `set_async_io(true)` here: general `multi_get` is called from
+        // elastic Tokio `spawn_blocking` threads (RPC/P2P/sync), and RocksDB allocates an
+        // unbounded per-thread `io_uring` ring (~200 KiB RLIMIT_MEMLOCK) on each caller.
+        // `warm_multi_get` keeps async I/O restricted to bounded warmer I/O threads.
+        let read_opts = ReadOptions::default();
         self.db
             .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
             .into_iter()
@@ -942,8 +952,6 @@ impl StorageReadView for RocksDBSnapshotReadTx {
         let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
         let mut read_opts = ReadOptions::default();
         read_opts.set_snapshot(&self.snapshot);
-        #[cfg(feature = "rocksdb-io-uring")]
-        read_opts.set_async_io(true);
         self.db_ref()
             .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
             .into_iter()
