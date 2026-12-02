@@ -224,9 +224,8 @@ fn test_insufficient_gas_for_l1_fee_rejected() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                TxValidationError::L1GasReservationTooLow
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), TxValidationError::L1GasReservationTooLow)
         ),
         "Expected L1GasReservationTooLow, got {result:?}"
     );
@@ -547,9 +546,8 @@ fn test_eip7623_floor_plus_l1_gas_rejected_when_insufficient() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                TxValidationError::L1GasReservationTooLow
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), TxValidationError::L1GasReservationTooLow)
         ),
         "Expected L1GasReservationTooLow when gas_limit < floor + l1_gas, got {result:?}"
     );

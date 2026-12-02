@@ -661,12 +661,167 @@ impl GuestProgramState {
         // nodes the witness must hold; the list comes from a seeded map, so it is not sorted.
         let mut ordered: Vec<&AccountUpdate> = account_updates.iter().collect();
         ordered.sort_unstable_by_key(|update| update.address);
-        for update in ordered {
-            let hashed_address = *self
-                .account_hashes_by_address
-                .entry(update.address)
-                .or_insert_with(|| hash_address(&update.address, crypto));
 
+        // Pre-resolve hashed addresses once for all ordered updates, batching uncached
+        // addresses via SIMD keccak256_batch.
+        let mut hashed_addresses: Vec<H256> = vec![H256::zero(); ordered.len()];
+        let mut missing_addr_indices: Vec<usize> = Vec::new();
+        for (idx, update) in ordered.iter().enumerate() {
+            if let Some(&cached) = self.account_hashes_by_address.get(&update.address) {
+                hashed_addresses[idx] = cached;
+            } else {
+                missing_addr_indices.push(idx);
+            }
+        }
+        if !missing_addr_indices.is_empty() {
+            let mut raw_addrs: Vec<[u8; 20]> = Vec::with_capacity(missing_addr_indices.len());
+            for &idx in &missing_addr_indices {
+                raw_addrs.push(ordered[idx].address.to_fixed_bytes());
+            }
+            let mut digests = vec![[0u8; 32]; raw_addrs.len()];
+            let slices: Vec<&[u8]> = raw_addrs.iter().map(|a| a.as_slice()).collect();
+            crypto.keccak256_batch(&slices, &mut digests);
+            for (&idx, digest) in missing_addr_indices.iter().zip(digests) {
+                let h = H256(digest);
+                self.account_hashes_by_address
+                    .insert(ordered[idx].address, h);
+                hashed_addresses[idx] = h;
+            }
+        }
+
+        // Under native rayon execution, update and hash independent per-account storage
+        // tries in parallel before applying state_trie mutations. Require unique account
+        // addresses so multiple updates targeting the same account are serialized in order.
+        #[cfg(feature = "rayon")]
+        let all_unique_addrs = {
+            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                hashed_addresses.len(),
+                Default::default(),
+            );
+            hashed_addresses.iter().all(|h| seen.insert(*h))
+        };
+
+        #[cfg(feature = "rayon")]
+        let parallel_storage_roots: Option<rustc_hash::FxHashMap<H256, H256>> = if all_unique_addrs
+        {
+            use rayon::prelude::*;
+            let mut tasks: Vec<(H256, Trie, &AccountUpdate)> = Vec::new();
+            for (update, &hashed_address) in ordered.iter().zip(&hashed_addresses) {
+                if !update.removed && !update.added_storage.is_empty() {
+                    let trie = if update.removed_storage {
+                        Trie::default()
+                    } else {
+                        self.storage_tries
+                            .remove(&hashed_address)
+                            .unwrap_or_default()
+                    };
+                    tasks.push((hashed_address, trie, *update));
+                }
+            }
+            if tasks.len() >= 2 {
+                let results: Result<Vec<(H256, Trie, H256)>, GuestProgramStateError> = tasks
+                    .into_par_iter()
+                    .map(|(hashed_address, mut storage_trie, update)| {
+                        apply_storage_updates(&mut storage_trie, &update.added_storage, crypto)?;
+                        let storage_root = storage_trie.hash_no_commit(crypto);
+                        Ok((hashed_address, storage_trie, storage_root))
+                    })
+                    .collect();
+                let results = results?;
+                let mut roots = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                    results.len(),
+                    Default::default(),
+                );
+                for (hashed_address, storage_trie, storage_root) in results {
+                    self.storage_tries.insert(hashed_address, storage_trie);
+                    roots.insert(hashed_address, storage_root);
+                }
+                Some(roots)
+            } else {
+                for (hashed_address, trie, update) in tasks {
+                    if !update.removed_storage {
+                        self.storage_tries.insert(hashed_address, trie);
+                    }
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        // Fast path under std+rayon: when all addresses are unique, no accounts are removed,
+        // and the state trie root is a branch node, update all 16 top-level state-trie subtrees
+        // in parallel. Check eligibility before precomputing single-storage roots to avoid
+        // repeating work if the serial fallback is needed.
+        #[cfg(feature = "rayon")]
+        if all_unique_addrs
+            && ordered.len() >= 16
+            && !ordered.iter().any(|u| u.removed)
+            && self.state_trie.can_update_branch_buckets_parallel()?
+        {
+            let mut precomputed_storage_roots: Vec<Option<H256>> =
+                Vec::with_capacity(ordered.len());
+            for (update, &hashed_address) in ordered.iter().zip(&hashed_addresses) {
+                if let Some(info) = &update.info
+                    && let Some(code) = &update.code
+                {
+                    self.codes_hashed.insert(info.code_hash, code.clone());
+                }
+                if update.removed_storage && update.added_storage.is_empty() {
+                    self.storage_tries.remove(&hashed_address);
+                }
+                if update.added_storage.is_empty() {
+                    precomputed_storage_roots.push(None);
+                } else if let Some(storage_root) = parallel_storage_roots
+                    .as_ref()
+                    .and_then(|roots| roots.get(&hashed_address).copied())
+                {
+                    precomputed_storage_roots.push(Some(storage_root));
+                } else {
+                    if update.removed_storage {
+                        self.storage_tries.remove(&hashed_address);
+                    }
+                    let storage_trie = self.storage_tries.entry(hashed_address).or_default();
+                    apply_storage_updates(storage_trie, &update.added_storage, crypto)?;
+                    precomputed_storage_roots.push(Some(storage_trie.hash_no_commit(crypto)));
+                }
+            }
+            let entries: Vec<_> = ordered
+                .iter()
+                .zip(&hashed_addresses)
+                .zip(precomputed_storage_roots)
+                .map(|((&update, &hashed_address), storage_root)| {
+                    (hashed_address.0, (update, storage_root))
+                })
+                .collect();
+            let applied = self.state_trie.try_update_branch_buckets_parallel(
+                &entries,
+                crypto,
+                |existing, &(update, storage_root)| -> Result<Vec<u8>, GuestProgramStateError> {
+                    let mut account_state = match existing {
+                        Some(encoded_state) => AccountState::decode(&encoded_state)?,
+                        None => AccountState::default(),
+                    };
+                    if update.removed_storage {
+                        account_state.storage_root = EMPTY_TRIE_HASH;
+                    }
+                    if let Some(info) = &update.info {
+                        account_state.nonce = info.nonce;
+                        account_state.balance = info.balance;
+                        account_state.code_hash = info.code_hash;
+                    }
+                    if let Some(root) = storage_root {
+                        account_state.storage_root = root;
+                    }
+                    Ok(account_state.encode_to_vec())
+                },
+            )?;
+            if applied {
+                return Ok(());
+            }
+        }
+
+        for (update, hashed_address) in ordered.into_iter().zip(hashed_addresses) {
             if update.removed {
                 // Remove account from trie
                 self.state_trie.remove(hashed_address.as_bytes())?;
@@ -679,6 +834,9 @@ impl GuestProgramState {
                 };
                 if update.removed_storage {
                     account_state.storage_root = EMPTY_TRIE_HASH;
+                    if update.added_storage.is_empty() {
+                        self.storage_tries.remove(&hashed_address);
+                    }
                 }
                 if let Some(info) = &update.info {
                     account_state.nonce = info.nonce;
@@ -691,28 +849,30 @@ impl GuestProgramState {
                 }
                 // Store the added storage in the account's storage trie and compute its new root
                 if !update.added_storage.is_empty() {
-                    let storage_trie = self.storage_tries.entry(hashed_address).or_default();
-
-                    // Inserts must come before deletes, otherwise deletes might require extra nodes
-                    // Example:
-                    // If I have a branch node [A, B] and want to delete A and insert C
-                    // I will need to have B only if the deletion happens first
-                    let (deletes, inserts): (Vec<_>, Vec<_>) = update
-                        .added_storage
-                        .iter()
-                        .map(|(k, v)| (hash_key(k, crypto), v))
-                        .partition(|(_k, v)| v.is_zero());
-
-                    for (hashed_key, storage_value) in inserts {
-                        storage_trie.insert(hashed_key, storage_value.encode_to_vec())?;
+                    #[cfg(feature = "rayon")]
+                    if let Some(storage_root) = parallel_storage_roots
+                        .as_ref()
+                        .and_then(|roots| roots.get(&hashed_address).copied())
+                    {
+                        account_state.storage_root = storage_root;
+                    } else {
+                        if update.removed_storage {
+                            self.storage_tries.remove(&hashed_address);
+                        }
+                        let storage_trie = self.storage_tries.entry(hashed_address).or_default();
+                        apply_storage_updates(storage_trie, &update.added_storage, crypto)?;
+                        account_state.storage_root = storage_trie.hash_no_commit(crypto);
                     }
 
-                    for (hashed_key, _) in deletes {
-                        storage_trie.remove(&hashed_key)?;
+                    #[cfg(not(feature = "rayon"))]
+                    {
+                        if update.removed_storage {
+                            self.storage_tries.remove(&hashed_address);
+                        }
+                        let storage_trie = self.storage_tries.entry(hashed_address).or_default();
+                        apply_storage_updates(storage_trie, &update.added_storage, crypto)?;
+                        account_state.storage_root = storage_trie.hash_no_commit(crypto);
                     }
-
-                    let storage_root = storage_trie.hash_no_commit(crypto);
-                    account_state.storage_root = storage_root;
                 }
 
                 self.state_trie.insert(
@@ -1118,6 +1278,45 @@ fn collect_accounts_from_node(
             }
         }
     }
+}
+
+fn apply_storage_updates(
+    storage_trie: &mut Trie,
+    added_storage: &crate::seeded_hash::SeededHashMap<H256, U256>,
+    crypto: &dyn Crypto,
+) -> Result<(), GuestProgramStateError> {
+    if added_storage.len() >= 2 {
+        let mut keys: Vec<&H256> = Vec::with_capacity(added_storage.len());
+        let mut vals: Vec<&U256> = Vec::with_capacity(added_storage.len());
+        for (k, v) in added_storage {
+            keys.push(k);
+            vals.push(v);
+        }
+        let slices: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
+        let mut digests = vec![[0u8; 32]; keys.len()];
+        crypto.keccak256_batch(&slices, &mut digests);
+        let mut deletes: Vec<[u8; 32]> = Vec::new();
+        for (digest, &val) in digests.into_iter().zip(&vals) {
+            if val.is_zero() {
+                deletes.push(digest);
+            } else {
+                storage_trie.insert(digest.to_vec(), val.encode_to_vec())?;
+            }
+        }
+        for digest in deletes {
+            storage_trie.remove(&digest)?;
+        }
+    } else {
+        for (k, v) in added_storage {
+            let hashed_key = hash_key(k, crypto);
+            if v.is_zero() {
+                storage_trie.remove(&hashed_key)?;
+            } else {
+                storage_trie.insert(hashed_key, v.encode_to_vec())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn hash_address(address: &Address, crypto: &dyn Crypto) -> H256 {

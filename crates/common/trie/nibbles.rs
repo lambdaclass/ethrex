@@ -453,6 +453,32 @@ impl Nibbles {
         }
     }
 
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<u8> {
+        self.data.pop()
+    }
+
+    /// Splits incoming bytes (<= 32 bytes) into nibbles plus leaf flag (16) directly on the stack.
+    /// Returns `Some(len)` (<= 65) when `bytes.len() <= 32`, or `None` for longer keys.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub(crate) fn expand_bytes_into_stack(bytes: &[u8], out: &mut [u8; 65]) -> Option<usize> {
+        if bytes.len() > 32 {
+            return None;
+        }
+        let n = bytes.len() * 2;
+        unsafe {
+            expand_bytes_to_nibbles(bytes, out.as_mut_ptr());
+        }
+        out[n] = 16;
+        Some(n + 1)
+    }
+
+    #[inline]
+    pub(crate) fn count_common_prefix_slices(a: &[u8], b: &[u8]) -> usize {
+        count_common_prefix(a, b)
+    }
+
     /// Splits incoming bytes into nibbles and appends the leaf flag (a 16 nibble at the end)
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self::from_raw(bytes, true)
@@ -572,6 +598,37 @@ impl Nibbles {
     }
 
     /// Taken from https://github.com/citahub/cita_trie/blob/master/src/nibbles.rs#L56
+    /// Encodes the nibbles in compact form into `out` when it fits (all Ethereum
+    /// paths of <= 64 nibbles fit in 33 bytes), returning the populated slice length.
+    /// Returns `None` if `out` is too small.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub fn encode_compact_into<'a>(&self, out: &'a mut [u8]) -> Option<&'a [u8]> {
+        let is_leaf = self.is_leaf();
+        let mut hex = if is_leaf {
+            &self.data[0..self.data.len() - 1]
+        } else {
+            &self.data[0..]
+        };
+        let prefix_nibble = if hex.len() % 2 == 1 {
+            let v = 0x10 + hex[0];
+            hex = &hex[1..];
+            v
+        } else {
+            0x00
+        };
+        let pair_count = hex.len() / 2;
+        let total = 1 + pair_count;
+        if out.len() < total {
+            return None;
+        }
+        out[0] = prefix_nibble + if is_leaf { 0x20 } else { 0x00 };
+        unsafe {
+            pack_nibble_pairs(hex, out.as_mut_ptr().add(1));
+        }
+        Some(&out[..total])
+    }
+
     /// Encodes the nibbles in compact form
     #[allow(unsafe_code)]
     pub fn encode_compact(&self) -> Vec<u8> {

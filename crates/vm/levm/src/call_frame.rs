@@ -153,6 +153,64 @@ impl Stack {
         Ok(())
     }
 
+    #[inline(always)]
+    pub fn push_u64(&mut self, value: u64) -> Result<(), ExceptionalHalt> {
+        let next_offset = self
+            .offset
+            .checked_sub(1)
+            .ok_or(ExceptionalHalt::StackOverflow)?;
+
+        #[expect(unsafe_code, reason = "next_offset == self.offset - 1 >= 0")]
+        unsafe {
+            crate::opcode_handlers::bitwise_comparison::store_u64(
+                self.values.get_unchecked_mut(next_offset),
+                value,
+            );
+        }
+        self.offset = next_offset;
+
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn dup_dyn(&mut self, depth: usize) -> Result<(), ExceptionalHalt> {
+        let index = self
+            .offset
+            .checked_add(depth)
+            .filter(|&i| i < self.values.len())
+            .ok_or(ExceptionalHalt::StackUnderflow)?;
+        let next_offset = self
+            .offset
+            .checked_sub(1)
+            .ok_or(ExceptionalHalt::StackOverflow)?;
+
+        #[expect(unsafe_code, reason = "index < STACK_LIMIT, next_offset < STACK_LIMIT")]
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.values.get_unchecked(index).0.as_ptr(),
+                self.values.get_unchecked_mut(next_offset).0.as_mut_ptr(),
+                U64_PER_U256,
+            );
+        }
+        self.offset = next_offset;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn swap_dyn(&mut self, depth: usize) -> Result<(), ExceptionalHalt> {
+        let index = self
+            .offset
+            .checked_add(depth)
+            .filter(|&i| i < self.values.len())
+            .ok_or(ExceptionalHalt::StackUnderflow)?;
+        #[expect(unsafe_code, reason = "self.offset < index < STACK_LIMIT")]
+        unsafe {
+            assert_unchecked(self.offset < STACK_LIMIT);
+        }
+        self.values.swap(self.offset, index);
+        Ok(())
+    }
+
     #[inline]
     pub fn push_zero(&mut self) -> Result<(), ExceptionalHalt> {
         // Since the stack grows downwards, when an offset underflow is detected the stack is
@@ -291,38 +349,45 @@ impl Hash for Stack {
 /// One context can trigger another with opcodes like CALL or CREATE.
 /// Call frames relationships can be thought of as a parent-child relation.
 pub struct CallFrame {
-    /// Max gas a callframe can use
-    pub gas_limit: u64,
+    // --- Hot per-opcode fields packed together for cache-line locality ---
+    /// Program Counter
+    pub pc: usize,
     /// Keeps track of the remaining gas in the current context.
     ///
     /// This is a i64 for performance reasons, to allow faster gas cost substraction and checks.
     ///
     /// Additionally, gas limit won't be a problem since https://eips.ethereum.org/EIPS/eip-7825 limits it to 2^24, which is lower than i64::MAX.
     pub gas_remaining: i64,
-    /// Program Counter
-    pub pc: usize,
+    /// Pointer to the padded dispatch buffer (`quickened` when `basic_blocks` is attached,
+    /// otherwise `bytecode.dispatch_buf()`). Always valid for `0..bytecode.len() + BYTECODE_PADDING`.
+    pub(crate) dispatch_ptr: *const u8,
+    pub stack: Stack,
+    /// Bytecode to execute.
+    /// Its hash field will be bogus for initcodes, as it is inaccessible to the VM
+    /// unless associated to an account, which doesn't happen for its initcode.
+    pub bytecode: Code,
+    /// Thread-local handle to the compiled basic-block table for `bytecode`.
+    pub(crate) basic_blocks: Option<crate::basic_block::BasicBlockHandle>,
+    pub memory: Memory,
+    /// Data sent along the transaction. Empty in CREATE transactions.
+    pub calldata: CallData,
+    /// Indicates if current context is static (if it is, it can't alter state)
+    pub is_static: bool,
+    /// Max gas a callframe can use
+    pub gas_limit: u64,
+    // --- Warm / per-call metadata ---
     /// Address of the account that sent the message
     pub msg_sender: Address,
     /// Address of the recipient of the message
     pub to: Address,
     /// Address of the code to execute. Usually the same as `to`, but can be different
     pub code_address: Address,
-    /// Bytecode to execute.
-    /// Its hash field will be bogus for initcodes, as it is inaccessible to the VM
-    /// unless associated to an account, which doesn't happen for its initcode.
-    pub bytecode: Code,
     /// Value sent along the transaction
     pub msg_value: U256,
-    pub stack: Stack,
-    pub memory: Memory,
-    /// Data sent along the transaction. Empty in CREATE transactions.
-    pub calldata: CallData,
     /// Return data of the CURRENT CONTEXT (see docs for more details)
     pub output: Bytes,
     /// Return data of the SUB-CONTEXT (see docs for more details)
     pub sub_return_data: Bytes,
-    /// Indicates if current context is static (if it is, it can't alter state)
-    pub is_static: bool,
     /// Call stack current depth
     pub depth: usize,
     /// This is set to true if the function that created this callframe is CREATE or CREATE2
@@ -357,7 +422,7 @@ pub struct CallFrameBackup {
     /// Both maps are seeded: the
     /// accounts and slots a frame touches are chosen by contract code.
     pub original_accounts_info: SeededHashMap<Address, LevmAccount>,
-    pub original_account_storage_slots: SeededHashMap<Address, SeededHashMap<H256, U256>>,
+    pub original_account_storage_slots: SeededHashMap<(Address, H256), U256>,
     /// BAL checkpoint for EIP-7928 - used to restore state changes on revert
     /// while preserving touched_addresses.
     pub bal_checkpoint: Option<BlockAccessListCheckpoint>,
@@ -400,14 +465,8 @@ impl CallFrameBackup {
     /// as `other` so the truly-original value is preserved (matches the
     /// `or_insert` semantic in `backup_storage_slot`).
     pub fn extend(&mut self, other: CallFrameBackup) {
-        // Per-slot merge: plain HashMap::extend would let `other`'s inner slot map
-        // replace `self`'s, dropping any slots `self` had for the same address.
-        for (address, other_storage) in other.original_account_storage_slots {
-            self.original_account_storage_slots
-                .entry(address)
-                .or_default()
-                .extend(other_storage);
-        }
+        self.original_account_storage_slots
+            .extend(other.original_account_storage_slots);
         self.original_accounts_info
             .extend(other.original_accounts_info);
         self.inserted_code_hashes.extend(other.inserted_code_hashes);
@@ -428,14 +487,10 @@ impl CallFrameBackup {
                 .entry(*address)
                 .or_insert_with(|| account.clone());
         }
-        for (address, storage) in other.original_account_storage_slots.iter() {
-            let slot = self
-                .original_account_storage_slots
-                .entry(*address)
-                .or_default();
-            for (key, value) in storage.iter() {
-                slot.entry(*key).or_insert(*value);
-            }
+        for (&slot_key, &value) in other.original_account_storage_slots.iter() {
+            self.original_account_storage_slots
+                .entry(slot_key)
+                .or_insert(value);
         }
     }
 }
@@ -466,6 +521,7 @@ impl CallFrame {
         memory: Memory,
     ) -> Self {
         // Note: Do not use ..Default::default() because it has runtime cost.
+        let dispatch_ptr = bytecode.dispatch_buf().as_ptr();
 
         #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
         Self {
@@ -475,6 +531,8 @@ impl CallFrame {
             to,
             code_address,
             bytecode,
+            dispatch_ptr,
+            basic_blocks: None,
             msg_value,
             calldata,
             is_static,
@@ -508,6 +566,19 @@ impl CallFrame {
         }
     }
 
+    /// Reads the next opcode from the quickened dispatch buffer (with `0xEE` sentinels at
+    /// fused basic-block starts) in a single pointer load with zero branch overhead.
+    #[inline(always)]
+    pub fn next_quickened_opcode(&self) -> u8 {
+        // SAFETY: `dispatch_ptr` points to either `bytecode.dispatch_buf()` or
+        // `basic_blocks`'s `quickened` slice (same length `bytecode_len + BYTECODE_PADDING`),
+        // both kept alive by `self`.
+        #[expect(unsafe_code, reason = "pc bounded by padded bytecode len")]
+        unsafe {
+            *self.dispatch_ptr.add(self.pc)
+        }
+    }
+
     pub fn pc(&self) -> usize {
         self.pc
     }
@@ -538,6 +609,8 @@ impl CallFrame {
 
     pub fn set_code(&mut self, code: Code) -> Result<(), VMError> {
         self.bytecode = code;
+        self.basic_blocks = None;
+        self.dispatch_ptr = self.bytecode.dispatch_buf().as_ptr();
         Ok(())
     }
 }
@@ -559,6 +632,27 @@ impl<'a> VM<'a> {
                 &mut self.current_call_frame,
                 self.call_frames.last_mut().unwrap_unchecked(),
             );
+        }
+        // Populate quickened basic-block table only on forks where fused dispatch is active
+        // and when tracing / EIP-8141 validation aren't active.
+        if self.env.config.fork >= ethrex_common::types::Fork::Shanghai
+            && !self.opcode_tracer.active
+            && !self.validation_observer.active
+        {
+            self.ensure_current_frame_basic_blocks();
+        }
+    }
+
+    /// Populates `current_call_frame.basic_blocks` lazily from the global/thread-local cache.
+    #[inline]
+    pub fn ensure_current_frame_basic_blocks(&mut self) {
+        if self.current_call_frame.basic_blocks.is_none()
+            && self.current_call_frame.bytecode.len() >= 8
+            && let Some(handle) =
+                crate::basic_block::get_or_compile(&self.current_call_frame.bytecode)
+        {
+            self.current_call_frame.dispatch_ptr = handle.as_table().quickened_ptr();
+            self.current_call_frame.basic_blocks = Some(handle);
         }
     }
 
@@ -600,40 +694,36 @@ impl<'a> VM<'a> {
     //   - Do the same for every individual storage slot.
     pub fn merge_call_frame_backup_with_parent(
         &mut self,
-        child_call_frame_backup: &CallFrameBackup,
+        child_call_frame_backup: CallFrameBackup,
     ) -> Result<(), VMError> {
         let parent_backup_accounts = &mut self
             .current_call_frame
             .call_frame_backup
             .original_accounts_info;
-        for (address, account) in child_call_frame_backup.original_accounts_info.iter() {
-            if parent_backup_accounts.get(address).is_none() {
-                parent_backup_accounts.insert(*address, account.clone());
-            }
+        for (address, account) in child_call_frame_backup.original_accounts_info {
+            parent_backup_accounts.entry(address).or_insert(account);
         }
 
         let parent_backup_storage = &mut self
             .current_call_frame
             .call_frame_backup
             .original_account_storage_slots;
-        for (address, storage) in child_call_frame_backup
-            .original_account_storage_slots
-            .iter()
-        {
-            let parent_storage = parent_backup_storage.entry(*address).or_default();
-            for (key, value) in storage {
-                if parent_storage.get(key).is_none() {
-                    parent_storage.insert(*key, *value);
-                }
+        if parent_backup_storage.is_empty() {
+            *parent_backup_storage = child_call_frame_backup.original_account_storage_slots;
+        } else {
+            for (slot_key, value) in child_call_frame_backup.original_account_storage_slots {
+                parent_backup_storage.entry(slot_key).or_insert(value);
             }
         }
 
         // Propagate code-cache insertions so a revert of the parent also
         // evicts codes deployed by the (committed) child frame.
-        self.current_call_frame
-            .call_frame_backup
-            .inserted_code_hashes
-            .extend(child_call_frame_backup.inserted_code_hashes.iter().copied());
+        if !child_call_frame_backup.inserted_code_hashes.is_empty() {
+            self.current_call_frame
+                .call_frame_backup
+                .inserted_code_hashes
+                .extend(child_call_frame_backup.inserted_code_hashes);
+        }
 
         Ok(())
     }
@@ -661,16 +751,12 @@ mod tests {
         let mut first = CallFrameBackup::default();
         first
             .original_account_storage_slots
-            .entry(addr)
-            .or_default()
-            .insert(H256::zero(), U256::from(10));
+            .insert((addr, H256::zero()), U256::from(10));
 
         let mut second = CallFrameBackup::default();
         second
             .original_account_storage_slots
-            .entry(addr)
-            .or_default()
-            .insert(H256::zero(), U256::from(20));
+            .insert((addr, H256::zero()), U256::from(20));
 
         acc.absorb(&first);
         acc.absorb(&second);
@@ -678,8 +764,7 @@ mod tests {
         // First-seen-wins: the earliest original (10) is preserved.
         let value = acc
             .original_account_storage_slots
-            .get(&addr)
-            .and_then(|slots| slots.get(&H256::zero()))
+            .get(&(addr, H256::zero()))
             .copied();
         assert_eq!(value, Some(U256::from(10)));
     }

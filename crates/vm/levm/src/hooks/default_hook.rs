@@ -78,12 +78,10 @@ impl Hook for DefaultHook {
                 && vm.env.config.fork >= Fork::Osaka
                 && vm.tx.gas_limit() > total_gas_cap
             {
-                return Err(VMError::TxValidation(
-                    TxValidationError::TxMaxGasLimitExceeded {
-                        tx_hash: vm.tx.hash(vm.crypto),
-                        tx_gas_limit: vm.tx.gas_limit(),
-                    },
-                ));
+                return Err(VMError::from(TxValidationError::TxMaxGasLimitExceeded {
+                    tx_hash: vm.tx.hash(vm.crypto),
+                    tx_gas_limit: vm.tx.gas_limit(),
+                }));
             }
         }
 
@@ -142,7 +140,7 @@ impl Hook for DefaultHook {
         }
 
         // (9) SENDER_NOT_EOA
-        if !vm.env.disable_sender_eoa_check {
+        if !vm.env.disable_sender_eoa_check && sender_info.code_hash != *EMPTY_KECCAK_HASH {
             let code = vm.db.get_code(sender_info.code_hash)?;
             validate_sender(sender_address, code.code())?;
         }
@@ -159,8 +157,10 @@ impl Hook for DefaultHook {
         // `try` around `set_delegation` + `prepare_dispatch`). Taken after the sender
         // nonce bump (7) and fee deduction (3) above so both survive a region
         // rollback, and before the type-4 auth handling below (the first region
-        // charge). See `VM::enter_prepare_region` / `VM::fail_prepare_region`.
-        vm.enter_prepare_region();
+        // charge). Pre-Amsterdam forks never call `fail_prepare_region()`.
+        if vm.env.config.fork >= Fork::Amsterdam {
+            vm.enter_prepare_region();
+        }
 
         // [EIP-7702]: https://eips.ethereum.org/EIPS/eip-7702
         // Transaction is type 4 if authorization_list is Some
@@ -679,6 +679,7 @@ pub fn validate_min_gas_limit(vm: &mut VM<'_>, intrinsic: &IntrinsicGas) -> Resu
         .ok_or(InternalError::Overflow)?
         .checked_add(floor_base)
         .ok_or(InternalError::Overflow)?;
+    vm.cached_min_gas_used = Some(floor_cost_by_tokens);
 
     // EIP-8037 (Amsterdam+): Regular gas is capped at TX_MAX_GAS_LIMIT — reject if
     // intrinsic regular gas or calldata floor exceeds the cap (no amount of gas_limit

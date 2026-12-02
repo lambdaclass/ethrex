@@ -431,16 +431,21 @@ impl GeneralizedDatabase {
     /// Loads account
     /// If it's the first time it's loaded store it in `initial_accounts_state` and also cache it in `current_accounts_state` for making changes to it
     fn load_account(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
-        if !self.reads_paused
+        let should_record = !self.reads_paused
             && self
                 .tx_reads
                 .as_ref()
-                .is_some_and(|reads| !reads.accounts.contains_key(&address))
-        {
-            let snapshot = AccountSnapshot::of(self.load_account_unrecorded(address)?);
+                .is_some_and(|reads| !reads.accounts.contains_key(&address));
+        if should_record {
+            let account = self.load_account_unrecorded(address)?;
+            let snapshot = AccountSnapshot::of(account);
             if let Some(reads) = self.tx_reads.as_mut() {
                 reads.accounts.insert(address, snapshot);
             }
+            return self
+                .current_accounts_state
+                .get_mut(&address)
+                .ok_or(InternalError::AccountNotFound);
         }
         self.load_account_unrecorded(address)
     }
@@ -857,7 +862,7 @@ impl GeneralizedDatabase {
             // In case the account is not in immutable_cache (rare) we search for it in the actual database.
             let initial_state_account =
                 self.initial_accounts_state.get(address).ok_or_else(|| {
-                    VMError::Internal(InternalError::Custom(format!(
+                    VMError::from(InternalError::Custom(format!(
                         "Failed to get account {address} from immutable cache",
                     )))
                 })?;
@@ -876,16 +881,22 @@ impl GeneralizedDatabase {
 
             let code = if initial_state_account.info.code_hash != new_state_account.info.code_hash {
                 acc_info_updated = true;
-                // code should be in `codes`
-                Some(
-                    self.codes
-                        .get(&new_state_account.info.code_hash)
-                        .ok_or_else(|| {
-                            VMError::Internal(InternalError::Custom(format!(
-                                "Failed to get code for account {address}"
-                            )))
-                        })?,
-                )
+                if new_state_account.info.code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
+                {
+                    Some(Code::default())
+                } else {
+                    // code should be in `codes`
+                    Some(
+                        self.codes
+                            .get(&new_state_account.info.code_hash)
+                            .cloned()
+                            .ok_or_else(|| {
+                                VMError::from(InternalError::Custom(format!(
+                                    "Failed to get code for account {address}"
+                                )))
+                            })?,
+                    )
+                }
             } else {
                 None
             };
@@ -911,7 +922,7 @@ impl GeneralizedDatabase {
 
             for (key, new_value) in &new_state_account.storage {
                 let old_value = if !was_destroyed {
-                    initial_state_account.storage.get(key).ok_or_else(|| { VMError::Internal(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address:?}. For key: {key:?}")))})?
+                    initial_state_account.storage.get(key).ok_or_else(|| { VMError::from(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address:?}. For key: {key:?}")))})?
                 } else {
                     // There's not an "old value" if the contract was destroyed and re-created.
                     &ZERO_U256
@@ -943,7 +954,7 @@ impl GeneralizedDatabase {
                 address: *address,
                 removed,
                 info,
-                code: code.cloned(),
+                code,
                 added_storage,
                 removed_storage,
             };
@@ -970,7 +981,7 @@ impl GeneralizedDatabase {
             // [LIE] In case the account is not in immutable_cache (rare) we search for it in the actual database.
             let initial_state_account =
                 self.initial_accounts_state.get(&address).ok_or_else(|| {
-                    VMError::Internal(InternalError::Custom(format!(
+                    VMError::from(InternalError::Custom(format!(
                         "Failed to get account {address} from immutable cache",
                     )))
                 })?;
@@ -989,17 +1000,22 @@ impl GeneralizedDatabase {
 
             let code = if initial_state_account.info.code_hash != new_state_account.info.code_hash {
                 acc_info_updated = true;
-                // code should be in `codes`
-                Some(
-                    self.codes
-                        .get(&new_state_account.info.code_hash)
-                        .cloned()
-                        .ok_or_else(|| {
-                            VMError::Internal(InternalError::Custom(format!(
-                                "Failed to get code for account {address}"
-                            )))
-                        })?,
-                )
+                if new_state_account.info.code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
+                {
+                    Some(Code::default())
+                } else {
+                    // code should be in `codes`
+                    Some(
+                        self.codes
+                            .get(&new_state_account.info.code_hash)
+                            .cloned()
+                            .ok_or_else(|| {
+                                VMError::from(InternalError::Custom(format!(
+                                    "Failed to get code for account {address}"
+                                )))
+                            })?,
+                    )
+                }
             } else {
                 None
             };
@@ -1047,7 +1063,7 @@ impl GeneralizedDatabase {
                         .copied()
                         .unwrap_or(ZERO_U256)
                 } else {
-                    *initial_state_account.storage.get(key).ok_or_else(|| { VMError::Internal(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address}")))})?
+                    *initial_state_account.storage.get(key).ok_or_else(|| { VMError::from(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address}")))})?
                 };
 
                 if *new_value != old_value {
@@ -1153,13 +1169,13 @@ impl<'a> VM<'a> {
         {
             touched.accounts.push(address);
         }
-        // Backup must be taken before mark_modified flips `exists` to true.
-        let account = self.db.get_account(address)?;
+        // Single lookup: load once, take backup before mark_modified flips `exists` to true,
+        // then mark modified and return the same mutable reference.
+        let account = self.db.load_account(address)?;
         self.current_call_frame
             .call_frame_backup
             .backup_account_info(address, account)?;
-
-        let account = self.db.get_account_mut(address)?;
+        account.mark_modified();
         Ok(account)
     }
 
@@ -1316,18 +1332,11 @@ impl<'a> VM<'a> {
         address: Address,
         key: H256,
     ) -> Result<(U256, U256, bool), InternalError> {
-        let storage_slot_was_cold = self.substate.add_accessed_slot(address, key);
         // SSTORE pre-image flows transitively through get_storage_value, which consults lazy_bal.
         let current_value = self.get_storage_value(address, key)?;
-        let original_value = match self
-            .storage_original_values
-            .entry(address)
-            .or_default()
-            .entry(key)
-        {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => *entry.insert(current_value),
-        };
+        let (original_value, storage_slot_was_cold) =
+            self.substate
+                .access_slot_for_sstore(address, key, current_value);
         Ok((current_value, original_value, storage_slot_was_cold))
     }
 
@@ -1397,9 +1406,7 @@ impl<'a> VM<'a> {
         self.current_call_frame
             .call_frame_backup
             .original_account_storage_slots
-            .entry(address)
-            .or_default()
-            .entry(key)
+            .entry((address, key))
             .or_insert(current_value);
 
         Ok(())
