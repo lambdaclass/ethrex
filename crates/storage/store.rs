@@ -5744,6 +5744,65 @@ fn commit_to_disk(
         // "delete on rollback" entry.
         let pivot_overlay = overlay_for_reconciliation.as_ref();
 
+        // Batch-prefetch all on-disk pre-images for this journaled layer via sorted `multi_get`
+        // (enabling RocksDB `batched_multi_get_cf_opt` + `sorted_input` + `io_uring` `async_io`)
+        // instead of O(N) synchronous QD1 `read_view.get` calls.
+        let mut prefetched_preimages: [rustc_hash::FxHashMap<&[u8], Option<Vec<u8>>>; 4] =
+            Default::default();
+        if journal_layer {
+            let mut batch_keys: [Vec<&[u8]>; 4] = Default::default();
+            for (key, _) in layer.nodes.iter().chain(extra.iter()) {
+                let (is_leaf, is_account) = classify_trie_key(key.len());
+                if is_leaf && key.as_slice() > last_written.as_slice() {
+                    continue;
+                }
+                if overlay.contains_key(key)
+                    || pivot_overlay
+                        .and_then(|ov| ov.lookup(OverlayCf::classify_by_key_length(key.len()), key))
+                        .is_some()
+                {
+                    continue;
+                }
+                let cf_idx = match (is_leaf, is_account) {
+                    (false, true) => 0,
+                    (false, false) => 1,
+                    (true, true) => 2,
+                    (true, false) => 3,
+                };
+                batch_keys[cf_idx].push(key.as_slice());
+            }
+            let tables: [&'static str; 4] = [
+                ACCOUNT_TRIE_NODES,
+                STORAGE_TRIE_NODES,
+                ACCOUNT_FLATKEYVALUE,
+                STORAGE_FLATKEYVALUE,
+            ];
+            const JOURNAL_PREFETCH_CHUNK: usize = 512;
+            for (cf_idx, keys) in batch_keys.iter_mut().enumerate() {
+                if keys.is_empty() {
+                    continue;
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                let map = &mut prefetched_preimages[cf_idx];
+                map.reserve(keys.len());
+                for chunk in keys.chunks(JOURNAL_PREFETCH_CHUNK) {
+                    let values = read_view.multi_get(tables[cf_idx], chunk);
+                    for (&k, v) in chunk.iter().zip(values) {
+                        match v {
+                            Ok(val) => {
+                                map.insert(k, val);
+                            }
+                            Err(e) => {
+                                result = Err(e);
+                                break 'layers;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         for (key, value) in layer.nodes.iter().chain(extra.iter()) {
             let (is_leaf, is_account) = classify_trie_key(key.len());
 
@@ -5754,16 +5813,11 @@ fn commit_to_disk(
             if is_leaf && key.as_slice() > last_written.as_slice() {
                 continue;
             }
-            let table = if is_leaf {
-                if is_account {
-                    &ACCOUNT_FLATKEYVALUE
-                } else {
-                    &STORAGE_FLATKEYVALUE
-                }
-            } else if is_account {
-                &ACCOUNT_TRIE_NODES
-            } else {
-                &STORAGE_TRIE_NODES
+            let (table, cf_idx) = match (is_leaf, is_account) {
+                (false, true) => (&ACCOUNT_TRIE_NODES, 0usize),
+                (false, false) => (&STORAGE_TRIE_NODES, 1usize),
+                (true, true) => (&ACCOUNT_FLATKEYVALUE, 2usize),
+                (true, false) => (&STORAGE_FLATKEYVALUE, 3usize),
             };
 
             // Pre-image: the intra-batch overlay wins over the pivot overlay, which wins
@@ -5776,12 +5830,15 @@ fn commit_to_disk(
                         .and_then(|ov| ov.lookup(OverlayCf::classify_by_key_length(key.len()), key))
                     {
                         Some(v) => Some(v),
-                        None => match read_view.get(table, key) {
-                            Ok(v) => Some(v),
-                            Err(e) => {
-                                result = Err(e);
-                                break 'layers;
-                            }
+                        None => match prefetched_preimages[cf_idx].remove(key.as_slice()) {
+                            Some(v) => Some(v),
+                            None => match read_view.get(table, key) {
+                                Ok(v) => Some(v),
+                                Err(e) => {
+                                    result = Err(e);
+                                    break 'layers;
+                                }
+                            },
                         },
                     },
                 }
@@ -5794,7 +5851,7 @@ fn commit_to_disk(
                 None
             } else {
                 result = write_tx.put(table, key, value);
-                Some(value.clone())
+                track_overlay.then(|| value.clone())
             };
             if result.is_err() {
                 break 'layers;
