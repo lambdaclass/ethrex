@@ -35,8 +35,8 @@
 //!
 //! ## `TrieLayerCache` — the forward cache
 //!
-//! [`TrieLayerCache`] is a `HashMap<state_root, Arc<TrieLayer>>` with a
-//! bloom filter for fast miss detection. When the chain reaches
+//! [`TrieLayerCache`] is a `HashMap<state_root, Arc<TrieLayer>>` with an
+//! index of which layers hold each key. When the chain reaches
 //! `commit_threshold` layers the oldest eligible layer is flushed to
 //! RocksDB and removed from the map. Two thresholds are used:
 //! - **128** — regular block-by-block execution.
@@ -103,11 +103,7 @@ use crate::{
     trie::classify_trie_key,
 };
 
-const BLOOM_SIZE: usize = 1_000_000;
 const FALSE_POSITIVE_RATE: f64 = 0.02;
-/// The global bloom filter is rebuilt once the keys of removed layers it still holds reach
-/// this fraction (1/n) of the live layers' keys. It is sized with that much headroom.
-const BLOOM_STALE_FRACTION: usize = 4;
 
 #[derive(Debug, Clone)]
 struct TrieLayer {
@@ -571,8 +567,8 @@ impl fmt::Debug for LayerEntry {
 /// Disk commits are gated on a canonical safe-commit root (`safe_commit_root`): a layer is
 /// flushed only when that root is canonical and deep enough that it lands on the ancestor
 /// walk. `H256::zero()` means "no safe commit point yet", so nothing is flushed and the
-/// on-disk genesis state is never pruned. A global bloom filter short-circuits lookups for
-/// keys absent from every layer.
+/// on-disk genesis state is never pruned. A [`FlatIndex`] shared by all clones tells lookups
+/// which layers hold a key, and short-circuits those for keys absent from every layer.
 #[derive(Clone)]
 pub struct TrieLayerCache {
     /// Where every key of every layer is, shared with all clones. Also hands out layer ids.
@@ -580,19 +576,6 @@ pub struct TrieLayerCache {
     /// Number of layers after which we should commit to the database.
     pub(crate) commit_threshold: usize,
     layers: FxHashMap<H256, LayerEntry>,
-    /// Global bloom filter that tracks all keys across all layers.
-    ///
-    /// Used to avoid looking up all layers when the given path doesn't exist in any
-    /// layer, thus going directly to the database.
-    ///
-    /// Wrapped in `Arc` so cloning `TrieLayerCache` on RCU updates does not deep-copy the
-    /// multi-MB bitset. `put_batch` only sets bits monotonically via `AtomicBloomFilter::insert`
-    /// (preserving the no-false-negatives invariant for concurrent readers on older snapshots),
-    /// while `rebuild_bloom` swaps in a fresh `Arc`.
-    bloom: Arc<AtomicBloomFilter<SeededState>>,
-    /// Keys the bloom filter still holds from layers removed since it was last rebuilt. They
-    /// only cost false positives, so the filter is rebuilt once they are a large enough share.
-    stale_keys: usize,
     /// Optional in-memory overlay bridging on-disk state at the cache edge `D` to the
     /// virtual state at a deep-reorg pivot. When installed, reads that miss the layer
     /// chain consult the overlay before falling through to disk. `None` in steady state.
@@ -614,8 +597,6 @@ impl fmt::Debug for TrieLayerCache {
             .field("index", &self.index)
             .field("commit_threshold", &self.commit_threshold)
             .field("layers", &self.layers)
-            .field("bloom", &"AtomicBloomFilter")
-            .field("stale_keys", &self.stale_keys)
             .field("overlay", &self.overlay)
             .field("safe_commit_root", &safe_commit)
             .finish()
@@ -633,8 +614,6 @@ impl TrieLayerCache {
         safe_commit_root: Arc<RwLock<H256>>,
     ) -> Self {
         Self {
-            bloom: Arc::new(Self::create_filter(BLOOM_SIZE)),
-            stale_keys: 0,
             index: Arc::new(FlatIndex::new()),
             layers: Default::default(),
             commit_threshold,
@@ -704,18 +683,11 @@ impl TrieLayerCache {
         self.commit_threshold
     }
 
-    fn create_filter(expected_items: usize) -> AtomicBloomFilter<SeededState> {
-        AtomicBloomFilter::with_false_pos(FALSE_POSITIVE_RATE)
-            .hasher(SeededState::default())
-            .expected_items(expected_items.max(BLOOM_SIZE))
-    }
-
     /// Looks up a trie node `key` starting from the layer identified by `state_root`,
     /// walking the parent chain toward older layers.
     ///
     /// Returns `Some(value)` from the first (newest) layer that contains the key, or `None`
-    /// if no layer has it. A bloom filter is checked first to skip the walk entirely when the
-    /// key is guaranteed absent from all layers (callers then fall through to the on-disk trie).
+    /// if no layer has it (callers then fall through to the on-disk trie).
     ///
     /// The parent chain is resolved once per root and cache value (see [`LayerEntry::chain`]),
     /// and the [`FlatIndex`] names the layers of the chain that may hold the key, so a lookup
@@ -742,13 +714,6 @@ impl TrieLayerCache {
     /// panics, except that a key no layer can hold is reported missing without a walk: the
     /// index has no entry for its hash and no layer of the chain is below the watermark.
     fn find(&self, state_root: H256, key: &[u8]) -> Option<&Vec<u8>> {
-        // Fast check to know if any layer may contain the given key.
-        // We can only be certain it doesn't exist, but if it returns true it may or may not exist (false positive).
-        if !self.bloom.contains(key) {
-            // TrieWrapper goes to db when returning None.
-            return None;
-        }
-
         let entry = self.layers.get(&state_root)?;
         let chain = entry.chain.get_or_init(|| self.resolve_chain(state_root));
         let hash = self.index.hash(key);
@@ -929,11 +894,6 @@ impl TrieLayerCache {
             return;
         }
 
-        // Add keys to the global bloom filter
-        for (p, _) in &key_values {
-            self.bloom.insert(p.as_ref());
-        }
-
         // The index has to name the layer before any lookup can reach it. Other threads reach
         // it once this clone is published, this clone once it is in `layers` below.
         let id = self.index.next_layer_id();
@@ -962,33 +922,6 @@ impl TrieLayerCache {
                 chain: OnceLock::new(),
             },
         );
-    }
-
-    /// Rebuilds the global bloom filter from scratch using all keys across all remaining layers.
-    ///
-    /// Called after [`commit`](Self::commit) removes layers, since the old filter may contain
-    /// keys from the removed layers (producing unnecessary false positives).
-    pub fn rebuild_bloom(&mut self) {
-        // Pre-compute total keys for optimal filter sizing
-        let total_keys: usize = self
-            .layers
-            .values()
-            .map(|entry| entry.layer.nodes.len())
-            .sum();
-
-        // Room for the keys new layers add before the next rebuild.
-        let filter =
-            Self::create_filter((total_keys + total_keys / BLOOM_STALE_FRACTION).max(BLOOM_SIZE));
-
-        // Parallel insertion - AtomicBloomFilter allows concurrent insert via &self
-        self.layers.par_iter().for_each(|(_, entry)| {
-            for path in entry.layer.nodes.keys() {
-                filter.insert(path);
-            }
-        });
-
-        self.bloom = Arc::new(filter);
-        self.stale_keys = 0;
     }
 
     /// Whether `state_root` has a diff layer. Not every canonical root does: [`Self::put_batch`]
@@ -1032,9 +965,8 @@ impl TrieLayerCache {
     /// [`get_commitable_with_threshold`](Self::get_commitable_with_threshold)).
     /// If it isn't, the walk exits immediately and returns `None`.
     ///
-    /// After removal, any orphaned layers (older than the committed ones) are pruned, the
-    /// [`FlatIndex`] retires every removed layer, and the bloom filter is rebuilt once the
-    /// removed layers' stale entries pile up.
+    /// After removal, any orphaned layers (older than the committed ones) are pruned, and the
+    /// [`FlatIndex`] retires every removed layer.
     ///
     /// Normal block-by-block sync commits exactly one layer per call. Multi-layer commits
     /// are legitimate for the forkchoice-driven flush of an accumulated backlog (e.g. block
@@ -1056,12 +988,10 @@ impl TrieLayerCache {
         // so `.first()` is the newest layer (the one at `state_root` itself).
         let top_layer_id = layers_to_commit.first()?.id;
         // older layers are useless
-        let mut removed_keys: usize = layers_to_commit.iter().map(|layer| layer.nodes.len()).sum();
         let mut orphans = Vec::new();
         self.layers.retain(|_, entry| {
             let keep = entry.layer.id > top_layer_id;
             if !keep {
-                removed_keys += entry.layer.nodes.len();
                 orphans.push(Arc::clone(&entry.layer));
             }
             keep
@@ -1075,17 +1005,6 @@ impl TrieLayerCache {
                 .chain(orphans.iter().map(Arc::as_ref)),
         );
         drop(orphans);
-        // The removed layers' keys stay in the bloom filter as false positives until it is
-        // rebuilt, which walks every live layer's keys; do that once they are a large share.
-        self.stale_keys += removed_keys;
-        let live_keys: usize = self
-            .layers
-            .values()
-            .map(|entry| entry.layer.nodes.len())
-            .sum();
-        if self.stale_keys * BLOOM_STALE_FRACTION > live_keys {
-            self.rebuild_bloom();
-        }
         // Oldest-first: apply/journal in block order so per-block reverse diffs are
         // correct and newer writes overwrite older ones on disk.
         let committed = layers_to_commit
@@ -2230,9 +2149,6 @@ mod tests {
     /// Reference lookup: the parent walk through the `layers` map, one map lookup per layer.
     /// [`TrieLayerCache::get`] must return what this returns for every root and key.
     fn walk_get(cache: &TrieLayerCache, state_root: H256, key: &[u8]) -> Option<Vec<u8>> {
-        if !cache.bloom.contains(key) {
-            return None;
-        }
         let mut current = state_root;
         while let Some(entry) = cache.layers.get(&current) {
             if let Some(value) = entry.layer.nodes.get(key) {
@@ -2305,7 +2221,7 @@ mod tests {
             let mut roots: Vec<H256> = (0..n).map(root).collect();
             roots.extend((0..n).map(disk_root));
             roots.push(H256::zero());
-            // Keys 10 and 11 are never written, so their lookups stop at the bloom filter.
+            // Keys 10 and 11 are never written, so the index rules them out before any walk.
             let keys: Vec<Nibbles> = (0..12).map(key).collect();
 
             let (mut cache, _cell) = cache_with_cell(128, H256::zero());
@@ -2355,8 +2271,8 @@ mod tests {
         assert_matches_walk(&cache, &[parent, child, top], &[key(1), key(2), key(3)]);
     }
 
-    /// Committing the oldest layer must take it out of every resolved chain, although its keys
-    /// stay in the bloom filter, and must free it: no chain keeps it alive.
+    /// Committing the oldest layer must take it out of every resolved chain and out of the
+    /// index, and must free it: no chain keeps it alive.
     #[test]
     fn commit_removes_layers_from_resolved_chains() {
         let (mut cache, _cell) = cache_with_cell(128, H256::zero());
@@ -2370,9 +2286,10 @@ mod tests {
             .commit(roots[0])
             .expect("the oldest layer is committed");
         assert!(
-            cache.bloom.contains(key(1).as_ref()),
-            "1 removed key against 9 live ones does not rebuild the bloom filter"
+            cache.index.entries().iter().all(|(_, id)| *id != 1),
+            "the committed layer has no entry left"
         );
+        assert_eq!(cache.index.retired_below(), 2);
         assert_eq!(cache.get(tip, key(1).as_ref()), None);
         assert_eq!(cache.get(tip, key(2).as_ref()), Some(vec![2]));
         assert!(
@@ -2484,7 +2401,7 @@ mod tests {
         );
     }
 
-    /// A root with no layer has no chain: `get` returns `None` even for keys the bloom filter
+    /// A root with no layer has no chain: `get` returns `None` even for keys a live layer
     /// holds, so the caller falls through to the overlay or disk. That includes a root whose
     /// layer was committed after its chain had been resolved.
     #[test]
@@ -2498,8 +2415,13 @@ mod tests {
         cache
             .commit(roots[0])
             .expect("the oldest layer is committed");
-        assert!(cache.bloom.contains(key(1).as_ref()));
         assert_eq!(cache.get(roots[0], key(1).as_ref()), None);
+        assert_eq!(cache.get(roots[1], key(2).as_ref()), Some(vec![2]));
+        assert_eq!(
+            cache.get(roots[0], key(2).as_ref()),
+            None,
+            "a key a live layer holds"
+        );
 
         let mut all_roots = roots;
         all_roots.push(missing);
@@ -2513,7 +2435,7 @@ mod tests {
         let (mut cache, _cell) = cache_with_cell(4, H256::zero());
         cache.put_batch(b, c, 21, c, vec![(key(21), vec![21])]);
         cache.put_batch(c, b, 20, b, vec![(key(20), vec![20])]);
-        // A layer off the cycle puts key 30 in the bloom filter.
+        // A layer off the cycle puts key 30 in the index, so a lookup of it walks the cycle.
         cache.put_batch(
             H256::zero(),
             h256(30),
@@ -2661,28 +2583,28 @@ mod tests {
         );
     }
 
-    /// The bloom filter keeps removed layers' keys until they are a quarter of the live ones,
-    /// and a lookup SHALL still never find a key in a removed layer.
+    /// Each commit takes its layers' keys out of the index at once: lookups never find a key in
+    /// a removed layer, and the index holds exactly the entries of the layers left.
     #[test]
-    fn bloom_rebuilds_only_when_stale_keys_pile_up() {
+    fn committed_keys_leave_the_index_at_once() {
         let (mut cache, _cell) = cache_with_cell(16, H256::zero());
         let roots = build_chain(&mut cache, 10);
         let tip = roots[9];
+        let assert_index_holds_the_live_layers = |cache: &TrieLayerCache| {
+            let layers = cache.layers.values().map(|entry| entry.layer.as_ref());
+            assert_eq!(cache.index.entries(), index_entries_of(cache, layers));
+        };
 
         cache.commit(roots[1]);
-        assert_eq!(
-            cache.stale_keys, 2,
-            "2 removed keys against 8 live: no rebuild"
-        );
+        assert_eq!(cache.index.retired_below(), 3);
+        assert_index_holds_the_live_layers(&cache);
         assert_eq!(cache.get(tip, key(1).as_ref()), None);
         assert_eq!(cache.get(tip, key(2).as_ref()), None);
         assert_eq!(cache.get(tip, key(5).as_ref()), Some(vec![5]));
 
         cache.commit(roots[3]);
-        assert_eq!(
-            cache.stale_keys, 0,
-            "4 removed keys against 6 live: rebuilt"
-        );
+        assert_eq!(cache.index.retired_below(), 5);
+        assert_index_holds_the_live_layers(&cache);
         assert_eq!(cache.get(tip, key(4).as_ref()), None);
         assert_eq!(cache.get(tip, key(10).as_ref()), Some(vec![10]));
     }
@@ -2776,8 +2698,8 @@ mod tests {
         Cycle,
     }
 
-    /// The parent walk, one map lookup per layer, with neither bloom filter nor index. A
-    /// walk that visits as many layers as the cache holds and can still go on is looping.
+    /// The parent walk, one map lookup per layer, without the index. A walk that visits as
+    /// many layers as the cache holds and can still go on is looping.
     fn reference_walk(cache: &TrieLayerCache, state_root: H256, key: &[u8]) -> Walk {
         let mut current = state_root;
         for _ in 0..cache.layers.len() {
@@ -2798,7 +2720,7 @@ mod tests {
 
     /// Asserts `get` returns what the parent walk finds on the same cache value. Where the
     /// walk loops, `get` panics as it always has, or returns `None` when the key is ruled out
-    /// before the walk, as the bloom filter has always been able to.
+    /// before the walk.
     #[track_caller]
     fn assert_lookup_matches_walk(cache: &TrieLayerCache, state_root: H256, key: &[u8]) {
         let found = catch_unwind(AssertUnwindSafe(|| cache.get(state_root, key)));
