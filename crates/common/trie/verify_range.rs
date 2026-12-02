@@ -79,6 +79,13 @@ pub fn verify_range(
         };
     }
 
+    // The range starts at the left bound, so no key may precede it
+    if keys[0] < *left_bound {
+        return Err(TrieError::Verify(String::from(
+            "key range starts before the left bound",
+        )));
+    }
+
     let last_key = keys.last().unwrap();
 
     // Special Case: There is only one element and the two edge keys are the same

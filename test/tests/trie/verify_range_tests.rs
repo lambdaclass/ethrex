@@ -31,6 +31,28 @@ fn verify_range_proof_of_absence() {
 }
 
 #[test]
+fn verify_range_rejects_key_before_left_bound() {
+    // The trie holds the keys 25-100, written as i -> [i;32]
+    let mut trie = Trie::new_temp();
+    for k in 25..100_u8 {
+        trie.insert([k; 32].to_vec(), [k; 32].to_vec()).unwrap()
+    }
+    let root = trie.hash(&NativeCrypto).unwrap();
+    // The left bound lies just after key 40, which the trie holds, so its proof of absence
+    // ends at the leaf of key 40
+    let mut left_bound = H256([40; 32]);
+    left_bound.0[31] = 41;
+    let mut proof = trie.get_proof(&left_bound.0.to_vec()).unwrap();
+    proof.extend(trie.get_proof(&[75; 32].to_vec()).unwrap());
+    // The range starts at key 40, before the left bound
+    let keys = (40_u8..=75).map(|i| H256([i; 32])).collect::<Vec<_>>();
+    let values = (40_u8..=75).map(|i| [i; 32].to_vec()).collect::<Vec<_>>();
+    assert!(verify_range(root, &left_bound, &keys, &values, &proof).is_err());
+    // The same range without key 40 starts after the left bound
+    assert!(verify_range(root, &left_bound, &keys[1..], &values[1..], &proof).unwrap());
+}
+
+#[test]
 fn verify_range_regular_case_only_branch_nodes() {
     // The trie will have keys and values ranging from 25-100
     // We will prove the range from 50-75
