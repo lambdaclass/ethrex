@@ -294,13 +294,40 @@ impl Receipt {
 
 pub fn bloom_from_logs(logs: &[Log], crypto: &dyn Crypto) -> Bloom {
     let mut bloom = Bloom::zero();
-    for log in logs {
-        let address_hash = crypto.keccak256(log.address.as_bytes());
-        bloom.accrue(BloomInput::Hash(&address_hash));
-        for topic in log.topics.iter() {
-            let topic_hash = crypto.keccak256(topic.as_bytes());
-            bloom.accrue(BloomInput::Hash(&topic_hash));
+    let mut inputs: [&[u8]; 8] = [&[]; 8];
+    let mut hashes = [[0u8; 32]; 8];
+    let mut count = 0usize;
+
+    let flush = |inputs: &[&[u8]], hashes: &mut [[u8; 32]], bloom: &mut Bloom| {
+        if inputs.len() == 1 {
+            let h = crypto.keccak256(inputs[0]);
+            bloom.accrue(BloomInput::Hash(&h));
+        } else if !inputs.is_empty() {
+            crypto.keccak256_batch(inputs, hashes);
+            for hash in hashes.iter() {
+                bloom.accrue(BloomInput::Hash(hash));
+            }
         }
+    };
+
+    for log in logs {
+        inputs[count] = log.address.as_bytes();
+        count += 1;
+        if count == 8 {
+            flush(&inputs[..8], &mut hashes[..8], &mut bloom);
+            count = 0;
+        }
+        for topic in log.topics.iter() {
+            inputs[count] = topic.as_bytes();
+            count += 1;
+            if count == 8 {
+                flush(&inputs[..8], &mut hashes[..8], &mut bloom);
+                count = 0;
+            }
+        }
+    }
+    if count > 0 {
+        flush(&inputs[..count], &mut hashes[..count], &mut bloom);
     }
     bloom
 }
@@ -411,20 +438,21 @@ impl ReceiptWithBloom {
     /// A) Legacy receipts: rlp(receipt)
     /// B) Non legacy receipts: tx_type | rlp(receipt).
     pub fn encode_inner(&self) -> Vec<u8> {
-        let mut encode_buff = match self.tx_type {
-            TxType::Legacy => {
-                vec![]
-            }
-            _ => {
-                vec![self.tx_type as u8]
-            }
-        };
-        Encoder::new(&mut encode_buff)
-            .encode_field(&self.succeeded)
-            .encode_field(&self.cumulative_gas_used)
-            .encode_field(&self.bloom)
-            .encode_field(&self.logs)
-            .finish();
+        let payload_len = self.succeeded.length()
+            + self.cumulative_gas_used.length()
+            + self.bloom.length()
+            + self.logs.length();
+        let list_len = ethrex_rlp::encode::list_length(payload_len);
+        let type_len = usize::from(self.tx_type != TxType::Legacy);
+        let mut encode_buff = Vec::with_capacity(type_len + list_len);
+        if self.tx_type != TxType::Legacy {
+            encode_buff.push(self.tx_type as u8);
+        }
+        ethrex_rlp::encode::encode_length(payload_len, &mut encode_buff);
+        self.succeeded.encode(&mut encode_buff);
+        self.cumulative_gas_used.encode(&mut encode_buff);
+        self.bloom.encode(&mut encode_buff);
+        self.logs.encode(&mut encode_buff);
         encode_buff
     }
 
@@ -572,12 +600,19 @@ pub struct Log {
 }
 
 impl RLPEncode for Log {
+    #[inline]
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
-        Encoder::new(buf)
-            .encode_field(&self.address)
-            .encode_field(&self.topics)
-            .encode_field(&self.data)
-            .finish();
+        let payload_len = self.address.length() + self.topics.length() + self.data.length();
+        ethrex_rlp::encode::encode_length(payload_len, buf);
+        self.address.encode(buf);
+        self.topics.encode(buf);
+        self.data.encode(buf);
+    }
+
+    #[inline]
+    fn length(&self) -> usize {
+        let payload_len = self.address.length() + self.topics.length() + self.data.length();
+        ethrex_rlp::encode::list_length(payload_len)
     }
 }
 

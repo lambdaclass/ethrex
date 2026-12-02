@@ -1,6 +1,7 @@
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec::Vec};
 use ethrex_crypto::{Crypto, NativeCrypto};
+use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 
 use crate::ValueRLP;
@@ -35,6 +36,151 @@ impl ExtensionNode {
     /// Creates a new extension node given its child hash and prefix
     pub const fn new(prefix: Nibbles, child: NodeRef) -> Self {
         Self { prefix, child }
+    }
+
+    /// Zero-allocation slice-cursor variant of [`get`](Self::get).
+    #[inline]
+    pub(crate) fn get_slice(
+        &self,
+        db: &dyn TrieDB,
+        full_path: &[u8],
+        pos: usize,
+    ) -> Result<Option<ValueRLP>, TrieError> {
+        let pref = self.prefix.as_ref();
+        if full_path[pos..].starts_with(pref) {
+            let next_pos = pos + pref.len();
+            match &self.child {
+                NodeRef::Node(node, _) => node.get_slice(db, full_path, next_pos),
+                NodeRef::Hash(hash @ NodeHash::Inline(_)) => {
+                    Node::decode(hash.as_ref())?.get_slice(db, full_path, next_pos)
+                }
+                NodeRef::Hash(_) => {
+                    let cur = Nibbles::from_hex(full_path[..next_pos].to_vec());
+                    let Some(rlp) = db.get(cur.clone())?.filter(|r| !r.is_empty()) else {
+                        return Err(TrieError::InconsistentTree(Box::new(
+                            InconsistentTreeError::ExtensionNodeChildNotFound(
+                                ExtensionNodeErrorData {
+                                    node_hash: self
+                                        .child
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_hash: self
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_prefix: self.prefix.clone(),
+                                    node_path: cur,
+                                },
+                            ),
+                        )));
+                    };
+                    Node::decode(&rlp)?.get_slice(db, full_path, next_pos)
+                }
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Zero-allocation slice-cursor variant of [`insert`](Self::insert).
+    pub(crate) fn insert_slice(
+        &mut self,
+        db: &dyn TrieDB,
+        full_path: &[u8],
+        pos: usize,
+        value: ValueOrHash,
+    ) -> Result<Option<Node>, TrieError> {
+        let remaining = &full_path[pos..];
+        let match_index = Nibbles::count_common_prefix_slices(remaining, self.prefix.as_ref());
+        if match_index == self.prefix.len() {
+            let next_pos = pos + match_index;
+            let Some(child_node) = self
+                .child
+                .get_node_mut_lazy(db, || Nibbles::from_hex(full_path[..next_pos].to_vec()))?
+            else {
+                return Err(TrieError::InconsistentTree(Box::new(
+                    InconsistentTreeError::ExtensionNodeChildNotFound(ExtensionNodeErrorData {
+                        node_hash: self
+                            .child
+                            .compute_hash(&NativeCrypto)
+                            .finalize(&NativeCrypto),
+                        extension_node_hash: self
+                            .compute_hash(&NativeCrypto)
+                            .finalize(&NativeCrypto),
+                        extension_node_prefix: self.prefix.clone(),
+                        node_path: Nibbles::from_hex(full_path[..next_pos].to_vec()),
+                    }),
+                )));
+            };
+            child_node.insert_slice(db, full_path, next_pos, value)?;
+            self.child.clear_hash();
+            Ok(None)
+        } else if match_index == 0 {
+            let mut new_node = if self.prefix.len() == 1 {
+                self.child.clone()
+            } else {
+                Node::from(ExtensionNode::new(
+                    self.prefix.offset(1),
+                    self.child.clone(),
+                ))
+                .into()
+            };
+            let mut choices = BranchNode::EMPTY_CHOICES;
+            let mut branch_node = if self.prefix.at(0) == 16 {
+                match new_node
+                    .get_node_mut_lazy(db, || Nibbles::from_hex(full_path[..pos].to_vec()))?
+                {
+                    Some(Node::Leaf(leaf)) => {
+                        BranchNode::new_with_value(choices, leaf.value.clone())
+                    }
+                    Some(_) => {
+                        return Err(TrieError::InconsistentTree(Box::new(
+                            InconsistentTreeError::ExtensionNodeChildDiffers(
+                                ExtensionNodeErrorData {
+                                    node_hash: new_node
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_hash: self
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_prefix: self.prefix.clone(),
+                                    node_path: Nibbles::from_hex(full_path[..pos].to_vec()),
+                                },
+                            ),
+                        )));
+                    }
+                    None => {
+                        return Err(TrieError::InconsistentTree(Box::new(
+                            InconsistentTreeError::ExtensionNodeChildNotFound(
+                                ExtensionNodeErrorData {
+                                    node_hash: new_node
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_hash: self
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_prefix: self.prefix.clone(),
+                                    node_path: Nibbles::from_hex(full_path[..pos].to_vec()),
+                                },
+                            ),
+                        )));
+                    }
+                }
+            } else {
+                choices[self.prefix.at(0)] = new_node;
+                BranchNode::new(choices)
+            };
+            branch_node.insert_slice(db, full_path, pos, value)?;
+            Ok(Some(branch_node.into()))
+        } else {
+            let mut new_extension =
+                ExtensionNode::new(self.prefix.offset(match_index), self.child.clone());
+            let new_node = new_extension
+                .insert_slice(db, full_path, pos + match_index, value)?
+                .unwrap_or(new_extension.into());
+            self.prefix = self.prefix.slice(0, match_index);
+            self.child = new_node.into();
+            Ok(None)
+        }
     }
 
     /// Retrieves a value from the subtrie originating from this node given its path
@@ -208,11 +354,8 @@ impl ExtensionNode {
                 Ok((None, old_value))
             } else {
                 let node = match child_node {
-                    // If it is a branch node set it as self's child
-                    branch_node @ Node::Branch(_) => {
-                        self.child = (*branch_node).clone().into();
-                        NodeRemoveResult::Mutated
-                    }
+                    // Already a branch node in-place inside self.child
+                    Node::Branch(_) => NodeRemoveResult::Mutated,
                     // If it is an extension replace self with it after updating its prefix
                     Node::Extension(extension_node) => {
                         let mut extension_node = extension_node.take();
@@ -251,7 +394,7 @@ impl ExtensionNode {
         crypto: &(impl Crypto + ?Sized),
     ) -> NodeHash {
         buf.clear();
-        self.encode(buf);
+        self.encode_into_vec(buf);
         let hash = NodeHash::from_encoded(buf, crypto);
         buf.clear();
         hash
