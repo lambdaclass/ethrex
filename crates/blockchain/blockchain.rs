@@ -1306,11 +1306,22 @@ impl Blockchain {
                             );
                             return Err(e.into());
                         }
-                        validate_receipts_root_and_logs_bloom(
-                            &block.header,
-                            &execution_result.receipts,
-                            &NativeCrypto,
-                        )?;
+                        if let Some((receipts_root, logs_bloom)) =
+                            execution_result.precomputed_receipts_root_and_bloom
+                        {
+                            if receipts_root != block.header.receipts_root {
+                                return Err(InvalidBlockError::ReceiptsRootMismatch.into());
+                            }
+                            if logs_bloom != block.header.logs_bloom {
+                                return Err(InvalidBlockError::LogsBloomMismatch.into());
+                            }
+                        } else {
+                            validate_receipts_root_and_logs_bloom(
+                                &block.header,
+                                &execution_result.receipts,
+                                &NativeCrypto,
+                            )?;
+                        }
                         validate_requests_hash(
                             &block.header,
                             &chain_config,
