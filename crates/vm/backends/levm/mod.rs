@@ -1537,15 +1537,6 @@ impl WarmedTxs {
     }
 
     #[cfg(feature = "rayon")]
-    fn is_ready_or_in_flight(&self, position: usize) -> bool {
-        let Some((lock, _)) = self.slots.get(position) else {
-            return false;
-        };
-        let slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.tx.is_some() || slot.in_flight
-    }
-
-    #[cfg(feature = "rayon")]
     fn begin_in_flight(&self, position: usize) -> InFlightGuard<'_> {
         if let Some((lock, _)) = self.slots.get(position) {
             let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -5132,100 +5123,12 @@ impl LEVM {
         wave1_done: Option<&AtomicBool>,
     ) -> Result<(), EvmError> {
         let should_stop = || cancelled.load(Ordering::Relaxed);
-        // On blocks with > 64 txs, the first 64 senders were pre-recovered during
-        // `validate_block_body`. Warm the front-of-block distinct-sender transactions (0..16)
-        // in parallel with recovering the tail senders (64..N) so `exec` hits warmed slots
-        // right from tx[1..16] without adding ecrecover latency to `validate`.
-        let txs_with_sender = if block.body.transactions.len() > 64 && results.is_some() {
-            let chain_config = store.get_chain_config()?;
-            let evm_config = EVMConfig::new_from_chain_config(&chain_config, &block.header);
-            let chain_id = chain_config.chain_id;
-            let base_blob_fee_per_gas =
-                get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
-            let mut head_txs: Vec<(usize, &Transaction, Address)> = Vec::with_capacity(16);
-            let mut seen_senders = [Address::zero(); 16];
-            let mut seen_len = 0usize;
-            for (pos, tx) in block.body.transactions.iter().take(16).enumerate() {
-                if let Ok(sender) = tx.sender(crypto)
-                    && !seen_senders[..seen_len].contains(&sender)
-                {
-                    seen_senders[seen_len] = sender;
-                    seen_len += 1;
-                    head_txs.push((pos, tx, sender));
-                }
-            }
-            let (recovered, _) = rayon::join(
-                || {
-                    block
-                        .body
-                        .get_transactions_with_sender(crypto)
-                        .map_err(|error| {
-                            EvmError::Transaction(format!(
-                                "Couldn't recover addresses with error: {error}"
-                            ))
-                        })
-                },
-                || {
-                    if let Some(results) = results {
-                        head_txs.into_par_iter().for_each(|(pos, tx, sender)| {
-                            if should_stop() || results.executed.load(Ordering::Relaxed) > pos {
-                                return;
-                            }
-                            let _ = tx.hash(crypto);
-                            let guard = results.begin_in_flight(pos);
-                            let mut db = GeneralizedDatabase::new(store.clone());
-                            let coinbase_before =
-                                coinbase_balance(&mut db, block.header.coinbase).ok();
-                            db.tx_reads = Some(TxReads::default());
-                            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-                            let mut memory_pool = Vec::with_capacity(1);
-                            let mut initcode_pool = Vec::new();
-                            let mut substate_pool: Option<Substate> = None;
-                            let res = Self::run_tx_in_block(
-                                tx,
-                                sender,
-                                &block.header,
-                                &mut db,
-                                vm_type,
-                                base_blob_fee_per_gas,
-                                &mut stack_pool,
-                                &mut memory_pool,
-                                &mut initcode_pool,
-                                &mut substate_pool,
-                                false,
-                                false,
-                                crypto,
-                                evm_config,
-                                chain_id,
-                                None,
-                            );
-                            let captured = match res {
-                                Ok(Ok(report)) => coinbase_before.and_then(|cb| {
-                                    WarmedTx::capture(
-                                        &mut db,
-                                        report,
-                                        sender,
-                                        block.header.coinbase,
-                                        cb,
-                                    )
-                                }),
-                                _ => None,
-                            };
-                            db.tx_reads = None;
-                            guard.finish(captured);
-                        });
-                    }
-                },
-            );
-            recovered?
-        } else {
-            block
-                .body
-                .get_transactions_with_sender(crypto)
-                .map_err(|error| {
-                    EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
-                })?
-        };
+        let txs_with_sender = block
+            .body
+            .get_transactions_with_sender(crypto)
+            .map_err(|error| {
+                EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
+            })?;
 
         let units = split_heavy_sender_groups(
             group_by_sender(&txs_with_sender),
@@ -5319,6 +5222,12 @@ impl LEVM {
         let base_blob_fee_per_gas = get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_config)?;
 
         let discover = discovery && store_reads_are_cold();
+        // On a warm store the warmer is not competing for cold NVMe IOPS, so release the
+        // concurrent merkleizer immediately to flush storage tries in parallel with execution
+        // instead of buffering them until Wave 1 completes.
+        if !discover && let Some(done) = wave1_done {
+            done.store(true, Ordering::Release);
+        }
         // Trie paths are only worth reading ahead while reads come from the disk; from a warm
         // store the merkleizer finds them in memory and the reads only take cores.
         let writes = writes.filter(|_| discover);
@@ -5532,11 +5441,6 @@ impl LEVM {
                 }
                 let unit = &units[i];
                 if passed(unit) {
-                    return;
-                }
-                if unit.txs.len() == 1
-                    && results.is_some_and(|r| r.is_ready_or_in_flight(unit.positions[0]))
-                {
                     return;
                 }
                 // While reads come from memory, a discovery pass only reruns transactions to

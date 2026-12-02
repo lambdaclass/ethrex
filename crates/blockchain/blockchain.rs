@@ -900,32 +900,8 @@ impl Blockchain {
         validate_block_pre_execution(block, parent_header, &chain_config, ELASTICITY_MULTIPLIER)?;
         self.validate_l1_transaction_types(block)?;
         match body_check {
-            BodyCheck::Verify => {
-                // Overlap sender recovery for the first 64 txs with tx/withdrawal root
-                // verification (~0.25 ms across idle cores, hidden inside `validate_block_body`)
-                // so `warm_block` can start warming the front of the block at t=0 without adding
-                // serial latency to `validate`.
-                #[cfg(feature = "rayon")]
-                let body_res = if bal.is_none() && !collect_witness {
-                    let (res, _) = rayon::join(
-                        || validate_block_body(&block.header, &block.body, &NativeCrypto),
-                        || {
-                            use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-                            let head = block.body.transactions.len().min(64);
-                            block.body.transactions[..head].par_iter().for_each(|tx| {
-                                let _ = tx.sender(&NativeCrypto);
-                            });
-                        },
-                    );
-                    res
-                } else {
-                    validate_block_body(&block.header, &block.body, &NativeCrypto)
-                };
-                #[cfg(not(feature = "rayon"))]
-                let body_res = validate_block_body(&block.header, &block.body, &NativeCrypto);
-                body_res
-                    .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?;
-            }
+            BodyCheck::Verify => validate_block_body(&block.header, &block.body, &NativeCrypto)
+                .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?,
             // The header's body commitments were computed from this body, so they
             // match by construction. Debug builds still compare them, so a caller
             // that marks a block assembled any other way fails loudly in tests.
