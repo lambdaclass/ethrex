@@ -713,7 +713,15 @@ impl WarmedTx {
             } else {
                 account.info.balance.is_zero() == before.info.balance.is_zero()
             };
-            if account.info.nonce != before.info.nonce
+            // Similarly, a non-sender account's exact nonce only matters when the transaction
+            // explicitly observed or incremented it (CREATE/CREATE2 deployer, EIP-7702 authority);
+            // otherwise only whether it is zero (EIP-161 emptiness / CREATE collision) matters.
+            let nonce_holds = if *address == sender || self.reads.nonces.contains(address) {
+                account.info.nonce == before.info.nonce
+            } else {
+                (account.info.nonce == 0) == (before.info.nonce == 0)
+            };
+            if !nonce_holds
                 || account.info.code_hash != before.info.code_hash
                 || !balance_holds
                 || account.has_storage != before.has_storage
@@ -742,12 +750,12 @@ impl WarmedTx {
         coinbase: Address,
     ) -> Result<ExecutionReport, EvmError> {
         for (address, after) in self.accounts {
-            let before = self
-                .reads
-                .accounts
-                .get(&address)
-                .map(|before| before.info.balance)
-                .ok_or_else(|| EvmError::Custom("warmed change without its read".to_string()))?;
+            let before_acct =
+                self.reads.accounts.get(&address).ok_or_else(|| {
+                    EvmError::Custom("warmed change without its read".to_string())
+                })?;
+            let before = before_acct.info.balance;
+            let before_nonce = before_acct.info.nonce;
             let account = db.get_account_mut(address)?;
             // The transaction's change to the balance, on top of the balance execution has.
             let balance = if after.info.balance >= before {
@@ -762,8 +770,16 @@ impl WarmedTx {
                     .checked_sub(before - after.info.balance)
             }
             .ok_or_else(|| EvmError::Custom("warmed balance change out of range".to_string()))?;
+            // Preserve the account's current nonce when this transaction did not modify it
+            // (e.g. crediting a hot wallet that also sent an earlier tx in the same block).
+            let nonce = if after.info.nonce != before_nonce {
+                after.info.nonce
+            } else {
+                account.info.nonce
+            };
             account.info = ethrex_common::types::AccountInfo {
                 balance,
+                nonce,
                 ..after.info
             };
             account.has_storage = after.has_storage;
@@ -1062,28 +1078,6 @@ pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Counts outstanding warming reads; the last one to finish (or unwind) wakes the waiter.
-#[cfg(feature = "rayon")]
-struct WarmIoLatch {
-    pending: std::sync::Mutex<usize>,
-    done: std::sync::Condvar,
-}
-
-#[cfg(feature = "rayon")]
-struct WarmIoLatchGuard(Arc<WarmIoLatch>);
-
-#[cfg(feature = "rayon")]
-impl Drop for WarmIoLatchGuard {
-    fn drop(&mut self) {
-        if let Ok(mut pending) = self.0.pending.lock() {
-            *pending = pending.saturating_sub(1);
-            if *pending == 0 {
-                self.0.done.notify_all();
-            }
-        }
-    }
-}
-
 /// Called with the storage slots and accounts a warming unit wrote, as it finishes.
 #[cfg(feature = "rayon")]
 pub type WarmWritesSink<'a> = &'a (dyn Fn(Vec<(Address, H256)>, Vec<Address>) + Sync);
@@ -1114,14 +1108,6 @@ fn speculative_writes(db: &GeneralizedDatabase) -> (Vec<(Address, H256)>, Vec<Ad
         }
     }
     (slots, accounts)
-}
-
-#[cfg(feature = "rayon")]
-enum WarmKey {
-    Account(Address),
-    Slot(Address, H256),
-    Code(H256),
-    CodeLength(H256),
 }
 
 /// Share of recent warming reads that went to the disk, in parts per million: a moving average
@@ -1157,73 +1143,94 @@ fn store_reads_are_cold() -> bool {
     DISK_READ_SHARE_PPM.load(Ordering::Relaxed) > COLD_STORE_SHARE_PPM
 }
 
-#[cfg(feature = "rayon")]
-fn read_warm_key(store: &Arc<dyn Database>, key: WarmKey) {
-    match key {
-        WarmKey::Account(address) => {
-            // A transaction reads an account's code right after the account when it
-            // calls it; fetching both here saves a pass per call level.
-            if let Ok(state) = store.get_account_state(address)
-                && state.code_hash != *EMPTY_KECCAK_HASH
-            {
-                let _ = store.get_account_code(state.code_hash);
-            }
-        }
-        WarmKey::Slot(address, slot) => {
-            let _ = store.get_storage_value(address, slot);
-        }
-        WarmKey::Code(hash) => {
-            let _ = store.get_account_code(hash);
-        }
-        WarmKey::CodeLength(hash) => {
-            let _ = store.get_code_metadata(hash);
-        }
-    }
-}
-
-/// Reads every missed key through `store`, which keeps what it reads, one read in flight per
-/// I/O thread. Errors are dropped: a key that fails here is read again by whoever needs it.
+/// Reads every missed key through `store`, which keeps what it reads, using batched sorted
+/// `multi_get` (`io_uring` `async_io` when enabled) for accounts, bytecodes, and storage slots.
+/// Accounts+codes and storage slots target separate RocksDB CFs, so when both are non-empty
+/// they run concurrently via `rayon::join` (work-stealing on the same pool guarantees no
+/// Rayon <-> I/O wait cycle even when a freshly-initialized store falls back to parallel trie
+/// walks). Errors are dropped: a key that fails here is read again by whoever needs it.
 #[cfg(feature = "rayon")]
 fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
-    let keys: Vec<WarmKey> = misses
-        .accounts
-        .into_iter()
-        .map(WarmKey::Account)
-        .chain(misses.slots.into_iter().map(|(a, k)| WarmKey::Slot(a, k)))
-        .chain(misses.codes.into_iter().map(WarmKey::Code))
-        .chain(misses.code_lengths.into_iter().map(WarmKey::CodeLength))
-        .collect();
-    let read = |store: &Arc<dyn Database>, key: WarmKey| {
-        let start = std::time::Instant::now();
-        read_warm_key(store, key);
-        record_read_latency(start.elapsed());
-    };
-    let Some(queue) = warm_io_queue() else {
-        keys.into_iter().for_each(|key| read(store, key));
+    let accounts: Vec<Address> = misses.accounts.into_iter().collect();
+    let slots: Vec<(Address, H256)> = misses.slots.into_iter().collect();
+    let codes: Vec<H256> = misses.codes.into_iter().collect();
+    let code_lengths: Vec<H256> = misses.code_lengths.into_iter().collect();
+
+    let has_acct_or_code = !accounts.is_empty() || !codes.is_empty() || !code_lengths.is_empty();
+    let has_slots = !slots.is_empty();
+    if !has_acct_or_code && !has_slots {
         return;
-    };
-    let latch = Arc::new(WarmIoLatch {
-        pending: std::sync::Mutex::new(keys.len()),
-        done: std::sync::Condvar::new(),
-    });
-    for key in keys {
-        let store = store.clone();
-        let guard = WarmIoLatchGuard(latch.clone());
-        let job: WarmIoJob = Box::new(move || {
-            let _guard = guard;
-            read(&store, key);
-        });
-        if let Err(std::sync::mpsc::SendError(job)) = queue.send(job) {
-            job();
-        }
     }
-    if let Ok(mut pending) = latch.pending.lock() {
-        while *pending > 0 {
-            match latch.done.wait(pending) {
-                Ok(next) => pending = next,
-                Err(_) => return,
-            }
+
+    fn sample_batch(elapsed: std::time::Duration, count: usize) {
+        if count == 0 {
+            return;
         }
+        // A warm RAM/page-cache batch takes ~1-2 us/key (< 200 us for small batches), while a
+        // cold NVMe batch under io_uring takes >= 1 NVMe RTT (> 50 us for 1 key, > 200 us for
+        // 4+ keys, and ~4-12 us/key for large batches). Scaling the threshold with
+        // max(DISK_READ_NANOS * count.min(4), count * 3_000) keeps cold io_uring batches of any
+        // size classified as disk reads while classifying warm RAM batches of any size as hits.
+        // Weight the EWMA by count (capped at 64) so warm blocks disable discovery immediately.
+        let threshold_nanos = DISK_READ_NANOS
+            .saturating_mul((count.min(4)) as u128)
+            .max((count as u128).saturating_mul(3_000));
+        let sample: u64 = if elapsed.as_nanos() > threshold_nanos {
+            1_000_000
+        } else {
+            0
+        };
+        let steps = count.min(64);
+        let _ =
+            DISK_READ_SHARE_PPM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |mut share| {
+                for _ in 0..steps {
+                    share = share - share / 64 + sample / 64;
+                }
+                Some(share)
+            });
+    }
+
+    fn fetch_slots(store: &Arc<dyn Database>, slots: Vec<(Address, H256)>) {
+        let n = slots.len();
+        let start = std::time::Instant::now();
+        let _ = store.prefetch_storage_batched(&slots);
+        sample_batch(start.elapsed(), n);
+    }
+
+    let fetch_accounts_and_codes = |store: &Arc<dyn Database>,
+                                    accounts: Vec<Address>,
+                                    mut codes: Vec<H256>,
+                                    code_lengths: Vec<H256>| {
+        if !accounts.is_empty() {
+            let n = accounts.len();
+            let start = std::time::Instant::now();
+            if let Ok(acct_codes) = store.prefetch_accounts_batched(&accounts) {
+                codes.extend(acct_codes);
+            }
+            sample_batch(start.elapsed(), n);
+        }
+        if !codes.is_empty() {
+            let n = codes.len();
+            let start = std::time::Instant::now();
+            let _ = store.prefetch_codes(&codes);
+            sample_batch(start.elapsed(), n);
+        }
+        for hash in code_lengths {
+            let start = std::time::Instant::now();
+            let _ = store.get_code_metadata(hash);
+            record_read_latency(start.elapsed());
+        }
+    };
+
+    if has_acct_or_code && has_slots {
+        rayon::join(
+            || fetch_accounts_and_codes(store, accounts, codes, code_lengths),
+            || fetch_slots(store, slots),
+        );
+    } else if has_acct_or_code {
+        fetch_accounts_and_codes(store, accounts, codes, code_lengths);
+    } else {
+        fetch_slots(store, slots);
     }
 }
 
@@ -2602,265 +2609,274 @@ impl LEVM {
         // executed (the gas-limit stop above needs their gas) but not validated.
         let earliest_bal_error = EarliestBalError::default();
 
-        let exec_results: Result<Vec<TxExecResult>, EvmError> = (0..n_txs)
+        // LPT (longest-processing-time-first) scheduling: dispatch higher gas-limit txs first so
+        // heavy txs never straggle at the tail, and reuse per-worker stack/memory/initcode pools
+        // via `map_init` instead of allocating and zeroing 32 KiB stacks on every transaction.
+        let mut tx_order: Vec<usize> = (0..n_txs).collect();
+        tx_order.sort_unstable_by(|&a, &b| {
+            txs_with_sender[b]
+                .0
+                .gas_limit()
+                .cmp(&txs_with_sender[a].0.gas_limit())
+        });
+
+        let exec_results: Result<Vec<TxExecResult>, EvmError> = tx_order
             .into_par_iter()
-            .map(|tx_idx| -> Result<TxExecResult, EvmError> {
-                completed_gas.check(header.gas_limit)?;
-                let (tx, sender) = &txs_with_sender[tx_idx];
-                // Small capacity hint — per-tx DBs materialize only touched accounts via lazy_bal cursor.
-                let mut tx_db = GeneralizedDatabase::new_with_shared_base_and_capacity(
-                    store.clone(),
-                    system_seed.clone(),
-                    32,
-                );
-                tx_db.lazy_bal = Some(LazyBalCursor {
-                    bal: arc_bal.clone(),
-                    bal_index: u32::try_from(tx_idx + 1).unwrap_or(u32::MAX),
-                    index: arc_idx.clone(),
-                });
-                // Small capacity: parallel txs rarely nest >8 call frames, and
-                // over-allocating per-tx wastes memory across many rayon tasks.
-                let mut stack_pool = Vec::with_capacity(8);
-                // Holds at most one root memory buffer (popped + reclaimed per tx).
-                let mut memory_pool = Vec::with_capacity(1);
-                // Per-tx like the pools above: buffers are reused only within this tx.
-                let mut initcode_pool = Vec::new();
-                let mut substate_pool: Option<Substate> = None;
+            .map_init(
+                || (Vec::with_capacity(8), Vec::with_capacity(1), Vec::new(), None),
+                |(stack_pool, memory_pool, initcode_pool, substate_pool),
+                 tx_idx|
+                 -> Result<TxExecResult, EvmError> {
+                    completed_gas.check(header.gas_limit)?;
+                    let (tx, sender) = &txs_with_sender[tx_idx];
+                    // Small capacity hint — per-tx DBs materialize only touched accounts via lazy_bal cursor.
+                    let mut tx_db = GeneralizedDatabase::new_with_shared_base_and_capacity(
+                        store.clone(),
+                        system_seed.clone(),
+                        32,
+                    );
+                    tx_db.lazy_bal = Some(LazyBalCursor {
+                        bal: arc_bal.clone(),
+                        bal_index: u32::try_from(tx_idx + 1).unwrap_or(u32::MAX),
+                        index: arc_idx.clone(),
+                    });
 
-                // Enable accessed_accounts tracker (coarse) for `unaccessed_pure_accounts`
-                // diagnostics. Safe to over-report: used only to REMOVE entries from a
-                // extraneous-entry checklist.
-                tx_db.accessed_accounts = Some(SeededHashSet::with_capacity_and_hasher(
-                    16,
-                    Default::default(),
-                ));
+                    // Enable accessed_accounts tracker (coarse) for `unaccessed_pure_accounts`
+                    // diagnostics. Safe to over-report: used only to REMOVE entries from a
+                    // extraneous-entry checklist.
+                    tx_db.accessed_accounts = Some(SeededHashSet::with_capacity_and_hasher(
+                        16,
+                        Default::default(),
+                    ));
 
-                // Enable a shadow BAL recorder on this per-tx db. The recorder is gated
-                // at the same gas-check points as the builder path, giving us an exact
-                // EIP-7928 access signal (missing-account and missing-storage-read
-                // detection). Per-tx recorder — no cross-task contention.
-                tx_db.enable_bal_recording();
-                let bal_index = u32::try_from(tx_idx + 1).unwrap_or(u32::MAX);
-                tx_db.set_bal_index(bal_index);
-                // Record tx sender for BAL. The recipient is recorded when the prepare
-                // region loads it (default_hook), per the EIP-7928 v7.1.0 update: an
-                // EIP-7702 auth halt before the recipient load must exclude it.
-                if let Some(recorder) = tx_db.bal_recorder_mut() {
-                    recorder.record_touched_address(*sender);
-                }
+                    // Enable a shadow BAL recorder on this per-tx db. The recorder is gated
+                    // at the same gas-check points as the builder path, giving us an exact
+                    // EIP-7928 access signal (missing-account and missing-storage-read
+                    // detection). Per-tx recorder — no cross-task contention.
+                    tx_db.enable_bal_recording();
+                    let bal_index = u32::try_from(tx_idx + 1).unwrap_or(u32::MAX);
+                    tx_db.set_bal_index(bal_index);
+                    // Record tx sender for BAL. The recipient is recorded when the prepare
+                    // region loads it (default_hook), per the EIP-7928 v7.1.0 update: an
+                    // EIP-7702 auth halt before the recipient load must exclude it.
+                    if let Some(recorder) = tx_db.bal_recorder_mut() {
+                        recorder.record_touched_address(*sender);
+                    }
 
-                let report = LEVM::execute_tx_in_block(
-                    tx,
-                    *sender,
-                    header,
-                    &mut tx_db,
-                    vm_type,
-                    base_blob_fee_per_gas,
-                    &mut stack_pool,
-                    &mut memory_pool,
-                    &mut initcode_pool,
-                    &mut substate_pool,
-                    false,
-                    false,
-                    crypto,
-                    evm_config,
-                    chain_id,
-                    stateless_validator,
-                )?;
-                let mut report = report;
+                    let report = LEVM::execute_tx_in_block(
+                        tx,
+                        *sender,
+                        header,
+                        &mut tx_db,
+                        vm_type,
+                        base_blob_fee_per_gas,
+                        stack_pool,
+                        memory_pool,
+                        initcode_pool,
+                        substate_pool,
+                        false,
+                        false,
+                        crypto,
+                        evm_config,
+                        chain_id,
+                        stateless_validator,
+                    )?;
+                    let mut report = report;
 
-                // Block validation builds receipts from `logs` and never reads the
-                // top-level return data, so holding it until the collect below would
-                // retain a per-transaction buffer nothing downstream consumes.
-                report.output = Bytes::new();
+                    // Block validation builds receipts from `logs` and never reads the
+                    // top-level return data, so holding it until the collect below would
+                    // retain a per-transaction buffer nothing downstream consumes.
+                    report.output = Bytes::new();
 
-                // Same regular/state split as the ordered admission loop below.
-                completed_gas.record(
-                    report.gas_used.saturating_sub(report.state_gas_used),
-                    report.state_gas_used,
-                    header.gas_limit,
-                )?;
+                    // Same regular/state split as the ordered admission loop below.
+                    completed_gas.record(
+                        report.gas_used.saturating_sub(report.state_gas_used),
+                        report.state_gas_used,
+                        header.gas_limit,
+                    )?;
 
-                let current_state = std::mem::take(&mut tx_db.current_accounts_state);
-                let codes = std::mem::take(&mut tx_db.codes);
-                let mut tracked = tx_db.accessed_accounts.take().unwrap_or_default();
-                // `tx_initial` maps each genuinely-written slot to its start-of-tx
-                // value (see `take_tx_initial_storage`). It serves the storage checks two
-                // ways: its keys are the written slots, and its values are the seeded
-                // pre-state the validator would otherwise re-read from the store. The
-                // recorder already stores it as a map of this type, so it is moved out here
-                // (no per-tx rebuild).
-                let (shadow_touched, shadow_reads, tx_initial) = tx_db
-                    .bal_recorder
-                    .take()
-                    .map(|mut r| {
-                        (
-                            r.take_touched_addresses(),
-                            r.take_storage_reads(),
-                            r.take_tx_initial_storage(),
-                        )
-                    })
-                    .unwrap_or_default();
-                // Genuine pure reads = observed reads minus written slots. A slot read
-                // then written stays in `shadow_reads` (the recorder promotes it only in
-                // `build()`, which the shadow path skips) and SSTORE always records an
-                // implicit read — so this subtraction is required for correctness, not
-                // just efficiency: without it a written slot would be treated as a pure
-                // read and its BAL entry skipped. The execution->BAL check skips the
-                // DB-backed seeded lookup for genuine reads: a read never diverges from
-                // its pre-tx value, so there is nothing to validate.
-                let pure_reads: SeededHashSet<(Address, U256)> = shadow_reads
-                    .iter()
-                    .copied()
-                    .filter(|k| !tx_initial.contains_key(k))
-                    .collect();
+                    let current_state = std::mem::take(&mut tx_db.current_accounts_state);
+                    let codes = std::mem::take(&mut tx_db.codes);
+                    let mut tracked = tx_db.accessed_accounts.take().unwrap_or_default();
+                    // `tx_initial` maps each genuinely-written slot to its start-of-tx
+                    // value (see `take_tx_initial_storage`). It serves the storage checks two
+                    // ways: its keys are the written slots, and its values are the seeded
+                    // pre-state the validator would otherwise re-read from the store. The
+                    // recorder already stores it as a map of this type, so it is moved out here
+                    // (no per-tx rebuild).
+                    let (shadow_touched, shadow_reads, tx_initial) = tx_db
+                        .bal_recorder
+                        .take()
+                        .map(|mut r| {
+                            (
+                                r.take_touched_addresses(),
+                                r.take_storage_reads(),
+                                r.take_tx_initial_storage(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    // Genuine pure reads = observed reads minus written slots. A slot read
+                    // then written stays in `shadow_reads` (the recorder promotes it only in
+                    // `build()`, which the shadow path skips) and SSTORE always records an
+                    // implicit read — so this subtraction is required for correctness, not
+                    // just efficiency: without it a written slot would be treated as a pure
+                    // read and its BAL entry skipped. The execution->BAL check skips the
+                    // DB-backed seeded lookup for genuine reads: a read never diverges from
+                    // its pre-tx value, so there is nothing to validate.
+                    let pure_reads: SeededHashSet<(Address, U256)> = shadow_reads
+                        .iter()
+                        .copied()
+                        .filter(|k| !tx_initial.contains_key(k))
+                        .collect();
 
-                // Precompute the per-tx inputs the serial pass uses to update
-                // the shared unread_storage_reads set. Selfdestruct clears
-                // storage from the final state, so a destroyed account's
-                // slots are no longer visible in `current_state`. That does
-                // NOT mean every BAL storage_reads entry for the account is
-                // legitimate: a phantom (never-read) declared read must
-                // still be rejected. Only slots the shadow recorder actually
-                // observed (`shadow_reads`, the EIP-7928 access authority)
-                // are folded into `reads_satisfied` below, once `destroyed`
-                // is populated.
-                // Rough avg storage slots per touched account; over-allocation
-                // is cheap compared to 2-3 reallocations on the hot path.
-                let mut reads_satisfied: Vec<(Address, H256)> =
-                    Vec::with_capacity(current_state.len() * 4);
-                // `destroyed` stays empty on the typical block (selfdestruct
-                // is rare post-EIP-6780), so `Vec::new()` (no allocation) is
-                // optimal here.
-                let mut destroyed: Vec<Address> = Vec::new();
-                for (addr, acct) in &current_state {
-                    if matches!(
-                        acct.status,
-                        AccountStatus::Destroyed | AccountStatus::DestroyedModified
-                    ) {
-                        destroyed.push(*addr);
-                    } else {
-                        for key in acct.storage.keys() {
-                            reads_satisfied.push((*addr, *key));
+                    // Precompute the per-tx inputs the serial pass uses to update
+                    // the shared unread_storage_reads set. Selfdestruct clears
+                    // storage from the final state, so a destroyed account's
+                    // slots are no longer visible in `current_state`. That does
+                    // NOT mean every BAL storage_reads entry for the account is
+                    // legitimate: a phantom (never-read) declared read must
+                    // still be rejected. Only slots the shadow recorder actually
+                    // observed (`shadow_reads`, the EIP-7928 access authority)
+                    // are folded into `reads_satisfied` below, once `destroyed`
+                    // is populated.
+                    // Rough avg storage slots per touched account; over-allocation
+                    // is cheap compared to 2-3 reallocations on the hot path.
+                    let mut reads_satisfied: Vec<(Address, H256)> =
+                        Vec::with_capacity(current_state.len() * 4);
+                    // `destroyed` stays empty on the typical block (selfdestruct
+                    // is rare post-EIP-6780), so `Vec::new()` (no allocation) is
+                    // optimal here.
+                    let mut destroyed: Vec<Address> = Vec::new();
+                    for (addr, acct) in &current_state {
+                        if matches!(
+                            acct.status,
+                            AccountStatus::Destroyed | AccountStatus::DestroyedModified
+                        ) {
+                            destroyed.push(*addr);
+                        } else {
+                            for key in acct.storage.keys() {
+                                reads_satisfied.push((*addr, *key));
+                            }
                         }
                     }
-                }
-                // A destroyed account's genuinely-read slots (per the shadow
-                // recorder) still satisfy their BAL storage_reads entry even
-                // though the storage itself is gone from `current_state`. A
-                // slot the BAL merely *declares* as read but this tx never
-                // actually touched is deliberately left unsatisfied here: it
-                // stays in `unread_storage_reads` and is rejected by the
-                // leftover-reads check as a phantom read.
-                for (addr, slot) in &shadow_reads {
-                    if destroyed.contains(addr) {
-                        reads_satisfied.push((*addr, ethrex_common::utils::u256_to_h256(*slot)));
-                    }
-                }
-
-                // Run BAL validation inline. Errors are DEFERRED: held in the shared
-                // `earliest_bal_error` so the serial gas-limit check below still
-                // takes priority, and skipped once an earlier transaction has failed,
-                // since the block is rejected with that one's error. Borrow
-                // current_state / codes during the validation closure, then drop
-                // them before returning so they don't cross the rayon boundary.
-                let deferred_bal_err: Option<EvmError> = (|| -> Result<(), EvmError> {
-                    if earliest_bal_error.precedes(tx_idx) {
-                        return Ok(());
-                    }
-                    let bal_idx = u32::try_from(tx_idx + 1).unwrap_or(u32::MAX);
-                    let seed_idx = u32::try_from(tx_idx).unwrap_or(u32::MAX);
-                    Self::validate_tx_execution(
-                        bal_idx,
-                        seed_idx,
-                        &current_state,
-                        &codes,
-                        &arc_bal,
-                        &arc_idx,
-                        &system_seed,
-                        &store,
-                        &pure_reads,
-                        &tx_initial,
-                    )
-                    .map_err(|e| match e {
-                        // A store failure during validation is infrastructure, not a
-                        // consensus mismatch — surface it as EvmError::DB so it isn't
-                        // mislabelled "BAL validation failed".
-                        BalValidationError::Database(msg) => {
-                            EvmError::DB(format!("BAL validation for tx {tx_idx}: {msg}"))
-                        }
-                        BalValidationError::Mismatch(msg) => EvmError::Custom(format!(
-                            "BAL validation failed for tx {tx_idx}: {msg}"
-                        )),
-                    })?;
-
-                    // EIP-7928 (Group B): missing-access detection via shadow recorder.
-                    for addr in &shadow_touched {
-                        if !arc_idx.addr_to_idx.contains_key(addr) {
-                            return Err(EvmError::Custom(format!(
-                                "BAL validation failed for tx {tx_idx}: account {addr:?} was \
-                                 accessed during execution but is missing from BAL"
-                            )));
-                        }
-                    }
+                    // A destroyed account's genuinely-read slots (per the shadow
+                    // recorder) still satisfy their BAL storage_reads entry even
+                    // though the storage itself is gone from `current_state`. A
+                    // slot the BAL merely *declares* as read but this tx never
+                    // actually touched is deliberately left unsatisfied here: it
+                    // stays in `unread_storage_reads` and is rejected by the
+                    // leftover-reads check as a phantom read.
                     for (addr, slot) in &shadow_reads {
-                        let Some(&bal_acct_idx) = arc_idx.addr_to_idx.get(addr) else {
-                            // Already caught by the touched-address check above.
-                            continue;
-                        };
-                        let acct = &arc_bal.accounts()[bal_acct_idx];
-                        let in_changes = acct
-                            .storage_changes
-                            .binary_search_by(|sc| sc.slot.cmp(slot))
-                            .is_ok();
-                        // storage_reads is validated strictly-ascending, so binary search
-                        // (matches storage_changes above) instead of a linear scan. The
-                        // import path doesn't call `validate_ordering`, so assert the
-                        // precondition in debug builds; `binary_search` fails closed on
-                        // an unsorted list (it can only miss a present slot -> over-reject,
-                        // never accept a missing one), so release stays sound regardless.
-                        debug_assert!(
-                            acct.storage_reads.windows(2).all(|w| w[0] < w[1]),
-                            "storage_reads must be strictly ascending for binary_search"
-                        );
-                        let in_reads = acct.storage_reads.binary_search(slot).is_ok();
-                        if !in_changes && !in_reads {
-                            return Err(EvmError::Custom(format!(
-                                "BAL validation failed for tx {tx_idx}: storage slot {slot} of \
+                        if destroyed.contains(addr) {
+                            reads_satisfied
+                                .push((*addr, ethrex_common::utils::u256_to_h256(*slot)));
+                        }
+                    }
+
+                    // Run BAL validation inline. Errors are DEFERRED: held in the shared
+                    // `earliest_bal_error` so the serial gas-limit check below still
+                    // takes priority, and skipped once an earlier transaction has failed,
+                    // since the block is rejected with that one's error. Borrow
+                    // current_state / codes during the validation closure, then drop
+                    // them before returning so they don't cross the rayon boundary.
+                    let deferred_bal_err: Option<EvmError> = (|| -> Result<(), EvmError> {
+                        if earliest_bal_error.precedes(tx_idx) {
+                            return Ok(());
+                        }
+                        let bal_idx = u32::try_from(tx_idx + 1).unwrap_or(u32::MAX);
+                        let seed_idx = u32::try_from(tx_idx).unwrap_or(u32::MAX);
+                        Self::validate_tx_execution(
+                            bal_idx,
+                            seed_idx,
+                            &current_state,
+                            &codes,
+                            &arc_bal,
+                            &arc_idx,
+                            &system_seed,
+                            &store,
+                            &pure_reads,
+                            &tx_initial,
+                        )
+                        .map_err(|e| match e {
+                            // A store failure during validation is infrastructure, not a
+                            // consensus mismatch — surface it as EvmError::DB so it isn't
+                            // mislabelled "BAL validation failed".
+                            BalValidationError::Database(msg) => {
+                                EvmError::DB(format!("BAL validation for tx {tx_idx}: {msg}"))
+                            }
+                            BalValidationError::Mismatch(msg) => EvmError::Custom(format!(
+                                "BAL validation failed for tx {tx_idx}: {msg}"
+                            )),
+                        })?;
+
+                        // EIP-7928 (Group B): missing-access detection via shadow recorder.
+                        for addr in &shadow_touched {
+                            if !arc_idx.addr_to_idx.contains_key(addr) {
+                                return Err(EvmError::Custom(format!(
+                                    "BAL validation failed for tx {tx_idx}: account {addr:?} was \
+                                 accessed during execution but is missing from BAL"
+                                )));
+                            }
+                        }
+                        for (addr, slot) in &shadow_reads {
+                            let Some(&bal_acct_idx) = arc_idx.addr_to_idx.get(addr) else {
+                                // Already caught by the touched-address check above.
+                                continue;
+                            };
+                            let acct = &arc_bal.accounts()[bal_acct_idx];
+                            let in_changes = acct
+                                .storage_changes
+                                .binary_search_by(|sc| sc.slot.cmp(slot))
+                                .is_ok();
+                            // storage_reads is validated strictly-ascending, so binary search
+                            // (matches storage_changes above) instead of a linear scan. The
+                            // import path doesn't call `validate_ordering`, so assert the
+                            // precondition in debug builds; `binary_search` fails closed on
+                            // an unsorted list (it can only miss a present slot -> over-reject,
+                            // never accept a missing one), so release stays sound regardless.
+                            debug_assert!(
+                                acct.storage_reads.windows(2).all(|w| w[0] < w[1]),
+                                "storage_reads must be strictly ascending for binary_search"
+                            );
+                            let in_reads = acct.storage_reads.binary_search(slot).is_ok();
+                            if !in_changes && !in_reads {
+                                return Err(EvmError::Custom(format!(
+                                    "BAL validation failed for tx {tx_idx}: storage slot {slot} of \
                                  account {addr:?} was read during execution but is missing from \
                                  BAL (no storage_changes or storage_reads entry)"
-                            )));
+                                )));
+                            }
                         }
+                        Ok(())
+                    })()
+                    .err();
+                    if let Some(err) = deferred_bal_err {
+                        earliest_bal_error.record(tx_idx, err);
                     }
-                    Ok(())
-                })()
-                .err();
-                if let Some(err) = deferred_bal_err {
-                    earliest_bal_error.record(tx_idx, err);
-                }
 
-                drop(current_state);
-                drop(codes);
+                    drop(current_state);
+                    drop(codes);
 
-                // The shadow BAL recorder's touched addresses are ethrex's exact
-                // EELS `account_reads` analog: an address is recorded here iff EELS
-                // would add it to `account_reads` (e.g. a CREATE target read by
-                // `is_account_alive` before an OOG state-gas charge). The coarse
-                // `accessed_accounts` tracker only sees `load_account` calls, which
-                // can miss such a target when the frame OOGs before materializing it.
-                // Fold the recorder touches into `tracked` so the pure-access
-                // checklist is reduced by everything ethrex legitimately accessed.
-                tracked.extend(shadow_touched.iter().copied());
+                    // The shadow BAL recorder's touched addresses are ethrex's exact
+                    // EELS `account_reads` analog: an address is recorded here iff EELS
+                    // would add it to `account_reads` (e.g. a CREATE target read by
+                    // `is_account_alive` before an OOG state-gas charge). The coarse
+                    // `accessed_accounts` tracker only sees `load_account` calls, which
+                    // can miss such a target when the frame OOGs before materializing it.
+                    // Fold the recorder touches into `tracked` so the pure-access
+                    // checklist is reduced by everything ethrex legitimately accessed.
+                    tracked.extend(shadow_touched.iter().copied());
 
-                Ok((
-                    tx_idx,
-                    tx.tx_type(),
-                    report,
-                    tracked,
-                    reads_satisfied,
-                    destroyed,
-                ))
-            })
+                    Ok((
+                        tx_idx,
+                        tx.tx_type(),
+                        report,
+                        tracked,
+                        reads_satisfied,
+                        destroyed,
+                    ))
+                },
+            )
             .collect();
 
         let mut exec_results = exec_results?;
@@ -4274,8 +4290,12 @@ impl LEVM {
             *first = (*first).min(unit.first_position());
         }
         let passed = |unit: &WarmUnit<'_>| results.is_some_and(|results| results.passed(unit));
-        let warm_one = |stack_pool: &mut Vec<Stack>, unit: &WarmUnit<'_>, passes: usize| {
-            let mut memory_pool = Vec::with_capacity(1);
+        let warm_one = |stack_pool: &mut Vec<Stack>,
+                        memory_pool: &mut Vec<Memory>,
+                        initcode_pool: &mut Vec<InitcodeBuffer>,
+                        substate_pool: &mut Option<Substate>,
+                        unit: &WarmUnit<'_>,
+                        passes: usize| {
             // A whole sender group runs each transaction after the ones before it, as execution
             // will, so its results are kept for execution to take.
             let results = results.filter(|_| {
@@ -4285,8 +4305,6 @@ impl LEVM {
             // Without discovery a run reads the store itself, so each result is ready as its
             // transaction ends; a discovery pass only knows at its end whether it read the
             // parent state.
-            let mut initcode_pool = Vec::new();
-            let mut substate_pool: Option<Substate> = None;
             let mut run = |db: &mut GeneralizedDatabase,
                            disable_nonce_check: bool,
                            publish: bool| {
@@ -4308,9 +4326,9 @@ impl LEVM {
                             vm_type,
                             base_blob_fee_per_gas,
                             stack_pool,
-                            &mut memory_pool,
-                            &mut initcode_pool,
-                            &mut substate_pool,
+                            memory_pool,
+                            initcode_pool,
+                            substate_pool,
                             false,
                             disable_nonce_check,
                             crypto,
@@ -4359,9 +4377,9 @@ impl LEVM {
                         vm_type,
                         base_blob_fee_per_gas,
                         stack_pool,
-                        &mut memory_pool,
-                        &mut initcode_pool,
-                        &mut substate_pool,
+                        memory_pool,
+                        initcode_pool,
+                        substate_pool,
                         true,
                         disable_nonce_check,
                         crypto,
@@ -4419,7 +4437,10 @@ impl LEVM {
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
         let worker = |lane: usize| {
             let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-            let take = |i: usize, stack_pool: &mut Vec<Stack>| {
+            let mut memory_pool = Vec::with_capacity(1);
+            let mut initcode_pool = Vec::new();
+            let mut substate_pool: Option<Substate> = None;
+            let mut take = |i: usize| {
                 if claimed[i].swap(true, Ordering::Relaxed) {
                     return;
                 }
@@ -4436,14 +4457,21 @@ impl LEVM {
                 } else {
                     0
                 };
-                warm_one(stack_pool, unit, passes);
+                warm_one(
+                    &mut stack_pool,
+                    &mut memory_pool,
+                    &mut initcode_pool,
+                    &mut substate_pool,
+                    unit,
+                    passes,
+                );
             };
             if lane < HEAVY_LANE_WORKERS {
                 while let Some(&i) = heavy.get(next_heavy.fetch_add(1, Ordering::Relaxed)) {
                     if should_stop() {
                         return;
                     }
-                    take(i, &mut stack_pool);
+                    take(i);
                 }
             }
             loop {
@@ -4451,7 +4479,7 @@ impl LEVM {
                 if i >= units.len() || should_stop() {
                     return;
                 }
-                take(i, &mut stack_pool);
+                take(i);
             }
         };
         rayon::scope(|scope| {
@@ -4575,18 +4603,11 @@ impl LEVM {
                 return Ok(());
             }
             let addresses: Vec<Address> = chunk.iter().map(|ac| ac.address).collect();
-            store
-                .prefetch_accounts(&addresses)
-                .map_err(|e| EvmError::Custom(format!("prefetch_accounts: {e}")))?;
-            for address in addresses {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if let Ok(state) = store.get_account_state(address)
-                    && state.code_hash != *EMPTY_KECCAK_HASH
-                {
-                    let _ = store.get_account_code(state.code_hash);
-                }
+            let code_hashes = store
+                .prefetch_accounts_batched(&addresses)
+                .map_err(|e| EvmError::Custom(format!("prefetch_accounts_batched: {e}")))?;
+            if !cancelled.load(Ordering::Relaxed) && !code_hashes.is_empty() {
+                let _ = store.prefetch_codes(&code_hashes);
             }
             Ok(())
         };
@@ -7391,6 +7412,53 @@ mod reuse_tests {
             db.current_accounts_state[&pool()].info.balance,
             U256::from(530)
         );
+    }
+
+    /// A non-sender account whose exact nonce the transaction did not observe (e.g. a hot wallet
+    /// credited after sending an earlier tx in the same block) may have a different non-zero
+    /// nonce, and `apply` preserves that current nonce instead of clobbering it.
+    #[test]
+    fn holds_and_apply_preserve_unobserved_recipient_nonce() {
+        let with_pool_nonce = |nonce: u64| {
+            let mut db = db();
+            db.get_account_mut(pool()).unwrap().info.nonce = nonce;
+            db
+        };
+
+        // Unobserved non-zero -> non-zero nonce change holds; non-zero -> zero does not.
+        assert!(
+            warmed()
+                .holds(&mut with_pool_nonce(5), &tx(4), sender())
+                .unwrap()
+        );
+        assert!(
+            !warmed()
+                .holds(&mut with_pool_nonce(0), &tx(4), sender())
+                .unwrap()
+        );
+
+        // Once the nonce was explicitly observed (CREATE deployer / EIP-7702 authority),
+        // any nonce change invalidates reuse.
+        let mut observed = warmed();
+        observed.reads.nonces.insert(pool());
+        assert!(
+            !observed
+                .holds(&mut with_pool_nonce(5), &tx(4), sender())
+                .unwrap()
+        );
+
+        // Crediting `pool()` must preserve its incremented nonce (5) while applying +30 balance.
+        let mut w = warmed();
+        let mut credited = snapshot(4, 130);
+        credited.info.nonce = 4;
+        w.accounts.push((pool(), credited));
+        let mut db = with_pool_nonce(5);
+        db.get_account_mut(pool()).unwrap().info.balance = U256::from(500);
+        assert!(w.holds(&mut db, &tx(4), sender()).unwrap());
+        w.apply(&mut db, coinbase()).unwrap();
+        let pool_after = &db.current_accounts_state[&pool()];
+        assert_eq!(pool_after.info.nonce, 5);
+        assert_eq!(pool_after.info.balance, U256::from(530));
     }
 
     #[test]

@@ -21,7 +21,7 @@ use ethrex_rlp::{
 };
 use ethrex_trie::Trie;
 #[cfg(feature = "rayon")]
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
 use serde::{Deserialize, Serialize};
 
@@ -365,6 +365,15 @@ impl BlockBody {
 }
 
 pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Crypto) -> H256 {
+    #[cfg(feature = "rayon")]
+    if transactions.len() >= 64 {
+        let items: Vec<(Vec<u8>, Vec<u8>)> = transactions
+            .par_iter()
+            .enumerate()
+            .map(|(idx, tx)| (idx.encode_to_vec(), tx.encode_canonical_to_vec()))
+            .collect();
+        return Trie::compute_hash_from_unsorted_iter(items.into_iter(), crypto);
+    }
     let iter = transactions.iter().enumerate().map(|(idx, tx)| {
         // Key: RLP(tx_index)
         // Value: tx_type || RLP(tx)  if tx_type != 0
@@ -375,6 +384,15 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
 }
 
 pub fn compute_receipts_root(receipts: &[Receipt], crypto: &dyn Crypto) -> H256 {
+    #[cfg(feature = "rayon")]
+    if receipts.len() >= 16 {
+        let items: Vec<(Vec<u8>, Vec<u8>)> = receipts
+            .par_iter()
+            .enumerate()
+            .map(|(idx, receipt)| (idx.encode_to_vec(), receipt.encode_inner_with_bloom(crypto)))
+            .collect();
+        return Trie::compute_hash_from_unsorted_iter(items.into_iter(), crypto);
+    }
     let iter = receipts
         .iter()
         .enumerate()
@@ -390,6 +408,30 @@ pub fn compute_receipts_root_and_logs_bloom(
     receipts: &[Receipt],
     crypto: &dyn Crypto,
 ) -> (H256, Bloom) {
+    #[cfg(feature = "rayon")]
+    if receipts.len() >= 16 {
+        let items: Vec<(Vec<u8>, Vec<u8>, Bloom)> = receipts
+            .par_iter()
+            .enumerate()
+            .map(|(idx, receipt)| {
+                let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
+                (
+                    idx.encode_to_vec(),
+                    receipt.encode_inner_with_precomputed_bloom(bloom),
+                    bloom,
+                )
+            })
+            .collect();
+        let mut logs_bloom = Bloom::zero();
+        for (_, _, bloom) in &items {
+            logs_bloom |= *bloom;
+        }
+        let receipts_root = Trie::compute_hash_from_unsorted_iter(
+            items.into_iter().map(|(k, v, _)| (k, v)),
+            crypto,
+        );
+        return (receipts_root, logs_bloom);
+    }
     let mut logs_bloom = Bloom::zero();
     let iter = receipts.iter().enumerate().map(|(idx, receipt)| {
         let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);

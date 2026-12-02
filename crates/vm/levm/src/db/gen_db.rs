@@ -221,6 +221,10 @@ pub struct TxReads {
     /// Accounts whose exact balance the transaction used, rather than only whether it is zero
     /// or what it added to it.
     pub balances: SeededHashSet<Address>,
+    /// Accounts whose exact nonce the transaction used (e.g. sender, CREATE/CREATE2 deployer,
+    /// EIP-7702 authority, or any account whose nonce it incremented), rather than only whether
+    /// it is zero (emptiness).
+    pub nonces: SeededHashSet<Address>,
 }
 
 /// An account as a transaction can observe it, without its storage.
@@ -632,6 +636,16 @@ impl GeneralizedDatabase {
             && let Some(reads) = self.tx_reads.as_mut()
         {
             reads.balances.insert(address);
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, that the transaction uses `address`'s exact
+    /// nonce (not only whether it is zero).
+    pub fn observe_nonce(&mut self, address: Address) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+        {
+            reads.nonces.insert(address);
         }
     }
 
@@ -1215,6 +1229,9 @@ impl<'a> VM<'a> {
     /// - Deployed contracts
     /// - EIP-7702 authorities
     pub fn increment_account_nonce(&mut self, address: Address) -> Result<u64, InternalError> {
+        if address != self.env.origin {
+            self.db.observe_nonce(address);
+        }
         let account = self.get_account_mut(address)?;
         account.info.nonce = account
             .info

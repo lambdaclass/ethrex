@@ -935,6 +935,7 @@ impl<'a> VM<'a> {
         // Get account info of deployer
         let deployer = self.current_call_frame.to;
         self.db.observe_balance(deployer);
+        self.db.observe_nonce(deployer);
         let (deployer_balance, deployer_nonce) = {
             let deployer_account = self.db.get_account(deployer)?;
             (deployer_account.info.balance, deployer_account.info.nonce)

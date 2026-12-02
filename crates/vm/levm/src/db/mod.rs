@@ -2,6 +2,7 @@ use crate::{errors::DatabaseError, precompiles::PrecompileCache};
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
 use ethrex_common::{
     Address, H256, U256,
+    constants::EMPTY_KECCAK_HASH,
     types::{AccountState, AccountUpdate, ChainConfig, Code, CodeMetadata},
 };
 use std::sync::{
@@ -158,6 +159,28 @@ pub trait Database: Send + Sync {
             self.get_storage_value(addr, key)?;
         }
         Ok(())
+    }
+    /// Prefetch a batch of accounts directly through the backend's batched `multi_get`
+    /// path (e.g. RocksDB sorted `batched_multi_get_cf_opt` + `io_uring`) regardless of
+    /// [`BLOATED_BATCH_THRESHOLD`], returning non-empty `code_hash`es for follow-up code
+    /// prefetching. Default: falls back to [`Self::prefetch_accounts`].
+    fn prefetch_accounts_batched(&self, addresses: &[Address]) -> Result<Vec<H256>, DatabaseError> {
+        self.prefetch_accounts(addresses)?;
+        let mut hashes = Vec::new();
+        for &addr in addresses {
+            if let Ok(state) = self.get_account_state(addr)
+                && state.code_hash != *EMPTY_KECCAK_HASH
+            {
+                hashes.push(state.code_hash);
+            }
+        }
+        Ok(hashes)
+    }
+    /// Prefetch a batch of storage slots directly through the backend's batched `multi_get`
+    /// path (e.g. RocksDB sorted `batched_multi_get_cf_opt` + `io_uring`) regardless of
+    /// [`BLOATED_BATCH_THRESHOLD`]. Default: falls back to [`Self::prefetch_storage`].
+    fn prefetch_storage_batched(&self, keys: &[(Address, H256)]) -> Result<(), DatabaseError> {
+        self.prefetch_storage(keys)
     }
 }
 
@@ -640,6 +663,62 @@ impl Database for CachingDatabase {
         };
         let mut cache = self.write_storage()?;
         for (key, value) in missing.into_iter().zip(values.into_iter()) {
+            cache.entry(key).or_insert(value);
+        }
+        Ok(())
+    }
+
+    fn prefetch_accounts_batched(&self, addresses: &[Address]) -> Result<Vec<H256>, DatabaseError> {
+        let mut code_hashes = Vec::new();
+        let missing: Vec<Address> = {
+            let cache = self.read_accounts()?;
+            let mut seen: SeededHashSet<Address> = Default::default();
+            let mut out = Vec::new();
+            for &addr in addresses {
+                if !seen.insert(addr) {
+                    continue;
+                }
+                if let Some(state) = cache.get(&addr) {
+                    if state.code_hash != *EMPTY_KECCAK_HASH {
+                        code_hashes.push(state.code_hash);
+                    }
+                } else {
+                    out.push(addr);
+                }
+            }
+            out
+        };
+        let states = match missing.as_slice() {
+            [] => return Ok(code_hashes),
+            [addr] => vec![self.inner.get_account_state(*addr)?],
+            addrs => self.inner.get_account_states_batch(addrs)?,
+        };
+        let mut cache = self.write_accounts()?;
+        for (addr, state) in missing.into_iter().zip(states) {
+            if state.code_hash != *EMPTY_KECCAK_HASH {
+                code_hashes.push(state.code_hash);
+            }
+            cache.entry(addr).or_insert(state);
+        }
+        Ok(code_hashes)
+    }
+
+    fn prefetch_storage_batched(&self, keys: &[(Address, H256)]) -> Result<(), DatabaseError> {
+        let missing: Vec<(Address, H256)> = {
+            let cache = self.read_storage()?;
+            let mut seen: SeededHashSet<(Address, H256)> = Default::default();
+            keys.iter()
+                .copied()
+                .filter(|k| seen.insert(*k) && !cache.contains_key(k))
+                .collect()
+        };
+        let values = match missing.as_slice() {
+            [] => return Ok(()),
+            [(addr, slot)] => vec![self.inner.get_storage_value(*addr, *slot)?],
+            batch => self.inner.get_storage_values_batch(batch)?,
+        };
+        let mut cache = self.write_storage()?;
+        for (key, value) in missing.into_iter().zip(values) {
             cache.entry(key).or_insert(value);
         }
         Ok(())
