@@ -342,6 +342,8 @@ pub(crate) struct PrewarmedEntry {
     /// Fork the cache was warmed under.
     pub(crate) fork: Fork,
     pub(crate) cache: Arc<dyn ethrex_vm::backends::LevmDatabase>,
+    #[cfg(feature = "rayon")]
+    pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
 }
 
 impl std::fmt::Debug for PrewarmedCache {
@@ -948,15 +950,17 @@ impl Blockchain {
             .and_then(|entry| {
                 let block_fork = self.storage.get_chain_config().fork(block.header.timestamp);
                 (entry.parent_hash == block.header.parent_hash && entry.fork == block_fork)
-                    .then_some(entry.cache)
+                    .then_some(entry)
             });
         // The mempool prewarmer already read the state of the transactions it saw, so what the
         // block warmer misses in its cache is little, and discovery passes would only take
         // cores from execution.
         #[cfg(feature = "rayon")]
         let discovery = prewarmed.is_none();
+        #[cfg(feature = "rayon")]
+        let prewarmed_txs = prewarmed.as_ref().map(|e| e.prewarmed_txs.clone());
         let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> = match prewarmed {
-            Some(cache) => cache,
+            Some(entry) => entry.cache,
             None => Arc::new(CachingDatabase::new(
                 original_store,
                 self.options.precompile_cache_enabled,
@@ -980,6 +984,27 @@ impl Blockchain {
         let warmed = (bal.is_none() && !collect_witness)
             .then(|| ethrex_vm::backends::levm::WarmedTxs::new(block.body.transactions.len()));
         let warmed = warmed.as_ref();
+        #[cfg(feature = "rayon")]
+        if let (Some(warmed), Some(prewarmed_txs)) = (warmed, prewarmed_txs.as_deref())
+            && block_fork < Fork::Amsterdam
+        {
+            warmed.set_parent_store(&caching_store);
+            let seeded = warmed.seed_from_prewarmed(
+                &block.body.transactions,
+                &block.header,
+                &chain_config,
+                prewarmed_txs,
+                &NativeCrypto,
+            );
+            if seeded > 0 {
+                debug!(
+                    block = block.header.number,
+                    seeded,
+                    total = block.body.transactions.len(),
+                    "Seeded WarmedTxs from mempool prewarmer"
+                );
+            }
+        }
         if carry
             && let Ok(mut slot) = self.carried.0.lock()
             && let Some(state) = slot.take()
@@ -4752,8 +4777,19 @@ fn flush_storage_buffer(
     // does in the per-slot insert path. A stable sort keeps equal keys in arrival
     // (tx) order so the final insert below applies the latest value last. Use
     // `sort_by` (stable), NOT `sort_unstable_by`, or duplicate slots regress.
+    if slots.len() > 1 {
+        slots.sort_by_key(|a| a.0);
+        let mut write = 0usize;
+        for read in 0..slots.len() {
+            if read + 1 < slots.len() && slots[read].0 == slots[read + 1].0 {
+                continue;
+            }
+            slots[write] = slots[read];
+            write += 1;
+        }
+        slots.truncate(write);
+    }
     if slots.len() >= STREAM_STORAGE_PREFETCH_THRESHOLD {
-        slots.sort_by(|a, b| a.0.cmp(&b.0));
         let paths: Vec<Nibbles> = slots
             .iter()
             .map(|(k, _)| Nibbles::from_bytes(k.as_bytes()))
@@ -4790,6 +4826,8 @@ fn handle_subtrie(
     let mut pre_collected_state: Vec<TrieNode> = vec![];
     let mut storage_tries: FxHashMap<H256, Trie> = Default::default();
     let mut pre_collected_storage: FxHashMap<H256, Vec<TrieNode>> = Default::default();
+    let mut dirty_storage_tries: FxHashSet<H256> = Default::default();
+    let mut state_dirty = false;
     // Per storage trie, slots buffered until they can be flushed as a prefetched
     // batch (see `flush_storage_buffer`). Value is (storage_root, pending slots).
     // Cleared on delete; fully drained before storage collection begins.
@@ -4873,24 +4911,30 @@ fn handle_subtrie(
                                     root,
                                     slots,
                                 )?;
+                                dirty_storage_tries.insert(prefix);
                             }
                         }
                         // Pre-collect state trie — safe during storage
                         // collection too, since StorageShard resolution only
                         // dirties specific paths that get re-committed later.
-                        let mut nodes = state_trie.commit_without_storing(&NativeCrypto);
-                        nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
-                        pre_collected_state.extend(nodes);
-                        if !collecting_storages {
-                            // Pre-collect storage tries (only when not draining)
-                            for (prefix, trie) in storage_tries.iter_mut() {
-                                let mut nodes = trie.commit_without_storing(&NativeCrypto);
-                                nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
-                                if !nodes.is_empty() {
-                                    pre_collected_storage
-                                        .entry(*prefix)
-                                        .or_default()
-                                        .extend(nodes);
+                        if state_dirty {
+                            let mut nodes = state_trie.commit_without_storing(&NativeCrypto);
+                            nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
+                            pre_collected_state.extend(nodes);
+                            state_dirty = false;
+                        }
+                        if !collecting_storages && !dirty_storage_tries.is_empty() {
+                            // Pre-collect only storage tries modified since the last idle flush.
+                            for prefix in dirty_storage_tries.drain() {
+                                if let Some(trie) = storage_tries.get_mut(&prefix) {
+                                    let mut nodes = trie.commit_without_storing(&NativeCrypto);
+                                    nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
+                                    if !nodes.is_empty() {
+                                        pre_collected_storage
+                                            .entry(prefix)
+                                            .or_default()
+                                            .extend(nodes);
+                                    }
                                 }
                             }
                         }
@@ -4931,6 +4975,7 @@ fn handle_subtrie(
                             Some(rlp) => {
                                 let state = AccountState::decode(&rlp)?;
                                 state_trie.insert(prefix.as_bytes().to_vec(), rlp)?;
+                                state_dirty = true;
                                 state
                             }
                             None => AccountState::default(),
@@ -4951,6 +4996,7 @@ fn handle_subtrie(
                     } else {
                         state_trie.remove(path)?;
                     }
+                    state_dirty = true;
                 }
 
                 if removed || removed_storage {
@@ -4960,6 +5006,7 @@ fn handle_subtrie(
                     pre_collected_storage.remove(&prefix);
                     storage_buffer.remove(&prefix);
                     storage_tries.insert(prefix, Trie::new_temp());
+                    dirty_storage_tries.insert(prefix);
                     for (i, tx) in senders.iter().enumerate() {
                         if i as u8 != index {
                             tx.send(WorkerRequest::DeleteStorage(prefix))
@@ -5005,6 +5052,7 @@ fn handle_subtrie(
                                     root,
                                     slots,
                                 )?;
+                                dirty_storage_tries.insert(prefix);
                             }
                         } else {
                             senders[bucket as usize]
@@ -5046,6 +5094,7 @@ fn handle_subtrie(
                         root,
                         slots,
                     )?;
+                    dirty_storage_tries.insert(prefix);
                 }
                 dirty = true;
             }
@@ -5054,6 +5103,7 @@ fn handle_subtrie(
                 pre_collected_storage.remove(&prefix);
                 storage_buffer.remove(&prefix);
                 storage_tries.insert(prefix, Trie::new_temp());
+                dirty_storage_tries.insert(prefix);
                 dirty = true;
             }
             WorkerRequest::FinishRouting => {
@@ -5147,6 +5197,7 @@ fn handle_subtrie(
                         state_trie.remove(path)?;
                     }
 
+                    state_dirty = true;
                     dirty = true;
                     pending_storage_accounts -= 1;
                     if pending_storage_accounts == 0

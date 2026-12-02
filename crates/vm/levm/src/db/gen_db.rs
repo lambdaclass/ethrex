@@ -211,6 +211,16 @@ pub fn code_from_bal(new_code: &bytes::Bytes) -> (H256, Option<Code>) {
     }
 }
 
+/// Block-header environment opcodes observed during transaction execution, used to prove
+/// soundness when reusing a transaction warmed before the block header was finalized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockEnvReads {
+    pub used_coinbase: bool,
+    pub used_timestamp: bool,
+    pub used_prevrandao: bool,
+    pub used_gaslimit: bool,
+}
+
 /// The state a transaction read: each account and storage slot as the transaction first found
 /// it, before it changed anything. Running the transaction again on a state that holds these
 /// same values gives the same result.
@@ -233,6 +243,11 @@ pub struct TxReads {
     /// EIP-7702 authority, or any account whose nonce it incremented), rather than only whether
     /// it is zero (emptiness).
     pub nonces: SeededHashSet<Address>,
+    /// Addresses that triggered an OutOfGas on a cold-access gas check before `get_account`
+    /// ran (EIP-3651 soundness guard for pre-slot warming when `header.coinbase != env.coinbase`).
+    pub cold_checked_addresses: SeededHashSet<Address>,
+    /// Block-header environment fields read via `COINBASE`, `TIMESTAMP`, `PREVRANDAO`, or `GASLIMIT`.
+    pub env: BlockEnvReads,
 }
 
 /// Accounts and storage slots mutated during a transaction, recorded as flat append-only
@@ -663,6 +678,17 @@ impl GeneralizedDatabase {
             && let Some(reads) = self.tx_reads.as_mut()
         {
             reads.balances.insert(address);
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, that a cold-access gas check for `address` ran out
+    /// of gas before loading the account (only invoked on the cold OutOfGas error path).
+    #[cold]
+    pub fn observe_cold_check(&mut self, address: Address) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+        {
+            reads.cold_checked_addresses.insert(address);
         }
     }
 

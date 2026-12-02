@@ -3054,7 +3054,8 @@ impl<'a> VM<'a> {
                             self.handle_state_backup(&result, !self.preserve_top_level_backup)?;
                             return Ok(result);
                         }
-                        self.handle_return(&result)?;
+                        let mut result = result;
+                        self.handle_return(&mut result)?;
                         continue;
                     }
                     // JUMPDEST (0x5B): 1 gas no-op
@@ -3618,7 +3619,8 @@ impl<'a> VM<'a> {
             }
 
             // Handle interaction between child and parent callframe.
-            self.handle_return(&result)?;
+            let mut result = result;
+            self.handle_return(&mut result)?;
         }
     }
 

@@ -191,6 +191,25 @@ mod imp {
     /// the EVM hashes most (one permutation) that bookkeeping costs up to a tenth of the hash.
     #[inline]
     fn hash_with(backend: &Backend, data: &[u8]) -> [u8; 32] {
+        let mut state = State::default();
+        if data.len() < BLOCK_SIZE {
+            // Fast path for single-block inputs (32 B / 64 B EVM mapping keys, MPT hashes):
+            // skips `% BLOCK_SIZE` division and copies the 32-byte digest directly out of the
+            // first four 64-bit sponge lanes without a second indirect C-ABI squeeze call.
+            let mut last_block = [0u8; BLOCK_SIZE];
+            last_block[..data.len()].copy_from_slice(data);
+            last_block[data.len()] = 0x01;
+            last_block[BLOCK_SIZE - 1] |= 0x80;
+            unsafe {
+                (backend.absorb)(&mut state, last_block.as_ptr(), BLOCK_SIZE, BLOCK_SIZE);
+            }
+            let mut hash = [0u8; 32];
+            hash[0..8].copy_from_slice(&state.0[0].to_le_bytes());
+            hash[8..16].copy_from_slice(&state.0[1].to_le_bytes());
+            hash[16..24].copy_from_slice(&state.0[2].to_le_bytes());
+            hash[24..32].copy_from_slice(&state.0[3].to_le_bytes());
+            return hash;
+        }
         let full_blocks_len = data.len() - data.len() % BLOCK_SIZE;
         let tail = &data[full_blocks_len..];
 
@@ -199,12 +218,9 @@ mod imp {
         last_block[tail.len()] = 0x01;
         last_block[BLOCK_SIZE - 1] |= 0x80;
 
-        let mut state = State::default();
         let mut hash = [0u8; 32];
         unsafe {
-            if full_blocks_len != 0 {
-                (backend.absorb)(&mut state, data.as_ptr(), full_blocks_len, BLOCK_SIZE);
-            }
+            (backend.absorb)(&mut state, data.as_ptr(), full_blocks_len, BLOCK_SIZE);
             (backend.absorb)(&mut state, last_block.as_ptr(), BLOCK_SIZE, BLOCK_SIZE);
             (backend.squeeze)(&mut state, hash.as_mut_ptr(), hash.len(), BLOCK_SIZE);
         }

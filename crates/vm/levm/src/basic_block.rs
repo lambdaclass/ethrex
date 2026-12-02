@@ -69,14 +69,14 @@ impl BasicBlockHandle {
     }
 }
 
-/// Number of global cache sets (power of two; indexed by low 10 bits of `code.hash`).
-const GLOBAL_SETS: usize = 1024;
-/// Associativity of each global cache set (`1024 * 8 = 8,192` deployed contracts).
+/// Number of global cache sets (power of two; indexed by low 12 bits of `code.hash`).
+const GLOBAL_SETS: usize = 4096;
+/// Associativity of each global cache set (`4096 * 8 = 32,768` deployed contracts).
 const GLOBAL_WAYS: usize = 8;
 /// Number of direct-mapped slots in each thread's lock-free L1 cache (power of two).
-const TL_SLOTS: usize = 256;
-/// Hard byte budget across the process-wide quickening cache (64 MiB).
-const MAX_GLOBAL_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const TL_SLOTS: usize = 1024;
+/// Hard byte budget across the process-wide quickening cache (256 MiB).
+const MAX_GLOBAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum bytecode length eligible for shared quickening cache (64 KiB; covers both 24 KiB
 /// Mainnet and 48 KiB Amsterdam contracts while keeping oversized synthetic RPC overrides out).
 const MAX_QUICKENED_CODE_LEN: usize = 65_536;
@@ -223,7 +223,7 @@ pub fn get_or_compile(code: &Code) -> Option<BasicBlockHandle> {
         return None;
     }
     let hash = code.hash;
-    let tl_idx = usize::from(hash.0[0]) & (TL_SLOTS - 1);
+    let tl_idx = (usize::from(hash.0[0]) | (usize::from(hash.0[1]) << 8)) & (TL_SLOTS - 1);
 
     if let Some(hit) = TL_BB_CACHE.with(|tl| {
         let mut cache = tl.borrow_mut();

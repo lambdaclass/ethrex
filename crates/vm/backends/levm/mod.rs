@@ -58,9 +58,11 @@ use ethrex_levm::call_frame::Stack;
 use ethrex_levm::constants::{
     POST_OSAKA_GAS_LIMIT_CAP, STACK_LIMIT, SYS_CALL_GAS_LIMIT, TX_MAX_GAS_LIMIT_AMSTERDAM,
 };
-#[cfg(any(feature = "rayon", test))]
-use ethrex_levm::db::gen_db::TxReads;
+#[cfg(not(any(feature = "rayon", test)))]
+use ethrex_levm::db::gen_db::BlockEnvReads;
 use ethrex_levm::db::gen_db::{AccountSnapshot, GeneralizedDatabase};
+#[cfg(any(feature = "rayon", test))]
+use ethrex_levm::db::gen_db::{BlockEnvReads, TxReads};
 #[cfg(feature = "rayon")]
 use ethrex_levm::db::gen_db::{
     LazyBalCursor, TxTouched, code_from_bal, post_value_at_or_before,
@@ -692,6 +694,123 @@ struct OverlayPublishBuf<'a> {
 /// two full executions back-to-back while still letting heavy replayable transactions finish.
 const IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(60);
 
+/// Block header environment under which a pre-slot mempool transaction was speculatively warmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrewarmHeaderEnv {
+    pub number: u64,
+    pub timestamp: u64,
+    pub gas_limit: u64,
+    pub base_fee_per_gas: Option<u64>,
+    pub excess_blob_gas: Option<u64>,
+    /// Effective EIP-4844/7892 blob base fee computed under the active blob schedule.
+    pub base_blob_fee_per_gas: U256,
+    pub coinbase: Address,
+    pub prev_randao: H256,
+}
+
+impl PrewarmHeaderEnv {
+    pub fn from_header(header: &BlockHeader, base_blob_fee_per_gas: U256) -> Self {
+        Self {
+            number: header.number,
+            timestamp: header.timestamp,
+            gas_limit: header.gas_limit,
+            base_fee_per_gas: header.base_fee_per_gas,
+            excess_blob_gas: header.excess_blob_gas,
+            base_blob_fee_per_gas,
+            coinbase: header.coinbase,
+            prev_randao: header.prev_randao,
+        }
+    }
+}
+
+/// Thread-safe entry- and byte-bounded map of pre-slot mempool-warmed transactions
+/// (`tx_hash -> WarmedTx`) handed from the inter-slot mempool prewarmer to
+/// `execute_block_pipeline`.
+#[cfg(feature = "rayon")]
+pub struct PrewarmedTxMap {
+    inner: Mutex<PrewarmedTxMapInner>,
+}
+
+#[cfg(feature = "rayon")]
+#[derive(Default)]
+struct PrewarmedTxMapInner {
+    map: FxHashMap<H256, (WarmedTx, usize)>,
+    total_bytes: usize,
+}
+
+#[cfg(feature = "rayon")]
+impl Default for PrewarmedTxMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl PrewarmedTxMap {
+    const MAX_ENTRIES: usize = 4_096;
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(PrewarmedTxMapInner::default()),
+        }
+    }
+
+    pub fn contains(&self, tx_hash: &H256) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .contains_key(tx_hash)
+    }
+
+    pub fn insert(&self, tx_hash: H256, warmed: WarmedTx) {
+        let entry_bytes = warmed.estimated_bytes();
+        if entry_bytes > Self::MAX_BYTES {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, old_bytes)) = inner.map.get(&tx_hash) {
+            let next_bytes = inner
+                .total_bytes
+                .saturating_sub(*old_bytes)
+                .saturating_add(entry_bytes);
+            if next_bytes > Self::MAX_BYTES {
+                return;
+            }
+            inner.total_bytes = next_bytes;
+            inner.map.insert(tx_hash, (warmed, entry_bytes));
+            return;
+        }
+        if inner.map.len() < Self::MAX_ENTRIES
+            && inner.total_bytes.saturating_add(entry_bytes) <= Self::MAX_BYTES
+        {
+            inner.total_bytes = inner.total_bytes.saturating_add(entry_bytes);
+            inner.map.insert(tx_hash, (warmed, entry_bytes));
+        }
+    }
+
+    pub fn take(&self, tx_hash: &H256) -> Option<WarmedTx> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.map.remove(tx_hash).map(|(warmed, bytes)| {
+            inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
+            warmed
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// A transaction the block warmer ran after its sender's earlier transactions of the block,
 /// kept so execution can take its result instead of running it again: what it read, what it
 /// changed, and its outcome.
@@ -713,6 +832,15 @@ pub struct WarmedTx {
     /// holds `coinbase`'s expected non-balance invariants and intermediate overflow bound so
     /// `holds()` can verify replay soundness without requiring an exact balance match.
     coinbase_touch: Option<CoinbaseTouchCheck>,
+    /// Block-header opcodes (`COINBASE`, `TIMESTAMP`, `PREVRANDAO`, `GASLIMIT`) observed during
+    /// execution, used to validate pre-slot mempool-warmed transactions.
+    env_reads: BlockEnvReads,
+    /// Addresses whose cold-access gas check ran out of gas before `get_account` ran (EIP-3651
+    /// soundness guard when `header.coinbase != prewarm_env.coinbase`).
+    cold_checked_addresses: Vec<Address>,
+    /// Present only for transactions warmed before the real block header arrived (inter-slot
+    /// mempool prewarmer); `None` for in-block Wave-1/Wave-2 transactions.
+    prewarm_env: Option<PrewarmHeaderEnv>,
     /// True iff this transaction ran directly on an empty `GeneralizedDatabase` backed by the
     /// unmodified parent `store` (no `OverlayDb` and no prior intra-block writes), allowing
     /// `holds()` to skip `db.store` lookups for accounts/slots untouched by earlier txs.
@@ -810,6 +938,7 @@ impl WarmedTx {
     /// coinbase's exact balance/nonce/code/storage, or touched an account whose storage a
     /// self-destruct cleared.
     #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
     fn capture(
         db: &mut GeneralizedDatabase,
         report: ExecutionReport,
@@ -817,9 +946,18 @@ impl WarmedTx {
         coinbase: Address,
         coinbase_before: U256,
         base_is_parent_store: bool,
+        prewarm_env: Option<PrewarmHeaderEnv>,
         crypto: &dyn Crypto,
     ) -> Option<Self> {
         let mut reads = db.tx_reads.take()?;
+        let env_reads = reads.env;
+        let cold_checked_addresses: Vec<Address> = if prewarm_env.is_some() {
+            std::mem::take(&mut reads.cold_checked_addresses)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let destroyed = |status: &AccountStatus| {
             matches!(
                 status,
@@ -910,6 +1048,9 @@ impl WarmedTx {
             slot_reads,
         } = Self::compile_reads(reads, sender);
         let logs_bloom = Some(bloom_from_logs(&report.logs, crypto));
+        // Block replay never reads `report.output`; drop it before storing to bound memory.
+        let mut report = report;
+        report.output = Bytes::new();
         Some(Self {
             sender_nonce,
             account_reads,
@@ -919,10 +1060,85 @@ impl WarmedTx {
             codes,
             coinbase_credit,
             coinbase_touch,
+            env_reads,
+            cold_checked_addresses,
+            prewarm_env,
             base_is_parent_store,
             logs_bloom,
             report,
         })
+    }
+
+    /// Approximate heap footprint in bytes for bounding retained pre-slot snapshots.
+    #[cfg(feature = "rayon")]
+    fn estimated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.account_reads.len() * std::mem::size_of::<AccountReadCheck>()
+            + self.accounts.len() * std::mem::size_of::<AccountWrite>()
+            + self.slots.len() * std::mem::size_of::<SlotWrite>()
+            + self.cold_checked_addresses.len() * std::mem::size_of::<Address>()
+            + self.report.output.len();
+        for (_, slots) in &self.slot_reads {
+            bytes += std::mem::size_of::<(Address, Vec<(H256, U256)>)>()
+                + slots.len() * std::mem::size_of::<(H256, U256)>();
+        }
+        for code in &self.codes {
+            bytes += code.len();
+        }
+        for log in &self.report.logs {
+            bytes += std::mem::size_of::<Log>()
+                + log.topics.len() * std::mem::size_of::<H256>()
+                + log.data.len();
+        }
+        bytes
+    }
+
+    /// Static header-only compatibility check for pre-slot mempool-warmed transactions.
+    /// Returns `true` for all in-block warmed transactions (`prewarm_env == None`).
+    /// For pre-slot transactions, verifies deterministic block fields (`number`,
+    /// `base_fee_per_gas`, `excess_blob_gas`, effective `base_blob_fee_per_gas`),
+    /// `tx.gas_limit <= header.gas_limit`, every observed block-env opcode (`TIMESTAMP`,
+    /// `GASLIMIT`, `PREVRANDAO`, `COINBASE`), and EIP-3651 warm-coinbase isolation whenever
+    /// `header.coinbase != env.coinbase`.
+    fn prewarm_env_compatible(
+        &self,
+        header: &BlockHeader,
+        base_blob_fee_per_gas: U256,
+        tx: &Transaction,
+    ) -> bool {
+        let Some(env) = self.prewarm_env else {
+            return true;
+        };
+        if header.number != env.number
+            || header.base_fee_per_gas != env.base_fee_per_gas
+            || header.excess_blob_gas != env.excess_blob_gas
+            || base_blob_fee_per_gas != env.base_blob_fee_per_gas
+            || tx.gas_limit() > header.gas_limit
+        {
+            return false;
+        }
+        if self.env_reads.used_timestamp && header.timestamp != env.timestamp {
+            return false;
+        }
+        if self.env_reads.used_gaslimit && header.gas_limit != env.gas_limit {
+            return false;
+        }
+        if self.env_reads.used_prevrandao && header.prev_randao != env.prev_randao {
+            return false;
+        }
+        if header.coinbase != env.coinbase
+            && (self.env_reads.used_coinbase
+                || self.coinbase_touch.is_some()
+                || self
+                    .account_reads
+                    .iter()
+                    .any(|r| r.address == header.coinbase)
+                || self.slot_reads.iter().any(|(a, _)| *a == header.coinbase)
+                || self.cold_checked_addresses.contains(&header.coinbase))
+        {
+            return false;
+        }
+        true
     }
 
     /// Whether `db` holds what the transaction read, so running it there would give the
@@ -933,12 +1149,48 @@ impl WarmedTx {
         &self,
         db: &GeneralizedDatabase,
         tx: &Transaction,
-        coinbase: Address,
+        header: &BlockHeader,
+        base_blob_fee_per_gas: U256,
         same_parent_store: bool,
     ) -> Result<bool, EvmError> {
+        let coinbase = header.coinbase;
         // The warmer ran it with the nonce check off.
         if self.sender_nonce != Some(tx.nonce()) {
             return Ok(false);
+        }
+        if !self.prewarm_env_compatible(header, base_blob_fee_per_gas, tx) {
+            return Ok(false);
+        }
+        if let Some(env) = self.prewarm_env
+            && coinbase != env.coinbase
+        {
+            // Verify live coinbase state when crediting a different builder than prewarmed:
+            // must not be destroyed, must not overflow balance, and if credit is 0 must already
+            // exist so EIP-161 empty-account touch semantics cannot diverge.
+            let cached = db
+                .current_accounts_state
+                .get(&coinbase)
+                .or_else(|| db.initial_accounts_state.get(&coinbase));
+            let (exists, balance, destroyed) = if let Some(cb) = cached {
+                (
+                    cb.exists,
+                    cb.info.balance,
+                    matches!(
+                        cb.status,
+                        AccountStatus::Destroyed | AccountStatus::DestroyedModified
+                    ),
+                )
+            } else {
+                let state = db.store.get_account_state(coinbase)?;
+                let is_default = state == ethrex_common::types::AccountState::default();
+                (!is_default, state.balance, false)
+            };
+            if destroyed
+                || balance.checked_add(self.coinbase_credit).is_none()
+                || (self.coinbase_credit.is_zero() && !exists)
+            {
+                return Ok(false);
+            }
         }
         let skip_store = same_parent_store
             && self.base_is_parent_store
@@ -1615,6 +1867,11 @@ struct WarmedSlot {
     checked_cid: usize,
     #[cfg(feature = "rayon")]
     rewarm_count: u8,
+    /// Set for 2nd+ transactions of a split heavy-sender group that Wave 1 ran unchecked
+    /// against parent state without publishing, so Wave 2 can warm them on the live overlay
+    /// once their sender's committed nonce matches `tx.nonce()`.
+    #[cfg(feature = "rayon")]
+    needs_overlay_warm: bool,
 }
 
 /// Panic-safe guard that marks a transaction slot `in_flight` while a warmer worker executes
@@ -1635,6 +1892,7 @@ impl<'a> InFlightGuard<'a> {
             slot.in_flight = false;
             if let Some(warmed) = warmed {
                 slot.tx = Some(warmed);
+                slot.needs_overlay_warm = false;
             }
             cvar.notify_all();
         }
@@ -1684,7 +1942,7 @@ impl WarmedTxs {
     }
 
     #[cfg(feature = "rayon")]
-    fn set_parent_store(&self, store: &Arc<dyn Database>) {
+    pub fn set_parent_store(&self, store: &Arc<dyn Database>) {
         let _ = self
             .parent_store
             .set(Arc::as_ptr(store).cast::<()>().addr());
@@ -1693,6 +1951,77 @@ impl WarmedTxs {
     #[cfg(feature = "rayon")]
     fn matches_parent_store(&self, store: &Arc<dyn Database>) -> bool {
         self.parent_store.get().copied() == Some(Arc::as_ptr(store).cast::<()>().addr())
+    }
+
+    /// Seeds transaction slots from pre-slot mempool-warmed results whose header environment is
+    /// compatible with `header` and `chain_config`, so execution can replay them at `t = 0` and
+    /// Wave 1 skips them. Hashes transactions in parallel when uncached to avoid a serial pass on
+    /// the import path.
+    #[cfg(feature = "rayon")]
+    pub fn seed_from_prewarmed(
+        &self,
+        txs: &[Transaction],
+        header: &BlockHeader,
+        chain_config: &ethrex_common::types::ChainConfig,
+        prewarmed: &PrewarmedTxMap,
+        crypto: &dyn Crypto,
+    ) -> usize {
+        if txs.is_empty() || prewarmed.is_empty() {
+            return 0;
+        }
+        let evm_config = EVMConfig::new_from_chain_config(chain_config, header);
+        let Ok(base_blob_fee_per_gas) =
+            get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_config)
+        else {
+            return 0;
+        };
+        let hashes: Vec<H256> = if txs.len() >= 16 {
+            use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+            txs.par_iter().map(|tx| tx.hash(crypto)).collect()
+        } else {
+            txs.iter().map(|tx| tx.hash(crypto)).collect()
+        };
+        let mut inner = prewarmed
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if inner.map.is_empty() {
+            return 0;
+        }
+        let mut seeded = 0usize;
+        for (pos, (tx, tx_hash)) in txs.iter().zip(hashes).enumerate() {
+            if let Some((warmed, bytes)) = inner.map.remove(&tx_hash) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
+                if warmed.prewarm_env_compatible(header, base_blob_fee_per_gas, tx)
+                    && let Some((lock, _)) = self.slots.get(pos)
+                {
+                    let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    if slot.tx.is_none() && !slot.in_flight {
+                        slot.tx = Some(warmed);
+                        seeded += 1;
+                    }
+                }
+            }
+        }
+        seeded
+    }
+
+    #[cfg(feature = "rayon")]
+    fn has_warmed(&self, position: usize) -> bool {
+        self.slots.get(position).is_some_and(|(lock, _)| {
+            lock.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .tx
+                .is_some()
+        })
+    }
+
+    #[cfg(feature = "rayon")]
+    fn mark_needs_overlay_warm(&self, position: usize) {
+        if let Some((lock, _)) = self.slots.get(position) {
+            let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.needs_overlay_warm = true;
+        }
     }
 
     #[cfg(feature = "rayon")]
@@ -1709,9 +2038,9 @@ impl WarmedTxs {
     }
 
     /// Atomically checks whether `slots[position]` holds a `WarmedTx` that is stale relative to
-    /// `overlay` at `cid` and, if so, claims it for Wave-2 re-warming (taking the stale entry
-    /// out and marking `in_flight = true`). Acquires `overlay.log` before `slots[position]` to
-    /// keep a strict lock order.
+    /// `overlay` at `cid` — or is a split heavy-sender transaction waiting for its sender's
+    /// committed nonce — and, if so, claims it for Wave-2 re-warming. Acquires `overlay.log`
+    /// before `slots[position]` to keep a strict lock order.
     #[cfg(feature = "rayon")]
     fn try_claim_stale(
         &self,
@@ -1719,12 +2048,26 @@ impl WarmedTxs {
         cid: usize,
         coinbase: Address,
         max_rewarms: u8,
+        exact_sender_nonce_committed: bool,
     ) -> Option<InFlightGuard<'_>> {
         let log = self.overlay.log.read().ok()?;
         let (lock, _) = self.slots.get(position)?;
         let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.in_flight || slot.rewarm_count >= max_rewarms || slot.checked_cid >= cid {
             return None;
+        }
+        if slot.tx.is_none() {
+            if !slot.needs_overlay_warm || !exact_sender_nonce_committed {
+                return None;
+            }
+            slot.checked_cid = cid;
+            slot.in_flight = true;
+            slot.rewarm_count = slot.rewarm_count.saturating_add(1);
+            return Some(InFlightGuard {
+                results: self,
+                position,
+                completed: false,
+            });
         }
         let is_stale = slot
             .tx
@@ -3042,7 +3385,13 @@ impl LEVM {
             let same_parent_store = false;
             let (report, precomputed_bloom) = match warmed_tx {
                 Some(warmed_tx)
-                    if warmed_tx.holds(db, tx, block.header.coinbase, same_parent_store)? =>
+                    if warmed_tx.holds(
+                        db,
+                        tx,
+                        &block.header,
+                        base_blob_fee_per_gas,
+                        same_parent_store,
+                    )? =>
                 {
                     reused_txs += 1;
                     #[cfg(feature = "rayon")]
@@ -3173,7 +3522,7 @@ impl LEVM {
                 &report,
             ));
 
-            if queue_length.load(Ordering::Relaxed) == 0 && tx_since_last_flush > 5 {
+            if queue_length.load(Ordering::Relaxed) == 0 && tx_since_last_flush >= 4 {
                 LEVM::send_state_transitions_tx(&merkleizer, db, queue_length)?;
                 tx_since_last_flush = 0;
             } else {
@@ -3274,9 +3623,9 @@ impl LEVM {
             );
         }
 
-        if queue_length.load(Ordering::Relaxed) == 0 {
-            LEVM::send_state_transitions_tx(&merkleizer, db, queue_length)?;
-        }
+        // Always flush the tail of the transaction loop immediately so the concurrent merkleizer
+        // starts hashing the last batch while withdrawals + requests run below.
+        LEVM::send_state_transitions_tx(&merkleizer, db, queue_length)?;
 
         // Set BAL index for post-execution phase (withdrawals + requests); see the
         // ordering note on the sequential path above.
@@ -5540,6 +5889,31 @@ impl LEVM {
         crypto: &dyn Crypto,
         should_stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), EvmError> {
+        Self::warm_txs_capturing(
+            txs_with_sender,
+            header,
+            store,
+            vm_type,
+            crypto,
+            should_stop,
+            None,
+        )
+    }
+
+    /// Like [`Self::warm_txs`], and when `captured` is `Some`, records reusable [`WarmedTx`]
+    /// snapshots (tagged with [`PrewarmHeaderEnv`] and [`BlockEnvReads`]) into `captured` while
+    /// skipping sender groups whose transactions were already captured earlier in the same slot.
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn warm_txs_capturing(
+        txs_with_sender: &[(&Transaction, Address)],
+        header: &BlockHeader,
+        store: Arc<dyn Database>,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        should_stop: &(dyn Fn() -> bool + Sync),
+        captured: Option<&PrewarmedTxMap>,
+    ) -> Result<(), EvmError> {
         Self::warm_units(
             group_by_sender(txs_with_sender),
             header,
@@ -5547,6 +5921,7 @@ impl LEVM {
             vm_type,
             crypto,
             should_stop,
+            captured,
         )
     }
 
@@ -5600,6 +5975,13 @@ impl LEVM {
         for unit in units.iter().filter(|unit| unit.split) {
             let first = first_split.entry(unit.sender).or_insert(usize::MAX);
             *first = (*first).min(unit.first_position());
+        }
+        if let Some(results) = results {
+            for unit in units.iter().filter(|unit| unit.split) {
+                if first_split.get(&unit.sender) != Some(&unit.first_position()) {
+                    results.mark_needs_overlay_warm(unit.first_position());
+                }
+            }
         }
         let passed = |unit: &WarmUnit<'_>| results.is_some_and(|results| results.passed(unit));
         let warm_one = |stack_pool: &mut Vec<Stack>,
@@ -5673,6 +6055,7 @@ impl LEVM {
                                         header.coinbase,
                                         coinbase_before,
                                         base_is_parent_store,
+                                        None,
                                         crypto,
                                     )
                                 });
@@ -5814,6 +6197,18 @@ impl LEVM {
                 if passed(unit) {
                     return;
                 }
+                // Skip units whose remaining unexecuted transactions are already seeded from the
+                // inter-slot mempool prewarmer (treating already-executed prefixes as done).
+                if let Some(results) = results {
+                    let exec_pos = results.executed.load(Ordering::Relaxed);
+                    if unit
+                        .positions
+                        .iter()
+                        .all(|&pos| pos < exec_pos || results.has_warmed(pos))
+                    {
+                        return;
+                    }
+                }
                 // While reads come from memory, a discovery pass only reruns transactions to
                 // save reads that cost next to nothing, so units warm directly; one lightweight
                 // unit in DISCOVERY_PROBE_EVERY runs a single discovery pass to keep the share
@@ -5867,23 +6262,19 @@ impl LEVM {
                 done.store(true, Ordering::Release);
             }
         };
-        rayon::scope(|scope| {
-            for i in 0..num_workers {
-                let worker = &worker;
-                scope.spawn(move |_| worker(i));
+        let run_wave1 = || {
+            rayon::scope(|scope| {
+                for i in 0..num_workers {
+                    let worker = &worker;
+                    scope.spawn(move |_| worker(i));
+                }
+            });
+            // Release the global Rayon pool immediately for the concurrent merkleizer.
+            if let Some(done) = wave1_done {
+                done.store(true, Ordering::Release);
             }
-        });
-        // Release the global Rayon pool immediately for the concurrent merkleizer.
-        if let Some(done) = wave1_done {
-            done.store(true, Ordering::Release);
-        }
-        // Wave-2 conflict re-warming runs on its own small dedicated pool so it never starves
-        // the global Rayon pool used by concurrent merkleization.
-        if let Some(results) = results
-            && n_txs > 4
-            && !should_stop()
-            && !results.overlay.done.load(Ordering::Acquire)
-        {
+        };
+        let run_wave2 = |results: &WarmedTxs| {
             let pool = wave2_rewarm_pool();
             let wave2_workers = pool.current_num_threads();
             pool.scope(|scope| {
@@ -5923,22 +6314,22 @@ impl LEVM {
                                 }
                                 let cur_cid = results.overlay.commit_id.load(Ordering::Acquire);
                                 let (tx, tx_sender) = txs_with_sender[pos];
-                                let sender_nonce_ok = results
-                                    .overlay
-                                    .latest_nonce(tx_sender, cur_cid)
-                                    .or_else(|| {
-                                        store.cached_account_state(tx_sender).map(|a| a.nonce)
-                                    })
-                                    .is_none_or(|n| n == tx.nonce());
+                                let known_nonce =
+                                    results.overlay.latest_nonce(tx_sender, cur_cid).or_else(
+                                        || store.cached_account_state(tx_sender).map(|a| a.nonce),
+                                    );
+                                let sender_nonce_ok = known_nonce.is_none_or(|n| n == tx.nonce());
                                 if !sender_nonce_ok {
                                     pos += stride;
                                     continue;
                                 }
+                                let exact_sender_nonce_committed = known_nonce == Some(tx.nonce());
                                 if let Some(guard) = results.try_claim_stale(
                                     pos,
                                     cur_cid,
                                     header.coinbase,
                                     MAX_CONFLICT_REWARMS,
+                                    exact_sender_nonce_committed,
                                 ) {
                                     did_work = true;
                                     let overlay_db: Arc<dyn Database> = Arc::new(OverlayDb::new(
@@ -5977,6 +6368,7 @@ impl LEVM {
                                                 header.coinbase,
                                                 cb,
                                                 false,
+                                                None,
                                                 crypto,
                                             )
                                         }),
@@ -5994,6 +6386,23 @@ impl LEVM {
                     });
                 }
             });
+        };
+        // Run Wave-2 conflict re-warming on its own small dedicated pool concurrently with Wave 1
+        // so conflicts begin re-warming as soon as `commit_id > 0` without waiting on the slowest
+        // heavy Wave-1 straggler transaction.
+        if let Some(results) = results
+            && n_txs > 4
+            && !should_stop()
+            && !results.overlay.done.load(Ordering::Acquire)
+        {
+            std::thread::scope(|scope| {
+                let _ = std::thread::Builder::new()
+                    .name("warm-wave2-coord".to_string())
+                    .spawn_scoped(scope, || run_wave2(results));
+                run_wave1();
+            });
+        } else {
+            run_wave1();
         }
         Ok(())
     }
@@ -6003,6 +6412,7 @@ impl LEVM {
     /// or a single transaction split out of a heavy group (see `split_heavy_sender_groups`),
     /// which runs against the parent state with the nonce check off.
     #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
     fn warm_units(
         units: Vec<WarmUnit<'_>>,
         header: &BlockHeader,
@@ -6010,6 +6420,7 @@ impl LEVM {
         vm_type: VMType,
         crypto: &dyn Crypto,
         should_stop: &(dyn Fn() -> bool + Sync),
+        captured: Option<&PrewarmedTxMap>,
     ) -> Result<(), EvmError> {
         // Block-invariant EVM config + chain id, computed once and shared (by copy)
         // across the parallel warming workers.
@@ -6018,6 +6429,8 @@ impl LEVM {
         let chain_id = chain_config.chain_id;
         // Block-invariant base blob fee, computed once and shared across workers.
         let base_blob_fee_per_gas = get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_config)?;
+        let prewarm_env = (evm_config.fork < Fork::Amsterdam && matches!(vm_type, VMType::L1))
+            .then(|| PrewarmHeaderEnv::from_header(header, base_blob_fee_per_gas));
 
         // Parallel across units, sequential within each unit. The stack pool is reused across
         // all units a worker handles (it is `Send`).
@@ -6025,6 +6438,12 @@ impl LEVM {
             .into_par_iter()
             .for_each_with(Vec::with_capacity(STACK_LIMIT), |stack_pool, unit| {
                 if should_stop() {
+                    return;
+                }
+                if let Some(map) = captured
+                    && prewarm_env.is_some()
+                    && unit.txs.iter().all(|tx| map.contains(&tx.hash(crypto)))
+                {
                     return;
                 }
                 // Memory holds an `Rc` (not `Send`), so its pool can't ride the `for_each_with`
@@ -6036,9 +6455,71 @@ impl LEVM {
                 let mut substate_pool: Option<Substate> = None;
                 // Each unit gets its own db instance for state propagation
                 let mut group_db = GeneralizedDatabase::new(store.clone());
-                for tx in unit.txs {
+                let mut prev_ok = true;
+                for (tx_in_unit_idx, tx) in unit.txs.into_iter().enumerate() {
                     if should_stop() {
                         return;
+                    }
+                    if let (Some(map), Some(env)) = (captured, prewarm_env)
+                        && prev_ok
+                        && !unit.split
+                        && !matches!(tx, Transaction::FrameTransaction(_))
+                    {
+                        let coinbase_before = coinbase_balance(&mut group_db, header.coinbase).ok();
+                        group_db.tx_reads = Some(TxReads::default());
+                        let res = Self::run_tx_in_block(
+                            tx,
+                            unit.sender,
+                            header,
+                            &mut group_db,
+                            vm_type,
+                            base_blob_fee_per_gas,
+                            stack_pool,
+                            &mut memory_pool,
+                            &mut initcode_pool,
+                            &mut substate_pool,
+                            false,
+                            false,
+                            crypto,
+                            evm_config,
+                            chain_id,
+                            None,
+                        );
+                        match res {
+                            Ok(Ok(report)) => {
+                                let base_is_parent_store = tx_in_unit_idx == 0;
+                                if let Some(warmed) = coinbase_before.and_then(|cb| {
+                                    WarmedTx::capture(
+                                        &mut group_db,
+                                        report,
+                                        unit.sender,
+                                        header.coinbase,
+                                        cb,
+                                        base_is_parent_store,
+                                        Some(env),
+                                        crypto,
+                                    )
+                                }) {
+                                    map.insert(tx.hash(crypto), warmed);
+                                }
+                                group_db.tx_reads = None;
+                                continue;
+                            }
+                            Ok(Err(VMError::TxValidation(err)))
+                                if matches!(
+                                    err.as_ref(),
+                                    TxValidationError::InsufficientAccountFunds
+                                ) =>
+                            {
+                                group_db.tx_reads = None;
+                                prev_ok = false;
+                            }
+                            _ => {
+                                group_db.tx_reads = None;
+                                prev_ok = false;
+                                continue;
+                            }
+                        }
                     }
                     let _ = Self::execute_tx_in_block(
                         tx,
@@ -8767,6 +9248,19 @@ mod reuse_tests {
         Address::repeat_byte(3)
     }
 
+    fn header() -> BlockHeader {
+        BlockHeader {
+            coinbase: coinbase(),
+            number: 100,
+            timestamp: 1_700_000_012,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            excess_blob_gas: Some(0),
+            prev_randao: H256::repeat_byte(0xaa),
+            ..Default::default()
+        }
+    }
+
     fn key() -> H256 {
         H256::from_low_u64_be(7)
     }
@@ -8836,6 +9330,9 @@ mod reuse_tests {
             codes: Vec::new(),
             coinbase_credit: U256::from(3),
             coinbase_touch: None,
+            env_reads: BlockEnvReads::default(),
+            cold_checked_addresses: Vec::new(),
+            prewarm_env: None,
             base_is_parent_store: false,
             logs_bloom: None,
             report: ExecutionReport {
@@ -8875,11 +9372,23 @@ mod reuse_tests {
         GeneralizedDatabase::new(Arc::new(Store))
     }
 
+    fn holds_check(
+        w: &WarmedTx,
+        db: &GeneralizedDatabase,
+        tx: &Transaction,
+        header: &BlockHeader,
+        same_parent_store: bool,
+    ) -> bool {
+        w.holds(db, tx, header, U256::one(), same_parent_store)
+            .unwrap()
+    }
+
     #[test]
     fn holds_only_where_every_read_is_unchanged() {
-        assert!(warmed().holds(&db(), &tx(4), coinbase(), false).unwrap());
+        let h = header();
+        assert!(holds_check(&warmed(), &db(), &tx(4), &h, false));
         // Run with the nonce check off, so the nonce is checked here.
-        assert!(!warmed().holds(&db(), &tx(5), coinbase(), false).unwrap());
+        assert!(!holds_check(&warmed(), &db(), &tx(5), &h, false));
 
         let mut changed_slot = db();
         changed_slot.get_account(pool()).unwrap();
@@ -8888,11 +9397,7 @@ mod reuse_tests {
             .unwrap()
             .storage
             .insert(key(), U256::from(8));
-        assert!(
-            !warmed()
-                .holds(&changed_slot, &tx(4), coinbase(), false)
-                .unwrap()
-        );
+        assert!(!holds_check(&warmed(), &changed_slot, &tx(4), &h, false));
 
         let with_pool_balance = |balance: u64| {
             let mut db = db();
@@ -8900,24 +9405,30 @@ mod reuse_tests {
             db
         };
         // A balance the transaction did not read exactly may differ, but not whether it is zero.
-        assert!(
-            warmed()
-                .holds(&with_pool_balance(1), &tx(4), coinbase(), false)
-                .unwrap()
-        );
-        assert!(
-            !warmed()
-                .holds(&with_pool_balance(0), &tx(4), coinbase(), false)
-                .unwrap()
-        );
+        assert!(holds_check(
+            &warmed(),
+            &with_pool_balance(1),
+            &tx(4),
+            &h,
+            false
+        ));
+        assert!(!holds_check(
+            &warmed(),
+            &with_pool_balance(0),
+            &tx(4),
+            &h,
+            false
+        ));
         let mut reads = base_reads();
         reads.balances.insert(pool());
         let read_exactly = warmed_with_reads(reads);
-        assert!(
-            !read_exactly
-                .holds(&with_pool_balance(1), &tx(4), coinbase(), false)
-                .unwrap()
-        );
+        assert!(!holds_check(
+            &read_exactly,
+            &with_pool_balance(1),
+            &tx(4),
+            &h,
+            false
+        ));
         // Without a recorded balance floor, the sender's balance must match exactly.
         let mut sender_balance = db();
         sender_balance
@@ -8925,17 +9436,14 @@ mod reuse_tests {
             .unwrap()
             .info
             .balance = U256::from(99);
-        assert!(
-            !warmed()
-                .holds(&sender_balance, &tx(4), coinbase(), false)
-                .unwrap()
-        );
+        assert!(!holds_check(&warmed(), &sender_balance, &tx(4), &h, false));
     }
 
     /// A credit to an account whose balance the transaction did not read is applied on top of
     /// the balance execution has.
     #[test]
     fn apply_adds_a_credit_to_the_current_balance() {
+        let h = header();
         let mut warmed = warmed();
         let mut credited = AccountSnapshot::of(&{
             let mut db = db();
@@ -8951,7 +9459,7 @@ mod reuse_tests {
         let mut db = db();
         db.get_account_mut(pool()).unwrap().info.balance = U256::from(500);
 
-        assert!(warmed.holds(&db, &tx(4), coinbase(), false).unwrap());
+        assert!(holds_check(&warmed, &db, &tx(4), &h, false));
         warmed.apply(&mut db, coinbase(), None).unwrap();
         assert_eq!(
             db.current_accounts_state[&pool()].info.balance,
@@ -8964,6 +9472,7 @@ mod reuse_tests {
     /// nonce, and `apply` preserves that current nonce instead of clobbering it.
     #[test]
     fn holds_and_apply_preserve_unobserved_recipient_nonce() {
+        let h = header();
         let with_pool_nonce = |nonce: u64| {
             let mut db = db();
             db.get_account_mut(pool()).unwrap().info.nonce = nonce;
@@ -8971,27 +9480,33 @@ mod reuse_tests {
         };
 
         // Unobserved non-zero -> non-zero nonce change holds; non-zero -> zero does not.
-        assert!(
-            warmed()
-                .holds(&with_pool_nonce(5), &tx(4), coinbase(), false)
-                .unwrap()
-        );
-        assert!(
-            !warmed()
-                .holds(&with_pool_nonce(0), &tx(4), coinbase(), false)
-                .unwrap()
-        );
+        assert!(holds_check(
+            &warmed(),
+            &with_pool_nonce(5),
+            &tx(4),
+            &h,
+            false
+        ));
+        assert!(!holds_check(
+            &warmed(),
+            &with_pool_nonce(0),
+            &tx(4),
+            &h,
+            false
+        ));
 
         // Once the nonce was explicitly observed (CREATE deployer / EIP-7702 authority),
         // any nonce change invalidates reuse.
         let mut reads = base_reads();
         reads.nonces.insert(pool());
         let observed = warmed_with_reads(reads);
-        assert!(
-            !observed
-                .holds(&with_pool_nonce(5), &tx(4), coinbase(), false)
-                .unwrap()
-        );
+        assert!(!holds_check(
+            &observed,
+            &with_pool_nonce(5),
+            &tx(4),
+            &h,
+            false
+        ));
 
         // Crediting `pool()` must preserve its incremented nonce (5) while applying +30 balance.
         let mut w = warmed();
@@ -9005,7 +9520,7 @@ mod reuse_tests {
         });
         let mut db = with_pool_nonce(5);
         db.get_account_mut(pool()).unwrap().info.balance = U256::from(500);
-        assert!(w.holds(&db, &tx(4), coinbase(), false).unwrap());
+        assert!(holds_check(&w, &db, &tx(4), &h, false));
         w.apply(&mut db, coinbase(), None).unwrap();
         let pool_after = &db.current_accounts_state[&pool()];
         assert_eq!(pool_after.info.nonce, 5);
@@ -9014,9 +9529,10 @@ mod reuse_tests {
 
     #[test]
     fn apply_writes_the_changes_and_credits_the_coinbase() {
+        let h = header();
         let mut db = db();
         let warmed = warmed();
-        assert!(warmed.holds(&db, &tx(4), coinbase(), false).unwrap());
+        assert!(holds_check(&warmed, &db, &tx(4), &h, false));
         let (report, _) = warmed.apply(&mut db, coinbase(), None).unwrap();
 
         assert_eq!(report.gas_used, 21_000);
@@ -9043,6 +9559,7 @@ mod reuse_tests {
 
     #[test]
     fn holds_and_apply_reuse_sender_and_pool_with_balance_floor() {
+        let h = header();
         let mut r1 = base_reads();
         // Sender needed at least 20 wei upfront (spent 10) and pool needed at least 50 wei.
         r1.min_balances.insert(sender(), U256::from(20));
@@ -9054,7 +9571,7 @@ mod reuse_tests {
         let mut d = db();
         d.get_account_mut(sender()).unwrap().info.balance = U256::from(250);
         d.get_account_mut(pool()).unwrap().info.balance = U256::from(75);
-        assert!(w.holds(&d, &tx(4), coinbase(), false).unwrap());
+        assert!(holds_check(&w, &d, &tx(4), &h, false));
         w.apply(&mut d, coinbase(), None).unwrap();
         assert_eq!(
             d.current_accounts_state[&sender()].info.balance,
@@ -9067,7 +9584,7 @@ mod reuse_tests {
         let w2 = warmed_with_reads(r2);
         let mut low_sender = db();
         low_sender.get_account_mut(sender()).unwrap().info.balance = U256::from(19);
-        assert!(!w2.holds(&low_sender, &tx(4), coinbase(), false).unwrap());
+        assert!(!holds_check(&w2, &low_sender, &tx(4), &h, false));
 
         // Pool overflow guard (U256::MAX + 100 overflows) fails holds.
         let mut r3 = base_reads();
@@ -9075,7 +9592,7 @@ mod reuse_tests {
         let w3 = warmed_with_reads(r3);
         let mut high_pool = db();
         high_pool.get_account_mut(pool()).unwrap().info.balance = U256::MAX;
-        assert!(!w3.holds(&high_pool, &tx(4), coinbase(), false).unwrap());
+        assert!(!holds_check(&w3, &high_pool, &tx(4), &h, false));
 
         // Exact balance observation overrides min_balances.
         let mut r4 = base_reads();
@@ -9084,12 +9601,13 @@ mod reuse_tests {
         let w4 = warmed_with_reads(r4);
         let mut high_sender = db();
         high_sender.get_account_mut(sender()).unwrap().info.balance = U256::from(250);
-        assert!(!w4.holds(&high_sender, &tx(4), coinbase(), false).unwrap());
+        assert!(!holds_check(&w4, &high_sender, &tx(4), &h, false));
     }
 
     #[cfg(feature = "rayon")]
     #[test]
     fn capture_and_replay_coinbase_tip_eoa() {
+        let h = header();
         let mut d = db();
         d.tx_reads = Some(TxReads::default());
         d.get_account(sender()).unwrap();
@@ -9107,6 +9625,7 @@ mod reuse_tests {
             coinbase(),
             U256::from(100),
             true,
+            None,
             &NativeCrypto,
         )
         .expect("EOA coinbase tip should be captured");
@@ -9127,11 +9646,7 @@ mod reuse_tests {
             .unwrap()
             .info
             .nonce = 0;
-        assert!(
-            !captured
-                .holds(&zero_nonce_cb, &tx(4), coinbase(), false)
-                .unwrap()
-        );
+        assert!(!holds_check(&captured, &zero_nonce_cb, &tx(4), &h, false));
 
         // Reject if an intermediate reverted coinbase credit (+500) would overflow near U256::MAX
         // even though the net credit (+15) fits.
@@ -9141,16 +9656,12 @@ mod reuse_tests {
             .unwrap()
             .info
             .balance = U256::MAX - U256::from(100);
-        assert!(
-            !captured
-                .holds(&near_max_cb, &tx(4), coinbase(), false)
-                .unwrap()
-        );
+        assert!(!holds_check(&captured, &near_max_cb, &tx(4), &h, false));
 
         // Replay when earlier txs already increased coinbase balance from 100 to 500.
         let mut exec_db = db();
         exec_db.get_account_mut(coinbase()).unwrap().info.balance = U256::from(500);
-        assert!(captured.holds(&exec_db, &tx(4), coinbase(), false).unwrap());
+        assert!(holds_check(&captured, &exec_db, &tx(4), &h, false));
         captured.apply(&mut exec_db, coinbase(), None).unwrap();
         assert_eq!(
             exec_db.current_accounts_state[&coinbase()].info.balance,
@@ -9171,6 +9682,7 @@ mod reuse_tests {
                 coinbase(),
                 U256::from(100),
                 true,
+                None,
                 &NativeCrypto,
             )
             .is_none()
@@ -9208,6 +9720,7 @@ mod reuse_tests {
             }
         }
 
+        let h = header();
         let store = Arc::new(CountingStore {
             acct_reads: AtomicUsize::new(0),
             slot_reads: AtomicUsize::new(0),
@@ -9217,7 +9730,7 @@ mod reuse_tests {
         let mut w = warmed();
         w.base_is_parent_store = true;
         // Same parent store + untouched DB: zero store reads and zero DB cache pollution.
-        assert!(w.holds(&db, &tx(4), coinbase(), true).unwrap());
+        assert!(holds_check(&w, &db, &tx(4), &h, true));
         assert_eq!(store.acct_reads.load(Ordering::Relaxed), 0);
         assert_eq!(store.slot_reads.load(Ordering::Relaxed), 0);
         assert!(db.current_accounts_state.is_empty());
@@ -9235,8 +9748,206 @@ mod reuse_tests {
         let mut w_stale = warmed();
         w_stale.base_is_parent_store = true;
         let reads_before = store.slot_reads.load(Ordering::Relaxed);
-        assert!(!w_stale.holds(&db, &tx(4), coinbase(), true).unwrap());
+        assert!(!holds_check(&w_stale, &db, &tx(4), &h, true));
         assert_eq!(store.slot_reads.load(Ordering::Relaxed), reads_before);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn prewarm_warmed_tx_soundness_guards_env_and_eip3651_coinbase() {
+        let prewarm_header = header();
+        let chain_config = ChainConfig::default();
+        let evm_cfg = EVMConfig::new_from_chain_config(&chain_config, &prewarm_header);
+        let blob_fee = get_base_fee_per_blob_gas(prewarm_header.excess_blob_gas, &evm_cfg).unwrap();
+        let env = PrewarmHeaderEnv::from_header(&prewarm_header, blob_fee);
+        let new_builder = Address::repeat_byte(9);
+
+        let make_prewarmed = |env_reads: BlockEnvReads| {
+            let mut w = warmed();
+            w.env_reads = env_reads;
+            w.prewarm_env = Some(env);
+            w
+        };
+
+        // 1. Different block coinbase succeeds when tx never touched either coinbase,
+        // and credits the real block's coinbase (`new_builder`) on `apply`.
+        let mut real_header = prewarm_header.clone();
+        real_header.coinbase = new_builder;
+        real_header.prev_randao = H256::repeat_byte(0xbb);
+        let w = make_prewarmed(BlockEnvReads::default());
+        let mut d = db();
+        assert!(w.holds(&d, &tx(4), &real_header, blob_fee, false).unwrap());
+        w.apply(&mut d, new_builder, None).unwrap();
+        assert_eq!(
+            d.current_accounts_state[&new_builder].info.balance,
+            U256::from(103)
+        );
+        assert!(!d.current_accounts_state.contains_key(&coinbase()));
+
+        // 2. Rejects when tx executed COINBASE and builder differs; accepts when builder matches.
+        let w_cb = make_prewarmed(BlockEnvReads {
+            used_coinbase: true,
+            ..Default::default()
+        });
+        assert!(
+            !w_cb
+                .holds(&db(), &tx(4), &real_header, blob_fee, false)
+                .unwrap()
+        );
+        assert!(
+            w_cb.holds(&db(), &tx(4), &prewarm_header, blob_fee, false)
+                .unwrap()
+        );
+
+        // 3. Rejects when tx touched prewarm coinbase (`coinbase_touch.is_some()`) and builder differs.
+        let mut w_touch = make_prewarmed(BlockEnvReads::default());
+        w_touch.coinbase_touch = Some(CoinbaseTouchCheck {
+            has_storage: false,
+            nonce_is_zero: false,
+            max_balance_increase: U256::from(10),
+        });
+        assert!(
+            !w_touch
+                .holds(&db(), &tx(4), &real_header, blob_fee, false)
+                .unwrap()
+        );
+
+        // 4. Rejects when real block coinbase was in `account_reads` (e.g. `pool()`)
+        // or triggered a cold-access OOG check (EIP-3651 cold-vs-warm soundness).
+        let mut pool_builder = prewarm_header.clone();
+        pool_builder.coinbase = pool();
+        assert!(
+            !make_prewarmed(BlockEnvReads::default())
+                .holds(&db(), &tx(4), &pool_builder, blob_fee, false)
+                .unwrap()
+        );
+        let mut w_cold_oog = make_prewarmed(BlockEnvReads::default());
+        w_cold_oog.cold_checked_addresses.push(new_builder);
+        assert!(
+            !w_cold_oog
+                .holds(&db(), &tx(4), &real_header, blob_fee, false)
+                .unwrap()
+        );
+
+        // 5. Rejects when live `header.coinbase` would overflow or is non-existent with 0 credit.
+        let mut overflow_db = db();
+        overflow_db
+            .get_account_mut(new_builder)
+            .unwrap()
+            .info
+            .balance = U256::MAX;
+        assert!(
+            !make_prewarmed(BlockEnvReads::default())
+                .holds(&overflow_db, &tx(4), &real_header, blob_fee, false)
+                .unwrap()
+        );
+        let mut w_zero_credit = make_prewarmed(BlockEnvReads::default());
+        w_zero_credit.coinbase_credit = U256::zero();
+        let mut nonexist_db = db();
+        nonexist_db.get_account_mut(new_builder).unwrap().exists = false;
+        assert!(
+            !w_zero_credit
+                .holds(&nonexist_db, &tx(4), &real_header, blob_fee, false)
+                .unwrap()
+        );
+
+        // 6. Rejects dynamic block-env mismatches when observed: TIMESTAMP, PREVRANDAO, GASLIMIT.
+        let w_ts = make_prewarmed(BlockEnvReads {
+            used_timestamp: true,
+            ..Default::default()
+        });
+        assert!(
+            w_ts.holds(&db(), &tx(4), &real_header, blob_fee, false)
+                .unwrap()
+        );
+        let mut missed_slot = real_header.clone();
+        missed_slot.timestamp += 12;
+        assert!(
+            !w_ts
+                .holds(&db(), &tx(4), &missed_slot, blob_fee, false)
+                .unwrap()
+        );
+
+        let w_rand = make_prewarmed(BlockEnvReads {
+            used_prevrandao: true,
+            ..Default::default()
+        });
+        assert!(
+            !w_rand
+                .holds(&db(), &tx(4), &real_header, blob_fee, false)
+                .unwrap()
+        );
+        assert!(
+            w_rand
+                .holds(&db(), &tx(4), &prewarm_header, blob_fee, false)
+                .unwrap()
+        );
+
+        let w_gl = make_prewarmed(BlockEnvReads {
+            used_gaslimit: true,
+            ..Default::default()
+        });
+        let mut diff_gl = real_header.clone();
+        diff_gl.gas_limit += 100_000;
+        assert!(
+            !w_gl
+                .holds(&db(), &tx(4), &diff_gl, blob_fee, false)
+                .unwrap()
+        );
+
+        // 7. Rejects deterministic header mismatches (`base_fee_per_gas`, effective
+        // `base_blob_fee_per_gas` across custom BPO schedules, `tx.gas_limit() > header.gas_limit`).
+        let mut diff_bf = real_header.clone();
+        diff_bf.base_fee_per_gas = Some(2_000_000_000);
+        assert!(
+            !make_prewarmed(BlockEnvReads::default())
+                .holds(&db(), &tx(4), &diff_bf, blob_fee, false)
+                .unwrap()
+        );
+        assert!(
+            !make_prewarmed(BlockEnvReads::default())
+                .holds(&db(), &tx(4), &real_header, blob_fee + U256::from(1), false)
+                .unwrap()
+        );
+        let mut tiny_gl = real_header.clone();
+        tiny_gl.gas_limit = 10_000;
+        let big_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            nonce: 4,
+            gas_limit: 50_000,
+            ..Default::default()
+        });
+        assert!(
+            !make_prewarmed(BlockEnvReads::default())
+                .holds(&db(), &big_tx, &tiny_gl, blob_fee, false)
+                .unwrap()
+        );
+
+        // 8. `seed_from_prewarmed` seeds compatible txs into slot 0 and filters incompatible ones.
+        let map = PrewarmedTxMap::new();
+        let tx_ok = tx(4);
+        let tx_bad = tx(5);
+        map.insert(
+            tx_ok.hash(&NativeCrypto),
+            make_prewarmed(BlockEnvReads::default()),
+        );
+        map.insert(
+            tx_bad.hash(&NativeCrypto),
+            make_prewarmed(BlockEnvReads {
+                used_prevrandao: true,
+                ..Default::default()
+            }),
+        );
+        let slots = WarmedTxs::new(2);
+        let seeded = slots.seed_from_prewarmed(
+            &[tx_ok, tx_bad],
+            &real_header,
+            &chain_config,
+            &map,
+            &NativeCrypto,
+        );
+        assert_eq!(seeded, 1);
+        assert!(slots.has_warmed(0));
+        assert!(!slots.has_warmed(1));
     }
 
     #[cfg(feature = "rayon")]
@@ -9399,18 +10110,18 @@ mod reuse_tests {
         // `try_claim_stale` claims slot 1 once at cid=2, marks it in_flight, and returns None
         // if another worker tries concurrently.
         let guard = slots
-            .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS)
+            .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS, false)
             .expect("stale slot should be claimed");
         assert!(
             slots
-                .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS)
+                .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS, false)
                 .is_none()
         );
         guard.finish(Some(warmed()));
         // Already checked at cid=2 so should not re-claim until cid advances to 3.
         assert!(
             slots
-                .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS)
+                .try_claim_stale(1, 2, coinbase(), MAX_CONFLICT_REWARMS, false)
                 .is_none()
         );
     }
