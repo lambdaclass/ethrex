@@ -5263,16 +5263,9 @@ impl<'a> VM<'a> {
     ///   Amsterdam activation rather than silently emptying out; geth's tracer is
     ///   fork-independent for the same reason.
     ///
-    /// `trace_to` is the recipient the trace log names. It differs from `to` only for
-    /// CALLCODE, where the value stays with the caller: see
+    /// `trace` is false only for CALLCODE, which moves no ether: see
     /// [`VM::add_call_eth_transfer_logs`].
-    fn push_eth_transfer_logs(
-        &mut self,
-        from: Address,
-        to: Address,
-        trace_to: Address,
-        value: U256,
-    ) {
+    fn push_eth_transfer_logs(&mut self, from: Address, to: Address, value: U256, trace: bool) {
         if value.is_zero() {
             return;
         }
@@ -5285,11 +5278,11 @@ impl<'a> VM<'a> {
             );
             self.substate.add_log(log);
         }
-        if self.env.trace_eth_transfers {
+        if trace && self.env.trace_eth_transfers {
             let log = crate::utils::create_eth_transfer_log(
                 crate::constants::TRACE_TRANSFER_ADDRESS,
                 from,
-                trace_to,
+                to,
                 value,
             );
             self.substate.add_log(log);
@@ -5299,23 +5292,23 @@ impl<'a> VM<'a> {
     /// Emit the ETH-transfer logs for `value` moving `from` → `to`.
     #[inline]
     pub fn add_eth_transfer_logs(&mut self, from: Address, to: Address, value: U256) {
-        self.push_eth_transfer_logs(from, to, to, value);
+        self.push_eth_transfer_logs(from, to, value, true);
     }
 
-    /// Message-call variant of [`VM::add_eth_transfer_logs`]. `callcode_target` is
-    /// `Some` only for CALLCODE, whose value never leaves the caller: `to` is the
-    /// caller itself, which suppresses the consensus log as a self-transfer, while the
-    /// trace log still names the callee, as geth's tracer does (its `OnEnter` hook
-    /// excludes DELEGATECALL and nothing else).
+    /// Message-call variant of [`VM::add_eth_transfer_logs`]. `is_callcode` is set only
+    /// for CALLCODE, which runs the callee's code in the caller's context: `to` is the
+    /// caller itself and the value never leaves it, so no ether moves. That suppresses
+    /// the consensus log as a self-transfer, and the trace log, which records ether
+    /// transfers, is skipped as well.
     #[inline]
     pub fn add_call_eth_transfer_logs(
         &mut self,
         from: Address,
         to: Address,
-        callcode_target: Option<Address>,
+        is_callcode: bool,
         value: U256,
     ) {
-        self.push_eth_transfer_logs(from, to, callcode_target.unwrap_or(to), value);
+        self.push_eth_transfer_logs(from, to, value, !is_callcode);
     }
 
     /// Executes without making changes to the cache.
