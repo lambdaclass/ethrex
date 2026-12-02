@@ -153,24 +153,61 @@ impl TrieDB for BackendTrieDB {
     }
 
     fn multi_get(&self, keys: &[Nibbles]) -> Vec<Result<Option<Vec<u8>>, TrieError>> {
-        // Compute the prefixed key and target table for every input key,
-        // preserving the original index so results can be scattered back
-        // in input order after being partitioned by table.
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        // Build prefixed keys once and partition into the 2 possible tables (`nodes_table`
+        // vs `fkv_table`) without a HashMap allocation, preserving input order within each
+        // partition so already-sorted batches stay sorted for RocksDB `batched_multi_get_cf_opt`.
         let prefixed_keys: Vec<Vec<u8>> = keys.iter().map(|k| self.make_key(k.clone())).collect();
 
-        // table -> (original index, key bytes)
-        let mut by_table: std::collections::HashMap<&'static str, Vec<(usize, &[u8])>> =
-            std::collections::HashMap::new();
+        let mut node_indices = Vec::new();
+        let mut node_refs = Vec::new();
+        let mut fkv_indices = Vec::new();
+        let mut fkv_refs = Vec::new();
         for (idx, key) in prefixed_keys.iter().enumerate() {
-            let table = self.table_for_key(key);
-            by_table.entry(table).or_default().push((idx, key.as_ref()));
+            let (is_leaf, _) = classify_trie_key(key.len());
+            if is_leaf {
+                fkv_indices.push(idx);
+                fkv_refs.push(key.as_slice());
+            } else {
+                node_indices.push(idx);
+                node_refs.push(key.as_slice());
+            }
+        }
+
+        // Fast path when all keys target the same table (almost always true for `prefetch_sorted`).
+        if fkv_refs.is_empty() {
+            return self
+                .read_view
+                .multi_get(self.nodes_table, &node_refs)
+                .into_iter()
+                .map(|res| {
+                    res.map_err(|e| {
+                        TrieError::DbError(anyhow::anyhow!("Failed to get from database: {}", e))
+                    })
+                })
+                .collect();
+        }
+        if node_refs.is_empty() {
+            return self
+                .read_view
+                .multi_get(self.fkv_table, &fkv_refs)
+                .into_iter()
+                .map(|res| {
+                    res.map_err(|e| {
+                        TrieError::DbError(anyhow::anyhow!("Failed to get from database: {}", e))
+                    })
+                })
+                .collect();
         }
 
         let mut results: Vec<Option<Result<Option<Vec<u8>>, TrieError>>> =
             (0..keys.len()).map(|_| None).collect();
-
-        for (table, entries) in by_table {
-            let (indices, refs): (Vec<usize>, Vec<&[u8]>) = entries.into_iter().unzip();
+        for (table, indices, refs) in [
+            (self.nodes_table, node_indices, node_refs),
+            (self.fkv_table, fkv_indices, fkv_refs),
+        ] {
             let table_results = self.read_view.multi_get(table, &refs);
             for (idx, res) in indices.into_iter().zip(table_results) {
                 results[idx] = Some(res.map_err(|e| {

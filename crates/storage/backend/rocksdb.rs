@@ -521,6 +521,29 @@ impl StorageBackend for RocksDBBackend {
         Ok(Arc::new(RocksDBSnapshotReadTx { db, snapshot }))
     }
 
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self
+            .db
+            .cf_handle(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
+        match self
+            .db
+            .get_pinned_cf(&cf, key)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     fn begin_locked(
         &self,
         table_name: &'static str,
@@ -596,6 +619,48 @@ impl StorageReadView for RocksDBReadTx {
         self.db
             .get_cf(&cf, key)
             .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))
+    }
+
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self
+            .db
+            .cf_handle(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
+        match self
+            .db
+            .get_pinned_cf(&cf, key)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+        if keys.is_empty() {
+            return 0;
+        }
+        let Some(cf) = self.db.cf_handle(table) else {
+            return 0;
+        };
+        let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
+        #[cfg_attr(not(feature = "rocksdb-io-uring"), expect(unused_mut))]
+        let mut read_opts = ReadOptions::default();
+        #[cfg(feature = "rocksdb-io-uring")]
+        read_opts.set_async_io(true);
+        self.db
+            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+            .into_iter()
+            .filter(|res| matches!(res, Ok(Some(_))))
+            .count()
     }
 
     fn multi_get(

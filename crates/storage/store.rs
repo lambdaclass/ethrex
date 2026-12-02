@@ -17,7 +17,10 @@ use crate::{
     block_data_buffer::BlockDataBuffer,
     error::StoreError,
     journal::{FlatDiff, JournalEntry},
-    layering::{Overlay, OverlayCf, TrieLayerCache, TrieWrapper},
+    layering::{
+        Overlay, OverlayCf, TrieLayerCache, TrieWrapper, account_leaf_key,
+        prefixed_storage_leaf_key,
+    },
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, BackendTrieDBLocked, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
@@ -459,6 +462,9 @@ pub struct Store {
     latest_block_header: LatestBlockHeaderCache,
     /// Last computed FlatKeyValue for incremental updates.
     last_computed_flatkeyvalue: Arc<RwLock<Vec<u8>>>,
+    /// Latched to `true` once FlatKeyValue generation has durably reached `[0xff]`.
+    /// Enables lock-free, zero-allocation direct FlatKeyValue reads on `Store`.
+    fkv_complete: Arc<std::sync::atomic::AtomicBool>,
 
     /// Cache for account bytecodes, keyed by the bytecode hash.
     /// Note that we don't remove entries on account code changes, since
@@ -1313,16 +1319,22 @@ impl Store {
             return Ok(Some(code));
         }
 
-        let Some(bytes) = self
-            .backend
-            .begin_read()?
-            .get(ACCOUNT_CODES, code_hash.as_bytes())?
-        else {
+        let mut decoded: Option<Result<(Code, bool), StoreError>> = None;
+        self.backend
+            .get_pinned_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut |bytes| {
+                decoded = Some((|| {
+                    let (bytecode_slice, jumpdests) = decode_bytes(bytes)?;
+                    let (jumpdests, was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
+                    Ok((
+                        Code::from_parts_unchecked(code_hash, bytecode_slice, jumpdests),
+                        was_legacy,
+                    ))
+                })());
+            })?;
+        let Some(res) = decoded else {
             return Ok(None);
         };
-        let (bytecode_slice, jumpdests) = decode_bytes(&bytes)?;
-        let (jumpdests, was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
-        let code = Code::from_parts_unchecked(code_hash, bytecode_slice, jumpdests);
+        let (code, was_legacy) = res?;
 
         // Self-heal a legacy (pre-bitmap) row so the jumpdest recompute above is
         // paid at most once. Fire-and-forget, and only when a Tokio runtime is
@@ -1431,17 +1443,16 @@ impl Store {
         let read_view = self.backend.begin_read()?;
         // Both paths decode in whatever thread did the read, so rebuilding the jumpdest
         // bitmap for a legacy entry stays off the caller's thread and stays parallel.
-        let decode = |hash: &H256, value: Option<Vec<u8>>| -> Result<Option<Code>, StoreError> {
-            let Some(bytes) = value else { return Ok(None) };
-            let (bytecode_slice, jumpdests) = decode_bytes(&bytes)?;
+        let decode_slice = |hash: &H256, bytes: &[u8]| -> Result<Code, StoreError> {
+            let (bytecode_slice, jumpdests) = decode_bytes(bytes)?;
             // This is the bulk prefetch warm path; a legacy row is recomputed here
             // and self-healed later when `get_account_code` reads it on the hot path.
             let (jumpdests, _was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
-            Ok(Some(Code::from_parts_unchecked(
-                *hash,
-                bytecode_slice,
-                jumpdests,
-            )))
+            Ok(Code::from_parts_unchecked(*hash, bytecode_slice, jumpdests))
+        };
+        let decode = |hash: &H256, value: Option<Vec<u8>>| -> Result<Option<Code>, StoreError> {
+            let Some(bytes) = value else { return Ok(None) };
+            decode_slice(hash, &bytes).map(Some)
         };
         let decoded: Vec<Result<Option<Code>, StoreError>> = if shards > parallelism {
             let chunk = missing.len().div_ceil(shards);
@@ -1479,13 +1490,33 @@ impl Store {
                     })
                     .collect()
             })
+        } else if missing.len() <= 1 {
+            let rv = read_view.as_ref();
+            missing
+                .iter()
+                .map(|hash| {
+                    let mut out: Option<Result<Code, StoreError>> = None;
+                    rv.get_pinned_with(ACCOUNT_CODES, hash.as_bytes(), &mut |bytes| {
+                        out = Some(decode_slice(hash, bytes));
+                    })?;
+                    out.transpose()
+                })
+                .collect()
         } else {
-            // One key per read, so `get` rather than a single-key `multi_get`: the
-            // batched call sets up its own result buffers, which is pure overhead here.
+            // Bounded Rayon fan-out of zero-copy pinned point gets (avoids copying up to
+            // 24 KiB per bytecode before `Code::from_parts_unchecked`, never spawns unbounded
+            // OS threads under concurrent callers like `warm_block_from_bal`, and keeps full
+            // read concurrency even when io_uring is blocked at runtime).
             let rv = read_view.as_ref();
             missing
                 .par_iter()
-                .map(|hash| decode(hash, rv.get(ACCOUNT_CODES, hash.as_bytes())?))
+                .map(|hash| {
+                    let mut out: Option<Result<Code, StoreError>> = None;
+                    rv.get_pinned_with(ACCOUNT_CODES, hash.as_bytes(), &mut |bytes| {
+                        out = Some(decode_slice(hash, bytes));
+                    })?;
+                    out.transpose()
+                })
                 .collect()
         };
 
@@ -2597,12 +2628,13 @@ impl Store {
         let persist_cap = persist_channel_capacity.max(1); // clamp: 0 would be a rendezvous channel
         let (persist_tx, persist_rx) = std::sync::mpsc::sync_channel(persist_cap);
 
-        let (last_written, initial_flushed_upto) = {
+        let (last_written, fkv_is_complete, initial_flushed_upto) = {
             let tx = backend.begin_read()?;
             let last_written = tx
                 .get(MISC_VALUES, "last_written".as_bytes())?
                 .unwrap_or_else(|| vec![0u8; 64]);
-            let last_written = if last_written == [0xff] {
+            let fkv_is_complete = last_written == [0xff];
+            let last_written = if fkv_is_complete {
                 vec![0xff; 64]
             } else {
                 last_written
@@ -2611,7 +2643,7 @@ impl Store {
                 Some(bytes) => decode_flushed_upto(&bytes)?,
                 None => 0,
             };
-            (last_written, initial_flushed_upto)
+            (last_written, fkv_is_complete, initial_flushed_upto)
         };
         let mut initial_buffer = BlockDataBuffer::new();
         initial_buffer.set_flushed_upto(initial_flushed_upto);
@@ -2632,6 +2664,7 @@ impl Store {
             persist_tx,
             pending_trie_roots: Arc::new(PendingTrieRoots::default()),
             last_computed_flatkeyvalue: Arc::new(RwLock::new(last_written)),
+            fkv_complete: Arc::new(std::sync::atomic::AtomicBool::new(fkv_is_complete)),
             account_code_cache: Arc::new(Mutex::new(CodeCache::default())),
             code_metadata_cache: Arc::new(Mutex::new(LruCache::with_hasher(
                 NonZeroUsize::new(CODE_METADATA_CACHE_MAX_ENTRIES).unwrap_or(NonZeroUsize::MIN),
@@ -2645,6 +2678,7 @@ impl Store {
         };
         let backend_clone = store.backend.clone();
         let last_computed_fkv = store.last_computed_flatkeyvalue.clone();
+        let fkv_complete_clone = store.fkv_complete.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = fkv_rx;
             // Wait for the first Continue to start generation
@@ -2659,8 +2693,13 @@ impl Store {
                 }
             }
 
-            let _ = flatkeyvalue_generator(&backend_clone, &last_computed_fkv, &rx)
-                .inspect_err(|err| error!("Error while generating FlatKeyValue: {err}"));
+            let _ = flatkeyvalue_generator(
+                &backend_clone,
+                &last_computed_fkv,
+                &fkv_complete_clone,
+                &rx,
+            )
+            .inspect_err(|err| error!("Error while generating FlatKeyValue: {err}"));
         }));
         // The single persist worker: sole swapper of `block_data_buffer`, sole
         // builder of trie diff-layers. One DB transaction per `Block` message.
@@ -3555,8 +3594,47 @@ impl Store {
         storage_root: H256,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
-        let read_view = self.backend.begin_read()?;
+        // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
+        // and no deep-reorg overlay serves `state_root`.
+        if self.fkv_complete.load(Ordering::Acquire) {
+            let cache = self.gated_snapshot(state_root)?;
+            if !cache.overlay_serves(state_root) {
+                let hashed_key = hash_key_fixed(&storage_key);
+                let mut key = [0u8; 131];
+                for (i, &b) in account_hash.as_bytes().iter().enumerate() {
+                    key[i * 2] = b >> 4;
+                    key[i * 2 + 1] = b & 0x0f;
+                }
+                key[64] = 16;
+                key[65] = 17;
+                for (i, &b) in hashed_key.iter().enumerate() {
+                    key[66 + i * 2] = b >> 4;
+                    key[66 + i * 2 + 1] = b & 0x0f;
+                }
+                key[130] = 16;
+                if let Some(decoded) = cache.get_with(state_root, &key, |bytes| {
+                    if bytes.is_empty() {
+                        Ok(None)
+                    } else {
+                        U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
+                    }
+                }) {
+                    return decoded;
+                }
+                let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
+                let _ = self
+                    .backend
+                    .get_pinned_with(STORAGE_FLATKEYVALUE, &key, &mut |bytes| {
+                        if !bytes.is_empty() {
+                            decoded = U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode);
+                        }
+                    })?;
+                return decoded;
+            }
+        }
+
         let cache = self.gated_snapshot(state_root)?;
+        let read_view = self.backend.begin_read()?;
         let last_written = self.last_written()?;
         // When FKV is active the real storage root is in the flatkeyvalue store,
         // not in the account's RLP-encoded storage_root field. Use EMPTY_TRIE_HASH
@@ -3759,6 +3837,43 @@ impl Store {
         state_root: H256,
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
+        // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
+        // and no deep-reorg overlay serves `state_root`.
+        if self.fkv_complete.load(Ordering::Acquire) {
+            let cache = self.gated_snapshot(state_root)?;
+            if !cache.overlay_serves(state_root) {
+                let hashed_address = hash_address_fixed(&address);
+                let mut key = [0u8; 65];
+                for (i, &b) in hashed_address.as_bytes().iter().enumerate() {
+                    key[i * 2] = b >> 4;
+                    key[i * 2 + 1] = b & 0x0f;
+                }
+                key[64] = 16;
+                if let Some(decoded) = cache.get_with(state_root, &key, |bytes| {
+                    if bytes.is_empty() {
+                        Ok(None)
+                    } else {
+                        AccountState::decode(bytes)
+                            .map(Some)
+                            .map_err(StoreError::RLPDecode)
+                    }
+                }) {
+                    return decoded;
+                }
+                let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
+                let _ = self
+                    .backend
+                    .get_pinned_with(ACCOUNT_FLATKEYVALUE, &key, &mut |bytes| {
+                        if !bytes.is_empty() {
+                            decoded = AccountState::decode(bytes)
+                                .map(Some)
+                                .map_err(StoreError::RLPDecode);
+                        }
+                    })?;
+                return decoded;
+            }
+        }
+
         let state_trie = self.open_state_trie(state_root)?;
         self.get_account_state_from_trie(&state_trie, address)
     }
@@ -3800,12 +3915,13 @@ impl Store {
             .clone();
 
         let mut results: Vec<Option<AccountState>> = vec![None; addresses.len()];
-        // Per-address leaf paths (nibbles + leaf flag). Length 65.
-        let leaf_paths: Vec<Vec<u8>> = addresses
+        // Per-address leaf paths (nibbles + leaf flag). Fixed 65 bytes on the stack/Vec
+        // with zero per-address heap allocations.
+        let leaf_paths: Vec<[u8; 65]> = addresses
             .iter()
             .map(|addr| {
                 let hashed = hash_address_fixed(addr);
-                Nibbles::from_bytes(hashed.as_bytes()).into_vec()
+                account_leaf_key(&hashed)
             })
             .collect();
 
@@ -3830,10 +3946,14 @@ impl Store {
         let overlay_active = trie_cache.overlay_serves(state_root);
         let fkv_cursor: &[u8] = last_written.as_slice();
         for (i, path) in leaf_paths.iter().enumerate() {
-            if let Some(value) = trie_cache.get(state_root, path.as_slice()) {
-                if !value.is_empty() {
-                    results[i] = Some(AccountState::decode(&value)?);
+            if let Some(decoded) = trie_cache.get_with(state_root, path.as_slice(), |value| {
+                if value.is_empty() {
+                    Ok(None)
+                } else {
+                    AccountState::decode(value).map(Some)
                 }
+            }) {
+                results[i] = decoded?;
                 continue;
             }
             if !overlay_active && fkv_cursor >= path.as_slice() {
@@ -3980,16 +4100,14 @@ impl Store {
             .clone();
 
         let mut results: Vec<Option<U256>> = vec![None; slots.len()];
-        // Per-slot prefixed FKV leaf paths, length 131: 64 account-hash nibbles
-        // + 1 (account leaf flag) + 1 (separator) + 64 hashed-slot nibbles + 1
-        // (storage leaf flag). This is the exact key
-        // `BackendTrieDB::flatkeyvalue_computed` / `Trie::get` use for a storage
-        // leaf (see `apply_prefix`).
-        let leaf_paths: Vec<Vec<u8>> = slots
+        // Per-slot prefixed FKV leaf paths, fixed 131 bytes: 64 account-hash
+        // nibbles + 1 (account leaf flag) + 1 (separator) + 64 hashed-slot
+        // nibbles + 1 (storage leaf flag). Zero per-slot heap allocations.
+        let leaf_paths: Vec<[u8; 131]> = slots
             .iter()
             .map(|(account_hash, _storage_root, slot)| {
                 let hashed_slot = hash_key_fixed(slot);
-                apply_prefix(Some(*account_hash), Nibbles::from_bytes(&hashed_slot)).into_vec()
+                prefixed_storage_leaf_key(account_hash, &hashed_slot)
             })
             .collect();
 
@@ -4016,10 +4134,14 @@ impl Store {
             // key at this state root, overriding both FKV and trie. Mirror the
             // cache-first semantics of `TrieWrapper::get` / the account batch:
             // an empty cached value means the slot was deleted -> None.
-            if let Some(value) = trie_cache.get(state_root, path.as_slice()) {
-                if !value.is_empty() {
-                    results[i] = Some(U256::decode(&value).map_err(StoreError::RLPDecode)?);
+            if let Some(decoded) = trie_cache.get_with(state_root, path.as_slice(), |value| {
+                if value.is_empty() {
+                    Ok(None)
+                } else {
+                    U256::decode(value).map(Some).map_err(StoreError::RLPDecode)
                 }
+            }) {
+                results[i] = decoded?;
                 continue;
             }
             if !overlay_active && fkv_cursor >= path.as_slice() {
@@ -4239,12 +4361,9 @@ impl Store {
 
         let shards = shard_count(keys.len());
         let read_view = self.backend.begin_read()?;
-        let count_hits = |res: Vec<Result<Option<Vec<u8>>, StoreError>>| {
-            res.into_iter().filter(|r| matches!(r, Ok(Some(_)))).count()
-        };
         if shards <= 1 {
             let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-            return Ok(count_hits(read_view.multi_get(table, &refs)));
+            return Ok(read_view.warm_multi_get(table, &refs));
         }
         let chunk = keys.len().div_ceil(shards);
         let rv = read_view.as_ref();
@@ -4254,8 +4373,8 @@ impl Store {
                 .map(|ck| {
                     scope.spawn(move || {
                         let refs: Vec<&[u8]> = ck.iter().map(|k| k.as_slice()).collect();
-                        // Warm-only: keep cache population, just tally the hits.
-                        count_hits(rv.multi_get(table, &refs))
+                        // Warm-only: keep cache population without copying pinned slices.
+                        rv.warm_multi_get(table, &refs)
                     })
                 })
                 .collect();
@@ -6056,6 +6175,7 @@ fn journal_skip_ceiling(read_view: &dyn StorageReadView) -> Option<BlockNumber> 
 fn flatkeyvalue_generator(
     backend: &Arc<dyn StorageBackend>,
     last_computed_fkv: &RwLock<Vec<u8>>,
+    fkv_complete: &std::sync::atomic::AtomicBool,
     control_rx: &std::sync::mpsc::Receiver<FKVGeneratorControlMessage>,
 ) -> Result<(), StoreError> {
     info!("Generation of FlatKeyValue started.");
@@ -6187,6 +6307,7 @@ fn flatkeyvalue_generator(
                 *last_computed_fkv
                     .write()
                     .map_err(|_| StoreError::LockError)? = vec![0xff; 131];
+                fkv_complete.store(true, Ordering::Release);
                 info!("FlatKeyValue generation finished.");
                 return Ok(());
             }

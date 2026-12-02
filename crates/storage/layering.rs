@@ -311,6 +311,18 @@ impl TrieLayerCache {
     /// The parent chain is resolved once per root and cache value (see [`LayerEntry::chain`]),
     /// so a lookup scans a slice of layers instead of doing one map lookup per layer.
     pub fn get(&self, state_root: H256, key: &[u8]) -> Option<Vec<u8>> {
+        self.get_with(state_root, key, |v| v.to_vec())
+    }
+
+    /// Zero-copy variant of [`get`](Self::get): passes the cached slice directly to `f`
+    /// without cloning the underlying `Vec<u8>`.
+    #[inline]
+    pub fn get_with<R>(
+        &self,
+        state_root: H256,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
         // Fast check to know if any layer may contain the given key.
         // We can only be certain it doesn't exist, but if it returns true it may or may not exist (false positive).
         if !self.bloom.contains(key) {
@@ -322,16 +334,10 @@ impl TrieLayerCache {
         let chain = entry.chain.get_or_init(|| self.resolve_chain(state_root));
         for layer in chain.layers.iter() {
             if let Some(value) = layer.nodes.get(key) {
-                return Some(value.clone());
+                return Some(f(value));
             }
         }
         if chain.cyclic {
-            // TODO: check if this is possible in practice
-            // This can't happen in L1, due to system contracts irreversibly modifying state
-            // at each block.
-            // On L2, if no transactions are included in a block, the state root remains the same,
-            // but we handle that case in put_batch. It may happen, however, if someone modifies
-            // state with a privileged tx and later reverts it (since it doesn't update nonce).
             panic!("State cycle found");
         }
         None
@@ -685,14 +691,52 @@ impl TrieWrapper {
     }
 }
 
+/// Encodes a 32-byte hashed address as its 65-byte flat-KV / trie leaf nibble key
+/// (64 nibbles + leaf terminator `16`) on the stack with zero heap allocations.
+#[inline]
+pub fn account_leaf_key(hashed_address: &H256) -> [u8; 65] {
+    expand_32_to_leaf_nibbles(hashed_address.as_fixed_bytes())
+}
+
+#[inline]
+fn expand_32_to_leaf_nibbles(bytes: &[u8; 32]) -> [u8; 65] {
+    let mut out = [0u8; 65];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = b >> 4;
+        out[i * 2 + 1] = b & 0x0F;
+    }
+    out[64] = 16;
+    out
+}
+
+/// Encodes a `(hashed_address, hashed_slot)` pair as its 131-byte prefixed flat-KV
+/// storage leaf key (64 address nibbles + leaf flag `16` + separator `17` + 64 slot
+/// nibbles + leaf flag `16`) on the stack with zero heap allocations.
+/// Byte-identical to `apply_prefix(Some(*hashed_address), Nibbles::from_bytes(hashed_slot)).into_vec()`.
+#[inline]
+pub fn prefixed_storage_leaf_key(hashed_address: &H256, hashed_slot: &[u8; 32]) -> [u8; 131] {
+    let mut out = [0u8; 131];
+    let head = expand_32_to_leaf_nibbles(hashed_address.as_fixed_bytes());
+    let tail = expand_32_to_leaf_nibbles(hashed_slot);
+    out[..65].copy_from_slice(&head);
+    out[65] = 17;
+    out[66..131].copy_from_slice(&tail);
+    out
+}
+
 /// Prepends an account address prefix (with an invalid nibble `17` as separator) to a
 /// trie path, distinguishing storage trie entries from state trie entries in the flat
 /// key-value namespace. Returns the path unchanged if `prefix` is `None` (state trie).
 pub fn apply_prefix(prefix: Option<H256>, path: Nibbles) -> Nibbles {
     match prefix {
-        Some(prefix) => Nibbles::from_bytes(prefix.as_bytes())
-            .append_new(17)
-            .concat(&path),
+        Some(prefix) => {
+            let head = account_leaf_key(&prefix);
+            let mut buf = Vec::with_capacity(66 + path.len());
+            buf.extend_from_slice(&head);
+            buf.push(17);
+            buf.extend_from_slice(path.as_ref());
+            Nibbles::from_hex(buf)
+        }
         None => path,
     }
 }
@@ -2280,5 +2324,27 @@ mod seeded_map_tests {
         assert_seeded(overlay.storage_trie.hasher());
         assert_seeded(overlay.account_flat.hasher());
         assert_seeded(overlay.storage_flat.hasher());
+    }
+
+    #[test]
+    fn stack_leaf_keys_match_apply_prefix() {
+        let addr_hash = H256::from_slice(&[0xAB; 32]);
+        let slot_hash = [0xCD; 32];
+        assert_eq!(
+            account_leaf_key(&addr_hash).as_slice(),
+            Nibbles::from_bytes(addr_hash.as_bytes()).as_ref()
+        );
+        let expected_storage =
+            apply_prefix(Some(addr_hash), Nibbles::from_bytes(&slot_hash)).into_vec();
+        assert_eq!(
+            prefixed_storage_leaf_key(&addr_hash, &slot_hash).as_slice(),
+            expected_storage.as_slice()
+        );
+        // Verify apply_prefix single-alloc matches manual concat
+        let manual = Nibbles::from_bytes(addr_hash.as_bytes())
+            .append_new(17)
+            .concat(&Nibbles::from_bytes(&slot_hash))
+            .into_vec();
+        assert_eq!(expected_storage, manual);
     }
 }
