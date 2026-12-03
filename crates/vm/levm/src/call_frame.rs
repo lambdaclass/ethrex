@@ -33,10 +33,16 @@ const U64_PER_U256: usize = U256::MAX.0.len();
 /// reducing the number of checks performed on the stack.
 pub struct Stack {
     pub values: Box<[U256; STACK_LIMIT]>,
-    pub offset: usize,
+    pub(crate) offset: usize,
 }
 
 impl Stack {
+    /// Returns the current index of the top of the stack inside `values` (`STACK_LIMIT - self.len()`).
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
     #[inline]
     pub fn pop<const N: usize>(&mut self) -> Result<&[U256; N], ExceptionalHalt> {
         // Compile-time check for stack underflow.
@@ -351,8 +357,8 @@ impl Hash for Stack {
 /// Call frames relationships can be thought of as a parent-child relation.
 pub struct CallFrame {
     // --- Hot per-opcode fields packed together for cache-line locality ---
-    /// Program Counter
-    pub pc: usize,
+    /// Program Counter (kept `pub(crate)` so external callers cannot set out-of-bounds PCs).
+    pub(crate) pc: usize,
     /// Keeps track of the remaining gas in the current context.
     ///
     /// This is a i64 for performance reasons, to allow faster gas cost substraction and checks.

@@ -129,6 +129,11 @@ async fn apply_fork_choice_with_hook(
         return Err(InvalidForkChoice::Syncing);
     };
 
+    // Serialize the full canonical-chain read, ancestry/finalized/safe validation,
+    // mempool-maintenance invalidation, and DB commit under `Store::lock_fcu` so a
+    // concurrent FCU cannot reorg canonical state between validation and commit.
+    let fcu_guard = store.lock_fcu().await;
+
     let latest = store.get_latest_block_number()?;
     // Check the committed `CANONICAL_BLOCK_HASHES` mapping rather than `get_block_header(latest)`
     // (which can read an optimistic `latest_block_header` cache entry published before a concurrent
@@ -269,7 +274,8 @@ async fn apply_fork_choice_with_hook(
         before_commit.map(Blockchain::invalidate_fcu_pool_maintenance_returning_pending);
 
     if let Err(err) = store
-        .forkchoice_update(
+        .forkchoice_update_locked(
+            &fcu_guard,
             new_canonical_blocks,
             head.number,
             head_hash,
@@ -512,6 +518,10 @@ async fn reorg_apply_deep(
         .get_block_header_by_hash(head_hash)?
         .ok_or(InvalidForkChoice::Syncing)?;
 
+    // Hold `Store::lock_fcu` across canonical-chain inspection, overlay install,
+    // replay, and commit so no concurrent FCU can mutate canonical hashes underneath.
+    let fcu_guard = store.lock_fcu().await;
+
     // `find_link_with_canonical_chain` returns an empty branch in two distinct
     // cases that must NOT be conflated for replay purposes:
     //
@@ -662,7 +672,8 @@ async fn reorg_apply_deep(
     let (saved_gen, saved_pending) = blockchain.invalidate_fcu_pool_maintenance_returning_pending();
 
     if let Err(err) = store
-        .forkchoice_update(
+        .forkchoice_update_locked(
+            &fcu_guard,
             new_canonical_blocks,
             head.number,
             head_hash,

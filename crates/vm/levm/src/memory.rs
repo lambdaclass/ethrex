@@ -65,7 +65,7 @@ impl CallData {
     /// Passes the input to `f` as a slice. For a range of caller memory the buffer stays
     /// borrowed while `f` runs, so `f` must not write memory.
     #[inline]
-    pub fn with_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, VMError> {
+    pub(crate) fn with_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, VMError> {
         match self {
             Self::Owned(bytes) => Ok(f(bytes)),
             Self::CallerMemory(range) => {
@@ -115,7 +115,7 @@ impl CallData {
 #[derive(Debug, Clone)]
 pub struct Memory {
     pub(crate) buffer: Rc<RefCell<Vec<u8>>>,
-    pub len: usize,
+    pub(crate) len: usize,
     current_base: usize,
 }
 
@@ -369,7 +369,7 @@ impl Memory {
     /// instead. Semantics match `load_range` exactly, including zero-padding reads
     /// past the current length (handled by `resize`).
     #[inline]
-    pub fn with_range<R>(
+    pub(crate) fn with_range<R>(
         &mut self,
         offset: usize,
         size: usize,

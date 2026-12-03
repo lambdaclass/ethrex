@@ -24,8 +24,19 @@ pub fn u256_from_big_endian(slice: &[u8]) -> U256 {
 /// Converts a constant big endian slice to a u256, faster than `u256::from_big_endian` and `u256_from_big_endian`.
 ///
 /// Note: N should not exceed 32.
+#[inline(always)]
 pub fn u256_from_big_endian_const<const N: usize>(slice: [u8; N]) -> U256 {
     const { assert!(N <= 32, "N must be less or equal to 32") };
+
+    if N == 32 {
+        let mut ret = [0u64; 4];
+        let mut u64_bytes = [0u8; 8];
+        for i in 0..4 {
+            u64_bytes.copy_from_slice(&slice[8 * i..(8 * i + 8)]);
+            ret[3 - i] = u64::from_be_bytes(u64_bytes);
+        }
+        return U256(ret);
+    }
 
     let mut padded = [0u8; 32];
     padded[32 - N..32].copy_from_slice(&slice);

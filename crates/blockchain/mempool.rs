@@ -1388,7 +1388,7 @@ impl Mempool {
         for (_, tx) in tx_pool.iter() {
             txs_by_sender
                 .entry(tx.sender())
-                .or_insert_with(|| Vec::with_capacity(128))
+                .or_insert_with(|| Vec::with_capacity(1))
                 .push(tx.clone())
         }
 
@@ -1410,7 +1410,7 @@ impl Mempool {
             if filter(tx) {
                 txs_by_sender
                     .entry(tx.sender())
-                    .or_insert_with(|| Vec::with_capacity(128))
+                    .or_insert_with(|| Vec::with_capacity(1))
                     .push(tx.clone())
             }
         }

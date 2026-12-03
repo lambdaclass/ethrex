@@ -79,13 +79,13 @@ const GLOBAL_SETS: usize = 4096;
 /// Associativity of each global cache set (`4096 * 8 = 32,768` deployed contracts).
 const GLOBAL_WAYS: usize = 8;
 /// Number of direct-mapped slots in each thread's lock-free L1 cache (power of two).
-const TL_SLOTS: usize = 128;
+const TL_SLOTS: usize = 256;
 /// Hard byte budget across all live quickened tables process-wide (256 MiB), tracked until
 /// the final `Drop` of each `BasicBlockTable` across global cache, TLS caches, and live frames.
 const MAX_GLOBAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
-/// Per-thread byte cap for `TL_BB_CACHE` (1 MiB) so even long-idle threads cannot pin a
-/// large fraction of `MAX_GLOBAL_CACHE_BYTES`.
-const MAX_TL_CACHE_BYTES: usize = 1024 * 1024;
+/// Per-thread byte cap for `TL_BB_CACHE` (8 MiB, ~90 large contracts per thread) with
+/// incremental rotating-victim eviction instead of full-cache wipes.
+const MAX_TL_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum rotating cross-set eviction probes per miss when the global byte budget is full.
 const CROSS_SET_EVICT_PROBES: usize = 16;
 /// Maximum bytecode length eligible for shared quickening cache (64 KiB; covers both 24 KiB
@@ -347,6 +347,7 @@ struct TlCache {
     last_hash: H256,
     last_entry: LocalEntry,
     total_bytes: usize,
+    evict_cursor: usize,
     slots: [TlSlot; TL_SLOTS],
 }
 
@@ -356,6 +357,7 @@ impl TlCache {
         last_hash: H256::zero(),
         last_entry: None,
         total_bytes: 0,
+        evict_cursor: 0,
         slots: [const { TlSlot::EMPTY }; TL_SLOTS],
     };
 
@@ -367,6 +369,7 @@ impl TlCache {
             slot.bytes = 0;
         }
         self.total_bytes = 0;
+        self.evict_cursor = 0;
         self.last_hash = H256::zero();
         self.last_entry = None;
         self.epoch = new_epoch;
@@ -384,20 +387,37 @@ impl TlCache {
     fn insert(&mut self, tl_idx: usize, hash: H256, local: LocalEntry) {
         self.sync_epoch();
         let new_bytes = local.as_ref().map_or(0, |h| h.as_table().byte_size());
+        if new_bytes > MAX_TL_CACHE_BYTES {
+            return;
+        }
         #[expect(clippy::indexing_slicing, reason = "tl_idx masked to 0..TL_SLOTS")]
         let old_bytes = self.slots[tl_idx].bytes;
-        let next_total = self
-            .total_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        if next_total > MAX_TL_CACHE_BYTES {
+        self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        // Evict individual rotating victim slots instead of wiping all hot contracts on overflow.
+        let mut probed = 0usize;
+        while self.total_bytes.saturating_add(new_bytes) > MAX_TL_CACHE_BYTES && probed < TL_SLOTS {
+            let victim = self.evict_cursor & (TL_SLOTS - 1);
+            self.evict_cursor = self.evict_cursor.wrapping_add(1);
+            probed = probed.saturating_add(1);
+            if victim == tl_idx {
+                continue;
+            }
+            #[expect(clippy::indexing_slicing, reason = "victim masked to 0..TL_SLOTS")]
+            let vslot = &mut self.slots[victim];
+            if vslot.bytes > 0 {
+                self.total_bytes = self.total_bytes.saturating_sub(vslot.bytes);
+                if self.last_hash == vslot.hash {
+                    self.last_hash = H256::zero();
+                    self.last_entry = None;
+                }
+                vslot.hash = H256::zero();
+                vslot.entry = None;
+                vslot.bytes = 0;
+            }
+        }
+        if self.total_bytes.saturating_add(new_bytes) > MAX_TL_CACHE_BYTES {
             let epoch = self.epoch;
             self.clear_all(epoch);
-            if new_bytes > MAX_TL_CACHE_BYTES {
-                return;
-            }
-        } else {
-            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(new_bytes);
         self.last_hash = hash;

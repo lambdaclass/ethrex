@@ -358,7 +358,7 @@ fn test_stack_dupn_basic() {
     // Manually duplicate by calculating the offset
     // relative_offset for depth 17 would be encoded as 0x80 ((0x80 + 145) % 256 = 17)
     // absolute_offset = stack.offset + 17
-    let absolute_offset = stack.offset + 17;
+    let absolute_offset = stack.offset() + 17;
     let value_to_dup = stack.values[absolute_offset];
     stack.push(value_to_dup).unwrap();
 
@@ -380,7 +380,7 @@ fn test_stack_dupn_depth_50() {
     let expected_value = U256::from(5);
 
     // Duplicate at depth 50
-    let absolute_offset = stack.offset + 50;
+    let absolute_offset = stack.offset() + 50;
     let value_to_dup = stack.values[absolute_offset];
     stack.push(value_to_dup).unwrap();
 
@@ -401,7 +401,7 @@ fn test_stack_dupn_max_depth() {
     let expected_value = U256::from(5);
 
     // Duplicate at depth 235
-    let absolute_offset = stack.offset + 235;
+    let absolute_offset = stack.offset() + 235;
     let value_to_dup = stack.values[absolute_offset];
     stack.push(value_to_dup).unwrap();
 
@@ -423,8 +423,8 @@ fn test_stack_swapn_basic() {
     let deep_value = U256::from(2);
 
     // SWAPN with relative_offset 17 swaps top with element at depth 18 (17 + 1)
-    let top_offset = stack.offset;
-    let swap_offset = stack.offset + 18;
+    let top_offset = stack.offset();
+    let swap_offset = stack.offset() + 18;
 
     // Perform the swap
     stack.values.swap(top_offset, swap_offset);
@@ -454,8 +454,8 @@ fn test_stack_swapn_depth_100() {
     let deep_value = U256::from(5); // 105 - 100 = 5
 
     // Swap top with element at depth 100
-    let top_offset = stack.offset;
-    let swap_offset = stack.offset + 100;
+    let top_offset = stack.offset();
+    let swap_offset = stack.offset() + 100;
 
     stack.values.swap(top_offset, swap_offset);
 
@@ -470,8 +470,8 @@ fn test_stack_exchange_basic() {
 
     // Stack is [1, 2, 3, 4, 5] with 5 on top
     // Swap elements at depth 1 (value 4) and depth 2 (value 3)
-    let offset1 = stack.offset + 1;
-    let offset2 = stack.offset + 2;
+    let offset1 = stack.offset() + 1;
+    let offset2 = stack.offset() + 2;
 
     stack.values.swap(offset1, offset2);
 
@@ -494,8 +494,8 @@ fn test_stack_exchange_far_apart() {
     }
 
     // Swap elements at depth 1 (value 29) and depth 29 (value 1)
-    let offset1 = stack.offset + 1;
-    let offset29 = stack.offset + 29;
+    let offset1 = stack.offset() + 1;
+    let offset29 = stack.offset() + 29;
 
     stack.values.swap(offset1, offset29);
 
@@ -516,8 +516,8 @@ fn test_stack_exchange_middle_elements() {
     }
 
     // Elements at depth 5 (value 10) and depth 10 (value 5)
-    let offset5 = stack.offset + 5;
-    let offset10 = stack.offset + 10;
+    let offset5 = stack.offset() + 5;
+    let offset10 = stack.offset() + 10;
 
     let val5 = stack.values[offset5];
     let val10 = stack.values[offset10];
@@ -541,7 +541,7 @@ fn test_dupn_underflow() {
     // absolute_offset = stack.offset + 17
     // if absolute_offset >= STACK_LIMIT then error
 
-    let absolute_offset = stack.offset + 17;
+    let absolute_offset = stack.offset() + 17;
     // This would be caught by the bounds check in the opcode
     // With 3 elements (offset = 1021), trying to access depth 17 gives 1021 + 17 = 1038
     // which exceeds STACK_LIMIT, indicating underflow
