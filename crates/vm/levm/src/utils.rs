@@ -78,10 +78,14 @@ pub fn restore_cache_state(
 ) -> Result<(), VMError> {
     for (address, account) in callframe_backup.original_accounts_info {
         if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
+            let needs_dirty = current_account.is_unmodified() && !account.is_unmodified();
             current_account.info = account.info;
             current_account.status = account.status;
             current_account.has_storage = account.has_storage;
             current_account.exists = account.exists;
+            if needs_dirty {
+                db.dirty_accounts.push(address);
+            }
         }
     }
 

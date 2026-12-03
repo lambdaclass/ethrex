@@ -71,7 +71,7 @@ fn account(
 fn flush(initial: LevmAccount, current: LevmAccount) -> Result<Vec<AccountUpdate>, String> {
     let mut db = GeneralizedDatabase::new(Arc::new(TestDatabase::new()));
     db.initial_accounts_state.insert(target(), initial);
-    db.current_accounts_state.insert(target(), current);
+    db.insert_current_account(target(), current);
     db.get_state_transitions_tx().map_err(|e| e.to_string())
 }
 

@@ -327,7 +327,7 @@ fn wrapping_pow(base: U256, exponent: U256) -> U256 {
     clippy::indexing_slicing,
     reason = "byte_index < 31, so the sign bit is below 255 and its word below 4"
 )]
-fn sign_extend(byte_index: U256, value: U256) -> U256 {
+pub(crate) fn sign_extend(byte_index: U256, value: U256) -> U256 {
     let byte_index = match usize::try_from(byte_index) {
         Ok(i) if i < 31 => i,
         _ => return value,

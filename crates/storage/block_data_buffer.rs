@@ -19,18 +19,64 @@ pub struct BufferedBlock {
     pub receipts: Vec<Receipt>,
 }
 
+/// Compact storage for transaction locations in [`BlockDataBuffer`].
+///
+/// The overwhelming majority of transactions appear in only one buffered block; storing a
+/// single location inline avoids allocating a heap `Vec` per transaction on every block.
+#[derive(Debug, Clone)]
+enum TxLocations {
+    One((BlockNumber, BlockHash, u64)),
+    Many(Vec<(BlockNumber, BlockHash, u64)>),
+}
+
+impl TxLocations {
+    fn push(&mut self, loc: (BlockNumber, BlockHash, u64)) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Many(vec![first, loc]);
+            }
+            Self::Many(vec) => vec.push(loc),
+        }
+    }
+
+    fn to_vec(&self) -> Vec<(BlockNumber, BlockHash, u64)> {
+        match self {
+            Self::One(loc) => vec![*loc],
+            Self::Many(vec) => vec.clone(),
+        }
+    }
+
+    /// Removes entries matching `block_hash`. Returns `true` if no locations remain.
+    fn retain_not_block(&mut self, block_hash: &BlockHash) -> bool {
+        match self {
+            Self::One((_, bh, _)) => bh == block_hash,
+            Self::Many(vec) => {
+                vec.retain(|(_, bh, _)| bh != block_hash);
+                match vec.len() {
+                    0 => true,
+                    1 => {
+                        *self = Self::One(vec[0]);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
 /// In-memory overlay for not-yet-flushed block data. Consulted before disk by
 /// every read of headers/bodies/numbers/receipts/codes/tx-locations.
 ///
-/// Held behind `Arc<RwLock<Arc<BlockDataBuffer>>>` in `Store`. Readers clone
-/// the inner `Arc` under a brief read lock and then work lock-free; the single
-/// writer mutates a clone and RCU-swaps the `Arc` in. Both critical sections
-/// are O(1) pointer operations.
+/// Held behind `Arc<RwLock<BlockDataBuffer>>` in `Store`. Readers take a brief
+/// shared read lock for O(1) lookups; staging and eviction mutate in place under
+/// a brief write lock without cloning the buffer.
 #[derive(Debug, Clone)]
 pub struct BlockDataBuffer {
     by_hash: FxHashMap<BlockHash, Arc<BufferedBlock>>,
     by_number: FxHashMap<BlockNumber, Vec<BlockHash>>,
-    tx_index: FxHashMap<H256, Vec<(BlockNumber, BlockHash, u64)>>,
+    tx_index: FxHashMap<H256, TxLocations>,
     /// Content-addressed code introduced by buffered blocks, with the block
     /// number that introduced it (for eviction). Seeded: a deployer can grind its code hash
     /// into a chosen bucket (see `ethrex_common::seeded_hash`).
@@ -62,20 +108,38 @@ impl BlockDataBuffer {
     /// Takes ownership of `block` and moves its header/body into the buffer (the
     /// caller hands ownership over the flush channel and drops it right after, so
     /// cloning would be pure waste).
-    pub fn insert(&mut self, block: Block, receipts: Vec<Receipt>, codes: Vec<(H256, Code)>) {
+    ///
+    /// Returns `Some((block_hash, newly_inserted_code_hashes))` if the block was inserted,
+    /// or `None` if it was already buffered (duplicate guard). The returned metadata lets
+    /// callers roll back only newly staged entries if downstream persistence enqueue fails.
+    pub fn insert(
+        &mut self,
+        block: Block,
+        receipts: Vec<Receipt>,
+        codes: Vec<(H256, Code)>,
+    ) -> Option<(BlockHash, Vec<H256>)> {
         let hash = block.hash();
         let number = block.header.number;
         if self.by_hash.contains_key(&hash) {
-            return; // duplicate guard
+            return None; // duplicate guard
         }
         for (index, tx) in block.body.transactions.iter().enumerate() {
-            self.tx_index
-                .entry(tx.hash(&NativeCrypto))
-                .or_default()
-                .push((number, hash, index as u64));
+            let loc = (number, hash, index as u64);
+            match self.tx_index.entry(tx.hash(&NativeCrypto)) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(TxLocations::One(loc));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.get_mut().push(loc);
+                }
+            }
         }
+        let mut inserted_codes = Vec::new();
         for (code_hash, code) in codes {
-            self.codes.entry(code_hash).or_insert((code, number));
+            if let std::collections::hash_map::Entry::Vacant(e) = self.codes.entry(code_hash) {
+                e.insert((code, number));
+                inserted_codes.push(code_hash);
+            }
         }
         self.by_number.entry(number).or_default().push(hash);
         let Block { header, body } = block;
@@ -89,10 +153,44 @@ impl BlockDataBuffer {
             }),
         );
         self.unflushed.push_back(hash);
+        Some((hash, inserted_codes))
+    }
+
+    /// Removes blocks and codes that were just staged by [`Self::insert`] when submitting
+    /// the batch to the persist worker failed, without advancing `flushed_upto`.
+    pub fn rollback_staged(&mut self, staged: &[(BlockHash, Vec<H256>)]) {
+        for (h, code_hashes) in staged {
+            if let Some(b) = self.by_hash.remove(h) {
+                if let Some(v) = self.by_number.get_mut(&b.number) {
+                    v.retain(|x| x != h);
+                    if v.is_empty() {
+                        self.by_number.remove(&b.number);
+                    }
+                }
+                for tx in b.body.transactions.iter() {
+                    let tx_hash = tx.hash(&NativeCrypto);
+                    let empty = self
+                        .tx_index
+                        .get_mut(&tx_hash)
+                        .is_some_and(|locs| locs.retain_not_block(h));
+                    if empty {
+                        self.tx_index.remove(&tx_hash);
+                    }
+                }
+            }
+            for code_hash in code_hashes {
+                self.codes.remove(code_hash);
+            }
+        }
+        self.unflushed.retain(|h| self.by_hash.contains_key(h));
     }
 
     pub fn get_header(&self, hash: &BlockHash) -> Option<BlockHeader> {
         self.by_hash.get(hash).map(|b| b.header.clone())
+    }
+
+    pub fn get_buffered_block(&self, hash: &BlockHash) -> Option<Arc<BufferedBlock>> {
+        self.by_hash.get(hash).cloned()
     }
 
     pub fn get_body(&self, hash: &BlockHash) -> Option<BlockBody> {
@@ -126,7 +224,10 @@ impl BlockDataBuffer {
     }
 
     pub fn get_tx_locations(&self, tx_hash: &H256) -> Vec<(BlockNumber, BlockHash, u64)> {
-        self.tx_index.get(tx_hash).cloned().unwrap_or_default()
+        self.tx_index
+            .get(tx_hash)
+            .map(TxLocations::to_vec)
+            .unwrap_or_default()
     }
 
     pub fn flushed_upto(&self) -> BlockNumber {
@@ -159,17 +260,20 @@ impl BlockDataBuffer {
             .collect()
     }
 
-    /// Drop all buffered data for blocks with number <= `new_flushed_upto` and
-    /// advance the durable marker. Called only after the disk write committed.
-    pub fn evict_flushed(&mut self, new_flushed_upto: BlockNumber) {
+    /// Drop buffered data for the exact blocks and content-addressed codes that were
+    /// committed to disk, and advance the durable marker.
+    ///
+    /// Evicting by exact hash rather than `number <= new_flushed_upto` keeps concurrent
+    /// staging safe even when a reorg sibling at the same block number is inserted while a
+    /// flush is committing.
+    pub fn evict_flushed_blocks(
+        &mut self,
+        flushed_hashes: &[BlockHash],
+        flushed_code_hashes: &[H256],
+        new_flushed_upto: BlockNumber,
+    ) {
         self.set_flushed_upto(new_flushed_upto);
-        let drop_hashes: Vec<BlockHash> = self
-            .by_hash
-            .iter()
-            .filter(|(_, b)| b.number <= new_flushed_upto)
-            .map(|(h, _)| *h)
-            .collect();
-        for h in &drop_hashes {
+        for h in flushed_hashes {
             if let Some(b) = self.by_hash.remove(h) {
                 if let Some(v) = self.by_number.get_mut(&b.number) {
                     v.retain(|x| x != h);
@@ -178,16 +282,122 @@ impl BlockDataBuffer {
                     }
                 }
                 for tx in b.body.transactions.iter() {
-                    if let Some(v) = self.tx_index.get_mut(&tx.hash(&NativeCrypto)) {
-                        v.retain(|(_, bh, _)| bh != h);
-                        if v.is_empty() {
-                            self.tx_index.remove(&tx.hash(&NativeCrypto));
-                        }
+                    let tx_hash = tx.hash(&NativeCrypto);
+                    let empty = self
+                        .tx_index
+                        .get_mut(&tx_hash)
+                        .is_some_and(|locs| locs.retain_not_block(h));
+                    if empty {
+                        self.tx_index.remove(&tx_hash);
                     }
                 }
             }
         }
         self.unflushed.retain(|h| self.by_hash.contains_key(h));
-        self.codes.retain(|_, (_, n)| *n > new_flushed_upto);
+        for code_hash in flushed_code_hashes {
+            self.codes.remove(code_hash);
+        }
+    }
+
+    /// Drop all buffered data for blocks with number <= `new_flushed_upto` and
+    /// advance the durable marker. Called only after the disk write committed.
+    pub fn evict_flushed(&mut self, new_flushed_upto: BlockNumber) {
+        let drop_hashes: Vec<BlockHash> = self
+            .by_hash
+            .iter()
+            .filter(|(_, b)| b.number <= new_flushed_upto)
+            .map(|(h, _)| *h)
+            .collect();
+        let drop_codes: Vec<H256> = self
+            .codes
+            .iter()
+            .filter(|(_, (_, n))| *n <= new_flushed_upto)
+            .map(|(h, _)| *h)
+            .collect();
+        self.evict_flushed_blocks(&drop_hashes, &drop_codes, new_flushed_upto);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::types::{Block, BlockBody, BlockHeader, LegacyTransaction, Transaction};
+
+    fn dummy_block(number: BlockNumber, nonce: u64, txs: Vec<Transaction>) -> Block {
+        let header = BlockHeader {
+            number,
+            nonce,
+            ..Default::default()
+        };
+        let body = BlockBody {
+            transactions: txs,
+            ..Default::default()
+        };
+        Block::new(header, body)
+    }
+
+    #[test]
+    fn evict_flushed_blocks_preserves_same_height_reorg_sibling() {
+        let tx = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 7,
+            ..Default::default()
+        });
+        let tx_hash = tx.hash(&NativeCrypto);
+        let block_a = dummy_block(10, 1, vec![tx.clone()]);
+        let block_b = dummy_block(10, 2, vec![tx]);
+        let hash_a = block_a.hash();
+        let hash_b = block_b.hash();
+        let code_a = H256::from_low_u64_be(0xAA);
+        let code_b = H256::from_low_u64_be(0xBB);
+
+        let mut buf = BlockDataBuffer::new();
+        buf.insert(block_a, vec![], vec![(code_a, Code::default())]);
+        buf.insert(block_b, vec![], vec![(code_b, Code::default())]);
+
+        assert_eq!(buf.get_tx_locations(&tx_hash).len(), 2);
+
+        // Evict only block_a + code_a (simulating concurrent staging of reorg sibling block_b).
+        buf.evict_flushed_blocks(&[hash_a], &[code_a], 10);
+
+        assert!(buf.get_header(&hash_a).is_none());
+        assert!(buf.get_header(&hash_b).is_some());
+        assert!(buf.get_code(&code_a).is_none());
+        assert!(buf.get_code(&code_b).is_some());
+        assert_eq!(buf.get_tx_locations(&tx_hash), vec![(10, hash_b, 0)]);
+    }
+
+    #[test]
+    fn rollback_staged_removes_only_newly_inserted_entries() {
+        let tx = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 9,
+            ..Default::default()
+        });
+        let tx_hash = tx.hash(&NativeCrypto);
+        let existing_block = dummy_block(5, 1, vec![tx.clone()]);
+        let failed_block = dummy_block(6, 2, vec![tx]);
+        let existing_hash = existing_block.hash();
+        let failed_hash = failed_block.hash();
+        let shared_code = H256::from_low_u64_be(0xCC);
+        let new_code = H256::from_low_u64_be(0xDD);
+
+        let mut buf = BlockDataBuffer::new();
+        buf.insert(existing_block, vec![], vec![(shared_code, Code::default())]);
+        let staged = buf
+            .insert(
+                failed_block,
+                vec![],
+                vec![(shared_code, Code::default()), (new_code, Code::default())],
+            )
+            .expect("inserted");
+
+        buf.rollback_staged(&[staged]);
+
+        assert!(buf.get_header(&failed_hash).is_none());
+        assert!(buf.get_code(&new_code).is_none());
+        // Pre-existing block, shared code, and tx location remain intact.
+        assert!(buf.get_header(&existing_hash).is_some());
+        assert!(buf.get_code(&shared_code).is_some());
+        assert_eq!(buf.get_tx_locations(&tx_hash), vec![(5, existing_hash, 0)]);
+        assert_eq!(buf.flushed_upto(), 0);
     }
 }

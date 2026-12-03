@@ -394,8 +394,8 @@ async fn handle_forkchoice(
     .await
     {
         Ok(head) => {
-            // Immediately invalidate any in-flight mempool sweep from an older canonical head
-            // before fetching the block body or modifying the pool (also covers missing bodies).
+            // Capture the post-transition generation (invalidating again in case a concurrent
+            // FCU raced) before scheduling background mempool housekeeping for this head.
             let fcu_generation = context.blockchain.invalidate_fcu_pool_maintenance();
             // Fork Choice was succesful, the node is up to date with the current chain
             context.blockchain.set_synced();
