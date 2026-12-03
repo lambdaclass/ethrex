@@ -11,13 +11,24 @@ repository.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-axum = { features = ["ws"], workspace = true }
+axum = { features = ["ws", "http2"], workspace = true }
 tower-http.workspace = true
+tower = { version = "0.5", features = ["util"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = [
+    "server",
+    "server-auto",
+    "service",
+    "tokio",
+    "http1",
+    "http2",
+] }
 serde.workspace = true
 serde_json = { version = "1.0.117", features = ["raw_value"] }
 tokio = { workspace = true, features = ["full"] }
 bytes.workspace = true
 futures.workspace = true
+arc-swap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ethrex-common.workspace = true
@@ -59,6 +70,8 @@ hex-literal = "0.4.1"
 
 [dev-dependencies]
 hex-literal = "0.4.1"
+tempfile.workspace = true
+tokio-tungstenite = "0.29"
 
 [lib]
 path = "./lib.rs"

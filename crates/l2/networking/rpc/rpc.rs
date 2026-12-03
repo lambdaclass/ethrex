@@ -322,8 +322,9 @@ async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(ctx): State<RpcApiContext>,
 ) -> axum::response::Response {
-    ws.on_upgrade(|mut socket| async move {
-        ethrex_rpc::handle_websocket(&mut socket, &ctx.l1_ctx, |req| {
+    ws.on_upgrade(|socket| async move {
+        let l1_ctx = ctx.l1_ctx.clone();
+        ethrex_rpc::serve_websocket(socket, l1_ctx, move |req| {
             let c = ctx.clone();
             async move { map_http_requests(&req, c).await }
         })

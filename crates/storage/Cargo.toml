@@ -29,6 +29,7 @@ fastbloom = "0.14"
 rayon.workspace = true
 lru.workspace = true
 indexmap.workspace = true
+arc-swap.workspace = true
 
 [features]
 default = []

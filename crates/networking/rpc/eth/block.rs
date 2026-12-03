@@ -3,7 +3,8 @@ use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
 use crate::{
-    rpc::{RpcApiContext, RpcHandler},
+    response::HexQuantity,
+    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block::{RpcBlock, RpcHeader},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag},
@@ -77,23 +78,30 @@ impl RpcHandler for GetBlockByNumberRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let block = self.handle_typed(context).await?;
+        serde_json::to_value(&block).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for GetBlockByNumberRequest {
+    type Output = Option<RpcBlock>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcBlock>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested block with number: {}", self.block);
         let block_number = match self.block.resolve_block_number(storage).await? {
             Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         let header = storage.get_block_header(block_number)?;
         let body = get_block_body(storage, block_number).await?;
         let (header, body) = match (header, body) {
             (Some(header), Some(body)) => (header, body),
             // Block not found
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         let hash = header.hash();
-        let block = RpcBlock::build(header, body, hash, self.hydrated)?;
-
-        serde_json::to_value(&block).map_err(|error| RpcErr::Internal(error.to_string()))
+        RpcBlock::build(header, body, hash, self.hydrated).map(Some)
     }
 }
 
@@ -111,10 +119,19 @@ impl RpcHandler for GetBlockByHashRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let block = self.handle_typed(context).await?;
+        serde_json::to_value(&block).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for GetBlockByHashRequest {
+    type Output = Option<RpcBlock>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcBlock>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested block with hash: {:#x}", self.block);
         let Some(header) = storage.get_block_header_by_hash(self.block)? else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
         let body = match storage.get_block_body_by_hash(self.block).await? {
             Some(body) => Some(body),
@@ -125,10 +142,9 @@ impl RpcHandler for GetBlockByHashRequest {
             }
         };
         let Some(body) = body else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
-        let block = RpcBlock::build(header, body, self.block, self.hydrated)?;
-        serde_json::to_value(&block).map_err(|error| RpcErr::Internal(error.to_string()))
+        RpcBlock::build(header, body, self.block, self.hydrated).map(Some)
     }
 }
 
@@ -274,22 +290,34 @@ impl RpcHandler for GetBlockReceiptsRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let receipts = self.handle_typed(context).await?;
+        serde_json::to_value(&receipts).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for GetBlockReceiptsRequest {
+    type Output = Option<Vec<RpcReceipt>>;
+
+    async fn handle_typed(
+        &self,
+        context: RpcApiContext,
+    ) -> Result<Option<Vec<RpcReceipt>>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested receipts for block with number: {}", self.block);
         let block_number = match self.block.resolve_block_number(storage).await? {
             Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         let header = storage.get_block_header(block_number)?;
         let body = get_block_body(storage, block_number).await?;
         let (header, body) = match (header, body) {
             (Some(header), Some(body)) => (header, body),
             // Block not found
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
-        let receipts = get_all_block_rpc_receipts(header, body, storage).await?;
-
-        serde_json::to_value(&receipts).map_err(|error| RpcErr::Internal(error.to_string()))
+        get_all_block_rpc_receipts(header, body, storage)
+            .await
+            .map(Some)
     }
 }
 
@@ -402,9 +430,17 @@ impl RpcHandler for BlockNumberRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let number = self.handle_typed(context).await?;
+        Ok(Value::String(format!("{:#x}", number.0)))
+    }
+}
+
+impl TypedRpcHandler for BlockNumberRequest {
+    type Output = HexQuantity;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<HexQuantity, RpcErr> {
         debug!("Requested latest block number");
-        serde_json::to_value(format!("{:#x}", context.storage.get_latest_block_number()?))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(HexQuantity(context.storage.get_latest_block_number()?))
     }
 }
 

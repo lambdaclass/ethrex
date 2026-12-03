@@ -26,7 +26,7 @@ use serde_json::{Value, value::RawValue};
 use ethrex_rlp::encode::RLPEncode;
 
 use crate::{
-    rpc::{RpcApiContext, RpcHandler},
+    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block::{BlockBodyWrapper, FullBlockBody, RpcBlock},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
@@ -175,6 +175,32 @@ impl RpcHandler for EthSimulateRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.simulate(context, |blocks| Ok(serde_json::to_value(blocks)?))
+            .await
+    }
+}
+
+impl TypedRpcHandler for EthSimulateRequest {
+    type Output = Box<RawValue>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Box<RawValue>, RpcErr> {
+        // Serialized on the blocking pool along with the simulation, as `handle` does.
+        self.simulate(context, |blocks| {
+            serde_json::value::to_raw_value(&blocks)
+                .map_err(|error| RpcErr::Internal(error.to_string()))
+        })
+        .await
+    }
+}
+
+impl EthSimulateRequest {
+    /// Runs the simulation and hands the resulting blocks to `finish`, on the blocking
+    /// pool, for it to turn them into the response.
+    async fn simulate<T: Send + 'static>(
+        &self,
+        context: RpcApiContext,
+        finish: fn(Vec<RpcSimulatedBlock>) -> Result<T, RpcErr>,
+    ) -> Result<T, RpcErr> {
         let base_header = match self.block.resolve_block_header(&context.storage).await? {
             Some(header) => header,
             // The result schema is an array, so eth_call's `Null` convention
@@ -230,7 +256,7 @@ impl RpcHandler for EthSimulateRequest {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
                 }
-                Ok(serde_json::to_value(blocks)?)
+                finish(blocks)
             },
         )
         .await

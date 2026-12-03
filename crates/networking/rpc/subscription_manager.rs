@@ -14,17 +14,22 @@
 //! removed during the next fan-out of its subscription type (for `syncing`,
 //! before the feed's next recompute) rather than silently accumulating unread
 //! messages.
+//!
+//! Each notification's result is serialized once and spliced into every
+//! subscriber's envelope. `logs` subscriptions are served by a task of their
+//! own: finding a head's logs reads its receipts and body from the store, and
+//! that must not hold up `newHeads` or `newPendingTransactions`.
 
 pub use crate::eth::client::{SyncProgress, SyncStatus};
 pub use crate::eth::logs::TopicFilter;
 use crate::{
     eth::{
         client::{SYNCED_HEAD_TOLERANCE, SYNCING_HEAD_TOLERANCE, sync_status},
-        filter::pending_transaction_value,
+        filter::pending_transaction_json,
         logs::{collect_receipt_logs, matches_topics},
     },
     rpc::RpcApiContext,
-    types::receipt::RpcLog,
+    types::{block::RpcHeader, receipt::RpcLog},
     utils::RpcErr,
 };
 use ethrex_common::{
@@ -33,7 +38,6 @@ use ethrex_common::{
 };
 use ethrex_storage::{Store, error::StoreError};
 use rand::RngCore;
-use serde_json::Value;
 use spawned_concurrency::{
     actor,
     error::ActorError,
@@ -42,9 +46,15 @@ use spawned_concurrency::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Write as _,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
-use tokio::sync::{broadcast, mpsc::Sender};
+use tokio::sync::{
+    broadcast,
+    mpsc::{self, Sender},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -92,13 +102,32 @@ impl LogSubscriptionFilter {
     }
 }
 
+/// Where a connection's subscriptions deliver their notifications: `newHeads` to
+/// a channel of its own, so other notifications can neither delay nor crowd them
+/// out, and every other type to a second one. A single `Sender` serves as both.
+pub trait NotificationSinks {
+    /// The channel for `newHeads` notifications.
+    fn new_heads(&self) -> &Sender<String>;
+    /// The channel for every other notification.
+    fn others(&self) -> &Sender<String>;
+}
+
+impl NotificationSinks for Sender<String> {
+    fn new_heads(&self) -> &Sender<String> {
+        self
+    }
+
+    fn others(&self) -> &Sender<String> {
+        self
+    }
+}
+
 /// Actor that manages all active WebSocket subscriptions.
 ///
 /// Each subscription is identified by a hex-encoded string ID and backed by a
 /// bounded `Sender<String>` that delivers serialised notification JSON to the
 /// corresponding WebSocket write-loop.
 pub struct SubscriptionManager {
-    store: Store,
     /// `newHeads` subscribers.
     subscribers: HashMap<String, Sender<String>>,
     /// `syncing` subscribers, each with whether it was last told the node is
@@ -108,9 +137,13 @@ pub struct SubscriptionManager {
     pending_tx_subscribers: HashMap<String, Sender<String>>,
     /// `newPendingTransactions` subscribers that get full transactions.
     full_pending_tx_subscribers: HashMap<String, Sender<String>>,
-    /// `logs` subscribers.
-    log_subscribers: HashMap<String, (Sender<String>, LogSubscriptionFilter)>,
-    last_head: Option<(BlockNumber, H256)>,
+    /// How many `newPendingTransactions` subscribers there are, read by the mempool
+    /// feed so it forwards nothing while there are none.
+    pending_tx_subscriber_count: Arc<AtomicUsize>,
+    /// `logs` subscribers, by ID. The task behind `logs` holds their filters.
+    log_subscribers: HashMap<String, Sender<String>>,
+    /// Commands for the task that serves `logs` subscriptions.
+    logs: mpsc::UnboundedSender<LogsCommand>,
 }
 
 /// Messages understood by the [`SubscriptionManager`].
@@ -175,20 +208,27 @@ pub trait SubscriptionManagerProtocol: Send + Sync {
     /// Returns `true` if the subscription existed and was removed, `false`
     /// otherwise.
     fn unsubscribe(&self, id: String) -> Response<bool>;
+
+    /// The live count of `newPendingTransactions` subscribers.
+    fn pending_transaction_subscribers(&self) -> Response<Arc<AtomicUsize>>;
 }
 
-#[actor(protocol = SubscriptionManagerProtocol)]
+// The pending-transaction subscriber count is shared on purpose: the mempool feed reads
+// it on every transaction to skip the actor entirely while nobody is subscribed.
+#[actor(protocol = SubscriptionManagerProtocol, allow_shared_state)]
 impl SubscriptionManager {
     /// Spawn the actor and return a handle.
     pub fn spawn(store: Store) -> ActorRef<SubscriptionManager> {
+        let (logs, commands) = mpsc::unbounded_channel();
+        tokio::spawn(serve_log_subscriptions(store, commands));
         SubscriptionManager {
-            store,
             subscribers: HashMap::new(),
             syncing_subscribers: HashMap::new(),
             pending_tx_subscribers: HashMap::new(),
             full_pending_tx_subscribers: HashMap::new(),
+            pending_tx_subscriber_count: Arc::default(),
             log_subscribers: HashMap::new(),
-            last_head: None,
+            logs,
         }
         .start()
     }
@@ -200,16 +240,11 @@ impl SubscriptionManager {
         _ctx: &Context<Self>,
     ) {
         let header = msg.header;
-        let block_hash = header.hash();
         if !self.subscribers.is_empty() {
-            self.notify_new_head(&header, block_hash);
+            self.notify_new_head(&header);
         }
-        self.log_subscribers
-            .retain(|_, (sender, _)| !sender.is_closed());
-        // A head whose logs could not be read is retried from the same previous head.
-        if self.log_subscribers.is_empty() || self.notify_logs(self.last_head, &header).await {
-            self.last_head = Some((header.number, block_hash));
-        }
+        self.log_subscribers.retain(|_, sender| !sender.is_closed());
+        let _ = self.logs.send(LogsCommand::NewHead(Box::new(header)));
     }
 
     #[send_handler]
@@ -225,11 +260,12 @@ impl SubscriptionManager {
             if subscribers.is_empty() {
                 continue;
             }
-            match pending_transaction_value(msg.hash, &msg.transaction, full_txs) {
+            match pending_transaction_json(msg.hash, &msg.transaction, full_txs) {
                 Ok(result) => fan_out(subscribers, &result, "newPendingTransactions"),
                 Err(e) => warn!("Failed to serialize transaction for newPendingTransactions: {e}"),
             }
         }
+        self.count_pending_tx_subscribers();
     }
 
     #[send_handler]
@@ -239,13 +275,19 @@ impl SubscriptionManager {
         _ctx: &Context<Self>,
     ) {
         let synced = matches!(msg.status, SyncStatus::Synced);
-        let result = msg.status.to_subscription_value();
+        let result = match serde_json::to_string(&msg.status.to_subscription_value()) {
+            Ok(result) => result,
+            Err(e) => {
+                warn!("Failed to serialize the sync status for syncing subscribers: {e}");
+                return;
+            }
+        };
         let mut dead_ids: Vec<String> = Vec::new();
         for (sub_id, (sender, last_synced)) in self.syncing_subscribers.iter_mut() {
             if *last_synced == Some(synced) {
                 continue;
             }
-            match sender.try_send(build_subscription_notification(sub_id, &result)) {
+            match sender.try_send(subscription_notification(sub_id, &result)) {
                 Ok(()) => *last_synced = Some(synced),
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     dead_ids.push(sub_id.clone());
@@ -319,6 +361,7 @@ impl SubscriptionManager {
             &mut self.pending_tx_subscribers
         };
         subscribers.insert(id.clone(), msg.sender);
+        self.count_pending_tx_subscribers();
         Some(id)
     }
 
@@ -332,8 +375,10 @@ impl SubscriptionManager {
             return None;
         }
         let id = generate_subscription_id();
-        self.log_subscribers
-            .insert(id.clone(), (msg.sender, msg.filter));
+        self.log_subscribers.insert(id.clone(), msg.sender.clone());
+        let _ = self
+            .logs
+            .send(LogsCommand::Subscribe(id.clone(), msg.sender, msg.filter));
         Some(id)
     }
 
@@ -343,17 +388,44 @@ impl SubscriptionManager {
         msg: subscription_manager_protocol::Unsubscribe,
         _ctx: &Context<Self>,
     ) -> bool {
-        self.subscribers.remove(&msg.id).is_some()
+        let removed = self.subscribers.remove(&msg.id).is_some()
             || self.syncing_subscribers.remove(&msg.id).is_some()
             || self.pending_tx_subscribers.remove(&msg.id).is_some()
-            || self.full_pending_tx_subscribers.remove(&msg.id).is_some()
-            || self.log_subscribers.remove(&msg.id).is_some()
+            || self.full_pending_tx_subscribers.remove(&msg.id).is_some();
+        if removed {
+            self.count_pending_tx_subscribers();
+            return true;
+        }
+        if self.log_subscribers.remove(&msg.id).is_some() {
+            let _ = self.logs.send(LogsCommand::Unsubscribe(msg.id));
+            return true;
+        }
+        false
+    }
+
+    #[request_handler]
+    async fn handle_pending_transaction_subscribers(
+        &mut self,
+        _msg: subscription_manager_protocol::PendingTransactionSubscribers,
+        _ctx: &Context<Self>,
+    ) -> Arc<AtomicUsize> {
+        self.pending_tx_subscriber_count.clone()
     }
 }
 
 impl SubscriptionManager {
+    fn count_pending_tx_subscribers(&self) {
+        self.pending_tx_subscriber_count.store(
+            self.pending_tx_subscribers.len() + self.full_pending_tx_subscribers.len(),
+            Ordering::Release,
+        );
+    }
+
     /// Whether one more subscription fits under [`MAX_TOTAL_SUBSCRIPTIONS`].
-    fn below_cap(&self) -> bool {
+    fn below_cap(&mut self) -> bool {
+        // The `logs` task drops closed subscribers on its side; drop them here too so
+        // they do not count against the cap.
+        self.log_subscribers.retain(|_, sender| !sender.is_closed());
         if self.subscribers.len()
             + self.syncing_subscribers.len()
             + self.pending_tx_subscribers.len()
@@ -370,23 +442,65 @@ impl SubscriptionManager {
         true
     }
 
-    fn notify_new_head(&mut self, header: &BlockHeader, block_hash: H256) {
-        // Serialize the header and inject the computed block hash.
-        let mut header_value = match serde_json::to_value(header) {
-            Ok(v) => v,
+    fn notify_new_head(&mut self, header: &BlockHeader) {
+        // The header with its hash, serialized once for every subscriber.
+        let result = match serde_json::to_string(&RpcHeader {
+            hash: header.hash(),
+            header: header.clone(),
+        }) {
+            Ok(result) => result,
             Err(e) => {
                 warn!("Failed to serialize block header for newHeads: {e}");
                 return;
             }
         };
-        if let Value::Object(ref mut map) = header_value {
-            map.insert(
-                "hash".to_string(),
-                Value::String(format!("{block_hash:#x}")),
-            );
-        }
+        fan_out(&mut self.subscribers, &result, "newHeads");
+    }
+}
 
-        fan_out(&mut self.subscribers, &header_value, "newHeads");
+/// A command for the task serving `logs` subscriptions.
+enum LogsCommand {
+    NewHead(Box<BlockHeader>),
+    Subscribe(String, Sender<String>, LogSubscriptionFilter),
+    Unsubscribe(String),
+}
+
+/// Serves `logs` subscriptions until the manager stops: each new head's logs (and those
+/// of the blocks it added or removed since the previous one) go to the subscribers whose
+/// filter they match.
+async fn serve_log_subscriptions(store: Store, mut commands: mpsc::UnboundedReceiver<LogsCommand>) {
+    let mut notifier = LogsNotifier {
+        store,
+        log_subscribers: HashMap::new(),
+        last_head: None,
+    };
+    while let Some(command) = commands.recv().await {
+        match command {
+            LogsCommand::NewHead(header) => notifier.new_head(&header).await,
+            LogsCommand::Subscribe(id, sender, filter) => {
+                notifier.log_subscribers.insert(id, (sender, filter));
+            }
+            LogsCommand::Unsubscribe(id) => {
+                notifier.log_subscribers.remove(&id);
+            }
+        }
+    }
+}
+
+struct LogsNotifier {
+    store: Store,
+    log_subscribers: HashMap<String, (Sender<String>, LogSubscriptionFilter)>,
+    last_head: Option<(BlockNumber, H256)>,
+}
+
+impl LogsNotifier {
+    async fn new_head(&mut self, header: &BlockHeader) {
+        self.log_subscribers
+            .retain(|_, (sender, _)| !sender.is_closed());
+        // A head whose logs could not be read is retried from the same previous head.
+        if self.log_subscribers.is_empty() || self.notify_logs(self.last_head, header).await {
+            self.last_head = Some((header.number, header.hash()));
+        }
     }
 
     /// Returns `false`, having sent nothing, when a block's logs could not be read.
@@ -548,10 +662,7 @@ fn fan_out_logs(
             if !batch.is_empty() {
                 batch.push('\n');
             }
-            let _ = write!(
-                batch,
-                r#"{{"jsonrpc":"2.0","method":"eth_subscription","params":{{"subscription":"{sub_id}","result":{json}}}}}"#
-            );
+            batch.push_str(&subscription_notification(sub_id, json));
         }
         if batch.is_empty() {
             continue;
@@ -573,13 +684,13 @@ fn fan_out_logs(
     }
 }
 
-/// Sends `result` to every subscriber in `subscribers`, dropping the ones whose
-/// connection closed. `kind` names the subscription type in logs.
-fn fan_out(subscribers: &mut HashMap<String, Sender<String>>, result: &Value, kind: &str) {
+/// Sends `result`, already serialized, to every subscriber in `subscribers`, dropping the
+/// ones whose connection closed. `kind` names the subscription type in logs.
+fn fan_out(subscribers: &mut HashMap<String, Sender<String>>, result: &str, kind: &str) {
     let mut dead_ids: Vec<String> = Vec::new();
 
     for (sub_id, sender) in subscribers.iter() {
-        let notification = build_subscription_notification(sub_id, result);
+        let notification = subscription_notification(sub_id, result);
         match sender.try_send(notification) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
@@ -598,16 +709,21 @@ fn fan_out(subscribers: &mut HashMap<String, Sender<String>>, result: &Value, ki
 }
 
 /// Forwards every transaction the mempool announces to `manager`'s
-/// `newPendingTransactions` subscribers, until `cancel_token` is cancelled.
+/// `newPendingTransactions` subscribers, until `cancel_token` is cancelled. While
+/// there are none, transactions are dropped here rather than sent to the manager.
 pub fn spawn_pending_transactions_feed(
     mut new_transactions: broadcast::Receiver<(H256, MempoolTransaction)>,
     manager: ActorRef<SubscriptionManager>,
     cancel_token: CancellationToken,
 ) {
     tokio::spawn(async move {
+        let Ok(subscribers) = manager.pending_transaction_subscribers().await else {
+            return;
+        };
         loop {
             tokio::select! {
                 received = new_transactions.recv() => match received {
+                    Ok(_) if subscribers.load(Ordering::Acquire) == 0 => {}
                     Ok((hash, transaction)) => {
                         if manager.new_pending_transaction(hash, transaction).is_err() {
                             break;
@@ -692,22 +808,27 @@ pub fn spawn_syncing_feed(
     });
 }
 
-/// Build the standard Ethereum subscription notification envelope.
-///
-/// `result` is cloned per subscriber — cheap relative to re-serializing the
-/// header. Using `serde_json::json!` avoids hand-rolled string interpolation,
-/// which would silently produce malformed JSON if `sub_id` or the result ever
-/// contained unescaped characters.
-fn build_subscription_notification(sub_id: &str, result: &Value) -> String {
-    serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "eth_subscription",
-        "params": {
-            "subscription": sub_id,
-            "result": result,
-        },
-    })
-    .to_string()
+/// The standard Ethereum subscription notification for subscription `sub_id`, with
+/// `result` (already serialized JSON) spliced in as it is.
+fn subscription_notification(sub_id: &str, result: &str) -> String {
+    const HEAD: &str = r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"#;
+    const MIDDLE: &str = r#","result":"#;
+    let mut notification =
+        String::with_capacity(HEAD.len() + sub_id.len() + MIDDLE.len() + result.len() + 4);
+    notification.push_str(HEAD);
+    // IDs are `0x`-prefixed hex, which needs no escaping, but are escaped regardless
+    // so an ID could never break the envelope.
+    if sub_id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        notification.push('"');
+        notification.push_str(sub_id);
+        notification.push('"');
+    } else {
+        notification.push_str(&serde_json::to_string(sub_id).unwrap_or_default());
+    }
+    notification.push_str(MIDDLE);
+    notification.push_str(result);
+    notification.push_str("}}");
+    notification
 }
 
 /// Generate a random hex subscription ID (16 bytes / 128 bits).

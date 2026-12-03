@@ -26,6 +26,7 @@ use crate::{
     utils::{ChainDataIndex, SnapStateIndex},
 };
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use ethrex_common::{
     Address, H256, U256,
     seeded_hash::{SeededHashSet, SeededState},
@@ -59,7 +60,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TryRecvError, sync_channel},
     },
     thread::JoinHandle,
@@ -1927,7 +1928,30 @@ impl Store {
 
     /// Obtain latest block number
     pub fn get_latest_block_number(&self) -> Result<BlockNumber, StoreError> {
-        Ok(self.latest_block_header.get().number)
+        Ok(self.latest_block_header.number())
+    }
+
+    /// The latest canonical block header, from memory.
+    pub fn get_latest_block_header(&self) -> Arc<BlockHeader> {
+        self.latest_block_header.get()
+    }
+
+    /// [`Self::has_state_root`], answered from memory for a root already found on disk
+    /// since the canonical head last changed. Meant for the head's own state root, which
+    /// pollers such as `eth_syncing` ask about over and over.
+    pub fn has_state_root_memoized(&self, state_root: H256) -> Result<bool, StoreError> {
+        if self
+            .latest_block_header
+            .state_root_known_on_disk(state_root)
+        {
+            return Ok(true);
+        }
+        let on_disk = self.has_state_root(state_root)?;
+        if on_disk {
+            self.latest_block_header
+                .remember_state_root_on_disk(state_root);
+        }
+        Ok(on_disk)
     }
 
     /// Wakes the receivers of [`Self::sync_status_changes`].
@@ -6896,19 +6920,56 @@ fn decode_jumpdests(code: &[u8], encoded: &[u8]) -> Result<(Arc<[u8]>, bool), St
     Ok((Arc::from(payload), false))
 }
 
+/// The latest canonical header, read on every RPC poll and EVM setup, so readers take no
+/// lock: the header sits behind an [`ArcSwap`] and its number in an atomic of its own.
 #[derive(Debug, Default, Clone)]
 struct LatestBlockHeaderCache {
-    current: Arc<Mutex<Arc<BlockHeader>>>,
+    current: Arc<LatestBlockHeader>,
+}
+
+#[derive(Debug, Default)]
+struct LatestBlockHeader {
+    header: ArcSwap<BlockHeader>,
+    number: AtomicU64,
+    /// A state root found on disk since the head last changed. Cleared on every update, so
+    /// it never outlives the head it was checked for: a head's state is not pruned while
+    /// it is the head.
+    state_root_on_disk: ArcSwapOption<H256>,
 }
 
 impl LatestBlockHeaderCache {
     pub fn get(&self) -> Arc<BlockHeader> {
-        self.current.lock().expect("poisoned mutex").clone()
+        self.current.header.load_full()
+    }
+
+    pub fn number(&self) -> BlockNumber {
+        self.current.number.load(Ordering::Acquire)
     }
 
     pub fn update(&self, header: BlockHeader) {
-        let new = Arc::new(header);
-        *self.current.lock().expect("poisoned mutex") = new;
+        let number = header.number;
+        self.current.header.store(Arc::new(header));
+        self.current.number.store(number, Ordering::Release);
+        self.current.state_root_on_disk.store(None);
+    }
+
+    fn state_root_known_on_disk(&self, state_root: H256) -> bool {
+        self.current
+            .state_root_on_disk
+            .load()
+            .as_deref()
+            .is_some_and(|known| *known == state_root)
+    }
+
+    /// Remembers `state_root` only while it is still the head's: a root checked for a head
+    /// that has since been replaced may be pruned, so it must not be remembered as on disk.
+    fn remember_state_root_on_disk(&self, state_root: H256) {
+        if self.current.header.load().state_root != state_root {
+            return;
+        }
+        self.current
+            .state_root_on_disk
+            .store(Some(Arc::new(state_root)));
     }
 }
 
@@ -10013,5 +10074,38 @@ mod state_view_tests {
 
         assert_eq!(par_res.state_trie_hash, seq_root);
         assert_eq!(par_res.storage_updates.len(), 24);
+    }
+}
+
+#[cfg(test)]
+mod latest_block_header_cache_tests {
+    use super::*;
+
+    fn header_with_state_root(number: BlockNumber, state_root: H256) -> BlockHeader {
+        BlockHeader {
+            number,
+            state_root,
+            ..Default::default()
+        }
+    }
+
+    /// Only the current head's state root is remembered as on disk, and a new head
+    /// forgets it.
+    #[test]
+    fn remembers_only_the_current_heads_state_root() {
+        let cache = LatestBlockHeaderCache::default();
+        let (old_root, new_root) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        cache.update(header_with_state_root(1, old_root));
+        cache.remember_state_root_on_disk(old_root);
+        assert!(cache.state_root_known_on_disk(old_root));
+
+        cache.update(header_with_state_root(2, new_root));
+        assert!(!cache.state_root_known_on_disk(old_root));
+        // A check that started at the old head and finished after the update.
+        cache.remember_state_root_on_disk(old_root);
+        assert!(!cache.state_root_known_on_disk(old_root));
+
+        cache.remember_state_root_on_disk(new_root);
+        assert!(cache.state_root_known_on_disk(new_root));
     }
 }

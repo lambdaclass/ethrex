@@ -4,7 +4,9 @@ use ethrex_common::H256;
 use ethrex_common::types::{Block, BlockHash, GenericTransaction};
 use ethrex_common::{
     serde_utils,
-    tracing::{CallTraceFrame, PrestateResult, StructLoggerEmit, StructLoggerResult},
+    tracing::{
+        CallTraceFrame, OpcodeTraceResult, PrestateResult, StructLoggerEmit, StructLoggerResult,
+    },
 };
 use ethrex_vm::tracing::OpcodeTracerConfig;
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,7 @@ use serde_json::{Value, value::RawValue};
 
 use crate::{
     eth::transaction::simulation_gas_limit,
-    rpc::{RpcApiContext, RpcHandler},
+    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
         block_override::BlockOverrideSet,
@@ -141,7 +143,7 @@ type BlockTrace<TxTrace> = Vec<BlockTraceComponent<TxTrace>>;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BlockTraceComponent<TxTrace: Serialize> {
+pub(crate) struct BlockTraceComponent<TxTrace: Serialize> {
     tx_hash: H256,
     result: TxTrace,
 }
@@ -285,10 +287,16 @@ impl RpcHandler for TraceBlockByNumberRequest {
         })
     }
 
-    async fn handle(
-        &self,
-        context: crate::rpc::RpcApiContext,
-    ) -> Result<serde_json::Value, crate::utils::RpcErr> {
+    async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let trace = self.handle_typed(context).await?;
+        serde_json::to_value(trace).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for TraceBlockByNumberRequest {
+    type Output = BlockTraceOutput;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<BlockTraceOutput, RpcErr> {
         let block_number = self
             .block
             .resolve_block_number(&context.storage)
@@ -324,12 +332,71 @@ impl RpcHandler for TraceBlockByHashRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<serde_json::Value, RpcErr> {
+        let trace = self.handle_typed(context).await?;
+        serde_json::to_value(trace).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for TraceBlockByHashRequest {
+    type Output = BlockTraceOutput;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<BlockTraceOutput, RpcErr> {
         let block = context
             .storage
             .get_block_by_hash(self.block_hash)
             .await?
             .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
         trace_block(block, &self.trace_config, context).await
+    }
+}
+
+/// The result of `debug_traceBlockByNumber` and `debug_traceBlockByHash`: one
+/// `{txHash, result}` entry per transaction, `result` in the selected tracer's shape.
+pub(crate) enum BlockTraceOutput {
+    Call(BlockTrace<CallTraceFrame>),
+    Prestate(Vec<(H256, PrestateResult)>),
+    Opcode(Vec<(H256, OpcodeTraceResult)>, StructLoggerEmit),
+}
+
+impl Serialize for BlockTraceOutput {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        match self {
+            BlockTraceOutput::Call(trace) => trace.serialize(serializer),
+            BlockTraceOutput::Prestate(traces) => {
+                let mut seq = serializer.serialize_seq(Some(traces.len()))?;
+                for (tx_hash, result) in traces {
+                    match result {
+                        PrestateResult::Prestate(trace) => {
+                            seq.serialize_element(&BlockTraceComponent {
+                                tx_hash: *tx_hash,
+                                result: trace,
+                            })?
+                        }
+                        PrestateResult::Diff(diff) => {
+                            seq.serialize_element(&BlockTraceComponent {
+                                tx_hash: *tx_hash,
+                                result: diff,
+                            })?
+                        }
+                    }
+                }
+                seq.end()
+            }
+            BlockTraceOutput::Opcode(traces, emit) => {
+                let mut seq = serializer.serialize_seq(Some(traces.len()))?;
+                for (tx_hash, result) in traces {
+                    seq.serialize_element(&BlockTraceComponent {
+                        tx_hash: *tx_hash,
+                        result: StructLoggerResult {
+                            result,
+                            emit: *emit,
+                        },
+                    })?;
+                }
+                seq.end()
+            }
+        }
     }
 }
 
@@ -340,7 +407,7 @@ async fn trace_block(
     block: Block,
     trace_config: &TraceConfig,
     context: RpcApiContext,
-) -> Result<Value, RpcErr> {
+) -> Result<BlockTraceOutput, RpcErr> {
     let reexec = trace_config.reexec.unwrap_or(DEFAULT_REEXEC);
     let timeout = trace_config.timeout.unwrap_or(DEFAULT_TIMEOUT);
     match trace_config.tracer {
@@ -374,7 +441,7 @@ async fn trace_block(
                     Ok((hash, frame).into())
                 })
                 .collect::<Result<_, RpcErr>>()?;
-            serde_json::to_value(block_trace).map_err(|error| RpcErr::Internal(error.to_string()))
+            Ok(BlockTraceOutput::Call(block_trace))
         }
         TracerType::PrestateTracer => {
             let config: PrestateTracerConfig = if let Some(value) = &trace_config.tracer_config {
@@ -395,22 +462,8 @@ async fn trace_block(
                 .await
                 .map_err(|err| RpcErr::Internal(err.to_string()))?;
             // Each trace result is already the correct variant (Prestate or Diff)
-            // based on the diff_mode flag, so we serialize directly.
-            let block_trace: Vec<serde_json::Value> = prestate_traces
-                .into_iter()
-                .map(|(hash, result)| {
-                    let trace_value = match result {
-                        PrestateResult::Prestate(trace) => serde_json::to_value(trace)?,
-                        PrestateResult::Diff(diff) => serde_json::to_value(diff)?,
-                    };
-                    serde_json::to_value(BlockTraceComponent {
-                        tx_hash: hash,
-                        result: trace_value,
-                    })
-                })
-                .collect::<Result<_, serde_json::Error>>()
-                .map_err(|error| RpcErr::Internal(error.to_string()))?;
-            serde_json::to_value(block_trace).map_err(|error| RpcErr::Internal(error.to_string()))
+            // based on the diff_mode flag, so it is serialized as it is.
+            Ok(BlockTraceOutput::Prestate(prestate_traces))
         }
         TracerType::OpcodeTracer => {
             let cfg: OpcodeTracerConfig = trace_config
@@ -429,23 +482,9 @@ async fn trace_block(
                 .trace_block_opcodes(block, reexec, timeout, cfg)
                 .await
                 .map_err(|err| RpcErr::Internal(err.to_string()))?;
-            // Wrap each result with StructLoggerResult so it serializes in the
-            // geth-RPC shape expected by block-trace consumers.
-            let block_trace: Vec<serde_json::Value> = opcode_traces
-                .into_iter()
-                .map(|(hash, result)| {
-                    let wrapped = serde_json::to_value(StructLoggerResult {
-                        result: &result,
-                        emit,
-                    })?;
-                    serde_json::to_value(BlockTraceComponent {
-                        tx_hash: hash,
-                        result: wrapped,
-                    })
-                })
-                .collect::<Result<_, serde_json::Error>>()
-                .map_err(|error| RpcErr::Internal(error.to_string()))?;
-            serde_json::to_value(block_trace).map_err(|error| RpcErr::Internal(error.to_string()))
+            // Each result is wrapped with StructLoggerResult when serialized, so it takes
+            // the shape block-trace consumers expect.
+            Ok(BlockTraceOutput::Opcode(opcode_traces, emit))
         }
     }
 }

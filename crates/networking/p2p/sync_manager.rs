@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use arc_swap::ArcSwap;
 use ethrex_blockchain::Blockchain;
 use ethrex_common::{H256, types::ChainConfig};
 use ethrex_storage::Store;
@@ -14,7 +15,7 @@ use tokio::{
     time::{Duration, sleep},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,9 +54,16 @@ pub struct SyncManager {
     snap_enabled: Arc<AtomicBool>,
     blockchain: Arc<Blockchain>,
     syncer: Arc<Mutex<Syncer>>,
+    /// Shared with the peer handler, where snap sync reads it to place its pivot.
     last_fcu_head: Arc<Mutex<H256>>,
+    /// The same head, readable without a lock: `eth_syncing` and the sync cycle read it
+    /// here, so a concurrent reader can never make them fail or skip a cycle.
+    fcu_head: Arc<ArcSwap<H256>>,
     store: Store,
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
+    /// The runtime the manager was created on. Sync cycles are spawned there whatever
+    /// runtime the forkchoice update that starts them is served on.
+    runtime: tokio::runtime::Handle,
 }
 
 impl SyncManager {
@@ -159,13 +167,16 @@ impl SyncManager {
                 backfill_cancel,
             ));
         }
+        let fcu_head = Arc::new(ArcSwap::from_pointee(*last_fcu_head.lock().await));
         let sync_manager = Self {
             snap_enabled,
             blockchain: blockchain_for_manager,
             syncer,
             last_fcu_head,
+            fcu_head,
             store: store.clone(),
             diagnostics,
+            runtime: tokio::runtime::Handle::current(),
         };
         // If the node was in the middle of a sync and then re-started we must resume syncing
         // Otherwise we will incorreclty assume the node is already synced and work on invalid state
@@ -254,10 +265,11 @@ impl SyncManager {
 
     /// Updates the last fcu head. This may be used on the next sync cycle if needed
     fn set_head(&self, fcu_head: H256) {
+        self.fcu_head.store(Arc::new(fcu_head));
         if let Ok(mut latest_fcu_head) = self.last_fcu_head.try_lock() {
             *latest_fcu_head = fcu_head;
         } else {
-            warn!("Failed to update latest fcu head for syncing")
+            warn!("Failed to update the forkchoice head the snap sync pivot follows")
         }
     }
 
@@ -272,24 +284,17 @@ impl SyncManager {
     fn start_sync(&self) {
         let syncer = self.syncer.clone();
         let store = self.store.clone();
-        let last_fcu_head = self.last_fcu_head.clone();
+        let fcu_head = self.fcu_head.clone();
         let diagnostics = self.diagnostics.clone();
 
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             // If we can't get hold of the syncer, then it means that there is an active sync in process
             let Ok(mut syncer) = syncer.try_lock() else {
                 return;
             };
             let mut heal_wait_done = false;
             loop {
-                let sync_head = {
-                    // Read latest fcu head without holding the lock for longer than needed
-                    let Ok(sync_head) = last_fcu_head.try_lock() else {
-                        error!("Failed to read latest fcu head, unable to sync");
-                        return;
-                    };
-                    *sync_head
-                };
+                let sync_head = **fcu_head.load();
                 // No forkchoice head yet (e.g. right after a node restart, before the
                 // first forkchoiceUpdate). Return and release the syncer lock instead
                 // of spinning here while holding it: while this task is alive `is_active()`
@@ -311,7 +316,7 @@ impl SyncManager {
                 // for a peer-download sync cycle.
                 if !heal_wait_done && was_recently_at_tip(&store).await {
                     heal_wait_done = true;
-                    if wait_for_newpayload_heal(&store, &last_fcu_head).await {
+                    if wait_for_newpayload_heal(&store, &fcu_head).await {
                         return;
                     }
                     // The wait expired: re-read the latest head (it may have advanced
@@ -336,8 +341,9 @@ impl SyncManager {
         });
     }
 
-    pub fn get_last_fcu_head(&self) -> Result<H256, tokio::sync::TryLockError> {
-        Ok(*self.last_fcu_head.try_lock()?)
+    /// The head hash of the last forkchoice update, or zero before the first one.
+    pub fn get_last_fcu_head(&self) -> H256 {
+        **self.fcu_head.load()
     }
 }
 
@@ -364,13 +370,10 @@ async fn was_recently_at_tip(store: &Store) -> bool {
 /// executed (delivered via `engine_newPayload`). Returns true if it did, in which case a
 /// sync cycle would be wasted work. Re-reads the head on every poll so newer FCUs arriving
 /// during the wait are accounted for.
-async fn wait_for_newpayload_heal(store: &Store, last_fcu_head: &Arc<Mutex<H256>>) -> bool {
+async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<H256>) -> bool {
     let deadline = tokio::time::Instant::now() + NEWPAYLOAD_HEAL_WAIT;
     while tokio::time::Instant::now() < deadline {
-        let head = match last_fcu_head.try_lock() {
-            Ok(head) => *head,
-            Err(_) => H256::zero(),
-        };
+        let head = **fcu_head.load();
         if !head.is_zero() {
             match sync_head_executed(store, head) {
                 Ok(true) => {

@@ -12,13 +12,27 @@ use crate::utils::RpcErr;
 /// Anything longer is rejected before being turned into a `Value`.
 const MAX_BLOCK_IDENTIFIER_PARAM_LEN: usize = 1024;
 
-fn block_identifier_param_value(param: &RawValue, arg_index: u64) -> Result<Value, RpcErr> {
+fn check_block_identifier_param_len(param: &RawValue, arg_index: u64) -> Result<(), RpcErr> {
     if param.get().len() > MAX_BLOCK_IDENTIFIER_PARAM_LEN {
         return Err(RpcErr::BadParams(format!(
             "block identifier param {arg_index} is too long"
         )));
     }
+    Ok(())
+}
+
+fn block_identifier_param_value(param: &RawValue, arg_index: u64) -> Result<Value, RpcErr> {
+    check_block_identifier_param_len(param, arg_index)?;
     Ok(serde_json::from_str(param.get())?)
+}
+
+/// The contents of a JSON string param without escape sequences, the form a tag, a hex
+/// number or a hash takes, read in place. `None` for any other param, which is then
+/// parsed through a `Value` as usual. The param is valid JSON, so a string without a
+/// backslash holds no quote or control character either.
+fn plain_json_string(param: &RawValue) -> Option<&str> {
+    let contents = param.get().strip_prefix('"')?.strip_suffix('"')?;
+    (!contents.contains('\\')).then_some(contents)
 }
 
 #[derive(Clone, Debug)]
@@ -72,7 +86,35 @@ impl BlockIdentifier {
 
     /// Parses the raw JSON-RPC param at `arg_index`.
     pub fn parse_param(param: &RawValue, arg_index: u64) -> Result<Self, RpcErr> {
+        check_block_identifier_param_len(param, arg_index)?;
+        if let Some(text) = plain_json_string(param) {
+            return Self::parse_str(text, arg_index);
+        }
         Self::parse(block_identifier_param_value(param, arg_index)?, arg_index)
+    }
+
+    /// [`Self::parse`] of a JSON string, read without building a `Value`.
+    fn parse_str(text: &str, arg_index: u64) -> Result<Self, RpcErr> {
+        let tag = match text {
+            "earliest" => Some(BlockTag::Earliest),
+            "finalized" => Some(BlockTag::Finalized),
+            "safe" => Some(BlockTag::Safe),
+            "latest" => Some(BlockTag::Latest),
+            "pending" => Some(BlockTag::Pending),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            return Ok(BlockIdentifier::Tag(tag));
+        }
+        // Check that the BlockNumber is 0x prefixed
+        let Some(hex_str) = text.strip_prefix("0x") else {
+            return Err(RpcErr::BadHexFormat(arg_index));
+        };
+        // Parse hex string
+        let Ok(block_number) = u64::from_str_radix(hex_str, 16) else {
+            return Err(RpcErr::BadHexFormat(arg_index));
+        };
+        Ok(BlockIdentifier::Number(block_number))
     }
 
     pub fn parse(serde_value: Value, arg_index: u64) -> Result<Self, RpcErr> {
@@ -144,6 +186,15 @@ impl BlockIdentifierOrHash {
 
     /// Parses the raw JSON-RPC param at `arg_index`.
     pub fn parse_param(param: &RawValue, arg_index: u64) -> Result<Self, RpcErr> {
+        check_block_identifier_param_len(param, arg_index)?;
+        if let Some(text) = plain_json_string(param) {
+            // As `parse` does for a string: a hash, or else a tag or a number.
+            return match BlockHash::from_str(text) {
+                Ok(block_hash) => Ok(BlockIdentifierOrHash::Hash(block_hash)),
+                Err(_) => BlockIdentifier::parse_str(text, arg_index)
+                    .map(BlockIdentifierOrHash::Identifier),
+            };
+        }
         Self::parse(block_identifier_param_value(param, arg_index)?, arg_index)
     }
 
@@ -264,6 +315,49 @@ impl PartialEq<BlockTag> for BlockIdentifierOrHash {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Params read in place give what the `Value`-based parser gives, errors included.
+    #[test]
+    fn in_place_parsing_matches_value_parsing() {
+        let hash = "32a2b8016bfefb8a25030cbc6636a833584bd6ae0db2e2db7176f27a431c5563";
+        let params = [
+            r#""latest""#.to_string(),
+            r#""earliest""#.to_string(),
+            r#""pending""#.to_string(),
+            r#""safe""#.to_string(),
+            r#""finalized""#.to_string(),
+            r#""Latest""#.to_string(),
+            r#""0x0""#.to_string(),
+            r#""0x1a""#.to_string(),
+            r#""0x""#.to_string(),
+            r#""1a""#.to_string(),
+            r#""0xzz""#.to_string(),
+            r#""0x+1""#.to_string(),
+            r#""0x10000000000000000""#.to_string(),
+            r#""\u0030x1""#.to_string(),
+            format!(r#""0x{hash}""#),
+            format!(r#""{hash}""#),
+            format!(r#""0x{}""#, &hash[1..]),
+            "1".to_string(),
+            "null".to_string(),
+            r#"{"blockNumber":"0x1"}"#.to_string(),
+            format!(r#"{{"blockHash":"0x{hash}"}}"#),
+        ];
+        for param in params {
+            let raw = RawValue::from_string(param.clone()).unwrap();
+            let value: Value = serde_json::from_str(&param).unwrap();
+            assert_eq!(
+                format!("{:?}", BlockIdentifier::parse_param(&raw, 1)),
+                format!("{:?}", BlockIdentifier::parse(value.clone(), 1)),
+                "BlockIdentifier for {param}"
+            );
+            assert_eq!(
+                format!("{:?}", BlockIdentifierOrHash::parse_param(&raw, 1)),
+                format!("{:?}", BlockIdentifierOrHash::parse(value, 1)),
+                "BlockIdentifierOrHash for {param}"
+            );
+        }
+    }
 
     #[test]
     fn parse_eip1898_block_hash_object() {

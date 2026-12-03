@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
-    rpc::{RpcApiContext, RpcHandler},
+    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block_identifier::{BlockIdentifier, BlockTag},
         transaction::SendRawTransactionRequest,
@@ -222,6 +222,14 @@ impl RpcHandler for CallBundleRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        Ok(serde_json::to_value(self.handle_typed(context).await?)?)
+    }
+}
+
+impl TypedRpcHandler for CallBundleRequest {
+    type Output = CallBundleResponse;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<CallBundleResponse, RpcErr> {
         let gas_cap = context.rpc_gas_cap;
         if let Some(gas_limit) = self.gas_limit
             && gas_cap != 0
@@ -276,7 +284,7 @@ impl RpcHandler for CallBundleRequest {
                 .map_err(call_bundle_error_to_rpc)
         })
         .await?;
-        Ok(serde_json::to_value(CallBundleResponse::from(result))?)
+        Ok(CallBundleResponse::from(result))
     }
 }
 

@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use crate::{
     eth::block,
-    rpc::{RpcApiContext, RpcHandler},
+    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
+        receipt::RpcReceipt,
         transaction::{RpcTransaction, SendRawTransactionRequest},
     },
     utils::RpcErr,
@@ -152,6 +153,14 @@ impl RpcHandler for CallRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.handle_typed(context).await.map(Value::String)
+    }
+}
+
+impl TypedRpcHandler for CallRequest {
+    type Output = String;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
         let block = self
             .block
             .clone()
@@ -203,8 +212,7 @@ impl RpcHandler for CallRequest {
             Ok(result.output())
         })
         .await?;
-        serde_json::to_value(format!("0x{output:#x}"))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(format!("0x{output:#x}"))
     }
 }
 
@@ -374,6 +382,15 @@ impl RpcHandler for GetTransactionReceiptRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let receipt = self.handle_typed(context).await?;
+        serde_json::to_value(receipt).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for GetTransactionReceiptRequest {
+    type Output = Option<RpcReceipt>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcReceipt>, RpcErr> {
         let storage = &context.storage;
         debug!(
             "Requested receipt for transaction {:#x}",
@@ -384,16 +401,13 @@ impl RpcHandler for GetTransactionReceiptRequest {
             .await?
         {
             Some(location) => location,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         let block = match storage.get_block_by_hash(block_hash).await? {
             Some(block) => block,
-            None => return Ok(Value::Null),
+            None => return Ok(None),
         };
-        let receipt =
-            block::get_block_rpc_receipt(block.header, block.body, storage, index).await?;
-
-        serde_json::to_value(receipt).map_err(|error| RpcErr::Internal(error.to_string()))
+        block::get_block_rpc_receipt(block.header, block.body, storage, index).await
     }
 }
 

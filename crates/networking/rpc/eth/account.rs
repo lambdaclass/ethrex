@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
-use crate::rpc::{RpcApiContext, RpcHandler};
+use crate::response::HexQuantity;
+use crate::rpc::{RpcApiContext, RpcHandler, TypedRpcHandler};
 use crate::types::account_proof::{AccountProof, StorageProof};
 use crate::types::block_identifier::{BlockIdentifierOrHash, BlockTag};
 use crate::utils::RpcErr;
@@ -136,6 +137,15 @@ impl RpcHandler for GetBalanceRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let balance = self.handle_typed(context).await?;
+        Ok(Value::String(format!("{:#x}", balance.0)))
+    }
+}
+
+impl TypedRpcHandler for GetBalanceRequest {
+    type Output = HexQuantity<U256>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<HexQuantity<U256>, RpcErr> {
         debug!(
             "Requested balance of account {} at block {}",
             self.address, self.block
@@ -146,9 +156,7 @@ impl RpcHandler for GetBalanceRequest {
             .account_state(self.address)?
             .map(|acc| acc.balance)
             .unwrap_or_default();
-
-        serde_json::to_value(format!("{balance:#x}"))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(HexQuantity(balance))
     }
 }
 
@@ -246,6 +254,15 @@ impl RpcHandler for GetTransactionCountRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let nonce = self.handle_typed(context).await?;
+        Ok(Value::String(format!("0x{:x}", nonce.0)))
+    }
+}
+
+impl TypedRpcHandler for GetTransactionCountRequest {
+    type Output = HexQuantity;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<HexQuantity, RpcErr> {
         debug!(
             "Requested nonce of account {} at block {}",
             self.address, self.block
@@ -270,9 +287,7 @@ impl RpcHandler for GetTransactionCountRequest {
         } else {
             account_nonce
         };
-
-        serde_json::to_value(format!("0x{nonce:x}"))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(HexQuantity(nonce))
     }
 }
 

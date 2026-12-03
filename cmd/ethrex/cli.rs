@@ -183,6 +183,15 @@ pub struct Options {
     )]
     pub metrics_enabled: bool,
     #[arg(
+        long = "metrics.profiling",
+        action = ArgAction::SetTrue,
+        requires = "metrics_enabled",
+        help = "Also time every state read during block execution (`function_duration_seconds` for Account read, Storage read, ...). Adds work to each read, so it is off by default; block-level timings come with --metrics alone.",
+        help_heading = "Node options",
+        env = "ETHREX_METRICS_PROFILING"
+    )]
+    pub metrics_profiling: bool,
+    #[arg(
         long = "dev",
         action = ArgAction::SetTrue,
         help = "Used to create blocks without requiring a Consensus Client",
@@ -398,6 +407,15 @@ pub struct Options {
         env = "ETHREX_WS_PORT"
     )]
     pub ws_port: Option<String>,
+    #[arg(
+        long = "ipcpath",
+        value_name = "PATH",
+        help = "Also serve the JSON-RPC API on a Unix domain socket at this path. Off unless set.",
+        long_help = "Also serve the JSON-RPC API, `eth_subscribe` included, on a Unix domain socket at this path, readable and writable only by the node's user. It serves the namespaces `--http.api` enables. A stale socket file left at the path is replaced; the file is removed on shutdown. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_IPCPATH"
+    )]
+    pub ipc_path: Option<PathBuf>,
     #[arg(
         long = "rpc.max-blocks-per-filter",
         default_value_t = ethrex_rpc::DEFAULT_MAX_BLOCKS_PER_FILTER,
@@ -678,6 +696,7 @@ impl Default for Options {
             ws_enabled: false,
             ws_addr: Default::default(),
             ws_port: Default::default(),
+            ipc_path: None,
             rpc_max_blocks_per_filter: ethrex_rpc::DEFAULT_MAX_BLOCKS_PER_FILTER,
             rpc_max_logs_per_response: ethrex_rpc::DEFAULT_MAX_LOGS_PER_RESPONSE,
             rpc_max_log_query_work: ethrex_rpc::DEFAULT_MAX_LOG_QUERY_WORK,
@@ -708,6 +727,7 @@ impl Default for Options {
             metrics_addr: "0.0.0.0".to_owned(),
             metrics_port: Default::default(),
             metrics_enabled: Default::default(),
+            metrics_profiling: false,
             dev: Default::default(),
             force: false,
             mempool_max_size: Default::default(),
