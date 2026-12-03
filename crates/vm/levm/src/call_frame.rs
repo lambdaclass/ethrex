@@ -640,6 +640,7 @@ impl StateJournal {
                 .get_mut(&address)
                 .ok_or(InternalError::AccountNotFound)?;
             account.storage.insert(key, value);
+            db.mark_storage_dirty(address, key);
         }
         for code_hash in self
             .inserted_code_hashes

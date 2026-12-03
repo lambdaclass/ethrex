@@ -2913,11 +2913,9 @@ impl<'a> VM<'a> {
                                 frame.gas_remaining -= i64::from(bb.gas);
                                 crate::basic_block::execute_fused_block(
                                     frame,
-                                    &self.env,
-                                    self.crypto,
                                     pc_of_current_op,
                                     bb.end_pc as usize,
-                                )?;
+                                );
                                 continue;
                             }
                             #[expect(
@@ -3157,80 +3155,6 @@ impl<'a> VM<'a> {
                         let _ = frame.stack.push_u64(val);
                         continue;
                     }
-                    // PUSH20 (0x73) — addresses
-                    0x73 if frame.gas_remaining >= 3 && frame.stack.offset > 0 => {
-                        let buf = frame.bytecode.dispatch_buf();
-                        let pc = frame.pc;
-                        if let Some(bytes) = buf.get(pc..pc + 20)
-                            && let Ok(arr) = <[u8; 20]>::try_from(bytes)
-                        {
-                            let limb0 = u64::from_be_bytes([
-                                arr[12], arr[13], arr[14], arr[15], arr[16], arr[17], arr[18],
-                                arr[19],
-                            ]);
-                            let limb1 = u64::from_be_bytes([
-                                arr[4], arr[5], arr[6], arr[7], arr[8], arr[9], arr[10], arr[11],
-                            ]);
-                            let limb2 =
-                                u64::from(u32::from_be_bytes([arr[0], arr[1], arr[2], arr[3]]));
-                            frame.gas_remaining -= 3;
-                            frame.pc = pc + 20;
-                            let _ = frame.stack.push(U256([limb0, limb1, limb2, 0]));
-                            continue;
-                        }
-                    }
-                    // PUSH32 (0x7F) — 256-bit constants & masks
-                    0x7F if frame.gas_remaining >= 3 && frame.stack.offset > 0 => {
-                        let buf = frame.bytecode.dispatch_buf();
-                        let pc = frame.pc;
-                        if let Some(bytes) = buf.get(pc..pc + 32)
-                            && let Ok(arr) = <[u8; 32]>::try_from(bytes)
-                        {
-                            frame.gas_remaining -= 3;
-                            frame.pc = pc + 32;
-                            let _ = frame
-                                .stack
-                                .push(ethrex_common::utils::u256_from_big_endian_const(arr));
-                            continue;
-                        }
-                    }
-                    // CALLER (0x33), CALLVALUE (0x34), CALLDATASIZE (0x36), RETURNDATASIZE (0x3D), GAS (0x5A)
-                    0x33 if frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
-                        let b = frame.msg_sender.as_fixed_bytes();
-                        let limb0 = u64::from_be_bytes([
-                            b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19],
-                        ]);
-                        let limb1 =
-                            u64::from_be_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]);
-                        let limb2 = u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-                        frame.gas_remaining -= 2;
-                        let _ = frame.stack.push(U256([limb0, limb1, limb2, 0]));
-                        continue;
-                    }
-                    0x34 if frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
-                        frame.gas_remaining -= 2;
-                        let val = frame.msg_value;
-                        let _ = frame.stack.push(val);
-                        continue;
-                    }
-                    0x36 if frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
-                        frame.gas_remaining -= 2;
-                        let len = frame.calldata.len() as u64;
-                        let _ = frame.stack.push_u64(len);
-                        continue;
-                    }
-                    0x3D if frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
-                        frame.gas_remaining -= 2;
-                        let len = frame.sub_return_data.len() as u64;
-                        let _ = frame.stack.push_u64(len);
-                        continue;
-                    }
-                    0x5A if frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
-                        frame.gas_remaining -= 2;
-                        let rem = frame.gas_remaining as u64;
-                        let _ = frame.stack.push_u64(rem);
-                        continue;
-                    }
                     // DUP1..DUP16 (0x80..=0x8F)
                     0x80..=0x8F if frame.gas_remaining >= 3 => {
                         let depth = (opcode - 0x80) as usize;
@@ -3366,27 +3290,11 @@ impl<'a> VM<'a> {
                             continue;
                         }
                     }
-                    // MUL (0x02)
-                    0x02 if frame.gas_remaining >= 5 && frame.stack.offset + 1 < STACK_LIMIT => {
-                        frame.gas_remaining -= 5;
-                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
-                            *rhs = crate::opcode_handlers::arithmetic::wrapping_mul(&lhs, rhs);
-                            continue;
-                        }
-                    }
                     // SUB (0x03)
                     0x03 if frame.gas_remaining >= 3 && frame.stack.offset + 1 < STACK_LIMIT => {
                         frame.gas_remaining -= 3;
                         if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
                             *rhs = lhs.overflowing_sub(*rhs).0;
-                            continue;
-                        }
-                    }
-                    // DIV (0x04)
-                    0x04 if frame.gas_remaining >= 5 && frame.stack.offset + 1 < STACK_LIMIT => {
-                        frame.gas_remaining -= 5;
-                        if let Ok((&lhs, rhs)) = frame.stack.pop1_and_top_mut() {
-                            *rhs = ethrex_crypto::u256_div::div(lhs, *rhs);
                             continue;
                         }
                     }
@@ -3449,50 +3357,6 @@ impl<'a> VM<'a> {
                             top.0[2] = !top.0[2];
                             top.0[3] = !top.0[3];
                         }
-                        continue;
-                    }
-                    // SHL (0x1B, Constantinople+ / Shanghai+)
-                    0x1B if has_push0
-                        && frame.gas_remaining >= 3
-                        && frame.stack.offset + 1 < STACK_LIMIT =>
-                    {
-                        frame.gas_remaining -= 3;
-                        if let Ok((&shift_amount, slot)) = frame.stack.pop1_and_top_mut() {
-                            *slot = match u8::try_from(shift_amount) {
-                                Ok(s) => {
-                                    crate::opcode_handlers::bitwise_comparison::shift_left(slot, s)
-                                }
-                                Err(_) => U256::zero(),
-                            };
-                            continue;
-                        }
-                    }
-                    // SHR (0x1C, Constantinople+ / Shanghai+)
-                    0x1C if has_push0
-                        && frame.gas_remaining >= 3
-                        && frame.stack.offset + 1 < STACK_LIMIT =>
-                    {
-                        frame.gas_remaining -= 3;
-                        if let Ok((&shift_amount, slot)) = frame.stack.pop1_and_top_mut() {
-                            *slot = match u8::try_from(shift_amount) {
-                                Ok(s) => crate::opcode_handlers::bitwise_comparison::shift_right(
-                                    slot, s, 0,
-                                ),
-                                Err(_) => U256::zero(),
-                            };
-                            continue;
-                        }
-                    }
-                    // CALLDATALOAD (0x35)
-                    0x35 if frame.gas_remaining >= 3 && frame.stack.offset < STACK_LIMIT => {
-                        frame.gas_remaining -= 3;
-                        #[expect(unsafe_code, reason = "offset < STACK_LIMIT checked")]
-                        let slot =
-                            unsafe { frame.stack.values.get_unchecked_mut(frame.stack.offset) };
-                        *slot = match usize::try_from(*slot) {
-                            Ok(offset) => frame.calldata.load_word(offset)?,
-                            Err(_) => U256::zero(),
-                        };
                         continue;
                     }
                     // MLOAD (0x51) in-bounds fast path

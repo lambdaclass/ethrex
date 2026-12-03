@@ -752,13 +752,18 @@ struct OverlayPublishBuf<'a> {
     published_codes: &'a mut FxHashSet<H256>,
 }
 
-/// Maximum time execution waits for an in-flight speculative warming run before falling back
-/// to executing the transaction itself so an unreplayable heavy transaction never serializes
-/// two full executions back-to-back while still letting heavy replayable transactions finish.
 /// Maximum time canonical execution will wait for an already-in-flight warmer worker on the
 /// exact same transaction before falling back to executing it directly. Kept tight (3 ms) so
 /// Core 0 never stalls behind a stale or unreplayable speculative run.
 const IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// Cumulative cap across a single block on time Core 0 may spend waiting for in-flight warmer
+/// workers so multiple conflicting or slow speculative runs cannot stack stalls on warm blocks.
+const BLOCK_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+
+/// Minimum transaction gas limit worth parking Core 0 on a condvar for an in-flight warmer run;
+/// cheaper transactions execute faster directly than waiting on a cross-thread wake.
+const IN_FLIGHT_WAIT_MIN_GAS: u64 = 250_000;
 
 /// Block header environment under which a pre-slot mempool transaction was speculatively warmed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1527,6 +1532,9 @@ impl WarmedTx {
                 for slot in &self.slots[i..end] {
                     account.storage.insert(slot.key, slot.after);
                 }
+            }
+            for slot in &self.slots[i..end] {
+                db.mark_storage_dirty(address, slot.key);
             }
             // Maintain the `get_state_transitions_tx` diff invariant: every key in
             // `current.storage` must exist in `initial.storage` with its pre-batch baseline.
@@ -2817,6 +2825,8 @@ struct WarmedSlotEntry {
     ready_for_wave2: AtomicBool,
     #[cfg(feature = "rayon")]
     in_flight: AtomicBool,
+    #[cfg(test)]
+    waiters: AtomicUsize,
 }
 
 /// Panic-safe generation-guarded lease that marks a transaction slot `in_flight` while a warmer
@@ -2889,6 +2899,8 @@ pub struct WarmedTxs {
     /// Reading ahead of execution for transactions Core 0 runs itself (see [`ReadAhead`]).
     #[cfg(feature = "rayon")]
     read_ahead: Arc<ReadAhead>,
+    /// Remaining block-wide wait budget (in nanoseconds) Core 0 may spend in [`Self::take_or_wait`].
+    wait_budget_ns_left: AtomicU64,
 }
 
 impl WarmedTxs {
@@ -2906,6 +2918,9 @@ impl WarmedTxs {
             overlay,
             #[cfg(feature = "rayon")]
             parent_store: std::sync::OnceLock::new(),
+            wait_budget_ns_left: AtomicU64::new(
+                u64::try_from(BLOCK_IN_FLIGHT_WAIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
+            ),
         }
     }
 
@@ -3139,11 +3154,42 @@ impl WarmedTxs {
         }
     }
 
-    /// Takes the warmed transaction at `position`, waiting up to [`IN_FLIGHT_WAIT_BUDGET`] if a
-    /// warmer worker is already executing it directly against the store so execution avoids
-    /// duplicating work already in progress without stalling indefinitely on unreplayable txs.
-    fn take_or_wait(&self, position: usize) -> Option<WarmedTx> {
-        self.take_or_wait_timeout(position, IN_FLIGHT_WAIT_BUDGET)
+    /// Takes the warmed transaction at `position` without waiting or parking on a contended slot
+    /// lock (e.g. if a Wave-2 worker currently holds it in `try_claim_stale`).
+    fn take_now(&self, position: usize) -> Option<WarmedTx> {
+        let entry = self.slots.get(position)?;
+        let mut slot = match entry.slot.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let taken = slot.tx.take();
+        #[cfg(feature = "rayon")]
+        entry.ready_for_wave2.store(false, Ordering::Release);
+        taken
+    }
+
+    /// Computes the per-transaction wait timeout for `tx_gas_limit` under the remaining
+    /// block-wide wait budget, returning `None` when Core 0 should not park waiting.
+    fn wait_timeout_for(&self, tx_gas_limit: u64) -> Option<std::time::Duration> {
+        if tx_gas_limit < IN_FLIGHT_WAIT_MIN_GAS {
+            return None;
+        }
+        let budget_ns = self.wait_budget_ns_left.load(Ordering::Relaxed);
+        if budget_ns == 0 {
+            return None;
+        }
+        Some(IN_FLIGHT_WAIT_BUDGET.min(std::time::Duration::from_nanos(budget_ns)))
+    }
+
+    /// Takes the warmed transaction at `position`, waiting up to [`IN_FLIGHT_WAIT_BUDGET`]
+    /// (bounded by the block-wide [`BLOCK_IN_FLIGHT_WAIT_BUDGET`]) when a warmer worker is
+    /// already executing a heavy transaction directly against the store.
+    fn take_or_wait(&self, position: usize, tx_gas_limit: u64) -> Option<WarmedTx> {
+        let Some(timeout) = self.wait_timeout_for(tx_gas_limit) else {
+            return self.take_now(position);
+        };
+        self.take_or_wait_timeout(position, timeout)
     }
 
     fn take_or_wait_timeout(
@@ -3156,16 +3202,25 @@ impl WarmedTxs {
             return self.take(position);
         }
         let entry = self.slots.get(position)?;
-        let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = match entry.slot.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let mut wait_start: Option<std::time::Instant> = None;
         let mut deadline: Option<std::time::Instant> = None;
         while slot.tx.is_none() && slot.in_flight {
-            let dl = *deadline.get_or_insert_with(|| std::time::Instant::now() + timeout);
-            let Some(remaining) = dl.checked_duration_since(std::time::Instant::now()) else {
+            let now = std::time::Instant::now();
+            let _ = wait_start.get_or_insert(now);
+            let dl = *deadline.get_or_insert(now + timeout);
+            let Some(remaining) = dl.checked_duration_since(now) else {
                 break;
             };
             if remaining.is_zero() {
                 break;
             }
+            #[cfg(test)]
+            entry.waiters.fetch_add(1, Ordering::Release);
             let (next, wait_res) = entry
                 .cvar
                 .wait_timeout(slot, remaining)
@@ -3174,6 +3229,17 @@ impl WarmedTxs {
             if wait_res.timed_out() {
                 break;
             }
+        }
+        if let Some(started) = wait_start {
+            let waited_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            // Deduct actual waited time from the block-wide wait budget (saturating at 0).
+            // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
+            #[allow(deprecated)]
+            let _ = self.wait_budget_ns_left.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |left| Some(left.saturating_sub(waited_ns)),
+            );
         }
         #[cfg(feature = "rayon")]
         entry.ready_for_wave2.store(false, Ordering::Release);
@@ -4419,6 +4485,11 @@ impl LEVM {
                 "sequential execution path called without a merkleizer Sender".to_string(),
             ));
         };
+        // Keep read-only storage slots warm across L1 streaming flushes using write-only dirty
+        // tracking; L2 fee-token calls clone `vm.db`, so leave L2 on the draining flush path.
+        if matches!(vm_type, VMType::L1) {
+            db.enable_streaming_dirty_storage();
+        }
         if is_amsterdam {
             db.enable_bal_recording();
             // Set index 0 for pre-execution phase (system contracts)
@@ -4556,7 +4627,7 @@ impl LEVM {
                     && matches!(vm_type, VMType::L1)
                     && !matches!(tx, Transaction::FrameTransaction(_))
             });
-            let warmed_tx = reusable.and_then(|warmed| warmed.take_or_wait(tx_idx));
+            let warmed_tx = reusable.and_then(|warmed| warmed.take_or_wait(tx_idx, tx.gas_limit()));
             let (report, precomputed_bloom) = match warmed_tx {
                 Some(warmed_tx)
                     if warmed_tx.holds(
@@ -8214,10 +8285,13 @@ impl LEVM {
     ) -> Result<(), EvmError> {
         let transitions = LEVM::get_state_transitions_tx(db)?;
         db.store.record_block_writes(&transitions);
-        merkleizer
-            .send(transitions)
-            .map_err(|e| EvmError::Custom(format!("send failed: {e}")))?;
-        queue_length.fetch_add(1, Ordering::Relaxed);
+        // Increment before sending so the merkleizer consumer can never observe the message
+        // and `fetch_sub(1)` before the producer increments `queue_length`.
+        queue_length.fetch_add(1, Ordering::AcqRel);
+        if let Err(e) = merkleizer.send(transitions) {
+            queue_length.fetch_sub(1, Ordering::Relaxed);
+            return Err(EvmError::Custom(format!("send failed: {e}")));
+        }
         Ok(())
     }
 
@@ -11686,8 +11760,8 @@ mod reuse_tests {
     fn take_or_wait_waits_for_in_flight_publish_drop_and_timeout() {
         let slots = Arc::new(WarmedTxs::new(3));
 
-        // Case 1: worker publishes after delay; take_or_wait blocks and wakes on notification
-        // well before the timeout.
+        // Case 1: worker publishes after reader enters the condvar wait; take_or_wait wakes on
+        // notification well before the timeout.
         let guard0 = slots.try_begin_in_flight(0).unwrap();
         let slots_reader = slots.clone();
         let reader = std::thread::spawn(move || {
@@ -11697,14 +11771,25 @@ mod reuse_tests {
                 .is_some();
             (got, start.elapsed())
         });
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let wait_started = std::time::Instant::now();
+        while slots.slots[0].waiters.load(Ordering::Acquire) == 0 {
+            assert!(
+                !reader.is_finished(),
+                "reader exited before parking on condvar"
+            );
+            assert!(
+                wait_started.elapsed() < std::time::Duration::from_secs(5),
+                "timed out waiting for reader to park"
+            );
+            std::thread::yield_now();
+        }
         guard0.finish(Some(warmed()));
         let (got, elapsed) = reader.join().unwrap();
         assert!(got);
         assert!(elapsed < std::time::Duration::from_secs(1));
 
-        // Case 2: worker drops guard without publishing; take_or_wait wakes on notification
-        // well before the timeout and returns None.
+        // Case 2: worker drops guard without publishing after reader enters wait; take_or_wait
+        // wakes on notification well before the timeout and returns None.
         let guard1 = slots.try_begin_in_flight(1).unwrap();
         let slots_reader = slots.clone();
         let reader = std::thread::spawn(move || {
@@ -11714,7 +11799,18 @@ mod reuse_tests {
                 .is_some();
             (got, start.elapsed())
         });
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let wait_started = std::time::Instant::now();
+        while slots.slots[1].waiters.load(Ordering::Acquire) == 0 {
+            assert!(
+                !reader.is_finished(),
+                "reader exited before parking on condvar"
+            );
+            assert!(
+                wait_started.elapsed() < std::time::Duration::from_secs(5),
+                "timed out waiting for reader to park"
+            );
+            std::thread::yield_now();
+        }
         drop(guard1);
         let (got, elapsed) = reader.join().unwrap();
         assert!(!got);
@@ -11725,6 +11821,35 @@ mod reuse_tests {
         let _guard2 = slots.try_begin_in_flight(2).unwrap();
         let res = slots.take_or_wait_timeout(2, std::time::Duration::from_millis(5));
         assert!(res.is_none());
+
+        // Case 4: contended slot mutex never blocks Core 0 on either take_now or take_or_wait.
+        {
+            let _held = slots.slots[2].slot.lock().unwrap();
+            assert!(slots.take_now(2).is_none());
+            assert!(
+                slots
+                    .take_or_wait_timeout(2, std::time::Duration::from_secs(5))
+                    .is_none()
+            );
+        }
+
+        // Case 5: lightweight txs (< IN_FLIGHT_WAIT_MIN_GAS) never park waiting even with a
+        // fresh positive block wait budget, while heavy txs respect both per-tx and block caps.
+        let fresh = WarmedTxs::new(1);
+        assert_eq!(fresh.wait_timeout_for(21_000), None);
+        assert_eq!(
+            fresh.wait_timeout_for(IN_FLIGHT_WAIT_MIN_GAS),
+            Some(IN_FLIGHT_WAIT_BUDGET)
+        );
+        fresh
+            .wait_budget_ns_left
+            .store(1_000_000, Ordering::Relaxed);
+        assert_eq!(
+            fresh.wait_timeout_for(1_000_000),
+            Some(std::time::Duration::from_millis(1))
+        );
+        fresh.wait_budget_ns_left.store(0, Ordering::Relaxed);
+        assert_eq!(fresh.wait_timeout_for(1_000_000), None);
     }
 
     #[cfg(feature = "rayon")]

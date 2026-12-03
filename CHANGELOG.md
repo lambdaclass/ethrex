@@ -12,6 +12,14 @@
 
 ## Perf
 
+### 2026-12-03
+
+- Wave 16 — LEVM interpreter un-bloat, L1 write-only streaming diffs, and bounded block-wide speculative wait budget (100% pure safe Rust, zero DB schema changes):
+  - Restores Wave 11's compact infallible `execute_fused_block` and removes 12 bloated Wave 12–13 inline opcode arms in `vm.rs`, recovering instruction-cache density while preserving `u256_from_20_be`, the 8 MiB `TL_BB_CACHE`, `take_logs()`, and Wave 14's `keccak64` / 128-bit fee / single-lookup optimizations (`fede` X3D V-Cache 10 real Mainnet blocks: LEVM `exec` 130.45 → 122.22 ms, −6.3%; total 167.70 → 159.57 ms / 1,835.1 Mgas/s, −34.3% vs pre-wave `main`).
+  - Fixes a `queue_length` increment-after-send race in `send_state_transitions_tx` and adds L1-only auto-compacting write-only dirty-slot tracking (`MAX_DIRTY_STORAGE_LOG = 4,096`, `MAX_RETAINED_SLOTS_PER_ACCOUNT = 512`) so streaming `get_state_transitions_tx` flushes diff only written slots and keep read-only slots resident across flushes without cloning retained slots on L2 fee-token calls.
+  - Adds a 6 ms block-wide cap (`BLOCK_IN_FLIGHT_WAIT_BUDGET`) and 250k gas threshold (`IN_FLIGHT_WAIT_MIN_GAS`) on Core-0 waits in `WarmedTxs::take_or_wait`, using non-blocking `try_lock()` so Core 0 never parks on contended Wave-2 slots.
+  - Measured on 128-block real Mainnet replay (500 GiB RocksDB FlatKV DB): stacked on Wave 15, total block time drops 5,471.5 → 5,373.6 ms (−97.9 ms), `p50` drops 15.89 → 15.10 ms (−5.0%), `p90` 35.15 → 33.54 ms (−4.6%), `p95` 54.15 → 51.15 ms (−5.5%), and `ex3` throughput improves −4.2% (1.55 → 1.61 Ggas/s, −19.0% vs pre-wave `main`); standalone vs Wave 14 `ex3` improves −2.2% (and −2.0% on simulated 12-CPU NUC).
+
 ### 2026-12-02
 
 - Pre-slot mempool `WarmedTx` reuse, pooled flat chronological `StateJournal`, concurrent Wave-2 + split heavy-sender overlay warming, continued zero-alloc `Trie::prefetch_sorted`, immutable `BLOCKHASH` ancestor walk, payload tx-hash seeding, and LEVM hot-path optimizations (Wave 8A+8B, pure safe Rust, zero DB schema changes):

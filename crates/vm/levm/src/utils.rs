@@ -99,6 +99,7 @@ pub fn restore_cache_state(
             .ok_or(InternalError::AccountNotFound)?;
 
         account.storage.insert(key, value);
+        db.mark_storage_dirty(address, key);
     }
 
     // Evict codes the reverted frame(s) deployed: a stale by-hash cache entry

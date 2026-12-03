@@ -758,19 +758,46 @@ fn transfer_fee_token(vm: &mut VM<'_>, data: Bytes) -> Result<(), VMError> {
         return Err(VMError::from(TxValidationError::InsufficientAccountFunds));
     }
     let new_storage = db_clone.get_account(fee_token)?.storage.clone();
-    let current_storage = vm.db.get_account(fee_token)?.storage.clone();
+    let (current_storage, fee_token_destroyed) = {
+        let acc = vm.db.get_account(fee_token)?;
+        (
+            acc.storage.clone(),
+            matches!(
+                acc.status,
+                crate::account::AccountStatus::Destroyed
+                    | crate::account::AccountStatus::DestroyedModified
+            ),
+        )
+    };
+    let sim_initial_storage = db_clone
+        .initial_accounts_state
+        .get(&fee_token)
+        .map(|acc| &acc.storage);
 
-    // Back up original values for changed slots so restore_cache_state can revert them
+    // Back up original values for changed slots so restore_cache_state can revert them,
+    // and record only the actually changed/removed keys as dirty for streaming flushes.
+    // Reuse the simulation's saved preimage for ordinary uncached slots (avoiding a duplicate
+    // store read), while preserving the pre-Cancun `Destroyed`/`DestroyedModified` zero rule.
     for (key, new_value) in &new_storage {
-        let old_value = current_storage.get(key).copied().unwrap_or_default();
+        let old_value = if let Some(&v) = current_storage.get(key) {
+            v
+        } else if fee_token_destroyed {
+            U256::zero()
+        } else if let Some(&v) = sim_initial_storage.and_then(|s| s.get(key)) {
+            v
+        } else {
+            vm.db.storage_value(fee_token, *key)?
+        };
         if old_value != *new_value {
             vm.backup_storage_slot(fee_token, *key, old_value)?;
+            vm.db.mark_storage_dirty(fee_token, *key);
         }
     }
     // Back up slots that will be removed by the bulk replacement
     for (key, &old_value) in &current_storage {
         if !new_storage.contains_key(key) {
             vm.backup_storage_slot(fee_token, *key, old_value)?;
+            vm.db.mark_storage_dirty(fee_token, *key);
         }
     }
 
