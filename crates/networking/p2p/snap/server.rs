@@ -75,25 +75,35 @@ pub async fn process_storage_ranges_request(
         let mut bytes_used = 0;
 
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
-        // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
+        // storage trie, and a list of accounts with empty storage returns nothing, so the byte
         // budget alone wouldn't bound the walk. Partial responses are protocol-legal.
         for hashed_address in request.account_hashes.into_iter().take(MAX_SERVE_LOOKUPS) {
             let mut account_slots = vec![];
             let mut res_capped = false;
 
-            if let Some(storage_iter) =
-                store.iter_storage_from(request.root_hash, hashed_address, request.starting_hash)?
-            {
-                for (hash, data) in storage_iter {
-                    debug_assert!(hash >= request.starting_hash);
-                    bytes_used += 64_u64; // slot size
-                    account_slots.push(StorageSlot { hash, data });
-                    if hash >= request.limit_hash || bytes_used >= byte_budget {
-                        if bytes_used >= byte_budget {
-                            res_capped = true;
-                        }
-                        break;
+            // The spec requires an empty reply when any requested account is absent: skipping
+            // it would shift the later slot lists onto the wrong requested accounts.
+            let Some(storage_iter) = store.iter_storage_from(
+                request.root_hash,
+                hashed_address,
+                request.starting_hash,
+            )?
+            else {
+                return Ok(StorageRanges {
+                    id: request.id,
+                    slots: vec![],
+                    proof: vec![],
+                });
+            };
+            for (hash, data) in storage_iter {
+                debug_assert!(hash >= request.starting_hash);
+                bytes_used += 64_u64; // slot size
+                account_slots.push(StorageSlot { hash, data });
+                if hash >= request.limit_hash || bytes_used >= byte_budget {
+                    if bytes_used >= byte_budget {
+                        res_capped = true;
                     }
+                    break;
                 }
             }
 
@@ -112,8 +122,8 @@ pub async fn process_storage_ranges_request(
                 ));
             }
 
-            // Absent accounts / empty ranges return no slots and aren't included; the
-            // lookup-count cap (not a byte charge) bounds an all-miss `account_hashes` walk.
+            // Empty ranges return no slots and aren't included; the lookup-count cap (not a
+            // byte charge) bounds a walk over many accounts with empty storage.
             if !account_slots.is_empty() {
                 slots.push(account_slots);
             }
