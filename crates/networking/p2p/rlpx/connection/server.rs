@@ -532,7 +532,7 @@ pub struct PeerConnectionServer {
     _admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
-#[actor(protocol = PeerConnectionServerProtocol)]
+#[actor(protocol = PeerConnectionServerProtocol, allow_shared_state)]
 impl PeerConnectionServer {
     #[started]
     async fn started(&mut self, ctx: &Context<Self>) {

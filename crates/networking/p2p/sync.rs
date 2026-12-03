@@ -621,8 +621,7 @@ impl SyncError {
             // slow handler — requests use spawned-concurrency's 5s default
             // timeout); a stopped actor means p2p is shutting down and must
             // stay fatal.
-            SyncError::PeerTableError(ActorError::RequestTimeout) => true,
-            SyncError::PeerTableError(ActorError::ActorStopped) => false,
+            SyncError::PeerTableError(error) => error.is_timeout(),
             SyncError::Chain(_)
             | SyncError::Store(_)
             | SyncError::Send(_)
