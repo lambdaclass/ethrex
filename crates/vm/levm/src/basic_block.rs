@@ -16,10 +16,8 @@
 
 use crate::{
     call_frame::CallFrame,
-    environment::Environment,
-    errors::VMError,
     opcode_handlers::{
-        arithmetic::{sign_extend, wrapping_mul},
+        arithmetic::wrapping_mul,
         bitwise_comparison::{shift_left, shift_right, store_u64},
     },
 };
@@ -27,7 +25,6 @@ use ethrex_common::{
     H256, U256,
     types::{BYTECODE_PADDING, Code},
 };
-use ethrex_crypto::Crypto;
 use std::{
     cell::RefCell,
     collections::hash_map::RandomState,
@@ -598,18 +595,13 @@ fn classify_pure_op(op: u8) -> Option<(u16, i32, i32, usize)> {
         0x90..=0x9F => Some((3, i32::from(op - 0x8F) + 1, 0, 1)),
         // VeryLow (3 gas) binary ALU / comparison / bitwise / shift ops
         0x01 | 0x03 | 0x10..=0x14 | 0x16..=0x18 | 0x1A..=0x1D => Some((3, 2, -1, 1)),
-        // VeryLow (3 gas) unary ops: ISZERO, NOT, CALLDATALOAD
-        0x15 | 0x19 | 0x35 => Some((3, 1, 0, 1)),
-        // Low (5 gas) binary: MUL, DIV, SDIV, MOD, SMOD, SIGNEXTEND
-        0x02 | 0x04..=0x07 | 0x0B => Some((5, 2, -1, 1)),
-        // Mid (8 gas) ternary: ADDMOD, MULMOD
-        0x08 | 0x09 => Some((8, 3, -2, 1)),
-        // Base (2 gas) pure frame/env pushes (none of these touch BlockEnvReads):
-        // ADDRESS, ORIGIN, CALLER, CALLVALUE, CALLDATASIZE, CODESIZE, GASPRICE,
-        // RETURNDATASIZE, NUMBER, CHAINID, BASEFEE, PC, MSIZE
-        0x30 | 0x32..=0x34 | 0x36 | 0x38 | 0x3A | 0x3D | 0x43 | 0x46 | 0x48 | 0x58 | 0x59 => {
-            Some((2, 0, 1, 1))
-        }
+        // VeryLow (3 gas) unary ops: ISZERO, NOT
+        0x15 | 0x19 => Some((3, 1, 0, 1)),
+        // Low (5 gas) binary: MUL, DIV, MOD
+        0x02 | 0x04 | 0x06 => Some((5, 2, -1, 1)),
+        // Base (2 gas) pure frame-metadata pushes:
+        // ADDRESS, CALLER, CALLVALUE, CALLDATASIZE, CODESIZE, RETURNDATASIZE, PC, MSIZE
+        0x30 | 0x33 | 0x34 | 0x36 | 0x38 | 0x3D | 0x58 | 0x59 => Some((2, 0, 1, 1)),
         _ => None,
     }
 }
@@ -816,13 +808,7 @@ fn u256_from_20_be(bytes: &[u8; 20]) -> U256 {
     clippy::indexing_slicing,
     reason = "caller verified gas, stack depth bounds, and analyzed bytecode range"
 )]
-pub(crate) fn execute_fused_block(
-    frame: &mut CallFrame,
-    env: &Environment,
-    crypto: &dyn Crypto,
-    start_pc: usize,
-    end_pc: usize,
-) -> Result<(), VMError> {
+pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc: usize) {
     let mut pc = start_pc;
     let mut sp = frame.stack.offset;
     let vals = frame.stack.values.as_mut_ptr();
@@ -927,78 +913,11 @@ pub(crate) fn execute_fused_block(
                 let slot = &mut *vals.add(sp);
                 *slot = ethrex_crypto::u256_div::div(a, *slot);
             },
-            0x05 => unsafe {
-                let mut lhs = *vals.add(sp);
-                sp += 1;
-                let slot = &mut *vals.add(sp);
-                let mut rhs = *slot;
-                let mut sign = false;
-                if lhs.bit(255) {
-                    lhs = U256::zero().overflowing_sub(lhs).0;
-                    sign = !sign;
-                }
-                if rhs.bit(255) {
-                    rhs = U256::zero().overflowing_sub(rhs).0;
-                    sign = !sign;
-                }
-                let mut res = ethrex_crypto::u256_div::div(lhs, rhs);
-                if sign {
-                    res = U256::zero().overflowing_sub(res).0;
-                }
-                *slot = res;
-            },
             0x06 => unsafe {
                 let a = *vals.add(sp);
                 sp += 1;
                 let slot = &mut *vals.add(sp);
                 *slot = ethrex_crypto::u256_div::rem(a, *slot);
-            },
-            0x07 => unsafe {
-                let mut lhs = *vals.add(sp);
-                sp += 1;
-                let slot = &mut *vals.add(sp);
-                let mut rhs = *slot;
-                let sign = lhs.bit(255);
-                if sign {
-                    lhs = (!lhs).overflowing_add(U256::one()).0;
-                }
-                if rhs.bit(255) {
-                    rhs = (!rhs).overflowing_add(U256::one()).0;
-                }
-                let mut res = ethrex_crypto::u256_div::rem(lhs, rhs);
-                if sign {
-                    res = (!res).overflowing_add(U256::one()).0;
-                }
-                *slot = res;
-            },
-            0x08 => unsafe {
-                let lhs = *vals.add(sp);
-                let rhs = *vals.add(sp + 1);
-                sp += 2;
-                let slot = &mut *vals.add(sp);
-                *slot = ethrex_crypto::u256_div::add_mod(lhs, rhs, *slot);
-            },
-            0x09 => unsafe {
-                let multiplicand = *vals.add(sp);
-                let multiplier = *vals.add(sp + 1);
-                sp += 2;
-                let slot = &mut *vals.add(sp);
-                let modulus = *slot;
-                if modulus.is_zero() || multiplicand.is_zero() || multiplier.is_zero() {
-                    store_u64(slot, 0);
-                } else {
-                    let a_bytes = multiplicand.to_big_endian();
-                    let b_bytes = multiplier.to_big_endian();
-                    let m_bytes = modulus.to_big_endian();
-                    let result_bytes = crypto.mulmod256(&a_bytes, &b_bytes, &m_bytes);
-                    *slot = ethrex_common::utils::u256_from_big_endian_const(result_bytes);
-                }
-            },
-            0x0B => unsafe {
-                let index = *vals.add(sp);
-                sp += 1;
-                let slot = &mut *vals.add(sp);
-                *slot = sign_extend(index, *slot);
             },
             0x10 => unsafe {
                 let a = *vals.add(sp);
@@ -1116,10 +1035,6 @@ pub(crate) fn execute_fused_block(
                 sp -= 1;
                 unsafe { *vals.add(sp) = u256_from_20_be(&frame.to.0) };
             }
-            0x32 => {
-                sp -= 1;
-                unsafe { *vals.add(sp) = u256_from_20_be(&env.origin.0) };
-            }
             0x33 => {
                 sp -= 1;
                 unsafe { *vals.add(sp) = u256_from_20_be(&frame.msg_sender.0) };
@@ -1128,13 +1043,6 @@ pub(crate) fn execute_fused_block(
                 sp -= 1;
                 unsafe { *vals.add(sp) = frame.msg_value };
             }
-            0x35 => unsafe {
-                let slot = &mut *vals.add(sp);
-                *slot = match usize::try_from(*slot) {
-                    Ok(offset) => frame.calldata.load_word(offset)?,
-                    Err(_) => U256::zero(),
-                };
-            },
             0x36 => {
                 sp -= 1;
                 unsafe { store_u64(&mut *vals.add(sp), frame.calldata.len() as u64) };
@@ -1143,25 +1051,9 @@ pub(crate) fn execute_fused_block(
                 sp -= 1;
                 unsafe { store_u64(&mut *vals.add(sp), frame.bytecode.len() as u64) };
             }
-            0x3A => {
-                sp -= 1;
-                unsafe { *vals.add(sp) = env.gas_price };
-            }
             0x3D => {
                 sp -= 1;
                 unsafe { store_u64(&mut *vals.add(sp), frame.sub_return_data.len() as u64) };
-            }
-            0x43 => {
-                sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), env.block_number) };
-            }
-            0x46 => {
-                sp -= 1;
-                unsafe { *vals.add(sp) = env.chain_id };
-            }
-            0x48 => {
-                sp -= 1;
-                unsafe { *vals.add(sp) = env.base_fee_per_gas };
             }
             0x58 => {
                 sp -= 1;
@@ -1179,7 +1071,6 @@ pub(crate) fn execute_fused_block(
 
     frame.stack.offset = sp;
     frame.pc = pc;
-    Ok(())
 }
 
 #[cfg(test)]
