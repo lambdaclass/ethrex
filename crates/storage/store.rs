@@ -1141,8 +1141,9 @@ impl Store {
         &self,
         block_hash: BlockHash,
     ) -> Result<Option<BlockBody>, StoreError> {
-        if let Some(b) = self.buffer()?.get_body(&block_hash) {
-            return Ok(Some(b));
+        let buffered = self.buffer()?.get_buffered_block(&block_hash);
+        if let Some(b) = buffered {
+            return Ok(Some(b.body.clone()));
         }
         self.read_async(BODIES, block_hash.encode_to_vec())
             .await?
@@ -2116,13 +2117,17 @@ impl Store {
         start_index: u64,
         max_count: Option<usize>,
     ) -> Result<Vec<Receipt>, StoreError> {
-        if let Some(all) = self.buffer()?.get_receipts(block_hash) {
-            let start = start_index as usize;
-            let slice = all.into_iter().skip(start);
-            return Ok(match max_count {
-                Some(max) => slice.take(max).collect(),
-                None => slice.collect(),
-            });
+        let buffered = self.buffer()?.get_buffered_block(block_hash);
+        if let Some(b) = buffered {
+            let start = usize::try_from(start_index).unwrap_or(usize::MAX);
+            if start >= b.receipts.len() {
+                return Ok(Vec::new());
+            }
+            let end = match max_count {
+                Some(max) => start.saturating_add(max).min(b.receipts.len()),
+                None => b.receipts.len(),
+            };
+            return Ok(b.receipts[start..end].to_vec());
         }
         let backend = self.backend.clone();
         let block_hash = *block_hash;

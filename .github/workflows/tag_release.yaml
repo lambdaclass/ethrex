@@ -10,12 +10,15 @@ on:
       - main
   workflow_dispatch:
 
-# Ensure back-to-back merges to `main` cancel superseded `:main` image builds so an
-# older run can never finish last and overwrite `ghcr.io/lambdaclass/ethrex:main`.
+# Ensure back-to-back pushes to `main` cancel superseded `:main` image builds so an
+# older run can never finish last and overwrite `ghcr.io/lambdaclass/ethrex:main`,
+# while manual `workflow_dispatch` dry runs stay in a separate concurrency group.
+# Push builds keep the existing `ethrex-release-<ref>` group name so rollout cancels
+# any already-running push build seamlessly.
 # Tag releases (`refs/tags/v*`) use distinct per-tag groups and are never cancelled.
 concurrency:
-  group: ethrex-release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  group: ${{ github.event_name == 'workflow_dispatch' && format('ethrex-release-dispatch-{0}', github.ref) || format('ethrex-release-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 permissions:
   contents: write

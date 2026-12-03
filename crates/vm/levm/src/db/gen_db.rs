@@ -813,23 +813,25 @@ impl GeneralizedDatabase {
         address: Address,
         key: H256,
     ) -> Result<U256, InternalError> {
-        if let Some(account) = self.current_accounts_state.get(&address) {
-            if let Some(value) = account.storage.get(&key) {
-                return Ok(*value);
-            }
-            // If the account was destroyed and then created then we cannot rely on the DB to obtain storage values
-            if account.status == AccountStatus::DestroyedModified {
-                return Ok(U256::zero());
-            }
-        } else {
-            // When requesting storage of an account we should've previously requested and cached the account
+        // When requesting storage of an account we should've previously requested and cached the account
+        let Some(account) = self.current_accounts_state.get_mut(&address) else {
             return Err(InternalError::AccountNotFound);
+        };
+        if let Some(value) = account.storage.get(&key) {
+            return Ok(*value);
+        }
+        // If the account was destroyed and then created then we cannot rely on the DB to obtain storage values
+        if account.status == AccountStatus::DestroyedModified {
+            return Ok(U256::zero());
         }
 
-        // Lazy-BAL hook: copy result out BEFORE taking &mut on current_accounts_state
-        // so the immutable borrow of lazy_bal is released before the mutable reborrow.
+        // The BAL cursor and `initial_accounts_state` are fields other than
+        // `current_accounts_state`, so `account` stays borrowed across both lookups below, and a
+        // hit fills it in without looking it up again.
+
+        // Lazy-BAL hook.
         #[cfg(feature = "rayon")]
-        let bal_hit: Option<U256> = self.lazy_bal.as_ref().and_then(|cursor| {
+        if let Some(value) = self.lazy_bal.as_ref().and_then(|cursor| {
             debug_assert!(
                 cursor.bal_index >= 1,
                 "LazyBalCursor bal_index must be >= 1"
@@ -837,13 +839,7 @@ impl GeneralizedDatabase {
             let max_idx = cursor.bal_index.saturating_sub(1);
             let &acct_idx = cursor.index.addr_to_idx.get(&address)?;
             seed_one_storage_slot_from_bal(&cursor.bal, &cursor.index, acct_idx, key, max_idx)
-        });
-        #[cfg(feature = "rayon")]
-        if let Some(value) = bal_hit {
-            let account = self
-                .current_accounts_state
-                .get_mut(&address)
-                .ok_or(InternalError::AccountNotFound)?;
+        }) {
             account.storage.insert(key, value);
             return Ok(value);
         }
@@ -854,22 +850,18 @@ impl GeneralizedDatabase {
         // only has the stale pre-block value (in-block writes go to the merkleizer, never back to
         // the store). Reading `initial` first returns the committed value and keeps the slot in
         // `initial` (the diff baseline), so the invariant "every key in `current.storage` is also
-        // in `initial.storage`" is preserved. `.copied()` releases the immutable borrow before
-        // the mutable one below.
+        // in `initial.storage`" is preserved.
         if let Some(value) = self
             .initial_accounts_state
             .get(&address)
-            .and_then(|account| account.storage.get(&key))
+            .and_then(|initial| initial.storage.get(&key))
             .copied()
         {
-            let account = self
-                .current_accounts_state
-                .get_mut(&address)
-                .ok_or(InternalError::AccountNotFound)?;
             account.storage.insert(key, value);
             return Ok(value);
         }
 
+        // The store read borrows the whole database, so the account is looked up again after it.
         let value = self.get_value_from_database(address, key)?;
 
         // Cache-fill only: this is a read-path miss, not a state mutation.

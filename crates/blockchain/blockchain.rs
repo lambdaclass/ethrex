@@ -1756,6 +1756,17 @@ impl Blockchain {
         // Done channel: workers report completion status.
         let (done_tx, done_rx) = cb::unbounded::<Result<(), StoreError>>();
 
+        // On hybrid/low-core hosts (`<= 12` fast CPUs, e.g. 6P+8E NUCs), cap the number of
+        // merkle shards actively crunching trie I/O & Keccak *while execution is still streaming*
+        // (`!routing_complete`) so Core 0 never gets preempted or pushed onto an E-core.
+        // Once `FinishRouting` arrives (`merkle_drain`), all 16 shards run completely ungated.
+        // Permits are only ever held around non-blocking local trie work (never across `recv`),
+        // so deadlock between the 16 cross-communicating shards is impossible.
+        let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+        let merkle_exec_gate =
+            (fast_cpus <= 12).then(|| MerkleExecGate::new((fast_cpus / 2).clamp(2, 6)));
+        let merkle_exec_gate_ref = merkle_exec_gate.as_ref();
+
         // Run workers + coordination on the persistent pool.
         // Workers and watcher are spawned as pool tasks; the coordination logic
         // (dispatching messages, collecting results) runs on the calling thread
@@ -1778,6 +1789,7 @@ impl Blockchain {
                             all_senders,
                             shutdown_rx,
                             warming_done,
+                            merkle_exec_gate_ref,
                         )
                     }));
                     let result = match result {
@@ -1864,6 +1876,13 @@ impl Blockchain {
                         })
                         .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
                 }
+            }
+
+            // Execution has finished streaming updates: lift the NUC merkle concurrency gate
+            // immediately and wake any waiting shard workers so queued drain work runs at full
+            // 16-shard parallelism without waiting for the `RoutingDone` barrier.
+            if let Some(gate) = merkle_exec_gate_ref {
+                gate.release_all();
             }
 
             // Send FinishRouting — workers self-synchronize via RoutingDone exchange.
@@ -5219,6 +5238,73 @@ fn flush_storage_buffer(
     Ok(())
 }
 
+/// Lightweight counting semaphore used on hybrid/low-core hosts (`<= 12` fast CPUs) to cap
+/// how many of the 16 merkle shard workers actively crunch trie I/O & Keccak *while block
+/// execution is still streaming*. Released immediately via [`Self::release_all`] once execution
+/// closes the update channel, and never held across channel `recv`, so deadlock is impossible.
+struct MerkleExecGate {
+    state: std::sync::Mutex<usize>,
+    cvar: std::sync::Condvar,
+    limit: usize,
+    released: AtomicBool,
+}
+
+struct MerkleExecPermit<'a>(&'a MerkleExecGate);
+
+impl MerkleExecGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(0),
+            cvar: std::sync::Condvar::new(),
+            limit: limit.max(1),
+            released: AtomicBool::new(false),
+        }
+    }
+
+    fn acquire(&self) -> Option<MerkleExecPermit<'_>> {
+        if self.released.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut active = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active >= self.limit && !self.released.load(Ordering::Acquire) {
+            active = self
+                .cvar
+                .wait(active)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if self.released.load(Ordering::Acquire) {
+            return None;
+        }
+        *active += 1;
+        Some(MerkleExecPermit(self))
+    }
+
+    fn release_all(&self) {
+        self.released.store(true, Ordering::Release);
+        let _guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cvar.notify_all();
+    }
+}
+
+impl Drop for MerkleExecPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        self.0.cvar.notify_one();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_subtrie(
     storage: Store,
     rx: cb::Receiver<WorkerRequest>,
@@ -5227,6 +5313,7 @@ fn handle_subtrie(
     worker_senders: Vec<cb::Sender<WorkerRequest>>,
     shutdown_rx: cb::Receiver<()>,
     warming_done: &AtomicBool,
+    exec_gate: Option<&MerkleExecGate>,
 ) -> Result<(), StoreError> {
     let mut state_trie = storage.open_state_trie(parent_state_root)?;
     let mut storage_nodes: Vec<(H256, Vec<TrieNode>)> = vec![];
@@ -5310,6 +5397,7 @@ fn handle_subtrie(
                         return Err(StoreError::Custom("shard worker shutdown".into()));
                     }
                     if dirty {
+                        let _permit = exec_gate.and_then(|g| g.acquire());
                         // Once warming is done, apply the buffered slots while execution
                         // still runs, so the drain after its last update only has what
                         // arrived since. Batches of one trie apply in arrival order, so the
@@ -5380,6 +5468,7 @@ fn handle_subtrie(
                 removed,
                 removed_storage,
             } => {
+                let _permit = exec_gate.and_then(|g| g.acquire());
                 let senders = worker_senders
                     .as_ref()
                     .expect("ProcessAccount after collection started");
@@ -5524,6 +5613,7 @@ fn handle_subtrie(
                     .or_insert_with(|| (storage_root, Vec::new()));
                 buf.1.push((key, value));
                 if buf.1.len() >= STREAM_STORAGE_FLUSH_BATCH {
+                    let _permit = exec_gate.and_then(|g| g.acquire());
                     let (root, slots) = storage_buffer
                         .remove(&prefix)
                         .expect("buffer just inserted");

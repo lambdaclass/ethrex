@@ -6,12 +6,14 @@
 use crate::{
     errors::{OpcodeResult, VMError},
     gas_cost,
+    hash_memo::keccak64,
     memory::calculate_memory_size,
     opcode_handlers::OpcodeHandler,
     utils::size_offset_to_usize,
     vm::VM,
 };
 use ethrex_common::{U256, utils::u256_from_big_endian_const};
+use ethrex_crypto::Crypto;
 
 /// `keccak256("")` as a `U256`. Returned directly for zero-length input so we
 /// skip the permutation entirely; the result is a well-known constant
@@ -22,6 +24,16 @@ const EMPTY_KECCAK_U256: U256 = U256([
     0x927e7db2dcc703c0,
     0xc5d2460186f7233c,
 ]);
+
+/// The Keccak-256 hash of `bytes`. A mapping key and its slot, 64 bytes, are often hashed again
+/// soon, so 64-byte inputs go through this thread's recent hashes: see `hash_memo`.
+#[inline(always)]
+fn keccak(crypto: &dyn Crypto, bytes: &[u8]) -> [u8; 32] {
+    match <&[u8; 64]>::try_from(bytes) {
+        Ok(input) => keccak64(input, |input| crypto.keccak256(input)).0,
+        Err(_) => crypto.keccak256(bytes),
+    }
+}
 
 pub struct OpKeccak256Handler;
 impl OpcodeHandler for OpKeccak256Handler {
@@ -59,7 +71,7 @@ impl OpcodeHandler for OpKeccak256Handler {
             let digest = vm
                 .current_call_frame
                 .memory
-                .with_range(offset, len, |bytes| crypto.keccak256(bytes))?;
+                .with_range(offset, len, |bytes| keccak(crypto, bytes))?;
             u256_from_big_endian_const(digest)
         } else {
             vm.current_call_frame
@@ -72,7 +84,7 @@ impl OpcodeHandler for OpKeccak256Handler {
             let digest = vm
                 .current_call_frame
                 .memory
-                .with_range(offset, len, |bytes| crypto.keccak256(bytes))?;
+                .with_range(offset, len, |bytes| keccak(crypto, bytes))?;
             u256_from_big_endian_const(digest)
         };
         *vm.current_call_frame.stack.top_mut()? = hash;

@@ -86,10 +86,7 @@ impl Hook for DefaultHook {
         }
 
         // (1) GASLIMIT_PRICE_PRODUCT_OVERFLOW
-        let gaslimit_price_product = vm
-            .env
-            .gas_price
-            .checked_mul(vm.env.gas_limit.into())
+        let gaslimit_price_product = checked_mul_small(vm.env.gas_price, vm.env.gas_limit.into())
             .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
 
         validate_sender_balance(vm, sender_info.balance)?;
@@ -362,10 +359,7 @@ impl Hook for DefaultHook {
             let gas_to_return = gas_limit
                 .checked_sub(effective_regular)
                 .ok_or(InternalError::Underflow)?;
-            let wei_return_amount = vm
-                .env
-                .gas_price
-                .checked_mul(U256::from(gas_to_return))
+            let wei_return_amount = checked_mul_small(vm.env.gas_price, U256::from(gas_to_return))
                 .ok_or(InternalError::Overflow)?;
             vm.increase_account_balance(vm.env.origin, wei_return_amount)?;
             return Ok(());
@@ -474,10 +468,7 @@ pub fn refund_sender(
         .checked_sub(gas_spent)
         .ok_or(InternalError::Underflow)?;
 
-    let wei_return_amount = vm
-        .env
-        .gas_price
-        .checked_mul(U256::from(gas_to_return))
+    let wei_return_amount = checked_mul_small(vm.env.gas_price, U256::from(gas_to_return))
         .ok_or(InternalError::Overflow)?;
 
     vm.increase_account_balance(vm.env.origin, wei_return_amount)?;
@@ -520,8 +511,7 @@ pub fn pay_coinbase(vm: &mut VM<'_>, gas_to_pay: u64) -> Result<(), VMError> {
         vm.env.gas_price.saturating_sub(vm.env.base_fee_per_gas)
     };
 
-    let coinbase_fee = U256::from(gas_to_pay)
-        .checked_mul(priority_fee_per_gas)
+    let coinbase_fee = checked_mul_small(U256::from(gas_to_pay), priority_fee_per_gas)
         .ok_or(InternalError::Overflow)?;
 
     // Per EIP-7928: Coinbase must appear in BAL when there's a user transaction,
@@ -875,12 +865,11 @@ pub fn validate_sender_balance(vm: &mut VM<'_>, sender_balance: U256) -> Result<
 
     // For the transaction to be valid the sender account has to have a balance >= gas_price * gas_limit + value if tx is type 0 and 1
     // balance >= max_fee_per_gas * gas_limit + value + blob_gas_cost if tx is type 2 or 3
-    let gas_fee_for_valid_tx = vm
-        .env
-        .tx_max_fee_per_gas
-        .unwrap_or(vm.env.gas_price)
-        .checked_mul(vm.env.gas_limit.into())
-        .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
+    let gas_fee_for_valid_tx = checked_mul_small(
+        vm.env.tx_max_fee_per_gas.unwrap_or(vm.env.gas_price),
+        vm.env.gas_limit.into(),
+    )
+    .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
 
     let balance_for_valid_tx = gas_fee_for_valid_tx
         .checked_add(value)
