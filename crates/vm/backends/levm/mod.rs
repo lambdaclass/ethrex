@@ -1268,6 +1268,14 @@ impl WarmedTx {
                 return Ok(false);
             }
         }
+        // Skipping the store for keys the block has not touched relies on an invariant:
+        // a `WarmedTx` captured with `base_is_parent_store == true` read only parent-state
+        // values. That includes the Wave-2 re-warms and the Wave-1 fallback that read through
+        // `OverlayDb` (`cid > 1`), which is sound only because every value published to the
+        // overlay is the canonical post-transaction value of a committed earlier transaction,
+        // and written keys are never evicted from the initial state for the rest of the block.
+        // A change that publishes non-canonical values to the overlay, or evicts written keys,
+        // must capture those runs with `base_is_parent_store == false`.
         let skip_store = same_parent_store
             && self.base_is_parent_store
             && db.shared_base.is_none()
@@ -3299,17 +3307,24 @@ impl DiscoveryDb {
         }
     }
 
+    // A poisoned lock must not drop misses: an empty `WarmMisses` means "every read came
+    // from the cache", which lets the pass's results be kept as parent-state results. Recover
+    // the guard instead, so a recorded miss is never lost and a pass is never mistaken for a
+    // clean one.
     fn record(&self, add: impl FnOnce(&mut WarmMisses)) {
-        if let Ok(mut misses) = self.misses.lock() {
-            add(&mut misses);
-        }
+        let mut misses = self
+            .misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        add(&mut misses);
     }
 
     fn take_misses(&self) -> WarmMisses {
-        self.misses
+        let mut misses = self
+            .misses
             .lock()
-            .map(|mut misses| std::mem::take(&mut *misses))
-            .unwrap_or_default()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *misses)
     }
 }
 
@@ -5809,12 +5824,11 @@ impl LEVM {
 
         let mut exec_results = exec_results?;
 
-        // `IndexedParallelIterator` (via `(0..n_txs).into_par_iter()`) preserves
-        // source-index order through `.map().collect()`, so `exec_results` is
-        // already sorted. The sort is kept as a defensive guard against a future
-        // refactor swapping in an unordered iterator; `sort_unstable_by_key` on
-        // an already-sorted slice is near-linear via pdqsort, so the cost is
-        // negligible.
+        // Required, not defensive: transactions are dispatched in `tx_order`
+        // (highest gas limit first), and the indexed parallel iterator collects
+        // results in that dispatch order, not in block order. This sort restores
+        // block order, which the gas-limit checks, receipts and BAL validation
+        // below depend on. Do not remove it.
         exec_results.sort_unstable_by_key(|(idx, _, _, _, _, _)| *idx);
 
         // 3. Gas limit check — must happen BEFORE BAL validation errors so that
