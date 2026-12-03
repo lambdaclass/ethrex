@@ -149,6 +149,28 @@ impl LevmDatabase for DynVmDatabase {
             .collect())
     }
 
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<
+        (
+            Vec<AccountState>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let (states, read_counts) =
+            <dyn VmDatabase>::get_account_states_batch_counted(self.as_ref(), addresses)
+                .map_err(|e| DatabaseError::Custom(e.to_string()))?;
+        Ok((
+            states
+                .into_iter()
+                .map(|opt| opt.unwrap_or_default())
+                .collect(),
+            read_counts,
+        ))
+    }
+
     fn code_cache_budget_bytes(&self) -> u64 {
         <dyn VmDatabase>::code_cache_budget_bytes(self.as_ref())
     }
@@ -177,6 +199,28 @@ impl LevmDatabase for DynVmDatabase {
             .collect())
     }
 
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(CoreAddress, CoreH256)],
+    ) -> Result<
+        (
+            Vec<CoreU256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let (values, read_counts) =
+            <dyn VmDatabase>::get_storage_slots_batch_counted(self.as_ref(), keys)
+                .map_err(|e| DatabaseError::Custom(e.to_string()))?;
+        Ok((
+            values
+                .into_iter()
+                .map(|opt| opt.unwrap_or_default())
+                .collect(),
+            read_counts,
+        ))
+    }
+
     fn get_block_hash(&self, block_number: u64) -> Result<CoreH256, DatabaseError> {
         <dyn VmDatabase>::get_block_hash(self.as_ref(), block_number)
             .map_err(|e| DatabaseError::Custom(e.to_string()))
@@ -200,8 +244,22 @@ impl LevmDatabase for DynVmDatabase {
             .map_err(|e| DatabaseError::Custom(e.to_string()))
     }
 
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[CoreH256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        <dyn VmDatabase>::get_account_codes_batch_counted(self.as_ref(), code_hashes)
+            .map_err(|e| DatabaseError::Custom(e.to_string()))
+    }
+
     fn get_code_metadata(&self, code_hash: CoreH256) -> Result<CodeMetadata, DatabaseError> {
-        <dyn VmDatabase>::get_code_metadata(self.as_ref(), code_hash)
+        store_read(|| <dyn VmDatabase>::get_code_metadata(self.as_ref(), code_hash))
             .map_err(|e| DatabaseError::Custom(e.to_string()))
     }
 }

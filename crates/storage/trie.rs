@@ -152,9 +152,10 @@ impl TrieDB for BackendTrieDB {
     fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
         let prefixed_key = self.make_key(key);
         let table = self.table_for_key(&prefixed_key);
-        self.read_view
-            .get(table, prefixed_key.as_ref())
-            .map_err(|e| TrieError::DbError(anyhow::anyhow!("Failed to get from database: {}", e)))
+        ethrex_common::utils::backend_read_metrics::timed(|| {
+            self.read_view.get(table, prefixed_key.as_ref())
+        })
+        .map_err(|e| TrieError::DbError(anyhow::anyhow!("Failed to get from database: {}", e)))
     }
 
     fn multi_get(&self, keys: &[Nibbles]) -> Vec<Result<Option<Vec<u8>>, TrieError>> {
@@ -314,7 +315,7 @@ impl TrieDB for BackendTrieDBLocked {
 
     fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
         let tx = self.tx_for_key(&key);
-        tx.get(key.as_ref())
+        ethrex_common::utils::backend_read_metrics::timed(|| tx.get(key.as_ref()))
             .map_err(|e| TrieError::DbError(anyhow::anyhow!("Failed to get from database: {}", e)))
     }
 

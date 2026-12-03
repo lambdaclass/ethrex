@@ -384,13 +384,7 @@ impl MempoolPrewarmer {
         }
         #[cfg(feature = "rayon")]
         {
-            let threads = prewarm_pool_threads(ethrex_common::utils::effective_fast_cpus());
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(|i| format!("prewarm-{i}"))
-                .build()
-                .inspect_err(|e| warn!("Mempool prewarm disabled: pool creation failed: {e}"))
-                .ok()?;
+            let max_workers = prewarm_pool_threads(ethrex_common::utils::effective_fast_cpus());
             let (sender, receiver) = mpsc::channel::<PrewarmRequest>();
             std::thread::Builder::new()
                 .name("mempool_prewarmer".to_string())
@@ -407,7 +401,7 @@ impl MempoolPrewarmer {
                         // disables itself for the rest of the process.
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                run_pass(&blockchain, &pool, req)
+                                run_pass(&blockchain, max_workers, req)
                             }));
                         if outcome.is_err() {
                             warn!("Prewarm pass panicked; worker continuing");
@@ -425,7 +419,7 @@ impl MempoolPrewarmer {
 }
 
 #[cfg(feature = "rayon")]
-fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmRequest) {
+fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     use crate::mempool::PendingTxFilter;
     use crate::vm::StoreVmDatabase;
     use ethrex_common::types::{
@@ -614,23 +608,23 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                         mtx.transaction().gas_limit(),
                     );
                 }
-                // `warm_txs_capturing` takes borrowed transactions directly from the `Arc`.
+                // `warm_txs_capturing` takes borrowed transactions directly from the `Arc` and
+                // caps concurrency to `max_workers` on the existing global Rayon pool.
                 let view: Vec<(&Transaction, Address)> = warm_set
                     .iter()
                     .map(|(mtx, s)| (mtx.transaction(), *s))
                     .collect();
-                let result = pool.install(|| {
-                    LEVM::warm_txs_capturing(
-                        &view,
-                        &header,
-                        cache_dyn.clone(),
-                        VMType::L1,
-                        &NativeCrypto,
-                        &should_stop,
-                        &vm_should_stop,
-                        Some(&prewarmed_txs),
-                    )
-                });
+                let result = LEVM::warm_txs_capturing(
+                    &view,
+                    &header,
+                    cache_dyn.clone(),
+                    VMType::L1,
+                    &NativeCrypto,
+                    &should_stop,
+                    &vm_should_stop,
+                    Some(&prewarmed_txs),
+                    Some(max_workers),
+                );
                 any_err |= result.is_err();
                 if !should_stop() {
                     record_warmed_senders(&warm_set, &mut warmed_senders);

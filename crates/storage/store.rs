@@ -1397,8 +1397,16 @@ impl Store {
         }
 
         let mut decoded: Option<Result<(Code, bool), StoreError>> = None;
+        let io_start =
+            ethrex_common::utils::backend_read_metrics::is_active().then(std::time::Instant::now);
+        let mut io_elapsed = None;
         self.backend
             .get_pinned_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut |bytes| {
+                // Stop timing before RLP/jumpdest decoding so legacy bitmap reconstruction
+                // CPU time is never charged to backend disk latency.
+                if let Some(start) = io_start {
+                    io_elapsed = Some(start.elapsed());
+                }
                 decoded = Some((|| {
                     let (bytecode_slice, jumpdests) = decode_bytes(bytes)?;
                     let (jumpdests, was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
@@ -1408,6 +1416,11 @@ impl Store {
                     ))
                 })());
             })?;
+        if let Some(start) = io_start {
+            ethrex_common::utils::backend_read_metrics::record_duration(
+                io_elapsed.unwrap_or_else(|| start.elapsed()),
+            );
+        }
         let Some(res) = decoded else {
             return Ok(None);
         };
@@ -1463,6 +1476,39 @@ impl Store {
         &self,
         code_hashes: &[H256],
     ) -> Result<Vec<Option<Code>>, StoreError> {
+        self.get_account_codes_batch_inner(code_hashes, false)
+            .map(|(codes, _)| codes)
+    }
+
+    /// Like [`Self::get_account_codes_batch`], also returning classified per-shard/per-read
+    /// backing-store counts (timed strictly before bytecode/jumpdest decoding and excluding
+    /// in-memory buffer and `account_code_cache` hits).
+    pub fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        StoreError,
+    > {
+        self.get_account_codes_batch_inner(code_hashes, true)
+    }
+
+    fn get_account_codes_batch_inner(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        StoreError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
         let mut out: Vec<Option<Code>> = vec![None; code_hashes.len()];
         // Positions to fill per distinct hash, so a repeated hash costs one read.
         let mut pending: HashMap<H256, Vec<usize>> = HashMap::new();
@@ -1485,7 +1531,7 @@ impl Store {
         }
 
         if pending.is_empty() {
-            return Ok(out);
+            return Ok((out, BatchReadCounts::ZERO));
         }
 
         let mut missing: Vec<H256> = pending.keys().copied().collect();
@@ -1531,74 +1577,118 @@ impl Store {
             let Some(bytes) = value else { return Ok(None) };
             decode_slice(hash, &bytes).map(Some)
         };
-        let decoded: Vec<Result<Option<Code>, StoreError>> = if shards > parallelism {
+        let (decoded, read_counts) = if shards > parallelism {
             let chunk = missing.len().div_ceil(shards);
             let rv = read_view.as_ref();
-            let read_shard = |hashes: &[H256]| -> Vec<Result<Option<Code>, StoreError>> {
+            let read_shard = |hashes: &[H256]| {
                 let keys: Vec<&[u8]> = hashes.iter().map(|h| h.as_bytes()).collect();
-                rv.multi_get(ACCOUNT_CODES, &keys)
+                let t = measure_io.then(std::time::Instant::now);
+                let raw = rv.multi_get(ACCOUNT_CODES, &keys);
+                let counts = t.map_or(BatchReadCounts::ZERO, |t| {
+                    BatchReadCounts::from_batch(t.elapsed(), keys.len())
+                });
+                let decoded: Vec<Result<Option<Code>, StoreError>> = raw
                     .into_iter()
                     .zip(hashes.iter())
                     .map(|(value, hash)| decode(hash, value?))
-                    .collect()
+                    .collect();
+                (decoded, counts)
             };
             std::thread::scope(|scope| {
                 let handles: Vec<_> = missing
                     .chunks(chunk)
                     .map(|ck| (ck, scope.spawn(move || read_shard(ck))))
                     .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|(shard, handle)| {
-                        // A panicked shard becomes an `Err` per key it covered, keeping
-                        // the results aligned with `missing` and leaving the caller's
-                        // best-effort handling to decide. Re-panicking here would
-                        // escalate a warm into taking down whatever runs it.
-                        handle.join().unwrap_or_else(|_| {
-                            shard
-                                .iter()
-                                .map(|_| {
-                                    Err(StoreError::Custom(
-                                        "account code shard panicked".to_string(),
-                                    ))
-                                })
-                                .collect()
-                        })
-                    })
-                    .collect()
+                let mut all = Vec::with_capacity(missing.len());
+                let mut counts = BatchReadCounts::ZERO;
+                for (shard, handle) in handles {
+                    // A panicked shard becomes an `Err` per key it covered, keeping
+                    // the results aligned with `missing` and leaving the caller's
+                    // best-effort handling to decide. Re-panicking here would
+                    // escalate a warm into taking down whatever runs it.
+                    match handle.join() {
+                        Ok((part, shard_counts)) => {
+                            counts = counts.merge(shard_counts);
+                            all.extend(part);
+                        }
+                        Err(_) => {
+                            all.extend(shard.iter().map(|_| {
+                                Err(StoreError::Custom(
+                                    "account code shard panicked".to_string(),
+                                ))
+                            }));
+                        }
+                    }
+                }
+                (all, counts)
             })
         } else if missing.len() <= 1 {
             let rv = read_view.as_ref();
-            missing
+            let mut counts = BatchReadCounts::ZERO;
+            let decoded: Vec<Result<Option<Code>, StoreError>> = missing
                 .iter()
                 .map(|hash| {
                     let mut out: Option<Result<Code, StoreError>> = None;
+                    let io_start = measure_io.then(std::time::Instant::now);
+                    let mut io_elapsed = None;
                     rv.get_pinned_with(ACCOUNT_CODES, hash.as_bytes(), &mut |bytes| {
+                        if let Some(start) = io_start {
+                            io_elapsed = Some(start.elapsed());
+                        }
                         out = Some(decode_slice(hash, bytes));
                     })?;
+                    if let Some(start) = io_start {
+                        counts = counts.merge(BatchReadCounts::from_batch(
+                            io_elapsed.unwrap_or_else(|| start.elapsed()),
+                            1,
+                        ));
+                    }
                     out.transpose()
                 })
-                .collect()
+                .collect();
+            (decoded, counts)
         } else {
             // Bounded Rayon fan-out of zero-copy pinned point gets (avoids copying up to
             // 24 KiB per bytecode before `Code::from_parts_unchecked`, never spawns unbounded
             // OS threads under concurrent callers like `warm_block_from_bal`, and keeps full
             // read concurrency even when io_uring is blocked at runtime).
             let rv = read_view.as_ref();
-            missing
+            let items: Vec<(Result<Option<Code>, StoreError>, BatchReadCounts)> = missing
                 .par_iter()
                 .map(|hash| {
                     let mut out: Option<Result<Code, StoreError>> = None;
-                    rv.get_pinned_with(ACCOUNT_CODES, hash.as_bytes(), &mut |bytes| {
-                        out = Some(decode_slice(hash, bytes));
-                    })?;
-                    out.transpose()
+                    let io_start = measure_io.then(std::time::Instant::now);
+                    let mut io_elapsed = None;
+                    if let Err(err) =
+                        rv.get_pinned_with(ACCOUNT_CODES, hash.as_bytes(), &mut |bytes| {
+                            if let Some(start) = io_start {
+                                io_elapsed = Some(start.elapsed());
+                            }
+                            out = Some(decode_slice(hash, bytes));
+                        })
+                    {
+                        return (Err(err), BatchReadCounts::ZERO);
+                    }
+                    let counts = io_start.map_or(BatchReadCounts::ZERO, |start| {
+                        BatchReadCounts::from_batch(
+                            io_elapsed.unwrap_or_else(|| start.elapsed()),
+                            1,
+                        )
+                    });
+                    (out.transpose(), counts)
                 })
-                .collect()
+                .collect();
+            let mut decoded = Vec::with_capacity(items.len());
+            let mut counts = BatchReadCounts::ZERO;
+            for (item, item_counts) in items {
+                decoded.push(item);
+                counts = counts.merge(item_counts);
+            }
+            (decoded, counts)
         };
 
         let mut fetched: Vec<Code> = Vec::new();
-        for (hash, code) in missing.iter().zip(decoded.into_iter()) {
+        for (hash, code) in missing.iter().zip(decoded) {
             let Some(code) = code? else { continue };
             for &i in pending.get(hash).into_iter().flatten() {
                 out[i] = Some(code.clone());
@@ -1616,7 +1706,7 @@ impl Store {
             }
         }
 
-        Ok(out)
+        Ok((out, read_counts))
     }
 
     /// Check if account code exists by its hash, without constructing the full `Code` struct.
@@ -1671,51 +1761,51 @@ impl Store {
         }
 
         // Try reading from metadata table
-        let metadata = if let Some(bytes) = self
-            .backend
-            .begin_read()?
-            .get(ACCOUNT_CODE_METADATA, code_hash.as_bytes())?
-        {
-            let length =
-                u64::from_be_bytes(bytes.try_into().map_err(|_| {
+        let metadata =
+            if let Some(bytes) = ethrex_common::utils::backend_read_metrics::timed(|| {
+                self.backend
+                    .begin_read()?
+                    .get(ACCOUNT_CODE_METADATA, code_hash.as_bytes())
+            })? {
+                let length = u64::from_be_bytes(bytes.try_into().map_err(|_| {
                     StoreError::Custom("Invalid metadata length encoding".to_string())
                 })?);
-            CodeMetadata { length }
-        } else {
-            // Fallback: load full code and extract length (auto-migration)
-            let Some(code) = self.get_account_code(code_hash)? else {
-                return Ok(None);
-            };
-            let metadata = CodeMetadata {
-                length: code.len() as u64,
-            };
+                CodeMetadata { length }
+            } else {
+                // Fallback: load full code and extract length (auto-migration)
+                let Some(code) = self.get_account_code(code_hash)? else {
+                    return Ok(None);
+                };
+                let metadata = CodeMetadata {
+                    length: code.len() as u64,
+                };
 
-            // Backfill the row for future reads, fire and forget.
-            //
-            // Only when a Tokio runtime is reachable: this read is on the execution
-            // path (`EXTCODESIZE`), which runs on rayon workers, and
-            // `tokio::task::spawn` panics outside a runtime. Skipping the backfill
-            // costs one code read the next time that hash is asked for; panicking
-            // would take the node down.
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let metadata_buf = metadata.length.to_be_bytes().to_vec();
-                let hash_key = code_hash.0.to_vec();
-                let backend = self.backend.clone();
-                handle.spawn(async move {
-                    if let Err(e) = async {
-                        let mut tx = backend.begin_write()?;
-                        tx.put(ACCOUNT_CODE_METADATA, &hash_key, &metadata_buf)?;
-                        tx.commit()
-                    }
-                    .await
-                    {
-                        tracing::warn!("Failed to write code metadata during backfill: {}", e);
-                    }
-                });
-            }
+                // Backfill the row for future reads, fire and forget.
+                //
+                // Only when a Tokio runtime is reachable: this read is on the execution
+                // path (`EXTCODESIZE`), which runs on rayon workers, and
+                // `tokio::task::spawn` panics outside a runtime. Skipping the backfill
+                // costs one code read the next time that hash is asked for; panicking
+                // would take the node down.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let metadata_buf = metadata.length.to_be_bytes().to_vec();
+                    let hash_key = code_hash.0.to_vec();
+                    let backend = self.backend.clone();
+                    handle.spawn(async move {
+                        if let Err(e) = async {
+                            let mut tx = backend.begin_write()?;
+                            tx.put(ACCOUNT_CODE_METADATA, &hash_key, &metadata_buf)?;
+                            tx.commit()
+                        }
+                        .await
+                        {
+                            tracing::warn!("Failed to write code metadata during backfill: {}", e);
+                        }
+                    });
+                }
 
-            metadata
-        };
+                metadata
+            };
 
         // Update cache
         self.code_metadata_cache
@@ -2310,10 +2400,12 @@ impl Store {
             return Ok(Some(last.hash()));
         }
         let txn = self.backend.begin_read()?;
-        txn.get(
-            CANONICAL_BLOCK_HASHES,
-            block_number.to_le_bytes().as_slice(),
-        )?
+        ethrex_common::utils::backend_read_metrics::timed(|| {
+            txn.get(
+                CANONICAL_BLOCK_HASHES,
+                block_number.to_le_bytes().as_slice(),
+            )
+        })?
         .map(|bytes| H256::decode(bytes.as_slice()))
         .transpose()
         .map_err(StoreError::from)
@@ -3977,19 +4069,29 @@ impl Store {
                     return decoded;
                 }
                 let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
+                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                    .then(std::time::Instant::now);
+                let mut io_elapsed = None;
                 let _ = self
                     .backend
                     .get_pinned_with(STORAGE_FLATKEYVALUE, &key, &mut |bytes| {
+                        if let Some(start) = io_start {
+                            io_elapsed = Some(start.elapsed());
+                        }
                         if !bytes.is_empty() {
                             decoded = U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode);
                         }
                     })?;
+                if let Some(start) = io_start {
+                    ethrex_common::utils::backend_read_metrics::record_duration(
+                        io_elapsed.unwrap_or_else(|| start.elapsed()),
+                    );
+                }
                 return decoded;
             }
         }
 
         let cache = self.gated_snapshot(state_root)?;
-        let read_view = self.backend.begin_read()?;
         let last_written = self.last_written()?;
         // When FKV is active the real storage root is in the flatkeyvalue store,
         // not in the account's RLP-encoded storage_root field. Use EMPTY_TRIE_HASH
@@ -3997,14 +4099,17 @@ impl Store {
         // deep-reorg overlay serves this root, keep the real root instead:
         // disk flat-KV may hold stale generator values, so reads must go through
         // the trie (see `TrieWrapper::flatkeyvalue_computed`).
-        let storage_root =
-            if Self::flatkeyvalue_computed_with_last_written(account_hash, &last_written)
-                && !cache.overlay_serves(state_root)
-            {
-                EMPTY_TRIE_HASH
-            } else {
-                storage_root
-            };
+        let use_fkv = Self::flatkeyvalue_computed_with_last_written(account_hash, &last_written)
+            && !cache.overlay_serves(state_root);
+        if !use_fkv && storage_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let read_view = self.backend.begin_read()?;
+        let storage_root = if use_fkv {
+            EMPTY_TRIE_HASH
+        } else {
+            storage_root
+        };
         let storage_trie = self.open_storage_trie_shared(
             account_hash,
             state_root,
@@ -4253,15 +4358,26 @@ impl Store {
                     return decoded;
                 }
                 let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
+                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                    .then(std::time::Instant::now);
+                let mut io_elapsed = None;
                 let _ = self
                     .backend
                     .get_pinned_with(ACCOUNT_FLATKEYVALUE, &key, &mut |bytes| {
+                        if let Some(start) = io_start {
+                            io_elapsed = Some(start.elapsed());
+                        }
                         if !bytes.is_empty() {
                             decoded = AccountState::decode(bytes)
                                 .map(Some)
                                 .map_err(StoreError::RLPDecode);
                         }
                     })?;
+                if let Some(start) = io_start {
+                    ethrex_common::utils::backend_read_metrics::record_duration(
+                        io_elapsed.unwrap_or_else(|| start.elapsed()),
+                    );
+                }
                 return decoded;
             }
         }
@@ -4295,8 +4411,42 @@ impl Store {
         state_root: H256,
         addresses: &[Address],
     ) -> Result<Vec<Option<AccountState>>, StoreError> {
+        self.get_account_states_batch_by_root_inner(state_root, addresses, false)
+            .map(|(states, _)| states)
+    }
+
+    /// Like [`Self::get_account_states_batch_by_root`], also returning classified per-shard
+    /// backing-store read counts (excluding in-memory `trie_cache` hits).
+    pub fn get_account_states_batch_by_root_counted(
+        &self,
+        state_root: H256,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<Option<AccountState>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        StoreError,
+    > {
+        self.get_account_states_batch_by_root_inner(state_root, addresses, true)
+    }
+
+    fn get_account_states_batch_by_root_inner(
+        &self,
+        state_root: H256,
+        addresses: &[Address],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<AccountState>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        StoreError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
         if addresses.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), BatchReadCounts::ZERO));
         }
 
         let last_written = self.last_written()?;
@@ -4355,6 +4505,7 @@ impl Store {
             }
         }
 
+        let mut read_counts = BatchReadCounts::ZERO;
         if !fkv_indices.is_empty() {
             // Sort by the prefixed (hashed-order) key so adjacent accounts land
             // in the same RocksDB data blocks, then read the sorted keys in
@@ -4369,34 +4520,55 @@ impl Store {
                 .map(|&i| leaf_paths[i].as_slice())
                 .collect();
             let shards = shard_count(keys.len());
-            let raw: Vec<Result<Option<Vec<u8>>, StoreError>> = if shards <= 1 {
-                read_view.multi_get(ACCOUNT_FLATKEYVALUE, &keys)
+            let (raw, fkv_counts) = if shards <= 1 {
+                let t = measure_io.then(std::time::Instant::now);
+                let raw = read_view.multi_get(ACCOUNT_FLATKEYVALUE, &keys);
+                let counts = t.map_or(BatchReadCounts::ZERO, |t| {
+                    BatchReadCounts::from_batch(t.elapsed(), keys.len())
+                });
+                (raw, counts)
             } else {
                 let chunk = keys.len().div_ceil(shards);
                 let rv = read_view.as_ref();
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = keys
                         .chunks(chunk)
-                        .map(|ck| scope.spawn(move || rv.multi_get(ACCOUNT_FLATKEYVALUE, ck)))
+                        .map(|ck| {
+                            scope.spawn(move || {
+                                let t = measure_io.then(std::time::Instant::now);
+                                let part = rv.multi_get(ACCOUNT_FLATKEYVALUE, ck);
+                                let counts = t.map_or(BatchReadCounts::ZERO, |t| {
+                                    BatchReadCounts::from_batch(t.elapsed(), ck.len())
+                                });
+                                (part, counts)
+                            })
+                        })
                         .collect();
-                    handles
-                        .into_iter()
+                    let mut all = Vec::with_capacity(keys.len());
+                    let mut shard_counts = BatchReadCounts::ZERO;
+                    for h in handles {
                         // A panicked shard yields one Err element rather than
                         // re-panicking the whole node; the consumer's `?` below
                         // surfaces it to the caller. Every caller of this batch
                         // treats a failed warm as best-effort, so the keys are
                         // simply left uncached and read normally later.
-                        .flat_map(|h| {
-                            h.join().unwrap_or_else(|_| {
-                                vec![Err(StoreError::Custom(
+                        match h.join() {
+                            Ok((part, counts)) => {
+                                shard_counts = shard_counts.merge(counts);
+                                all.extend(part);
+                            }
+                            Err(_) => {
+                                all.push(Err(StoreError::Custom(
                                     "account prefetch shard panicked".into(),
-                                ))]
-                            })
-                        })
-                        .collect()
+                                )));
+                            }
+                        }
+                    }
+                    (all, shard_counts)
                 })
             };
-            for (slot, res) in fkv_indices.iter().zip(raw.into_iter()) {
+            read_counts = read_counts.merge(fkv_counts);
+            for (slot, res) in fkv_indices.iter().zip(raw) {
                 let Some(encoded) = res? else { continue };
                 if encoded.is_empty() {
                     continue;
@@ -4410,50 +4582,70 @@ impl Store {
             // hasn't been swept by the FKV generator yet. Uses `std::thread::scope`
             // (matching the FKV branch above) rather than the global Rayon pool so
             // callers on dedicated I/O pools cannot form a Rayon wait cycle.
+            // Score each individual `BackendTrieDB::get` inside its worker so cache-only
+            // trie walks record 0 and parallel workers never dilute cold reads.
+            let open_scope =
+                measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
             let state_trie = self.open_state_trie(state_root)?;
+            if let Some(scope) = open_scope.as_ref() {
+                let (open_disk, open_total) = scope.take();
+                read_counts =
+                    read_counts.merge(BatchReadCounts::from_point_reads(open_disk, open_total));
+            }
             if trie_indices.len() <= 1 {
                 let i = trie_indices[0];
                 results[i] = self.get_account_state_from_trie(&state_trie, addresses[i])?;
+                if let Some(scope) = open_scope.as_ref() {
+                    let (walk_disk, walk_total) = scope.take();
+                    read_counts =
+                        read_counts.merge(BatchReadCounts::from_point_reads(walk_disk, walk_total));
+                }
             } else {
+                drop(open_scope);
                 let workers = trie_indices.len().min(8);
                 let chunk = trie_indices.len().div_ceil(workers);
-                let fetched: Result<Vec<(usize, Option<AccountState>)>, StoreError> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = trie_indices
-                            .chunks(chunk)
-                            .map(|ck| {
-                                let trie_ref = &state_trie;
-                                scope.spawn(move || {
-                                    let mut local = Vec::with_capacity(ck.len());
-                                    for &i in ck {
-                                        local.push((
-                                            i,
-                                            self.get_account_state_from_trie(
-                                                trie_ref,
-                                                addresses[i],
-                                            )?,
-                                        ));
-                                    }
-                                    Ok::<_, StoreError>(local)
-                                })
+                let (entries, worker_counts) = std::thread::scope(|scope| {
+                    let handles: Vec<_> = trie_indices
+                        .chunks(chunk)
+                        .map(|ck| {
+                            let trie_ref = &state_trie;
+                            scope.spawn(move || {
+                                let worker_scope = measure_io
+                                    .then(ethrex_common::utils::backend_read_metrics::Scope::enter);
+                                let mut local = Vec::with_capacity(ck.len());
+                                for &i in ck {
+                                    local.push((
+                                        i,
+                                        self.get_account_state_from_trie(trie_ref, addresses[i])?,
+                                    ));
+                                }
+                                let counts = worker_scope.map_or(BatchReadCounts::ZERO, |s| {
+                                    let (disk, total) = s.take();
+                                    BatchReadCounts::from_point_reads(disk, total)
+                                });
+                                Ok::<_, StoreError>((local, counts))
                             })
-                            .collect();
-                        let mut all = Vec::with_capacity(trie_indices.len());
-                        for h in handles {
-                            let part = h.join().map_err(|_| {
-                                StoreError::Custom("account trie prefetch worker panicked".into())
-                            })??;
-                            all.extend(part);
-                        }
-                        Ok(all)
-                    });
-                for (i, s) in fetched? {
+                        })
+                        .collect();
+                    let mut all = Vec::with_capacity(trie_indices.len());
+                    let mut counts = BatchReadCounts::ZERO;
+                    for h in handles {
+                        let (part, worker_counts) = h.join().map_err(|_| {
+                            StoreError::Custom("account trie prefetch worker panicked".into())
+                        })??;
+                        counts = counts.merge(worker_counts);
+                        all.extend(part);
+                    }
+                    Ok::<_, StoreError>((all, counts))
+                })?;
+                read_counts = read_counts.merge(worker_counts);
+                for (i, s) in entries {
                     results[i] = s;
                 }
             }
         }
 
-        Ok(results)
+        Ok((results, read_counts))
     }
 
     /// Batch lookup of storage slot values against a given state root.
@@ -4480,8 +4672,42 @@ impl Store {
         state_root: H256,
         slots: &[(H256, H256, H256)],
     ) -> Result<Vec<Option<U256>>, StoreError> {
+        self.get_storage_values_batch_by_root_inner(state_root, slots, false)
+            .map(|(values, _)| values)
+    }
+
+    /// Like [`Self::get_storage_values_batch_by_root`], also returning classified per-shard
+    /// backing-store read counts (excluding in-memory `trie_cache` hits).
+    pub fn get_storage_values_batch_by_root_counted(
+        &self,
+        state_root: H256,
+        slots: &[(H256, H256, H256)],
+    ) -> Result<
+        (
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        StoreError,
+    > {
+        self.get_storage_values_batch_by_root_inner(state_root, slots, true)
+    }
+
+    fn get_storage_values_batch_by_root_inner(
+        &self,
+        state_root: H256,
+        slots: &[(H256, H256, H256)],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        StoreError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
         if slots.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), BatchReadCounts::ZERO));
         }
 
         let last_written = self.last_written()?;
@@ -4538,11 +4764,12 @@ impl Store {
             }
             if !overlay_active && fkv_cursor >= path.as_slice() {
                 fkv_indices.push(i);
-            } else {
+            } else if slots[i].1 != EMPTY_TRIE_HASH {
                 trie_indices.push(i);
             }
         }
 
+        let mut read_counts = BatchReadCounts::ZERO;
         if !fkv_indices.is_empty() {
             // Sort the FKV batch by the prefixed (hashed-order) key so adjacent
             // slots land in the same 4KB RocksDB data blocks. This is the whole
@@ -4567,34 +4794,55 @@ impl Store {
             // run a single in-line multi_get (no thread spawn). All shards share
             // one read view (one snapshot) so the reads stay consistent.
             let shards = shard_count(keys.len());
-            let raw: Vec<Result<Option<Vec<u8>>, StoreError>> = if shards <= 1 {
-                read_view.multi_get(STORAGE_FLATKEYVALUE, &keys)
+            let (raw, fkv_counts) = if shards <= 1 {
+                let t = measure_io.then(std::time::Instant::now);
+                let raw = read_view.multi_get(STORAGE_FLATKEYVALUE, &keys);
+                let counts = t.map_or(BatchReadCounts::ZERO, |t| {
+                    BatchReadCounts::from_batch(t.elapsed(), keys.len())
+                });
+                (raw, counts)
             } else {
                 let chunk = keys.len().div_ceil(shards);
                 let rv = read_view.as_ref();
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = keys
                         .chunks(chunk)
-                        .map(|ck| scope.spawn(move || rv.multi_get(STORAGE_FLATKEYVALUE, ck)))
+                        .map(|ck| {
+                            scope.spawn(move || {
+                                let t = measure_io.then(std::time::Instant::now);
+                                let part = rv.multi_get(STORAGE_FLATKEYVALUE, ck);
+                                let counts = t.map_or(BatchReadCounts::ZERO, |t| {
+                                    BatchReadCounts::from_batch(t.elapsed(), ck.len())
+                                });
+                                (part, counts)
+                            })
+                        })
                         .collect();
-                    handles
-                        .into_iter()
+                    let mut all = Vec::with_capacity(keys.len());
+                    let mut shard_counts = BatchReadCounts::ZERO;
+                    for h in handles {
                         // A panicked shard yields one Err element rather than
                         // re-panicking the whole node; the consumer's `?` below
                         // surfaces it to the caller. Every caller of this batch
                         // treats a failed warm as best-effort, so the keys are
                         // simply left uncached and read normally later.
-                        .flat_map(|h| {
-                            h.join().unwrap_or_else(|_| {
-                                vec![Err(StoreError::Custom(
+                        match h.join() {
+                            Ok((part, counts)) => {
+                                shard_counts = shard_counts.merge(counts);
+                                all.extend(part);
+                            }
+                            Err(_) => {
+                                all.push(Err(StoreError::Custom(
                                     "storage prefetch shard panicked".into(),
-                                ))]
-                            })
-                        })
-                        .collect()
+                                )));
+                            }
+                        }
+                    }
+                    (all, shard_counts)
                 })
             };
-            for (slot_idx, res) in fkv_indices.iter().zip(raw.into_iter()) {
+            read_counts = read_counts.merge(fkv_counts);
+            for (slot_idx, res) in fkv_indices.iter().zip(raw) {
                 let Some(encoded) = res? else { continue };
                 if encoded.is_empty() {
                     continue;
@@ -4608,7 +4856,11 @@ impl Store {
             // hasn't been swept by the FKV generator yet. Uses `std::thread::scope`
             // (matching the FKV branch above) rather than the global Rayon pool so
             // callers on dedicated I/O pools cannot form a Rayon wait cycle.
-            if trie_indices.len() <= 1 {
+            // Score each individual backend read inside its worker so cache-only trie
+            // walks record 0 and parallel workers never dilute cold reads.
+            let trie_counts = if trie_indices.len() <= 1 {
+                let scope =
+                    measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
                 let i = trie_indices[0];
                 let (account_hash, storage_root, slot) = slots[i];
                 results[i] = self.get_storage_at_root_with_known_storage_root(
@@ -4617,48 +4869,61 @@ impl Store {
                     storage_root,
                     slot,
                 )?;
+                scope.map_or(BatchReadCounts::ZERO, |s| {
+                    let (disk, total) = s.take();
+                    BatchReadCounts::from_point_reads(disk, total)
+                })
             } else {
                 let workers = trie_indices.len().min(8);
                 let chunk = trie_indices.len().div_ceil(workers);
-                let fetched: Result<Vec<(usize, Option<U256>)>, StoreError> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = trie_indices
-                            .chunks(chunk)
-                            .map(|ck| {
-                                scope.spawn(move || {
-                                    let mut local = Vec::with_capacity(ck.len());
-                                    for &i in ck {
-                                        let (account_hash, storage_root, slot) = slots[i];
-                                        local.push((
-                                            i,
-                                            self.get_storage_at_root_with_known_storage_root(
-                                                state_root,
-                                                account_hash,
-                                                storage_root,
-                                                slot,
-                                            )?,
-                                        ));
-                                    }
-                                    Ok::<_, StoreError>(local)
-                                })
+                let (entries, worker_counts) = std::thread::scope(|scope| {
+                    let handles: Vec<_> = trie_indices
+                        .chunks(chunk)
+                        .map(|ck| {
+                            scope.spawn(move || {
+                                let worker_scope = measure_io
+                                    .then(ethrex_common::utils::backend_read_metrics::Scope::enter);
+                                let mut local = Vec::with_capacity(ck.len());
+                                for &i in ck {
+                                    let (account_hash, storage_root, slot) = slots[i];
+                                    local.push((
+                                        i,
+                                        self.get_storage_at_root_with_known_storage_root(
+                                            state_root,
+                                            account_hash,
+                                            storage_root,
+                                            slot,
+                                        )?,
+                                    ));
+                                }
+                                let counts = worker_scope.map_or(BatchReadCounts::ZERO, |s| {
+                                    let (disk, total) = s.take();
+                                    BatchReadCounts::from_point_reads(disk, total)
+                                });
+                                Ok::<_, StoreError>((local, counts))
                             })
-                            .collect();
-                        let mut all = Vec::with_capacity(trie_indices.len());
-                        for h in handles {
-                            let part = h.join().map_err(|_| {
-                                StoreError::Custom("storage trie prefetch worker panicked".into())
-                            })??;
-                            all.extend(part);
-                        }
-                        Ok(all)
-                    });
-                for (i, v) in fetched? {
+                        })
+                        .collect();
+                    let mut all = Vec::with_capacity(trie_indices.len());
+                    let mut counts = BatchReadCounts::ZERO;
+                    for h in handles {
+                        let (part, worker_counts) = h.join().map_err(|_| {
+                            StoreError::Custom("storage trie prefetch worker panicked".into())
+                        })??;
+                        counts = counts.merge(worker_counts);
+                        all.extend(part);
+                    }
+                    Ok::<_, StoreError>((all, counts))
+                })?;
+                for (i, v) in entries {
                     results[i] = v;
                 }
-            }
+                worker_counts
+            };
+            read_counts = read_counts.merge(trie_counts);
         }
 
-        Ok(results)
+        Ok((results, read_counts))
     }
 
     /// Best-effort warming of the MPT *internal* nodes the merkleizer will walk,
@@ -5500,10 +5765,12 @@ impl Store {
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
         let txn = self.backend.begin_read()?;
-        txn.get(
-            CANONICAL_BLOCK_HASHES,
-            block_number.to_le_bytes().as_slice(),
-        )?
+        ethrex_common::utils::backend_read_metrics::timed(|| {
+            txn.get(
+                CANONICAL_BLOCK_HASHES,
+                block_number.to_le_bytes().as_slice(),
+            )
+        })?
         .map(|bytes| H256::decode(bytes.as_slice()))
         .transpose()
         .map_err(StoreError::from)
@@ -5526,7 +5793,9 @@ impl Store {
     ) -> Result<Option<BlockHeader>, StoreError> {
         let txn = self.backend.begin_read()?;
         let hash_key = block_hash.encode_to_vec();
-        let header_value = txn.get(HEADERS, hash_key.as_slice())?;
+        let header_value = ethrex_common::utils::backend_read_metrics::timed(|| {
+            txn.get(HEADERS, hash_key.as_slice())
+        })?;
         let mut header = header_value
             .map(|bytes| BlockHeaderRLP::from_bytes(bytes).to())
             .transpose()
@@ -10013,5 +10282,128 @@ mod state_view_tests {
 
         assert_eq!(par_res.state_trie_hash, seq_root);
         assert_eq!(par_res.storage_updates.len(), 24);
+    }
+
+    #[test]
+    fn backend_read_metrics_skips_trie_layer_cache_hits() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let addr_disk = Address::from_low_u64_be(0x1111);
+        let disk_root = write_account_nonce(&store, EMPTY_TRIE_HASH, addr_disk, 7);
+
+        let scope = ethrex_common::utils::backend_read_metrics::Scope::enter();
+        let on_disk = store
+            .get_account_state_by_root(disk_root, addr_disk)
+            .unwrap()
+            .expect("disk account present");
+        assert_eq!(on_disk.nonce, 7);
+        let (_disk_slow, disk_total) = scope.take();
+        assert!(
+            disk_total >= 1,
+            "on-disk trie walk must record backing-store reads"
+        );
+
+        let addr_cached = Address::from_low_u64_be(0x2222);
+        let slot = H256::from_low_u64_be(0x3333);
+        let mut added_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+        added_storage.insert(slot, U256::from(99));
+        let update = AccountUpdate {
+            address: addr_cached,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 9,
+                balance: U256::from(100),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage,
+            removed_storage: false,
+        };
+        let mut trie = store.open_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let list = store
+            .apply_account_updates_from_trie_batch(&mut trie, std::iter::once(&update))
+            .unwrap();
+        let cached_root = list.state_trie_hash;
+        let new_layer: Vec<(Nibbles, Vec<u8>)> = list
+            .storage_updates
+            .into_iter()
+            .flat_map(|(account_hash, nodes)| {
+                nodes
+                    .into_iter()
+                    .map(move |(path, node)| (apply_prefix(Some(account_hash), path), node))
+            })
+            .chain(list.state_updates)
+            .collect();
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                EMPTY_TRIE_HASH,
+                cached_root,
+                1,
+                H256::from_low_u64_be(1),
+                new_layer,
+            );
+            *guard = Arc::new(updated);
+        }
+
+        let _ = scope.take();
+        let cached_acct = store
+            .get_account_state_by_root(cached_root, addr_cached)
+            .unwrap()
+            .expect("cached account present");
+        assert_eq!(cached_acct.nonce, 9);
+        let cached_slot = store
+            .get_storage_at_root_with_known_storage_root(
+                cached_root,
+                hash_address_fixed(&addr_cached),
+                cached_acct.storage_root,
+                slot,
+            )
+            .unwrap();
+        assert_eq!(cached_slot, Some(U256::from(99)));
+        let (_cached_slow, cached_total) = scope.take();
+        assert_eq!(
+            cached_total, 0,
+            "in-memory TrieLayerCache account and storage walks must record 0 backing-store reads"
+        );
+
+        // Batch fallback trie walks that prove absent keys purely from `TrieLayerCache`
+        // must also report 0 backend reads.
+        let absent_addr = Address::from_low_u64_be(0x9999);
+        let absent_slot = H256::from_low_u64_be(0x8888);
+        let (acct_vals, acct_counts) = store
+            .get_account_states_batch_by_root_counted(cached_root, &[addr_cached, absent_addr])
+            .unwrap();
+        assert!(acct_vals[0].is_some());
+        assert!(acct_vals[1].is_none());
+        assert_eq!(
+            acct_counts,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            "cache-only account batch trie fallback must record 0 backend reads"
+        );
+
+        let (slot_vals, slot_counts) = store
+            .get_storage_values_batch_by_root_counted(
+                cached_root,
+                &[
+                    (
+                        hash_address_fixed(&addr_cached),
+                        cached_acct.storage_root,
+                        slot,
+                    ),
+                    (
+                        hash_address_fixed(&addr_cached),
+                        cached_acct.storage_root,
+                        absent_slot,
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(slot_vals, vec![Some(U256::from(99)), None]);
+        assert_eq!(
+            slot_counts,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            "cache-only storage batch trie fallback must record 0 backend reads"
+        );
     }
 }

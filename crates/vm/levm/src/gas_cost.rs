@@ -936,6 +936,29 @@ pub fn extcodehash(address_was_cold: bool, fork: Fork) -> Result<u64, VMError> {
     )
 }
 
+/// Computes `(gas_cost, gas_limit)` for CALL/CALLCODE/DELEGATECALL/STATICCALL from an already
+/// checked `static_cost` (`memory_expansion_cost + address_access_cost + positive_value_cost`)
+/// plus optional `extra_cost` (`CALL_TO_EMPTY_ACCOUNT` on pre-Amsterdam CALL), avoiding
+/// recomputing memory expansion and access cost after `check_call_static_gas`.
+#[inline(always)]
+pub fn call_from_static_cost(
+    static_cost: u64,
+    extra_cost: u64,
+    value_is_zero: bool,
+    gas_from_stack: U256,
+    gas_left: u64,
+    stipend: u64,
+) -> Result<(u64, u64), VMError> {
+    let call_gas_costs = static_cost.checked_add(extra_cost).ok_or(OutOfGas)?;
+    calculate_cost_and_gas_limit_call(
+        value_is_zero,
+        gas_from_stack,
+        gas_left,
+        call_gas_costs,
+        stipend,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn call(
     new_memory_size: usize,

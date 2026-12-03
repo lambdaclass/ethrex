@@ -18,7 +18,9 @@
 //!   - `JUMPI`
 
 use crate::{
+    account::{AccountStatus, LevmAccount},
     constants::WORD_SIZE_IN_BYTES_USIZE,
+    db::gen_db::{AccountSnapshot, GeneralizedDatabase},
     errors::{ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost::{self, SSTORE_DEFAULT_DYNAMIC, SSTORE_STIPEND, STORAGE_CLEAR_REFUND_AMSTERDAM},
     memory::calculate_memory_size,
@@ -337,6 +339,205 @@ impl OpcodeHandler for OpSStoreHandler {
                 .ok_or(InternalError::Overflow)?;
             vm.current_call_frame
                 .check_gas(access_cost.max(sstore_stipend_floor))?;
+        }
+
+        // Single-lookup fast path for resident storage slots: keep the account and slot entry
+        // borrowed via safe field splitting through gas & refund computation, then write `*slot`
+        // in place without repeating the account and storage hash lookups.
+        if !vm.validation_observer.active
+            && let Some(account) = vm.db.current_accounts_state.get_mut(&to)
+        {
+            let LevmAccount {
+                info,
+                storage,
+                has_storage,
+                status,
+                exists,
+            } = account;
+            if let Some(slot_mut) = storage.get_mut(&key) {
+                let current_value = *slot_mut;
+                if !vm.db.reads_paused
+                    && let Some(reads) = vm.db.tx_reads.as_mut()
+                {
+                    reads.slots.entry((to, key)).or_insert(current_value);
+                }
+                let (original_value, storage_slot_was_cold) =
+                    vm.substate.access_slot_for_sstore(to, key, current_value);
+
+                if let Some(recorder) = vm.db.bal_recorder.as_mut() {
+                    recorder.record_storage_read(to, storage_slot_key);
+                }
+
+                let needs_state_gas = fork >= Fork::Amsterdam
+                    && value != current_value
+                    && current_value == original_value
+                    && original_value.is_zero()
+                    && !value.is_zero();
+
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::sstore(
+                        original_value,
+                        current_value,
+                        value,
+                        storage_slot_was_cold,
+                        fork,
+                    )?)?;
+
+                let is_zero_to_n_to_zero_amsterdam = fork >= Fork::Amsterdam
+                    && value != current_value
+                    && current_value != original_value
+                    && value == original_value
+                    && original_value.is_zero();
+
+                if !needs_state_gas && !is_zero_to_n_to_zero_amsterdam {
+                    if value != current_value {
+                        let (remove_slot_cost, restore_empty_slot_cost, restore_slot_cost): (
+                            i64,
+                            i64,
+                            i64,
+                        ) = if fork >= Fork::Amsterdam {
+                            (STORAGE_CLEAR_REFUND_AMSTERDAM, 10000, 10000)
+                        } else {
+                            (4800, 19900, 2800)
+                        };
+
+                        let mut delta = 0i64;
+                        #[expect(
+                            clippy::arithmetic_side_effects,
+                            reason = "delta additions are bounded by known constants"
+                        )]
+                        if current_value == original_value {
+                            if !original_value.is_zero() && value.is_zero() {
+                                delta += remove_slot_cost;
+                            }
+                        } else {
+                            if !original_value.is_zero() {
+                                if current_value.is_zero() {
+                                    delta -= remove_slot_cost;
+                                } else if value.is_zero() {
+                                    delta += remove_slot_cost;
+                                }
+                            }
+
+                            if value == original_value {
+                                if original_value.is_zero() {
+                                    delta += restore_empty_slot_cost;
+                                } else {
+                                    delta += restore_slot_cost;
+                                }
+                            }
+                        }
+
+                        match vm.substate.refunded_gas.checked_add_signed(delta) {
+                            Some(refunded_gas) => vm.substate.refunded_gas = refunded_gas,
+                            None if delta < 0 => return Err(InternalError::Underflow.into()),
+                            None => return Err(InternalError::Overflow.into()),
+                        }
+
+                        vm.state_journal.record_slot(to, key, current_value);
+                        if let Some(recorder) = vm.db.bal_recorder.as_mut() {
+                            recorder.capture_pre_storage(to, storage_slot_key, current_value);
+                            recorder.record_storage_write(to, storage_slot_key, value);
+                        }
+                        if let Some(touched) = vm.db.tx_touched.as_mut() {
+                            if touched.slots.last() != Some(&(to, key)) {
+                                touched.slots.push((to, key));
+                            }
+                            if touched.accounts.last() != Some(&to) {
+                                touched.accounts.push(to);
+                            }
+                        }
+                        if let Some(tracker) = &mut vm.db.accessed_accounts {
+                            tracker.insert(to);
+                        }
+                        if !vm.db.reads_paused
+                            && let Some(reads) = vm.db.tx_reads.as_mut()
+                        {
+                            reads.accounts.entry(to).or_insert_with(|| AccountSnapshot {
+                                info: info.clone(),
+                                status: status.clone(),
+                                has_storage: *has_storage,
+                                exists: *exists,
+                            });
+                        }
+                        if *status == AccountStatus::Unmodified {
+                            vm.db.dirty_accounts.push(to);
+                        }
+                        vm.state_journal.record_account_parts(
+                            to,
+                            info,
+                            status,
+                            *has_storage,
+                            *exists,
+                        );
+                        if *status == AccountStatus::Unmodified {
+                            *status = AccountStatus::Modified;
+                        } else if *status == AccountStatus::Destroyed {
+                            *status = AccountStatus::DestroyedModified;
+                        }
+                        *exists = true;
+                        *slot_mut = value;
+                        GeneralizedDatabase::mark_storage_dirty_parts(
+                            vm.db.track_dirty_storage,
+                            &mut vm.db.dirty_storage_overflowed,
+                            &mut vm.db.dirty_storage,
+                            to,
+                            key,
+                        );
+                    }
+                    return Ok(OpcodeResult::Continue);
+                }
+
+                // Amsterdam state-gas creation or 0->N->0 refund: release the account borrow and
+                // run the state-gas / refund / storage update steps (gas & BAL read already done).
+                if needs_state_gas {
+                    vm.increase_state_gas(vm.state_gas_storage_set)?;
+                }
+                if value != current_value {
+                    let (remove_slot_cost, restore_empty_slot_cost, restore_slot_cost): (
+                        i64,
+                        i64,
+                        i64,
+                    ) = (STORAGE_CLEAR_REFUND_AMSTERDAM, 10000, 10000);
+                    let mut delta = 0i64;
+                    #[expect(
+                        clippy::arithmetic_side_effects,
+                        reason = "delta additions are bounded by known constants"
+                    )]
+                    if current_value == original_value {
+                        if !original_value.is_zero() && value.is_zero() {
+                            delta += remove_slot_cost;
+                        }
+                    } else {
+                        if !original_value.is_zero() {
+                            if current_value.is_zero() {
+                                delta -= remove_slot_cost;
+                            } else if value.is_zero() {
+                                delta += remove_slot_cost;
+                            }
+                        }
+                        if value == original_value {
+                            if original_value.is_zero() {
+                                delta += restore_empty_slot_cost;
+                            } else {
+                                delta += restore_slot_cost;
+                            }
+                        }
+                    }
+                    match vm.substate.refunded_gas.checked_add_signed(delta) {
+                        Some(refunded_gas) => vm.substate.refunded_gas = refunded_gas,
+                        None if delta < 0 => return Err(InternalError::Underflow.into()),
+                        None => return Err(InternalError::Overflow.into()),
+                    }
+                }
+                if is_zero_to_n_to_zero_amsterdam {
+                    vm.credit_state_gas_refund(vm.state_gas_storage_set)?;
+                }
+                if value != current_value {
+                    vm.update_account_storage(to, key, storage_slot_key, value, current_value)?;
+                }
+                return Ok(OpcodeResult::Continue);
+            }
         }
 
         let (current_value, original_value, storage_slot_was_cold) =

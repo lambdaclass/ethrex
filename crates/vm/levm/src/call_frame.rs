@@ -555,13 +555,38 @@ impl StateJournal {
 
     #[inline(always)]
     pub fn record_account(&mut self, address: Address, account: &LevmAccount) {
+        self.record_account_parts(
+            address,
+            &account.info,
+            &account.status,
+            account.has_storage,
+            account.exists,
+        );
+    }
+
+    #[inline(always)]
+    pub fn record_account_parts(
+        &mut self,
+        address: Address,
+        info: &ethrex_common::types::AccountInfo,
+        status: &crate::account::AccountStatus,
+        has_storage: bool,
+        exists: bool,
+    ) {
         if self.accounts.len() > self.dedup_floor_accounts
             && self.accounts.last().is_some_and(|(a, _)| *a == address)
         {
             return;
         }
-        self.accounts
-            .push((address, AccountBackupSnapshot::from_account(account)));
+        self.accounts.push((
+            address,
+            AccountBackupSnapshot {
+                info: info.clone(),
+                status: status.clone(),
+                has_storage,
+                exists,
+            },
+        ));
     }
 
     #[inline(always)]

@@ -33,6 +33,29 @@ pub trait VmDatabase: Send + Sync + DynClone {
             .collect()
     }
 
+    /// Like [`Self::get_account_states_batch`], also returning classified backing-store read
+    /// counts (excluding per-DB and trie-cache hits).
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<Option<AccountState>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        let start = std::time::Instant::now();
+        let states = self.get_account_states_batch(addresses)?;
+        Ok((
+            states,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                start.elapsed(),
+                addresses.len(),
+            ),
+        ))
+    }
+
     /// Batch bytecode lookup, aligned to `code_hashes`. `None` means the hash is absent
     /// from the database, which callers warming a cache treat as nothing to warm rather
     /// than as failure. Default impl loops `get_account_code`; backends that can amortize
@@ -42,6 +65,29 @@ pub trait VmDatabase: Send + Sync + DynClone {
             .iter()
             .map(|h| self.get_account_code(*h).map(Some))
             .collect()
+    }
+
+    /// Like [`Self::get_account_codes_batch`], also returning classified backing-store read
+    /// counts timed before bytecode/jumpdest decoding (excluding in-memory cache hits).
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        let scope = ethrex_common::utils::backend_read_metrics::Scope::enter();
+        let codes = self.get_account_codes_batch(code_hashes)?;
+        let (disk, total) = scope.take();
+        Ok((
+            codes,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_point_reads(
+                disk, total,
+            ),
+        ))
     }
 
     /// Batch storage-slot lookup. Default impl loops `get_storage_slot`.
@@ -54,6 +100,29 @@ pub trait VmDatabase: Send + Sync + DynClone {
         keys.iter()
             .map(|&(addr, key)| self.get_storage_slot(addr, key))
             .collect()
+    }
+
+    /// Like [`Self::get_storage_slots_batch`], also returning classified backing-store read
+    /// counts (excluding skipped non-existent accounts, per-DB cache hits, and trie-cache hits).
+    fn get_storage_slots_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        let start = std::time::Instant::now();
+        let values = self.get_storage_slots_batch(keys)?;
+        Ok((
+            values,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                start.elapsed(),
+                keys.len(),
+            ),
+        ))
     }
 }
 
