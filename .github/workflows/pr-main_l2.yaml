@@ -975,27 +975,37 @@ jobs:
         uniswap-swap,
         integration-test-shared-bridge,
       ]
-    # Make sure this job runs even if the previous jobs failed or were skipped
-    if: ${{ needs.detect-changes.outputs.run_tests == 'true' && always() && needs.integration-test.result != 'skipped' && needs.state-diff-test.result != 'skipped' && needs.integration-test-tdx.result != 'skipped' && needs.uniswap-swap.result != 'skipped' && needs.integration-test-shared-bridge.result != 'skipped' }}
+    # The integration suites are intentionally skipped in the merge queue.
+    if: ${{ always() && (needs.detect-changes.result != 'success' || (needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group')) }}
     steps:
-      - name: Check if any job failed
+      - name: Check change detection and integration suites
         run: |
+          if [ "${{ needs.detect-changes.result }}" != "success" ]; then
+            echo "Change detection did not succeed"
+            exit 1
+          fi
+
           if [ "${{ needs.integration-test.result }}" != "success" ]; then
-            echo "Job Integration Tests failed"
+            echo "L2 integration tests did not succeed"
             exit 1
           fi
 
           if [ "${{ needs.state-diff-test.result }}" != "success" ]; then
-            echo "Job State Reconstruction Tests failed"
+            echo "State reconstruction tests did not succeed"
+            exit 1
+          fi
+
+          if [ "${{ needs.integration-test-tdx.result }}" != "success" ]; then
+            echo "TDX integration tests did not succeed"
             exit 1
           fi
 
           if [ "${{ needs.uniswap-swap.result }}" != "success" ]; then
-            echo "Job Uniswap Swap Token Flow failed"
+            echo "Uniswap swap token flow did not succeed"
             exit 1
           fi
 
           if [ "${{ needs.integration-test-shared-bridge.result }}" != "success" ]; then
-            echo "Job Integration test shared bridge failed"
+            echo "Shared bridge integration tests did not succeed"
             exit 1
           fi
