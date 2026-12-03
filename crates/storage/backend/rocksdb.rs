@@ -12,7 +12,7 @@ use rocksdb::DBWithThreadMode;
 use rocksdb::checkpoint::Checkpoint;
 use rocksdb::{
     BlockBasedOptions, Cache, ColumnFamilyDescriptor, MergeOperands, MultiThreaded, Options,
-    SnapshotWithThreadMode, WriteBatch,
+    ReadOptions, SnapshotWithThreadMode, WriteBatch,
 };
 use std::collections::HashSet;
 use std::mem::ManuallyDrop;
@@ -96,10 +96,13 @@ impl RocksDBBackend {
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
 
+        let cpus = ethrex_common::utils::effective_fast_cpus();
         opts.set_max_open_files(-1);
-        opts.set_max_file_opening_threads(16);
+        opts.set_max_file_opening_threads(cpus.clamp(4, 16) as i32);
 
-        opts.set_max_background_jobs(8);
+        // Scale background compaction/flush threads with available fast CPUs so low-core and
+        // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
+        opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
 
         opts.set_level_zero_file_num_compaction_trigger(2);
         opts.set_level_zero_slowdown_writes_trigger(10);
@@ -126,6 +129,27 @@ impl RocksDBBackend {
         opts.set_compaction_readahead_size(4 * 1024 * 1024); // 4MB
         opts.set_advise_random_on_open(false);
         opts.set_compression_type(rocksdb::DBCompressionType::None);
+
+        // Keep foreground reads in the OS page cache (`use_direct_reads = false`) while
+        // bypassing the OS page cache for background flushes and compactions when supported
+        // by the filesystem (`use_direct_io_for_flush_and_compaction = true`), so multi-GB
+        // compactions do not evict hot Ethereum state from RAM (especially on 32-64 GiB NUCs).
+        let direct_compaction = match std::env::var("ETHREX_ROCKSDB_DIRECT_COMPACTION") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                value => {
+                    warn!(
+                        value,
+                        "Ignoring unparseable ETHREX_ROCKSDB_DIRECT_COMPACTION; expected 1/0, true/false, yes/no, or on/off"
+                    );
+                    ethrex_common::utils::supports_direct_io(path.as_ref())
+                }
+            },
+            Err(_) => ethrex_common::utils::supports_direct_io(path.as_ref()),
+        };
+        opts.set_use_direct_reads(false);
+        opts.set_use_direct_io_for_flush_and_compaction(direct_compaction);
 
         // Opt-in RocksDB statistics (block-cache hit/miss tickers) for DB
         // observability. Off by default to avoid the per-operation counter
@@ -514,21 +538,61 @@ impl StorageBackend for RocksDBBackend {
     }
 
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
-        let db: &'static Arc<DBWithThreadMode<MultiThreaded>> =
-            Box::leak(Box::new(self.db.clone()));
-        let snapshot = ManuallyDrop::new(db.snapshot());
+        let db = Box::into_raw(Box::new(self.db.clone()));
+        // SAFETY: `db` stays alive at this stable heap address until `RocksDBSnapshotReadTx::drop`
+        // drops `snapshot` first and then reclaims `db` via `Box::from_raw`.
+        let snapshot = ManuallyDrop::new(unsafe { &*db }.snapshot());
         Ok(Arc::new(RocksDBSnapshotReadTx { db, snapshot }))
+    }
+
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self
+            .db
+            .cf_handle(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
+        match self
+            .db
+            .get_pinned_cf(&cf, key)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     fn begin_locked(
         &self,
         table_name: &'static str,
     ) -> Result<Box<dyn StorageLockedView>, StoreError> {
-        let db = Box::leak(Box::new(self.db.clone()));
-        let lock = db.snapshot();
-        let cf = db
-            .cf_handle(table_name)
-            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table_name)))?;
+        if self.db.cf_handle(table_name).is_none() {
+            return Err(StoreError::Custom(format!(
+                "Table {} not found",
+                table_name
+            )));
+        }
+        let db = Box::into_raw(Box::new(self.db.clone()));
+        // SAFETY: `db` stays alive at this stable heap address until `RocksDBLocked::drop`
+        // drops `lock` and `cf` first and then reclaims `db` via `Box::from_raw`.
+        let db_ref: &'static Arc<DBWithThreadMode<MultiThreaded>> = unsafe { &*db };
+        let Some(cf) = db_ref.cf_handle(table_name) else {
+            unsafe {
+                drop(Box::from_raw(db));
+            }
+            return Err(StoreError::Custom(format!(
+                "Table {} not found",
+                table_name
+            )));
+        };
+        let lock = ManuallyDrop::new(db_ref.snapshot());
+        let cf = ManuallyDrop::new(cf);
 
         Ok(Box::new(RocksDBLocked { db, lock, cf }))
     }
@@ -581,20 +645,72 @@ impl StorageReadView for RocksDBReadTx {
             .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))
     }
 
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self
+            .db
+            .cf_handle(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
+        match self
+            .db
+            .get_pinned_cf(&cf, key)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+        if keys.is_empty() {
+            return 0;
+        }
+        let Some(cf) = self.db.cf_handle(table) else {
+            return 0;
+        };
+        let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
+        #[cfg_attr(not(feature = "rocksdb-io-uring"), expect(unused_mut))]
+        let mut read_opts = ReadOptions::default();
+        // `warm_multi_get` is only called by bounded warmer I/O worker threads, keeping
+        // per-thread `io_uring` ring allocation bounded under `rocksdb-io-uring`.
+        #[cfg(feature = "rocksdb-io-uring")]
+        read_opts.set_async_io(true);
+        self.db
+            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+            .into_iter()
+            .filter(|res| matches!(res, Ok(Some(_))))
+            .count()
+    }
+
     fn multi_get(
         &self,
         table: &'static str,
         keys: &[&[u8]],
     ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
         let Some(cf) = self.db.cf_handle(table) else {
             let err_msg = format!("Table {} not found", table);
             return (0..keys.len())
                 .map(|_| Err(StoreError::Custom(err_msg.clone())))
                 .collect();
         };
-        // `sorted_input=false`: rocksdb sorts internally. Caller may pass arbitrary order.
+        let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
+        // Do not enable `set_async_io(true)` here: general `multi_get` is called from
+        // elastic Tokio `spawn_blocking` threads (RPC/P2P/sync), and RocksDB allocates an
+        // unbounded per-thread `io_uring` ring (~200 KiB RLIMIT_MEMLOCK) on each caller.
+        // `warm_multi_get` keeps async I/O restricted to bounded warmer I/O threads.
+        let read_opts = ReadOptions::default();
         self.db
-            .batched_multi_get_cf(&cf, keys.iter().copied(), false)
+            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
             .into_iter()
             .map(|res| {
                 res.map(|opt| opt.map(|slice| slice.to_vec()))
@@ -770,15 +886,26 @@ impl StorageWriteBatch for RocksDBWriteTx {
 /// Read view over a RocksDB snapshot: every read sees the database as it was
 /// when the view was opened, across all tables.
 pub struct RocksDBSnapshotReadTx {
-    /// Leaked so `snapshot` can borrow it for `'static`; reclaimed in `Drop`.
-    db: &'static Arc<DBWithThreadMode<MultiThreaded>>,
+    /// Owning raw pointer from `Box::into_raw` so `snapshot` can borrow it for `'static`
+    /// while preserving deallocation provenance for `Box::from_raw` in `Drop`.
+    db: *mut Arc<DBWithThreadMode<MultiThreaded>>,
     /// Released in `Drop` before `db` is reclaimed.
     snapshot: ManuallyDrop<SnapshotWithThreadMode<'static, DBWithThreadMode<MultiThreaded>>>,
 }
 
+// SAFETY: `db` uniquely owns a heap-allocated `Arc<DBWithThreadMode<MultiThreaded>>` (which is
+// `Send + Sync`) and is only deallocated in `Drop` after `snapshot` is dropped.
+unsafe impl Send for RocksDBSnapshotReadTx {}
+unsafe impl Sync for RocksDBSnapshotReadTx {}
+
 impl RocksDBSnapshotReadTx {
+    fn db_ref(&self) -> &Arc<DBWithThreadMode<MultiThreaded>> {
+        // SAFETY: `self.db` remains valid until `Drop`.
+        unsafe { &*self.db }
+    }
+
     fn cf(&self, table: &'static str) -> Result<Arc<rocksdb::BoundColumnFamily<'_>>, StoreError> {
-        self.db
+        self.db_ref()
             .cf_handle(table)
             .ok_or_else(|| StoreError::Custom(format!("Table {table} not found")))
     }
@@ -810,6 +937,9 @@ impl StorageReadView for RocksDBSnapshotReadTx {
         table: &'static str,
         keys: &[&[u8]],
     ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
         let cf = match self.cf(table) {
             Ok(cf) => cf,
             Err(e) => {
@@ -819,10 +949,16 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                     .collect();
             }
         };
-        self.snapshot
-            .multi_get_cf(keys.iter().map(|key| (&cf, *key)))
+        let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_snapshot(&self.snapshot);
+        self.db_ref()
+            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
             .into_iter()
-            .map(|res| res.map_err(|e| StoreError::Custom(format!("multi_get {table}: {e}"))))
+            .map(|res| {
+                res.map(|opt| opt.map(|slice| slice.to_vec()))
+                    .map_err(|e| StoreError::Custom(format!("multi_get {table}: {e}")))
+            })
             .collect()
     }
 
@@ -857,13 +993,10 @@ impl StorageReadView for RocksDBSnapshotReadTx {
 impl Drop for RocksDBSnapshotReadTx {
     fn drop(&mut self) {
         // SAFETY: the snapshot borrows `db`, so it is released first; `db` was
-        // leaked from a `Box` in `begin_snapshot_read` and is reclaimed only here.
+        // allocated via `Box::into_raw` in `begin_snapshot_read` and is reclaimed only here.
         unsafe {
             ManuallyDrop::drop(&mut self.snapshot);
-            drop(Box::from_raw(
-                self.db as *const Arc<DBWithThreadMode<MultiThreaded>>
-                    as *mut Arc<DBWithThreadMode<MultiThreaded>>,
-            ));
+            drop(Box::from_raw(self.db));
         }
     }
 }
@@ -871,29 +1004,35 @@ impl Drop for RocksDBSnapshotReadTx {
 /// Locked snapshot for RocksDB
 /// This is used for batch read operations in snap sync
 pub struct RocksDBLocked {
-    /// Reference to database
-    db: &'static Arc<DBWithThreadMode<MultiThreaded>>,
-    /// Snapshot/locked transaction
-    lock: SnapshotWithThreadMode<'static, DBWithThreadMode<MultiThreaded>>,
-    /// Column family handle
-    cf: Arc<rocksdb::BoundColumnFamily<'static>>,
+    /// Owning raw pointer from `Box::into_raw` so `lock` and `cf` can borrow it for `'static`
+    /// while preserving deallocation provenance for `Box::from_raw` in `Drop`.
+    db: *mut Arc<DBWithThreadMode<MultiThreaded>>,
+    /// Snapshot/locked transaction; released in `Drop` before `db` is reclaimed.
+    lock: ManuallyDrop<SnapshotWithThreadMode<'static, DBWithThreadMode<MultiThreaded>>>,
+    /// Column family handle; released in `Drop` before `db` is reclaimed.
+    cf: ManuallyDrop<Arc<rocksdb::BoundColumnFamily<'static>>>,
 }
+
+// SAFETY: `db` uniquely owns a heap-allocated `Arc<DBWithThreadMode<MultiThreaded>>` (which is
+// `Send + Sync`), and `lock`/`cf` are dropped before `db` in `Drop`.
+unsafe impl Send for RocksDBLocked {}
+unsafe impl Sync for RocksDBLocked {}
 
 impl StorageLockedView for RocksDBLocked {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.lock
-            .get_cf(&self.cf, key)
+            .get_cf(&*self.cf, key)
             .map_err(|e| StoreError::Custom(format!("Failed to get:{e:?}")))
     }
 }
 
 impl Drop for RocksDBLocked {
     fn drop(&mut self) {
+        // SAFETY: `lock` and `cf` borrow `db`, so they must be dropped before `db` is reclaimed.
         unsafe {
-            drop(Box::from_raw(
-                self.db as *const Arc<DBWithThreadMode<MultiThreaded>>
-                    as *mut Arc<DBWithThreadMode<MultiThreaded>>,
-            ));
+            ManuallyDrop::drop(&mut self.lock);
+            ManuallyDrop::drop(&mut self.cf);
+            drop(Box::from_raw(self.db));
         }
     }
 }

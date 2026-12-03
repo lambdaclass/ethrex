@@ -10,8 +10,7 @@ use ethrex_common::{
     serde_utils,
     types::{
         BlobsBundle, Block, BlockBody, BlockHash, BlockHeader, Transaction, Withdrawal,
-        block_access_list::BlockAccessList, compute_transactions_root, compute_withdrawals_root,
-        requests::EncodedRequests,
+        block_access_list::BlockAccessList, compute_withdrawals_root, requests::EncodedRequests,
     },
 };
 
@@ -119,7 +118,7 @@ impl EncodedTransaction {
 /// Payloads with fewer transactions are decoded, and their transactions root hashed,
 /// on the calling thread: below this, handing the work to the pool costs more than
 /// spreading it saves.
-pub(crate) const MIN_TRANSACTIONS_FOR_PAYLOAD_POOL: usize = 64;
+pub(crate) const MIN_TRANSACTIONS_FOR_PAYLOAD_POOL: usize = 32;
 
 /// Threads in the payload pool. Block execution and the block warmer start as soon as a
 /// payload is decoded, and idle rayon workers keep spinning on their cores for a while
@@ -143,8 +142,11 @@ const PAYLOAD_POOL_THREADS: usize = 4;
 fn payload_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(PAYLOAD_POOL_THREADS, |cpus| {
+            cpus.get().min(PAYLOAD_POOL_THREADS)
+        });
         rayon::ThreadPoolBuilder::new()
-            .num_threads(PAYLOAD_POOL_THREADS)
+            .num_threads(threads)
             .thread_name(|index| format!("engine-payload-{index}"))
             .build()
             .ok()
@@ -152,14 +154,48 @@ fn payload_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
+fn hash_decoded_transaction_leaf(
+    index: usize,
+    raw: &[u8],
+    tx: &Transaction,
+    trie: &OrderedTrie,
+    leaf_buf: &mut Vec<u8>,
+    crypto: &ethrex_crypto::NativeCrypto,
+) -> NodeHash {
+    // Standard L1 transaction decoders strictly reject non-canonical RLP, so `raw` is already
+    // byte-identical to `tx.encode_canonical_to_vec()`. Avoid re-encoding every transaction on
+    // the `engine_newPayload` hot path, while keeping `with_canonical_bytes` for newer/L2 types.
+    let use_raw_canonical = matches!(
+        tx,
+        Transaction::LegacyTransaction(_)
+            | Transaction::EIP2930Transaction(_)
+            | Transaction::EIP1559Transaction(_)
+            | Transaction::EIP4844Transaction(_)
+            | Transaction::EIP7702Transaction(_)
+    );
+    if use_raw_canonical {
+        debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
+        if let Some(tx_hash) = tx.seed_hash_from_canonical(raw, crypto) {
+            tx.seed_sender_from_global_cache(tx_hash);
+        }
+        trie.leaf_hash_into(index, raw, leaf_buf, crypto)
+    } else {
+        tx.with_canonical_bytes(|canonical| {
+            if let Some(tx_hash) = tx.seed_hash_from_canonical(canonical, crypto) {
+                tx.seed_sender_from_global_cache(tx_hash);
+            }
+            trie.leaf_hash_into(index, canonical, leaf_buf, crypto)
+        })
+    }
+}
+
 /// Decodes a payload's transactions and computes their transactions root.
 ///
-/// Both run before the block can be executed. On the payload pool, the task that
-/// decodes a transaction also re-encodes it in its canonical form, the value
-/// [`compute_transactions_root`] puts in its leaf, and hashes that leaf, which is most
-/// of the root's cost. The root is then combined from the leaf hashes. A payload that
-/// fails to decode reports its first undecodable transaction, as decoding them in
-/// order does.
+/// Both run before the block can be executed. On the payload pool, each task decodes a
+/// transaction, hashes its canonical bytes directly into a worker-local scratch buffer to
+/// compute its ordered-trie leaf hash, seeds the transaction's cached hash, and probes the
+/// process-level signer cache (zero ECDSA work). A payload that fails to decode reports its
+/// first undecodable transaction, as decoding them in order does.
 fn decode_transactions_with_root(
     encoded_transactions: &[EncodedTransaction],
 ) -> Result<(Vec<Transaction>, H256), RLPDecodeError> {
@@ -167,11 +203,24 @@ fn decode_transactions_with_root(
     let pool = match payload_pool() {
         Some(pool) if encoded_transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL => pool,
         _ => {
-            let transactions = encoded_transactions
-                .iter()
-                .map(|encoded_tx| encoded_tx.decode())
-                .collect::<Result<Vec<_>, RLPDecodeError>>()?;
-            let transactions_root = compute_transactions_root(&transactions, crypto);
+            let trie = OrderedTrie::new(encoded_transactions.len());
+            let mut transactions = Vec::with_capacity(encoded_transactions.len());
+            let mut leaf_hashes = Vec::with_capacity(encoded_transactions.len());
+            let mut leaf_buf = Vec::with_capacity(1024);
+            for (index, encoded_tx) in encoded_transactions.iter().enumerate() {
+                let tx = encoded_tx.decode()?;
+                let leaf_hash = hash_decoded_transaction_leaf(
+                    index,
+                    encoded_tx.0.as_ref(),
+                    &tx,
+                    &trie,
+                    &mut leaf_buf,
+                    crypto,
+                );
+                leaf_hashes.push(leaf_hash);
+                transactions.push(tx);
+            }
+            let transactions_root = trie.root(&leaf_hashes, crypto);
             return Ok((transactions, transactions_root));
         }
     };
@@ -180,11 +229,21 @@ fn decode_transactions_with_root(
         encoded_transactions
             .par_iter()
             .enumerate()
-            .map(|(index, encoded_tx)| {
-                let tx = encoded_tx.decode()?;
-                let leaf_hash = trie.leaf_hash(index, tx.encode_canonical_to_vec(), crypto);
-                Ok((tx, leaf_hash))
-            })
+            .map_init(
+                || Vec::with_capacity(2048),
+                |leaf_buf, (index, encoded_tx)| {
+                    let tx = encoded_tx.decode()?;
+                    let leaf_hash = hash_decoded_transaction_leaf(
+                        index,
+                        encoded_tx.0.as_ref(),
+                        &tx,
+                        &trie,
+                        leaf_buf,
+                        crypto,
+                    );
+                    Ok((tx, leaf_hash))
+                },
+            )
             .collect()
     });
     let mut transactions = Vec::with_capacity(decoded.len());
@@ -237,6 +296,54 @@ impl ExecutionPayload {
             excess_blob_gas: self.excess_blob_gas,
             parent_beacon_block_root,
             // TODO: set the value properly
+            requests_hash,
+            slot_number: self.slot_number,
+            block_access_list_hash,
+            burned_fees: self.burned_fees,
+            ..Default::default()
+        };
+
+        Ok(Block::new(header, body))
+    }
+
+    /// Borrowing variant of [`Self::into_block`] that avoids cloning `transactions` and
+    /// `block_access_list` when the caller retains the payload.
+    pub fn to_block(
+        &self,
+        parent_beacon_block_root: Option<H256>,
+        requests_hash: Option<H256>,
+        block_access_list_hash: Option<H256>,
+    ) -> Result<Block, RLPDecodeError> {
+        let (transactions, transactions_root) = decode_transactions_with_root(&self.transactions)?;
+        let body = BlockBody {
+            transactions,
+            ommers: vec![],
+            withdrawals: self.withdrawals.clone(),
+        };
+        let header = BlockHeader {
+            parent_hash: self.parent_hash,
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            coinbase: self.fee_recipient,
+            state_root: self.state_root,
+            transactions_root,
+            receipts_root: self.receipts_root,
+            logs_bloom: self.logs_bloom,
+            difficulty: 0.into(),
+            number: self.block_number,
+            gas_limit: self.gas_limit,
+            gas_used: self.gas_used,
+            timestamp: self.timestamp,
+            extra_data: self.extra_data.clone(),
+            prev_randao: self.prev_randao,
+            nonce: 0,
+            base_fee_per_gas: Some(self.base_fee_per_gas),
+            withdrawals_root: body
+                .withdrawals
+                .as_ref()
+                .map(|w| compute_withdrawals_root(w, &ethrex_crypto::NativeCrypto)),
+            blob_gas_used: self.blob_gas_used,
+            excess_blob_gas: self.excess_blob_gas,
+            parent_beacon_block_root,
             requests_hash,
             slot_number: self.slot_number,
             block_access_list_hash,
@@ -638,8 +745,10 @@ mod test {
                 .iter()
                 .map(|encoded_tx| encoded_tx.decode().unwrap())
                 .collect();
-            let expected_root =
-                compute_transactions_root(&sequential, &ethrex_crypto::NativeCrypto);
+            let expected_root = ethrex_common::types::compute_transactions_root(
+                &sequential,
+                &ethrex_crypto::NativeCrypto,
+            );
             let block = payload.into_block(None, None, None).unwrap();
             assert_eq!(block.body.transactions, sequential, "{count} transactions");
             assert_eq!(

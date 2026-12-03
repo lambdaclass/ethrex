@@ -582,18 +582,20 @@ pub fn start_block_executor(
                     parent_header,
                     make_witness,
                 );
+                // Deliver `VALID`/`INVALID` to the Auth-RPC handler FIRST so waking the
+                // background mempool prewarmer never delays the `engine_newPayload` response.
+                let is_ok = result.is_ok();
+                let _ = notify
+                    .send(result)
+                    .inspect_err(|_| tracing::error!("failed to notify caller"));
                 // One pass per cleanly imported block, only when synced and
                 // idle (no queued blocks): warm the child of the new head.
-                if let (Some(handle), Some(header), true) =
-                    (&prewarmer, imported_header, result.is_ok())
+                if let (Some(handle), Some(header), true) = (&prewarmer, imported_header, is_ok)
                     && blockchain.is_synced()
                     && block_receiver.is_empty()
                 {
                     handle.trigger(header);
                 }
-                let _ = notify
-                    .send(result)
-                    .inspect_err(|_| tracing::error!("failed to notify caller"));
             }
         })
         .expect("Falied to spawn block_executor thread");
@@ -849,7 +851,8 @@ pub(crate) fn authrpc_router(
     budget_wait_timeout: Duration,
     body_read_timeout: Duration,
 ) -> Router {
-    let jwt_secret = service_context.node_data.jwt_secret.clone();
+    let jwt_verifier =
+        crate::authentication::JwtVerifier::new(&service_context.node_data.jwt_secret);
     let budget = BodyBudget::new(max_inflight_body_size, budget_wait_timeout);
     let max_body_size = budget.max_body_size;
     let handler = move |ctx, request: Request| async move {
@@ -878,7 +881,7 @@ pub(crate) fn authrpc_router(
         // by the budget layer before any byte is read.
         .layer(DefaultBodyLimit::max(max_body_size))
         .layer(middleware::from_fn_with_state(budget, reserve_body_budget))
-        .layer(middleware::from_fn_with_state(jwt_secret, require_jwt))
+        .layer(middleware::from_fn_with_state(jwt_verifier, require_jwt))
 }
 
 /// Request body bytes the Auth-RPC listener may hold at once, across all connections.
@@ -989,20 +992,25 @@ async fn reserve_body_budget(
             return (StatusCode::PAYLOAD_TOO_LARGE, Json(null_id_error(error))).into_response();
         }
     };
-    // A request that does not fit yet waits for others to finish instead of failing at
-    // once. Waiting holds no body bytes, since the body is read only after the reservation.
-    // The semaphore is never closed, so an acquire error is handled like a timeout.
-    let reservation = timeout(
-        budget.wait_timeout,
-        budget.available.clone().acquire_many_owned(permits),
-    )
-    .await;
-    let Ok(Ok(_reservation)) = reservation else {
-        warn!(
-            "Rejected Auth-RPC request: no room for {permits} body bytes in the in-flight budget after waiting {} seconds. Raise --authrpc.max-inflight-body-size if this repeats",
-            budget.wait_timeout.as_secs_f64()
-        );
-        return no_room_in_budget();
+    // Fast path: acquire immediately without registering a Tokio timer-wheel entry when
+    // permits are already available (99.99% of Auth-RPC calls).
+    let _reservation = match budget.available.clone().try_acquire_many_owned(permits) {
+        Ok(permit) => permit,
+        Err(_) => {
+            let reservation = timeout(
+                budget.wait_timeout,
+                budget.available.clone().acquire_many_owned(permits),
+            )
+            .await;
+            let Ok(Ok(permit)) = reservation else {
+                warn!(
+                    "Rejected Auth-RPC request: no room for {permits} body bytes in the in-flight budget after waiting {} seconds. Raise --authrpc.max-inflight-body-size if this repeats",
+                    budget.wait_timeout.as_secs_f64()
+                );
+                return no_room_in_budget();
+            };
+            permit
+        }
     };
     next.run(request).await
 }
@@ -1363,13 +1371,14 @@ pub(crate) async fn handle_http_request(
 pub(crate) async fn handle_authrpc_request(
     State(service_context): State<RpcApiContext>,
     body: String,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Response, StatusCode> {
     let wrapper: RpcRequestWrapper = match serde_json::from_str(&body) {
         Ok(w) => w,
         Err(_) => {
             return Ok(Json(null_id_error(RpcErr::InvalidRequest(
                 "could not parse JSON-RPC request body".to_string(),
-            ))));
+            )))
+            .into_response());
         }
     };
     // The parsed request owns copies of its params, so the body text is not needed while
@@ -1378,11 +1387,41 @@ pub(crate) async fn handle_authrpc_request(
 
     // Reject empty / oversize batches before any dispatch work.
     if let Some(err) = validate_batch(&wrapper) {
-        return Ok(Json(err));
+        return Ok(Json(err).into_response());
     }
 
     let res = match wrapper {
         RpcRequestWrapper::Single(req) => {
+            if matches!(
+                req.method.as_str(),
+                "engine_getBlobsV1" | "engine_getBlobsV2" | "engine_getBlobsV3"
+            ) && let Some(raw_res) = record_async_duration(
+                "engine",
+                req.method.as_str(),
+                Box::pin(async {
+                    crate::engine::blobs::try_handle_get_blobs_raw_json(&req, &service_context)
+                }),
+            )
+            .await
+            {
+                let outcome = match &raw_res {
+                    Ok(_) => RpcOutcome::Success,
+                    Err(err) => RpcOutcome::Error(get_error_kind(err)),
+                };
+                record_rpc_outcome("engine", req.method.as_str(), outcome);
+                return match raw_res {
+                    Ok(json_bytes) => Ok((
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        json_bytes,
+                    )
+                        .into_response()),
+                    Err(err) => Ok(Json(
+                        rpc_response(req.id, Err(err)).map_err(|_| StatusCode::BAD_REQUEST)?,
+                    )
+                    .into_response()),
+                };
+            }
             let res = map_authrpc_requests(&req, service_context).await;
             rpc_response(req.id, res).map_err(|_| StatusCode::BAD_REQUEST)?
         }
@@ -1395,7 +1434,7 @@ pub(crate) async fn handle_authrpc_request(
             serde_json::to_value(responses).map_err(|_| StatusCode::BAD_REQUEST)?
         }
     };
-    Ok(Json(res))
+    Ok(Json(res).into_response())
 }
 
 /// Handle a WebSocket connection.

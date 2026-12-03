@@ -349,9 +349,8 @@ fn invalid_frame_tx_leaves_db_cache_clean() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                ethrex_levm::errors::TxValidationError::InvalidFrameTransaction
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InvalidFrameTransaction)
         ),
         "expected InvalidFrameTransaction, got {result:?}",
     );
@@ -597,9 +596,8 @@ fn approve_halts_when_frame_scope_is_none() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                ethrex_levm::errors::TxValidationError::InvalidFrameTransaction
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InvalidFrameTransaction)
         ),
         "APPROVE with allowed_scope==0 must halt, leaving the tx invalid; got {result:?}"
     );
@@ -653,9 +651,8 @@ fn batched_verify_revert_invalidates_tx() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                ethrex_levm::errors::TxValidationError::InvalidFrameTransaction
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InvalidFrameTransaction)
         ),
         "a batched VERIFY revert must invalidate the tx; got {result:?}"
     );
@@ -706,9 +703,8 @@ fn payment_approval_before_execution_approval_reverts() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                ethrex_levm::errors::TxValidationError::InvalidFrameTransaction
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InvalidFrameTransaction)
         ),
         "APPROVE_PAYMENT before the sender's execution approval must revert the \
          frame and invalidate the tx; got {result:?}"
@@ -1163,9 +1159,8 @@ fn frame_tx_below_base_blob_fee_is_rejected() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                ethrex_levm::errors::TxValidationError::InsufficientMaxFeePerBlobGas { .. }
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InsufficientMaxFeePerBlobGas { .. })
         ),
         "blob-carrying frame tx below base blob fee must be rejected, got {result:?}"
     );
@@ -1243,7 +1238,7 @@ mod frame_tx_opcode_handler_tests {
         match result {
             Ok(()) => Ok(()),
             Err(InternalError::Underflow) => Err(VMError::RevertOpcode),
-            Err(e) => Err(VMError::Internal(e)),
+            Err(e) => Err(VMError::from(e)),
         }
     }
 
@@ -1256,7 +1251,10 @@ mod frame_tx_opcode_handler_tests {
     #[test]
     fn non_underflow_internal_errors_still_propagate_as_internal() {
         let e = map_underflow_to_revert(Err(InternalError::Overflow));
-        assert!(matches!(e, Err(VMError::Internal(InternalError::Overflow))));
+        assert!(matches!(
+            e,
+            Err(VMError::Internal(ref e)) if matches!(e.as_ref(), InternalError::Overflow)
+        ));
     }
 
     #[test]

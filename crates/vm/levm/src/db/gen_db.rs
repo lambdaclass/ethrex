@@ -211,6 +211,16 @@ pub fn code_from_bal(new_code: &bytes::Bytes) -> (H256, Option<Code>) {
     }
 }
 
+/// Block-header environment opcodes observed during transaction execution, used to prove
+/// soundness when reusing a transaction warmed before the block header was finalized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockEnvReads {
+    pub used_coinbase: bool,
+    pub used_timestamp: bool,
+    pub used_prevrandao: bool,
+    pub used_gaslimit: bool,
+}
+
 /// The state a transaction read: each account and storage slot as the transaction first found
 /// it, before it changed anything. Running the transaction again on a state that holds these
 /// same values gives the same result.
@@ -218,9 +228,34 @@ pub fn code_from_bal(new_code: &bytes::Bytes) -> (H256, Option<Code>) {
 pub struct TxReads {
     pub accounts: SeededHashMap<Address, AccountSnapshot>,
     pub slots: SeededHashMap<(Address, H256), U256>,
-    /// Accounts whose exact balance the transaction used, rather than only whether it is zero
-    /// or what it added to it.
+    /// Accounts whose exact balance the transaction used (e.g. `BALANCE`, `SELFBALANCE`,
+    /// `SELFDESTRUCT`, or a failed affordability check), rather than only a lower bound or
+    /// whether it is zero.
     pub balances: SeededHashSet<Address>,
+    /// Lower bound on each account's initial balance required for every affordability check
+    /// (upfront gas+value validation, `CALL`/`CREATE` value transfers, and balance deductions)
+    /// that succeeded during execution.
+    pub min_balances: SeededHashMap<Address, U256>,
+    /// Maximum positive balance increase above the account's initial balance reached at any
+    /// point during execution, so replay can verify no intermediate credit overflows `U256::MAX`.
+    pub max_balance_increases: SeededHashMap<Address, U256>,
+    /// Accounts whose exact nonce the transaction used (e.g. sender, CREATE/CREATE2 deployer,
+    /// EIP-7702 authority, or any account whose nonce it incremented), rather than only whether
+    /// it is zero (emptiness).
+    pub nonces: SeededHashSet<Address>,
+    /// Addresses that triggered an OutOfGas on a cold-access gas check before `get_account`
+    /// ran (EIP-3651 soundness guard for pre-slot warming when `header.coinbase != env.coinbase`).
+    pub cold_checked_addresses: SeededHashSet<Address>,
+    /// Block-header environment fields read via `COINBASE`, `TIMESTAMP`, `PREVRANDAO`, or `GASLIMIT`.
+    pub env: BlockEnvReads,
+}
+
+/// Accounts and storage slots mutated during a transaction, recorded as flat append-only
+/// lists so the block pipeline can publish committed writes to the warmer overlay in O(writes).
+#[derive(Clone, Debug, Default)]
+pub struct TxTouched {
+    pub accounts: Vec<Address>,
+    pub slots: Vec<(Address, H256)>,
 }
 
 /// An account as a transaction can observe it, without its storage.
@@ -275,6 +310,9 @@ pub struct GeneralizedDatabase {
     pub tx_reads: Option<TxReads>,
     /// Stops `tx_reads` from recording, for reads that are not the transaction's own.
     pub reads_paused: bool,
+    /// When set, appends every account and storage slot mutated during the current transaction
+    /// so the block pipeline can publish committed writes to the shared warmer overlay in O(writes).
+    pub tx_touched: Option<TxTouched>,
     /// Optional BAL cursor for lazy per-read prefix materialization.
     /// When set, account loads and storage reads consult the BAL before hitting the store.
     pub lazy_bal: Option<LazyBalCursor>,
@@ -299,6 +337,7 @@ impl GeneralizedDatabase {
             accessed_accounts: None,
             tx_reads: None,
             reads_paused: false,
+            tx_touched: None,
             lazy_bal: None,
             precompile_moves: None,
         }
@@ -333,6 +372,7 @@ impl GeneralizedDatabase {
             accessed_accounts: None,
             tx_reads: None,
             reads_paused: false,
+            tx_touched: None,
             lazy_bal: None,
             precompile_moves: None,
         }
@@ -396,6 +436,7 @@ impl GeneralizedDatabase {
             accessed_accounts: None,
             tx_reads: None,
             reads_paused: false,
+            tx_touched: None,
             lazy_bal: None,
             precompile_moves: None,
         }
@@ -405,16 +446,21 @@ impl GeneralizedDatabase {
     /// Loads account
     /// If it's the first time it's loaded store it in `initial_accounts_state` and also cache it in `current_accounts_state` for making changes to it
     fn load_account(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
-        if !self.reads_paused
+        let should_record = !self.reads_paused
             && self
                 .tx_reads
                 .as_ref()
-                .is_some_and(|reads| !reads.accounts.contains_key(&address))
-        {
-            let snapshot = AccountSnapshot::of(self.load_account_unrecorded(address)?);
+                .is_some_and(|reads| !reads.accounts.contains_key(&address));
+        if should_record {
+            let account = self.load_account_unrecorded(address)?;
+            let snapshot = AccountSnapshot::of(account);
             if let Some(reads) = self.tx_reads.as_mut() {
                 reads.accounts.insert(address, snapshot);
             }
+            return self
+                .current_accounts_state
+                .get_mut(&address)
+                .ok_or(InternalError::AccountNotFound);
         }
         self.load_account_unrecorded(address)
     }
@@ -549,6 +595,11 @@ impl GeneralizedDatabase {
     /// Gets mutable reference of an account
     /// Warning: Use directly only if outside of the EVM, otherwise use `vm.get_account_mut` because it contemplates call frame backups.
     pub fn get_account_mut(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
+        if let Some(touched) = self.tx_touched.as_mut()
+            && touched.accounts.last() != Some(&address)
+        {
+            touched.accounts.push(address);
+        }
         let acc = self.load_account(address)?;
         acc.mark_modified();
         Ok(acc)
@@ -627,6 +678,68 @@ impl GeneralizedDatabase {
             && let Some(reads) = self.tx_reads.as_mut()
         {
             reads.balances.insert(address);
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, that a cold-access gas check for `address` ran out
+    /// of gas before loading the account (only invoked on the cold OutOfGas error path).
+    #[cold]
+    pub fn observe_cold_check(&mut self, address: Address) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+        {
+            reads.cold_checked_addresses.insert(address);
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, that a balance affordability check
+    /// `current_balance >= required` succeeded for `address`, constraining its initial balance
+    /// to at least `before.balance - (current_balance - required)`.
+    pub fn observe_balance_at_least(
+        &mut self,
+        address: Address,
+        current_balance: U256,
+        required: U256,
+    ) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+            && let Some(before) = reads.accounts.get(&address)
+        {
+            let slack = current_balance.saturating_sub(required);
+            let needed = before.info.balance.saturating_sub(slack);
+            let entry = reads.min_balances.entry(address).or_insert(U256::zero());
+            if needed > *entry {
+                *entry = needed;
+            }
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, the maximum positive delta above `address`'s
+    /// initial balance reached during execution so replay can guard against `U256` overflow.
+    pub fn observe_balance_increase(&mut self, address: Address, new_balance: U256) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+            && let Some(before) = reads.accounts.get(&address)
+            && new_balance > before.info.balance
+        {
+            let delta = new_balance.saturating_sub(before.info.balance);
+            let entry = reads
+                .max_balance_increases
+                .entry(address)
+                .or_insert(U256::zero());
+            if delta > *entry {
+                *entry = delta;
+            }
+        }
+    }
+
+    /// Records in `tx_reads`, if that is on, that the transaction uses `address`'s exact
+    /// nonce (not only whether it is zero).
+    pub fn observe_nonce(&mut self, address: Address) {
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+        {
+            reads.nonces.insert(address);
         }
     }
 
@@ -775,7 +888,7 @@ impl GeneralizedDatabase {
             // In case the account is not in immutable_cache (rare) we search for it in the actual database.
             let initial_state_account =
                 self.initial_accounts_state.get(address).ok_or_else(|| {
-                    VMError::Internal(InternalError::Custom(format!(
+                    VMError::from(InternalError::Custom(format!(
                         "Failed to get account {address} from immutable cache",
                     )))
                 })?;
@@ -794,16 +907,22 @@ impl GeneralizedDatabase {
 
             let code = if initial_state_account.info.code_hash != new_state_account.info.code_hash {
                 acc_info_updated = true;
-                // code should be in `codes`
-                Some(
-                    self.codes
-                        .get(&new_state_account.info.code_hash)
-                        .ok_or_else(|| {
-                            VMError::Internal(InternalError::Custom(format!(
-                                "Failed to get code for account {address}"
-                            )))
-                        })?,
-                )
+                if new_state_account.info.code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
+                {
+                    Some(Code::default())
+                } else {
+                    // code should be in `codes`
+                    Some(
+                        self.codes
+                            .get(&new_state_account.info.code_hash)
+                            .cloned()
+                            .ok_or_else(|| {
+                                VMError::from(InternalError::Custom(format!(
+                                    "Failed to get code for account {address}"
+                                )))
+                            })?,
+                    )
+                }
             } else {
                 None
             };
@@ -829,7 +948,7 @@ impl GeneralizedDatabase {
 
             for (key, new_value) in &new_state_account.storage {
                 let old_value = if !was_destroyed {
-                    initial_state_account.storage.get(key).ok_or_else(|| { VMError::Internal(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address:?}. For key: {key:?}")))})?
+                    initial_state_account.storage.get(key).ok_or_else(|| { VMError::from(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address:?}. For key: {key:?}")))})?
                 } else {
                     // There's not an "old value" if the contract was destroyed and re-created.
                     &ZERO_U256
@@ -861,7 +980,7 @@ impl GeneralizedDatabase {
                 address: *address,
                 removed,
                 info,
-                code: code.cloned(),
+                code,
                 added_storage,
                 removed_storage,
             };
@@ -888,7 +1007,7 @@ impl GeneralizedDatabase {
             // [LIE] In case the account is not in immutable_cache (rare) we search for it in the actual database.
             let initial_state_account =
                 self.initial_accounts_state.get(&address).ok_or_else(|| {
-                    VMError::Internal(InternalError::Custom(format!(
+                    VMError::from(InternalError::Custom(format!(
                         "Failed to get account {address} from immutable cache",
                     )))
                 })?;
@@ -907,17 +1026,22 @@ impl GeneralizedDatabase {
 
             let code = if initial_state_account.info.code_hash != new_state_account.info.code_hash {
                 acc_info_updated = true;
-                // code should be in `codes`
-                Some(
-                    self.codes
-                        .get(&new_state_account.info.code_hash)
-                        .cloned()
-                        .ok_or_else(|| {
-                            VMError::Internal(InternalError::Custom(format!(
-                                "Failed to get code for account {address}"
-                            )))
-                        })?,
-                )
+                if new_state_account.info.code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
+                {
+                    Some(Code::default())
+                } else {
+                    // code should be in `codes`
+                    Some(
+                        self.codes
+                            .get(&new_state_account.info.code_hash)
+                            .cloned()
+                            .ok_or_else(|| {
+                                VMError::from(InternalError::Custom(format!(
+                                    "Failed to get code for account {address}"
+                                )))
+                            })?,
+                    )
+                }
             } else {
                 None
             };
@@ -965,7 +1089,7 @@ impl GeneralizedDatabase {
                         .copied()
                         .unwrap_or(ZERO_U256)
                 } else {
-                    *initial_state_account.storage.get(key).ok_or_else(|| { VMError::Internal(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address}")))})?
+                    *initial_state_account.storage.get(key).ok_or_else(|| { VMError::from(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address}")))})?
                 };
 
                 if *new_value != old_value {
@@ -1066,13 +1190,16 @@ impl<'a> VM<'a> {
 
     */
     pub fn get_account_mut(&mut self, address: Address) -> Result<&mut LevmAccount, InternalError> {
-        // Backup must be taken before mark_modified flips `exists` to true.
-        let account = self.db.get_account(address)?;
-        self.current_call_frame
-            .call_frame_backup
-            .backup_account_info(address, account)?;
-
-        let account = self.db.get_account_mut(address)?;
+        if let Some(touched) = self.db.tx_touched.as_mut()
+            && touched.accounts.last() != Some(&address)
+        {
+            touched.accounts.push(address);
+        }
+        // Single lookup: load once, take backup before mark_modified flips `exists` to true,
+        // then mark modified and return the same mutable reference.
+        let account = self.db.load_account(address)?;
+        self.state_journal.record_account(address, account);
+        account.mark_modified();
         Ok(account)
     }
 
@@ -1096,6 +1223,7 @@ impl<'a> VM<'a> {
             .checked_add(increase)
             .ok_or(InternalError::Overflow)?;
         let new_balance = account.info.balance;
+        self.db.observe_balance_increase(address, new_balance);
 
         // Record initial and changed balance for BAL
         if let Some(recorder) = self.db.bal_recorder.as_mut() {
@@ -1126,6 +1254,8 @@ impl<'a> VM<'a> {
             .checked_sub(decrease)
             .ok_or(InternalError::Underflow)?;
         let new_balance = account.info.balance;
+        self.db
+            .observe_balance_at_least(address, initial_balance, decrease);
 
         // Record initial and changed balance for BAL
         if let Some(recorder) = self.db.bal_recorder.as_mut() {
@@ -1183,10 +1313,7 @@ impl<'a> VM<'a> {
             // Track the insertion so a frame revert evicts it: a stale entry
             // would serve a later read of the same hash from the cache,
             // hiding the store read from execution-witness recording.
-            self.current_call_frame
-                .call_frame_backup
-                .inserted_code_hashes
-                .push(code_hash);
+            self.state_journal.record_inserted_code(code_hash);
         }
         Ok(())
     }
@@ -1199,6 +1326,9 @@ impl<'a> VM<'a> {
     /// - Deployed contracts
     /// - EIP-7702 authorities
     pub fn increment_account_nonce(&mut self, address: Address) -> Result<u64, InternalError> {
+        if address != self.env.origin {
+            self.db.observe_nonce(address);
+        }
         let account = self.get_account_mut(address)?;
         account.info.nonce = account
             .info
@@ -1223,18 +1353,11 @@ impl<'a> VM<'a> {
         address: Address,
         key: H256,
     ) -> Result<(U256, U256, bool), InternalError> {
-        let storage_slot_was_cold = self.substate.add_accessed_slot(address, key);
         // SSTORE pre-image flows transitively through get_storage_value, which consults lazy_bal.
         let current_value = self.get_storage_value(address, key)?;
-        let original_value = match self
-            .storage_original_values
-            .entry(address)
-            .or_default()
-            .entry(key)
-        {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => *entry.insert(current_value),
-        };
+        let (original_value, storage_slot_was_cold) =
+            self.substate
+                .access_slot_for_sstore(address, key, current_value);
         Ok((current_value, original_value, storage_slot_was_cold))
     }
 
@@ -1285,25 +1408,24 @@ impl<'a> VM<'a> {
             }
         }
 
+        if let Some(touched) = self.db.tx_touched.as_mut()
+            && touched.slots.last() != Some(&(address, key))
+        {
+            touched.slots.push((address, key));
+        }
         let account = self.get_account_mut(address)?;
         account.storage.insert(key, new_value);
         Ok(())
     }
 
+    #[inline(always)]
     pub fn backup_storage_slot(
         &mut self,
         address: Address,
         key: H256,
         current_value: U256,
     ) -> Result<(), InternalError> {
-        self.current_call_frame
-            .call_frame_backup
-            .original_account_storage_slots
-            .entry(address)
-            .or_default()
-            .entry(key)
-            .or_insert(current_value);
-
+        self.state_journal.record_slot(address, key, current_value);
         Ok(())
     }
 }
@@ -1377,5 +1499,21 @@ mod tx_reads_tests {
         assert_eq!(reads.accounts[&holder()].info.balance, U256::from(10));
         assert_eq!(reads.slots[&(holder(), key)], U256::from(5));
         assert!(!reads.accounts.contains_key(&Address::repeat_byte(2)));
+    }
+
+    #[test]
+    fn tx_touched_deduplicates_consecutive_account_mutations() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.tx_touched = Some(TxTouched::default());
+        let other = Address::repeat_byte(2);
+
+        db.get_account_mut(holder()).unwrap();
+        db.get_account_mut(holder()).unwrap();
+        db.get_account_mut(other).unwrap();
+        db.get_account_mut(other).unwrap();
+        db.get_account_mut(holder()).unwrap();
+
+        let touched = db.tx_touched.take().unwrap();
+        assert_eq!(touched.accounts, vec![holder(), other, holder()]);
     }
 }

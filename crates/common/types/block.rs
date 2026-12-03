@@ -21,7 +21,7 @@ use ethrex_rlp::{
 };
 use ethrex_trie::Trie;
 #[cfg(feature = "rayon")]
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +61,15 @@ impl RLPEncode for Block {
             .encode_field(&self.body.ommers)
             .encode_optional_field(&self.body.withdrawals)
             .finish();
+    }
+
+    fn length(&self) -> usize {
+        let mut payload_len =
+            self.header.length() + self.body.transactions.length() + self.body.ommers.length();
+        if let Some(withdrawals) = &self.body.withdrawals {
+            payload_len += withdrawals.length();
+        }
+        ethrex_rlp::encode::list_length(payload_len)
     }
 }
 
@@ -365,6 +374,15 @@ impl BlockBody {
 }
 
 pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Crypto) -> H256 {
+    #[cfg(feature = "rayon")]
+    if transactions.len() >= 64 {
+        let items: Vec<(Vec<u8>, Vec<u8>)> = transactions
+            .par_iter()
+            .enumerate()
+            .map(|(idx, tx)| (idx.encode_to_vec(), tx.encode_canonical_to_vec()))
+            .collect();
+        return Trie::compute_hash_from_unsorted_iter(items.into_iter(), crypto);
+    }
     let iter = transactions.iter().enumerate().map(|(idx, tx)| {
         // Key: RLP(tx_index)
         // Value: tx_type || RLP(tx)  if tx_type != 0
@@ -375,6 +393,15 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
 }
 
 pub fn compute_receipts_root(receipts: &[Receipt], crypto: &dyn Crypto) -> H256 {
+    #[cfg(feature = "rayon")]
+    if receipts.len() >= 16 {
+        let items: Vec<(Vec<u8>, Vec<u8>)> = receipts
+            .par_iter()
+            .enumerate()
+            .map(|(idx, receipt)| (idx.encode_to_vec(), receipt.encode_inner_with_bloom(crypto)))
+            .collect();
+        return Trie::compute_hash_from_unsorted_iter(items.into_iter(), crypto);
+    }
     let iter = receipts
         .iter()
         .enumerate()
@@ -390,6 +417,30 @@ pub fn compute_receipts_root_and_logs_bloom(
     receipts: &[Receipt],
     crypto: &dyn Crypto,
 ) -> (H256, Bloom) {
+    #[cfg(feature = "rayon")]
+    if receipts.len() >= 16 {
+        let items: Vec<(Vec<u8>, Vec<u8>, Bloom)> = receipts
+            .par_iter()
+            .enumerate()
+            .map(|(idx, receipt)| {
+                let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
+                (
+                    idx.encode_to_vec(),
+                    receipt.encode_inner_with_precomputed_bloom(bloom),
+                    bloom,
+                )
+            })
+            .collect();
+        let mut logs_bloom = Bloom::zero();
+        for (_, _, bloom) in &items {
+            logs_bloom |= *bloom;
+        }
+        let receipts_root = Trie::compute_hash_from_unsorted_iter(
+            items.into_iter().map(|(k, v, _)| (k, v)),
+            crypto,
+        );
+        return (receipts_root, logs_bloom);
+    }
     let mut logs_bloom = Bloom::zero();
     let iter = receipts.iter().enumerate().map(|(idx, receipt)| {
         let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
@@ -403,13 +454,78 @@ pub fn compute_receipts_root_and_logs_bloom(
     (receipts_root, logs_bloom)
 }
 
+/// Incremental receipts trie & logs bloom builder for streaming receipt root computation
+/// during block execution. Produces the exact same `(receipts_root, logs_bloom)` as
+/// [`compute_receipts_root_and_logs_bloom`].
+pub struct ReceiptsTrieBuilder {
+    trie: Trie,
+    logs_bloom: Bloom,
+    unhashed_count: usize,
+}
+
+impl Default for ReceiptsTrieBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReceiptsTrieBuilder {
+    pub fn new() -> Self {
+        Self {
+            trie: Trie::new_temp(),
+            logs_bloom: Bloom::zero(),
+            unhashed_count: 0,
+        }
+    }
+
+    /// Inserts `receipt` at `idx` using `precomputed_bloom` if already computed (e.g. by a
+    /// parallel warmer thread), otherwise computing `bloom_from_logs(&receipt.logs, crypto)`.
+    /// Periodically memoizes completed subtrie hashes every 32 receipts so finalizing at the
+    /// end of the block only hashes the tail.
+    pub fn push(
+        &mut self,
+        idx: usize,
+        receipt: &Receipt,
+        precomputed_bloom: Option<Bloom>,
+        crypto: &dyn Crypto,
+    ) {
+        let bloom = precomputed_bloom
+            .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
+        self.logs_bloom |= bloom;
+        let _ = self.trie.insert(
+            idx.encode_to_vec(),
+            receipt.encode_inner_with_precomputed_bloom(bloom),
+        );
+        self.unhashed_count += 1;
+        if self.unhashed_count >= 32 {
+            let _ = self.trie.hash_no_commit(crypto);
+            self.unhashed_count = 0;
+        }
+    }
+
+    pub fn finish(self, crypto: &dyn Crypto) -> (H256, Bloom) {
+        (self.trie.hash_no_commit(crypto), self.logs_bloom)
+    }
+}
+
 // See [EIP-4895](https://eips.ethereum.org/EIPS/eip-4895)
 pub fn compute_withdrawals_root(withdrawals: &[Withdrawal], crypto: &dyn Crypto) -> H256 {
-    let iter = withdrawals
+    if withdrawals.is_empty() {
+        return *crate::constants::EMPTY_TRIE_HASH;
+    }
+    let trie = ethrex_trie::OrderedTrie::new(withdrawals.len());
+    let mut rlp_buf = Vec::with_capacity(64);
+    let mut leaf_buf = Vec::with_capacity(128);
+    let leaf_hashes: Vec<ethrex_trie::NodeHash> = withdrawals
         .iter()
         .enumerate()
-        .map(|(idx, withdrawal)| (idx.encode_to_vec(), withdrawal.encode_to_vec()));
-    Trie::compute_hash_from_unsorted_iter(iter, crypto)
+        .map(|(idx, withdrawal)| {
+            rlp_buf.clear();
+            withdrawal.encode(&mut rlp_buf);
+            trie.leaf_hash_into(idx, &rlp_buf, &mut leaf_buf, crypto)
+        })
+        .collect();
+    trie.root(&leaf_hashes, crypto)
 }
 
 impl RLPEncode for BlockBody {
@@ -441,7 +557,7 @@ impl RLPDecode for BlockBody {
 
 impl BlockHeader {
     pub fn compute_block_hash(&self, crypto: &dyn Crypto) -> H256 {
-        let mut buf = vec![];
+        let mut buf = Vec::with_capacity(640);
         self.encode(&mut buf);
         H256(crypto.keccak256(&buf))
     }
@@ -1488,5 +1604,67 @@ mod test {
         let before = canonical.withdrawals.clone();
         normalize_legacy_withdrawals(&header, &mut canonical);
         assert_eq!(canonical.withdrawals, before);
+    }
+
+    #[test]
+    fn receipts_trie_builder_matches_compute_receipts_root_and_logs_bloom() {
+        use crate::types::{FrameReceipt, Log, TxType, bloom_from_logs};
+        let crypto = ethrex_crypto::NativeCrypto;
+
+        // Empty receipts
+        let empty_builder = ReceiptsTrieBuilder::new();
+        assert_eq!(
+            empty_builder.finish(&crypto),
+            compute_receipts_root_and_logs_bloom(&[], &crypto)
+        );
+
+        // 75 mixed receipts spanning >2 periodic hash checkpoints (32, 64) and multiple tx types.
+        let mut receipts = Vec::with_capacity(75);
+        for i in 0..75usize {
+            let tx_type = match i % 5 {
+                0 => TxType::Legacy,
+                1 => TxType::EIP1559,
+                2 => TxType::EIP4844,
+                3 => TxType::EIP7702,
+                _ => TxType::Frame,
+            };
+            let logs = if i % 3 == 0 {
+                Vec::new()
+            } else {
+                vec![
+                    Log {
+                        address: Address::from_low_u64_be(i as u64 + 1),
+                        topics: vec![H256::from_low_u64_be(i as u64 * 17 + 3)],
+                        data: Bytes::from(vec![(i & 0xff) as u8; (i % 64) + 1]),
+                    },
+                    Log {
+                        address: Address::from_low_u64_be(i as u64 + 1000),
+                        topics: vec![
+                            H256::from_low_u64_be(i as u64 + 9),
+                            H256::from_low_u64_be(i as u64 + 99),
+                        ],
+                        data: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                    },
+                ]
+            };
+            let mut receipt = Receipt::new(tx_type, i % 7 != 0, (i as u64 + 1) * 21_000, logs);
+            if tx_type == TxType::Frame {
+                receipt.payer = Some(Address::from_low_u64_be(0xface));
+                receipt.frame_receipts = Some(vec![FrameReceipt {
+                    status: 1,
+                    gas_used: 21_000,
+                    logs: receipt.logs.clone(),
+                }]);
+            }
+            receipts.push(receipt);
+        }
+
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &crypto);
+        let mut builder = ReceiptsTrieBuilder::new();
+        for (idx, receipt) in receipts.iter().enumerate() {
+            let precomputed = (idx % 2 == 0).then(|| bloom_from_logs(&receipt.logs, &crypto));
+            builder.push(idx, receipt, precomputed, &crypto);
+        }
+        assert_eq!(builder.finish(&crypto), expected);
     }
 }

@@ -8,7 +8,8 @@ use ethrex_rlp::encode::RLPEncode;
 
 use crate::{
     EMPTY_TRIE_HASH, Nibbles, NodeHash, NodeRef, ValueRLP,
-    node::{BranchNode, ExtensionNode, LeafNode},
+    node::{BranchNode, ExtensionNode},
+    rlp::encode_leaf_into_vec,
 };
 
 /// The shape of an ordered trie with a given number of items.
@@ -30,8 +31,13 @@ pub struct OrderedTrie {
 impl OrderedTrie {
     /// The shape of the ordered trie holding `len` items.
     pub fn new(len: usize) -> Self {
+        let mut rlp_buf = Vec::with_capacity(9);
         let keys: Vec<Nibbles> = (0..len)
-            .map(|index| Nibbles::from_bytes(&index.encode_to_vec()))
+            .map(|index| {
+                rlp_buf.clear();
+                index.encode(&mut rlp_buf);
+                Nibbles::from_bytes(&rlp_buf)
+            })
             .collect();
         let mut sorted: Vec<usize> = (0..len).collect();
         sorted.sort_unstable_by(|a, b| keys[*a].as_ref().cmp(keys[*b].as_ref()));
@@ -67,9 +73,35 @@ impl OrderedTrie {
         value: ValueRLP,
         crypto: &(impl Crypto + ?Sized),
     ) -> NodeHash {
+        self.leaf_hash_ref(index, &value, crypto)
+    }
+
+    /// Borrowing variant of [`Self::leaf_hash`] that hashes the RLP-encoded leaf directly
+    /// from `value` without cloning the value bytes.
+    pub fn leaf_hash_ref(
+        &self,
+        index: usize,
+        value: &[u8],
+        crypto: &(impl Crypto + ?Sized),
+    ) -> NodeHash {
+        let mut buf = Vec::with_capacity(64 + value.len());
+        self.leaf_hash_into(index, value, &mut buf, crypto)
+    }
+
+    /// Like [`Self::leaf_hash_ref`], reusing caller-provided `buf` to eliminate per-leaf
+    /// heap allocations when hashing many leaves sequentially or per Rayon worker.
+    pub fn leaf_hash_into(
+        &self,
+        index: usize,
+        value: &[u8],
+        buf: &mut Vec<u8>,
+        crypto: &(impl Crypto + ?Sized),
+    ) -> NodeHash {
         let key = &self.keys[index];
         let partial = key.slice(self.leaf_depths[index], key.len());
-        LeafNode::new(partial, value).compute_hash(crypto)
+        buf.clear();
+        encode_leaf_into_vec(&partial, value, buf);
+        NodeHash::from_encoded(buf, crypto)
     }
 
     /// The root hash of the trie whose leaves have the given hashes, by index.

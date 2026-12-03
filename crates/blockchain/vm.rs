@@ -703,10 +703,16 @@ impl StoreVmDatabase {
                 block_header.number, block_header.state_root
             )));
         }
+        let block_hash = block_header.hash();
+        let mut block_hash_cache = BTreeMap::new();
+        block_hash_cache.insert(block_header.number, block_hash);
+        if block_header.number > 0 {
+            block_hash_cache.insert(block_header.number - 1, block_header.parent_hash);
+        }
         Ok(StoreVmDatabase {
             store,
-            block_hash: block_header.hash(),
-            block_hash_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            block_hash,
+            block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: block_header.state_root,
         })
@@ -715,7 +721,7 @@ impl StoreVmDatabase {
     pub fn new_with_block_hash_cache(
         store: Store,
         block_header: BlockHeader,
-        block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
+        mut block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
     ) -> Result<Self, EvmError> {
         // Fail clearly if prestate is missing. See `StoreVmDatabase::new` for details on why we want this
         if !store
@@ -727,9 +733,18 @@ impl StoreVmDatabase {
                 block_header.number, block_header.state_root
             )));
         }
+        let block_hash = block_header.hash();
+        block_hash_cache
+            .entry(block_header.number)
+            .or_insert(block_hash);
+        if block_header.number > 0 {
+            block_hash_cache
+                .entry(block_header.number - 1)
+                .or_insert(block_header.parent_hash);
+        }
         Ok(StoreVmDatabase {
             store,
-            block_hash: block_header.hash(),
+            block_hash,
             block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: block_header.state_root,
@@ -898,14 +913,38 @@ impl VmDatabase for StoreVmDatabase {
         }
 
         // Resolve the account state (hashed address + storage root) for each
-        // distinct address. This mirrors the per-slot `get_storage_slot` path,
-        // which opens the storage trie from the cached account entry. Slots for
+        // distinct address. Collect uncached addresses and resolve them in a
+        // single batched multi-get instead of serial per-address reads. Slots for
         // a non-existent account resolve to `None`, exactly as the single-get
         // path returns `None` when the account entry is missing.
         let mut entries = AccountStateCache::default();
-        for &(addr, _) in keys {
-            if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(addr) {
-                slot.insert(self.get_cached_account_state_entry(addr)?);
+        let mut miss_addrs: Vec<Address> = Vec::new();
+        {
+            let cache = self
+                .account_state_cache
+                .read()
+                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            for &(addr, _) in keys {
+                if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(addr) {
+                    if let Some(&cached) = cache.get(&addr) {
+                        slot.insert(cached);
+                    } else {
+                        slot.insert(None);
+                        miss_addrs.push(addr);
+                    }
+                }
+            }
+        }
+        if !miss_addrs.is_empty() {
+            let _ = self.get_account_states_batch(&miss_addrs)?;
+            let cache = self
+                .account_state_cache
+                .read()
+                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            for addr in miss_addrs {
+                if let Some(&cached) = cache.get(&addr) {
+                    entries.insert(addr, cached);
+                }
             }
         }
 
@@ -951,41 +990,81 @@ impl VmDatabase for StoreVmDatabase {
         if let Some(block_hash) = block_hash_cache.get(&block_number) {
             return Ok(*block_hash);
         }
-        // First check if our block is canonical, if it is then it's ancestor will also be canonical and we can look it up directly
+        // Walk the immutable parent-hash chain starting from the closest cached ancestor above
+        // `block_number` (falling back to `self.block_hash`). Unlike querying the mutable
+        // canonical table, this cannot race with a concurrent FCU reorg and is therefore 100%
+        // deterministic for any given `self.block_hash` (including pre-slot mempool warming).
+        // A small process-wide cache of immutable `hash -> (number, parent_hash)` links avoids
+        // repeating RocksDB header reads/RLP decodes across consecutive blocks.
+        static IMMUTABLE_PARENT_CACHE: std::sync::OnceLock<
+            Mutex<rustc_hash::FxHashMap<H256, (u64, H256)>>,
+        > = std::sync::OnceLock::new();
+        const MAX_PARENT_CACHE_ENTRIES: usize = 4_096;
+        let parent_cache = IMMUTABLE_PARENT_CACHE.get_or_init(|| Mutex::new(Default::default()));
+
+        let mut cursor = block_hash_cache
+            .iter()
+            .find_map(|(key, hash)| (*key > block_number).then_some(*hash))
+            .unwrap_or(self.block_hash);
+        loop {
+            let cached_link = parent_cache
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&cursor).copied());
+            let (cur_number, parent_hash) = if let Some(link) = cached_link {
+                link
+            } else {
+                match self
+                    .store
+                    .get_block_header_by_hash(cursor)
+                    .map_err(|e| EvmError::DB(e.to_string()))?
+                {
+                    Some(header) => {
+                        let link = (header.number, header.parent_hash);
+                        if let Ok(mut c) = parent_cache.lock() {
+                            if c.len() >= MAX_PARENT_CACHE_ENTRIES {
+                                c.clear();
+                            }
+                            c.insert(cursor, link);
+                        }
+                        link
+                    }
+                    None => break,
+                }
+            };
+            block_hash_cache.insert(cur_number, cursor);
+            match cur_number.cmp(&block_number) {
+                Ordering::Greater => {
+                    if cur_number == 0 {
+                        break;
+                    }
+                    cursor = parent_hash;
+                }
+                Ordering::Equal => return Ok(cursor),
+                Ordering::Less => {
+                    return Err(EvmError::DB(format!(
+                        "Block number requested {block_number} is higher than the current block number {cur_number}"
+                    )));
+                }
+            }
+        }
+        // Fallback for synthetic test stores that only populate canonical block hashes without
+        // full header chains: re-verify canonical membership after reading the hash.
         if self
             .store
             .is_canonical_sync(self.block_hash)
             .map_err(|err| EvmError::DB(err.to_string()))?
-        {
-            if let Some(hash) = self
+            && let Some(hash) = self
                 .store
                 .get_canonical_block_hash_sync(block_number)
                 .map_err(|err| EvmError::DB(err.to_string()))?
-            {
-                block_hash_cache.insert(block_number, hash);
-                return Ok(hash);
-            }
-        // If our block is not canonical then we must look for the target in our block's ancestors
-        } else {
-            // Find the oldest known hash after the target block to shortcut the lookup
-            let oldest_succesor = block_hash_cache
-                .iter()
-                .find_map(|(key, hash)| (*key > block_number).then_some(*hash))
-                .unwrap_or(self.block_hash);
-            for ancestor_res in self.store.ancestors(oldest_succesor) {
-                let (hash, ancestor) = ancestor_res.map_err(|e| EvmError::DB(e.to_string()))?;
-                block_hash_cache.insert(ancestor.number, hash);
-                match ancestor.number.cmp(&block_number) {
-                    Ordering::Greater => continue,
-                    Ordering::Equal => return Ok(hash),
-                    Ordering::Less => {
-                        return Err(EvmError::DB(format!(
-                            "Block number requested {block_number} is higher than the current block number {}",
-                            ancestor.number
-                        )));
-                    }
-                }
-            }
+            && self
+                .store
+                .is_canonical_sync(self.block_hash)
+                .map_err(|err| EvmError::DB(err.to_string()))?
+        {
+            block_hash_cache.insert(block_number, hash);
+            return Ok(hash);
         }
         // Block not found
         Err(EvmError::DB(format!(

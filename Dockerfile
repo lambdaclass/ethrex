@@ -10,6 +10,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         build-essential \
         libclang-dev \
         libssl-dev \
+        liburing-dev \
         pkg-config \
         ca-certificates \
         curl \
@@ -137,6 +138,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         libssl3 \
+        liburing2 \
         ca-certificates
 
 WORKDIR /usr/local/bin

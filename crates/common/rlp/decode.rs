@@ -207,14 +207,21 @@ impl RLPDecode for Signature {
 }
 
 impl RLPDecode for U256 {
+    #[inline]
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let (bytes, rest) = decode_bytes(rlp)?;
-        let padded_bytes: [u8; 32] = static_left_pad(bytes)?;
-        Ok((U256::from_big_endian(&padded_bytes), rest))
+        if bytes.len() > 32 {
+            return Err(RLPDecodeError::InvalidLength);
+        }
+        if bytes.first() == Some(&0) {
+            return Err(RLPDecodeError::MalformedData);
+        }
+        Ok((U256::from_big_endian(bytes), rest))
     }
 }
 
 impl RLPDecode for Bloom {
+    #[inline]
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let (value, rest) = RLPDecode::decode_unfinished(rlp)?;
         Ok((Bloom(value), rest))
@@ -224,8 +231,9 @@ impl RLPDecode for Bloom {
 impl RLPDecode for String {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let (str_bytes, rest) = decode_bytes(rlp)?;
-        let value =
-            String::from_utf8(str_bytes.to_vec()).map_err(|_| RLPDecodeError::MalformedData)?;
+        let value = core::str::from_utf8(str_bytes)
+            .map(String::from)
+            .map_err(|_| RLPDecodeError::MalformedData)?;
         Ok((value, rest))
     }
 }

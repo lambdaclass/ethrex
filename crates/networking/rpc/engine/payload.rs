@@ -177,7 +177,7 @@ impl RpcHandler for NewPayloadV3Request {
             context,
             block,
             claimed_header,
-            self.expected_blob_versioned_hashes.clone(),
+            &self.expected_blob_versioned_hashes,
             None,
             false,
         )
@@ -307,7 +307,7 @@ impl NewPayloadV4Request {
             context,
             block,
             claimed_header,
-            self.expected_blob_versioned_hashes.clone(),
+            &self.expected_blob_versioned_hashes,
             None,
             make_witness,
         )
@@ -570,7 +570,7 @@ impl NewPayloadV5Request {
             context,
             block,
             claimed_header,
-            self.expected_blob_versioned_hashes.clone(),
+            &self.expected_blob_versioned_hashes,
             bal,
             make_witness,
         )
@@ -1198,12 +1198,14 @@ async fn validate_ancestors(
     block: &Block,
     context: &RpcApiContext,
 ) -> Result<Option<PayloadStatus>, RpcErr> {
-    // Check if the block has already been invalidated
-    if let Some(latest_valid_hash) = context
+    let block_hash = block.hash();
+    let (child_invalid, parent_invalid) = context
         .storage
-        .get_latest_valid_ancestor(block.hash())
-        .await?
-    {
+        .get_latest_valid_ancestors_pair(block_hash, block.header.parent_hash)
+        .await?;
+
+    // Check if the block has already been invalidated
+    if let Some(latest_valid_hash) = child_invalid {
         return Ok(Some(PayloadStatus::invalid_with(
             latest_valid_hash,
             "Header has been previously invalidated.".into(),
@@ -1211,15 +1213,11 @@ async fn validate_ancestors(
     }
 
     // Check if the parent block has already been invalidated
-    if let Some(latest_valid_hash) = context
-        .storage
-        .get_latest_valid_ancestor(block.header.parent_hash)
-        .await?
-    {
+    if let Some(latest_valid_hash) = parent_invalid {
         // Invalidate child too
         context
             .storage
-            .set_latest_valid_ancestor(block.header.hash(), latest_valid_hash)
+            .set_latest_valid_ancestor(block_hash, latest_valid_hash)
             .await?;
         return Ok(Some(PayloadStatus::invalid_with(
             latest_valid_hash,
@@ -1280,19 +1278,21 @@ async fn handle_new_payload_v3(
     context: RpcApiContext,
     block: Block,
     claimed_header: ClaimedBlockHeader,
-    expected_blob_versioned_hashes: Vec<H256>,
+    expected_blob_versioned_hashes: &[H256],
     bal: Option<BlockAccessList>,
     make_witness: bool,
 ) -> Result<PayloadStatus, RpcErr> {
-    // V3 specific: validate blob hashes
-    let blob_versioned_hashes: Vec<H256> = block
+    // V3 specific: validate blob hashes without allocating a temporary `Vec<H256>`.
+    let actual_hashes = block
         .body
         .transactions
         .iter()
-        .flat_map(|tx| tx.blob_versioned_hashes())
-        .collect();
-
-    if expected_blob_versioned_hashes != blob_versioned_hashes {
+        .flat_map(|tx| tx.blob_versioned_hashes());
+    if !expected_blob_versioned_hashes
+        .iter()
+        .copied()
+        .eq(actual_hashes)
+    {
         return Ok(PayloadStatus::invalid_with_err(
             "Invalid blob_versioned_hashes",
         ));
@@ -1306,7 +1306,7 @@ async fn handle_new_payload_v4(
     context: RpcApiContext,
     block: Block,
     claimed_header: ClaimedBlockHeader,
-    expected_blob_versioned_hashes: Vec<H256>,
+    expected_blob_versioned_hashes: &[H256],
     bal: Option<BlockAccessList>,
     make_witness: bool,
 ) -> Result<PayloadStatus, RpcErr> {
@@ -1357,7 +1357,7 @@ fn get_block_from_payload(
     let block_number = payload.block_number;
     debug!(%block_hash, %block_number, "Received new payload");
 
-    payload.clone().into_block(
+    payload.to_block(
         parent_beacon_block_root,
         requests_hash,
         block_access_list_hash,

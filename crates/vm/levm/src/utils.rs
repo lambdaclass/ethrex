@@ -85,7 +85,7 @@ pub fn restore_cache_state(
         }
     }
 
-    for (address, storage) in callframe_backup.original_account_storage_slots {
+    for ((address, key), value) in callframe_backup.original_account_storage_slots {
         // This call to `get_account_mut` should never return None, because we are looking up accounts
         // that had their storage modified, which means they should be in the cache. That's why
         // we return an internal error in case we haven't found it.
@@ -94,9 +94,7 @@ pub fn restore_cache_state(
             .get_mut(&address)
             .ok_or(InternalError::AccountNotFound)?;
 
-        for (key, value) in storage {
-            account.storage.insert(key, value);
-        }
+        account.storage.insert(key, value);
     }
 
     // Evict codes the reverted frame(s) deployed: a stale by-hash cache entry
@@ -132,7 +130,7 @@ pub fn get_base_fee_per_blob_gas(
         excess_blob_gas.into(),
         base_fee_update_fraction,
     )
-    .map_err(|err| VMError::Internal(InternalError::FakeExponentialError(err)))
+    .map_err(|err| VMError::from(InternalError::FakeExponentialError(err)))
 }
 
 /// Gets the max blob gas cost for a transaction that a user is
@@ -441,6 +439,7 @@ impl<'a> VM<'a> {
             // 6. Verify the nonce of authority is equal to nonce. In case authority does not exist in the trie, verify that nonce is equal to 0.
             // If it doesn't exist, it means the nonce is zero. The get_account() function will return Account::default()
             // If it has nonce, the account.info.nonce should equal auth_tuple.nonce
+            self.db.observe_nonce(authority_address);
             if authority_info.nonce != auth_tuple.nonce {
                 continue;
             }
@@ -769,6 +768,9 @@ impl<'a> VM<'a> {
 
     /// Calculates the minimum gas to be consumed in the transaction.
     pub fn get_min_gas_used(&self) -> Result<u64, VMError> {
+        if let Some(cached) = self.cached_min_gas_used {
+            return Ok(cached);
+        }
         let fork = self.env.config.fork;
 
         // If the transaction is a CREATE transaction, the calldata is emptied and the bytecode is assigned.
@@ -1077,6 +1079,7 @@ pub fn account_to_levm_account(account: Account) -> (LevmAccount, Code) {
 
 /// Converts a U256 value into usize, returning an error if the value is over 32 bits
 /// This is generally used for memory offsets and sizes, 32 bits is more than enough for this purpose.
+#[inline(always)]
 #[expect(clippy::as_conversions)]
 pub fn u256_to_usize(val: U256) -> Result<usize, VMError> {
     // OR the three high limbs into one branch instead of a 4-way `||` chain,
@@ -1090,6 +1093,7 @@ pub fn u256_to_usize(val: U256) -> Result<usize, VMError> {
 
 /// Converts U256 size and offset to usize.
 /// If the size is zero, the offset will be zero regardless of its original value as it is not relevant
+#[inline(always)]
 pub fn size_offset_to_usize(size: U256, offset: U256) -> Result<(usize, usize), VMError> {
     if size.is_zero() {
         // Offset is irrelevant

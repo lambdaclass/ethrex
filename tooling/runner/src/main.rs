@@ -200,7 +200,7 @@ fn main() {
             .map(|value| format!("0x{:x}", value))
             .collect::<Vec<_>>()
     );
-    let final_memory: Vec<u8> = callframe.memory.buffer.borrow()[0..callframe.memory.len].to_vec();
+    let final_memory: Vec<u8> = callframe.memory.copy_contents();
     info!("Final Memory: 0x{}", hex::encode(final_memory));
 
     // Print Accounts diff

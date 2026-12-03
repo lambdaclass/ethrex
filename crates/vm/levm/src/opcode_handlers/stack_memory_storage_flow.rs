@@ -82,17 +82,25 @@ impl OpcodeHandler for OpMLoadHandler {
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         // Stack-neutral: replace the top (the offset) with the loaded word in place.
         let offset = u256_to_usize(*vm.current_call_frame.stack.top_mut()?)?;
-        let new_size = calculate_memory_size(offset, WORD_SIZE_IN_BYTES_USIZE)?;
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::mload(
-                new_size,
-                vm.current_call_frame.memory.len(),
-            )?)?;
-
-        let word = vm
-            .current_call_frame
-            .memory
-            .load_word_prerounded(offset, new_size)?;
+        let current_len = vm.current_call_frame.memory.len();
+        let word = if offset
+            .checked_add(WORD_SIZE_IN_BYTES_USIZE)
+            .is_some_and(|end| end <= current_len)
+        {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MLOAD_STATIC)?;
+            #[expect(unsafe_code, reason = "offset + 32 <= current_len checked above")]
+            unsafe {
+                vm.current_call_frame.memory.load_word_in_bounds(offset)
+            }
+        } else {
+            let new_size = calculate_memory_size(offset, WORD_SIZE_IN_BYTES_USIZE)?;
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::mload(new_size, current_len)?)?;
+            vm.current_call_frame
+                .memory
+                .load_word_prerounded(offset, new_size)?
+        };
         // MLOAD is stack-neutral: the top was validated by the `top_mut()?` read
         // above and the depth is unchanged, so skip the redundant bounds check.
         #[expect(unsafe_code, reason = "top validated above; MLOAD is stack-neutral")]
@@ -112,23 +120,35 @@ impl OpcodeHandler for OpMStoreHandler {
         let [offset, value] = *vm.current_call_frame.stack.pop()?;
 
         // Handle debug text printing for solidity contracts that enable it.
+        #[cfg(feature = "debug")]
         if vm.debug_mode.enabled && vm.debug_mode.handle_debug(offset, value)? {
             return Ok(OpcodeResult::Continue);
         }
 
         let offset = u256_to_usize(offset)?;
-        // Round the new memory size up to a word once, then reuse it for both the
-        // gas charge and the store (store_word would otherwise re-round it).
-        let new_size = calculate_memory_size(offset, WORD_SIZE_IN_BYTES_USIZE)?;
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::mstore(
-                new_size,
-                vm.current_call_frame.memory.len(),
-            )?)?;
-
-        vm.current_call_frame
-            .memory
-            .store_word_prerounded(offset, value, new_size)?;
+        let current_len = vm.current_call_frame.memory.len();
+        if offset
+            .checked_add(WORD_SIZE_IN_BYTES_USIZE)
+            .is_some_and(|end| end <= current_len)
+        {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MSTORE_STATIC)?;
+            #[expect(unsafe_code, reason = "offset + 32 <= current_len checked above")]
+            unsafe {
+                vm.current_call_frame
+                    .memory
+                    .store_word_in_bounds(offset, value);
+            }
+        } else {
+            // Round the new memory size up to a word once, then reuse it for both the
+            // gas charge and the store (store_word would otherwise re-round it).
+            let new_size = calculate_memory_size(offset, WORD_SIZE_IN_BYTES_USIZE)?;
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::mstore(new_size, current_len)?)?;
+            vm.current_call_frame
+                .memory
+                .store_word_prerounded(offset, value, new_size)?;
+        }
 
         Ok(OpcodeResult::Continue)
     }
@@ -239,7 +259,7 @@ pub struct OpSLoadHandler;
 impl OpcodeHandler for OpSLoadHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        let storage_slot_key = vm.current_call_frame.stack.pop1()?;
+        let storage_slot_key = *vm.current_call_frame.stack.top_mut()?;
         let address = vm.current_call_frame.to;
         let key = {
             #[expect(unsafe_code)]
@@ -265,7 +285,7 @@ impl OpcodeHandler for OpSLoadHandler {
         }
 
         let value = vm.get_storage_value(address, key)?;
-        vm.current_call_frame.stack.push(value)?;
+        *vm.current_call_frame.stack.top_mut()? = value;
 
         Ok(OpcodeResult::Continue)
     }
@@ -482,7 +502,13 @@ impl OpcodeHandler for OpJumpIHandler {
 /// `synthesize_step` after the gas is charged — including when that charge is
 /// what runs the frame out of gas, so the trace keeps the step an unfused
 /// dispatch would have logged.
+#[inline(always)]
 fn jump(vm: &mut VM<'_>, target: usize, parent_gas_cost: u64) -> Result<(), VMError> {
+    if vm.is_cancelled() {
+        return Err(VMError::from(crate::errors::InternalError::Custom(
+            "execution cancelled".to_string(),
+        )));
+    }
     // Check target address validity: the target has to be a JUMPDEST that is not part
     // of a literal (aka. a PUSH immediate). Both are answered by the bitmap, which only
     // has bits set for JUMPDESTs reached by the opcode walk.

@@ -8,7 +8,7 @@ fn test_basic_store_data() {
 
     mem.store_data(0, &[1, 2, 3, 4, 0, 0, 0, 0, 0, 0]).unwrap();
 
-    assert_eq!(&mem.buffer.borrow()[0..10], &[1, 2, 3, 4, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(&mem.live_bytes()[0..10], &[1, 2, 3, 4, 0, 0, 0, 0, 0, 0]);
     assert_eq!(mem.len(), 32);
 }
 
@@ -82,13 +82,9 @@ fn calldata_view_reads_caller_memory_in_place() {
     );
 
     let mut callee = caller.next_memory();
-    let before = callee.buffer.borrow().as_ptr();
+    let before = callee.buffer_addr();
     callee.store_data(1 << 20, &[0xff]).unwrap();
-    assert_ne!(
-        before,
-        callee.buffer.borrow().as_ptr(),
-        "the buffer did not move"
-    );
+    assert_ne!(before, callee.buffer_addr(), "the buffer did not move");
 
     assert_eq!(view.with_slice(<[u8]>::to_vec).unwrap(), args);
     assert_eq!(view.len(), 40);
