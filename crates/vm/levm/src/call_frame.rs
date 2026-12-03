@@ -588,10 +588,9 @@ impl StateJournal {
         }
         let epoch = self.dedup_epoch;
         let map = self.slot_dedup.get_or_insert_with(Default::default);
-        if map.get(&(address, key)).copied() == Some(epoch) {
+        if map.insert((address, key), epoch) == Some(epoch) {
             return;
         }
-        map.insert((address, key), epoch);
         self.slots.push((address, key, current_value));
     }
 

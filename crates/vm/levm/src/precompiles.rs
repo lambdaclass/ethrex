@@ -409,23 +409,11 @@ pub const PRECOMPILE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// a pairing check over a few pairs or an RSA-sized MODEXP, are far smaller.
 pub const PRECOMPILE_CACHE_MAX_INPUT_BYTES: usize = 4096;
 
-#[derive(Default)]
-struct PrecompileCacheEntries {
-    /// Results by precompile, then by calldata. Two levels so a lookup can borrow the
-    /// caller's calldata as the key: a single `(Address, Bytes)` key needs an owned one.
-    /// The inner map is seeded like `TransientStorage`: contracts choose the calldata.
-    map: FxHashMap<Address, SeededHashMap<Bytes, (Bytes, u64)>>,
-    /// Sum of [`PrecompileCache::entry_size`] over `map`.
-    used_bytes: usize,
-}
+/// Number of lock shards in [`PrecompileCache`]. Sharding by the low byte of the precompile
+/// address eliminates cross-precompile `RwLock` write contention between warmer threads and Core 0.
+const PRECOMPILE_CACHE_SHARDS: usize = 16;
 
-impl PrecompileCacheEntries {
-    fn contains(&self, address: &Address, calldata: &[u8]) -> bool {
-        self.map
-            .get(address)
-            .is_some_and(|calls| calls.contains_key(calldata))
-    }
-}
+type PrecompileShardMap = FxHashMap<Address, SeededHashMap<Bytes, (Bytes, u64)>>;
 
 /// Per-block cache for precompile results shared between warmer and executor.
 ///
@@ -435,7 +423,8 @@ impl PrecompileCacheEntries {
 /// Nothing is evicted: the cache is dropped with its block, so there is no recency worth
 /// tracking, and lookups stay on the shared read lock.
 pub struct PrecompileCache {
-    cache: RwLock<PrecompileCacheEntries>,
+    shards: [RwLock<PrecompileShardMap>; PRECOMPILE_CACHE_SHARDS],
+    used_bytes: core::sync::atomic::AtomicUsize,
     max_bytes: usize,
 }
 
@@ -453,9 +442,15 @@ impl PrecompileCache {
     /// A cache that holds at most `max_bytes`, as counted by [`PrecompileCache::entry_size`].
     pub fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
-            cache: RwLock::default(),
+            shards: core::array::from_fn(|_| RwLock::default()),
+            used_bytes: core::sync::atomic::AtomicUsize::new(0),
             max_bytes,
         }
+    }
+
+    #[inline]
+    fn shard_index(address: &Address) -> usize {
+        (usize::from(address.0[18]) ^ usize::from(address.0[19])) & (PRECOMPILE_CACHE_SHARDS - 1)
     }
 
     /// Bytes one entry is charged against the budget: its calldata and output, plus
@@ -468,15 +463,15 @@ impl PrecompileCache {
             .saturating_add(size_of::<(Bytes, (Bytes, u64))>())
     }
 
+    #[expect(clippy::indexing_slicing)]
     pub fn get(&self, address: &Address, calldata: &[u8]) -> Option<(Bytes, u64)> {
         // Graceful degradation: if the lock is poisoned (a thread panicked while
         // holding it), skip the cache rather than propagating the panic. The cache
         // is a pure optimization — missing it only costs a recomputation.
-        let entries = self
-            .cache
+        let shard = self.shards[Self::shard_index(address)]
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.map.get(address)?.get(calldata).cloned()
+        shard.get(address)?.get(calldata).cloned()
     }
 
     /// Stores copies of `calldata` and `output`, never the caller's buffers: calldata can be
@@ -487,36 +482,66 @@ impl PrecompileCache {
     /// The copies are made only for a call that is not cached yet and fits the budget, and
     /// outside the write lock. The warmer and the executor often compute the same call, and
     /// the second insert then costs a lookup under the shared read lock and nothing more.
+    #[expect(clippy::indexing_slicing)]
     pub fn insert(&self, address: Address, calldata: &[u8], output: &[u8], gas_cost: u64) {
+        use core::sync::atomic::Ordering;
         let entry_size = Self::entry_size(calldata.len(), output.len());
+        if self
+            .used_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(entry_size)
+            > self.max_bytes
         {
-            let entries = self
-                .cache
+            return;
+        }
+        let shard_lock = &self.shards[Self::shard_index(&address)];
+        {
+            let shard = shard_lock
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if entries.used_bytes.saturating_add(entry_size) > self.max_bytes
-                || entries.contains(&address, calldata)
+            if shard
+                .get(&address)
+                .is_some_and(|calls| calls.contains_key(calldata))
             {
                 return;
             }
         }
         let calldata = Bytes::copy_from_slice(calldata);
         let output = Bytes::copy_from_slice(output);
-        let mut guard = self
-            .cache
+        let mut shard = shard_lock
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entries = &mut *guard;
-        // Checked again: another thread may have inserted since the read lock was released.
-        let used_bytes = entries.used_bytes.saturating_add(entry_size);
-        if used_bytes > self.max_bytes {
+        if shard
+            .get(&address)
+            .is_some_and(|calls| calls.contains_key(calldata.as_ref()))
+        {
             return;
+        }
+        // Reserve budget atomically only once we know this entry is vacant.
+        let mut cur = self.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(entry_size) else {
+                return;
+            };
+            if next > self.max_bytes {
+                return;
+            }
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
         // The warmer and the executor can both compute the same call; the result is
         // identical, so keep the first one and charge it once.
-        if let Entry::Vacant(slot) = entries.map.entry(address).or_default().entry(calldata) {
+        if let Entry::Vacant(slot) = shard.entry(address).or_default().entry(calldata) {
             slot.insert((output, gas_cost));
-            entries.used_bytes = used_bytes;
+        } else {
+            self.used_bytes.fetch_sub(entry_size, Ordering::AcqRel);
         }
     }
 }
@@ -585,9 +610,14 @@ pub fn execute_precompile(
         .flatten()
         .ok_or_else(|| VMError::from(InternalError::InvalidPrecompileAddress))?;
 
-    // Check cache (skip identity -- copy is cheaper than lookup -- and large inputs)
+    // Check cache: skip identity (copy is cheaper than lookup), tiny SHA2/RIPEMD160 inputs
+    // (< 512 B take ~150-300 ns, cheaper than locking + hashing + allocating), and inputs
+    // exceeding the DoS-safe cap.
     let cache = cache.filter(|_| {
-        address != IDENTITY.address && calldata.len() <= PRECOMPILE_CACHE_MAX_INPUT_BYTES
+        address != IDENTITY.address
+            && !((address == SHA2_256.address || address == RIPEMD_160.address)
+                && calldata.len() < 512)
+            && calldata.len() <= PRECOMPILE_CACHE_MAX_INPUT_BYTES
     });
     if let Some((output, gas_cost)) = cache.and_then(|c| c.get(&address, calldata)) {
         increase_precompile_consumed_gas(gas_cost, gas_remaining)?;
@@ -795,6 +825,23 @@ pub fn ripemd_160(
     Ok(Bytes::copy_from_slice(&result))
 }
 
+/// Returns the number of significant bits in a big-endian byte slice (0 if all bytes are zero),
+/// matching `malachite::Natural::from_power_of_2_digits_desc(8, bytes).significant_bits()` with
+/// zero heap allocation.
+#[inline]
+fn significant_bits_be(bytes: &[u8]) -> u64 {
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != 0 {
+            let remaining_bytes =
+                u64::try_from(bytes.len().saturating_sub(i).saturating_sub(1)).unwrap_or(u64::MAX);
+            return remaining_bytes
+                .saturating_mul(8)
+                .saturating_add(8u64.saturating_sub(u64::from(b.leading_zeros())));
+        }
+    }
+    0
+}
+
 /// Returns the result of the module-exponentiation operation
 #[expect(clippy::indexing_slicing, reason = "bounds checked at start")]
 pub fn modexp(
@@ -860,13 +907,17 @@ pub fn modexp(
         exponent_head_size,
     )?;
 
-    // Gas computation uses malachite Natural to compute bit length of exponent
-    use malachite::Natural;
-    use malachite::base::num::conversion::traits::*;
-    let exp_first_32 = Natural::from_power_of_2_digits_desc(8u64, exponent_head.iter().cloned())
-        .ok_or(InternalError::TypeConversion)?;
+    // Compute the significant bit length of the first (up to 32) exponent bytes directly
+    // without allocating a `malachite::Natural`.
+    let exp_head_bits = significant_bits_be(&exponent_head);
 
-    let gas_cost = gas_cost::modexp(&exp_first_32, base_size, exponent_size, modulus_size, fork)?;
+    let gas_cost = gas_cost::modexp_with_head_bits(
+        exp_head_bits,
+        base_size,
+        exponent_size,
+        modulus_size,
+        fork,
+    )?;
 
     increase_precompile_consumed_gas(gas_cost, gas_remaining)?;
 
@@ -1889,7 +1940,7 @@ mod seeded_calldata_tests {
     /// not let crafted inputs share one bucket.
     #[test]
     fn precompile_results_are_seeded() {
-        let mut entries = PrecompileCacheEntries::default();
-        assert_seeded(entries.map.entry(Address::zero()).or_default().hasher());
+        let mut shard = PrecompileShardMap::default();
+        assert_seeded(shard.entry(Address::zero()).or_default().hasher());
     }
 }

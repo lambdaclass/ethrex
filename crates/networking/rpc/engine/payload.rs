@@ -177,7 +177,7 @@ impl RpcHandler for NewPayloadV3Request {
             context,
             block,
             claimed_header,
-            self.expected_blob_versioned_hashes.clone(),
+            &self.expected_blob_versioned_hashes,
             None,
             false,
         )
@@ -307,7 +307,7 @@ impl NewPayloadV4Request {
             context,
             block,
             claimed_header,
-            self.expected_blob_versioned_hashes.clone(),
+            &self.expected_blob_versioned_hashes,
             None,
             make_witness,
         )
@@ -570,7 +570,7 @@ impl NewPayloadV5Request {
             context,
             block,
             claimed_header,
-            self.expected_blob_versioned_hashes.clone(),
+            &self.expected_blob_versioned_hashes,
             bal,
             make_witness,
         )
@@ -1278,19 +1278,21 @@ async fn handle_new_payload_v3(
     context: RpcApiContext,
     block: Block,
     claimed_header: ClaimedBlockHeader,
-    expected_blob_versioned_hashes: Vec<H256>,
+    expected_blob_versioned_hashes: &[H256],
     bal: Option<BlockAccessList>,
     make_witness: bool,
 ) -> Result<PayloadStatus, RpcErr> {
-    // V3 specific: validate blob hashes
-    let blob_versioned_hashes: Vec<H256> = block
+    // V3 specific: validate blob hashes without allocating a temporary `Vec<H256>`.
+    let actual_hashes = block
         .body
         .transactions
         .iter()
-        .flat_map(|tx| tx.blob_versioned_hashes())
-        .collect();
-
-    if expected_blob_versioned_hashes != blob_versioned_hashes {
+        .flat_map(|tx| tx.blob_versioned_hashes());
+    if !expected_blob_versioned_hashes
+        .iter()
+        .copied()
+        .eq(actual_hashes)
+    {
         return Ok(PayloadStatus::invalid_with_err(
             "Invalid blob_versioned_hashes",
         ));
@@ -1304,7 +1306,7 @@ async fn handle_new_payload_v4(
     context: RpcApiContext,
     block: Block,
     claimed_header: ClaimedBlockHeader,
-    expected_blob_versioned_hashes: Vec<H256>,
+    expected_blob_versioned_hashes: &[H256],
     bal: Option<BlockAccessList>,
     make_witness: bool,
 ) -> Result<PayloadStatus, RpcErr> {

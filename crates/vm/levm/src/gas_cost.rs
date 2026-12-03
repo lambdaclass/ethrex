@@ -10,8 +10,8 @@ use ethrex_common::{
     Address, U256,
     types::{Fork, TxKind, tx_fields::AccessList},
 };
+use malachite::Natural;
 use malachite::base::num::logic::traits::*;
-use malachite::{Natural, base::num::basic::traits::Zero as _};
 
 // Opcodes cost
 pub const STOP: u64 = 0;
@@ -1094,6 +1094,24 @@ pub fn modexp(
     modulus_size: usize,
     fork: Fork,
 ) -> Result<u64, VMError> {
+    modexp_with_head_bits(
+        exponent_first_32_bytes.significant_bits(),
+        base_size,
+        exponent_size,
+        modulus_size,
+        fork,
+    )
+}
+
+/// Computes `MODEXP` gas cost directly from the significant bit length of the
+/// first (up to 32) bytes of the exponent, avoiding heap allocation of a `Natural`.
+pub fn modexp_with_head_bits(
+    exponent_head_significant_bits: u64,
+    base_size: usize,
+    exponent_size: usize,
+    modulus_size: usize,
+    fork: Fork,
+) -> Result<u64, VMError> {
     let base_size: u64 = base_size
         .try_into()
         .map_err(|_| PrecompileError::ParsingInputError)?;
@@ -1128,27 +1146,25 @@ pub fn modexp(
         MODEXP_EXPONENT_FACTOR
     };
 
-    let calculate_iteration_count =
-        if exponent_size <= 32 && *exponent_first_32_bytes != Natural::ZERO {
-            exponent_first_32_bytes
-                .significant_bits()
-                .checked_sub(1)
-                .ok_or(InternalError::Underflow)?
-        } else if exponent_size > 32 {
-            let extra_size = (exponent_size
-                .checked_sub(32)
-                .ok_or(InternalError::Underflow)?)
-            .checked_mul(modexp_exponent_factor)
-            .ok_or(OutOfGas)?;
-            extra_size
-                .checked_add(exponent_first_32_bytes.significant_bits().max(1))
-                .ok_or(OutOfGas)?
-                .checked_sub(1)
-                .ok_or(InternalError::Underflow)?
-        } else {
-            0
-        }
-        .max(1);
+    let calculate_iteration_count = if exponent_size <= 32 && exponent_head_significant_bits != 0 {
+        exponent_head_significant_bits
+            .checked_sub(1)
+            .ok_or(InternalError::Underflow)?
+    } else if exponent_size > 32 {
+        let extra_size = (exponent_size
+            .checked_sub(32)
+            .ok_or(InternalError::Underflow)?)
+        .checked_mul(modexp_exponent_factor)
+        .ok_or(OutOfGas)?;
+        extra_size
+            .checked_add(exponent_head_significant_bits.max(1))
+            .ok_or(OutOfGas)?
+            .checked_sub(1)
+            .ok_or(InternalError::Underflow)?
+    } else {
+        0
+    }
+    .max(1);
 
     let modexp_static_cost = if fork >= Fork::Osaka {
         MODEXP_STATIC_COST_OSAKA

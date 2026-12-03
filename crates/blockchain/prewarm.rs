@@ -151,6 +151,69 @@ fn filter_ready(
     txs_by_sender
 }
 
+/// Filters a selected `warm_set` down to sender groups whose selected tx-hash sequence differs
+/// from what has already been warmed this slot (`warmed_senders`). Running after
+/// `select_warm_set` guarantees that even a sender truncated by `gas_budget` is not re-warmed
+/// repeatedly when its selected prefix is unchanged.
+#[cfg(feature = "rayon")]
+fn filter_delta_warm_set(
+    warm_set: Vec<(Transaction, Address)>,
+    warmed_senders: &SeededHashMap<Address, Vec<H256>>,
+) -> Vec<(Transaction, Address)> {
+    // `select_warm_set` emits each sender's txs contiguously, so group by runs of `sender`
+    // and move retained entries out without cloning them again.
+    let mut out = Vec::with_capacity(warm_set.len());
+    let mut group: Vec<(Transaction, Address)> = Vec::new();
+    let flush_group = |group: &mut Vec<(Transaction, Address)>,
+                       out: &mut Vec<(Transaction, Address)>| {
+        let Some(&(_, sender)) = group.first() else {
+            return;
+        };
+        let unchanged = warmed_senders.get(&sender).is_some_and(|prev| {
+            prev.len() == group.len()
+                && group
+                    .iter()
+                    .zip(prev.iter())
+                    .all(|((tx, _), h)| tx.hash(&NativeCrypto) == *h)
+        });
+        if unchanged {
+            group.clear();
+        } else {
+            out.append(group);
+        }
+    };
+    for item in warm_set {
+        if group.first().is_some_and(|(_, s)| *s != item.1) {
+            flush_group(&mut group, &mut out);
+        }
+        group.push(item);
+    }
+    flush_group(&mut group, &mut out);
+    out
+}
+
+/// Records the exact ordered tx-hash prefix warmed for each sender in `warm_set`.
+#[cfg(feature = "rayon")]
+fn record_warmed_senders(
+    warm_set: &[(Transaction, Address)],
+    warmed_senders: &mut SeededHashMap<Address, Vec<H256>>,
+) {
+    let mut idx = 0usize;
+    while idx < warm_set.len() {
+        let sender = warm_set[idx].1;
+        let mut end = idx + 1;
+        while end < warm_set.len() && warm_set[end].1 == sender {
+            end += 1;
+        }
+        let hashes: Vec<H256> = warm_set[idx..end]
+            .iter()
+            .map(|(tx, _)| tx.hash(&NativeCrypto))
+            .collect();
+        warmed_senders.insert(sender, hashes);
+        idx = end;
+    }
+}
+
 /// Truncates each sender's snapshot group to at most `cap` txs, preserving
 /// nonce order. Every pass warms a sender's pending prefix from nonce 0, so
 /// capping the per-snapshot group bounds the slot's per-sender depth with no
@@ -239,9 +302,15 @@ impl MempoolPrewarmer {
         }
         #[cfg(feature = "rayon")]
         {
-            // Half the available fast cores: plenty for warming while leaving
-            // headroom for the rest of the node during the idle window.
-            let threads = (ethrex_common::utils::effective_fast_cpus() / 2).max(1);
+            // Cap prewarm worker threads on hybrid/low-core NUCs so inter-slot warming
+            // stays well below sustained PL1 TDP limits and leaves full turbo headroom
+            // for `engine_newPayload` arrival.
+            let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+            let threads = if fast_cpus <= 12 {
+                (fast_cpus / 3).clamp(1, 3)
+            } else {
+                (fast_cpus / 2).max(1)
+            };
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|i| format!("prewarm-{i}"))
@@ -396,6 +465,9 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
             || budget_cache.code_bytes() >= code_budget
     };
 
+    // Per-sender ordered tx hashes already warmed this slot so delta ticks only execute
+    // senders whose ready prefix actually changed (new tx arrival or replacement).
+    let mut warmed_senders: SeededHashMap<Address, Vec<H256>> = Default::default();
     // Log-only tally of the slot's distinct warmed txs and their total gas,
     // keyed by tx hash to dedup across the re-warming delta passes. Not
     // load-bearing for warming control.
@@ -436,10 +508,12 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                 }
             };
             // Keep only each sender's ready contiguous prefix (drops stale +
-            // gapped txs that would fail the nonce check and warm nothing).
+            // gapped txs that would fail the nonce check and warm nothing), then
+            // skip any sender whose selected prefix was already warmed this slot.
             let ready = filter_ready(txs_by_sender, cache_dyn.as_ref());
             let capped = cap_sender_depth(ready, MAX_WARMED_TXS_PER_SENDER_PER_PASS);
-            let warm_set = select_warm_set(capped, base_fee, gas_budget);
+            let selected = select_warm_set(capped, base_fee, gas_budget);
+            let warm_set = filter_delta_warm_set(selected, &warmed_senders);
             if !warm_set.is_empty() {
                 for (tx, _) in &warm_set {
                     warmed_union.insert(tx.hash(&NativeCrypto), tx.gas_limit());
@@ -459,6 +533,9 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
                     )
                 });
                 any_err |= result.is_err();
+                if !should_stop() {
+                    record_warmed_senders(&warm_set, &mut warmed_senders);
+                }
                 passes += 1;
                 merkle_paths += warm_merkle_paths(
                     blockchain,
@@ -803,5 +880,38 @@ mod tests {
         assert_eq!(bad_txs.len(), 2);
         assert_eq!(bad_txs[0].transaction().nonce(), 7);
         assert_eq!(bad_txs[1].transaction().nonce(), 8);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn filter_delta_warm_set_skips_unchanged_and_keeps_new_or_replaced() {
+        let (a, a0) = make_tx(0x01, 0, 100, 50, 21_000);
+        let (_, a0_bumped) = make_tx(0x01, 0, 120, 60, 21_000);
+        let (_, a1) = make_tx(0x01, 1, 100, 50, 21_000);
+        let (b, b0) = make_tx(0x02, 0, 100, 50, 21_000);
+
+        let mut warmed: SeededHashMap<Address, Vec<H256>> = Default::default();
+        record_warmed_senders(&[(a0.transaction().clone(), a)], &mut warmed);
+
+        // Unchanged sender `a` is skipped; new sender `b` is kept.
+        let delta1 = filter_delta_warm_set(
+            vec![(a0.transaction().clone(), a), (b0.transaction().clone(), b)],
+            &warmed,
+        );
+        assert_eq!(delta1.len(), 1);
+        assert_eq!(delta1[0].1, b);
+
+        // Appending a second tx for `a` re-includes `a`.
+        let delta2 = filter_delta_warm_set(
+            vec![(a0.transaction().clone(), a), (a1.transaction().clone(), a)],
+            &warmed,
+        );
+        assert_eq!(delta2.len(), 2);
+        assert_eq!(delta2[0].1, a);
+
+        // Replacing `a0` with a fee-bumped tx re-includes `a`.
+        let delta3 = filter_delta_warm_set(vec![(a0_bumped.transaction().clone(), a)], &warmed);
+        assert_eq!(delta3.len(), 1);
+        assert_eq!(delta3[0].1, a);
     }
 }

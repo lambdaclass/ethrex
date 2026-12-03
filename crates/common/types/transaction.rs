@@ -1786,18 +1786,46 @@ impl Transaction {
     /// (identical to `self.encode_canonical_to_vec()`), avoiding a second canonical RLP
     /// re-encoding when the caller already serialized the transaction (e.g. for the
     /// transactions trie root). No-op for `PrivilegedL2Transaction`, which uses its own hash.
-    pub fn seed_hash_from_canonical(&self, canonical: &[u8], crypto: &dyn Crypto) {
+    pub fn seed_hash_from_canonical(&self, canonical: &[u8], crypto: &dyn Crypto) -> Option<H256> {
         let inner_hash = match self {
             Transaction::LegacyTransaction(tx) => &tx.inner_hash,
             Transaction::EIP2930Transaction(tx) => &tx.inner_hash,
             Transaction::EIP1559Transaction(tx) => &tx.inner_hash,
             Transaction::EIP4844Transaction(tx) => &tx.inner_hash,
             Transaction::EIP7702Transaction(tx) => &tx.inner_hash,
-            Transaction::PrivilegedL2Transaction(_) => return,
+            Transaction::PrivilegedL2Transaction(_) => return None,
             Transaction::FeeTokenTransaction(tx) => &tx.inner_hash,
             Transaction::FrameTransaction(tx) => &tx.inner_hash,
         };
-        let _ = inner_hash.get_or_init(|| H256(crypto.keccak256(canonical)));
+        Some(*inner_hash.get_or_init(|| H256(crypto.keccak256(canonical))))
+    }
+
+    /// Probes the process-level `GLOBAL_SIGNER_CACHE` for `tx_hash` and, on a hit, populates
+    /// this transaction's `sender_cache` without performing ECDSA recovery. Safe to call during
+    /// parallel payload decoding: misses are left uninitialized so consensus error ordering is
+    /// unchanged.
+    pub fn seed_sender_from_global_cache(&self, tx_hash: H256) {
+        let sender_cache = match self {
+            Transaction::LegacyTransaction(tx) => &tx.sender_cache,
+            Transaction::EIP2930Transaction(tx) => &tx.sender_cache,
+            Transaction::EIP1559Transaction(tx) => &tx.sender_cache,
+            Transaction::EIP4844Transaction(tx) => &tx.sender_cache,
+            Transaction::EIP7702Transaction(tx) => &tx.sender_cache,
+            Transaction::PrivilegedL2Transaction(tx) => &tx.sender_cache,
+            Transaction::FeeTokenTransaction(tx) => &tx.sender_cache,
+            Transaction::FrameTransaction(_) => return,
+        };
+        if sender_cache.get().is_some() {
+            return;
+        }
+        let shard = &GLOBAL_SIGNER_CACHE[(tx_hash.0[0] as usize) & (SIGNER_CACHE_SHARDS - 1)];
+        let hit = {
+            let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&tx_hash).copied()
+        };
+        if let Some(addr) = hit {
+            let _ = sender_cache.set(addr);
+        }
     }
 
     pub fn gas_tip_cap(&self) -> U256 {

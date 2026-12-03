@@ -242,9 +242,20 @@ pub mod u64 {
         where
             D: Deserializer<'de>,
         {
-            let value = String::deserialize(d)?;
-            u64::from_str_radix(value.trim_start_matches("0x"), 16)
-                .map_err(|_| D::Error::custom("Failed to deserialize u64 value"))
+            struct U64HexVisitor;
+            impl serde::de::Visitor<'_> for U64HexVisitor {
+                type Value = u64;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("a 0x-prefixed hex u64 string")
+                }
+
+                fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    u64::from_str_radix(value.trim_start_matches("0x"), 16)
+                        .map_err(|_| E::custom("Failed to deserialize u64 value"))
+                }
+            }
+            d.deserialize_str(U64HexVisitor)
         }
 
         pub fn deser_vec<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
@@ -367,19 +378,75 @@ pub mod u64 {
         where
             D: Deserializer<'de>,
         {
-            let value: Option<serde_json::Value> = Option::deserialize(d)?;
-            match value {
-                Some(serde_json::Value::String(s)) if !s.is_empty() => {
+            use serde::de::{self, Visitor};
+            struct OptHexU64Visitor;
+
+            impl<'de> Visitor<'de> for OptHexU64Visitor {
+                type Value = Option<u64>;
+
+                fn expecting(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    formatter.write_str("an optional hex string or integer")
+                }
+
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_some<D2: Deserializer<'de>>(
+                    self,
+                    deserializer: D2,
+                ) -> Result<Self::Value, D2::Error> {
+                    deserializer.deserialize_any(self)
+                }
+
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    if s.is_empty() {
+                        return Ok(None);
+                    }
                     u64::from_str_radix(s.trim_start_matches("0x"), 16)
-                        .map_err(|_| D::Error::custom("Failed to deserialize u64 value"))
+                        .map_err(|_| E::custom("Failed to deserialize u64 value"))
                         .map(Some)
                 }
-                Some(serde_json::Value::Number(n)) => n
-                    .as_u64()
-                    .ok_or_else(|| D::Error::custom("Failed to deserialize u64 value"))
-                    .map(Some),
-                _ => Ok(None),
+
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(Some(v))
+                }
+
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    u64::try_from(v)
+                        .map_err(|_| E::custom("Failed to deserialize u64 value"))
+                        .map(Some)
+                }
+
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_seq<A: de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+
+                fn visit_map<A: de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while map
+                        .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(None)
+                }
             }
+
+            d.deserialize_option(OptHexU64Visitor)
         }
     }
 
@@ -515,10 +582,20 @@ pub mod vec_u8 {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(d)?;
-        let bytes = hex_simd::decode_to_vec(value.trim_start_matches("0x"))
-            .map_err(|e| D::Error::custom(e.to_string()))?;
-        Ok(bytes)
+        struct HexVecVisitor;
+        impl serde::de::Visitor<'_> for HexVecVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a 0x-prefixed hex string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                hex_simd::decode_to_vec(value.trim_start_matches("0x"))
+                    .map_err(|e| E::custom(e.to_string()))
+            }
+        }
+        d.deserialize_str(HexVecVisitor)
     }
 
     pub fn serialize<S>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error>
@@ -539,10 +616,7 @@ pub mod bytes {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(d)?;
-        let bytes = hex_simd::decode_to_vec(value.trim_start_matches("0x"))
-            .map_err(|e| D::Error::custom(e.to_string()))?;
-        Ok(Bytes::from(bytes))
+        vec_u8::deserialize(d).map(Bytes::from)
     }
 
     pub fn serialize<S>(value: &Bytes, serializer: S) -> Result<S::Ok, S::Error>

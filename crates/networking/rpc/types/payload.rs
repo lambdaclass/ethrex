@@ -118,7 +118,7 @@ impl EncodedTransaction {
 /// Payloads with fewer transactions are decoded, and their transactions root hashed,
 /// on the calling thread: below this, handing the work to the pool costs more than
 /// spreading it saves.
-pub(crate) const MIN_TRANSACTIONS_FOR_PAYLOAD_POOL: usize = 64;
+pub(crate) const MIN_TRANSACTIONS_FOR_PAYLOAD_POOL: usize = 32;
 
 /// Threads in the payload pool. Block execution and the block warmer start as soon as a
 /// payload is decoded, and idle rayon workers keep spinning on their cores for a while
@@ -154,14 +154,48 @@ fn payload_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
+fn hash_decoded_transaction_leaf(
+    index: usize,
+    raw: &[u8],
+    tx: &Transaction,
+    trie: &OrderedTrie,
+    leaf_buf: &mut Vec<u8>,
+    crypto: &ethrex_crypto::NativeCrypto,
+) -> NodeHash {
+    // Standard L1 transaction decoders strictly reject non-canonical RLP, so `raw` is already
+    // byte-identical to `tx.encode_canonical_to_vec()`. Avoid re-encoding every transaction on
+    // the `engine_newPayload` hot path, while keeping `with_canonical_bytes` for newer/L2 types.
+    let use_raw_canonical = matches!(
+        tx,
+        Transaction::LegacyTransaction(_)
+            | Transaction::EIP2930Transaction(_)
+            | Transaction::EIP1559Transaction(_)
+            | Transaction::EIP4844Transaction(_)
+            | Transaction::EIP7702Transaction(_)
+    );
+    if use_raw_canonical {
+        debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
+        if let Some(tx_hash) = tx.seed_hash_from_canonical(raw, crypto) {
+            tx.seed_sender_from_global_cache(tx_hash);
+        }
+        trie.leaf_hash_into(index, raw, leaf_buf, crypto)
+    } else {
+        tx.with_canonical_bytes(|canonical| {
+            if let Some(tx_hash) = tx.seed_hash_from_canonical(canonical, crypto) {
+                tx.seed_sender_from_global_cache(tx_hash);
+            }
+            trie.leaf_hash_into(index, canonical, leaf_buf, crypto)
+        })
+    }
+}
+
 /// Decodes a payload's transactions and computes their transactions root.
 ///
-/// Both run before the block can be executed. On the payload pool, the task that
-/// decodes a transaction also re-encodes it in its canonical form, the value
-/// [`compute_transactions_root`] puts in its leaf, and hashes that leaf, which is most
-/// of the root's cost. The root is then combined from the leaf hashes. A payload that
-/// fails to decode reports its first undecodable transaction, as decoding them in
-/// order does.
+/// Both run before the block can be executed. On the payload pool, each task decodes a
+/// transaction, hashes its canonical bytes directly into a worker-local scratch buffer to
+/// compute its ordered-trie leaf hash, seeds the transaction's cached hash, and probes the
+/// process-level signer cache (zero ECDSA work). A payload that fails to decode reports its
+/// first undecodable transaction, as decoding them in order does.
 fn decode_transactions_with_root(
     encoded_transactions: &[EncodedTransaction],
 ) -> Result<(Vec<Transaction>, H256), RLPDecodeError> {
@@ -172,12 +206,17 @@ fn decode_transactions_with_root(
             let trie = OrderedTrie::new(encoded_transactions.len());
             let mut transactions = Vec::with_capacity(encoded_transactions.len());
             let mut leaf_hashes = Vec::with_capacity(encoded_transactions.len());
+            let mut leaf_buf = Vec::with_capacity(1024);
             for (index, encoded_tx) in encoded_transactions.iter().enumerate() {
                 let tx = encoded_tx.decode()?;
-                let leaf_hash = tx.with_canonical_bytes(|canonical| {
-                    tx.seed_hash_from_canonical(canonical, crypto);
-                    trie.leaf_hash_ref(index, canonical, crypto)
-                });
+                let leaf_hash = hash_decoded_transaction_leaf(
+                    index,
+                    encoded_tx.0.as_ref(),
+                    &tx,
+                    &trie,
+                    &mut leaf_buf,
+                    crypto,
+                );
                 leaf_hashes.push(leaf_hash);
                 transactions.push(tx);
             }
@@ -190,14 +229,21 @@ fn decode_transactions_with_root(
         encoded_transactions
             .par_iter()
             .enumerate()
-            .map(|(index, encoded_tx)| {
-                let tx = encoded_tx.decode()?;
-                let leaf_hash = tx.with_canonical_bytes(|canonical| {
-                    tx.seed_hash_from_canonical(canonical, crypto);
-                    trie.leaf_hash_ref(index, canonical, crypto)
-                });
-                Ok((tx, leaf_hash))
-            })
+            .map_init(
+                || Vec::with_capacity(2048),
+                |leaf_buf, (index, encoded_tx)| {
+                    let tx = encoded_tx.decode()?;
+                    let leaf_hash = hash_decoded_transaction_leaf(
+                        index,
+                        encoded_tx.0.as_ref(),
+                        &tx,
+                        &trie,
+                        leaf_buf,
+                        crypto,
+                    );
+                    Ok((tx, leaf_hash))
+                },
+            )
             .collect()
     });
     let mut transactions = Vec::with_capacity(decoded.len());
