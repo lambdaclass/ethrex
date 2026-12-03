@@ -11,7 +11,7 @@ use ethrex_common::{
     types::{AccountState, AccountStateSlimCodec, Code},
 };
 use ethrex_crypto::NativeCrypto;
-use ethrex_p2p::rlpx::snap::{GetAccountRange, GetByteCodes, GetStorageRanges};
+use ethrex_p2p::rlpx::snap::{GetAccountRange, GetByteCodes, GetStorageRanges, StorageRanges};
 use ethrex_p2p::snap::constants::MAX_RESPONSE_BYTES;
 use ethrex_p2p::snap::{
     MAX_SERVE_LOOKUPS, SnapError, process_account_range_request, process_byte_codes_request,
@@ -1130,6 +1130,105 @@ async fn storage_ranges_bounds_lookup_count() -> Result<(), SnapError> {
         res.slots.is_empty(),
         "the populated account past the lookup cap must not be walked; got {} slot-set(s)",
         res.slots.len()
+    );
+    Ok(())
+}
+
+/// Builds a state holding each `(account_hash, n)` account with a storage trie of `n` slots
+/// (keys `1..=n` in the high bytes, values `1..=n`); `n = 0` leaves the storage empty.
+fn setup_storage_state(accounts: &[(H256, u32)]) -> Result<(Store, H256), SnapError> {
+    let store = Store::new("null", EngineType::InMemory).unwrap();
+    let mut state_trie = store.open_direct_state_trie(EMPTY_TRIE_HASH)?;
+    for &(account_hash, n) in accounts {
+        let mut storage_trie = store.open_direct_storage_trie(account_hash, EMPTY_TRIE_HASH)?;
+        for i in 1..=n {
+            storage_trie
+                .insert(
+                    storage_key(i).as_bytes().to_vec(),
+                    U256::from(i).encode_to_vec(),
+                )
+                .unwrap();
+        }
+        let account = AccountState {
+            nonce: 0,
+            balance: U256::zero(),
+            storage_root: storage_trie.hash(&NativeCrypto).unwrap(),
+            code_hash: H256::zero(),
+        };
+        state_trie
+            .insert(account_hash.as_bytes().to_vec(), account.encode_to_vec())
+            .unwrap();
+    }
+    Ok((store, state_trie.hash(&NativeCrypto).unwrap()))
+}
+
+/// The storage key of slot `i` in [`setup_storage_state`].
+fn storage_key(i: u32) -> H256 {
+    let mut key = [0u8; 32];
+    key[..4].copy_from_slice(&i.to_be_bytes());
+    H256(key)
+}
+
+/// Collects the slot hashes of a `StorageRanges` reply, one list per account.
+fn slot_hashes(res: &StorageRanges) -> Vec<Vec<H256>> {
+    res.slots
+        .iter()
+        .map(|slots| slots.iter().map(|slot| slot.hash).collect())
+        .collect()
+}
+
+/// The limit hash of `GetStorageRanges` bounds the first account only; a later account is
+/// served from its first slot to its last.
+#[tokio::test]
+async fn storage_ranges_limit_bounds_first_account_only() -> Result<(), SnapError> {
+    let first = H256::from_low_u64_be(0xaaaa);
+    let second = H256::from_low_u64_be(0xbbbb);
+    let (store, root) = setup_storage_state(&[(first, 8), (second, 8)])?;
+
+    let request = GetStorageRanges {
+        id: 0,
+        root_hash: root,
+        account_hashes: vec![first, second],
+        starting_hash: *HASH_MIN,
+        limit_hash: storage_key(5),
+        response_bytes: MAX_RESPONSE_BYTES,
+    };
+    let res = process_storage_ranges_request(request, store)
+        .await
+        .unwrap();
+
+    let first_range: Vec<H256> = (1..=5).map(storage_key).collect();
+    let second_range: Vec<H256> = (1..=8).map(storage_key).collect();
+    assert_eq!(slot_hashes(&res), vec![first_range, second_range]);
+    Ok(())
+}
+
+/// A starting hash past the first slot makes the first account's range partial, so it is
+/// proved; a proved range is the last of a reply, and the starting hash is not applied to
+/// any later account.
+#[tokio::test]
+async fn storage_ranges_origin_bounds_first_account_only() -> Result<(), SnapError> {
+    let first = H256::from_low_u64_be(0xaaaa);
+    let second = H256::from_low_u64_be(0xbbbb);
+    let (store, root) = setup_storage_state(&[(first, 8), (second, 8)])?;
+
+    let request = GetStorageRanges {
+        id: 0,
+        root_hash: root,
+        account_hashes: vec![first, second],
+        starting_hash: storage_key(3),
+        limit_hash: storage_key(5),
+        response_bytes: MAX_RESPONSE_BYTES,
+    };
+    let res = process_storage_ranges_request(request, store)
+        .await
+        .unwrap();
+
+    let first_range: Vec<H256> = (3..=5).map(storage_key).collect();
+    assert_eq!(slot_hashes(&res), vec![first_range]);
+    assert!(
+        !res.proof.is_empty(),
+        "the partial first range must be proved"
     );
     Ok(())
 }
