@@ -138,10 +138,12 @@ const BAL_WARM_CHUNK_ACCOUNTS: usize = 64;
 #[cfg(feature = "rayon")]
 const BAL_WARM_INLINE_ACCOUNTS: usize = 2 * BAL_WARM_CHUNK_ACCOUNTS;
 
-/// Floor on the BAL warmer's thread count, and its size when the host does not
-/// report its parallelism, see [`bal_warm_pool`].
+/// Bounds the lazy Amsterdam BAL warmer pool so it keeps high NVMe queue depth without spawning
+/// 64+ idle Rayon spin-wait threads on hybrid NUCs or high-core servers.
 #[cfg(feature = "rayon")]
-const BAL_WARM_MIN_THREADS: usize = 64;
+fn bal_warm_pool_threads(fast_cpus: usize) -> usize {
+    fast_cpus.saturating_mul(2).clamp(8, 32)
+}
 
 /// Thread pool for [`LEVM::warm_block_from_bal`].
 ///
@@ -156,9 +158,7 @@ const BAL_WARM_MIN_THREADS: usize = 64;
 fn bal_warm_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
-            .map_or(BAL_WARM_MIN_THREADS, |cpus| cpus.get().saturating_mul(2))
-            .max(BAL_WARM_MIN_THREADS);
+        let threads = bal_warm_pool_threads(ethrex_common::utils::effective_fast_cpus());
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("bal-warmer-{i}"))
@@ -3356,18 +3356,23 @@ const MAX_CONFLICT_REWARMS: u8 = 3;
 #[cfg(feature = "rayon")]
 const WAVE2_LOOKAHEAD_WINDOW: usize = 128;
 
+/// Shared sizing helper for the Wave-2 conflict re-warm pool and Wave-1's core reservation.
+#[cfg(feature = "rayon")]
+fn wave2_pool_threads(fast_cpus: usize) -> usize {
+    match fast_cpus {
+        0..=7 => 1,
+        8..=12 => 2,
+        _ => 3,
+    }
+}
+
 /// Dedicated small thread pool for Wave-2 conflict re-warming so waiting/scanning never
 /// occupies global Rayon workers needed by the concurrent merkleizer.
 #[cfg(feature = "rayon")]
 fn wave2_rewarm_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = match ethrex_common::utils::effective_fast_cpus() {
-            0..=7 => 1,
-            8..=12 => 2,
-            13..=16 => 3,
-            _ => 4,
-        };
+        let threads = wave2_pool_threads(ethrex_common::utils::effective_fast_cpus());
         match rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("warm-rewarm-{i}"))
@@ -3633,10 +3638,16 @@ fn spawn_io_threads(
     Some(sender)
 }
 
-/// Threads for best-effort background warming (trie paths, deferred carry). Kept modest since
-/// trie-path batches dispatch directly onto `TRIE_WARM_POOL` with RocksDB `io_uring`.
+/// Threads for best-effort background warming (trie paths, deferred carry). Kept minimal since
+/// deferred carry runs at most one worker per block and trie-path batches dispatch directly onto
+/// `TRIE_WARM_POOL` with RocksDB `io_uring`.
 #[cfg(feature = "rayon")]
-const BACKGROUND_IO_THREADS: usize = 8;
+const BACKGROUND_IO_THREADS: usize = 4;
+
+#[cfg(feature = "rayon")]
+fn background_io_threads(fast_cpus: usize) -> usize {
+    (fast_cpus / 4).clamp(2, BACKGROUND_IO_THREADS)
+}
 
 #[cfg(feature = "rayon")]
 fn background_io_queue() -> Option<&'static std::sync::mpsc::SyncSender<WarmIoJob>> {
@@ -3644,8 +3655,7 @@ fn background_io_queue() -> Option<&'static std::sync::mpsc::SyncSender<WarmIoJo
         std::sync::OnceLock::new();
     QUEUE
         .get_or_init(|| {
-            let threads =
-                (ethrex_common::utils::effective_fast_cpus() / 2).clamp(2, BACKGROUND_IO_THREADS);
+            let threads = background_io_threads(ethrex_common::utils::effective_fast_cpus());
             spawn_io_threads("warm-bg", threads, BACKGROUND_IO_QUEUE_CAP)
         })
         .as_ref()
@@ -7595,11 +7605,7 @@ impl LEVM {
         // sizes, so Wave-2 never needs to park idle workers on small blocks).
         let concurrent_wave2 = results.is_some() && txs_with_sender.len() > 4 && fast_cpus >= 8;
         let wave2_reserve = if concurrent_wave2 {
-            match fast_cpus {
-                8..=12 => 2,
-                13..=16 => 3,
-                _ => 4,
-            }
+            wave2_pool_threads(fast_cpus)
         } else {
             0
         };
@@ -11874,5 +11880,21 @@ mod reuse_tests {
         assert_eq!(granted_w1, MAX_READ_AHEAD_SLOTS / 2);
         let granted_c0 = ra.claim_slots(false, MAX_READ_AHEAD_SLOTS);
         assert_eq!(granted_c0, MAX_READ_AHEAD_SLOTS);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn warming_pool_thread_budgets_are_bounded() {
+        assert_eq!(bal_warm_pool_threads(2), 8);
+        assert_eq!(bal_warm_pool_threads(12), 24);
+        assert_eq!(bal_warm_pool_threads(32), 32);
+
+        assert_eq!(wave2_pool_threads(4), 1);
+        assert_eq!(wave2_pool_threads(12), 2);
+        assert_eq!(wave2_pool_threads(32), 3);
+
+        assert_eq!(background_io_threads(4), 2);
+        assert_eq!(background_io_threads(12), 3);
+        assert_eq!(background_io_threads(32), 4);
     }
 }

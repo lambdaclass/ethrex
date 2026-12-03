@@ -12,6 +12,14 @@
 
 ## Perf
 
+### 2026-12-03
+
+- Bound runtime and warming thread pools to fast/P-core CPUs with affinity-aware hybrid CPU detection (Wave 15):
+  - Cap default global Rayon workers (`1..=16`, honoring `RAYON_NUM_THREADS` and legacy `RAYON_RS_NUM_CPUS`) and Tokio multi-thread workers (`2..=16`, honoring `TOKIO_WORKER_THREADS` with startup validation) in `cmd/ethrex/ethrex.rs`.
+  - Trim `prewarm-*` (`<= 6` on >12-CPU servers, `<= 3` on `<= 12`-CPU NUCs), `warm-bg-*` (`2..=4`), `warm-rewarm-*` (`1..=3`, unified with `wave2_reserve`), and lazy Amsterdam `bal-warmer-*` (`8..=32`).
+  - Intersect `/sys/devices/cpu_core/cpus` with Linux `/proc/thread-self/status` `Cpus_allowed_list` in `effective_fast_cpus()` so E-core-pinned processes keep their full assigned capacity while unpinned hybrid NUCs size worker pools to their allowed P-core budget.
+  - Verified on 128-block Ethereum Mainnet replay (`#26539878`–`#26540005`, 500 GiB RocksDB FlatKV, 3 interleaved rounds): `p50` `17.13 → 16.37 ms` (−4.4%), `p90` `36.82 → 33.38 ms` (−9.3%), `p95` `55.23 → 51.96 ms` (−5.9%), 125-block `ex3` total `2,547.5 → 2,448.7 ms` (`1.48 → 1.54 Ggas/s`, −15.3% vs pre-wave `main`), and live Mainnet tip thread count drops `150 → 108` (−28%).
+
 ### 2026-12-02
 
 - Pre-slot mempool `WarmedTx` reuse, pooled flat chronological `StateJournal`, concurrent Wave-2 + split heavy-sender overlay warming, continued zero-alloc `Trie::prefetch_sorted`, immutable `BLOCKHASH` ancestor walk, payload tx-hash seeding, and LEVM hot-path optimizations (Wave 8A+8B, pure safe Rust, zero DB schema changes):

@@ -352,6 +352,18 @@ impl PrewarmHandle {
     }
 }
 
+/// Sizes the inter-slot mempool prewarmer pool: kept compact (`<= 3` on hybrid/low-core NUCs for
+/// PL1/turbo headroom, `<= 6` on high-core servers because prewarming runs across ~10s of idle
+/// inter-slot time and finishes in <200 ms without spawning 16+ idle Rayon spin-wait threads).
+#[cfg(feature = "rayon")]
+fn prewarm_pool_threads(fast_cpus: usize) -> usize {
+    if fast_cpus <= 12 {
+        (fast_cpus / 3).clamp(1, 3)
+    } else {
+        (fast_cpus / 4).clamp(4, 6)
+    }
+}
+
 pub struct MempoolPrewarmer;
 
 impl MempoolPrewarmer {
@@ -372,15 +384,7 @@ impl MempoolPrewarmer {
         }
         #[cfg(feature = "rayon")]
         {
-            // Cap prewarm worker threads on hybrid/low-core NUCs so inter-slot warming
-            // stays well below sustained PL1 TDP limits and leaves full turbo headroom
-            // for `engine_newPayload` arrival.
-            let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-            let threads = if fast_cpus <= 12 {
-                (fast_cpus / 3).clamp(1, 3)
-            } else {
-                (fast_cpus / 2).max(1)
-            };
+            let threads = prewarm_pool_threads(ethrex_common::utils::effective_fast_cpus());
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|i| format!("prewarm-{i}"))
@@ -1015,5 +1019,16 @@ mod tests {
         let delta3 = filter_delta_warm_set(vec![(a0_bumped, a)], &warmed);
         assert_eq!(delta3.len(), 1);
         assert_eq!(delta3[0].1, a);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn prewarm_pool_threads_stays_compact() {
+        assert_eq!(prewarm_pool_threads(1), 1);
+        assert_eq!(prewarm_pool_threads(6), 2);
+        assert_eq!(prewarm_pool_threads(12), 3);
+        assert_eq!(prewarm_pool_threads(16), 4);
+        assert_eq!(prewarm_pool_threads(32), 6);
+        assert_eq!(prewarm_pool_threads(128), 6);
     }
 }
