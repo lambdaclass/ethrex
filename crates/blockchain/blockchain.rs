@@ -331,6 +331,7 @@ impl std::fmt::Debug for FcuPoolMaintenance {
 #[derive(Default)]
 struct CarriedSlot {
     state: Option<CarriedState>,
+    #[cfg(feature = "rayon")]
     generation: u64,
 }
 
