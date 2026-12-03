@@ -913,14 +913,38 @@ impl VmDatabase for StoreVmDatabase {
         }
 
         // Resolve the account state (hashed address + storage root) for each
-        // distinct address. This mirrors the per-slot `get_storage_slot` path,
-        // which opens the storage trie from the cached account entry. Slots for
+        // distinct address. Collect uncached addresses and resolve them in a
+        // single batched multi-get instead of serial per-address reads. Slots for
         // a non-existent account resolve to `None`, exactly as the single-get
         // path returns `None` when the account entry is missing.
         let mut entries = AccountStateCache::default();
-        for &(addr, _) in keys {
-            if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(addr) {
-                slot.insert(self.get_cached_account_state_entry(addr)?);
+        let mut miss_addrs: Vec<Address> = Vec::new();
+        {
+            let cache = self
+                .account_state_cache
+                .read()
+                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            for &(addr, _) in keys {
+                if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(addr) {
+                    if let Some(&cached) = cache.get(&addr) {
+                        slot.insert(cached);
+                    } else {
+                        slot.insert(None);
+                        miss_addrs.push(addr);
+                    }
+                }
+            }
+        }
+        if !miss_addrs.is_empty() {
+            let _ = self.get_account_states_batch(&miss_addrs)?;
+            let cache = self
+                .account_state_cache
+                .read()
+                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            for addr in miss_addrs {
+                if let Some(&cached) = cache.get(&addr) {
+                    entries.insert(addr, cached);
+                }
             }
         }
 

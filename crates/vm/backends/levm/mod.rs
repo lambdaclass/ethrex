@@ -1206,51 +1206,58 @@ impl WarmedTx {
         // them before account reads rejects conflicts immediately with minimal lookups.
         for (address, slots) in &self.slot_reads {
             let cur = db.current_accounts_state.get(address);
-            let init = db.initial_accounts_state.get(address);
-            if cur.is_none() && init.is_none() {
-                if skip_store {
-                    continue;
+            if let Some(cur_acct) = cur {
+                let cur_destroyed = matches!(
+                    cur_acct.status,
+                    AccountStatus::Destroyed | AccountStatus::DestroyedModified
+                );
+                let mut init_cached: Option<Option<&ethrex_levm::account::LevmAccount>> = None;
+                for &(key, before) in slots {
+                    if let Some(&val) = cur_acct.storage.get(&key) {
+                        if val != before {
+                            return Ok(false);
+                        }
+                    } else if cur_destroyed {
+                        if !before.is_zero() {
+                            return Ok(false);
+                        }
+                    } else {
+                        let init = *init_cached
+                            .get_or_insert_with(|| db.initial_accounts_state.get(address));
+                        if let Some(&val) = init.and_then(|a| a.storage.get(&key)) {
+                            if val != before {
+                                return Ok(false);
+                            }
+                        } else if !skip_store
+                            && db.store.get_storage_value(*address, key)? != before
+                        {
+                            return Ok(false);
+                        }
+                    }
                 }
+            } else if let Some(init_acct) = db.initial_accounts_state.get(address) {
+                let init_destroyed = matches!(
+                    init_acct.status,
+                    AccountStatus::Destroyed | AccountStatus::DestroyedModified
+                );
+                for &(key, before) in slots {
+                    if let Some(&val) = init_acct.storage.get(&key) {
+                        if val != before {
+                            return Ok(false);
+                        }
+                    } else if init_destroyed {
+                        if !before.is_zero() {
+                            return Ok(false);
+                        }
+                    } else if !skip_store && db.store.get_storage_value(*address, key)? != before {
+                        return Ok(false);
+                    }
+                }
+            } else if !skip_store {
                 for &(key, before) in slots {
                     if db.store.get_storage_value(*address, key)? != before {
                         return Ok(false);
                     }
-                }
-                continue;
-            }
-            let cur_destroyed = cur.is_some_and(|a| {
-                matches!(
-                    a.status,
-                    AccountStatus::Destroyed | AccountStatus::DestroyedModified
-                )
-            });
-            let init_destroyed = cur.is_none()
-                && init.is_some_and(|a| {
-                    matches!(
-                        a.status,
-                        AccountStatus::Destroyed | AccountStatus::DestroyedModified
-                    )
-                });
-            let destroyed = cur_destroyed || init_destroyed;
-            for &(key, before) in slots {
-                if let Some(&val) = cur.and_then(|a| a.storage.get(&key)) {
-                    if val != before {
-                        return Ok(false);
-                    }
-                } else if cur_destroyed {
-                    if !before.is_zero() {
-                        return Ok(false);
-                    }
-                } else if let Some(&val) = init.and_then(|a| a.storage.get(&key)) {
-                    if val != before {
-                        return Ok(false);
-                    }
-                } else if destroyed {
-                    if !before.is_zero() {
-                        return Ok(false);
-                    }
-                } else if !skip_store && db.store.get_storage_value(*address, key)? != before {
-                    return Ok(false);
                 }
             }
         }
@@ -2393,13 +2400,14 @@ const HEAVY_DISCOVERY_PASSES: usize = 3;
 
 /// Gas limit above which an unseeded transaction still runs up to [`WARM_HEAVY_DISCOVERY_PASSES`]
 /// `DiscoveryDb` prefetch passes on a warm store. When all reads are already cached, pass 1 finds
-/// zero misses and publishes immediately (zero extra passes); when a heavy batch-CREATE2 or
-/// cold-storage transaction touches dozens/hundreds of uncached random keys, discovery fetches
-/// them in one parallel `batched_multi_get` instead of stalling serially on NVMe.
+/// zero misses and publishes immediately (zero extra passes); when an unseeded private/MEV or
+/// batch-CREATE2 transaction touches uncached NVMe keys, discovery fetches them in parallel
+/// `batched_multi_get` calls instead of stalling serially on NVMe.
 #[cfg(feature = "rayon")]
-const WARM_HEAVY_DISCOVERY_GAS: u64 = 2_000_000;
+const WARM_HEAVY_DISCOVERY_GAS: u64 = 250_000;
 
-/// Maximum discovery passes for very heavy units (`>= WARM_HEAVY_DISCOVERY_GAS`) on a warm store.
+/// Maximum discovery passes for medium/heavy unseeded units (`>= WARM_HEAVY_DISCOVERY_GAS`) on a
+/// warm store.
 #[cfg(feature = "rayon")]
 const WARM_HEAVY_DISCOVERY_PASSES: usize = 2;
 
@@ -2701,12 +2709,13 @@ static DISK_READ_SHARE_PPM: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1_000_000);
 
 /// Read time above which a read is taken to have gone to the disk rather than to memory.
+/// Modern Gen4/Gen5 NVMe point reads complete in 45–100 µs (vs ~2–8 µs for page-cache hits).
 #[cfg(feature = "rayon")]
-const DISK_READ_NANOS: u128 = 120_000;
+const DISK_READ_NANOS: u128 = 45_000;
 
 /// Share of disk reads above which warming runs discovery passes.
 #[cfg(feature = "rayon")]
-const COLD_STORE_SHARE_PPM: u64 = 250_000;
+const COLD_STORE_SHARE_PPM: u64 = 100_000;
 
 #[cfg(feature = "rayon")]
 fn record_read_latency(elapsed: std::time::Duration) {
@@ -2753,19 +2762,18 @@ fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
             return;
         }
         // A warm RocksDB page-cache batch (bloom + SST binary search + LZ4 + RLP decode) takes
-        // ~3-10 us/key (< 50 us for 1 key, < 110 us for 4 keys, < 12 us/key for larger batches),
-        // while a cold NVMe batch under io_uring takes >= 1 NVMe RTT (> 80 us for 1 key,
-        // > 200 us for 4+ keys, > 15-40 us/key for larger batches). Weight the EWMA by count
-        // (capped at 64) so warm blocks disable discovery promptly.
+        // ~2-8 us/key, while a cold Gen4/Gen5 NVMe batch under io_uring takes >= 1 NVMe RTT
+        // (> 45 us for 1 key, > 12 us/key for larger batches). Cap the EWMA step weight to 16 so
+        // a single warm batch does not immediately wipe out cold-disk detection.
         let threshold_nanos = (DISK_READ_NANOS
-            + (count.saturating_sub(1).min(4) as u128).saturating_mul(30_000))
-        .max((count as u128).saturating_mul(25_000));
+            + (count.saturating_sub(1).min(4) as u128).saturating_mul(15_000))
+        .max((count as u128).saturating_mul(12_000));
         let sample: u64 = if elapsed.as_nanos() > threshold_nanos {
             1_000_000
         } else {
             0
         };
-        let steps = count.min(64);
+        let steps = count.min(16);
         // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
         #[allow(deprecated)]
         let _ =
@@ -3779,6 +3787,17 @@ impl LEVM {
             Self::process_withdrawals(db, withdrawals)?;
         }
 
+        // Run the DB-mutating system request calls (EIP-7002 / EIP-7251 / EIP-8282) BEFORE
+        // joining `receipts_hasher.finish()` so we can send the final state transition batch
+        // and drop `merkleizer` immediately — letting the concurrent merkleizer begin its
+        // `FinishRouting` + `CollectState` drain while receipts-root hashing finishes.
+        let system_requests = match vm_type {
+            VMType::L1 => extract_system_requests_levm(db, &block.header, vm_type, crypto)?,
+            VMType::L2(_) => None,
+        };
+        LEVM::send_state_transitions_tx(&merkleizer, db, queue_length)?;
+        drop(merkleizer);
+
         #[cfg(feature = "rayon")]
         let precomputed_receipts_root_and_bloom = if let Some(hasher) = receipts_hasher {
             let (hashed_receipts, root, bloom) = hasher.finish().ok_or_else(|| {
@@ -3792,14 +3811,10 @@ impl LEVM {
         #[cfg(not(feature = "rayon"))]
         let precomputed_receipts_root_and_bloom = None;
 
-        // TODO: I don't like deciding the behavior based on the VMType here.
-        // TODO2: Revise this, apparently extract_all_requests_levm is not called
-        // in L2 execution, but its implementation behaves differently based on this.
-        let requests = match vm_type {
-            VMType::L1 => extract_all_requests_levm(&receipts, db, &block.header, vm_type, crypto)?,
-            VMType::L2(_) => Default::default(),
+        let requests = match system_requests {
+            Some(sys) => finish_all_requests_levm(sys, &receipts, &chain_config)?,
+            None => Default::default(),
         };
-        LEVM::send_state_transitions_tx(&merkleizer, db, queue_length)?;
 
         // Extract BAL if recording was enabled
         let bal = db.take_bal();
@@ -5971,20 +5986,104 @@ impl LEVM {
             group_by_sender(&txs_with_sender),
             rayon::current_num_threads(),
         );
-        // The coinbase and withdrawal recipients are written after the transactions; fetch
-        // them alongside the transactions' warming rather than after it.
-        let mut recipients = WarmMisses::default();
-        recipients.accounts.insert(block.header.coinbase);
-        recipients.accounts.extend(
-            block
-                .body
-                .withdrawals
-                .iter()
-                .flatten()
-                .map(|withdrawal| withdrawal.address),
-        );
+        // Up-front t=0 batched prefetch of statically-known block keys (senders, recipients,
+        // EIP-2930 access-list accounts+slots, EIP-7702 delegation targets, system contracts,
+        // coinbase, withdrawals). Kept ordered (priority head first) and dispatched in small
+        // cancellation-checked chunks so an adversarial large access list on a cold store
+        // can never delay `warm_handle.join()` when a block finishes or fails validation early.
+        const MAX_STATIC_PREFETCH_ACCOUNTS: usize = 2048;
+        const MAX_STATIC_PREFETCH_SLOTS: usize = 4096;
+        const PREFETCH_ACCOUNT_CHUNK: usize = 64;
+        const PREFETCH_SLOT_CHUNK: usize = 128;
+
+        let mut seen_accounts = ethrex_common::seeded_hash::SeededHashSet::default();
+        let mut seen_slots = ethrex_common::seeded_hash::SeededHashSet::default();
+        let mut prefetch_accounts: Vec<Address> = Vec::new();
+        let mut prefetch_slots: Vec<(Address, H256)> = Vec::new();
+        let mut record_account = |addr: Address| {
+            if prefetch_accounts.len() < MAX_STATIC_PREFETCH_ACCOUNTS
+                && store.cached_account_state(addr).is_none()
+                && seen_accounts.insert(addr)
+            {
+                prefetch_accounts.push(addr);
+            }
+        };
+        let mut record_slot = |addr: Address, key: H256| {
+            if prefetch_slots.len() < MAX_STATIC_PREFETCH_SLOTS
+                && store.cached_storage_value(addr, key).is_none()
+                && seen_slots.insert((addr, key))
+            {
+                prefetch_slots.push((addr, key));
+            }
+        };
+
+        record_account(block.header.coinbase);
+        for sys_addr in [
+            BEACON_ROOTS_ADDRESS.address,
+            HISTORY_STORAGE_ADDRESS.address,
+            WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address,
+            CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS.address,
+        ] {
+            record_account(sys_addr);
+        }
+
+        for &(tx, sender) in &txs_with_sender {
+            record_account(sender);
+            if let TxKind::Call(to) = tx.to() {
+                record_account(to);
+            }
+            for (addr, keys) in tx.access_list() {
+                record_account(*addr);
+                for &key in keys {
+                    record_slot(*addr, key);
+                }
+            }
+            if let Some(auth_list) = tx.authorization_list() {
+                for auth in auth_list {
+                    record_account(auth.address);
+                }
+            }
+        }
+        for withdrawal in block.body.withdrawals.iter().flatten() {
+            record_account(withdrawal.address);
+        }
+
         let (_, warmed) = rayon::join(
-            || fetch_misses(&store, recipients),
+            || {
+                let mut acct_chunks = prefetch_accounts.chunks(PREFETCH_ACCOUNT_CHUNK);
+                let mut slot_chunks = prefetch_slots.chunks(PREFETCH_SLOT_CHUNK);
+                loop {
+                    if should_stop() {
+                        break;
+                    }
+                    let accts = acct_chunks.next();
+                    let slots = slot_chunks.next();
+                    if accts.is_none() && slots.is_none() {
+                        break;
+                    }
+                    // Prefetch accounts (without forcing bytecode loads for uncalled
+                    // access-list accounts) and storage slots concurrently per small chunk.
+                    match (accts, slots) {
+                        (Some(a), Some(s)) => {
+                            rayon::join(
+                                || {
+                                    let _ = store.prefetch_accounts_batched(a);
+                                },
+                                || {
+                                    let _ = store.prefetch_storage_batched(s);
+                                },
+                            );
+                        }
+                        (Some(a), None) => {
+                            let _ = store.prefetch_accounts_batched(a);
+                        }
+                        (None, Some(s)) => {
+                            let _ = store.prefetch_storage_batched(s);
+                        }
+                        (None, None) => break,
+                    }
+                }
+            },
             || {
                 Self::warm_units_discovering(
                     units,
@@ -6306,27 +6405,29 @@ impl LEVM {
                     break;
                 }
             }
-            let (mut db, using_parent_store) = if let Some(results) = results
+            // Both `store` and `OverlayDb` backed by `store` only ever serve keys absent from
+            // `db.current_accounts_state` / `db.initial_accounts_state` directly from the same
+            // immutable parent `store` (every mutation published to `CommittedOverlay` is retained
+            // in `initial_accounts_state`, including destruction status), so `base_is_parent_store`
+            // is sound for both and avoids redundant `db.store` RwLock probes during `holds()`.
+            let mut db = if let Some(results) = results
                 && unit.txs.len() == 1
                 && !unit.split
             {
                 let cid = results.overlay.commit_id.load(Ordering::Acquire);
                 if cid > 0 {
-                    (
-                        GeneralizedDatabase::new(Arc::new(OverlayDb::new(
-                            store.clone(),
-                            results.overlay.clone(),
-                            cid,
-                        ))),
-                        false,
-                    )
+                    GeneralizedDatabase::new(Arc::new(OverlayDb::new(
+                        store.clone(),
+                        results.overlay.clone(),
+                        cid,
+                    )))
                 } else {
-                    (GeneralizedDatabase::new(store.clone()), true)
+                    GeneralizedDatabase::new(store.clone())
                 }
             } else {
-                (GeneralizedDatabase::new(store.clone()), true)
+                GeneralizedDatabase::new(store.clone())
             };
-            run(&mut db, unit.split, true, using_parent_store);
+            run(&mut db, unit.split, true, true);
             if let Some(writes) = writes
                 && !should_stop()
             {
@@ -6334,13 +6435,19 @@ impl LEVM {
                 writes(slots, accounts);
             }
         };
-        // Units are taken in block order, except that the first few workers start on the
-        // heaviest units: those take several discovery passes, so in block order they are
-        // still warming when execution reaches them.
+        // Units are taken in block order, except that a subset of lanes start on the heaviest
+        // units — prioritizing heavy transactions in the first 32 positions ahead of late-block
+        // heavy transactions so top-of-block MEV bundles are warmed before Core 0 reaches them.
+        const HEAD_PRIORITY_POS: usize = 32;
         let mut heavy: Vec<usize> = (0..units.len())
             .filter(|&i| units[i].gas_limit() >= HEAVY_UNIT_GAS)
             .collect();
-        heavy.sort_by_key(|&i| std::cmp::Reverse(units[i].gas_limit()));
+        heavy.sort_by_key(|&i| {
+            (
+                units[i].first_position() >= HEAD_PRIORITY_POS,
+                std::cmp::Reverse(units[i].gas_limit()),
+            )
+        });
         let claimed: Vec<std::sync::atomic::AtomicBool> = units
             .iter()
             .map(|_| std::sync::atomic::AtomicBool::new(false))
@@ -6357,7 +6464,9 @@ impl LEVM {
             fast_cpus.saturating_sub(1).max(1)
         };
         let num_workers = rayon::current_num_threads().min(wave1_budget).max(1);
-        let heavy_lane_workers = (num_workers / 2).clamp(1, 8).min(num_workers);
+        // Reserve 2/3 of Wave-1 workers for strict block-order front-running (`unit[0], unit[1], ...`)
+        // so Core 0 does not race ahead of the warmer on private top-of-block transactions.
+        let heavy_lane_workers = (num_workers / 3).clamp(1, 4).min(num_workers);
         let wave1_finished = AtomicUsize::new(0);
         let wave1_signal_at = (num_workers / 2).max(1);
         let n_txs = txs_with_sender.len();
@@ -6541,7 +6650,7 @@ impl LEVM {
                                                 tx_sender,
                                                 header.coinbase,
                                                 cb,
-                                                false,
+                                                true,
                                                 None,
                                                 crypto,
                                             )
@@ -7764,6 +7873,84 @@ pub fn generic_system_contract_levm(
     result
 }
 
+/// System-contract outputs collected during post-tx execution (before receipts-root finish).
+struct SystemRequestsData {
+    withdrawals_data: Vec<u8>,
+    consolidation_data: Vec<u8>,
+    amsterdam_builder_data: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Runs the DB-mutating Prague/Amsterdam system request calls (`read_withdrawal_requests`,
+/// `dequeue_consolidation_requests`, and Amsterdam builder requests) without requiring `&[Receipt]`,
+/// allowing the caller to flush the final state transitions to the merkleizer before waiting on
+/// streaming receipts-root completion.
+fn extract_system_requests_levm(
+    db: &mut GeneralizedDatabase,
+    header: &BlockHeader,
+    vm_type: VMType,
+    crypto: &dyn Crypto,
+) -> Result<Option<SystemRequestsData>, EvmError> {
+    if let VMType::L2(_) = vm_type {
+        return Err(EvmError::InvalidEVM(
+            "extract_all_requests_levm should not be called for L2 VM".to_string(),
+        ));
+    }
+    let chain_config = db.store.get_chain_config()?;
+    let fork = chain_config.fork(header.timestamp);
+    if fork < Fork::Prague {
+        return Ok(None);
+    }
+    let withdrawals_data: Vec<u8> = LEVM::read_withdrawal_requests(header, db, vm_type, crypto)?
+        .output
+        .into();
+    let consolidation_data: Vec<u8> =
+        LEVM::dequeue_consolidation_requests(header, db, vm_type, crypto)?
+            .output
+            .into();
+    let amsterdam_builder_data = if fork >= Fork::Amsterdam {
+        let builder_deposit_data: Vec<u8> =
+            LEVM::read_builder_deposit_requests(header, db, vm_type, crypto)?
+                .output
+                .into();
+        let builder_exit_data: Vec<u8> =
+            LEVM::dequeue_builder_exit_requests(header, db, vm_type, crypto)?
+                .output
+                .into();
+        Some((builder_deposit_data, builder_exit_data))
+    } else {
+        None
+    };
+    Ok(Some(SystemRequestsData {
+        withdrawals_data,
+        consolidation_data,
+        amsterdam_builder_data,
+    }))
+}
+
+fn finish_all_requests_levm(
+    sys: SystemRequestsData,
+    receipts: &[Receipt],
+    chain_config: &ethrex_common::types::ChainConfig,
+) -> Result<Vec<Requests>, EvmError> {
+    let deposits = Requests::from_deposit_receipts(chain_config.deposit_contract_address, receipts)
+        .ok_or(EvmError::InvalidDepositRequest)?;
+    let withdrawals = Requests::from_withdrawals_data(sys.withdrawals_data);
+    let consolidation = Requests::from_consolidation_data(sys.consolidation_data);
+    let mut requests = Vec::with_capacity(if sys.amsterdam_builder_data.is_some() {
+        5
+    } else {
+        3
+    });
+    requests.push(deposits);
+    requests.push(withdrawals);
+    requests.push(consolidation);
+    if let Some((builder_deposit_data, builder_exit_data)) = sys.amsterdam_builder_data {
+        requests.push(Requests::from_builder_deposit_data(builder_deposit_data));
+        requests.push(Requests::from_builder_exit_data(builder_exit_data));
+    }
+    Ok(requests)
+}
+
 #[allow(unreachable_code)]
 #[allow(unused_variables)]
 pub fn extract_all_requests_levm(
@@ -7773,53 +7960,11 @@ pub fn extract_all_requests_levm(
     vm_type: VMType,
     crypto: &dyn Crypto,
 ) -> Result<Vec<Requests>, EvmError> {
-    if let VMType::L2(_) = vm_type {
-        return Err(EvmError::InvalidEVM(
-            "extract_all_requests_levm should not be called for L2 VM".to_string(),
-        ));
-    }
-
-    let chain_config = db.store.get_chain_config()?;
-    let fork = chain_config.fork(header.timestamp);
-
-    if fork < Fork::Prague {
+    let Some(sys) = extract_system_requests_levm(db, header, vm_type, crypto)? else {
         return Ok(Default::default());
-    }
-
-    let withdrawals_data: Vec<u8> = LEVM::read_withdrawal_requests(header, db, vm_type, crypto)?
-        .output
-        .into();
-    let consolidation_data: Vec<u8> =
-        LEVM::dequeue_consolidation_requests(header, db, vm_type, crypto)?
-            .output
-            .into();
-
-    let deposits = Requests::from_deposit_receipts(chain_config.deposit_contract_address, receipts)
-        .ok_or(EvmError::InvalidDepositRequest)?;
-    let withdrawals = Requests::from_withdrawals_data(withdrawals_data);
-    let consolidation = Requests::from_consolidation_data(consolidation_data);
-
-    let mut requests = vec![deposits, withdrawals, consolidation];
-
-    // EIP-8282 (Amsterdam): builder deposit (0x03) and builder exit (0x04) requests.
-    // Prague (18) < Amsterdam (25), so this needs a separate explicit gate; appending
-    // unconditionally after the Prague early-return above would emit these on Prague/Osaka blocks.
-    if fork >= Fork::Amsterdam {
-        // Grow to exactly 5 once, avoiding a realloc on each of the two pushes below.
-        requests.reserve_exact(2);
-        let builder_deposit_data: Vec<u8> =
-            LEVM::read_builder_deposit_requests(header, db, vm_type, crypto)?
-                .output
-                .into();
-        let builder_exit_data: Vec<u8> =
-            LEVM::dequeue_builder_exit_requests(header, db, vm_type, crypto)?
-                .output
-                .into();
-        requests.push(Requests::from_builder_deposit_data(builder_deposit_data));
-        requests.push(Requests::from_builder_exit_data(builder_exit_data));
-    }
-
-    Ok(requests)
+    };
+    let chain_config = db.store.get_chain_config()?;
+    finish_all_requests_levm(sys, receipts, &chain_config)
 }
 
 /// Calculating gas_price according to EIP-1559 rules

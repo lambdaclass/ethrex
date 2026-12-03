@@ -465,6 +465,10 @@ pub struct Store {
     /// Latched to `true` once FlatKeyValue generation has durably reached `[0xff]`.
     /// Enables lock-free, zero-allocation direct FlatKeyValue reads on `Store`.
     fkv_complete: Arc<std::sync::atomic::AtomicBool>,
+    /// `true` iff `INVALID_CHAINS` may hold any entry. On a live node `INVALID_CHAINS` is
+    /// almost always empty, so checking this atomic avoids spawning a blocking RocksDB read
+    /// transaction on every `engine_newPayload`.
+    has_invalid_chains: Arc<std::sync::atomic::AtomicBool>,
 
     /// Cache for account bytecodes, keyed by the bytecode hash.
     /// Note that we don't remove entries on account code changes, since
@@ -2115,6 +2119,10 @@ impl Store {
         latest_valid: BlockHash,
     ) -> Result<(), StoreError> {
         let value = latest_valid.encode_to_vec();
+        // Set the conservative "may contain entries" flag BEFORE spawning the write so a
+        // concurrent lookup or caller cancellation can never observe the fast-path `false`
+        // once the row commits.
+        self.has_invalid_chains.store(true, Ordering::Release);
         self.write_async(INVALID_CHAINS, bad_block.as_bytes().to_vec(), value)
             .await
     }
@@ -2125,6 +2133,9 @@ impl Store {
         &self,
         block: BlockHash,
     ) -> Result<Option<BlockHash>, StoreError> {
+        if !self.has_invalid_chains.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         self.read_async(INVALID_CHAINS, block.as_bytes().to_vec())
             .await?
             .map(|bytes| H256::decode(bytes.as_slice()))
@@ -2139,6 +2150,9 @@ impl Store {
         first: BlockHash,
         second: BlockHash,
     ) -> Result<(Option<BlockHash>, Option<BlockHash>), StoreError> {
+        if !self.has_invalid_chains.load(Ordering::Acquire) {
+            return Ok((None, None));
+        }
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
             let txn = backend.begin_read()?;
@@ -2657,7 +2671,7 @@ impl Store {
         let persist_cap = persist_channel_capacity.max(1); // clamp: 0 would be a rendezvous channel
         let (persist_tx, persist_rx) = std::sync::mpsc::sync_channel(persist_cap);
 
-        let (last_written, fkv_is_complete, initial_flushed_upto) = {
+        let (last_written, fkv_is_complete, initial_flushed_upto, initial_has_invalid_chains) = {
             let tx = backend.begin_read()?;
             let last_written = tx
                 .get(MISC_VALUES, "last_written".as_bytes())?
@@ -2672,7 +2686,13 @@ impl Store {
                 Some(bytes) => decode_flushed_upto(&bytes)?,
                 None => 0,
             };
-            (last_written, fkv_is_complete, initial_flushed_upto)
+            let initial_has_invalid_chains = tx.last_key(INVALID_CHAINS)?.is_some();
+            (
+                last_written,
+                fkv_is_complete,
+                initial_flushed_upto,
+                initial_has_invalid_chains,
+            )
         };
         let mut initial_buffer = BlockDataBuffer::new();
         initial_buffer.set_flushed_upto(initial_flushed_upto);
@@ -2694,6 +2714,9 @@ impl Store {
             pending_trie_roots: Arc::new(PendingTrieRoots::default()),
             last_computed_flatkeyvalue: Arc::new(RwLock::new(last_written)),
             fkv_complete: Arc::new(std::sync::atomic::AtomicBool::new(fkv_is_complete)),
+            has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
+                initial_has_invalid_chains,
+            )),
             account_code_cache: Arc::new(Mutex::new(CodeCache::default())),
             code_metadata_cache: Arc::new(Mutex::new(LruCache::with_hasher(
                 NonZeroUsize::new(CODE_METADATA_CACHE_MAX_ENTRIES).unwrap_or(NonZeroUsize::MIN),
@@ -4890,7 +4913,23 @@ impl Store {
         if state_root == EMPTY_TRIE_HASH {
             return Ok(true);
         }
-        let trie = self.open_state_trie(state_root)?;
+        // Fast path: wait for any in-flight layer install for `state_root`, then check the
+        // in-memory `TrieLayerCache` directly before opening a RocksDB read transaction and
+        // RLP-decoding + hashing the root node.
+        let cache = self.gated_snapshot(state_root)?;
+        if cache.contains(state_root) {
+            return Ok(true);
+        }
+        let trie_db = TrieWrapper::new(
+            state_root,
+            cache,
+            Box::new(BackendTrieDB::new_for_accounts(
+                self.backend.clone(),
+                self.last_written()?,
+            )?),
+            None,
+        );
+        let trie = Trie::open(Box::new(trie_db), state_root);
         trie_holds_root(&trie, state_root)
     }
 

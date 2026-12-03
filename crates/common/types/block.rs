@@ -510,11 +510,22 @@ impl ReceiptsTrieBuilder {
 
 // See [EIP-4895](https://eips.ethereum.org/EIPS/eip-4895)
 pub fn compute_withdrawals_root(withdrawals: &[Withdrawal], crypto: &dyn Crypto) -> H256 {
-    let iter = withdrawals
+    if withdrawals.is_empty() {
+        return *crate::constants::EMPTY_TRIE_HASH;
+    }
+    let trie = ethrex_trie::OrderedTrie::new(withdrawals.len());
+    let mut rlp_buf = Vec::with_capacity(64);
+    let mut leaf_buf = Vec::with_capacity(128);
+    let leaf_hashes: Vec<ethrex_trie::NodeHash> = withdrawals
         .iter()
         .enumerate()
-        .map(|(idx, withdrawal)| (idx.encode_to_vec(), withdrawal.encode_to_vec()));
-    Trie::compute_hash_from_unsorted_iter(iter, crypto)
+        .map(|(idx, withdrawal)| {
+            rlp_buf.clear();
+            withdrawal.encode(&mut rlp_buf);
+            trie.leaf_hash_into(idx, &rlp_buf, &mut leaf_buf, crypto)
+        })
+        .collect();
+    trie.root(&leaf_hashes, crypto)
 }
 
 impl RLPEncode for BlockBody {
@@ -546,7 +557,7 @@ impl RLPDecode for BlockBody {
 
 impl BlockHeader {
     pub fn compute_block_hash(&self, crypto: &dyn Crypto) -> H256 {
-        let mut buf = vec![];
+        let mut buf = Vec::with_capacity(640);
         self.encode(&mut buf);
         H256(crypto.keccak256(&buf))
     }
