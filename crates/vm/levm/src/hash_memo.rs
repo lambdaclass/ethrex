@@ -54,7 +54,7 @@ pub(crate) fn keccak64(input: &[u8; 64], hash: impl Fn(&[u8]) -> [u8; 32]) -> ([
     target_arch = "riscv64"
 )))]
 mod memo {
-    use std::{cell::RefCell, sync::OnceLock};
+    use std::{cell::RefCell, io::Write, sync::OnceLock};
 
     /// Entries of each thread's table, which is direct-mapped: 2^`BITS`.
     const BITS: u32 = 8;
@@ -124,7 +124,10 @@ mod memo {
             share(recent_hits, recent_lookups),
         );
         let thread = std::thread::current();
-        eprintln!(
+        // `eprintln!` panics when stderr cannot be written, and this runs inside the EVM: a
+        // statistics line that fails to print is dropped instead.
+        let _ = writeln!(
+            std::io::stderr(),
             "keccak64 memo: thread {} ({:?}): {} lookups, {} hits ({}.{:02}%); last {} lookups: {} hits ({}.{:02}%)",
             thread.name().unwrap_or("unnamed"),
             thread.id(),
