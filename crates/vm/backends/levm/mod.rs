@@ -1783,15 +1783,9 @@ impl CommittedOverlay {
         self.notify_cvar.notify_all();
     }
 
-    fn wait_for_update(
-        &self,
-        seen_cid: usize,
-        should_stop: &(dyn Fn() -> bool + Sync),
-        has_posted: &(dyn Fn() -> bool + Sync),
-    ) {
+    fn wait_for_update(&self, seen_cid: usize, should_stop: &(dyn Fn() -> bool + Sync)) {
         if self.done.load(Ordering::Acquire)
             || should_stop()
-            || has_posted()
             || self.commit_id.load(Ordering::Acquire) > seen_cid
         {
             return;
@@ -1803,7 +1797,6 @@ impl CommittedOverlay {
             .unwrap_or_else(PoisonError::into_inner);
         if !self.done.load(Ordering::Acquire)
             && !should_stop()
-            && !has_posted()
             && self.commit_id.load(Ordering::Acquire) == seen_cid
         {
             let _ = self
@@ -1814,14 +1807,15 @@ impl CommittedOverlay {
     }
 }
 
-/// RAII guard that notifies sleeping Wave-2 warmer workers when block execution finishes or errors.
+/// RAII guard that notifies sleeping Wave-2 and Tier-3 read-ahead workers when block execution
+/// finishes or errors.
 #[cfg(feature = "rayon")]
 struct OverlayFinishGuard<'a>(&'a WarmedTxs);
 
 #[cfg(feature = "rayon")]
 impl Drop for OverlayFinishGuard<'_> {
     fn drop(&mut self) {
-        self.0.overlay.finish();
+        self.0.finish();
     }
 }
 
@@ -1974,11 +1968,11 @@ impl Database for OverlayDb {
     }
 }
 
-/// Reads of one transaction that waited on the disk after which a warmer reads ahead of
-/// execution for it. At over 120 µs each, execution has waited about 3 ms by then; a transaction
-/// that reads a few cold keys never gets there.
+/// Reads of one transaction that waited on the disk after which a read-ahead thread reads ahead
+/// for it. At over [`READ_AHEAD_SLOW_READ_NANOS`] (45 µs) each, at least ~0.7 ms has been spent
+/// waiting on disk by then; a transaction that reads only a few cold keys never triggers.
 #[cfg(feature = "rayon")]
-const READ_AHEAD_AFTER_COLD_READS: u32 = 24;
+const READ_AHEAD_AFTER_COLD_READS: u32 = 16;
 
 /// Most transactions of one block read ahead.
 #[cfg(feature = "rayon")]
@@ -1988,9 +1982,13 @@ const MAX_READ_AHEAD_TXS: usize = 16;
 #[cfg(feature = "rayon")]
 const MAX_READ_AHEAD_SLOTS: usize = 8_192;
 
-/// Most discovery rounds one read-ahead runs.
+/// Most discovery rounds one Core-0 read-ahead runs.
 #[cfg(feature = "rayon")]
 const MAX_READ_AHEAD_ROUNDS: usize = 4;
+
+/// Most discovery rounds one Wave-1 heavy-lane read-ahead runs.
+#[cfg(feature = "rayon")]
+const MAX_WAVE1_READ_AHEAD_ROUNDS: usize = 3;
 
 /// A read-ahead round that finds fewer new keys than this ends the read-ahead: another rerun of
 /// the transaction would buy little.
@@ -2001,12 +1999,81 @@ const READ_AHEAD_MIN_ROUND_MISSES: usize = 4;
 #[cfg(feature = "rayon")]
 const NO_POSITION: usize = usize::MAX;
 
+/// Gas the read-aheads of one block may use between them, as a multiple of the block's gas
+/// limit, and at least [`MIN_READ_AHEAD_GAS`]. Kept apart from Wave-1's discovery gas so a cold
+/// block cannot starve in-flight read-ahead.
+#[cfg(feature = "rayon")]
+const READ_AHEAD_GAS_PER_BLOCK_GAS: u64 = 1;
+
+/// Least gas the read-aheads of a block may use, so a block with a low gas limit can still read
+/// ahead for one heavy transaction.
+#[cfg(feature = "rayon")]
+const MIN_READ_AHEAD_GAS: u64 = 30_000_000;
+
+/// Threads that read ahead of execution. One thread can serve a Wave-1 heavy-lane cold tx while
+/// the second stays idle for immediate (`< 5 µs`) Core-0 pickup.
+#[cfg(feature = "rayon")]
+const READ_AHEAD_THREADS: usize = 2;
+
+/// Longest a read-ahead thread waits without being woken before it checks whether to stop.
+#[cfg(feature = "rayon")]
+const READ_AHEAD_WAIT_RECHECK: std::time::Duration = std::time::Duration::from_millis(2);
+
+#[cfg(feature = "rayon")]
+static READ_AHEAD_POOL_LEASE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "rayon")]
+struct ReadAheadPoolLease;
+
+#[cfg(feature = "rayon")]
+impl Drop for ReadAheadPoolLease {
+    fn drop(&mut self) {
+        READ_AHEAD_POOL_LEASE.store(false, Ordering::Release);
+    }
+}
+
+/// The read-ahead threads, kept for the life of the process so a block starts none.
+#[cfg(feature = "rayon")]
+fn read_ahead_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(READ_AHEAD_THREADS)
+            .thread_name(|i| format!("read-ahead-{i}"))
+            .build()
+        {
+            Ok(pool) => Some(pool),
+            Err(err) => {
+                ::tracing::warn!("Failed to create the read-ahead thread pool: {err}");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Acquires exclusive ownership of [`read_ahead_pool`] for one block's warming lifecycle so
+/// concurrent block imports / parallel tests never stall inside `in_place_scope`.
+#[cfg(feature = "rayon")]
+fn try_acquire_read_ahead_pool() -> Option<(&'static rayon::ThreadPool, ReadAheadPoolLease)> {
+    let pool = read_ahead_pool()?;
+    if READ_AHEAD_POOL_LEASE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        Some((pool, ReadAheadPoolLease))
+    } else {
+        None
+    }
+}
+
 /// What execution and the block warmer share to read ahead of execution. Execution runs a
 /// transaction without a warmed result to take itself; when that transaction's reads keep
-/// waiting on the disk, a warmer reruns it over the state execution has committed so far,
-/// recording the keys it reads that the block's cache lacks, and fetches them into the cache
-/// while execution reads them one at a time. Execution only counts its slow reads and posts the
-/// transaction's position: everything else happens on the warmer's threads.
+/// waiting on the disk, a dedicated read-ahead thread reruns it over the state execution has
+/// committed so far, recording the keys it reads that the block's cache lacks, and fetches them
+/// into the cache while execution reads them one at a time. Wave-1 heavy-lane workers on a warm
+/// store can also post cold single-tx units to a lower-priority secondary slot (`posted_wave1`)
+/// with strict Core-0 priority and >= 50% budget reservations.
 #[cfg(feature = "rayon")]
 pub(crate) struct ReadAhead {
     overlay: Arc<CommittedOverlay>,
@@ -2014,15 +2081,34 @@ pub(crate) struct ReadAhead {
     armed: AtomicUsize,
     /// Its reads that waited on the disk.
     armed_cold_reads: std::sync::atomic::AtomicU32,
-    /// A transaction waiting for a warmer to read ahead for it, or [`NO_POSITION`].
+    /// A Core-0 transaction waiting for a read-ahead thread, or [`NO_POSITION`].
     posted: AtomicUsize,
-    /// The transaction a warmer took last, and its cold reads by then.
+    /// Secondary slot for a Wave-1 heavy-lane warm-store transaction waiting for read-ahead.
+    /// Drained only when `posted` is empty and no other Wave-1 read-ahead is already in flight.
+    posted_wave1: AtomicUsize,
+    /// Caps concurrent Wave-1 read-aheads to at most 1 so the second read-ahead thread always
+    /// stays immediately ready for Core 0.
+    wave1_in_flight: AtomicBool,
+    /// The Core-0 transaction a read-ahead thread took last, and its cold reads by then.
     started_position: AtomicUsize,
     cold_reads_at_start: std::sync::atomic::AtomicU32,
     /// Transactions before this position execution has run.
     executed: AtomicUsize,
+    /// Core-0 read-ahead budgets (completely independent of Wave-1 so Wave-1 reservations can
+    /// never cause a Core-0 post to be refused).
     triggers_left: AtomicUsize,
     slots_left: AtomicUsize,
+    gas_left: AtomicU64,
+    /// Separate bounded Wave-1 heavy-lane read-ahead budgets.
+    wave1_triggers_left: AtomicUsize,
+    wave1_slots_left: AtomicUsize,
+    wave1_gas_left: AtomicU64,
+    /// Wakes the read-ahead threads when a transaction is posted or execution finishes.
+    wake_lock: Mutex<()>,
+    wake: Condvar,
+    /// When the block's read-ahead state was made, and when execution last posted, in ns.
+    created: std::time::Instant,
+    posted_at_nanos: AtomicU64,
     stats: ReadAheadStats,
 }
 
@@ -2031,12 +2117,16 @@ pub(crate) struct ReadAhead {
 #[derive(Default)]
 struct ReadAheadStats {
     posted: AtomicU64,
-    started_wave1: AtomicU64,
-    started_wave2: AtomicU64,
+    wave1_posted: AtomicU64,
+    started: AtomicU64,
+    wave1_started: AtomicU64,
+    ended: AtomicU64,
     withdrawn: AtomicU64,
+    pickup_nanos_max: AtomicU64,
     refused_triggers: AtomicU64,
     refused_slots: AtomicU64,
     refused_gas: AtomicU64,
+    gas_used: AtomicU64,
     rounds: AtomicU64,
     slots: AtomicU64,
     accounts: AtomicU64,
@@ -2051,6 +2141,48 @@ fn add_stat(counter: &AtomicU64, n: usize) {
     counter.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
 }
 
+/// Panic-safe guard that accounts for reserved read-ahead gas even if a speculative rerun unwinds.
+#[cfg(feature = "rayon")]
+struct ReadAheadGasGuard<'a> {
+    read_ahead: &'a ReadAhead,
+    is_wave1: bool,
+    gas_limit: u64,
+    settled: bool,
+}
+
+#[cfg(feature = "rayon")]
+impl<'a> ReadAheadGasGuard<'a> {
+    fn settle(mut self, used: u64) {
+        self.settled = true;
+        self.read_ahead
+            .settle_gas(self.is_wave1, self.gas_limit, used);
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl Drop for ReadAheadGasGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.read_ahead
+                .settle_gas(self.is_wave1, self.gas_limit, self.gas_limit);
+        }
+    }
+}
+
+/// Panic-safe guard clearing `wave1_in_flight` and waking a peer if another Wave-1 post arrived.
+#[cfg(feature = "rayon")]
+struct Wave1ReadAheadGuard<'a>(&'a ReadAhead);
+
+#[cfg(feature = "rayon")]
+impl Drop for Wave1ReadAheadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.wave1_in_flight.store(false, Ordering::Release);
+        if self.0.posted_wave1.load(Ordering::Acquire) != NO_POSITION {
+            self.0.wake_all();
+        }
+    }
+}
+
 #[cfg(feature = "rayon")]
 impl ReadAhead {
     fn new(overlay: Arc<CommittedOverlay>) -> Self {
@@ -2059,30 +2191,119 @@ impl ReadAhead {
             armed: AtomicUsize::new(NO_POSITION),
             armed_cold_reads: std::sync::atomic::AtomicU32::new(0),
             posted: AtomicUsize::new(NO_POSITION),
+            posted_wave1: AtomicUsize::new(NO_POSITION),
+            wave1_in_flight: AtomicBool::new(false),
             started_position: AtomicUsize::new(NO_POSITION),
             cold_reads_at_start: std::sync::atomic::AtomicU32::new(0),
             executed: AtomicUsize::new(0),
             triggers_left: AtomicUsize::new(MAX_READ_AHEAD_TXS),
             slots_left: AtomicUsize::new(MAX_READ_AHEAD_SLOTS),
+            gas_left: AtomicU64::new(0),
+            wave1_triggers_left: AtomicUsize::new(MAX_READ_AHEAD_TXS / 2),
+            wave1_slots_left: AtomicUsize::new(MAX_READ_AHEAD_SLOTS / 2),
+            wave1_gas_left: AtomicU64::new(0),
+            wake_lock: Mutex::new(()),
+            wake: Condvar::new(),
+            created: std::time::Instant::now(),
+            posted_at_nanos: AtomicU64::new(0),
             stats: ReadAheadStats::default(),
         }
+    }
+
+    /// Gives Core-0 and Wave-1 read-aheads their separate bounded gas budgets:
+    /// Core 0 gets `max(1x block_gas_limit, 30M)`; Wave 1 gets an independent `max(0.5x, 15M)`.
+    fn set_gas(&self, block_gas_limit: u64) {
+        let gas = block_gas_limit
+            .saturating_mul(READ_AHEAD_GAS_PER_BLOCK_GAS)
+            .max(MIN_READ_AHEAD_GAS);
+        self.gas_left.store(gas, Ordering::Release);
+        self.wave1_gas_left.store(gas / 2, Ordering::Release);
+    }
+
+    /// Reserves `gas_limit` from either Core-0's or Wave-1's independent read-ahead gas budget.
+    fn take_gas(&self, is_wave1: bool, gas_limit: u64) -> Option<ReadAheadGasGuard<'_>> {
+        let bucket = if is_wave1 {
+            &self.wave1_gas_left
+        } else {
+            &self.gas_left
+        };
+        // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
+        #[allow(deprecated)]
+        let ok = bucket
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(gas_limit)
+            })
+            .is_ok();
+        ok.then(|| ReadAheadGasGuard {
+            read_ahead: self,
+            is_wave1,
+            gas_limit,
+            settled: false,
+        })
+    }
+
+    /// Ends a rerun that reserved `gas_limit` and consumed `used`, refunding the remainder.
+    fn settle_gas(&self, is_wave1: bool, gas_limit: u64, used: u64) {
+        let used = used.min(gas_limit);
+        self.stats.gas_used.fetch_add(used, Ordering::Relaxed);
+        let bucket = if is_wave1 {
+            &self.wave1_gas_left
+        } else {
+            &self.gas_left
+        };
+        bucket.fetch_add(gas_limit - used, Ordering::Release);
+    }
+
+    fn nanos_since_created(&self) -> u64 {
+        u64::try_from(self.created.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// Wakes every read-ahead thread waiting for a post.
+    fn wake_all(&self) {
+        let _guard = self
+            .wake_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.wake.notify_all();
+    }
+
+    fn has_takeable_post(&self) -> bool {
+        self.posted.load(Ordering::Acquire) != NO_POSITION
+            || (self.posted_wave1.load(Ordering::Acquire) != NO_POSITION
+                && !self.wave1_in_flight.load(Ordering::Acquire))
+    }
+
+    /// Waits until a takeable post arrives, execution finishes, or `should_stop` returns true.
+    fn wait_for_post(&self, should_stop: &(dyn Fn() -> bool + Sync)) {
+        let guard = self
+            .wake_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.has_takeable_post() || self.overlay.done.load(Ordering::Acquire) || should_stop() {
+            return;
+        }
+        let _ = self
+            .wake
+            .wait_timeout(guard, READ_AHEAD_WAIT_RECHECK)
+            .unwrap_or_else(PoisonError::into_inner);
     }
 
     fn executed_past(&self, position: usize) -> bool {
         self.executed.load(Ordering::Acquire) > position
     }
 
-    fn has_posted(&self) -> bool {
-        self.posted.load(Ordering::Acquire) != NO_POSITION
+    /// Whether Core 0 has already completed `position` or is actively executing it itself.
+    fn is_core0_active_or_past(&self, position: usize) -> bool {
+        self.executed_past(position) || self.armed.load(Ordering::Acquire) == position
     }
 
     fn arm(&self, position: usize) {
         self.armed_cold_reads.store(0, Ordering::Relaxed);
-        self.armed.store(position, Ordering::Relaxed);
+        self.armed.store(position, Ordering::Release);
     }
 
     fn disarm(&self, position: usize) {
-        self.armed.store(NO_POSITION, Ordering::Relaxed);
+        self.armed.store(NO_POSITION, Ordering::Release);
         self.executed
             .store(position.saturating_add(1), Ordering::Release);
         if self
@@ -2136,39 +2357,105 @@ impl ReadAhead {
             return;
         }
         self.stats.posted.fetch_add(1, Ordering::Relaxed);
+        self.posted_at_nanos
+            .store(self.nanos_since_created(), Ordering::Relaxed);
         self.posted.store(position, Ordering::Release);
-        let _guard = self
-            .overlay
-            .notify_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.overlay.notify_cvar.notify_all();
+        self.wake_all();
     }
 
-    fn take_posted(&self) -> Option<usize> {
-        if self.posted.load(Ordering::Acquire) == NO_POSITION {
+    /// Posts a warm-store heavy Wave-1 transaction to the secondary read-ahead slot without
+    /// clobbering Core 0's `posted` slot or drawing on Core 0's budgets.
+    fn post_wave1(&self, position: usize) {
+        if self.overlay.done.load(Ordering::Acquire)
+            || self.is_core0_active_or_past(position)
+            || self.posted_wave1.load(Ordering::Acquire) != NO_POSITION
+        {
+            return;
+        }
+        // `AtomicUsize::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
+        #[allow(deprecated)]
+        let admitted = self
+            .wave1_triggers_left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if !admitted {
+            return;
+        }
+        if self
+            .posted_wave1
+            .compare_exchange(NO_POSITION, position, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            self.wave1_triggers_left.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.stats.wave1_posted.fetch_add(1, Ordering::Relaxed);
+        self.wake_all();
+    }
+
+    /// Takes the next posted transaction, strictly prioritizing Core 0's `posted` slot over
+    /// Wave 1's secondary slot. Returns `(position, Option<Wave1ReadAheadGuard>)`.
+    fn take_posted(&self) -> Option<(usize, Option<Wave1ReadAheadGuard<'_>>)> {
+        if self.posted.load(Ordering::Acquire) != NO_POSITION {
+            let position = self.posted.swap(NO_POSITION, Ordering::AcqRel);
+            if position != NO_POSITION {
+                self.cold_reads_at_start.store(
+                    self.armed_cold_reads.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                self.started_position.store(position, Ordering::Release);
+                let waited = self
+                    .nanos_since_created()
+                    .saturating_sub(self.posted_at_nanos.load(Ordering::Relaxed));
+                self.stats
+                    .pickup_nanos_max
+                    .fetch_max(waited, Ordering::Relaxed);
+                self.stats.started.fetch_add(1, Ordering::Relaxed);
+                return Some((position, None));
+            }
+        }
+        if self.posted_wave1.load(Ordering::Acquire) == NO_POSITION {
             return None;
         }
-        let position = self.posted.swap(NO_POSITION, Ordering::AcqRel);
+        if self
+            .wave1_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        let guard = Wave1ReadAheadGuard(self);
+        let position = self.posted_wave1.swap(NO_POSITION, Ordering::AcqRel);
         if position == NO_POSITION {
+            drop(guard);
             return None;
         }
-        self.cold_reads_at_start.store(
-            self.armed_cold_reads.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.started_position.store(position, Ordering::Release);
-        Some(position)
+        // Recheck against active Core-0 execution so a Wave-1 post for a tx Core 0 is already
+        // executing or has finished does not duplicate Core-0 read-ahead work.
+        if self.is_core0_active_or_past(position) {
+            self.wave1_triggers_left.fetch_add(1, Ordering::Relaxed);
+            drop(guard);
+            return None;
+        }
+        self.stats.wave1_started.fetch_add(1, Ordering::Relaxed);
+        Some((position, Some(guard)))
     }
 
-    fn claim_slots(&self, wanted: usize) -> usize {
+    /// Claims up to `wanted` slots from either Core-0's or Wave-1's independent slot budget.
+    fn claim_slots(&self, is_wave1: bool, wanted: usize) -> usize {
+        let bucket = if is_wave1 {
+            &self.wave1_slots_left
+        } else {
+            &self.slots_left
+        };
         // `AtomicUsize::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
         #[allow(deprecated)]
         let (Ok(left) | Err(left)) =
-            self.slots_left
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                    Some(left.saturating_sub(wanted))
-                });
+            bucket.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Some(left.saturating_sub(wanted))
+            });
         left.min(wanted)
     }
 
@@ -2176,15 +2463,17 @@ impl ReadAhead {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let stats = &self.stats;
         format!(
-            "tier3_posted={} tier3_inflight_started={} tier3_started_wave1={} \
-             tier3_started_wave2={} tier3_withdrawn={} tier3_refused_triggers={} \
-             tier3_refused_slots={} tier3_refused_gas={} tier3_rounds={} \
-             tier3_discovered_slots={} tier3_discovered_accounts={} tier3_io_ms={:.2} \
-             tier3_late_cold_reads={} execution_cold_reads={} execution_store_reads={}",
+            "tier3_posted={} tier3_wave1_posted={} tier3_inflight_started={} \
+             tier3_wave1_started={} tier3_pickup_us={:.1} tier3_withdrawn={} \
+             tier3_refused_triggers={} tier3_refused_slots={} tier3_refused_gas={} \
+             tier3_rounds={} tier3_discovered_slots={} tier3_discovered_accounts={} \
+             tier3_io_ms={:.2} tier3_late_cold_reads={} execution_cold_reads={} \
+             execution_store_reads={} tier3_gas_used={}",
             load(&stats.posted),
-            load(&stats.started_wave1) + load(&stats.started_wave2),
-            load(&stats.started_wave1),
-            load(&stats.started_wave2),
+            load(&stats.wave1_posted),
+            load(&stats.started),
+            load(&stats.wave1_started),
+            load(&stats.pickup_nanos_max) as f64 / 1000.0,
             load(&stats.withdrawn),
             load(&stats.refused_triggers),
             load(&stats.refused_slots),
@@ -2196,20 +2485,32 @@ impl ReadAhead {
             load(&stats.late_cold_reads),
             load(&stats.execution_cold_reads),
             load(&stats.execution_store_reads),
+            load(&stats.gas_used),
         )
     }
 }
 
 #[cfg(feature = "rayon")]
+enum ReadAheadWatcher {
+    Execution(Arc<ReadAhead>),
+    Wave1 {
+        read_ahead: Arc<ReadAhead>,
+        position: usize,
+        slow_reads: std::cell::Cell<u32>,
+        posted: std::cell::Cell<bool>,
+    },
+}
+
+#[cfg(feature = "rayon")]
 thread_local! {
-    /// The read-ahead of the block this thread executes, while it executes one.
-    static EXECUTION_READ_AHEAD: std::cell::RefCell<Option<Arc<ReadAhead>>> =
+    /// Active read-ahead watch on this thread (Core 0 execution or a Wave-1 heavy-lane worker).
+    static EXECUTION_READ_AHEAD: std::cell::RefCell<Option<ReadAheadWatcher>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Runs `read`, a read that missed the block's cache and went to the store beneath it, and
-/// counts it for reading ahead of execution when it waited on the disk on a thread executing a
-/// block with warmed results. On every other thread it costs one thread-local check.
+/// counts it for reading ahead when it waited on the disk on a watched thread (Core 0 execution
+/// or a warm-store Wave-1 heavy-lane worker). On every other thread it costs one TLS check.
 #[cfg(feature = "rayon")]
 pub(crate) fn timed_store_read<T>(read: impl FnOnce() -> T) -> T {
     if !EXECUTION_READ_AHEAD.with_borrow(Option::is_some) {
@@ -2218,15 +2519,29 @@ pub(crate) fn timed_store_read<T>(read: impl FnOnce() -> T) -> T {
     let start = std::time::Instant::now();
     let value = read();
     let cold = start.elapsed().as_nanos() > READ_AHEAD_SLOW_READ_NANOS;
-    EXECUTION_READ_AHEAD.with_borrow(|read_ahead| {
-        if let Some(read_ahead) = read_ahead {
+    EXECUTION_READ_AHEAD.with_borrow(|watcher| match watcher {
+        Some(ReadAheadWatcher::Execution(read_ahead)) => {
             read_ahead.count_store_read(cold);
         }
+        Some(ReadAheadWatcher::Wave1 {
+            read_ahead,
+            position,
+            slow_reads,
+            posted,
+        }) if cold && !posted.get() => {
+            let n = slow_reads.get().saturating_add(1);
+            slow_reads.set(n);
+            if n == READ_AHEAD_AFTER_COLD_READS {
+                posted.set(true);
+                read_ahead.post_wave1(*position);
+            }
+        }
+        Some(ReadAheadWatcher::Wave1 { .. }) | None => {}
     });
     value
 }
 
-/// Counts this thread's slow store reads for a block's read-ahead while it executes the block.
+/// Counts this thread's slow store reads for a block's read-ahead while active.
 #[cfg(feature = "rayon")]
 struct ReadAheadWatch;
 
@@ -2234,7 +2549,21 @@ struct ReadAheadWatch;
 impl ReadAheadWatch {
     fn start(results: &WarmedTxs) -> Self {
         let read_ahead = results.read_ahead.clone();
-        EXECUTION_READ_AHEAD.with_borrow_mut(|watched| *watched = Some(read_ahead));
+        EXECUTION_READ_AHEAD
+            .with_borrow_mut(|watched| *watched = Some(ReadAheadWatcher::Execution(read_ahead)));
+        Self
+    }
+
+    fn start_wave1(results: &WarmedTxs, position: usize) -> Self {
+        let read_ahead = results.read_ahead.clone();
+        EXECUTION_READ_AHEAD.with_borrow_mut(|watched| {
+            *watched = Some(ReadAheadWatcher::Wave1 {
+                read_ahead,
+                position,
+                slow_reads: std::cell::Cell::new(0),
+                posted: std::cell::Cell::new(false),
+            });
+        });
         Self
     }
 }
@@ -2486,6 +2815,8 @@ struct WarmedSlotEntry {
     checked_cid: AtomicUsize,
     #[cfg(feature = "rayon")]
     ready_for_wave2: AtomicBool,
+    #[cfg(feature = "rayon")]
+    in_flight: AtomicBool,
 }
 
 /// Panic-safe generation-guarded lease that marks a transaction slot `in_flight` while a warmer
@@ -2510,6 +2841,7 @@ impl<'a> InFlightGuard<'a> {
                 return;
             }
             slot.in_flight = false;
+            entry.in_flight.store(false, Ordering::Release);
             if let Some(warmed) = warmed {
                 slot.tx = Some(warmed);
                 slot.needs_overlay_warm = false;
@@ -2531,6 +2863,7 @@ impl Drop for InFlightGuard<'_> {
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.generation == self.generation {
                 slot.in_flight = false;
+                entry.in_flight.store(false, Ordering::Release);
                 let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
                     && slot.rewarm_count < MAX_CONFLICT_REWARMS;
                 entry.ready_for_wave2.store(ready, Ordering::Release);
@@ -2659,6 +2992,13 @@ impl WarmedTxs {
     }
 
     #[cfg(feature = "rayon")]
+    fn is_in_flight(&self, position: usize) -> bool {
+        self.slots
+            .get(position)
+            .is_some_and(|entry| entry.in_flight.load(Ordering::Acquire))
+    }
+
+    #[cfg(feature = "rayon")]
     fn try_begin_in_flight(&self, position: usize) -> Option<InFlightGuard<'_>> {
         let entry = self.slots.get(position)?;
         let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2667,6 +3007,7 @@ impl WarmedTxs {
         }
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
+        entry.in_flight.store(true, Ordering::Release);
         entry.ready_for_wave2.store(false, Ordering::Release);
         Some(InFlightGuard {
             results: self,
@@ -2730,6 +3071,7 @@ impl WarmedTxs {
             entry.checked_cid.store(cid, Ordering::Release);
             slot.generation = slot.generation.wrapping_add(1);
             slot.in_flight = true;
+            entry.in_flight.store(true, Ordering::Release);
             slot.rewarm_count = slot.rewarm_count.saturating_add(1);
             entry.ready_for_wave2.store(false, Ordering::Release);
             return Some(InFlightGuard {
@@ -2751,6 +3093,7 @@ impl WarmedTxs {
         slot.tx = None;
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
+        entry.in_flight.store(true, Ordering::Release);
         slot.rewarm_count = slot.rewarm_count.saturating_add(1);
         entry.ready_for_wave2.store(false, Ordering::Release);
         Some(InFlightGuard {
@@ -2787,10 +3130,13 @@ impl WarmedTxs {
         taken
     }
 
-    /// Marks block execution finished and wakes any waiting Wave-2 re-warming workers.
+    /// Marks block execution finished and wakes any waiting Wave-2 and Tier-3 read-ahead workers.
     pub fn finish(&self) {
         #[cfg(feature = "rayon")]
-        self.overlay.finish();
+        {
+            self.overlay.finish();
+            self.read_ahead.wake_all();
+        }
     }
 
     /// Takes the warmed transaction at `position`, waiting up to [`IN_FLIGHT_WAIT_BUDGET`] if a
@@ -3037,26 +3383,35 @@ fn wave2_rewarm_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-/// Dedicated 1-thread pool for streaming receipt trie & logs-bloom hashing during block execution.
-/// Keeping it at 1 thread ensures `Node::memoize_hashes` uses single-threaded 8-way AVX2 SIMD
-/// Keccak without spawning onto or contending with the global Rayon / merkleizer pools.
+/// Single plain OS thread for streaming receipt trie & logs-bloom hashing during block execution.
+/// Using a plain thread parked on `mpsc::recv` instead of a 1-thread Rayon pool eliminates
+/// Rayon's idle spin-wait loop while keeping single-threaded 8-way AVX2 SIMD Keccak isolated
+/// from the global Rayon / merkleizer pools.
 #[cfg(feature = "rayon")]
-fn receipts_hasher_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        match rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .thread_name(|_| "receipts-hasher".to_string())
-            .build()
-        {
-            Ok(pool) => Some(pool),
-            Err(err) => {
-                ::tracing::warn!("Failed to create streaming receipts hasher pool: {err}");
-                None
+type ReceiptsHasherJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[cfg(feature = "rayon")]
+fn receipts_hasher_queue() -> Option<&'static std::sync::mpsc::SyncSender<ReceiptsHasherJob>> {
+    static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<ReceiptsHasherJob>>> =
+        std::sync::OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<ReceiptsHasherJob>(1);
+            match std::thread::Builder::new()
+                .name("receipts-hasher".to_string())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                }) {
+                Ok(_) => Some(tx),
+                Err(err) => {
+                    ::tracing::warn!("Failed to spawn streaming receipts hasher thread: {err}");
+                    None
+                }
             }
-        }
-    })
-    .as_ref()
+        })
+        .as_ref()
 }
 
 #[cfg(feature = "rayon")]
@@ -3092,7 +3447,7 @@ impl StreamingReceiptsHasher {
     /// another block is concurrently streaming so independent imports fall back to batch hashing
     /// instead of blocking behind one another.
     fn try_start(capacity: usize) -> Option<Self> {
-        let pool = receipts_hasher_pool()?;
+        let queue = receipts_hasher_queue()?;
         if RECEIPTS_HASHER_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -3104,7 +3459,7 @@ impl StreamingReceiptsHasher {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<(Vec<Receipt>, H256, Bloom)>();
         let aborted = Arc::new(AtomicBool::new(false));
         let worker_aborted = aborted.clone();
-        pool.spawn(move || {
+        let job: ReceiptsHasherJob = Box::new(move || {
             let _lease = lease;
             let mut receipts = Vec::with_capacity(capacity);
             let mut builder = ReceiptsTrieBuilder::new();
@@ -3123,6 +3478,9 @@ impl StreamingReceiptsHasher {
             let (root, bloom) = builder.finish(&NativeCrypto);
             let _ = done_tx.send((receipts, root, bloom));
         });
+        if queue.try_send(job).is_err() {
+            return None;
+        }
         Some(Self {
             tx: Some(batch_tx),
             rx: done_rx,
@@ -3238,12 +3596,6 @@ impl DiscoveryGas {
     }
 }
 
-/// Threads reading state for warming. They wait on the disk rather than compute, so there
-/// are far more of them than cores: a drive answers many reads at once, and each thread has
-/// one in flight.
-#[cfg(feature = "rayon")]
-const WARM_IO_THREADS: usize = 64;
-
 #[cfg(feature = "rayon")]
 type WarmIoJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -3252,7 +3604,7 @@ type WarmIoJob = Box<dyn FnOnce() + Send + 'static>;
 const BACKGROUND_IO_QUEUE_CAP: usize = 64;
 
 /// Plain threads sleeping on a bounded queue, rather than a rayon pool: idle rayon workers spin
-/// looking for work, and with this many of them the spinning would take cores from execution.
+/// looking for work and would take cores from execution.
 #[cfg(feature = "rayon")]
 fn spawn_io_threads(
     name: &str,
@@ -3281,25 +3633,10 @@ fn spawn_io_threads(
     Some(sender)
 }
 
-/// Queue for the reads warming waits on (discovery fetches).
+/// Threads for best-effort background warming (trie paths, deferred carry). Kept modest since
+/// trie-path batches dispatch directly onto `TRIE_WARM_POOL` with RocksDB `io_uring`.
 #[cfg(feature = "rayon")]
-fn warm_io_queue() -> Option<&'static std::sync::mpsc::SyncSender<WarmIoJob>> {
-    static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<WarmIoJob>>> =
-        std::sync::OnceLock::new();
-    QUEUE
-        .get_or_init(|| {
-            let threads = ethrex_common::utils::effective_fast_cpus()
-                .saturating_mul(4)
-                .clamp(16, WARM_IO_THREADS);
-            spawn_io_threads("warm-io", threads, BACKGROUND_IO_QUEUE_CAP)
-        })
-        .as_ref()
-}
-
-/// Threads for warming nobody waits on, such as trie paths. Kept apart from
-/// [`warm_io_queue`] so its large batches never sit ahead of a discovery fetch.
-#[cfg(feature = "rayon")]
-const BACKGROUND_IO_THREADS: usize = 16;
+const BACKGROUND_IO_THREADS: usize = 8;
 
 #[cfg(feature = "rayon")]
 fn background_io_queue() -> Option<&'static std::sync::mpsc::SyncSender<WarmIoJob>> {
@@ -3308,7 +3645,7 @@ fn background_io_queue() -> Option<&'static std::sync::mpsc::SyncSender<WarmIoJo
     QUEUE
         .get_or_init(|| {
             let threads =
-                ethrex_common::utils::effective_fast_cpus().clamp(4, BACKGROUND_IO_THREADS);
+                (ethrex_common::utils::effective_fast_cpus() / 2).clamp(2, BACKGROUND_IO_THREADS);
             spawn_io_threads("warm-bg", threads, BACKGROUND_IO_QUEUE_CAP)
         })
         .as_ref()
@@ -3321,7 +3658,7 @@ fn background_io_queue() -> Option<&'static std::sync::mpsc::SyncSender<WarmIoJo
 #[cfg(feature = "rayon")]
 pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) -> bool {
     let job: WarmIoJob = Box::new(task);
-    if let Some(queue) = background_io_queue().or_else(warm_io_queue) {
+    if let Some(queue) = background_io_queue() {
         queue.try_send(job).is_ok()
     } else {
         false
@@ -3499,10 +3836,20 @@ fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
     };
 
     if has_acct_or_code && has_slots {
-        rayon::join(
-            || fetch_accounts_and_codes(store, accounts, codes, code_lengths),
-            || fetch_slots(store, slots),
-        );
+        if rayon::current_num_threads() <= READ_AHEAD_THREADS {
+            // Inside the 2-thread `read_ahead_pool`, the sibling thread is parked in
+            // `wait_for_post` and cannot steal `rayon::join` work; use a scoped OS thread
+            // so accounts+codes and storage slots still fetch concurrently.
+            std::thread::scope(|s| {
+                s.spawn(|| fetch_accounts_and_codes(store, accounts, codes, code_lengths));
+                fetch_slots(store, slots);
+            });
+        } else {
+            rayon::join(
+                || fetch_accounts_and_codes(store, accounts, codes, code_lengths),
+                || fetch_slots(store, slots),
+            );
+        }
     } else if has_acct_or_code {
         fetch_accounts_and_codes(store, accounts, codes, code_lengths);
     } else {
@@ -4351,7 +4698,13 @@ impl LEVM {
             };
 
             if let Some(warmed) = warmed {
-                warmed.executed.store(tx_idx + 1, Ordering::Release);
+                let next_executed = tx_idx + 1;
+                warmed.executed.store(next_executed, Ordering::Release);
+                #[cfg(feature = "rayon")]
+                warmed
+                    .read_ahead
+                    .executed
+                    .store(next_executed, Ordering::Release);
             }
 
             tx_gas_breakdowns.push(TxGasBreakdown::from_report(
@@ -6841,7 +7194,9 @@ impl LEVM {
         );
         if let Some(results) = results {
             let read_ahead = &results.read_ahead;
-            if read_ahead.stats.posted.load(Ordering::Relaxed) > 0 {
+            if read_ahead.stats.posted.load(Ordering::Relaxed) > 0
+                || read_ahead.stats.wave1_posted.load(Ordering::Relaxed) > 0
+            {
                 ::tracing::info!(
                     block = block.header.number,
                     "Reading ahead of execution: {}",
@@ -7021,6 +7376,20 @@ impl LEVM {
                         // sender, which would leave its balance wrong.
                         let in_flight = if publish {
                             results.and_then(|results| results.try_begin_in_flight(position))
+                        } else {
+                            None
+                        };
+                        // On a warm store (`passes == 0`), arm a Wave-1 read-ahead watch on heavy
+                        // single-tx units so cold monster txs (e.g. bulk ENS/airdrop) trigger
+                        // parallel batched discovery at t ~ 1.5ms instead of stalling Core 0 later.
+                        let _wave1_ra_watch = if passes == 0
+                            && publish
+                            && unit.txs.len() == 1
+                            && !unit.split
+                            && tx.gas_limit() >= HEAVY_UNIT_GAS
+                            && in_flight.is_some()
+                        {
+                            results.map(|r| ReadAheadWatch::start_wave1(r, position))
                         } else {
                             None
                         };
@@ -7221,15 +7590,12 @@ impl LEVM {
             .map(|_| std::sync::atomic::AtomicBool::new(false))
             .collect();
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
-        // Run Wave-2 conflict re-warming + Tier-3 read-ahead concurrently on its dedicated pool
-        // on all multi-core hosts (even for 1-tx blocks, where the Wave-2 worker parks on a
-        // condvar at 0% CPU until a Tier-3 read-ahead request arrives). Reserve fast-CPU headroom
-        // for active Wave-2 conflict re-warming on larger blocks so Wave 1 never oversubscribes
-        // hybrid/low-core hosts (e.g. 14-core Intel i7 NUC).
-        let concurrent_wave2 = results.is_some() && fast_cpus >= 2;
-        let wave2_reserve = if concurrent_wave2 && txs_with_sender.len() > 4 {
+        // Run Wave-2 conflict re-warming concurrently on its dedicated pool on >= 8-fast-CPU hosts
+        // when `n_txs > 4` (Tier-3 read-ahead runs on its own dedicated 2-thread pool for all block
+        // sizes, so Wave-2 never needs to park idle workers on small blocks).
+        let concurrent_wave2 = results.is_some() && txs_with_sender.len() > 4 && fast_cpus >= 8;
+        let wave2_reserve = if concurrent_wave2 {
             match fast_cpus {
-                0..=7 => 0,
                 8..=12 => 2,
                 13..=16 => 3,
                 _ => 4,
@@ -7251,10 +7617,11 @@ impl LEVM {
         let wave1_finished = AtomicUsize::new(0);
         let wave1_signal_at = (num_workers / 2).max(1);
         let n_txs = txs_with_sender.len();
-        // Tier-3 in-flight execution read-ahead: when Core 0 stalls on repeated cold disk reads
-        // inside a transaction it runs itself, a free warmer worker reruns that transaction over
-        // the committed overlay to discover and batch-fetch its remaining cold keys.
+        // Tier-3 in-flight execution read-ahead: when Core 0 (or a warm-store heavy Wave-1 worker)
+        // hits repeated cold disk reads, a dedicated read-ahead thread reruns the transaction over
+        // the committed overlay to discover and batch-fetch its remaining cold keys in parallel.
         let read_ahead = |position: usize,
+                          is_wave1: bool,
                           stack_pool: &mut Vec<Stack>,
                           memory_pool: &mut Vec<Memory>,
                           initcode_pool: &mut Vec<InitcodeBuffer>,
@@ -7268,20 +7635,28 @@ impl LEVM {
             let read_ahead = &results.read_ahead;
             let stats = &read_ahead.stats;
             let gas_limit = tx.gas_limit();
+            let max_rounds = if is_wave1 {
+                MAX_WAVE1_READ_AHEAD_ROUNDS
+            } else {
+                MAX_READ_AHEAD_ROUNDS
+            };
             let ra_stopped = || {
                 stopped()
                     || read_ahead.executed_past(position)
                     || results.overlay.done.load(Ordering::Acquire)
+                    || (is_wave1
+                        && (!results.is_in_flight(position)
+                            || read_ahead.is_core0_active_or_past(position)))
             };
             let fetch_store = WarmingStore::until_executed(store.clone(), results, position);
-            for _ in 0..MAX_READ_AHEAD_ROUNDS {
+            for _ in 0..max_rounds {
                 if ra_stopped() {
                     return;
                 }
-                if !discovery_gas.take(gas_limit) {
+                let Some(gas_guard) = read_ahead.take_gas(is_wave1, gas_limit) else {
                     stats.refused_gas.fetch_add(1, Ordering::Relaxed);
                     return;
-                }
+                };
                 let committed = results.overlay.commit_id.load(Ordering::Acquire);
                 let view = Arc::new(DiscoveryDb::new(Arc::new(OverlayDb::new(
                     store.clone(),
@@ -7313,10 +7688,10 @@ impl LEVM {
                     Some(&ra_stopped),
                 );
                 let used = match report {
-                    Ok(Ok(r)) => r.gas_used.min(gas_limit),
+                    Ok(Ok(r)) => r.gas_used,
                     _ => gas_limit,
                 };
-                discovery_gas.give_back(gas_limit - used);
+                gas_guard.settle(used);
                 if ra_stopped() {
                     return;
                 }
@@ -7326,7 +7701,7 @@ impl LEVM {
                     return;
                 }
                 let wanted = misses.slots.len();
-                let granted = read_ahead.claim_slots(wanted);
+                let granted = read_ahead.claim_slots(is_wave1, wanted);
                 if granted < wanted {
                     stats.refused_slots.fetch_add(1, Ordering::Relaxed);
                     misses.slots = misses.slots.into_iter().take(granted).collect();
@@ -7351,26 +7726,6 @@ impl LEVM {
             let mut initcode_pool = Vec::new();
             let mut substate_pool: Option<Substate> = None;
             let mut take = |i: usize| {
-                // A transaction execution is waiting on the disk for comes before any unit.
-                if let Some(results) = results
-                    && let Some(position) = results.read_ahead.take_posted()
-                {
-                    results
-                        .read_ahead
-                        .stats
-                        .started_wave1
-                        .fetch_add(1, Ordering::Relaxed);
-                    let reading = std::panic::AssertUnwindSafe(|| {
-                        read_ahead(
-                            position,
-                            &mut stack_pool,
-                            &mut memory_pool,
-                            &mut initcode_pool,
-                            &mut substate_pool,
-                        )
-                    });
-                    let _ = std::panic::catch_unwind(reading);
-                }
                 if claimed[i].swap(true, Ordering::Relaxed) {
                     return;
                 }
@@ -7459,7 +7814,6 @@ impl LEVM {
                 return;
             };
             let wave2_workers = pool.current_num_threads();
-            let has_posted = || results.read_ahead.has_posted();
             pool.scope(|scope| {
                 for lane in 0..wave2_workers {
                     let store = store.clone();
@@ -7472,35 +7826,13 @@ impl LEVM {
                             if stopped() {
                                 return;
                             }
-                            if let Some(position) = results.read_ahead.take_posted() {
-                                results
-                                    .read_ahead
-                                    .stats
-                                    .started_wave2
-                                    .fetch_add(1, Ordering::Relaxed);
-                                let reading = std::panic::AssertUnwindSafe(|| {
-                                    read_ahead(
-                                        position,
-                                        &mut stack_pool,
-                                        &mut memory_pool,
-                                        &mut initcode_pool,
-                                        &mut substate_pool,
-                                    )
-                                });
-                                let _ = std::panic::catch_unwind(reading);
-                                continue;
-                            }
                             let exec_pos = results.executed.load(Ordering::Acquire);
-                            let cid = results.overlay.commit_id.load(Ordering::Acquire);
                             if exec_pos + 1 >= n_txs {
-                                // No future transactions remain to conflict-rewarm, but keep
-                                // a worker parked until execution finishes so the final
-                                // transaction can still be served by Tier-3 read-ahead.
-                                results.overlay.wait_for_update(cid, &stopped, &has_posted);
-                                continue;
+                                return;
                             }
+                            let cid = results.overlay.commit_id.load(Ordering::Acquire);
                             if cid == 0 {
-                                results.overlay.wait_for_update(0, &stopped, &has_posted);
+                                results.overlay.wait_for_update(0, &stopped);
                                 continue;
                             }
                             let mut did_work = false;
@@ -7514,9 +7846,6 @@ impl LEVM {
                             while pos < end_pos {
                                 if stopped() {
                                     return;
-                                }
-                                if results.read_ahead.has_posted() {
-                                    break;
                                 }
                                 if results.executed.load(Ordering::Acquire) + 1 >= pos {
                                     pos += stride;
@@ -7583,34 +7912,87 @@ impl LEVM {
                                 pos += stride;
                             }
                             if !did_work {
-                                results.overlay.wait_for_update(cid, &stopped, &has_posted);
+                                results.overlay.wait_for_update(cid, &stopped);
                             }
                         }
                     });
                 }
             });
         };
-        // Run Wave-2 conflict re-warming + Tier-3 read-ahead concurrently with Wave 1 on its
-        // dedicated pool (including for small 1-4 tx blocks so Tier-3 read-ahead is always
-        // available for cold monster transactions).
-        if let Some(results) = results
-            && !stopped()
-        {
-            if concurrent_wave2 {
-                std::thread::scope(|scope| {
-                    let _ = std::thread::Builder::new()
-                        .name("warm-wave2-coord".to_string())
-                        .spawn_scoped(scope, || run_wave2(results));
+        let run_waves = || {
+            if let Some(results) = results
+                && n_txs > 4
+                && !stopped()
+            {
+                if concurrent_wave2 {
+                    std::thread::scope(|scope| {
+                        let _ = std::thread::Builder::new()
+                            .name("warm-wave2-coord".to_string())
+                            .spawn_scoped(scope, || run_wave2(results));
+                        run_wave1();
+                    });
+                } else {
                     run_wave1();
-                });
+                    if !stopped() {
+                        run_wave2(results);
+                    }
+                }
             } else {
                 run_wave1();
-                if !stopped() {
-                    run_wave2(results);
-                }
             }
-        } else {
-            run_wave1();
+        };
+        // Dedicated 2-thread read-ahead server: wakes immediately (`< 5 µs`) on Core-0 or Wave-1
+        // posts regardless of what Wave-1/Wave-2 are doing, and exits promptly once execution
+        // finishes. Guarded by `ReadAheadPoolLease` so concurrent block imports never stall.
+        let serve_read_aheads = |results: &WarmedTxs| {
+            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+            let mut memory_pool = Vec::with_capacity(1);
+            let mut initcode_pool = Vec::new();
+            let mut substate_pool: Option<Substate> = None;
+            let read_ahead_state = &results.read_ahead;
+            loop {
+                if stopped() {
+                    return;
+                }
+                let Some((position, wave1_guard)) = read_ahead_state.take_posted() else {
+                    read_ahead_state.wait_for_post(&stopped);
+                    continue;
+                };
+                let is_wave1 = wave1_guard.is_some();
+                if is_wave1 && !results.is_in_flight(position) {
+                    // Warmer finished this tx before pickup: refund Wave-1's trigger token.
+                    read_ahead_state
+                        .wave1_triggers_left
+                        .fetch_add(1, Ordering::Relaxed);
+                    drop(wave1_guard);
+                    continue;
+                }
+                let reading = std::panic::AssertUnwindSafe(|| {
+                    read_ahead(
+                        position,
+                        is_wave1,
+                        &mut stack_pool,
+                        &mut memory_pool,
+                        &mut initcode_pool,
+                        &mut substate_pool,
+                    )
+                });
+                let _ = std::panic::catch_unwind(reading);
+                drop(wave1_guard);
+                read_ahead_state.stats.ended.fetch_add(1, Ordering::Release);
+            }
+        };
+        match results.zip(try_acquire_read_ahead_pool()) {
+            Some((results, (pool, _lease))) if !stopped() => {
+                results.read_ahead.set_gas(header.gas_limit);
+                pool.in_place_scope(|scope| {
+                    for _ in 0..pool.current_num_threads() {
+                        scope.spawn(|_| serve_read_aheads(results));
+                    }
+                    run_waves();
+                });
+            }
+            _ => run_waves(),
         }
         Ok(())
     }
@@ -11437,5 +11819,60 @@ mod reuse_tests {
                 )
                 .is_none()
         );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn read_ahead_prioritizes_core0_and_enforces_wave1_reserves() {
+        let slots = WarmedTxs::new(32);
+        let ra = &slots.read_ahead;
+        ra.set_gas(30_000_000);
+
+        // Wave-1 posts tx 10 while Core-0 arms & posts tx 0 (16 cold reads).
+        ra.post_wave1(10);
+        ra.arm(0);
+        for _ in 0..READ_AHEAD_AFTER_COLD_READS {
+            ra.count_store_read(true);
+        }
+
+        // Core-0 post MUST be drained strictly before Wave-1 post.
+        let (pos0, w1_guard0) = ra.take_posted().expect("core0 post");
+        assert_eq!(pos0, 0);
+        assert!(w1_guard0.is_none());
+
+        // Next take drains Wave-1 post and holds wave1_in_flight=true so a 2nd Wave-1 post
+        // cannot occupy the 2nd read-ahead thread.
+        let (pos1, w1_guard1) = ra.take_posted().expect("wave1 post");
+        assert_eq!(pos1, 10);
+        assert!(w1_guard1.is_some());
+
+        ra.post_wave1(12);
+        assert!(!ra.has_takeable_post());
+        assert!(ra.take_posted().is_none());
+
+        // Dropping the Wave-1 guard makes the next Wave-1 post takeable.
+        drop(w1_guard1);
+        assert!(ra.has_takeable_post());
+        let (pos2, w1_guard2) = ra.take_posted().expect("second wave1 post");
+        assert_eq!(pos2, 12);
+        drop(w1_guard2);
+
+        // Wave-1 gas & slot budgets are completely independent from Core 0's so a Wave-1
+        // reservation can never cause a Core-0 read-ahead to be rejected.
+        assert!(ra.take_gas(true, 20_000_000).is_none()); // Wave-1 has 15M
+        let g_w1 = ra.take_gas(true, 10_000_000).expect("within wave1 budget");
+        let g_c0 = ra
+            .take_gas(false, 25_000_000)
+            .expect("core0 unaffected by wave1");
+        drop(g_w1); // simulates panic/unwind: full 10M counted as used
+        g_c0.settle(5_000_000);
+        assert_eq!(ra.stats.gas_used.load(Ordering::Relaxed), 15_000_000);
+        assert_eq!(ra.wave1_gas_left.load(Ordering::Acquire), 5_000_000);
+        assert_eq!(ra.gas_left.load(Ordering::Acquire), 25_000_000);
+
+        let granted_w1 = ra.claim_slots(true, MAX_READ_AHEAD_SLOTS);
+        assert_eq!(granted_w1, MAX_READ_AHEAD_SLOTS / 2);
+        let granted_c0 = ra.claim_slots(false, MAX_READ_AHEAD_SLOTS);
+        assert_eq!(granted_c0, MAX_READ_AHEAD_SLOTS);
     }
 }

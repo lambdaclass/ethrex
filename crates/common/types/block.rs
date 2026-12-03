@@ -498,13 +498,13 @@ impl ReceiptsTrieBuilder {
         );
         self.unhashed_count += 1;
         if self.unhashed_count >= 32 {
-            let _ = self.trie.hash_no_commit(crypto);
+            let _ = self.trie.hash_no_commit_sequential(crypto);
             self.unhashed_count = 0;
         }
     }
 
     pub fn finish(self, crypto: &dyn Crypto) -> (H256, Bloom) {
-        (self.trie.hash_no_commit(crypto), self.logs_bloom)
+        (self.trie.hash_no_commit_sequential(crypto), self.logs_bloom)
     }
 }
 

@@ -632,6 +632,37 @@ impl NodeRef {
         }
     }
 
+    /// Memoizes all unhashed nodes in this subtrie strictly on the calling thread (never
+    /// dispatching onto the global Rayon pool), using depth-bucketed SIMD batch hashing
+    /// when `crypto.supports_keccak256_batch()` is true.
+    pub fn memoize_hashes_sequential(&self, buf: &mut Vec<u8>, crypto: &(impl Crypto + ?Sized)) {
+        let NodeRef::Node(root_node, root_hash) = self else {
+            return;
+        };
+        if root_hash.get().is_some() {
+            return;
+        }
+        if matches!(root_node.as_ref(), Node::Leaf(_)) || !crypto.supports_keccak256_batch() {
+            match root_node.as_ref() {
+                Node::Branch(b) => {
+                    for child in &b.choices {
+                        child.memoize_hashes_sequential(buf, crypto);
+                    }
+                    let _ = root_hash.set(b.compute_hash_no_alloc(buf, crypto));
+                }
+                Node::Extension(e) => {
+                    e.child.memoize_hashes_sequential(buf, crypto);
+                    let _ = root_hash.set(e.compute_hash_no_alloc(buf, crypto));
+                }
+                Node::Leaf(l) => {
+                    let _ = root_hash.set(l.compute_hash_no_alloc(buf, crypto));
+                }
+            }
+            return;
+        }
+        self.memoize_hashes(buf, crypto);
+    }
+
     pub fn memoize_hashes(&self, buf: &mut Vec<u8>, crypto: &(impl Crypto + ?Sized)) {
         let NodeRef::Node(root_node, root_hash) = self else {
             return;

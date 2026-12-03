@@ -82,7 +82,6 @@ use ethrex_common::{
     types::BlockNumber,
 };
 use fastbloom::AtomicBloomFilter;
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -240,10 +239,6 @@ impl ResolvedChain {
 /// Number of shards of a [`FlatIndex`]. Each has its own lock, so a lookup contends only
 /// with the lookups and the writer that use the same shard.
 const INDEX_SHARDS: usize = 256;
-
-/// Batches with fewer keys than this are hashed and indexed on the calling thread: for them,
-/// handing the work to the thread pool costs more than it saves.
-const PARALLEL_INDEX_MIN_KEYS: usize = 4096;
 
 /// Hasher of the [`FlatIndex`] shard maps. Their keys are already seeded hashes, so they are
 /// used as they are instead of being hashed again.
@@ -418,13 +413,10 @@ impl FlatIndex {
     }
 
     /// Hashes `keys` and groups the hashes by shard: shard `s` gets
-    /// `hashes[bounds[s]..bounds[s + 1]]`.
+    /// `hashes[bounds[s]..bounds[s + 1]]`. Runs inline on the caller (persist worker) so
+    /// trie-layer publication never depends on the global Rayon pool.
     fn hashes_by_shard(&self, keys: &[&[u8]]) -> (Vec<u64>, Vec<usize>) {
-        let hashes: Vec<u64> = if keys.len() >= PARALLEL_INDEX_MIN_KEYS {
-            keys.par_iter().map(|key| self.hash(key)).collect()
-        } else {
-            keys.iter().map(|key| self.hash(key)).collect()
-        };
+        let hashes: Vec<u64> = keys.iter().map(|key| self.hash(key)).collect();
         let mut bounds = vec![0usize; INDEX_SHARDS + 1];
         for hash in &hashes {
             bounds[Self::shard_index(*hash) + 1] += 1;
@@ -443,18 +435,21 @@ impl FlatIndex {
     }
 
     /// Runs `apply` on every shard that has hashes, holding that shard's write lock once for
-    /// all of them. Large batches spread the shards over the thread pool; no lock is held
-    /// across a call into it.
+    /// all of them. Runs inline on the caller (persist worker) so trie-layer publication never
+    /// blocks on the global Rayon pool. When `shrink_excess` is true (retirement), shards whose
+    /// capacity greatly exceeds their live entry count are compacted so post-sync memory is
+    /// reclaimed.
     fn update_shards(
         &self,
         keys: &[&[u8]],
-        apply: impl Fn(&mut HashMap<u64, Versions, BuildNoHash>, u64) + Sync,
+        shrink_excess: bool,
+        apply: impl Fn(&mut HashMap<u64, Versions, BuildNoHash>, u64),
     ) {
         let (hashes, bounds) = self.hashes_by_shard(keys);
-        let update_shard = |shard: usize| {
+        for shard in 0..INDEX_SHARDS {
             let shard_hashes = &hashes[bounds[shard]..bounds[shard + 1]];
             if shard_hashes.is_empty() {
-                return;
+                continue;
             }
             let mut map = self.shards[shard]
                 .0
@@ -463,17 +458,17 @@ impl FlatIndex {
             for hash in shard_hashes {
                 apply(&mut map, *hash);
             }
-        };
-        if keys.len() >= PARALLEL_INDEX_MIN_KEYS {
-            (0..INDEX_SHARDS).into_par_iter().for_each(update_shard);
-        } else {
-            (0..INDEX_SHARDS).for_each(update_shard);
+            if shrink_excess && map.capacity() > 64 && map.capacity() > map.len().saturating_mul(4)
+            {
+                let target = map.len().saturating_mul(2);
+                map.shrink_to(target);
+            }
         }
     }
 
     /// Indexes the keys of the layer `id`. Must run before the layer can be seen.
     fn insert_layer(&self, id: usize, keys: &[&[u8]]) {
-        self.update_shards(keys, |map, hash| {
+        self.update_shards(keys, false, |map, hash| {
             map.entry(hash)
                 .and_modify(|versions| versions.insert(id))
                 .or_insert(Versions::One(id));
@@ -502,7 +497,7 @@ impl FlatIndex {
     /// Drops the entries of `layer`, which must already be below the watermark.
     fn remove_layer(&self, layer: &TrieLayer) {
         let keys: Vec<&[u8]> = layer.nodes.keys().map(Vec::as_slice).collect();
-        self.update_shards(&keys, |map, hash| {
+        self.update_shards(&keys, true, |map, hash| {
             if let Entry::Occupied(mut versions) = map.entry(hash)
                 && versions.get_mut().remove(layer.id)
             {
@@ -745,10 +740,12 @@ impl TrieLayerCache {
             drop(shard);
             return chain.walk(key);
         }
-        // Candidates newest first. An id of another chain is skipped; a candidate that lacks
-        // the key only shares its hash, so the search goes on with the next one.
+        // Candidates newest first, starting strictly below `entry.layer.id` (which was already
+        // probed above), skipping any layers newer than the requested historical root in O(log k).
         if let Some(versions) = versions {
-            for &id in versions.as_slice().iter().rev() {
+            let slice = versions.as_slice();
+            let cut = slice.partition_point(|&id| id < entry.layer.id);
+            for &id in slice[..cut].iter().rev() {
                 if id < retired_below {
                     break;
                 }

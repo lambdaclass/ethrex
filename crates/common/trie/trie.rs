@@ -532,6 +532,20 @@ impl Trie {
         }
     }
 
+    /// Computes the trie root hash strictly on the calling thread (using single-threaded
+    /// SIMD batch hashing when supported, without spawning onto the global Rayon pool).
+    pub fn hash_no_commit_sequential(&self, crypto: &(impl Crypto + ?Sized)) -> H256 {
+        if self.root.is_valid() {
+            let mut buf = Vec::with_capacity(512);
+            self.root.memoize_hashes_sequential(&mut buf, crypto);
+            self.root
+                .compute_hash_no_alloc(&mut buf, crypto)
+                .finalize(crypto)
+        } else {
+            EMPTY_TRIE_HASH
+        }
+    }
+
     pub fn get_root_node(&self, path: Nibbles) -> Result<Arc<Node>, TrieError> {
         self.root
             .get_node_checked(self.db.as_ref(), path)?
