@@ -130,11 +130,9 @@ impl GetBlockHeaders {
 
         let mut current_block = start_block;
 
-        let block_skip = if self.reverse {
-            -((self.skip + 1) as i64)
-        } else {
-            (self.skip + 1) as i64
-        };
+        // Consecutive headers are `skip + 1` blocks apart. A step or a next number
+        // outside `u64` has no block, so the response ends there.
+        let step = self.skip.checked_add(1);
 
         let limit = if self.limit > BLOCK_HEADER_LIMIT {
             BLOCK_HEADER_LIMIT
@@ -168,9 +166,14 @@ impl GetBlockHeaders {
                 // stop after the single header rather than returning wrong ones.
                 HashOrNumber::Hash(_) => (self.reverse && self.skip == 0)
                     .then_some(HashOrNumber::Hash(block_header.parent_hash)),
-                HashOrNumber::Number(number) => (number as i64 + block_skip)
-                    .try_into()
-                    .ok()
+                HashOrNumber::Number(number) => step
+                    .and_then(|step| {
+                        if self.reverse {
+                            number.checked_sub(step)
+                        } else {
+                            number.checked_add(step)
+                        }
+                    })
                     .map(HashOrNumber::Number),
             };
 
@@ -364,5 +367,34 @@ impl RLPxMessage for BlockBodies {
         let (block_bodies, _): (Vec<BlockBody>, _) = decoder.decode_field("blockBodies")?;
 
         Ok(Self::new(id, block_bodies))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::types::Genesis;
+    use ethrex_storage::EngineType;
+
+    async fn store_with_genesis() -> Store {
+        let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        store
+            .add_initial_state(Genesis::default())
+            .await
+            .expect("load genesis");
+        store
+    }
+
+    /// A step of `skip + 1` that does not fit in a `u64` reaches no block, so only
+    /// the start header is served, in both directions.
+    #[tokio::test]
+    async fn skip_past_u64_serves_only_the_start_header() {
+        let store = store_with_genesis().await;
+        for reverse in [false, true] {
+            let request = GetBlockHeaders::new(1, HashOrNumber::Number(0), 3, u64::MAX, reverse);
+            let headers = request.fetch_headers(&store).await;
+            assert_eq!(headers.len(), 1, "reverse = {reverse}");
+            assert_eq!(headers[0].number, 0);
+        }
     }
 }
