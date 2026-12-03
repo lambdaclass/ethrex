@@ -2791,6 +2791,23 @@ impl Blockchain {
         execution_result: BlockExecutionResult,
         commit_depth: Option<usize>,
     ) -> Result<(), ChainError> {
+        self.store_block_with_depth_and_parent_root(
+            block,
+            account_updates_list,
+            execution_result,
+            commit_depth,
+            None,
+        )
+    }
+
+    fn store_block_with_depth_and_parent_root(
+        &self,
+        block: Block,
+        account_updates_list: AccountUpdatesList,
+        execution_result: BlockExecutionResult,
+        commit_depth: Option<usize>,
+        parent_state_root: Option<H256>,
+    ) -> Result<(), ChainError> {
         // Check state root matches the one in block header
         validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
 
@@ -2801,14 +2818,18 @@ impl Blockchain {
             blocks: vec![block],
             code_updates: account_updates_list.code_updates,
             commit_depth,
-            // Per-block path: ack after staging so the next block's execution overlaps this
-            // block's flush. Memory is bounded by `commit_depth` and the persist channel.
+            // Per-block path: stage inline and flush asynchronously so the next block's
+            // execution overlaps this block's flush without waiting on in-flight commits.
             wait_for_flush: false,
         };
 
-        self.storage
-            .store_block_updates(update_batch)
-            .map_err(|e| e.into())
+        match parent_state_root {
+            Some(root) => self
+                .storage
+                .store_block_updates_with_parent_state_root(update_batch, root),
+            None => self.storage.store_block_updates(update_batch),
+        }
+        .map_err(|e| e.into())
     }
 
     pub fn add_block(&self, block: Block) -> Result<(), ChainError> {
@@ -3036,6 +3057,7 @@ impl Blockchain {
 
         // Decided before execution because `parent_header` is moved below; the banner
         // itself is only logged once the block is stored.
+        let parent_state_root = parent_header.state_root;
         let is_first_amsterdam_block = matches!(self.options.r#type, BlockchainType::L1)
             && !glamsterdam::shown()
             && glamsterdam::is_first_amsterdam_block(
@@ -3155,7 +3177,13 @@ impl Blockchain {
             }
         }
 
-        let result = self.store_block_with_depth(block, account_updates_list, res, commit_depth);
+        let result = self.store_block_with_depth_and_parent_root(
+            block,
+            account_updates_list,
+            res,
+            commit_depth,
+            Some(parent_state_root),
+        );
 
         let stored = Instant::now();
 
@@ -3821,6 +3849,11 @@ impl Blockchain {
     /// transition (holding `eviction_lock` so any in-flight sweep from an older head cannot
     /// evict transactions after a reorg) and drops any stale queued maintenance work.
     pub fn invalidate_fcu_pool_maintenance(&self) -> u64 {
+        let (generation, _) = self.invalidate_fcu_pool_maintenance_returning_pending();
+        generation
+    }
+
+    pub(crate) fn invalidate_fcu_pool_maintenance_returning_pending(&self) -> (u64, Option<Block>) {
         let _evict = self
             .fcu_maintenance
             .eviction_lock
@@ -3832,8 +3865,23 @@ impl Blockchain {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.generation = state.generation.wrapping_add(1);
-        state.pending = None;
-        state.generation
+        let prev_pending = state.pending.take().map(|(_, block)| block);
+        (state.generation, prev_pending)
+    }
+
+    pub(crate) fn restore_fcu_pool_maintenance_if_unchanged(
+        &self,
+        expected_generation: u64,
+        block: Block,
+    ) {
+        let mut state = self
+            .fcu_maintenance
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation == expected_generation && state.pending.is_none() && state.running {
+            state.pending = Some((expected_generation, block));
+        }
     }
 
     /// Schedules best-effort post-FCU mempool housekeeping (`remove_stale_txs` and EIP-8141
@@ -5220,11 +5268,16 @@ fn handle_subtrie(
                     .expect("ProcessAccount after collection started");
 
                 // Always load account to warm state trie during execution overlap.
-                // `state_trie.get()` already resolves and caches the trie path in memory;
-                // defer `state_trie.insert()` until `info` or `storage_root` actually changes.
+                // `state_trie.get()` does not populate resolved trie nodes (and FlatKeyValue
+                // bypasses trie nodes altogether), so for storage-only account updates prefetch
+                // the state-trie path now without marking the trie dirty.
                 match accounts.entry(prefix) {
                     Entry::Occupied(_) => {}
                     Entry::Vacant(vacant_entry) => {
+                        if info.is_none() && !account_storage.is_empty() {
+                            let _ = state_trie
+                                .prefetch_sorted(&[Nibbles::from_bytes(prefix.as_bytes())]);
+                        }
                         let account_state = match state_trie.get(prefix.as_bytes())? {
                             Some(rlp) => AccountState::decode(&rlp)?,
                             None => AccountState::default(),

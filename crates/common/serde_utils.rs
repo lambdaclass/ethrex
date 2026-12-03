@@ -687,6 +687,18 @@ pub fn push_hex_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     );
 }
 
+/// Decodes a hex string (stripping any leading `"0x"` prefixes, matching
+/// [`vec_u8::deserialize`]) into `out` using SIMD, reusing `out`'s allocation.
+pub fn decode_hex_into(hex_str: &str, out: &mut Vec<u8>) -> Result<(), hex_simd::Error> {
+    let stripped = hex_str.trim_start_matches("0x").as_bytes();
+    out.clear();
+    if stripped.len() & 1 != 0 {
+        return hex_simd::decode_to_vec(stripped).map(|_| ());
+    }
+    out.resize(stripped.len() / 2, 0);
+    hex_simd::decode(stripped, hex_simd::Out::from_slice(out.as_mut_slice())).map(|_| ())
+}
+
 /// Encodes `bytes` into a `"0x"`-prefixed lowercase hex `String` in a single allocation using SIMD.
 pub fn encode_hex_prefixed(bytes: &[u8]) -> String {
     let mut buf = Vec::with_capacity(2 + bytes.len() * 2);
@@ -990,5 +1002,27 @@ pub mod block_access_list {
                 .map(|bytes| format!("0x{}", hex::encode(bytes)));
             Option::<String>::serialize(&bal, serializer)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_hex_into_reuses_buffer_and_rejects_invalid_inputs() {
+        let mut buf = Vec::new();
+        decode_hex_into("0xdeadbeef", &mut buf).unwrap();
+        assert_eq!(buf, vec![0xde, 0xad, 0xbe, 0xef]);
+
+        decode_hex_into("0x0102", &mut buf).unwrap();
+        assert_eq!(buf, vec![0x01, 0x02]);
+
+        decode_hex_into("0x", &mut buf).unwrap();
+        assert!(buf.is_empty());
+
+        // Odd-length and non-hex strings must fail cleanly.
+        assert!(decode_hex_into("0xabc", &mut buf).is_err());
+        assert!(decode_hex_into("0xzzzz", &mut buf).is_err());
     }
 }

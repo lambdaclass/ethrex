@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use bytes::Bytes;
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_trie::{NodeHash, OrderedTrie};
@@ -120,12 +122,11 @@ impl EncodedTransaction {
 /// spreading it saves.
 pub(crate) const MIN_TRANSACTIONS_FOR_PAYLOAD_POOL: usize = 32;
 
-/// Threads in the payload pool. Block execution and the block warmer start as soon as a
-/// payload is decoded, and idle rayon workers keep spinning on their cores for a while
-/// before they sleep, so a pool with one thread per core takes cores from them right when
-/// they need them. Four threads keep the decoding and hashing off the critical path; two
-/// leave part of it there again.
-const PAYLOAD_POOL_THREADS: usize = 4;
+/// Maximum threads in the payload pool. Block execution and the block warmer start as
+/// soon as a payload is decoded, and idle rayon workers keep spinning briefly before
+/// sleeping, so capping by `effective_fast_cpus().clamp(1, 8)` scales decoding and
+/// transactions-root hashing across P-cores without oversubscribing hybrid CPUs.
+const PAYLOAD_POOL_MAX_THREADS: usize = 8;
 
 /// The pool that decodes engine payloads' transactions and hashes their transactions
 /// tries, built on first use.
@@ -142,9 +143,8 @@ const PAYLOAD_POOL_THREADS: usize = 4;
 fn payload_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(PAYLOAD_POOL_THREADS, |cpus| {
-            cpus.get().min(PAYLOAD_POOL_THREADS)
-        });
+        let threads =
+            ethrex_common::utils::effective_fast_cpus().clamp(1, PAYLOAD_POOL_MAX_THREADS);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("engine-payload-{index}"))
@@ -254,6 +254,286 @@ fn decode_transactions_with_root(
         leaf_hashes.push(leaf_hash);
     }
     Ok((transactions, trie.root(&leaf_hashes, crypto)))
+}
+
+/// Error produced when hex-decoding and RLP-decoding borrowed transaction strings in a
+/// single parallel pass.
+///
+/// Matches the two-stage serde + RLP error mapping of [`ExecutionPayload`]: any hex
+/// decode failure maps to JSON-RPC `-32602` (`WrongParam("payload")`) and takes
+/// precedence over RLP decode failures (which map to `PayloadStatus::INVALID`).
+#[derive(Debug)]
+pub(crate) enum TxDecodeError {
+    BadHex,
+    BadRlp(RLPDecodeError),
+}
+
+/// Deserializes a JSON array of strings, borrowing each unescaped element directly from
+/// the input buffer (`Cow::Borrowed`) and only allocating (`Cow::Owned`) when an element
+/// contains JSON escapes.
+///
+/// A bare `#[serde(borrow)] Vec<Cow<'a, str>>` does NOT borrow elements because serde's
+/// default `Deserialize` impl for `Cow<'de, str>` uses `deserialize_string`, which copies
+/// into an owned `String`. Using a per-element `visit_borrowed_str` visitor avoids every
+/// per-transaction heap allocation on the `engine_newPayloadV3/V4` hot path.
+fn deserialize_borrowed_str_vec<'de, D>(deserializer: D) -> Result<Vec<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BorrowedCowStr<'a>(Cow<'a, str>);
+
+    impl<'de> Deserialize<'de> for BorrowedCowStr<'de> {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct CowStrVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for CowStrVisitor {
+                type Value = BorrowedCowStr<'de>;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("a string")
+                }
+
+                fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    Ok(BorrowedCowStr(Cow::Borrowed(v)))
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    Ok(BorrowedCowStr(Cow::Owned(v.to_owned())))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    Ok(BorrowedCowStr(Cow::Owned(v)))
+                }
+            }
+
+            deserializer.deserialize_str(CowStrVisitor)
+        }
+    }
+
+    struct BorrowedStrVecVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BorrowedStrVecVisitor {
+        type Value = Vec<Cow<'de, str>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a sequence of hex strings")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(BorrowedCowStr(s)) = seq.next_element()? {
+                out.push(s);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(BorrowedStrVecVisitor)
+}
+
+/// Borrowing counterpart of [`ExecutionPayload`] for the Auth-RPC `engine_newPayloadV3/V4`
+/// fast path.
+///
+/// Transaction strings are borrowed directly from the raw JSON request body without
+/// per-transaction heap allocations or upfront single-threaded hex decoding; hex decode,
+/// RLP decode, tx-hash seeding, signer-cache lookup, and ordered-trie leaf hashing all
+/// execute together in parallel on [`payload_pool`].
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BorrowedExecutionPayload<'a> {
+    pub(crate) parent_hash: H256,
+    pub(crate) fee_recipient: Address,
+    pub(crate) state_root: H256,
+    pub(crate) receipts_root: H256,
+    pub(crate) logs_bloom: Bloom,
+    pub(crate) prev_randao: H256,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) block_number: u64,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) gas_limit: u64,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) gas_used: u64,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) timestamp: u64,
+    #[serde(with = "serde_utils::bytes")]
+    pub(crate) extra_data: Bytes,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) base_fee_per_gas: u64,
+    pub(crate) block_hash: H256,
+    #[serde(borrow, deserialize_with = "deserialize_borrowed_str_vec")]
+    pub(crate) transactions: Vec<Cow<'a, str>>,
+    #[serde(default)]
+    pub(crate) withdrawals: Option<Vec<Withdrawal>>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) blob_gas_used: Option<u64>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) excess_blob_gas: Option<u64>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) slot_number: Option<u64>,
+    #[serde(with = "serde_utils::block_access_list::rlp_str_opt", default)]
+    pub(crate) block_access_list: Option<BlockAccessList>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) burned_fees: Option<u64>,
+}
+
+/// Decodes borrowed hex transaction strings and computes their transactions root in one
+/// pass, reusing per-worker scratch buffers for both hex decode and trie leaf encoding.
+pub(crate) fn decode_hex_transactions_with_root(
+    hex_transactions: &[Cow<'_, str>],
+) -> Result<(Vec<Transaction>, H256), TxDecodeError> {
+    let crypto = &ethrex_crypto::NativeCrypto;
+    let pool = match payload_pool() {
+        Some(pool) if hex_transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL => pool,
+        _ => {
+            let trie = OrderedTrie::new(hex_transactions.len());
+            let mut transactions = Vec::with_capacity(hex_transactions.len());
+            let mut leaf_hashes = Vec::with_capacity(hex_transactions.len());
+            let mut hex_buf = Vec::with_capacity(1024);
+            let mut leaf_buf = Vec::with_capacity(1024);
+            let mut first_rlp_err: Option<RLPDecodeError> = None;
+            for (index, tx_hex) in hex_transactions.iter().enumerate() {
+                if serde_utils::decode_hex_into(tx_hex.as_ref(), &mut hex_buf).is_err() {
+                    return Err(TxDecodeError::BadHex);
+                }
+                if first_rlp_err.is_some() {
+                    // Keep validating remaining hex strings so any BadHex error still
+                    // takes precedence over BadRlp (matching serde-before-RLP order).
+                    continue;
+                }
+                match Transaction::decode_canonical(hex_buf.as_slice()) {
+                    Ok(tx) => {
+                        let leaf_hash = hash_decoded_transaction_leaf(
+                            index,
+                            hex_buf.as_slice(),
+                            &tx,
+                            &trie,
+                            &mut leaf_buf,
+                            crypto,
+                        );
+                        leaf_hashes.push(leaf_hash);
+                        transactions.push(tx);
+                    }
+                    Err(err) => {
+                        first_rlp_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = first_rlp_err {
+                return Err(TxDecodeError::BadRlp(err));
+            }
+            return Ok((transactions, trie.root(&leaf_hashes, crypto)));
+        }
+    };
+
+    let trie = OrderedTrie::new(hex_transactions.len());
+    let decoded: Vec<Result<(Transaction, NodeHash), TxDecodeError>> = pool.install(|| {
+        hex_transactions
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || (Vec::with_capacity(2048), Vec::with_capacity(2048)),
+                |(hex_buf, leaf_buf), (index, tx_hex)| {
+                    serde_utils::decode_hex_into(tx_hex.as_ref(), hex_buf)
+                        .map_err(|_| TxDecodeError::BadHex)?;
+                    let tx = Transaction::decode_canonical(hex_buf.as_slice())
+                        .map_err(TxDecodeError::BadRlp)?;
+                    let leaf_hash = hash_decoded_transaction_leaf(
+                        index,
+                        hex_buf.as_slice(),
+                        &tx,
+                        &trie,
+                        leaf_buf,
+                        crypto,
+                    );
+                    Ok((tx, leaf_hash))
+                },
+            )
+            .collect()
+    });
+
+    // Preserve exact error precedence: any BadHex across the entire payload fails with
+    // -32602 (WrongParam("payload")) before any BadRlp reports PayloadStatus::INVALID.
+    if decoded
+        .iter()
+        .any(|res| matches!(res, Err(TxDecodeError::BadHex)))
+    {
+        return Err(TxDecodeError::BadHex);
+    }
+
+    let mut transactions = Vec::with_capacity(decoded.len());
+    let mut leaf_hashes = Vec::with_capacity(decoded.len());
+    for decoded_tx in decoded {
+        let (tx, leaf_hash) = decoded_tx?;
+        transactions.push(tx);
+        leaf_hashes.push(leaf_hash);
+    }
+    Ok((transactions, trie.root(&leaf_hashes, crypto)))
+}
+
+impl BorrowedExecutionPayload<'_> {
+    /// Builds a [`Block`] from already-decoded transactions and root, moving header/body
+    /// fields out without cloning.
+    pub(crate) fn into_block_with_transactions(
+        self,
+        transactions: Vec<Transaction>,
+        transactions_root: H256,
+        parent_beacon_block_root: Option<H256>,
+        requests_hash: Option<H256>,
+        block_access_list_hash: Option<H256>,
+    ) -> Block {
+        let body = BlockBody {
+            transactions,
+            ommers: vec![],
+            withdrawals: self.withdrawals,
+        };
+        let header = BlockHeader {
+            parent_hash: self.parent_hash,
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            coinbase: self.fee_recipient,
+            state_root: self.state_root,
+            transactions_root,
+            receipts_root: self.receipts_root,
+            logs_bloom: self.logs_bloom,
+            difficulty: 0.into(),
+            number: self.block_number,
+            gas_limit: self.gas_limit,
+            gas_used: self.gas_used,
+            timestamp: self.timestamp,
+            extra_data: self.extra_data,
+            prev_randao: self.prev_randao,
+            nonce: 0,
+            base_fee_per_gas: Some(self.base_fee_per_gas),
+            withdrawals_root: body
+                .withdrawals
+                .as_ref()
+                .map(|w| compute_withdrawals_root(w, &ethrex_crypto::NativeCrypto)),
+            blob_gas_used: self.blob_gas_used,
+            excess_blob_gas: self.excess_blob_gas,
+            parent_beacon_block_root,
+            requests_hash,
+            slot_number: self.slot_number,
+            block_access_list_hash,
+            burned_fees: self.burned_fees,
+            ..Default::default()
+        };
+
+        Block::new(header, body)
+    }
 }
 
 impl ExecutionPayload {
@@ -833,5 +1113,37 @@ mod test {
         let json = serde_json::to_value(status).unwrap();
 
         assert_eq!(json["witness"], "0x1234");
+    }
+
+    #[test]
+    fn borrowed_execution_payload_borrows_unescaped_and_handles_escaped_txs() {
+        let payload = payload_with_transactions(2);
+        let raw = serde_json::to_string(&payload).unwrap();
+        let borrowed: BorrowedExecutionPayload<'_> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(borrowed.transactions.len(), 2);
+        assert!(
+            borrowed
+                .transactions
+                .iter()
+                .all(|tx| matches!(tx, Cow::Borrowed(_))),
+            "unescaped transaction hex strings must borrow directly from the request body"
+        );
+        let (decoded_txs, decoded_root) =
+            decode_hex_transactions_with_root(&borrowed.transactions).unwrap();
+        let expected_block = payload.to_block(None, None, None).unwrap();
+        assert_eq!(decoded_txs.len(), expected_block.body.transactions.len());
+        assert_eq!(decoded_root, expected_block.header.transactions_root);
+
+        // Escaped JSON string (`\u0030x...`) inside `transactions[0]` still deserializes via
+        // Cow::Owned and decodes identically.
+        let escaped = raw.replacen("\"transactions\":[\"0x", "\"transactions\":[\"\\u0030x", 1);
+        assert_ne!(escaped, raw, "test must mutate transactions[0]");
+        let borrowed_escaped: BorrowedExecutionPayload<'_> =
+            serde_json::from_str(&escaped).unwrap();
+        assert!(matches!(borrowed_escaped.transactions[0], Cow::Owned(_)));
+        assert!(matches!(borrowed_escaped.transactions[1], Cow::Borrowed(_)));
+        let (_, escaped_root) =
+            decode_hex_transactions_with_root(&borrowed_escaped.transactions).unwrap();
+        assert_eq!(escaped_root, expected_block.header.transactions_root);
     }
 }

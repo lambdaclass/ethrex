@@ -617,10 +617,15 @@ impl StateJournal {
     ) -> Result<(), VMError> {
         for (address, account) in self.accounts.drain(checkpoint.accounts_len..).rev() {
             if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
+                let needs_dirty = current_account.is_unmodified()
+                    && !matches!(account.status, crate::account::AccountStatus::Unmodified);
                 current_account.info = account.info;
                 current_account.status = account.status;
                 current_account.has_storage = account.has_storage;
                 current_account.exists = account.exists;
+                if needs_dirty {
+                    db.dirty_accounts.push(address);
+                }
             }
         }
         for (address, key, value) in self.slots.drain(checkpoint.slots_len..).rev() {

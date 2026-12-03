@@ -16,8 +16,10 @@
 
 use crate::{
     call_frame::CallFrame,
+    environment::Environment,
+    errors::VMError,
     opcode_handlers::{
-        arithmetic::wrapping_mul,
+        arithmetic::{sign_extend, wrapping_mul},
         bitwise_comparison::{shift_left, shift_right, store_u64},
     },
 };
@@ -25,6 +27,7 @@ use ethrex_common::{
     H256, U256,
     types::{BYTECODE_PADDING, Code},
 };
+use ethrex_crypto::Crypto;
 use std::{
     cell::RefCell,
     collections::hash_map::RandomState,
@@ -575,13 +578,18 @@ fn classify_pure_op(op: u8) -> Option<(u16, i32, i32, usize)> {
         0x90..=0x9F => Some((3, i32::from(op - 0x8F) + 1, 0, 1)),
         // VeryLow (3 gas) binary ALU / comparison / bitwise / shift ops
         0x01 | 0x03 | 0x10..=0x14 | 0x16..=0x18 | 0x1A..=0x1D => Some((3, 2, -1, 1)),
-        // VeryLow (3 gas) unary ops: ISZERO, NOT
-        0x15 | 0x19 => Some((3, 1, 0, 1)),
-        // Low (5 gas) binary: MUL, DIV, MOD
-        0x02 | 0x04 | 0x06 => Some((5, 2, -1, 1)),
-        // Base (2 gas) pure frame-metadata pushes:
-        // ADDRESS, CALLER, CALLVALUE, CALLDATASIZE, CODESIZE, RETURNDATASIZE, PC, MSIZE
-        0x30 | 0x33 | 0x34 | 0x36 | 0x38 | 0x3D | 0x58 | 0x59 => Some((2, 0, 1, 1)),
+        // VeryLow (3 gas) unary ops: ISZERO, NOT, CALLDATALOAD
+        0x15 | 0x19 | 0x35 => Some((3, 1, 0, 1)),
+        // Low (5 gas) binary: MUL, DIV, SDIV, MOD, SMOD, SIGNEXTEND
+        0x02 | 0x04..=0x07 | 0x0B => Some((5, 2, -1, 1)),
+        // Mid (8 gas) ternary: ADDMOD, MULMOD
+        0x08 | 0x09 => Some((8, 3, -2, 1)),
+        // Base (2 gas) pure frame/env pushes (none of these touch BlockEnvReads):
+        // ADDRESS, ORIGIN, CALLER, CALLVALUE, CALLDATASIZE, CODESIZE, GASPRICE,
+        // RETURNDATASIZE, NUMBER, CHAINID, BASEFEE, PC, MSIZE
+        0x30 | 0x32..=0x34 | 0x36 | 0x38 | 0x3A | 0x3D | 0x43 | 0x46 | 0x48 | 0x58 | 0x59 => {
+            Some((2, 0, 1, 1))
+        }
         _ => None,
     }
 }
@@ -766,6 +774,18 @@ impl BasicBlockTable {
     }
 }
 
+#[inline(always)]
+fn u256_from_20_be(bytes: &[u8; 20]) -> U256 {
+    let limb0 = u64::from_be_bytes([
+        bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
+    ]);
+    let limb1 = u64::from_be_bytes([
+        bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+    ]);
+    let limb2 = u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    U256([limb0, limb1, limb2, 0])
+}
+
 /// Executes a verified fused basic block `[start_pc .. end_pc)` with zero per-opcode gas or
 /// stack bounds checks.
 #[inline]
@@ -776,7 +796,13 @@ impl BasicBlockTable {
     clippy::indexing_slicing,
     reason = "caller verified gas, stack depth bounds, and analyzed bytecode range"
 )]
-pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc: usize) {
+pub(crate) fn execute_fused_block(
+    frame: &mut CallFrame,
+    env: &Environment,
+    crypto: &dyn Crypto,
+    start_pc: usize,
+    end_pc: usize,
+) -> Result<(), VMError> {
     let mut pc = start_pc;
     let mut sp = frame.stack.offset;
     let vals = frame.stack.values.as_mut_ptr();
@@ -817,10 +843,10 @@ pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc
                 unsafe { store_u64(&mut *vals.add(sp), imm) };
             }
             0x73 => {
-                let bytes = unsafe { core::slice::from_raw_parts(buf.add(pc), 20) };
+                let bytes = unsafe { *(buf.add(pc).cast::<[u8; 20]>()) };
                 pc += 20;
                 sp -= 1;
-                unsafe { *vals.add(sp) = U256::from_big_endian(bytes) };
+                unsafe { *vals.add(sp) = u256_from_20_be(&bytes) };
             }
             0x7F => {
                 let bytes = unsafe { *(buf.add(pc).cast::<[u8; 32]>()) };
@@ -881,11 +907,78 @@ pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc
                 let slot = &mut *vals.add(sp);
                 *slot = ethrex_crypto::u256_div::div(a, *slot);
             },
+            0x05 => unsafe {
+                let mut lhs = *vals.add(sp);
+                sp += 1;
+                let slot = &mut *vals.add(sp);
+                let mut rhs = *slot;
+                let mut sign = false;
+                if lhs.bit(255) {
+                    lhs = U256::zero().overflowing_sub(lhs).0;
+                    sign = !sign;
+                }
+                if rhs.bit(255) {
+                    rhs = U256::zero().overflowing_sub(rhs).0;
+                    sign = !sign;
+                }
+                let mut res = ethrex_crypto::u256_div::div(lhs, rhs);
+                if sign {
+                    res = U256::zero().overflowing_sub(res).0;
+                }
+                *slot = res;
+            },
             0x06 => unsafe {
                 let a = *vals.add(sp);
                 sp += 1;
                 let slot = &mut *vals.add(sp);
                 *slot = ethrex_crypto::u256_div::rem(a, *slot);
+            },
+            0x07 => unsafe {
+                let mut lhs = *vals.add(sp);
+                sp += 1;
+                let slot = &mut *vals.add(sp);
+                let mut rhs = *slot;
+                let sign = lhs.bit(255);
+                if sign {
+                    lhs = (!lhs).overflowing_add(U256::one()).0;
+                }
+                if rhs.bit(255) {
+                    rhs = (!rhs).overflowing_add(U256::one()).0;
+                }
+                let mut res = ethrex_crypto::u256_div::rem(lhs, rhs);
+                if sign {
+                    res = (!res).overflowing_add(U256::one()).0;
+                }
+                *slot = res;
+            },
+            0x08 => unsafe {
+                let lhs = *vals.add(sp);
+                let rhs = *vals.add(sp + 1);
+                sp += 2;
+                let slot = &mut *vals.add(sp);
+                *slot = ethrex_crypto::u256_div::add_mod(lhs, rhs, *slot);
+            },
+            0x09 => unsafe {
+                let multiplicand = *vals.add(sp);
+                let multiplier = *vals.add(sp + 1);
+                sp += 2;
+                let slot = &mut *vals.add(sp);
+                let modulus = *slot;
+                if modulus.is_zero() || multiplicand.is_zero() || multiplier.is_zero() {
+                    store_u64(slot, 0);
+                } else {
+                    let a_bytes = multiplicand.to_big_endian();
+                    let b_bytes = multiplier.to_big_endian();
+                    let m_bytes = modulus.to_big_endian();
+                    let result_bytes = crypto.mulmod256(&a_bytes, &b_bytes, &m_bytes);
+                    *slot = ethrex_common::utils::u256_from_big_endian_const(result_bytes);
+                }
+            },
+            0x0B => unsafe {
+                let index = *vals.add(sp);
+                sp += 1;
+                let slot = &mut *vals.add(sp);
+                *slot = sign_extend(index, *slot);
             },
             0x10 => unsafe {
                 let a = *vals.add(sp);
@@ -1001,16 +1094,27 @@ pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc
             },
             0x30 => {
                 sp -= 1;
-                unsafe { *vals.add(sp) = U256::from_big_endian(&frame.to.0) };
+                unsafe { *vals.add(sp) = u256_from_20_be(&frame.to.0) };
+            }
+            0x32 => {
+                sp -= 1;
+                unsafe { *vals.add(sp) = u256_from_20_be(&env.origin.0) };
             }
             0x33 => {
                 sp -= 1;
-                unsafe { *vals.add(sp) = U256::from_big_endian(&frame.msg_sender.0) };
+                unsafe { *vals.add(sp) = u256_from_20_be(&frame.msg_sender.0) };
             }
             0x34 => {
                 sp -= 1;
                 unsafe { *vals.add(sp) = frame.msg_value };
             }
+            0x35 => unsafe {
+                let slot = &mut *vals.add(sp);
+                *slot = match usize::try_from(*slot) {
+                    Ok(offset) => frame.calldata.load_word(offset)?,
+                    Err(_) => U256::zero(),
+                };
+            },
             0x36 => {
                 sp -= 1;
                 unsafe { store_u64(&mut *vals.add(sp), frame.calldata.len() as u64) };
@@ -1019,9 +1123,25 @@ pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc
                 sp -= 1;
                 unsafe { store_u64(&mut *vals.add(sp), frame.bytecode.len() as u64) };
             }
+            0x3A => {
+                sp -= 1;
+                unsafe { *vals.add(sp) = env.gas_price };
+            }
             0x3D => {
                 sp -= 1;
                 unsafe { store_u64(&mut *vals.add(sp), frame.sub_return_data.len() as u64) };
+            }
+            0x43 => {
+                sp -= 1;
+                unsafe { store_u64(&mut *vals.add(sp), env.block_number) };
+            }
+            0x46 => {
+                sp -= 1;
+                unsafe { *vals.add(sp) = env.chain_id };
+            }
+            0x48 => {
+                sp -= 1;
+                unsafe { *vals.add(sp) = env.base_fee_per_gas };
             }
             0x58 => {
                 sp -= 1;
@@ -1039,6 +1159,7 @@ pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc
 
     frame.stack.offset = sp;
     frame.pc = pc;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1198,8 +1319,11 @@ mod tests {
                 origin: sender,
                 gas_limit,
                 block_gas_limit: 30_000_000,
-                tx_max_fee_per_gas: Some(U256::from(1)),
-                gas_price: U256::from(1),
+                block_number: 22_000_123,
+                chain_id: U256::from(1),
+                base_fee_per_gas: U256::from(15_000_000_000u64),
+                tx_max_fee_per_gas: Some(U256::from(20_000_000_000u64)),
+                gas_price: U256::from(17_000_000_000u64),
                 ..Default::default()
             };
             env.config.fork = Fork::Prague;
@@ -1308,5 +1432,72 @@ mod tests {
         // immediate (valid) and as an executed opcode (InvalidOpcode) must match unfused.
         let real_sentinel_invalid = [0x60, 0xEE, 0x60, 0x01, 0x01, 0xEE, 0x00, 0x00];
         assert_fused_matches_unfused(&real_sentinel_invalid, 100_000, &[]);
+    }
+
+    #[test]
+    fn fused_execution_matches_unfused_across_expanded_alu_env_and_calldataload() {
+        // Exercises CALLDATALOAD (in-bounds, partial-end zero-padded, out-of-range offset),
+        // SDIV (positive/negative/INT256_MIN/-1/div-by-0), SMOD, ADDMOD, MULMOD, SIGNEXTEND,
+        // PUSH20, ORIGIN, GASPRICE, NUMBER, CHAINID, BASEFEE, plus GAS observation.
+        let mut code = vec![
+            // CALLDATALOAD(0), CALLDATALOAD(4), CALLDATALOAD(2^255)
+            0x5F, 0x35, // PUSH0; CALLDATALOAD
+            0x60, 0x04, 0x35, // PUSH1 4; CALLDATALOAD (partial zero-pad)
+            0x01, // ADD
+            0x60, 0x01, 0x60, 0xFF, 0x1B,
+            0x35, // PUSH1 1; PUSH1 255; SHL; CALLDATALOAD (oob -> 0)
+            0x01, // ADD
+            // SDIV: (-17) / 3, INT256_MIN / -1, 5 / 0
+            0x60, 0x03, 0x60, 0x11, 0x5F, 0x03, 0x05, // (0 - 17) sdiv 3
+            0x01, // ADD
+            0x5F, 0x19, 0x60, 0x01, 0x60, 0xFF, 0x1B, 0x05, // INT256_MIN sdiv -1
+            0x01, // ADD
+            0x5F, 0x60, 0x05, 0x05, // 5 sdiv 0
+            0x01, // ADD
+            // SMOD: (-17) % 5, (-17) % (-5), 5 % 0
+            0x60, 0x05, 0x60, 0x11, 0x5F, 0x03, 0x07, // (-17) smod 5
+            0x01, // ADD
+            0x60, 0x05, 0x5F, 0x03, 0x60, 0x11, 0x5F, 0x03, 0x07, // (-17) smod (-5)
+            0x01, // ADD
+            0x5F, 0x60, 0x05, 0x07, // 5 smod 0
+            0x01, // ADD
+            // ADDMOD: (MAX + MAX) % 97, (5 + 6) % 0
+            0x60, 0x61, 0x5F, 0x19, 0x5F, 0x19, 0x08, // addmod(MAX, MAX, 97)
+            0x01, // ADD
+            0x5F, 0x60, 0x06, 0x60, 0x05, 0x08, // addmod(5, 6, 0)
+            0x01, // ADD
+            // MULMOD: (MAX * (MAX - 1)) % 101, (5 * 6) % 0
+            0x60, 0x65, 0x60, 0x02, 0x5F, 0x03, 0x5F, 0x19, 0x09, // mulmod(MAX, MAX-1, 101)
+            0x01, // ADD
+            0x5F, 0x60, 0x06, 0x60, 0x05, 0x09, // mulmod(5, 6, 0)
+            0x01, // ADD
+            // SIGNEXTEND: signextend(0, 0x80), signextend(0, 0x7f), signextend(31, 0x80)
+            0x60, 0x80, 0x5F, 0x0B, // signextend(0, 0x80) = -128
+            0x01, // ADD
+            0x60, 0x7F, 0x5F, 0x0B, // signextend(0, 0x7f) = 127
+            0x01, // ADD
+            0x60, 0x80, 0x60, 0x1F, 0x0B, // signextend(31, 0x80) = 0x80
+            0x01, // ADD
+            // PUSH20 + ORIGIN + GASPRICE + NUMBER + CHAINID + BASEFEE
+            0x73, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, // PUSH20
+            0x18, // XOR
+            0x32, 0x01, // ORIGIN; ADD
+            0x3A, 0x01, // GASPRICE; ADD
+            0x43, 0x01, // NUMBER; ADD
+            0x46, 0x01, // CHAINID; ADD
+            0x48, 0x01, // BASEFEE; ADD
+            0x5A, 0x01, // GAS; ADD
+            0x60, 0x00, 0x52, // PUSH1 0; MSTORE
+            0x60, 0x20, 0x60, 0x00, 0xF3, // RETURN(0, 32)
+        ];
+        // Also test OOG mid-block on ternary ADDMOD/MULMOD fallback.
+        let mut oog_ternary = vec![0x60, 0x07, 0x60, 0x05, 0x60, 0x03, 0x08, 0x00];
+        assert_fused_matches_unfused(&code, 200_000, &[0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe]);
+        assert_fused_matches_unfused(&oog_ternary, 21_010, &[]);
+        oog_ternary[6] = 0x09;
+        assert_fused_matches_unfused(&oog_ternary, 21_010, &[]);
+        // Suppress unused mut warning if we keep Vec literal uniform.
+        code.clear();
     }
 }

@@ -3179,6 +3179,7 @@ impl LEVM {
 
             // Drain system call state and snapshot for per-tx db seeding
             LEVM::get_state_transitions_tx(db)?;
+            db.current_accounts_state.clear();
             let system_seed = Arc::new(std::mem::take(&mut db.initial_accounts_state));
 
             let parallel_result = Self::execute_block_parallel(
@@ -3661,7 +3662,11 @@ impl LEVM {
                 &report,
             ));
 
-            if queue_length.load(Ordering::Relaxed) == 0 && tx_since_last_flush >= 4 {
+            let remaining_txs = block.body.transactions.len().saturating_sub(tx_idx + 1);
+            let flush_threshold = if remaining_txs <= 16 { 4 } else { 8 };
+            if (queue_length.load(Ordering::Relaxed) == 0 && tx_since_last_flush >= flush_threshold)
+                || tx_since_last_flush >= 24
+            {
                 LEVM::send_state_transitions_tx(&merkleizer, db, queue_length)?;
                 tx_since_last_flush = 0;
             } else {

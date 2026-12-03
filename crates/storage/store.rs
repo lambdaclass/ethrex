@@ -448,11 +448,16 @@ pub struct Store {
     /// Channel for controlling the FlatKeyValue generator background task.
     flatkeyvalue_control_tx: std::sync::mpsc::SyncSender<FKVGeneratorControlMessage>,
     /// In-memory overlay of block data not yet flushed to disk.
-    block_data_buffer: Arc<RwLock<Arc<BlockDataBuffer>>>,
+    block_data_buffer: Arc<RwLock<BlockDataBuffer>>,
     /// Channel to the single persist worker (`apply_updates` → `PersistMessage::Block`,
-    /// `wait_for_persistence_idle` → `PersistMessage::Ping`). The worker is the
-    /// sole mutator of `block_data_buffer` in production.
-    persist_tx: std::sync::mpsc::SyncSender<PersistMessage>,
+    /// `wait_for_persistence_idle` → `PersistMessage::Ping`). Held behind `Mutex<Option<...>>`
+    /// so [`Store::shutdown`] atomically closes new submissions and queues `Shutdown` with
+    /// respect to concurrent `apply_updates` calls.
+    persist_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<PersistMessage>>>>,
+    /// Deferred error from the most recent asynchronous flush/trie-phase1 on the persist
+    /// worker; drained on the next `apply_updates`, `Ping`, or `Shutdown` so live-path
+    /// disk failures are never silently dropped.
+    last_flush_error: Arc<Mutex<Option<StoreError>>>,
     /// Roots whose trie diff-layer is being built but not yet installed in
     /// `trie_cache`. Trie opens block on these so a just-added block's state is
     /// never read as stale before its layer lands.
@@ -707,11 +712,20 @@ impl Store {
     /// Concurrent-producer caveat: if another thread sends a `Block` after the
     /// `Ping` is enqueued, that block may not be flushed by the time this returns.
     pub async fn wait_for_persistence_idle(&self) -> Result<(), StoreError> {
-        let tx = self.persist_tx.clone();
+        let persist_tx = self.persist_tx.clone();
         tokio::task::spawn_blocking(move || {
             let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
-            tx.send(PersistMessage::Ping(ack_tx))
-                .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle send: {e}")))?;
+            {
+                let guard = persist_tx.lock().map_err(|_| StoreError::LockError)?;
+                let tx = guard.as_ref().ok_or_else(|| {
+                    StoreError::Custom(
+                        "wait_for_persistence_idle send: store is shut down".to_string(),
+                    )
+                })?;
+                tx.send(PersistMessage::Ping(ack_tx)).map_err(|e| {
+                    StoreError::Custom(format!("wait_for_persistence_idle send: {e}"))
+                })?;
+            }
             ack_rx
                 .recv()
                 .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle ack: {e}")))?
@@ -739,12 +753,21 @@ impl Store {
     /// used for further writes. Idempotent only in the sense that a second call
     /// errors on the closed channel — call it exactly once, on shutdown.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
-        let tx = self.persist_tx.clone();
+        let persist_tx = self.persist_tx.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
             let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
-            tx.send(PersistMessage::Shutdown { ack: ack_tx })
-                .map_err(|e| StoreError::Custom(format!("shutdown send: {e}")))?;
+            {
+                // Atomically close future submissions and enqueue `Shutdown` under the
+                // same lock `apply_updates` holds while staging + sending, so no block
+                // can ever be accepted after `Shutdown` is queued.
+                let mut guard = persist_tx.lock().map_err(|_| StoreError::LockError)?;
+                let tx = guard.take().ok_or_else(|| {
+                    StoreError::Custom("shutdown send: store already shut down".to_string())
+                })?;
+                tx.send(PersistMessage::Shutdown { ack: ack_tx })
+                    .map_err(|e| StoreError::Custom(format!("shutdown send: {e}")))?;
+            }
             ack_rx
                 .recv()
                 .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))??;
@@ -988,36 +1011,62 @@ impl Store {
         to: BlockNumber,
     ) -> Result<Vec<Option<BlockBody>>, StoreError> {
         // TODO: Implement read bulk
-        let buffer = self.buffer()?;
+        let block_buffer = self.block_data_buffer.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
             let numbers: Vec<BlockNumber> = (from..=to).collect();
-            let mut block_bodies = Vec::new();
-
             let txn = backend.begin_read()?;
+            let mut hashes: Vec<Option<BlockHash>> = Vec::with_capacity(numbers.len());
             for number in numbers {
-                let Some(hash) = txn
+                let hash = txn
                     .get(CANONICAL_BLOCK_HASHES, number.to_le_bytes().as_slice())?
                     .map(|bytes| H256::decode(bytes.as_slice()))
-                    .transpose()?
-                else {
-                    block_bodies.push(None);
-                    continue;
-                };
-                // Consult the in-memory buffer first so a not-yet-flushed body
-                // is not reported as missing (mirrors get_block_bodies_by_hash).
-                if let Some(body) = buffer.get_body(&hash) {
-                    block_bodies.push(Some(body));
+                    .transpose()?;
+                hashes.push(hash);
+            }
+
+            // Collect lightweight `Arc<BufferedBlock>` handles under a brief read lock so
+            // cloning full `BlockBody`s happens completely outside the buffer lock.
+            let buffered_blocks: Vec<Option<Arc<crate::block_data_buffer::BufferedBlock>>> = {
+                let buffer = block_buffer.read().map_err(|_| StoreError::LockError)?;
+                hashes
+                    .iter()
+                    .map(|hash_opt| hash_opt.and_then(|h| buffer.get_buffered_block(&h)))
+                    .collect()
+            };
+            let mut block_bodies: Vec<Option<BlockBody>> = buffered_blocks
+                .into_iter()
+                .map(|b_opt| b_opt.map(|b| b.body.clone()))
+                .collect();
+
+            let mut fresh_txn = None;
+            for (slot, hash_opt) in block_bodies.iter_mut().zip(hashes) {
+                if slot.is_some() {
                     continue;
                 }
+                let Some(hash) = hash_opt else {
+                    continue;
+                };
                 let hash_key = hash.encode_to_vec();
-                let block_body_opt = txn
+                let mut block_body_opt = txn
                     .get(BODIES, &hash_key)?
                     .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
                     .transpose()
                     .map_err(StoreError::from)?;
-
-                block_bodies.push(block_body_opt);
+                if block_body_opt.is_none() {
+                    // Handle the narrow window where a concurrent flush committed and evicted
+                    // the body between `txn = backend.begin_read()` and the buffer check.
+                    let retry_txn = match &fresh_txn {
+                        Some(t) => t,
+                        None => fresh_txn.insert(backend.begin_read()?),
+                    };
+                    block_body_opt = retry_txn
+                        .get(BODIES, &hash_key)?
+                        .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
+                        .transpose()
+                        .map_err(StoreError::from)?;
+                }
+                *slot = block_body_opt;
             }
 
             Ok(block_bodies)
@@ -1031,17 +1080,40 @@ impl Store {
         &self,
         hashes: Vec<BlockHash>,
     ) -> Result<Vec<BlockBody>, StoreError> {
-        let buffer = self.buffer()?;
+        let block_buffer = self.block_data_buffer.clone();
         let backend = self.backend.clone();
         // TODO: Implement read bulk
         tokio::task::spawn_blocking(move || {
+            // Check the in-memory buffer BEFORE opening the read snapshot: flush commits to
+            // disk before evicting from the buffer, so any miss here is guaranteed visible in
+            // the read transaction opened immediately after. Collect only `Arc` handles under
+            // the lock and clone full bodies after releasing it.
+            let mut buffered_handles: Vec<Option<Arc<crate::block_data_buffer::BufferedBlock>>> =
+                Vec::with_capacity(hashes.len());
+            let mut any_miss = false;
+            {
+                let buffer = block_buffer.read().map_err(|_| StoreError::LockError)?;
+                for hash in &hashes {
+                    let hit = buffer.get_buffered_block(hash);
+                    if hit.is_none() {
+                        any_miss = true;
+                    }
+                    buffered_handles.push(hit);
+                }
+            }
+            if !any_miss {
+                return Ok(buffered_handles
+                    .into_iter()
+                    .flatten()
+                    .map(|b| b.body.clone())
+                    .collect());
+            }
+
             let txn = backend.begin_read()?;
-            let mut block_bodies = Vec::new();
-            for hash in hashes {
-                // Consult the in-memory buffer first, like the single-hash reader,
-                // so a not-yet-flushed body is not reported as missing.
-                if let Some(body) = buffer.get_body(&hash) {
-                    block_bodies.push(body);
+            let mut block_bodies = Vec::with_capacity(hashes.len());
+            for (hash, hit) in hashes.into_iter().zip(buffered_handles) {
+                if let Some(buffered) = hit {
+                    block_bodies.push(buffered.body.clone());
                     continue;
                 }
                 let hash_key = hash.encode_to_vec();
@@ -2289,13 +2361,11 @@ impl Store {
             .await
     }
 
-    /// Returns a snapshot of the current block-data buffer.
-    fn buffer(&self) -> Result<Arc<BlockDataBuffer>, StoreError> {
-        Ok(self
-            .block_data_buffer
+    /// Acquires a brief shared read guard to the in-memory block-data buffer.
+    fn buffer(&self) -> Result<std::sync::RwLockReadGuard<'_, BlockDataBuffer>, StoreError> {
+        self.block_data_buffer
             .read()
-            .map_err(|_| StoreError::LockError)?
-            .clone())
+            .map_err(|_| StoreError::LockError)
     }
 
     // Helper methods for async operations with spawn_blocking
@@ -2431,7 +2501,18 @@ impl Store {
     }
 
     pub fn store_block_updates(&self, update_batch: UpdateBatch) -> Result<(), StoreError> {
-        self.apply_updates(update_batch)
+        self.apply_updates(update_batch, None)
+    }
+
+    /// Variant of [`Self::store_block_updates`] when the caller already holds the first
+    /// block's parent state root, skipping a redundant header lookup on the `newPayload` hot
+    /// path.
+    pub fn store_block_updates_with_parent_state_root(
+        &self,
+        update_batch: UpdateBatch,
+        parent_state_root: H256,
+    ) -> Result<(), StoreError> {
+        self.apply_updates(update_batch, Some(parent_state_root))
     }
 
     /// Compute `(parent_state_root, last_state_root, last_block_number,
@@ -2443,18 +2524,27 @@ impl Store {
     fn batch_state_roots(
         &self,
         update_batch: &UpdateBatch,
+        parent_state_root_hint: Option<H256>,
     ) -> Result<(H256, H256, BlockNumber, H256), StoreError> {
-        let parent_state_root = self
-            .get_block_header_by_hash(
-                update_batch
-                    .blocks
-                    .first()
-                    .ok_or(StoreError::UpdateBatchNoBlocks)?
-                    .header
-                    .parent_hash,
-            )?
-            .map(|header| header.state_root)
-            .unwrap_or_default();
+        let parent_state_root = match parent_state_root_hint {
+            Some(root) => {
+                if update_batch.blocks.is_empty() {
+                    return Err(StoreError::UpdateBatchNoBlocks);
+                }
+                root
+            }
+            None => self
+                .get_block_header_by_hash(
+                    update_batch
+                        .blocks
+                        .first()
+                        .ok_or(StoreError::UpdateBatchNoBlocks)?
+                        .header
+                        .parent_hash,
+                )?
+                .map(|header| header.state_root)
+                .unwrap_or_default(),
+        };
         let last_block = update_batch
             .blocks
             .last()
@@ -2470,12 +2560,18 @@ impl Store {
         ))
     }
 
-    /// Single path for all updates: hand the whole unit (block data + one aggregate trie
-    /// diff) to the SINGLE persist worker and wait for its ack. `commit_depth` selects the
-    /// commit gate; `wait_for_flush` selects when the worker acks (see [`UpdateBatch`]).
-    fn apply_updates(&self, update_batch: UpdateBatch) -> Result<(), StoreError> {
+    /// Single path for all updates: stage block data and hand the trie diff + disk flush to
+    /// the SINGLE persist worker. `commit_depth` selects the commit gate; `wait_for_flush`
+    /// selects whether the caller blocks for the flush ack (`true`) or stages inline and
+    /// returns immediately once queued (`false`, eliminating stalls behind an in-flight
+    /// forkchoice commit or prior flush).
+    fn apply_updates(
+        &self,
+        update_batch: UpdateBatch,
+        parent_state_root_hint: Option<H256>,
+    ) -> Result<(), StoreError> {
         let (parent_state_root, last_state_root, last_block_number, last_block_hash) =
-            self.batch_state_roots(&update_batch)?;
+            self.batch_state_roots(&update_batch, parent_state_root_hint)?;
 
         let UpdateBatch {
             account_updates,
@@ -2486,11 +2582,6 @@ impl Store {
             commit_depth,
             wait_for_flush,
         } = update_batch;
-
-        // Register before handing off to the worker and before this returns, so
-        // any reader opening this root blocks in `gated_snapshot` until the
-        // layer is installed rather than snapshotting a stale cache.
-        self.pending_trie_roots.register(last_state_root)?;
 
         // Pair blocks with receipts. Single-block fast path avoids a HashMap
         // allocation; full-sync batch joins by hash.
@@ -2515,26 +2606,92 @@ impl Store {
                 .collect()
         };
 
-        // Send to the persist worker and wait for its ack.
-        // wait_for_flush=false: worker acks after staging; the ack carries the PRIOR flush
-        //   result so a disk error surfaces on the next call.
-        // wait_for_flush=true: worker acks after flush, bounding in-flight work to ~1.
-        let (ack_tx, ack_rx) = sync_channel(1);
-        self.persist_tx
-            .send(PersistMessage::Block(Box::new(BlockPersist {
-                blocks: blocks_with_receipts,
-                codes: code_updates,
+        if !wait_for_flush {
+            // Surface any deferred failure from the prior async flush before staging new data.
+            take_last_flush_error(&self.last_flush_error)?;
+
+            // Hold `persist_tx` across staging + enqueue so `shutdown()` cannot close the
+            // channel and enqueue `Shutdown` between staging and sending.
+            let persist_guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
+            let tx = persist_guard.as_ref().ok_or_else(|| {
+                StoreError::Custom("store persist worker is shutting down".to_string())
+            })?;
+
+            // Register before staging and returning so any reader opening `last_state_root`
+            // blocks in `gated_snapshot` until the worker installs the trie layer.
+            self.pending_trie_roots.register(last_state_root)?;
+
+            // Stage inline under a brief write lock so `newPayload` returns immediately even
+            // when the persist worker is currently busy committing an earlier forkchoice root
+            // or flushing the prior block to disk. Record newly inserted entries so a failed
+            // channel send rolls them back cleanly without exposing orphaned buffered data.
+            let mut staged_entries: Vec<(BlockHash, Vec<H256>)> = Vec::new();
+            if let Err(e) = mutate_block_buffer(&self.block_data_buffer, |b| {
+                let mut codes = Some(code_updates);
+                for (block, receipts) in blocks_with_receipts {
+                    if let Some(entry) = b.insert(block, receipts, codes.take().unwrap_or_default())
+                    {
+                        staged_entries.push(entry);
+                    }
+                }
+            }) {
+                self.pending_trie_roots.clear(last_state_root);
+                return Err(e);
+            }
+
+            if let Err(e) = tx.send(PersistMessage::Block(Box::new(BlockPersist {
+                blocks: Vec::new(),
+                codes: Vec::new(),
+                blocks_already_staged: true,
                 parent_state_root,
                 child_state_root: last_state_root,
                 account_updates,
                 storage_updates,
                 commit_depth,
-                wait_for_flush,
+                wait_for_flush: false,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
-                ack: ack_tx,
-            })))
-            .map_err(|e| StoreError::Custom(format!("failed to send block persist: {e}")))?;
+                ack: None,
+            }))) {
+                let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                    b.rollback_staged(&staged_entries);
+                });
+                self.pending_trie_roots.clear(last_state_root);
+                return Err(StoreError::Custom(format!(
+                    "failed to send block persist: {e}"
+                )));
+            }
+            return Ok(());
+        }
+
+        // wait_for_flush=true: register pending root, send to worker under lock, then wait.
+        let (ack_tx, ack_rx) = sync_channel(1);
+        {
+            let persist_guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
+            let tx = persist_guard.as_ref().ok_or_else(|| {
+                StoreError::Custom("store persist worker is shutting down".to_string())
+            })?;
+            self.pending_trie_roots.register(last_state_root)?;
+            if let Err(e) = tx.send(PersistMessage::Block(Box::new(BlockPersist {
+                blocks: blocks_with_receipts,
+                codes: code_updates,
+                blocks_already_staged: false,
+                parent_state_root,
+                child_state_root: last_state_root,
+                account_updates,
+                storage_updates,
+                commit_depth,
+                wait_for_flush: true,
+                block_number: last_block_number,
+                block_hash: last_block_hash,
+                ack: Some(ack_tx),
+            }))) {
+                self.pending_trie_roots.clear(last_state_root);
+                return Err(StoreError::Custom(format!(
+                    "failed to send block persist: {e}"
+                )));
+            }
+        }
         ack_rx
             .recv()
             .map_err(|e| StoreError::Custom(format!("block persist ack failed: {e}")))??;
@@ -2709,8 +2866,9 @@ impl Store {
                 safe_commit_root.clone(),
             )))),
             flatkeyvalue_control_tx: fkv_tx,
-            block_data_buffer: Arc::new(RwLock::new(Arc::new(initial_buffer))),
-            persist_tx,
+            block_data_buffer: Arc::new(RwLock::new(initial_buffer)),
+            persist_tx: Arc::new(Mutex::new(Some(persist_tx))),
+            last_flush_error: Arc::new(Mutex::new(None)),
             pending_trie_roots: Arc::new(PendingTrieRoots::default()),
             last_computed_flatkeyvalue: Arc::new(RwLock::new(last_written)),
             fkv_complete: Arc::new(std::sync::atomic::AtomicBool::new(fkv_is_complete)),
@@ -2760,44 +2918,29 @@ impl Store {
         let persist_trie_cache = store.trie_cache.clone();
         let persist_pending_roots = store.pending_trie_roots.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
+        let persist_last_flush_error = store.last_flush_error.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = persist_rx;
-            // Carries the prior flush result: the live path acks after staging,
-            // so a disk failure surfaces on the next message's ack.
-            let mut last_flush_result: Result<(), StoreError> = Ok(());
             loop {
                 match rx.recv() {
                     Ok(PersistMessage::Block(bp)) => {
                         let bp = *bp;
-                        // Stage block data (sole swapper of the buffer; codes
-                        // are batch-level and attributed to the first block).
-                        let staged = mutate_block_buffer(&persist_buffer, move |b| {
-                            let mut codes = Some(bp.codes);
-                            for (block, receipts) in bp.blocks {
-                                b.insert(block, receipts, codes.take().unwrap_or_default());
+                        if !bp.blocks_already_staged {
+                            let staged = mutate_block_buffer(&persist_buffer, move |b| {
+                                let mut codes = Some(bp.codes);
+                                for (block, receipts) in bp.blocks {
+                                    b.insert(block, receipts, codes.take().unwrap_or_default());
+                                }
+                            });
+                            if let Err(e) = staged {
+                                persist_pending_roots.clear(bp.child_state_root);
+                                if let Some(ack) = bp.ack {
+                                    let _ = ack.send(Err(e));
+                                } else {
+                                    record_flush_error(&persist_last_flush_error, e);
+                                }
+                                continue;
                             }
-                        });
-                        if let Err(e) = staged {
-                            // Stage failure is terminal for this message.
-                            // Clear the pending root so gated readers are not
-                            // blocked forever (apply_trie_phase1, which normally
-                            // does this, is skipped when we continue here).
-                            persist_pending_roots.clear(bp.child_state_root);
-                            let _ = bp.ack.send(Err(e));
-                            continue;
-                        }
-                        // ACK-AFTER-STAGING: ack now, carrying the prior flush result.
-                        // NOTE: this acks block validity BEFORE apply_trie_phase1
-                        // installs the trie layer below. A phase-1 failure (only
-                        // reachable via lock poisoning, which is already fatal) is
-                        // therefore deferred to the next block's ack via
-                        // last_flush_result rather than attributed to this block;
-                        // the pending root is still cleared unconditionally, so
-                        // gated readers error rather than hang.
-                        if !bp.wait_for_flush {
-                            let _ = bp
-                                .ack
-                                .send(std::mem::replace(&mut last_flush_result, Ok(())));
                         }
                         // Build + install the trie layer; clear the read gate.
                         if let Err(err) = apply_trie_phase1(
@@ -2811,10 +2954,10 @@ impl Store {
                             bp.storage_updates,
                         ) {
                             error!("persist worker trie phase-1 failed: {err}");
-                            if bp.wait_for_flush {
-                                let _ = bp.ack.send(Err(err));
+                            if let Some(ack) = bp.ack {
+                                let _ = ack.send(Err(err));
                             } else {
-                                last_flush_result = Err(err);
+                                record_flush_error(&persist_last_flush_error, err);
                             }
                             continue;
                         }
@@ -2831,13 +2974,13 @@ impl Store {
                                     bp.wait_for_flush,
                                 )
                             });
-                        // ACK-AFTER-FLUSH: ack now (bounds in-flight work to ~1), folding in
-                        // any prior deferred error. ACK-AFTER-STAGING: stash for the next ack.
-                        if bp.wait_for_flush {
-                            let prior = std::mem::replace(&mut last_flush_result, Ok(()));
-                            let _ = bp.ack.send(prior.and(flushed));
-                        } else {
-                            last_flush_result = flushed;
+                        // ACK-AFTER-FLUSH: fold in any prior deferred error. Live path
+                        // (`ack: None`): stash any failure for the next caller/ping/shutdown.
+                        if let Some(ack) = bp.ack {
+                            let prior = take_last_flush_error(&persist_last_flush_error);
+                            let _ = ack.send(prior.and(flushed));
+                        } else if let Err(err) = flushed {
+                            record_flush_error(&persist_last_flush_error, err);
                         }
                     }
                     Ok(PersistMessage::Commit(root)) => match persist_trie_cache.read() {
@@ -2862,9 +3005,64 @@ impl Store {
                         // Idle handshake: reached only after all earlier Block
                         // messages are fully processed. Carry the pending flush
                         // result so a live-path failure is not silently dropped.
-                        let _ = ack.send(std::mem::replace(&mut last_flush_result, Ok(())));
+                        let _ = ack.send(take_last_flush_error(&persist_last_flush_error));
                     }
                     Ok(PersistMessage::Shutdown { ack }) => {
+                        // Drain any in-flight messages that raced into the channel right
+                        // before `persist_closed` was observed, so no accepted block is left
+                        // unflushed or with an uncleared pending trie root.
+                        while let Ok(msg) = rx.try_recv() {
+                            match msg {
+                                PersistMessage::Block(bp) => {
+                                    let bp = *bp;
+                                    if !bp.blocks_already_staged {
+                                        let staged =
+                                            mutate_block_buffer(&persist_buffer, move |b| {
+                                                let mut codes = Some(bp.codes);
+                                                for (block, receipts) in bp.blocks {
+                                                    b.insert(
+                                                        block,
+                                                        receipts,
+                                                        codes.take().unwrap_or_default(),
+                                                    );
+                                                }
+                                            });
+                                        if let Err(e) = staged {
+                                            persist_pending_roots.clear(bp.child_state_root);
+                                            if let Some(block_ack) = bp.ack {
+                                                let _ = block_ack.send(Err(e));
+                                            } else {
+                                                record_flush_error(&persist_last_flush_error, e);
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    if let Err(err) = apply_trie_phase1(
+                                        &persist_trie_cache,
+                                        &persist_pending_roots,
+                                        bp.parent_state_root,
+                                        bp.child_state_root,
+                                        bp.block_number,
+                                        bp.block_hash,
+                                        bp.account_updates,
+                                        bp.storage_updates,
+                                    ) {
+                                        if let Some(block_ack) = bp.ack {
+                                            let _ = block_ack.send(Err(err));
+                                        } else {
+                                            record_flush_error(&persist_last_flush_error, err);
+                                        }
+                                    } else if let Some(block_ack) = bp.ack {
+                                        let _ = block_ack.send(Ok(()));
+                                    }
+                                }
+                                PersistMessage::Ping(ping_ack) => {
+                                    let _ = ping_ack
+                                        .send(take_last_flush_error(&persist_last_flush_error));
+                                }
+                                PersistMessage::Commit(_) | PersistMessage::Shutdown { .. } => {}
+                            }
+                        }
                         // Graceful shutdown: drain (already guaranteed by FIFO) and
                         // force-flush the not-yet-flushed block-data tail. The trie
                         // diff-layers stay in memory and are dropped on exit: the
@@ -2872,7 +3070,7 @@ impl Store {
                         // the non-finalized tail would make a post-restart reorg
                         // unrecoverable. Those layers re-execute on the next start.
                         let result = flush_block_data(persist_backend.as_ref(), &persist_buffer);
-                        let prior = std::mem::replace(&mut last_flush_result, Ok(()));
+                        let prior = take_last_flush_error(&persist_last_flush_error);
                         let _ = ack.send(prior.and(result));
                         // No more work will follow a shutdown request.
                         return;
@@ -3880,9 +4078,15 @@ impl Store {
             // import) would accumulate every layer and never persist. When the safe-commit
             // root advances, poke the worker to flush the now-committable backlog up to it.
             if self.set_safe_commit_root(root)? {
-                let tx = self.persist_tx.clone();
-                let _ = tokio::task::spawn_blocking(move || tx.send(PersistMessage::Commit(root)))
-                    .await;
+                let persist_tx = self.persist_tx.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(guard) = persist_tx.lock()
+                        && let Some(tx) = guard.as_ref()
+                    {
+                        let _ = tx.send(PersistMessage::Commit(root));
+                    }
+                })
+                .await;
             }
         }
 
@@ -5128,11 +5332,15 @@ impl Store {
     /// `trie_cache.write()` serialising any future RCU makes the swap safe.
     fn rendezvous_persist_worker(&self, caller: &str) -> Result<(), StoreError> {
         let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
-        self.persist_tx
-            .send(PersistMessage::Ping(ack_tx))
-            .map_err(|e| {
+        {
+            let guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
+            let tx = guard.as_ref().ok_or_else(|| {
+                StoreError::Custom(format!("{caller}: persist worker is shut down"))
+            })?;
+            tx.send(PersistMessage::Ping(ack_tx)).map_err(|e| {
                 StoreError::Custom(format!("{caller}: failed to ping persist worker: {e}"))
             })?;
+        }
         ack_rx.recv().map_err(|e| {
             StoreError::Custom(format!("{caller}: persist worker ping ack failed: {e}"))
         })??;
@@ -5363,7 +5571,7 @@ impl Store {
     #[cfg(any(test, feature = "testing"))]
     pub fn buffer_block_for_test(&self, block: &Block) {
         mutate_block_buffer(&self.block_data_buffer, |b| {
-            b.insert(block.clone(), vec![], vec![])
+            b.insert(block.clone(), vec![], vec![]);
         })
         .expect("block_data_buffer lock poisoned");
     }
@@ -5398,7 +5606,7 @@ impl Store {
     #[cfg(any(test, feature = "testing"))]
     pub fn buffer_block_with_codes_for_test(&self, block: &Block, codes: Vec<(H256, Code)>) {
         mutate_block_buffer(&self.block_data_buffer, |b| {
-            b.insert(block.clone(), vec![], codes)
+            b.insert(block.clone(), vec![], codes);
         })
         .expect("block_data_buffer lock poisoned");
     }
@@ -5526,26 +5734,41 @@ fn decode_flushed_upto(bytes: &[u8]) -> Result<BlockNumber, StoreError> {
 /// calls it, but only at startup before the worker has any message in flight.
 /// Test helpers call it on one thread.
 fn mutate_block_buffer(
-    buffer: &Arc<RwLock<Arc<BlockDataBuffer>>>,
+    buffer: &Arc<RwLock<BlockDataBuffer>>,
     f: impl FnOnce(&mut BlockDataBuffer),
 ) -> Result<(), StoreError> {
-    let mut new_buf = (*buffer.read().map_err(|_| StoreError::LockError)?.clone()).clone();
-    f(&mut new_buf);
-    *buffer.write().map_err(|_| StoreError::LockError)? = Arc::new(new_buf);
+    let mut guard = buffer.write().map_err(|_| StoreError::LockError)?;
+    f(&mut guard);
     Ok(())
+}
+
+fn take_last_flush_error(slot: &Mutex<Option<StoreError>>) -> Result<(), StoreError> {
+    let mut guard = slot.lock().map_err(|_| StoreError::LockError)?;
+    match guard.take() {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn record_flush_error(slot: &Mutex<Option<StoreError>>, err: StoreError) {
+    if let Ok(mut guard) = slot.lock()
+        && guard.is_none()
+    {
+        *guard = Some(err);
+    }
 }
 
 /// Default for [`StoreConfig::persist_channel_capacity`].
 const DEFAULT_PERSIST_CHANNEL_CAPACITY: usize = 2;
 
-/// One unit of work for the persist worker: stage block(s), build the trie diff-layer,
-/// flush to disk. `commit_depth` selects the commit gate (`None` = canonical safe-commit
-/// root, `Some(depth)` = commit layers deeper than `depth`). `wait_for_flush` selects the
-/// ack point independently: `false` acks after staging (carrying the prior flush result),
-/// `true` acks after flush.
+/// One unit of work for the persist worker: stage block(s) (unless already staged inline),
+/// build the trie diff-layer, flush to disk. `commit_depth` selects the commit gate (`None`
+/// = canonical safe-commit root, `Some(depth)` = commit layers deeper than `depth`).
+/// `wait_for_flush` selects whether the caller blocks on `ack` until flush completes.
 struct BlockPersist {
     blocks: Vec<(Block, Vec<Receipt>)>,
     codes: Vec<(H256, Code)>,
+    blocks_already_staged: bool,
     parent_state_root: H256,
     child_state_root: H256,
     account_updates: TrieNodesUpdate,
@@ -5566,7 +5789,7 @@ struct BlockPersist {
     block_number: BlockNumber,
     /// Hash of the block whose layer this update represents (see `block_number`).
     block_hash: H256,
-    ack: std::sync::mpsc::SyncSender<Result<(), StoreError>>,
+    ack: Option<std::sync::mpsc::SyncSender<Result<(), StoreError>>>,
 }
 
 /// Messages for the persist worker. `Ping(ack)` is the idle handshake for
@@ -5624,19 +5847,25 @@ fn write_block_data(
 }
 
 /// Write all unflushed blocks to disk in one tx, advance `flushed_upto`, then
-/// evict. Eviction is gap-safe: blocks stay buffered until the commit succeeds.
+/// evict. Eviction is gap-safe: blocks stay buffered until the commit succeeds, and only
+/// the exact committed block/code hashes are evicted so concurrent inline staging of a
+/// newer block or same-height reorg sibling is never dropped.
 fn flush_block_data(
     backend: &dyn StorageBackend,
-    buffer: &Arc<RwLock<Arc<BlockDataBuffer>>>,
+    buffer: &Arc<RwLock<BlockDataBuffer>>,
 ) -> Result<(), StoreError> {
-    let snapshot = buffer.read().map_err(|_| StoreError::LockError)?.clone();
-    let to_flush = snapshot.flushable();
-    if to_flush.is_empty() {
-        return Ok(());
-    }
-    let hashes: Vec<_> = to_flush.iter().map(|b| b.header.hash()).collect();
-    let codes = snapshot.codes_for(&hashes);
-    let mut max_number = snapshot.flushed_upto();
+    let (to_flush, hashes, codes, mut max_number) = {
+        let guard = buffer.read().map_err(|_| StoreError::LockError)?;
+        let to_flush = guard.flushable();
+        if to_flush.is_empty() {
+            return Ok(());
+        }
+        let hashes: Vec<BlockHash> = to_flush.iter().map(|b| b.header.hash()).collect();
+        let codes = guard.codes_for(&hashes);
+        let max_number = guard.flushed_upto();
+        (to_flush, hashes, codes, max_number)
+    };
+    let flushed_code_hashes: Vec<H256> = codes.iter().map(|(h, _)| *h).collect();
 
     let mut tx = backend.begin_write()?;
     for b in &to_flush {
@@ -5663,8 +5892,10 @@ fn flush_block_data(
     write_flushed_upto(tx.as_mut(), max_number)?;
     tx.commit()?;
 
-    // Phase 3: evict only after the commit succeeded (gap safety).
-    mutate_block_buffer(buffer, |b| b.evict_flushed(max_number))
+    // Phase 3: evict only the exact committed hashes after the commit succeeded.
+    mutate_block_buffer(buffer, |b| {
+        b.evict_flushed_blocks(&hashes, &flushed_code_hashes, max_number)
+    })
 }
 
 type TrieNodesUpdate = Vec<(Nibbles, Vec<u8>)>;
