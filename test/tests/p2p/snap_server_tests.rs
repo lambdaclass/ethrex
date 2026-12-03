@@ -1105,14 +1105,15 @@ async fn byte_codes_bounds_duplicate_hits_by_count() -> Result<(), SnapError> {
 }
 
 /// `GetStorageRanges`: at most `MAX_SERVE_LOOKUPS` accounts are probed per request. A populated
-/// account placed just past the cap is never walked, so an all-miss `account_hashes` list
+/// account placed just past the cap is never walked, so a list of accounts with empty storage
 /// (each opening a storage trie) is bounded.
 #[tokio::test]
 async fn storage_ranges_bounds_lookup_count() -> Result<(), SnapError> {
     let account_hash = H256::from_low_u64_be(0xabcd);
-    let (store, root) = setup_large_storage_state(account_hash, 4)?;
+    let empty_account_hash = H256::from_low_u64_be(0x1111);
+    let (store, root) = setup_storage_state(&[(account_hash, 4), (empty_account_hash, 0)])?;
 
-    let mut account_hashes = vec![H256::from_low_u64_be(0x1111); MAX_SERVE_LOOKUPS];
+    let mut account_hashes = vec![empty_account_hash; MAX_SERVE_LOOKUPS];
     account_hashes.push(account_hash);
     let request = GetStorageRanges {
         id: 0,
@@ -1130,6 +1131,70 @@ async fn storage_ranges_bounds_lookup_count() -> Result<(), SnapError> {
         res.slots.is_empty(),
         "the populated account past the lookup cap must not be walked; got {} slot-set(s)",
         res.slots.len()
+    );
+    Ok(())
+}
+
+/// Builds a state holding each `(account_hash, n)` account with a storage trie of `n` slots
+/// (keys `1..=n` in the high bytes, values `1..=n`); `n = 0` leaves the storage empty.
+fn setup_storage_state(accounts: &[(H256, u32)]) -> Result<(Store, H256), SnapError> {
+    let store = Store::new("null", EngineType::InMemory).unwrap();
+    let mut state_trie = store.open_direct_state_trie(EMPTY_TRIE_HASH)?;
+    for &(account_hash, n) in accounts {
+        let mut storage_trie = store.open_direct_storage_trie(account_hash, EMPTY_TRIE_HASH)?;
+        for i in 1..=n {
+            storage_trie
+                .insert(
+                    storage_key(i).as_bytes().to_vec(),
+                    U256::from(i).encode_to_vec(),
+                )
+                .unwrap();
+        }
+        let account = AccountState {
+            nonce: 0,
+            balance: U256::zero(),
+            storage_root: storage_trie.hash(&NativeCrypto).unwrap(),
+            code_hash: H256::zero(),
+        };
+        state_trie
+            .insert(account_hash.as_bytes().to_vec(), account.encode_to_vec())
+            .unwrap();
+    }
+    Ok((store, state_trie.hash(&NativeCrypto).unwrap()))
+}
+
+/// The storage key of slot `i` in [`setup_storage_state`].
+fn storage_key(i: u32) -> H256 {
+    let mut key = [0u8; 32];
+    key[..4].copy_from_slice(&i.to_be_bytes());
+    H256(key)
+}
+
+/// `GetStorageRanges` for an account the state does not hold must get an empty reply, not
+/// the slots of the other requested accounts shifted into its position.
+#[tokio::test]
+async fn storage_ranges_absent_account_gets_empty_reply() -> Result<(), SnapError> {
+    let present = H256::from_low_u64_be(0xabcd);
+    let absent = H256::from_low_u64_be(0x1111);
+    let (store, root) = setup_storage_state(&[(present, 4)])?;
+
+    let request = GetStorageRanges {
+        id: 0,
+        root_hash: root,
+        account_hashes: vec![absent, present],
+        starting_hash: *HASH_MIN,
+        limit_hash: *HASH_MAX,
+        response_bytes: MAX_RESPONSE_BYTES,
+    };
+    let res = process_storage_ranges_request(request, store)
+        .await
+        .unwrap();
+
+    assert!(res.slots.is_empty(), "got {} slot list(s)", res.slots.len());
+    assert!(
+        res.proof.is_empty(),
+        "got {} proof node(s)",
+        res.proof.len()
     );
     Ok(())
 }
