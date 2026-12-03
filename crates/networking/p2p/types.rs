@@ -3,7 +3,7 @@ use ethrex_common::types::ForkId;
 use ethrex_common::{H256, H264, H512};
 use ethrex_crypto::keccak::keccak_hash;
 use ethrex_rlp::{
-    decode::RLPDecode,
+    decode::{RLPDecode, decode_rlp_item},
     encode::RLPEncode,
     error::RLPDecodeError,
     structs::{self, Decoder, Encoder},
@@ -693,10 +693,12 @@ impl NodeRecord {
 
 impl RLPDecode for NodeRecord {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
-        let decoder = Decoder::new(rlp)?;
-        if decoder.get_payload_len() > MAX_NODE_RECORD_ENCODED_SIZE {
+        // The limit applies to the whole encoded record, its list header included.
+        let (_, _, rest) = decode_rlp_item(rlp)?;
+        if rlp.len() - rest.len() > MAX_NODE_RECORD_ENCODED_SIZE {
             return Err(RLPDecodeError::InvalidLength);
         }
+        let decoder = Decoder::new(rlp)?;
         let (signature, decoder) = decoder.decode_field("signature")?;
         let (seq, decoder) = decoder.decode_field("seq")?;
         let (pairs, decoder) = decode_node_record_optional_fields(vec![], decoder)?;
@@ -813,6 +815,34 @@ mod tests {
             record.verify_signature(),
             "ENR with public IP must have valid signature"
         );
+    }
+
+    /// The RLP of a record `[signature, seq, "id", "v4", "zz", value]` whose encoding has
+    /// `encoded_len` bytes.
+    fn raw_record_of_encoded_len(encoded_len: usize) -> Vec<u8> {
+        // The other items take 76 bytes, the header of `value` 2 and the list header 3.
+        let value = vec![0xaa_u8; encoded_len - 81];
+        let mut buf = vec![];
+        Encoder::new(&mut buf)
+            .encode_field(&H512::zero())
+            .encode_field(&1u64)
+            .encode_field(&Bytes::from_static(b"id"))
+            .encode_field(&Bytes::from_static(b"v4"))
+            .encode_field(&Bytes::from_static(b"zz"))
+            .encode_field(&Bytes::from(value))
+            .finish();
+        assert_eq!(buf.len(), encoded_len);
+        buf
+    }
+
+    #[test]
+    fn node_record_of_300_encoded_bytes_is_decoded() {
+        assert!(NodeRecord::decode(&raw_record_of_encoded_len(300)).is_ok());
+    }
+
+    #[test]
+    fn node_record_over_300_encoded_bytes_is_rejected() {
+        assert!(NodeRecord::decode(&raw_record_of_encoded_len(301)).is_err());
     }
 
     const ENODE_PUBLIC_KEY: &str = "4aeb4ab6c14b23e2c4cfdce879c04b0748a20d8e9b59e25ded2a08143e265c6c25936e74cbc8e641e3312ca288673d91f2f93f8e277de3cfa444ecdaaf982052";
