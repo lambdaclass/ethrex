@@ -56,7 +56,9 @@ mod tests {
         let gas_price = MaxPriorityFee {};
         let response = gas_price.handle(context.clone()).await.unwrap();
         let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
-        assert_eq!(parsed_result, BASE_PRICE_IN_WEI);
+        // The median of the 1, 2 and 3 gwei tips sampled per block; the first
+        // transaction of each block tips 0 and is not sampled.
+        assert_eq!(parsed_result, 2 * BASE_PRICE_IN_WEI);
     }
 
     #[tokio::test]
@@ -68,7 +70,9 @@ mod tests {
         let gas_price = MaxPriorityFee {};
         let response = gas_price.handle(context.clone()).await.unwrap();
         let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
-        assert_eq!(parsed_result, BASE_PRICE_IN_WEI);
+        // The median of the 1, 2 and 3 gwei tips sampled per block; the first
+        // transaction of each block tips 0 and is not sampled.
+        assert_eq!(parsed_result, 2 * BASE_PRICE_IN_WEI);
     }
 
     #[tokio::test]
@@ -80,7 +84,9 @@ mod tests {
         let gas_price = MaxPriorityFee {};
         let response = gas_price.handle(context.clone()).await.unwrap();
         let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
-        assert_eq!(parsed_result, BASE_PRICE_IN_WEI);
+        // The median of the 1, 2 and 3 gwei tips sampled per block; the first
+        // transaction of each block tips 0 and is not sampled.
+        assert_eq!(parsed_result, 2 * BASE_PRICE_IN_WEI);
     }
 
     #[tokio::test]
@@ -113,7 +119,8 @@ mod tests {
             "method":"eth_maxPriorityFeePerGas",
             "id":1
         });
-        let expected_response = json!("0x3b9aca00");
+        // The 1 and 2 gwei tips are sampled; the 0 tip of each block is not.
+        let expected_response = json!("0x77359400");
         let request: RpcRequest = serde_json::from_value(raw_json).expect("Test json is not valid");
         let context = default_context().await;
 
