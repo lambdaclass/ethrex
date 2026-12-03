@@ -254,6 +254,17 @@ pub async fn process_storage_ranges_request_bounded(
         let mut proof = vec![];
         let mut bytes_used = 0;
 
+        // The spec requires an empty reply for a state root we do not hold. Check it first:
+        // trie nodes are stored by path, so a storage lookup under an unknown root would
+        // read the accounts of the state we do hold.
+        if !store.has_state_root(request.root_hash)? {
+            return Ok(StorageRanges {
+                id: request.id,
+                slots,
+                proof,
+            });
+        }
+
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
         // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
         // budget alone wouldn't bound the walk. Partial responses are protocol-legal.
