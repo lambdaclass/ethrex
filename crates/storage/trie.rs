@@ -161,23 +161,40 @@ impl TrieDB for BackendTrieDB {
         if keys.is_empty() {
             return Vec::new();
         }
-        // Build prefixed keys once and partition into the 2 possible tables (`nodes_table`
-        // vs `fkv_table`) without a HashMap allocation, preserving input order within each
-        // partition so already-sorted batches stay sorted for RocksDB `batched_multi_get_cf_opt`.
-        let prefixed_keys: Vec<Vec<u8>> = keys.iter().map(|k| self.make_key(k.clone())).collect();
+        // Fast zero-alloc path when `address_prefix` is absent (true for all state & `TrieWrapper`
+        // calls): borrow each `Nibbles`'s internal slice directly instead of cloning into Vec<u8>.
+        let prefixed_keys: Vec<Vec<u8>> = if self.address_prefix.is_some() {
+            keys.iter().map(|k| self.make_key(k.clone())).collect()
+        } else {
+            Vec::new()
+        };
 
         let mut node_indices = Vec::new();
-        let mut node_refs = Vec::new();
+        let mut node_refs: Vec<&[u8]> = Vec::new();
         let mut fkv_indices = Vec::new();
-        let mut fkv_refs = Vec::new();
-        for (idx, key) in prefixed_keys.iter().enumerate() {
-            let (is_leaf, _) = classify_trie_key(key.len());
-            if is_leaf {
-                fkv_indices.push(idx);
-                fkv_refs.push(key.as_slice());
-            } else {
-                node_indices.push(idx);
-                node_refs.push(key.as_slice());
+        let mut fkv_refs: Vec<&[u8]> = Vec::new();
+        if self.address_prefix.is_some() {
+            for (idx, key) in prefixed_keys.iter().enumerate() {
+                let (is_leaf, _) = classify_trie_key(key.len());
+                if is_leaf {
+                    fkv_indices.push(idx);
+                    fkv_refs.push(key.as_slice());
+                } else {
+                    node_indices.push(idx);
+                    node_refs.push(key.as_slice());
+                }
+            }
+        } else {
+            for (idx, key) in keys.iter().enumerate() {
+                let slice = key.as_ref();
+                let (is_leaf, _) = classify_trie_key(slice.len());
+                if is_leaf {
+                    fkv_indices.push(idx);
+                    fkv_refs.push(slice);
+                } else {
+                    node_indices.push(idx);
+                    node_refs.push(slice);
+                }
             }
         }
 

@@ -254,11 +254,14 @@ impl RpcHandler for CallBundleRequest {
         };
         let header = call_bundle_header(&parent, &env);
         let chain_config = context.storage.get_chain_config();
+        // Acquire bounded queue + execution permit BEFORE cloning raw bundle transactions.
+        let permit =
+            crate::eth::acquire_rpc_evm_permit(None, "eth_callBundle queue timeout").await?;
         let raw_txs = self.txs.clone();
         let blockchain = context.blockchain.clone();
         // Offload transaction RLP decoding, secp256k1 sender recovery, KZG blob validation,
         // and bundle EVM execution together so up to 256 signed txs never block Tokio workers.
-        let result = crate::eth::run_rpc_evm_blocking(move || {
+        let result = crate::eth::spawn_rpc_evm_blocking(permit, move || {
             let decoded = raw_txs
                 .iter()
                 .map(|raw| decode_bundle_tx(raw))

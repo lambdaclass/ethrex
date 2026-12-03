@@ -500,7 +500,7 @@ impl NodeRef {
         if collected.len() <= 2 || max_depth >= depth_counts.len() {
             collected.sort_unstable_by_key(|a| core::cmp::Reverse(a.0));
             for (_, node_path, node, hash_lock) in collected {
-                let mut buf = Vec::with_capacity(128);
+                let mut buf = Vec::new();
                 node.encode_into_vec(&mut buf);
                 let _ = hash_lock.set(NodeHash::from_encoded(&buf, crypto));
                 if let Node::Leaf(leaf) = node {
@@ -538,7 +538,7 @@ impl NodeRef {
 
                 for (j, slot) in chunk.iter().enumerate() {
                     if let Some((_, node, hash_lock)) = slot {
-                        let mut buf = Vec::with_capacity(128);
+                        let mut buf = Vec::new();
                         node.encode_into_vec(&mut buf);
                         if buf.len() < 32 {
                             let _ = hash_lock.set(NodeHash::from_slice(&buf));

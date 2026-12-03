@@ -115,9 +115,22 @@ impl LevmDatabase for DatabaseLogger {
     }
 }
 
+/// Runs a read of the store beneath a block's cache. With rayon, the executing thread counts
+/// those of its reads that wait on the disk (see `ReadAhead`).
+fn store_read<T>(read: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "rayon")]
+    {
+        super::timed_store_read(read)
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        read()
+    }
+}
+
 impl LevmDatabase for DynVmDatabase {
     fn get_account_state(&self, address: CoreAddress) -> Result<AccountState, DatabaseError> {
-        let acc_state = <dyn VmDatabase>::get_account_state(self.as_ref(), address)
+        let acc_state = store_read(|| <dyn VmDatabase>::get_account_state(self.as_ref(), address))
             .map_err(|e| DatabaseError::Custom(e.to_string()))?
             .unwrap_or_default();
 
@@ -146,7 +159,7 @@ impl LevmDatabase for DynVmDatabase {
         key: CoreH256,
     ) -> Result<ethrex_common::U256, DatabaseError> {
         Ok(
-            <dyn VmDatabase>::get_storage_slot(self.as_ref(), address, key)
+            store_read(|| <dyn VmDatabase>::get_storage_slot(self.as_ref(), address, key))
                 .map_err(|e| DatabaseError::Custom(e.to_string()))?
                 .unwrap_or_default(),
         )
@@ -175,7 +188,7 @@ impl LevmDatabase for DynVmDatabase {
     }
 
     fn get_account_code(&self, code_hash: CoreH256) -> Result<Code, DatabaseError> {
-        <dyn VmDatabase>::get_account_code(self.as_ref(), code_hash)
+        store_read(|| <dyn VmDatabase>::get_account_code(self.as_ref(), code_hash))
             .map_err(|e| DatabaseError::Custom(e.to_string()))
     }
 

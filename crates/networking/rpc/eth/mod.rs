@@ -20,9 +20,12 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::utils::RpcErr;
+
+/// Maximum time a public RPC EVM request may wait in the bounded queue for an execution slot.
+const RPC_EVM_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bounded concurrency semaphore for CPU-heavy public RPC EVM/crypto operations
 /// (`eth_call`, `eth_callBundle`, `eth_simulateV1`). Reserves at least half of the
@@ -36,17 +39,53 @@ fn rpc_evm_semaphore() -> &'static Arc<Semaphore> {
     })
 }
 
-/// Runs a CPU-heavy public RPC operation on Tokio's blocking pool under the bounded
-/// [`rpc_evm_semaphore`], awaiting admission asynchronously without starving Engine RPC.
-pub(crate) async fn run_rpc_evm_blocking<F, T>(f: F) -> Result<T, RpcErr>
+/// Bounded admission queue cap (active + waiting public RPC EVM calls) so a flood of heavy
+/// `eth_call` / `eth_callBundle` / `eth_simulateV1` requests cannot accumulate unbounded
+/// queued request memory.
+fn rpc_evm_queue_semaphore() -> &'static Arc<Semaphore> {
+    static QUEUE_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    QUEUE_SEM.get_or_init(|| {
+        let active = (ethrex_common::utils::effective_fast_cpus() / 2).clamp(1, 16);
+        let max_queued = active.saturating_mul(4).clamp(16, 64);
+        Arc::new(Semaphore::new(max_queued))
+    })
+}
+
+/// Admission permit for a public RPC EVM call, holding both a bounded queue slot and an
+/// active execution slot. Acquired *before* cloning/materializing expensive call inputs.
+pub(crate) struct RpcEvmPermit {
+    _queue_permit: OwnedSemaphorePermit,
+    _exec_permit: OwnedSemaphorePermit,
+}
+
+/// Acquires a bounded queue slot immediately (failing fast when saturated) and then awaits
+/// an execution permit up to `timeout` (defaulting to [`RPC_EVM_ACQUIRE_TIMEOUT`]).
+pub(crate) async fn acquire_rpc_evm_permit(
+    timeout: Option<Duration>,
+    timeout_msg: &'static str,
+) -> Result<RpcEvmPermit, RpcErr> {
+    let queue_permit = Arc::clone(rpc_evm_queue_semaphore())
+        .try_acquire_owned()
+        .map_err(|_| RpcErr::ServerError("RPC EVM execution queue full".to_string()))?;
+    let wait_limit = timeout.unwrap_or(RPC_EVM_ACQUIRE_TIMEOUT);
+    let exec_permit =
+        tokio::time::timeout(wait_limit, Arc::clone(rpc_evm_semaphore()).acquire_owned())
+            .await
+            .map_err(|_| RpcErr::Internal(timeout_msg.to_string()))?
+            .map_err(|_| RpcErr::Internal("RPC EVM semaphore closed".to_string()))?;
+    Ok(RpcEvmPermit {
+        _queue_permit: queue_permit,
+        _exec_permit: exec_permit,
+    })
+}
+
+/// Runs a CPU-heavy public RPC operation on Tokio's blocking pool using an already-acquired
+/// [`RpcEvmPermit`], keeping heavy EVM work off Tokio's async worker threads.
+pub(crate) async fn spawn_rpc_evm_blocking<F, T>(permit: RpcEvmPermit, f: F) -> Result<T, RpcErr>
 where
     F: FnOnce() -> Result<T, RpcErr> + Send + 'static,
     T: Send + 'static,
 {
-    let permit = Arc::clone(rpc_evm_semaphore())
-        .acquire_owned()
-        .await
-        .map_err(|_| RpcErr::Internal("RPC EVM semaphore closed".to_string()))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         f()
@@ -55,11 +94,11 @@ where
     .map_err(|err| RpcErr::Internal(err.to_string()))?
 }
 
-/// Like [`run_rpc_evm_blocking`], but bounds total wait + execution time with `timeout`
-/// and flips a shared cooperative cancellation flag if the timeout expires so the worker
-/// stops promptly instead of burning CPU in the background.
-pub(crate) async fn run_rpc_evm_blocking_with_timeout<F, T>(
-    timeout: Duration,
+/// Runs a CPU-heavy public RPC operation with a cooperative cancellation flag and bounded
+/// remaining timeout using an already-acquired [`RpcEvmPermit`].
+pub(crate) async fn spawn_rpc_evm_blocking_with_timeout<F, T>(
+    permit: RpcEvmPermit,
+    remaining: Duration,
     timeout_msg: &'static str,
     f: F,
 ) -> Result<T, RpcErr>
@@ -70,10 +109,6 @@ where
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = Arc::clone(&cancelled);
     let fut = async move {
-        let permit = Arc::clone(rpc_evm_semaphore())
-            .acquire_owned()
-            .await
-            .map_err(|_| RpcErr::Internal("RPC EVM semaphore closed".to_string()))?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             f(worker_cancelled)
@@ -81,7 +116,7 @@ where
         .await
         .map_err(|_| RpcErr::Internal("Unexpected runtime error".to_string()))?
     };
-    match tokio::time::timeout(timeout, fut).await {
+    match tokio::time::timeout(remaining, fut).await {
         Ok(res) => res,
         Err(_) => {
             cancelled.store(true, Ordering::Release);

@@ -96,7 +96,7 @@ pub use ethrex_common::{
     validate_burned_fees, validate_gas_used, validate_receipts_root_and_logs_bloom,
     validate_requests_hash, validate_supplied_block_access_list,
 };
-use ethrex_crypto::NativeCrypto;
+use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_metrics::metrics;
 use ethrex_rlp::constants::RLP_NULL;
 use ethrex_rlp::decode::RLPDecode;
@@ -125,7 +125,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::sync::OnceLock;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, SyncSender, sync_channel};
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -178,17 +178,28 @@ pub const DEFAULT_GAP_ADMIT_OCCUPANCY_THRESHOLD: u8 = 90;
 #[cfg(feature = "rayon")]
 type TriePrefetchInput = (Vec<(Address, H256)>, Vec<Address>);
 
+/// Maximum pending values queued for off-thread drop before falling back to synchronous drop,
+/// preventing unbounded memory growth under sustained burst load.
+const DROP_QUEUE_CAP: usize = 64;
+
 /// Background thread for dropping large tree structures off the critical path.
 /// Accepts any `Send` value and drops it on a dedicated thread, avoiding
 /// recursive deallocation costs (~500us for state trie roots) on hot paths.
-static DROP_SENDER: LazyLock<Sender<Box<dyn Send>>> = LazyLock::new(|| {
-    let (tx, rx) = channel::<Box<dyn Send>>();
+static DROP_SENDER: LazyLock<SyncSender<Box<dyn Send>>> = LazyLock::new(|| {
+    let (tx, rx) = sync_channel::<Box<dyn Send>>(DROP_QUEUE_CAP);
     std::thread::Builder::new()
         .name("drop_thread".to_string())
         .spawn(move || for _ in rx {})
         .expect("failed to spawn drop thread");
     tx
 });
+
+/// Offloads dropping `val` to [`DROP_SENDER`] when queue capacity is available, falling back
+/// to synchronous drop on the calling thread when the drop queue is full.
+#[inline]
+fn defer_drop<T: Send + 'static>(val: T) {
+    let _ = DROP_SENDER.try_send(Box::new(val));
+}
 
 // Result type for execute_block_pipeline
 type BlockExecutionPipelineResult = (
@@ -332,6 +343,10 @@ impl std::fmt::Debug for FcuPoolMaintenance {
 struct CarriedSlot {
     state: Option<CarriedState>,
     #[cfg(feature = "rayon")]
+    pending: Option<(u64, H256, Fork, ethrex_vm::backends::levm::CarriedEntries)>,
+    #[cfg(feature = "rayon")]
+    worker_running: bool,
+    #[cfg(feature = "rayon")]
     generation: u64,
 }
 
@@ -373,39 +388,123 @@ impl CarriedCache {
     ) {
         #[cfg(feature = "rayon")]
         {
-            let my_gen = {
+            // Coalesce into a single latest-pending slot so bursts of candidate/catch-up blocks
+            // never accumulate unbounded `CarriedEntries` in background queues or run
+            // `carry_block_writes` on already-superseded blocks.
+            let (spawn_worker, old_state, old_pending) = {
                 let Ok(mut slot) = self.0.lock() else {
-                    let _ = DROP_SENDER.send(Box::new(entries));
+                    defer_drop(entries);
                     return;
                 };
-                if let Some(old) = slot.state.take() {
-                    let _ = DROP_SENDER.send(Box::new(old));
-                }
+                let old_state = slot.state.take();
                 slot.generation = slot.generation.wrapping_add(1);
-                slot.generation
-            };
-            let shared = self.0.clone();
-            ethrex_vm::backends::levm::spawn_warm_io(move || {
-                let carried_entries = ethrex_vm::backends::levm::carry_block_writes(entries);
-                if let Ok(mut slot) = shared.lock()
-                    && slot.generation == my_gen
-                {
-                    slot.state = Some(CarriedState {
-                        block_hash,
-                        fork,
-                        entries: carried_entries,
-                    });
+                let my_gen = slot.generation;
+                let old_pending = slot.pending.replace((my_gen, block_hash, fork, entries));
+                let spawn_worker = if !slot.worker_running {
+                    slot.worker_running = true;
+                    true
                 } else {
-                    let _ = DROP_SENDER.send(Box::new(carried_entries));
+                    false
+                };
+                (spawn_worker, old_state, old_pending)
+            };
+            if let Some(old) = old_state {
+                defer_drop(old);
+            }
+            if let Some(old) = old_pending {
+                defer_drop(old);
+            }
+            if !spawn_worker {
+                return;
+            }
+            let shared = self.0.clone();
+            let shared_fallback = self.0.clone();
+            let enqueued = ethrex_vm::backends::levm::spawn_warm_io(move || {
+                struct ResetWorkerGuard {
+                    shared: Arc<std::sync::Mutex<CarriedSlot>>,
+                    active: bool,
+                }
+                impl Drop for ResetWorkerGuard {
+                    fn drop(&mut self) {
+                        if self.active
+                            && let Ok(mut slot) = self.shared.lock()
+                        {
+                            slot.worker_running = false;
+                        }
+                    }
+                }
+                let mut guard = ResetWorkerGuard {
+                    shared: shared.clone(),
+                    active: true,
+                };
+                loop {
+                    let next = {
+                        let Ok(mut slot) = shared.lock() else {
+                            return;
+                        };
+                        let Some(pending) = slot.pending.take() else {
+                            slot.worker_running = false;
+                            guard.active = false;
+                            return;
+                        };
+                        if pending.0 != slot.generation {
+                            // Already superseded before work began; drop without running.
+                            drop(slot);
+                            defer_drop(pending);
+                            continue;
+                        }
+                        pending
+                    };
+                    let (my_gen, hash, fork, entries) = next;
+                    let carried_entries = ethrex_vm::backends::levm::carry_block_writes(entries);
+                    let mut stale_entries = None;
+                    {
+                        let Ok(mut slot) = shared.lock() else {
+                            defer_drop(carried_entries);
+                            return;
+                        };
+                        if slot.generation == my_gen {
+                            slot.state = Some(CarriedState {
+                                block_hash: hash,
+                                fork,
+                                entries: carried_entries,
+                            });
+                        } else {
+                            stale_entries = Some(carried_entries);
+                        }
+                        if slot.pending.is_none() {
+                            slot.worker_running = false;
+                            guard.active = false;
+                            drop(slot);
+                            if let Some(stale) = stale_entries {
+                                defer_drop(stale);
+                            }
+                            return;
+                        }
+                    }
+                    if let Some(stale) = stale_entries {
+                        defer_drop(stale);
+                    }
                 }
             });
+            if !enqueued {
+                // Background I/O queue is saturated: clear the pending carry job so
+                // `worker_running` never wedges and memory is freed immediately.
+                let dropped_pending = shared_fallback.lock().ok().and_then(|mut slot| {
+                    slot.worker_running = false;
+                    slot.pending.take()
+                });
+                if let Some(pending) = dropped_pending {
+                    defer_drop(pending);
+                }
+            }
         }
         #[cfg(not(feature = "rayon"))]
         {
             let carried_entries = ethrex_vm::backends::levm::carry_block_writes(entries);
             if let Ok(mut slot) = self.0.lock() {
                 if let Some(old) = slot.state.take() {
-                    let _ = DROP_SENDER.send(Box::new(old));
+                    defer_drop(old);
                 }
                 slot.state = Some(CarriedState {
                     block_hash,
@@ -1077,7 +1176,7 @@ impl Blockchain {
         let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> = match prewarmed {
             Some(entry) => entry.cache,
             None => Arc::new(CachingDatabase::new(
-                original_store,
+                original_store.clone(),
                 self.options.precompile_cache_enabled,
             )),
         };
@@ -1099,11 +1198,16 @@ impl Blockchain {
         let warmed_owned = (bal.is_none() && !collect_witness)
             .then(|| ethrex_vm::backends::levm::WarmedTxs::new(block.body.transactions.len()));
         let warmed = warmed_owned.as_ref();
+        // Register parent store identity synchronously BEFORE spawning the warmer or starting
+        // execution so `same_parent_store` is guaranteed true from TX 0 even without prewarm.
+        #[cfg(feature = "rayon")]
+        if let Some(warmed) = warmed {
+            warmed.set_parent_store(&caching_store);
+        }
         #[cfg(feature = "rayon")]
         if let (Some(warmed), Some(prewarmed_txs)) = (warmed, prewarmed_txs.as_deref())
             && block_fork < Fork::Amsterdam
         {
-            warmed.set_parent_store(&caching_store);
             let seeded = warmed.seed_from_prewarmed(
                 &block.body.transactions,
                 &block.header,
@@ -1542,14 +1646,7 @@ impl Blockchain {
                             return Err(InvalidBlockError::BlockAccessListHashMismatch.into());
                         }
 
-                        // Hand this block's cache entries off to the async carry worker so
-                        // `carry_block_writes` (and any SELFDESTRUCT `retain` / cap-reset drop)
-                        // runs completely off the `engine_newPayload` critical path.
                         let exec_end_instant = Instant::now();
-                        if carry && let Some(entries) = vm.db.store.take_entries() {
-                            carried.store_async(block.hash(), block_fork, entries);
-                        }
-
                         Ok((execution_result, produced_bal, exec_end_instant))
                     }))
                     .unwrap_or_else(|_| {
@@ -1578,11 +1675,29 @@ impl Blockchain {
         // Offload dropping `WarmedTxs` (hundreds of tx read/write sets + overlay maps) off the
         // `engine_newPayload` critical path.
         if let Some(warmed_owned) = warmed_owned {
-            let _ = DROP_SENDER.send(Box::new(warmed_owned));
+            defer_drop(warmed_owned);
         }
         let (account_updates_list, streaming_witness, merkle_start_instant, merkle_end_instant) =
             merkleization_result?;
         let (execution_result, produced_bal, exec_end_instant) = execution_result?;
+
+        // Extract carried entries AFTER `warm_handle.join()` and drop `vm.db.store`'s
+        // `CachingDatabase` ref BEFORE handing off to `carried.store_async`, so the
+        // background carry worker owns `prev_carried`'s `Arc` uniquely (`Arc::try_unwrap`)
+        // and merges deltas in place with zero clone.
+        let taken_entries = if carry {
+            vm.db.store.take_entries()
+        } else {
+            None
+        };
+        vm.db.store = original_store;
+        // Without `rayon`, `caching_store` was never moved into `warm_handle`; drop the local
+        // handle before `store_async` so `Arc::try_unwrap(prev_carried)` succeeds synchronously.
+        #[cfg(not(feature = "rayon"))]
+        drop(caching_store);
+        if let Some(entries) = taken_entries {
+            carried.store_async(block.hash(), block_fork, entries);
+        }
 
         // Witness collection forces the streaming merkleizer (synthesized
         // updates are disabled above), so the streaming witness is the only
@@ -1813,7 +1928,7 @@ impl Blockchain {
                 let mut root = NodeRef::from(root);
                 let hash =
                     root.commit_sequential(Nibbles::default(), &mut state_updates, &NativeCrypto);
-                let _ = DROP_SENDER.send(Box::new(root));
+                defer_drop(root);
                 hash.finalize(&NativeCrypto)
             } else {
                 state_updates.push((Nibbles::default(), vec![RLP_NULL]));
@@ -2152,7 +2267,7 @@ impl Blockchain {
                 let mut root = NodeRef::from(root);
                 let hash =
                     root.commit_sequential(Nibbles::default(), &mut state_updates, &NativeCrypto);
-                let _ = DROP_SENDER.send(Box::new(root));
+                defer_drop(root);
                 hash.finalize(&NativeCrypto)
             } else {
                 state_updates.push((Nibbles::default(), vec![RLP_NULL]));
@@ -5212,10 +5327,12 @@ fn handle_subtrie(
                                 dirty_storage_tries.insert(prefix);
                             }
                         }
-                        // Pre-collect state trie — safe during storage
-                        // collection too, since StorageShard resolution only
-                        // dirties specific paths that get re-committed later.
-                        if state_dirty {
+                        // Pre-collect state trie ONLY while execution is still streaming
+                        // (`!routing_complete`). During `merkle_drain`, letting resolved
+                        // `StorageShard`s batch into `state_trie` before one final commit in
+                        // `collect_and_send` avoids repeatedly re-hashing upper branches and
+                        // unlocks 4/8-way SIMD Keccak batching.
+                        if state_dirty && !routing_complete {
                             let mut nodes =
                                 state_trie.commit_without_storing_sequential(&NativeCrypto);
                             nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
@@ -5332,39 +5449,61 @@ fn handle_subtrie(
                         .unwrap_or(*EMPTY_TRIE_HASH);
 
                     let is_new = !expected_shards.contains_key(&prefix);
-                    for (key, value) in account_storage {
-                        let hashed_key = keccak(key);
-                        let bucket = hashed_key.as_fixed_bytes()[0] >> 4;
-                        *expected_shards.entry(prefix).or_insert(0u16) |= 1 << bucket;
-                        if bucket == index {
-                            // Local storage: buffer for a prefetched batch flush.
-                            let buf = storage_buffer
-                                .entry(prefix)
-                                .or_insert_with(|| (storage_root, Vec::new()));
-                            buf.1.push((hashed_key, value));
-                            if buf.1.len() >= STREAM_STORAGE_FLUSH_BATCH {
-                                let (root, slots) = storage_buffer
-                                    .remove(&prefix)
-                                    .expect("buffer just inserted");
-                                flush_storage_buffer(
-                                    &mut storage_tries,
-                                    &storage,
-                                    parent_state_root,
-                                    prefix,
-                                    root,
-                                    slots,
-                                )?;
-                                dirty_storage_tries.insert(prefix);
+                    let mut route_slot =
+                        |hashed_key: H256, value: U256| -> Result<(), StoreError> {
+                            let bucket = hashed_key.as_fixed_bytes()[0] >> 4;
+                            *expected_shards.entry(prefix).or_insert(0u16) |= 1 << bucket;
+                            if bucket == index {
+                                // Local storage: buffer for a prefetched batch flush.
+                                let buf = storage_buffer
+                                    .entry(prefix)
+                                    .or_insert_with(|| (storage_root, Vec::new()));
+                                buf.1.push((hashed_key, value));
+                                if buf.1.len() >= STREAM_STORAGE_FLUSH_BATCH {
+                                    let (root, slots) = storage_buffer
+                                        .remove(&prefix)
+                                        .expect("buffer just inserted");
+                                    flush_storage_buffer(
+                                        &mut storage_tries,
+                                        &storage,
+                                        parent_state_root,
+                                        prefix,
+                                        root,
+                                        slots,
+                                    )?;
+                                    dirty_storage_tries.insert(prefix);
+                                }
+                            } else {
+                                senders[bucket as usize]
+                                    .send(WorkerRequest::MerklizeStorage {
+                                        prefix,
+                                        key: hashed_key,
+                                        value,
+                                        storage_root,
+                                    })
+                                    .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
                             }
-                        } else {
-                            senders[bucket as usize]
-                                .send(WorkerRequest::MerklizeStorage {
-                                    prefix,
-                                    key: hashed_key,
-                                    value,
-                                    storage_root,
-                                })
-                                .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
+                            Ok(())
+                        };
+                    if account_storage.len() >= 4 {
+                        // Use 4/8-way SIMD Keccak batching for multi-slot account updates.
+                        let items: Vec<(H256, U256)> = account_storage.into_iter().collect();
+                        let mut out_hashes = [[0u8; 32]; 8];
+                        for chunk in items.chunks(8) {
+                            let inputs: [&[u8]; 8] = std::array::from_fn(|j| {
+                                chunk.get(j).map_or(&[][..], |(k, _)| k.as_bytes())
+                            });
+                            NativeCrypto.keccak256_batch(
+                                &inputs[..chunk.len()],
+                                &mut out_hashes[..chunk.len()],
+                            );
+                            for (j, &(_, value)) in chunk.iter().enumerate() {
+                                route_slot(H256(out_hashes[j]), value)?;
+                            }
+                        }
+                    } else {
+                        for (key, value) in account_storage {
+                            route_slot(keccak(key), value)?;
                         }
                     }
                     if is_new {
@@ -5488,7 +5627,7 @@ fn handle_subtrie(
                                 &mut state.nodes,
                                 &NativeCrypto,
                             );
-                            let _ = DROP_SENDER.send(Box::new(root));
+                            defer_drop(root);
                             hash.finalize(&NativeCrypto)
                         } else {
                             state.nodes.push((Nibbles::default(), vec![RLP_NULL]));
@@ -5685,18 +5824,27 @@ fn branchify(node: Node) -> Box<BranchNode> {
 }
 
 fn collect_trie(index: u8, mut trie: Trie) -> Result<(Box<BranchNode>, Vec<TrieNode>), TrieError> {
-    let root = branchify(
-        trie.root_node()?
+    let root_node = trie.root_node()?;
+    // Detach `trie.root` BEFORE committing so `Arc::unwrap_or_clone` and `ensure_unique_dirty`
+    // see strong_count == 1 and never copy dirty branch/extension nodes.
+    trie.root = NodeRef::default();
+    let mut root = branchify(
+        root_node
             .map(Arc::unwrap_or_clone)
             .unwrap_or_else(|| Node::Branch(Box::default())),
     );
-    trie.root = Node::Branch(root).into();
-    let (_, mut nodes) = trie.collect_changes_since_last_hash_sequential(&NativeCrypto);
-    nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
-
-    let Some(Node::Branch(root)) = trie.root_node()?.map(Arc::unwrap_or_clone) else {
-        return Err(TrieError::InvalidInput);
-    };
+    // Commit ONLY shard `index`'s child (skipping root BranchNode RLP+Keccak, the 15 other
+    // shard siblings, redundant `hash_no_commit`, and `nodes.retain`), then keep any
+    // `pending_removal` tombstones belonging to shard `index`.
+    let mut nodes = Vec::new();
+    root.choices[index as usize].commit_sequential(
+        Nibbles::from_hex(vec![index]),
+        &mut nodes,
+        &NativeCrypto,
+    );
+    trie.drain_pending_removals_for_shard(index, &mut nodes);
+    // Offload dropping the `Trie` (dirty set, DB wrapper) off `merkle_drain`.
+    defer_drop(trie);
     Ok((root, nodes))
 }
 
@@ -5897,7 +6045,7 @@ pub fn compute_sharded_storage_root(
 
     let mut root_ref = NodeRef::from(root_node);
     let root_hash = root_ref.commit(Nibbles::default(), &mut nodes, &NativeCrypto);
-    let _ = DROP_SENDER.send(Box::new(root_ref));
+    defer_drop(root_ref);
 
     Ok((root_hash.finalize(&NativeCrypto), nodes))
 }

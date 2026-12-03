@@ -4024,25 +4024,27 @@ impl Store {
         Ok(Some(self.latest_block_header.get().hash()))
     }
 
-    /// Updates the canonical chain.
+    /// Acquires the forkchoice serialization lock so callers (such as
+    /// `ethrex_blockchain::fork_choice`) can run ancestry validation, head
+    /// invalidation, and `forkchoice_update_locked` atomically with respect to
+    /// concurrent forkchoice updates.
+    pub async fn lock_fcu(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.fcu_lock.lock().await
+    }
+
+    /// Updates the canonical chain while the caller already holds [`Self::lock_fcu`].
     /// Inserts new canonical blocks, removes blocks beyond the new head,
     /// and updates the head, safe, and finalized block pointers.
     /// All operations are performed in a single database transaction.
-    pub async fn forkchoice_update(
+    pub async fn forkchoice_update_locked(
         &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
     ) -> Result<(), StoreError> {
-        // Serialize concurrent forkchoice updates. Without this, two callers
-        // could interleave their `latest_block_header` cache updates with each
-        // other's DB writes, leaving the cache inconsistent with the DB or
-        // letting a later caller's write reorder relative to the cache update
-        // order (see the TOCTOU discussion around canonical/latest drift).
-        let _guard = self.fcu_lock.lock().await;
-
         // Updates first the latest_block_header to avoid nonce inconsistencies #3927.
         // Snapshot the previous header so we can roll the cache back if the DB
         // write fails — otherwise the cache would point at a block the DB does
@@ -4091,6 +4093,35 @@ impl Store {
         }
 
         Ok(())
+    }
+
+    /// Updates the canonical chain.
+    /// Inserts new canonical blocks, removes blocks beyond the new head,
+    /// and updates the head, safe, and finalized block pointers.
+    /// All operations are performed in a single database transaction.
+    pub async fn forkchoice_update(
+        &self,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
+        // Serialize concurrent forkchoice updates. Without this, two callers
+        // could interleave their `latest_block_header` cache updates with each
+        // other's DB writes, leaving the cache inconsistent with the DB or
+        // letting a later caller's write reorder relative to the cache update
+        // order (see the TOCTOU discussion around canonical/latest drift).
+        let guard = self.fcu_lock.lock().await;
+        self.forkchoice_update_locked(
+            &guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+        )
+        .await
     }
 
     /// Updates the dedicated safe-commit-root cell with the given state root,
@@ -4704,44 +4735,61 @@ impl Store {
     /// count (async_io is off, so a single multi_get runs at QD1). Mirrors the
     /// storage flat-KV batch path. Dedups first so shared shallow prefixes are
     /// read once.
+    /// Runs a sorted, sharded `warm_multi_get` over `keys` on a globally bounded
+    /// persistent worker pool so `io_uring` ring allocation stays strictly bounded
+    /// (never spawning ephemeral per-call shard threads). Dedups first so shared
+    /// shallow prefixes are read once.
     fn warm_trie_node_keys(
         &self,
         table: &'static str,
         mut keys: Vec<Vec<u8>>,
     ) -> Result<usize, StoreError> {
+        use rayon::prelude::*;
+        static TRIE_WARM_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> =
+            std::sync::OnceLock::new();
+
         if keys.is_empty() {
             return Ok(0);
         }
         keys.sort_unstable();
         keys.dedup();
 
-        let shards = shard_count(keys.len());
         let read_view = self.backend.begin_read()?;
-        if shards <= 1 {
-            let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-            return Ok(read_view.warm_multi_get(table, &refs));
-        }
-        let chunk = keys.len().div_ceil(shards);
         let rv = read_view.as_ref();
-        let hits = std::thread::scope(|scope| {
-            let handles: Vec<_> = keys
-                .chunks(chunk)
-                .map(|ck| {
-                    scope.spawn(move || {
+        let pool = TRIE_WARM_POOL.get_or_init(|| {
+            let threads = ethrex_common::utils::effective_fast_cpus().clamp(2, 16);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("trie-warm-{i}"))
+                .build()
+                .ok()
+        });
+        let Some(pool) = pool.as_ref() else {
+            // Fallback when the dedicated pool could not be created: avoid `warm_multi_get`
+            // (and its per-thread `io_uring` ring) on arbitrary caller threads.
+            let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let hits = rv
+                .multi_get(table, &refs)
+                .into_iter()
+                .filter(|r| matches!(r, Ok(Some(_))))
+                .count();
+            return Ok(hits);
+        };
+        let shards = shard_count(keys.len()).min(pool.current_num_threads());
+        let chunk = keys.len().div_ceil(shards.max(1));
+        let hits: usize = pool.install(|| {
+            if shards <= 1 {
+                let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+                rv.warm_multi_get(table, &refs)
+            } else {
+                keys.par_chunks(chunk)
+                    .map(|ck| {
                         let refs: Vec<&[u8]> = ck.iter().map(|k| k.as_slice()).collect();
                         // Warm-only: keep cache population without copying pinned slices.
                         rv.warm_multi_get(table, &refs)
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                // Best-effort warming: a panicked shard contributes 0 hits rather
-                // than re-panicking. The caller treats this prefetch as best-effort
-                // (missing nodes are just cold-read by the walk), so a shard hiccup
-                // must not unwind block processing.
-                .map(|h| h.join().unwrap_or(0))
-                .sum::<usize>()
+                    .sum()
+            }
         });
         Ok(hits)
     }

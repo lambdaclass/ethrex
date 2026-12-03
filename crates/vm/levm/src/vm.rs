@@ -425,6 +425,12 @@ impl Substate {
         }
     }
 
+    /// Extract all logs in order by moving out of the substate (zero clone).
+    #[inline]
+    pub fn take_logs(&mut self) -> Vec<Log> {
+        std::mem::take(&mut self.logs)
+    }
+
     /// Extract all logs in order.
     #[inline]
     pub fn extract_logs(&self) -> Vec<Log> {
@@ -3151,6 +3157,80 @@ impl<'a> VM<'a> {
                         let _ = frame.stack.push_u64(val);
                         continue;
                     }
+                    // PUSH20 (0x73) — addresses
+                    0x73 if frame.gas_remaining >= 3 && frame.stack.offset > 0 => {
+                        let buf = frame.bytecode.dispatch_buf();
+                        let pc = frame.pc;
+                        if let Some(bytes) = buf.get(pc..pc + 20)
+                            && let Ok(arr) = <[u8; 20]>::try_from(bytes)
+                        {
+                            let limb0 = u64::from_be_bytes([
+                                arr[12], arr[13], arr[14], arr[15], arr[16], arr[17], arr[18],
+                                arr[19],
+                            ]);
+                            let limb1 = u64::from_be_bytes([
+                                arr[4], arr[5], arr[6], arr[7], arr[8], arr[9], arr[10], arr[11],
+                            ]);
+                            let limb2 =
+                                u64::from(u32::from_be_bytes([arr[0], arr[1], arr[2], arr[3]]));
+                            frame.gas_remaining -= 3;
+                            frame.pc = pc + 20;
+                            let _ = frame.stack.push(U256([limb0, limb1, limb2, 0]));
+                            continue;
+                        }
+                    }
+                    // PUSH32 (0x7F) — 256-bit constants & masks
+                    0x7F if frame.gas_remaining >= 3 && frame.stack.offset > 0 => {
+                        let buf = frame.bytecode.dispatch_buf();
+                        let pc = frame.pc;
+                        if let Some(bytes) = buf.get(pc..pc + 32)
+                            && let Ok(arr) = <[u8; 32]>::try_from(bytes)
+                        {
+                            frame.gas_remaining -= 3;
+                            frame.pc = pc + 32;
+                            let _ = frame
+                                .stack
+                                .push(ethrex_common::utils::u256_from_big_endian_const(arr));
+                            continue;
+                        }
+                    }
+                    // CALLER (0x33), CALLVALUE (0x34), CALLDATASIZE (0x36), RETURNDATASIZE (0x3D), GAS (0x5A)
+                    0x33 if frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
+                        let b = frame.msg_sender.as_fixed_bytes();
+                        let limb0 = u64::from_be_bytes([
+                            b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19],
+                        ]);
+                        let limb1 =
+                            u64::from_be_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]);
+                        let limb2 = u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                        frame.gas_remaining -= 2;
+                        let _ = frame.stack.push(U256([limb0, limb1, limb2, 0]));
+                        continue;
+                    }
+                    0x34 if frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
+                        frame.gas_remaining -= 2;
+                        let val = frame.msg_value;
+                        let _ = frame.stack.push(val);
+                        continue;
+                    }
+                    0x36 if frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
+                        frame.gas_remaining -= 2;
+                        let len = frame.calldata.len() as u64;
+                        let _ = frame.stack.push_u64(len);
+                        continue;
+                    }
+                    0x3D if frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
+                        frame.gas_remaining -= 2;
+                        let len = frame.sub_return_data.len() as u64;
+                        let _ = frame.stack.push_u64(len);
+                        continue;
+                    }
+                    0x5A if frame.gas_remaining >= 2 && frame.stack.offset > 0 => {
+                        frame.gas_remaining -= 2;
+                        let rem = frame.gas_remaining as u64;
+                        let _ = frame.stack.push_u64(rem);
+                        continue;
+                    }
                     // DUP1..DUP16 (0x80..=0x8F)
                     0x80..=0x8F if frame.gas_remaining >= 3 => {
                         let depth = (opcode - 0x80) as usize;
@@ -4045,7 +4125,7 @@ impl<'a> VM<'a> {
         // Only include logs if transaction succeeded. When a transaction reverts,
         // no logs should be emitted (including EIP-7708 Transfer logs).
         let logs = if ctx_result.is_success() {
-            self.substate.extract_logs()
+            self.substate.take_logs()
         } else {
             Vec::new()
         };
