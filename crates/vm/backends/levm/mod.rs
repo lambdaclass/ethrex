@@ -1,3 +1,5 @@
+#[cfg(feature = "rayon")]
+mod calldata_accounts;
 pub mod db;
 mod tracing;
 
@@ -5683,6 +5685,45 @@ fn store_reads_are_cold() -> bool {
     COLD_STORE.is_cold()
 }
 
+/// At most this many code reads per block for accounts named in calldata. The account
+/// reads are bounded by the scan's block cap; this bounds the bytecode, which is larger and
+/// costs jumpdest analysis on top of the read.
+#[cfg(feature = "rayon")]
+const CALLDATA_WARM_MAX_CODES: usize = 128;
+
+/// Reads `accounts` through `store`, which keeps what it reads, in parallel chunks of
+/// [`BAL_WARM_CHUNK_ACCOUNTS`] on the calling thread's pool, then the code of those with
+/// code, up to [`CALLDATA_WARM_MAX_CODES`] code hashes in all. A chunk does not start, and
+/// a started chunk reads no code, once `cancelled` is set.
+///
+/// The reads are not measured and do not feed the cold-store classifier: most of these
+/// accounts are guesses, and a guess that names no account is answered without touching
+/// the disk, which would make the store look warmer than it is.
+#[cfg(feature = "rayon")]
+fn warm_calldata_accounts(store: &Arc<dyn Database>, accounts: &[Address], cancelled: &AtomicBool) {
+    let codes_left = AtomicUsize::new(CALLDATA_WARM_MAX_CODES);
+    accounts
+        .par_chunks(BAL_WARM_CHUNK_ACCOUNTS)
+        .for_each(|chunk| {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok((mut code_hashes, _)) = store.prefetch_accounts_batched(chunk, false) else {
+                return;
+            };
+            let mut taken = 0;
+            #[allow(deprecated)]
+            let _ = codes_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                taken = left.min(code_hashes.len());
+                Some(left - taken)
+            });
+            code_hashes.truncate(taken);
+            if !code_hashes.is_empty() && !cancelled.load(Ordering::Relaxed) {
+                let _ = store.prefetch_codes(&code_hashes);
+            }
+        });
+}
+
 /// Controls whether a [`fetch_misses`] call feeds the global cold-store classifier.
 /// Tier-3 [`ReadAhead`] uses [`FetchSampling::LocalOnly`] so cold outlier transactions
 /// cannot trip full-block cold discovery on subsequent blocks.
@@ -9486,78 +9527,92 @@ impl LEVM {
                     record_account(withdrawal.address);
                 }
 
-                let (_, warmed) = rayon::join(
-                    || {
-                        let mut acct_chunks = prefetch_accounts.chunks(PREFETCH_ACCOUNT_CHUNK);
-                        let mut slot_chunks = prefetch_slots.chunks(PREFETCH_SLOT_CHUNK);
-                        loop {
-                            if should_stop() {
-                                break;
-                            }
-                            let accts = acct_chunks.next();
-                            let slots = slot_chunks.next();
-                            if accts.is_none() && slots.is_none() {
-                                break;
-                            }
-                            match (accts, slots) {
-                                (Some(a), Some(s)) => {
-                                    rayon::join(
-                                        || {
-                                            if let Ok((_, counts)) =
-                                                prefetch_store.prefetch_accounts_batched(a, true)
-                                            {
-                                                sampler.record_static_counts(counts);
-                                            }
-                                        },
-                                        || {
-                                            if let Ok(counts) =
-                                                prefetch_store.prefetch_storage_batched(s, true)
-                                            {
-                                                sampler.record_static_counts(counts);
-                                            }
-                                        },
-                                    );
-                                }
-                                (Some(a), None) => {
-                                    let Ok((_, counts)) =
-                                        prefetch_store.prefetch_accounts_batched(a, true)
-                                    else {
-                                        break;
-                                    };
-                                    sampler.record_static_counts(counts);
-                                }
-                                (None, Some(s)) => {
-                                    let Ok(counts) =
-                                        prefetch_store.prefetch_storage_batched(s, true)
-                                    else {
-                                        break;
-                                    };
-                                    sampler.record_static_counts(counts);
-                                }
-                                (None, None) => break,
-                            }
-                        }
-                    },
-                    || {
-                        Self::warm_units_discovering(
-                            units,
+                // The accounts the calldata names are read on the block access list warmer's
+                // pool, which waits on storage rather than on cores and is otherwise idle on
+                // blocks without a list, so the transactions' warming neither waits for them
+                // nor gives up a thread to them. Not gated on `discovery`: a block warmed from
+                // the mempool still holds transactions the mempool never saw.
+                bal_warm_pool().in_place_scope(|scope| {
+                    scope.spawn(|_| {
+                        let accounts = calldata_accounts::block_calldata_accounts(
                             &txs_with_sender,
-                            &block.header,
-                            store.clone(),
-                            vm_type,
-                            crypto,
                             &should_stop,
-                            writes,
-                            results,
-                            discovery,
-                            cold,
-                            sampler,
-                            &discovery_gas,
-                            wave1_done,
-                        )
-                    },
-                );
-                warmed
+                        );
+                        warm_calldata_accounts(&prefetch_store, &accounts, cancelled);
+                    });
+                    let (_, warmed) = rayon::join(
+                        || {
+                            let mut acct_chunks = prefetch_accounts.chunks(PREFETCH_ACCOUNT_CHUNK);
+                            let mut slot_chunks = prefetch_slots.chunks(PREFETCH_SLOT_CHUNK);
+                            loop {
+                                if should_stop() {
+                                    break;
+                                }
+                                let accts = acct_chunks.next();
+                                let slots = slot_chunks.next();
+                                if accts.is_none() && slots.is_none() {
+                                    break;
+                                }
+                                match (accts, slots) {
+                                    (Some(a), Some(s)) => {
+                                        rayon::join(
+                                            || {
+                                                if let Ok((_, counts)) = prefetch_store
+                                                    .prefetch_accounts_batched(a, true)
+                                                {
+                                                    sampler.record_static_counts(counts);
+                                                }
+                                            },
+                                            || {
+                                                if let Ok(counts) =
+                                                    prefetch_store.prefetch_storage_batched(s, true)
+                                                {
+                                                    sampler.record_static_counts(counts);
+                                                }
+                                            },
+                                        );
+                                    }
+                                    (Some(a), None) => {
+                                        let Ok((_, counts)) =
+                                            prefetch_store.prefetch_accounts_batched(a, true)
+                                        else {
+                                            break;
+                                        };
+                                        sampler.record_static_counts(counts);
+                                    }
+                                    (None, Some(s)) => {
+                                        let Ok(counts) =
+                                            prefetch_store.prefetch_storage_batched(s, true)
+                                        else {
+                                            break;
+                                        };
+                                        sampler.record_static_counts(counts);
+                                    }
+                                    (None, None) => break,
+                                }
+                            }
+                        },
+                        || {
+                            Self::warm_units_discovering(
+                                units,
+                                &txs_with_sender,
+                                &block.header,
+                                store.clone(),
+                                vm_type,
+                                crypto,
+                                &should_stop,
+                                writes,
+                                results,
+                                discovery,
+                                cold,
+                                sampler,
+                                &discovery_gas,
+                                wave1_done,
+                            )
+                        },
+                    );
+                    warmed
+                })
             } else {
                 // Warm store: launch Wave-1 immediately without serial static-prefetch scan or
                 // write-lock contention against Core 0's TX 0.
@@ -16767,5 +16822,113 @@ mod read_ahead_retry_tests {
                 .is_err()
         );
         assert_eq!(reads.load(Ordering::Relaxed), 0);
+    }
+}
+#[cfg(all(test, feature = "rayon"))]
+mod calldata_warm_tests {
+    use super::*;
+    use ethrex_common::types::{AccountState, ChainConfig, CodeMetadata};
+    use ethrex_levm::db::CachingDatabase;
+    use ethrex_levm::errors::DatabaseError;
+
+    /// Every account exists and has its own code, whose hash is the address padded to 32
+    /// bytes. Counts the reads that reach it.
+    #[derive(Default)]
+    struct CountingStore {
+        account_reads: AtomicUsize,
+        code_reads: AtomicUsize,
+    }
+
+    fn code_hash(address: Address) -> H256 {
+        H256::from_slice(&[address.as_bytes(), &[0u8; 12]].concat())
+    }
+
+    impl Database for CountingStore {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            self.account_reads.fetch_add(1, Ordering::Relaxed);
+            Ok(AccountState {
+                code_hash: code_hash(address),
+                ..Default::default()
+            })
+        }
+        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Err(DatabaseError::Custom("not needed".into()))
+        }
+        fn get_account_code(&self, hash: H256) -> Result<Code, DatabaseError> {
+            self.code_reads.fetch_add(1, Ordering::Relaxed);
+            Ok(Code::from_bytecode_unchecked(
+                Bytes::from_static(&[0x00]),
+                hash,
+            ))
+        }
+        fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata { length: 1 })
+        }
+    }
+
+    fn accounts(count: usize) -> Vec<Address> {
+        (0..count)
+            .map(|n| {
+                let mut bytes = [0x80; 20];
+                bytes[12..].copy_from_slice(&(n as u64).to_be_bytes());
+                Address::from(bytes)
+            })
+            .collect()
+    }
+
+    fn caching(inner: &Arc<CountingStore>) -> Arc<dyn Database> {
+        Arc::new(CachingDatabase::new(inner.clone(), false))
+    }
+
+    #[test]
+    fn reads_each_account_once_and_caps_code_reads() {
+        let inner = Arc::new(CountingStore::default());
+        let store = caching(&inner);
+        let named = accounts(3 * CALLDATA_WARM_MAX_CODES);
+        warm_calldata_accounts(&store, &named, &AtomicBool::new(false));
+        assert_eq!(inner.account_reads.load(Ordering::Relaxed), named.len());
+        assert_eq!(
+            inner.code_reads.load(Ordering::Relaxed),
+            CALLDATA_WARM_MAX_CODES
+        );
+        for address in &named {
+            assert!(store.cached_account_state(*address).is_some());
+        }
+    }
+
+    #[test]
+    fn reads_nothing_once_cancelled() {
+        let inner = Arc::new(CountingStore::default());
+        let store = caching(&inner);
+        warm_calldata_accounts(&store, &accounts(300), &AtomicBool::new(true));
+        assert_eq!(inner.account_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.code_reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn reads_nothing_the_cache_already_holds() {
+        let inner = Arc::new(CountingStore::default());
+        let store = caching(&inner);
+        let named = accounts(CALLDATA_WARM_MAX_CODES / 2);
+        warm_calldata_accounts(&store, &named, &AtomicBool::new(false));
+        let accounts_read = inner.account_reads.load(Ordering::Relaxed);
+        let codes_read = inner.code_reads.load(Ordering::Relaxed);
+        assert_eq!((accounts_read, codes_read), (named.len(), named.len()));
+        warm_calldata_accounts(&store, &named, &AtomicBool::new(false));
+        assert_eq!(inner.account_reads.load(Ordering::Relaxed), accounts_read);
+        assert_eq!(inner.code_reads.load(Ordering::Relaxed), codes_read);
+    }
+
+    #[test]
+    fn empty_list_reads_nothing() {
+        let inner = Arc::new(CountingStore::default());
+        warm_calldata_accounts(&caching(&inner), &[], &AtomicBool::new(false));
+        assert_eq!(inner.account_reads.load(Ordering::Relaxed), 0);
     }
 }
