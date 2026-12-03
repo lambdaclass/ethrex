@@ -17,7 +17,7 @@ use ethrex_common::{
     types::{AccountState, AccountStateSlimCodec},
 };
 
-use super::constants::MAX_RESPONSE_BYTES;
+use super::constants::{HASH_MAX, MAX_RESPONSE_BYTES};
 use super::error::SnapError;
 use super::proof_to_encodable;
 
@@ -257,24 +257,37 @@ pub async fn process_storage_ranges_request_bounded(
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
         // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
         // budget alone wouldn't bound the walk. Partial responses are protocol-legal.
-        for hashed_address in request.account_hashes.into_iter().take(MAX_SERVE_LOOKUPS) {
+        for (index, hashed_address) in request
+            .account_hashes
+            .into_iter()
+            .take(MAX_SERVE_LOOKUPS)
+            .enumerate()
+        {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
             let mut account_slots = vec![];
             let mut res_capped = false;
 
+            // The starting and limit hashes bound the first account only; every later
+            // account is served from its first slot.
+            let (starting_hash, limit_hash) = if index == 0 {
+                (request.starting_hash, request.limit_hash)
+            } else {
+                (H256::zero(), HASH_MAX)
+            };
+
             if let Some(storage_iter) =
-                store.iter_storage_from(request.root_hash, hashed_address, request.starting_hash)?
+                store.iter_storage_from(request.root_hash, hashed_address, starting_hash)?
             {
                 for (hash, data) in storage_iter {
                     if cancel.is_cancelled() {
                         return Err(SnapError::Cancelled);
                     }
-                    debug_assert!(hash >= request.starting_hash);
+                    debug_assert!(hash >= starting_hash);
                     bytes_used += 64_u64; // slot size
                     account_slots.push(StorageSlot { hash, data });
-                    if hash >= request.limit_hash || bytes_used >= byte_budget {
+                    if hash >= limit_hash || bytes_used >= byte_budget {
                         if bytes_used >= byte_budget {
                             res_capped = true;
                         }
@@ -289,13 +302,14 @@ pub async fn process_storage_ranges_request_bounded(
 
             // Generate proofs only if the response doesn't contain the full storage range for the account
             // Aka if the starting hash is not zero or if the response was capped due to byte limit
-            if !request.starting_hash.is_zero() || res_capped && !account_slots.is_empty() {
+            let proved = !starting_hash.is_zero() || res_capped && !account_slots.is_empty();
+            if proved {
                 proof.extend(proof_to_encodable(
                     store
                         .get_storage_range_proof(
                             request.root_hash,
                             hashed_address,
-                            request.starting_hash,
+                            starting_hash,
                             account_slots.last().map(|acc| acc.hash),
                         )?
                         .unwrap_or_default(),
@@ -308,7 +322,8 @@ pub async fn process_storage_ranges_request_bounded(
                 slots.push(account_slots);
             }
 
-            if bytes_used >= byte_budget {
+            // Only the last range of a reply may carry a proof.
+            if proved || bytes_used >= byte_budget {
                 break;
             }
         }
