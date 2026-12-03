@@ -96,6 +96,10 @@ where
 
 /// Runs a CPU-heavy public RPC operation with a cooperative cancellation flag and bounded
 /// remaining timeout using an already-acquired [`RpcEvmPermit`].
+///
+/// Sets the cancellation flag both on timeout AND if the awaiting RPC future is dropped
+/// (e.g. client disconnect), so an in-flight blocking worker stops promptly and releases
+/// its shared [`RpcEvmPermit`].
 pub(crate) async fn spawn_rpc_evm_blocking_with_timeout<F, T>(
     permit: RpcEvmPermit,
     remaining: Duration,
@@ -106,7 +110,15 @@ where
     F: FnOnce(Arc<AtomicBool>) -> Result<T, RpcErr> + Send + 'static,
     T: Send + 'static,
 {
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let worker_cancelled = Arc::clone(&cancelled);
     let fut = async move {
         tokio::task::spawn_blocking(move || {

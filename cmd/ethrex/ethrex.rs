@@ -228,10 +228,11 @@ fn default_rayon_threads(fast_cpus: usize) -> usize {
     fast_cpus.clamp(1, 16)
 }
 
-/// Default Tokio multi-thread worker count: bounded by fast/P-core CPUs (`2..=16`) so P2P/RPC
-/// runtime threads do not multiply alongside execution, merkle, and warming pools.
+/// Default Tokio multi-thread worker count: bounded to `2..=8` (`fast_cpus / 2`) since Engine API
+/// executes on its dedicated `block_executor` thread and CPU-heavy RPC runs on `spawn_blocking`,
+/// avoiding excess idle async worker threads alongside execution, merkle, and warming pools.
 fn default_tokio_threads(fast_cpus: usize) -> usize {
-    fast_cpus.clamp(2, 16)
+    (fast_cpus / 2).clamp(2, 8)
 }
 
 fn main() -> eyre::Result<()> {
@@ -338,8 +339,8 @@ mod tests {
         assert_eq!(default_rayon_threads(32), 16);
 
         assert_eq!(default_tokio_threads(1), 2);
-        assert_eq!(default_tokio_threads(12), 12);
-        assert_eq!(default_tokio_threads(32), 16);
+        assert_eq!(default_tokio_threads(12), 6);
+        assert_eq!(default_tokio_threads(32), 8);
 
         assert_eq!(
             resolve_tokio_thread_count_override(Err(std::env::VarError::NotPresent), 12).unwrap(),

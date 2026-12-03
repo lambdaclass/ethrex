@@ -148,6 +148,28 @@ pub trait Database: Send + Sync {
             .map(|a| self.get_account_state(*a))
             .collect()
     }
+    /// Like [`Self::get_account_states_batch`], also returning classified backing-store read
+    /// counts (excluding per-backend and trie-cache hits).
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<AccountState>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let start = std::time::Instant::now();
+        let states = self.get_account_states_batch(addresses)?;
+        Ok((
+            states,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                start.elapsed(),
+                addresses.len(),
+            ),
+        ))
+    }
     /// Batch bytecode lookup, aligned to `code_hashes`. `None` means the hash is absent
     /// from the database. Default: loop. Backends with a batched read path (e.g. rocksdb
     /// `multi_get_cf` on the account-codes table) should override this; the caching layer
@@ -161,6 +183,28 @@ pub trait Database: Send + Sync {
             .map(|h| self.get_account_code(*h).map(Some))
             .collect()
     }
+    /// Like [`Self::get_account_codes_batch`], also returning classified backing-store read
+    /// counts timed before bytecode/jumpdest decoding (excluding in-memory cache hits).
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let scope = ethrex_common::utils::backend_read_metrics::Scope::enter();
+        let codes = self.get_account_codes_batch(code_hashes)?;
+        let (disk, total) = scope.take();
+        Ok((
+            codes,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_point_reads(
+                disk, total,
+            ),
+        ))
+    }
     /// Batch storage-slot lookup. Default: loop. Backends with a batched read
     /// path (e.g. rocksdb `multi_get_cf` on the storage flat key-value table)
     /// should override this and the caching layer above will dispatch to it.
@@ -171,6 +215,28 @@ pub trait Database: Send + Sync {
         keys.iter()
             .map(|&(addr, key)| self.get_storage_value(addr, key))
             .collect()
+    }
+    /// Like [`Self::get_storage_values_batch`], also returning classified backing-store read
+    /// counts (excluding skipped non-existent accounts, per-backend cache hits, and trie-cache hits).
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let start = std::time::Instant::now();
+        let values = self.get_storage_values_batch(keys)?;
+        Ok((
+            values,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                start.elapsed(),
+                keys.len(),
+            ),
+        ))
     }
 
     /// Byte budget for warming bytecode ahead of execution, as measured by [`Code::size`].
@@ -197,6 +263,32 @@ pub trait Database: Send + Sync {
         }
         Ok(warmed)
     }
+    /// Like [`Self::prefetch_codes`], optionally measuring pure backing-store bytecode read
+    /// counts (timed before jumpdest decoding, excluding cache hits).
+    fn prefetch_codes_batched(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            u64,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let scope = measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
+        let warmed = self.prefetch_codes(code_hashes)?;
+        let counts = scope.map_or(
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            |s| {
+                let (disk, total) = s.take();
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_point_reads(
+                    disk, total,
+                )
+            },
+        );
+        Ok((warmed, counts))
+    }
     /// Prefetch a batch of accounts into the cache. Default: sequential fallback.
     fn prefetch_accounts(&self, addresses: &[Address]) -> Result<(), DatabaseError> {
         for &addr in addresses {
@@ -211,12 +303,48 @@ pub trait Database: Send + Sync {
         }
         Ok(())
     }
+    /// Returns `true` only if `address` was already resident in the pre-block carried cache
+    /// before this block's warming and execution began.
+    fn has_carried_account(&self, _address: Address) -> bool {
+        false
+    }
+    /// Returns `true` only if `(address, key)` was already resident in the pre-block carried
+    /// cache before this block's warming and execution began.
+    fn has_carried_storage(&self, _address: Address, _key: H256) -> bool {
+        false
+    }
+    /// Returns `true` only if `code_hash` was already resident in the pre-block carried cache
+    /// before this block's warming and execution began.
+    fn has_carried_code(&self, _code_hash: H256) -> bool {
+        false
+    }
     /// Prefetch a batch of accounts directly through the backend's batched `multi_get`
     /// path (e.g. RocksDB sorted `batched_multi_get_cf_opt` + `io_uring`) regardless of
-    /// [`BLOATED_BATCH_THRESHOLD`], returning non-empty `code_hash`es for follow-up code
-    /// prefetching. Default: falls back to [`Self::prefetch_accounts`].
-    fn prefetch_accounts_batched(&self, addresses: &[Address]) -> Result<Vec<H256>, DatabaseError> {
+    /// [`BLOATED_BATCH_THRESHOLD`], returning `(code_hashes, read_counts)` where
+    /// `read_counts` holds classified per-shard backing-store disk/warm counts (excluding cache hits).
+    /// Default: falls back to [`Self::prefetch_accounts`].
+    fn prefetch_accounts_batched(
+        &self,
+        addresses: &[Address],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let start = measure_io.then(std::time::Instant::now);
         self.prefetch_accounts(addresses)?;
+        let counts = start.map_or(
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            |t| {
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                    t.elapsed(),
+                    addresses.len(),
+                )
+            },
+        );
         let mut hashes = Vec::new();
         for &addr in addresses {
             if let Ok(state) = self.get_account_state(addr)
@@ -225,13 +353,28 @@ pub trait Database: Send + Sync {
                 hashes.push(state.code_hash);
             }
         }
-        Ok(hashes)
+        Ok((hashes, counts))
     }
     /// Prefetch a batch of storage slots directly through the backend's batched `multi_get`
     /// path (e.g. RocksDB sorted `batched_multi_get_cf_opt` + `io_uring`) regardless of
-    /// [`BLOATED_BATCH_THRESHOLD`]. Default: falls back to [`Self::prefetch_storage`].
-    fn prefetch_storage_batched(&self, keys: &[(Address, H256)]) -> Result<(), DatabaseError> {
-        self.prefetch_storage(keys)
+    /// [`BLOATED_BATCH_THRESHOLD`], returning classified per-shard backing-store disk/warm counts
+    /// (excluding cache hits). Default: falls back to [`Self::prefetch_storage`].
+    fn prefetch_storage_batched(
+        &self,
+        keys: &[(Address, H256)],
+        measure_io: bool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
+        let start = measure_io.then(std::time::Instant::now);
+        self.prefetch_storage(keys)?;
+        Ok(start.map_or(
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            |t| {
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                    t.elapsed(),
+                    keys.len(),
+                )
+            },
+        ))
     }
 }
 
@@ -624,6 +767,24 @@ impl Database for CachingDatabase {
         self.precompile_cache.as_ref()
     }
 
+    fn has_carried_account(&self, address: Address) -> bool {
+        self.carried
+            .get()
+            .is_some_and(|c| c.accounts.contains_key(&address))
+    }
+
+    fn has_carried_storage(&self, address: Address, key: H256) -> bool {
+        self.carried
+            .get()
+            .is_some_and(|c| c.storage.contains_key(&(address, key)))
+    }
+
+    fn has_carried_code(&self, code_hash: H256) -> bool {
+        self.carried
+            .get()
+            .is_some_and(|c| c.code.contains_key(&code_hash))
+    }
+
     fn cached_account_state(&self, address: Address) -> Option<AccountState> {
         if let Some(carried) = self.carried.get()
             && let Some(&state) = carried.accounts.get(&address)
@@ -771,6 +932,23 @@ impl Database for CachingDatabase {
     }
 
     fn prefetch_codes(&self, code_hashes: &[H256]) -> Result<u64, DatabaseError> {
+        self.prefetch_codes_batched(code_hashes, false)
+            .map(|(warmed, _)| warmed)
+    }
+
+    fn prefetch_codes_batched(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            u64,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
         let carried = self.carried.get();
         let missing: Vec<H256> = {
             let cache = self.read_code()?;
@@ -787,10 +965,17 @@ impl Database for CachingDatabase {
         };
 
         if missing.is_empty() {
-            return Ok(0);
+            return Ok((0, BatchReadCounts::ZERO));
         }
 
-        let codes = self.inner.get_account_codes_batch(&missing)?;
+        let (codes, counts) = if measure_io {
+            self.inner.get_account_codes_batch_counted(&missing)?
+        } else {
+            (
+                self.inner.get_account_codes_batch(&missing)?,
+                BatchReadCounts::ZERO,
+            )
+        };
         let mut warmed = 0u64;
         let mut cache = self.write_code()?;
         for (hash, code) in missing.into_iter().zip(codes) {
@@ -800,7 +985,7 @@ impl Database for CachingDatabase {
                 self.keep_code(&mut cache, hash, code);
             }
         }
-        Ok(warmed)
+        Ok((warmed, counts))
     }
 
     fn prefetch_accounts(&self, addresses: &[Address]) -> Result<(), DatabaseError> {
@@ -879,7 +1064,17 @@ impl Database for CachingDatabase {
         Ok(())
     }
 
-    fn prefetch_accounts_batched(&self, addresses: &[Address]) -> Result<Vec<H256>, DatabaseError> {
+    fn prefetch_accounts_batched(
+        &self,
+        addresses: &[Address],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
         let mut code_hashes = Vec::new();
         let mut seen: SeededHashSet<Address> = Default::default();
         let mut missing = Vec::new();
@@ -895,10 +1090,22 @@ impl Database for CachingDatabase {
                 missing.push(addr);
             }
         }
-        let states = match missing.as_slice() {
-            [] => return Ok(code_hashes),
-            [addr] => vec![self.inner.get_account_state(*addr)?],
-            addrs => self.inner.get_account_states_batch(addrs)?,
+        let (states, read_counts) = match missing.as_slice() {
+            [] => {
+                return Ok((
+                    code_hashes,
+                    ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+                ));
+            }
+            [addr] if !measure_io => (
+                vec![self.inner.get_account_state(*addr)?],
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ),
+            addrs if !measure_io => (
+                self.inner.get_account_states_batch(addrs)?,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ),
+            addrs => self.inner.get_account_states_batch_counted(addrs)?,
         };
         let mut by_shard: [Vec<(Address, AccountState)>; CACHE_SHARDS] =
             std::array::from_fn(|_| Vec::new());
@@ -924,10 +1131,14 @@ impl Database for CachingDatabase {
                 shard.entry(addr).or_insert(state);
             }
         }
-        Ok(code_hashes)
+        Ok((code_hashes, read_counts))
     }
 
-    fn prefetch_storage_batched(&self, keys: &[(Address, H256)]) -> Result<(), DatabaseError> {
+    fn prefetch_storage_batched(
+        &self,
+        keys: &[(Address, H256)],
+        measure_io: bool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
         let mut seen: SeededHashSet<(Address, H256)> = Default::default();
         let missing: Vec<(Address, H256)> = keys
             .iter()
@@ -936,10 +1147,19 @@ impl Database for CachingDatabase {
                 seen.insert((addr, key)) && self.cached_storage_value(addr, key).is_none()
             })
             .collect();
-        let values = match missing.as_slice() {
-            [] => return Ok(()),
-            [(addr, slot)] => vec![self.inner.get_storage_value(*addr, *slot)?],
-            batch => self.inner.get_storage_values_batch(batch)?,
+        let (values, read_counts) = match missing.as_slice() {
+            [] => {
+                return Ok(ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO);
+            }
+            [(addr, slot)] if !measure_io => (
+                vec![self.inner.get_storage_value(*addr, *slot)?],
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ),
+            batch if !measure_io => (
+                self.inner.get_storage_values_batch(batch)?,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ),
+            batch => self.inner.get_storage_values_batch_counted(batch)?,
         };
         let mut by_shard: [Vec<((Address, H256), U256)>; CACHE_SHARDS] =
             std::array::from_fn(|_| Vec::new());
@@ -962,7 +1182,7 @@ impl Database for CachingDatabase {
                 shard.entry(k).or_insert(value);
             }
         }
-        Ok(())
+        Ok(read_counts)
     }
 }
 

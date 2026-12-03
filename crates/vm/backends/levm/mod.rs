@@ -127,6 +127,16 @@ fn sequential_execution_reason(
     None
 }
 
+/// Returns `true` when LEVM will run sequential execution rather than the BAL parallel
+/// executor for this block configuration.
+pub fn will_run_sequential(
+    has_access_list: bool,
+    is_amsterdam: bool,
+    bal_parallel_exec_enabled: bool,
+) -> bool {
+    sequential_execution_reason(has_access_list, is_amsterdam, bal_parallel_exec_enabled).is_some()
+}
+
 /// Accounts per task in [`LEVM::warm_block_from_bal`]. Small enough that the first
 /// warmed states and code reach the executor within a few point reads, large enough
 /// to keep the per-chunk batch read worthwhile.
@@ -2148,7 +2158,16 @@ struct ReadAheadStats {
     accounts: AtomicU64,
     io_nanos: AtomicU64,
     execution_cold_reads: AtomicU64,
+    /// Core-0 backing-store point reads exceeding the classifier's `DISK_READ_NANOS` (120 µs)
+    /// threshold, measured directly at the `Store` backend boundary (excluding in-memory caches).
+    execution_disk_reads: AtomicU64,
+    execution_backend_reads: AtomicU64,
     execution_store_reads: AtomicU64,
+    /// Ordinary Wave-1 backing-store point reads (excluding Tier-3 read-ahead and in-memory
+    /// caches), sampled for the cold-store classifier so cold stores are detected even when
+    /// Wave-1 warms ahead of Core 0 and units exceed `WARM_PROBE_MAX_GAS`.
+    wave1_disk_reads: AtomicU64,
+    wave1_store_reads: AtomicU64,
     late_cold_reads: AtomicU64,
 }
 
@@ -2339,12 +2358,38 @@ impl ReadAhead {
         }
     }
 
-    fn count_store_read(&self, cold: bool) {
+    fn count_store_read(&self, cold: bool, _disk: bool, trigger_read_ahead: bool) {
         self.stats
             .execution_store_reads
             .fetch_add(1, Ordering::Relaxed);
-        if cold {
+        if cold && trigger_read_ahead {
             self.count_cold_read();
+        }
+    }
+
+    fn record_execution_backend_reads(&self, disk: u64, total: u64) {
+        if total > 0 {
+            self.stats
+                .execution_backend_reads
+                .fetch_add(total, Ordering::Relaxed);
+        }
+        if disk > 0 {
+            self.stats
+                .execution_disk_reads
+                .fetch_add(disk, Ordering::Relaxed);
+        }
+    }
+
+    fn record_wave1_backend_reads(&self, disk: u64, total: u64) {
+        if total > 0 {
+            self.stats
+                .wave1_store_reads
+                .fetch_add(total, Ordering::Relaxed);
+        }
+        if disk > 0 {
+            self.stats
+                .wave1_disk_reads
+                .fetch_add(disk, Ordering::Relaxed);
         }
     }
 
@@ -2508,10 +2553,13 @@ impl ReadAhead {
 
 #[cfg(feature = "rayon")]
 enum ReadAheadWatcher {
-    Execution(Arc<ReadAhead>),
+    Execution {
+        read_ahead: Arc<ReadAhead>,
+        trigger_read_ahead: bool,
+    },
     Wave1 {
         read_ahead: Arc<ReadAhead>,
-        position: usize,
+        trigger_position: Option<usize>,
         slow_reads: std::cell::Cell<u32>,
         posted: std::cell::Cell<bool>,
     },
@@ -2534,60 +2582,103 @@ pub(crate) fn timed_store_read<T>(read: impl FnOnce() -> T) -> T {
     }
     let start = std::time::Instant::now();
     let value = read();
-    let cold = start.elapsed().as_nanos() > READ_AHEAD_SLOW_READ_NANOS;
+    let elapsed_nanos = start.elapsed().as_nanos();
+    let cold = elapsed_nanos > READ_AHEAD_SLOW_READ_NANOS;
+    let disk = elapsed_nanos > DISK_READ_NANOS;
     EXECUTION_READ_AHEAD.with_borrow(|watcher| match watcher {
-        Some(ReadAheadWatcher::Execution(read_ahead)) => {
-            read_ahead.count_store_read(cold);
+        Some(ReadAheadWatcher::Execution {
+            read_ahead,
+            trigger_read_ahead,
+        }) => {
+            read_ahead.count_store_read(cold, disk, *trigger_read_ahead);
         }
         Some(ReadAheadWatcher::Wave1 {
             read_ahead,
-            position,
+            trigger_position,
             slow_reads,
             posted,
-        }) if cold && !posted.get() => {
-            let n = slow_reads.get().saturating_add(1);
-            slow_reads.set(n);
-            if n == READ_AHEAD_AFTER_COLD_READS {
-                posted.set(true);
-                read_ahead.post_wave1(*position);
+        }) => {
+            if let Some(position) = *trigger_position
+                && cold
+                && !posted.get()
+            {
+                let n = slow_reads.get().saturating_add(1);
+                slow_reads.set(n);
+                if n == READ_AHEAD_AFTER_COLD_READS {
+                    posted.set(true);
+                    read_ahead.post_wave1(position);
+                }
             }
         }
-        Some(ReadAheadWatcher::Wave1 { .. }) | None => {}
+        None => {}
     });
     value
 }
 
-/// Counts this thread's slow store reads for a block's read-ahead while active.
 #[cfg(feature = "rayon")]
-struct ReadAheadWatch;
+enum BackendReadTarget {
+    Execution(Arc<ReadAhead>),
+    Wave1(Arc<ReadAhead>),
+}
+
+/// Counts this thread's slow store reads for a block's read-ahead and records true
+/// backing-store point reads (measured at `Store`'s backend boundary) for the classifier.
+#[cfg(feature = "rayon")]
+struct ReadAheadWatch {
+    backend_scope: ethrex_common::utils::backend_read_metrics::Scope,
+    target: BackendReadTarget,
+    has_tls_watcher: bool,
+}
 
 #[cfg(feature = "rayon")]
 impl ReadAheadWatch {
-    fn start(results: &WarmedTxs) -> Self {
-        let read_ahead = results.read_ahead.clone();
-        EXECUTION_READ_AHEAD
-            .with_borrow_mut(|watched| *watched = Some(ReadAheadWatcher::Execution(read_ahead)));
-        Self
-    }
-
-    fn start_wave1(results: &WarmedTxs, position: usize) -> Self {
+    fn start(results: &WarmedTxs, trigger_read_ahead: bool) -> Self {
         let read_ahead = results.read_ahead.clone();
         EXECUTION_READ_AHEAD.with_borrow_mut(|watched| {
-            *watched = Some(ReadAheadWatcher::Wave1 {
-                read_ahead,
-                position,
-                slow_reads: std::cell::Cell::new(0),
-                posted: std::cell::Cell::new(false),
+            *watched = Some(ReadAheadWatcher::Execution {
+                read_ahead: read_ahead.clone(),
+                trigger_read_ahead,
             });
         });
-        Self
+        Self {
+            backend_scope: ethrex_common::utils::backend_read_metrics::Scope::enter(),
+            target: BackendReadTarget::Execution(read_ahead),
+            has_tls_watcher: true,
+        }
+    }
+
+    fn start_wave1(results: &WarmedTxs, trigger_position: Option<usize>) -> Self {
+        let read_ahead = results.read_ahead.clone();
+        let has_tls_watcher = trigger_position.is_some();
+        if has_tls_watcher {
+            EXECUTION_READ_AHEAD.with_borrow_mut(|watched| {
+                *watched = Some(ReadAheadWatcher::Wave1 {
+                    read_ahead: read_ahead.clone(),
+                    trigger_position,
+                    slow_reads: std::cell::Cell::new(0),
+                    posted: std::cell::Cell::new(false),
+                });
+            });
+        }
+        Self {
+            backend_scope: ethrex_common::utils::backend_read_metrics::Scope::enter(),
+            target: BackendReadTarget::Wave1(read_ahead),
+            has_tls_watcher,
+        }
     }
 }
 
 #[cfg(feature = "rayon")]
 impl Drop for ReadAheadWatch {
     fn drop(&mut self) {
-        let _ = EXECUTION_READ_AHEAD.try_with(|watched| *watched.borrow_mut() = None);
+        let (disk, total) = self.backend_scope.take();
+        match &self.target {
+            BackendReadTarget::Execution(ra) => ra.record_execution_backend_reads(disk, total),
+            BackendReadTarget::Wave1(ra) => ra.record_wave1_backend_reads(disk, total),
+        }
+        if self.has_tls_watcher {
+            let _ = EXECUTION_READ_AHEAD.try_with(|watched| *watched.borrow_mut() = None);
+        }
     }
 }
 
@@ -2777,20 +2868,58 @@ impl Database for WarmingStore {
         self.inner.prefetch_storage(keys)
     }
 
+    fn has_carried_account(&self, address: Address) -> bool {
+        self.inner.has_carried_account(address)
+    }
+
+    fn has_carried_storage(&self, address: Address, key: H256) -> bool {
+        self.inner.has_carried_storage(address, key)
+    }
+
+    fn has_carried_code(&self, code_hash: H256) -> bool {
+        self.inner.has_carried_code(code_hash)
+    }
+
+    fn prefetch_codes_batched(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            u64,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner.prefetch_codes_batched(code_hashes, measure_io)
+    }
+
     fn prefetch_accounts_batched(
         &self,
         addresses: &[Address],
-    ) -> Result<Vec<H256>, ethrex_levm::errors::DatabaseError> {
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
         self.check()?;
-        self.inner.prefetch_accounts_batched(addresses)
+        self.inner.prefetch_accounts_batched(addresses, measure_io)
     }
 
     fn prefetch_storage_batched(
         &self,
         keys: &[(Address, H256)],
-    ) -> Result<(), ethrex_levm::errors::DatabaseError> {
+        measure_io: bool,
+    ) -> Result<
+        ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ethrex_levm::errors::DatabaseError,
+    > {
         self.check()?;
-        self.inner.prefetch_storage_batched(keys)
+        self.inner.prefetch_storage_batched(keys, measure_io)
     }
 }
 
@@ -2907,6 +3036,11 @@ pub struct WarmedTxs {
     /// Reading ahead of execution for transactions Core 0 runs itself (see [`ReadAhead`]).
     #[cfg(feature = "rayon")]
     read_ahead: Arc<ReadAhead>,
+    /// Per-block cold-store classifier sampler handed off by [`LEVM::warm_block`] so
+    /// [`Self::finish_cold_classifier`] records Core-0 execution reads and commits the block's
+    /// transition only after both warming and execution have completed.
+    #[cfg(feature = "rayon")]
+    pending_sampler: std::sync::Mutex<Option<BlockReadSampler<'static>>>,
     /// Remaining block-wide wait budget (in nanoseconds) Core 0 may spend in [`Self::take_or_wait`].
     wait_budget_ns_left: AtomicU64,
 }
@@ -2923,12 +3057,38 @@ impl WarmedTxs {
             #[cfg(feature = "rayon")]
             read_ahead: Arc::new(ReadAhead::new(overlay.clone())),
             #[cfg(feature = "rayon")]
+            pending_sampler: std::sync::Mutex::new(None),
+            #[cfg(feature = "rayon")]
             overlay,
             #[cfg(feature = "rayon")]
             parent_store: std::sync::OnceLock::new(),
             wait_budget_ns_left: AtomicU64::new(
                 u64::try_from(BLOCK_IN_FLIGHT_WAIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
             ),
+        }
+    }
+
+    /// Finalizes the per-block cold-store classifier sample after both warming and Core-0
+    /// execution have completed so all ordinary execution store reads are accounted for before
+    /// any deferred cache-hit votes or mode transitions are applied.
+    #[cfg(feature = "rayon")]
+    pub fn finish_cold_classifier(&self) {
+        let sampler = self
+            .pending_sampler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(sampler) = sampler {
+            let stats = &self.read_ahead.stats;
+            sampler.record_execution_reads(
+                stats.execution_disk_reads.load(Ordering::Relaxed),
+                stats.execution_backend_reads.load(Ordering::Relaxed),
+            );
+            sampler.record_wave1_reads(
+                stats.wave1_disk_reads.load(Ordering::Relaxed),
+                stats.wave1_store_reads.load(Ordering::Relaxed),
+            );
+            sampler.finish();
         }
     }
 
@@ -3296,6 +3456,10 @@ impl WarmMisses {
 struct DiscoveryDb {
     cache: Arc<dyn Database>,
     misses: std::sync::Mutex<WarmMisses>,
+    /// Counts only hits on entries already resident in the pre-block carried cache before this
+    /// block's warming/execution began, so same-block fetches (static prefetch, Tier-3 read-ahead,
+    /// other Wave-1 workers, or Core-0) can never be mistaken for pre-existing warm-cache evidence.
+    observed_reads: AtomicUsize,
 }
 
 #[cfg(feature = "rayon")]
@@ -3304,6 +3468,7 @@ impl DiscoveryDb {
         Self {
             cache,
             misses: std::sync::Mutex::new(WarmMisses::default()),
+            observed_reads: AtomicUsize::new(0),
         }
     }
 
@@ -3326,6 +3491,10 @@ impl DiscoveryDb {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::take(&mut *misses)
     }
+
+    fn observed_reads(&self) -> usize {
+        self.observed_reads.load(Ordering::Relaxed)
+    }
 }
 
 #[cfg(feature = "rayon")]
@@ -3335,6 +3504,9 @@ impl Database for DiscoveryDb {
         address: Address,
     ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError> {
         if let Some(state) = self.cache.cached_account_state(address) {
+            if self.cache.has_carried_account(address) {
+                self.observed_reads.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(state);
         }
         self.record(|misses| {
@@ -3349,6 +3521,9 @@ impl Database for DiscoveryDb {
         key: H256,
     ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
         if let Some(value) = self.cache.cached_storage_value(address, key) {
+            if self.cache.has_carried_storage(address, key) {
+                self.observed_reads.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(value);
         }
         self.record(|misses| {
@@ -3378,6 +3553,9 @@ impl Database for DiscoveryDb {
             return Ok(Code::default());
         }
         if let Some(code) = self.cache.cached_account_code(code_hash) {
+            if self.cache.has_carried_code(code_hash) {
+                self.observed_reads.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(code);
         }
         self.record(|misses| {
@@ -3392,6 +3570,9 @@ impl Database for DiscoveryDb {
     ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError> {
         if code_hash != *EMPTY_KECCAK_HASH {
             if let Some(meta) = self.cache.cached_code_metadata(code_hash) {
+                if self.cache.has_carried_code(code_hash) {
+                    self.observed_reads.fetch_add(1, Ordering::Relaxed);
+                }
                 return Ok(meta);
             }
             self.record(|misses| {
@@ -3687,36 +3868,227 @@ type WarmIoJob = Box<dyn FnOnce() + Send + 'static>;
 
 /// Maximum queued best-effort background warming jobs before excess jobs are dropped.
 #[cfg(feature = "rayon")]
-const BACKGROUND_IO_QUEUE_CAP: usize = 64;
+const BACKGROUND_IO_QUEUE_CAP: usize = 32;
 
-/// Plain threads sleeping on a bounded queue, rather than a rayon pool: idle rayon workers spin
-/// looking for work and would take cores from execution.
+/// Maximum queued priority background warming jobs (e.g. deferred `CarriedCache` updates)
+/// kept isolated from speculative trie-prefetch bursts so carry is never starved or dropped.
+#[cfg(feature = "rayon")]
+const BACKGROUND_PRIORITY_QUEUE_CAP: usize = 16;
+
+/// Maximum concurrent best-effort jobs (e.g. `prefetch_trie_nodes` sweeps) allowed in flight
+/// across `warm-bg` workers so speculative trie I/O stays bounded without silently discarding
+/// queued batches. Priority jobs (e.g. `CarriedCache`) are never gated by this cap.
+#[cfg(feature = "rayon")]
+const BACKGROUND_IO_MAX_ACTIVE: usize = 2;
+
+#[cfg(feature = "rayon")]
+struct BestEffortJob {
+    job: WarmIoJob,
+    expired: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(feature = "rayon")]
+impl BestEffortJob {
+    fn is_expired(&self) -> bool {
+        self.expired
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+#[cfg(feature = "rayon")]
+struct WarmIoQueues {
+    priority: std::collections::VecDeque<WarmIoJob>,
+    best_effort: std::collections::VecDeque<BestEffortJob>,
+    priority_cap: usize,
+    best_effort_cap: usize,
+    best_effort_active: usize,
+    best_effort_max_active: usize,
+}
+
+#[cfg(feature = "rayon")]
+struct WarmIoChannel {
+    state: std::sync::Mutex<WarmIoQueues>,
+    cvar: std::sync::Condvar,
+}
+
+#[cfg(feature = "rayon")]
+struct BestEffortActiveGuard<'a>(&'a WarmIoChannel);
+
+#[cfg(feature = "rayon")]
+impl Drop for BestEffortActiveGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.0.state.lock() {
+            q.best_effort_active = q.best_effort_active.saturating_sub(1);
+            self.0.cvar.notify_one();
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl WarmIoChannel {
+    fn new(priority_cap: usize, best_effort_cap: usize, best_effort_max_active: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(WarmIoQueues {
+                priority: std::collections::VecDeque::with_capacity(priority_cap),
+                best_effort: std::collections::VecDeque::with_capacity(best_effort_cap),
+                priority_cap,
+                best_effort_cap,
+                best_effort_active: 0,
+                best_effort_max_active,
+            }),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn try_send(&self, job: WarmIoJob, priority: bool) -> bool {
+        self.try_send_with_expiry(job, priority, None)
+    }
+
+    fn try_send_with_expiry(
+        &self,
+        job: WarmIoJob,
+        priority: bool,
+        expired: Option<Arc<AtomicBool>>,
+    ) -> bool {
+        if !priority
+            && expired
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        // Declared before locking `self.state` so expired jobs (which may hold the last `Store`
+        // clone) are always dropped after releasing the queue mutex.
+        let mut dropped_expired: Vec<BestEffortJob> = Vec::new();
+        let Ok(mut q) = self.state.lock() else {
+            return false;
+        };
+        let pushed = if priority {
+            if q.priority.len() < q.priority_cap {
+                q.priority.push_back(job);
+                true
+            } else {
+                false
+            }
+        } else if q.best_effort_max_active == 0 {
+            false
+        } else {
+            // Reclaim obsolete jobs from completed blocks before checking capacity so
+            // stale trie sweeps never crowd out live prefetches.
+            if q.best_effort.len() >= q.best_effort_cap {
+                let mut i = 0;
+                while i < q.best_effort.len() {
+                    if q.best_effort.get(i).is_some_and(BestEffortJob::is_expired) {
+                        if let Some(stale) = q.best_effort.remove(i) {
+                            dropped_expired.push(stale);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if q.best_effort.len() < q.best_effort_cap {
+                q.best_effort.push_back(BestEffortJob { job, expired });
+                true
+            } else {
+                false
+            }
+        };
+        if pushed {
+            self.cvar.notify_one();
+        }
+        drop(q);
+        drop(dropped_expired);
+        pushed
+    }
+
+    fn recv(&self) -> Option<(WarmIoJob, Option<BestEffortActiveGuard<'_>>)> {
+        let mut dropped_expired: Vec<BestEffortJob> = Vec::new();
+        let mut q = self.state.lock().ok()?;
+        loop {
+            if let Some(job) = q.priority.pop_front() {
+                drop(q);
+                drop(dropped_expired);
+                return Some((job, None));
+            }
+            while q.best_effort.front().is_some_and(BestEffortJob::is_expired) {
+                if let Some(stale) = q.best_effort.pop_front() {
+                    dropped_expired.push(stale);
+                }
+            }
+            if q.best_effort_active < q.best_effort_max_active
+                && let Some(entry) = q.best_effort.pop_front()
+            {
+                q.best_effort_active += 1;
+                drop(q);
+                drop(dropped_expired);
+                return Some((entry.job, Some(BestEffortActiveGuard(self))));
+            }
+            if !dropped_expired.is_empty() {
+                // Drop expired jobs outside the lock before sleeping on `cvar`.
+                drop(q);
+                dropped_expired.clear();
+                q = self.state.lock().ok()?;
+                continue;
+            }
+            q = self.cvar.wait(q).ok()?;
+        }
+    }
+}
+
+/// Eagerly initializes the streaming receipts hasher OS thread so it is spawned with the
+/// process's default affinity mask before any per-block P-core affinity guard narrows the
+/// calling thread.
+#[cfg(feature = "rayon")]
+pub fn init_receipts_hasher() {
+    let _ = receipts_hasher_queue();
+}
+
+/// Plain threads sleeping on a bounded two-lane queue (priority before best-effort), rather than
+/// a rayon pool: idle rayon workers spin looking for work and would take cores from execution.
 #[cfg(feature = "rayon")]
 fn spawn_io_threads(
     name: &str,
     count: usize,
-    queue_cap: usize,
-) -> Option<std::sync::mpsc::SyncSender<WarmIoJob>> {
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<WarmIoJob>(queue_cap);
-    let receiver = Arc::new(std::sync::Mutex::new(receiver));
+    priority_cap: usize,
+    best_effort_cap: usize,
+    best_effort_max_active: usize,
+) -> Option<Arc<WarmIoChannel>> {
+    let channel = Arc::new(WarmIoChannel::new(
+        priority_cap,
+        best_effort_cap,
+        best_effort_max_active,
+    ));
+    let mut started = 0usize;
     for i in 0..count {
-        let receiver = receiver.clone();
-        std::thread::Builder::new()
+        let channel = channel.clone();
+        if std::thread::Builder::new()
             .name(format!("{name}-{i}"))
             .spawn(move || {
-                loop {
-                    let job = match receiver.lock() {
-                        Ok(receiver) => receiver.recv(),
-                        Err(_) => return,
-                    };
-                    let Ok(job) = job else { return };
+                while let Some((job, _active_guard)) = channel.recv() {
                     // A failed read only leaves a key cold; keep the thread.
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 }
             })
-            .ok()?;
+            .is_ok()
+        {
+            started += 1;
+        }
     }
-    Some(sender)
+    // Keep the pool even on partial spawn failure so already-started threads stay reachable,
+    // and size `best_effort_max_active` from the workers that actually started so at least one
+    // worker always stays reserved for priority `CarriedCache` jobs (disabling best-effort work
+    // if only a single worker could be spawned).
+    if started == 0 {
+        None
+    } else {
+        let effective_max_active = best_effort_max_active.min(started.saturating_sub(1));
+        if let Ok(mut q) = channel.state.lock() {
+            q.best_effort_max_active = effective_max_active;
+        }
+        Some(channel)
+    }
 }
 
 /// Threads for best-effort background warming (trie paths, deferred carry). Kept minimal since
@@ -3731,34 +4103,85 @@ fn background_io_threads(fast_cpus: usize) -> usize {
 }
 
 #[cfg(feature = "rayon")]
-fn background_io_queue() -> Option<&'static std::sync::mpsc::SyncSender<WarmIoJob>> {
-    static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<WarmIoJob>>> =
-        std::sync::OnceLock::new();
+fn background_io_queue() -> Option<&'static Arc<WarmIoChannel>> {
+    static QUEUE: std::sync::OnceLock<Option<Arc<WarmIoChannel>>> = std::sync::OnceLock::new();
     QUEUE
         .get_or_init(|| {
             let threads = background_io_threads(ethrex_common::utils::effective_fast_cpus());
-            spawn_io_threads("warm-bg", threads, BACKGROUND_IO_QUEUE_CAP)
+            // Reserve at least one `warm-bg` worker for priority `CarriedCache` jobs so
+            // in-flight best-effort trie sweeps cannot occupy every worker on smaller hosts.
+            let best_effort_max_active = BACKGROUND_IO_MAX_ACTIVE
+                .min(threads.saturating_sub(1))
+                .max(1);
+            spawn_io_threads(
+                "warm-bg",
+                threads,
+                BACKGROUND_PRIORITY_QUEUE_CAP,
+                BACKGROUND_IO_QUEUE_CAP,
+                best_effort_max_active,
+            )
         })
         .as_ref()
 }
 
-/// Runs `task` on the bounded background warming I/O threads without waiting for it: for
-/// best-effort cache warming whose result nobody waits on, such as reading the trie paths a
-/// block will write. Returns `false` (dropping `task`) if the queue is saturated so bursts
-/// cannot accumulate unbounded memory.
+/// Runs `task` on the priority lane of the bounded background warming threads (always drained
+/// before best-effort trie-prefetch jobs, with its own dedicated queue capacity). Used for
+/// deferred `CarriedCache` updates so speculative trie-warm bursts never starve or drop carry.
 #[cfg(feature = "rayon")]
-pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) -> bool {
+pub fn spawn_warm_priority(task: impl FnOnce() + Send + 'static) -> bool {
     let job: WarmIoJob = Box::new(task);
     if let Some(queue) = background_io_queue() {
-        queue.try_send(job).is_ok()
+        queue.try_send(job, true)
     } else {
         false
     }
 }
 
-/// Called with the storage slots and accounts a warming unit wrote, as it finishes.
+/// Like [`spawn_warm_io`], attaching an `expired` flag visible to the queue so jobs from
+/// completed blocks are pruned before rejecting new work or occupying a best-effort worker slot.
 #[cfg(feature = "rayon")]
-pub type WarmWritesSink<'a> = &'a (dyn Fn(Vec<(Address, H256)>, Vec<Address>) + Sync);
+pub fn spawn_warm_io_expiring(
+    expired: Arc<AtomicBool>,
+    task: impl FnOnce() + Send + 'static,
+) -> bool {
+    let job: WarmIoJob = Box::new(task);
+    if let Some(queue) = background_io_queue() {
+        queue.try_send_with_expiry(job, false, Some(expired))
+    } else {
+        false
+    }
+}
+
+/// Runs `task` on the best-effort lane of the bounded background warming I/O threads without
+/// waiting for it: for best-effort cache warming whose result nobody waits on, such as reading
+/// the trie paths a block will write. Returns `false` (dropping `task`) if the queue is saturated
+/// so bursts cannot accumulate unbounded memory.
+#[cfg(feature = "rayon")]
+pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) -> bool {
+    let job: WarmIoJob = Box::new(task);
+    if let Some(queue) = background_io_queue() {
+        queue.try_send(job, false)
+    } else {
+        false
+    }
+}
+
+/// Messages sent to [`WarmWritesSink`] during Wave-1 discovery: batched speculative writes
+/// per finished unit, followed by an explicit [`WarmWritesEvent::Flush`] once Wave-1 ends
+/// (before waiting for Tier-3 read-ahead or Wave-2) so partial batches still prefetch ahead of
+/// execution.
+#[cfg(feature = "rayon")]
+pub enum WarmWritesEvent {
+    Batch {
+        slots: Vec<(Address, H256)>,
+        accounts: Vec<Address>,
+    },
+    Flush,
+}
+
+/// Called with the storage slots and accounts a warming unit wrote, and flushed when Wave-1 ends.
+#[cfg(feature = "rayon")]
+pub type WarmWritesSink<'a> = &'a (dyn Fn(WarmWritesEvent) + Sync);
 
 /// The slots and accounts whose values a warming run changed from the parent state.
 #[cfg(feature = "rayon")]
@@ -3788,16 +4211,10 @@ fn speculative_writes(db: &GeneralizedDatabase) -> (Vec<(Address, H256)>, Vec<Ad
     (slots, accounts)
 }
 
-/// Share of recent warming reads that went to the disk, in parts per million: a moving average
-/// that starts at all of them, so a node assumes its store is cold until reads say otherwise.
-#[cfg(feature = "rayon")]
-static DISK_READ_SHARE_PPM: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1_000_000);
-
 /// Read time above which a read is taken to have gone to the disk rather than to memory
-/// for the global cold-store EWMA (`DISK_READ_SHARE_PPM`). Kept at 120 µs so warm page-cache
-/// decompression / lock contention never falsely trips full-block cold discovery; genuinely
-/// cold monster txs on a warm store are caught on-demand by [`ReadAhead`].
+/// for the global cold-store EWMA. Kept at 120 µs so warm page-cache decompression / lock
+/// contention never falsely trips full-block cold discovery; genuinely cold monster txs on a
+/// warm store are caught on-demand by [`ReadAhead`].
 #[cfg(feature = "rayon")]
 const DISK_READ_NANOS: u128 = 120_000;
 
@@ -3812,6 +4229,30 @@ const READ_AHEAD_SLOW_READ_NANOS: u128 = 45_000;
 #[cfg(feature = "rayon")]
 const COLD_STORE_SHARE_PPM: u64 = 250_000;
 
+/// Maximum EWMA steps applied by a single representative batch or zero-miss probe so one
+/// scheduling hiccup or cold batch cannot swing the global classifier in a single shot.
+#[cfg(feature = "rayon")]
+const MAX_CLASSIFIER_STEPS_PER_SAMPLE: usize = 4;
+
+/// Maximum global EWMA steps contributed by any single block so one outlier block cannot
+/// flip the classifier on its own.
+#[cfg(feature = "rayon")]
+const MAX_CLASSIFIER_STEPS_PER_BLOCK: usize = 24;
+
+/// Maximum EWMA steps static prefetch may claim within a block.
+#[cfg(feature = "rayon")]
+const MAX_STATIC_CLASSIFIER_STEPS_PER_BLOCK: usize = 8;
+
+/// Reserved EWMA steps for block-wide Core-0 ordinary execution store reads so cached
+/// lightweight probes cannot veto cold reads on unprobed transactions.
+#[cfg(feature = "rayon")]
+const MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK: usize = 4;
+
+/// Distinct blocks above [`COLD_STORE_SHARE_PPM`] required to re-enter cold discovery after
+/// the node has already warmed up (cold start begins in cold mode directly).
+#[cfg(feature = "rayon")]
+const COLD_REENTRY_BLOCKS: u8 = 2;
+
 /// Keys of one kind a discovery fetch reads in one batched call. Large enough to engage
 /// multi-shard parallel RocksDB `multi_get` (`KEYS_PER_SHARD = 256`, up to 16 shards per
 /// chunk) while still checking [`WarmingStore`] cancellation between chunks so an aborted
@@ -3820,24 +4261,504 @@ const COLD_STORE_SHARE_PPM: u64 = 250_000;
 const FETCH_CHUNK_KEYS: usize = 4096;
 
 #[cfg(feature = "rayon")]
-fn record_read_latency(elapsed: std::time::Duration) {
-    let sample = if elapsed.as_nanos() > DISK_READ_NANOS {
-        1_000_000
-    } else {
-        0
-    };
-    // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
-    #[allow(deprecated)]
-    let _ = DISK_READ_SHARE_PPM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |share| {
-        Some(share - share / 64 + sample / 64)
-    });
+struct ColdModeTransitionState {
+    cold_evidence_blocks: u8,
+    last_evidence_block: u64,
 }
+
+/// Process-wide cold-store classifier deciding whether warming should run full-block discovery
+/// passes + static prefetch (`cold == true`) or warm-store direct execution (`cold == false`).
+///
+/// Starts in cold mode (`disk_share_ppm = 1_000_000`) to preserve fast cold-start warming.
+/// Once warm, only bounded representative probes (including completed zero-miss cache hits, never
+/// Tier-3 outlier read-ahead) vote in the EWMA, and re-entering cold mode requires sustained
+/// evidence across [`COLD_REENTRY_BLOCKS`] distinct blocks.
+#[cfg(feature = "rayon")]
+struct ColdStoreClassifier {
+    disk_share_ppm: std::sync::atomic::AtomicU64,
+    cold_mode: AtomicBool,
+    transition: std::sync::Mutex<ColdModeTransitionState>,
+}
+
+#[cfg(feature = "rayon")]
+impl ColdStoreClassifier {
+    const fn new() -> Self {
+        Self {
+            disk_share_ppm: std::sync::atomic::AtomicU64::new(1_000_000),
+            cold_mode: AtomicBool::new(true),
+            transition: std::sync::Mutex::new(ColdModeTransitionState {
+                cold_evidence_blocks: 0,
+                last_evidence_block: u64::MAX,
+            }),
+        }
+    }
+
+    fn is_cold(&self) -> bool {
+        self.cold_mode.load(Ordering::Relaxed)
+    }
+
+    fn disk_share_ppm(&self) -> u64 {
+        self.disk_share_ppm.load(Ordering::Relaxed)
+    }
+
+    fn block_sampler(&self, block_number: u64) -> BlockReadSampler<'_> {
+        BlockReadSampler {
+            classifier: self,
+            block_number,
+            discovery_disk_weight: AtomicU64::new(0),
+            discovery_warm_weight: AtomicU64::new(0),
+            static_disk_weight: AtomicU64::new(0),
+            static_warm_weight: AtomicU64::new(0),
+            execution_disk_reads: AtomicU64::new(0),
+            execution_total_reads: AtomicU64::new(0),
+            wave1_disk_reads: AtomicU64::new(0),
+            wave1_total_reads: AtomicU64::new(0),
+            saw_disk_read: AtomicBool::new(false),
+            zero_miss_warm_steps: AtomicUsize::new(0),
+            zero_miss_probes: AtomicUsize::new(0),
+        }
+    }
+
+    fn step_ewma(mut share: u64, target_ppm: u64, steps: usize) -> u64 {
+        let target_ppm = target_ppm.min(1_000_000);
+        for _ in 0..steps {
+            // Round every nonzero step toward `target_ppm` so integer truncation never creates
+            // a dead band around `COLD_STORE_SHARE_PPM`.
+            if target_ppm > share {
+                let delta = (target_ppm - share).div_ceil(64);
+                share = (share + delta).min(target_ppm);
+            } else if share > target_ppm {
+                let delta = (share - target_ppm).div_ceil(64);
+                share = share.saturating_sub(delta).max(target_ppm);
+            }
+        }
+        share
+    }
+
+    /// Commits a block's EWMA update and evaluates mode transitions under a single lock so
+    /// concurrent block imports cannot interleave an EWMA bump with another block's transition check.
+    #[cfg(test)]
+    fn commit_block(
+        &self,
+        block_number: u64,
+        target_ppm: u64,
+        total_steps: usize,
+        disk_steps: usize,
+        warm_steps: usize,
+    ) {
+        self.commit_block_with_overrides(
+            block_number,
+            (target_ppm, total_steps),
+            &[],
+            disk_steps,
+            warm_steps,
+        );
+    }
+
+    /// Commits a block's EWMA update under a single lock, taking the pointwise maximum post-update
+    /// share across the combined `primary` candidate and any cold execution/Wave-1 `overrides`.
+    /// Because each candidate is monotone non-decreasing in disk reads, their pointwise maximum
+    /// stays strictly monotonic across the `COLD_STORE_SHARE_PPM` threshold while preventing warm
+    /// discovery samples from diluting or amplifying cold execution overrides.
+    fn commit_block_with_overrides(
+        &self,
+        block_number: u64,
+        primary: (u64, usize),
+        overrides: &[(u64, usize)],
+        disk_steps: usize,
+        warm_steps: usize,
+    ) {
+        if primary.1 == 0 || disk_steps + warm_steps == 0 {
+            return;
+        }
+        let Ok(mut state) = self.transition.lock() else {
+            return;
+        };
+        let prev_share = self.disk_share_ppm.load(Ordering::Relaxed);
+        let mut target_ppm = primary.0.min(1_000_000);
+        let mut share = Self::step_ewma(prev_share, target_ppm, primary.1);
+        for &(cand_target, cand_steps) in overrides {
+            if cand_steps == 0 {
+                continue;
+            }
+            let cand_target = cand_target.min(1_000_000);
+            let cand_share = Self::step_ewma(prev_share, cand_target, cand_steps);
+            if cand_share > share || (cand_share == share && cand_target > target_ppm) {
+                share = cand_share;
+                target_ppm = cand_target;
+            }
+        }
+        self.disk_share_ppm.store(share, Ordering::Relaxed);
+        if self.cold_mode.load(Ordering::Relaxed) {
+            if share <= COLD_STORE_SHARE_PPM {
+                self.cold_mode.store(false, Ordering::Release);
+                state.cold_evidence_blocks = 0;
+                state.last_evidence_block = u64::MAX;
+            }
+        } else if share > COLD_STORE_SHARE_PPM
+            && target_ppm > COLD_STORE_SHARE_PPM
+            && disk_steps > 0
+        {
+            if state.last_evidence_block != block_number {
+                state.last_evidence_block = block_number;
+                state.cold_evidence_blocks = state.cold_evidence_blocks.saturating_add(1);
+                if state.cold_evidence_blocks >= COLD_REENTRY_BLOCKS {
+                    self.cold_mode.store(true, Ordering::Release);
+                }
+            }
+        } else {
+            state.cold_evidence_blocks = 0;
+            state.last_evidence_block = u64::MAX;
+        }
+    }
+}
+
+/// Fixed-point scale for per-batch classifier weights (1,000,000 units per EWMA step) so
+/// capping a batch's step weight to [`MAX_CLASSIFIER_STEPS_PER_SAMPLE`] preserves its exact
+/// fractional disk ratio without integer truncation around `COLD_STORE_SHARE_PPM`.
+#[cfg(feature = "rayon")]
+const CLASSIFIER_WEIGHT_SCALE: u64 = 1_000_000;
+
+/// Public handle for sharing a per-block cold-store classifier sampler between sequential
+/// execution and [`LEVM::warm_block`] when speculative transaction reuse (`WarmedTxs`) is
+/// disabled (e.g. Amsterdam blocks with `--no-bal-prefetch --no-bal-parallel-exec`).
+#[cfg(feature = "rayon")]
+pub struct ColdBlockSampler(BlockReadSampler<'static>);
+
+#[cfg(feature = "rayon")]
+impl ColdBlockSampler {
+    pub fn new(block_number: u64) -> Self {
+        Self(COLD_STORE.block_sampler(block_number))
+    }
+
+    pub fn record_execution_reads(&self, disk_reads: u64, total_reads: u64) {
+        self.0.record_execution_reads(disk_reads, total_reads);
+    }
+
+    pub fn finish(&self) {
+        self.0.finish();
+    }
+}
+
+/// Per-block whole-block sampler feeding representative probe timings, Core-0 store reads,
+/// and cache-hit confirmations into [`ColdStoreClassifier`].
+///
+/// Accumulates clamped per-batch fixed-point weights across the entire block per source
+/// (`discovery`, `static`, `execution`) and commits a single order-independent EWMA update in
+/// [`Self::finish`] so early fast batches cannot exhaust a source's quota and hide later disk reads.
+#[cfg(feature = "rayon")]
+struct BlockReadSampler<'a> {
+    classifier: &'a ColdStoreClassifier,
+    block_number: u64,
+    discovery_disk_weight: AtomicU64,
+    discovery_warm_weight: AtomicU64,
+    static_disk_weight: AtomicU64,
+    static_warm_weight: AtomicU64,
+    execution_disk_reads: AtomicU64,
+    execution_total_reads: AtomicU64,
+    wave1_disk_reads: AtomicU64,
+    wave1_total_reads: AtomicU64,
+    /// Set whenever any timed batch crosses the disk threshold or Core-0 / ordinary Wave-1
+    /// execution records any disk reads, suppressing deferred zero-miss cache-hit votes.
+    saw_disk_read: AtomicBool,
+    /// Deferred warm steps from completed zero-miss discovery probes, applied in [`Self::finish`]
+    /// only when the block observed zero measured disk reads (so later sender groups hitting keys
+    /// just fetched from disk earlier in the same block never override measured disk reads).
+    zero_miss_warm_steps: AtomicUsize,
+    zero_miss_probes: AtomicUsize,
+}
+
+#[cfg(feature = "rayon")]
+impl BlockReadSampler<'_> {
+    fn record_counts_into(
+        &self,
+        disk_counter: &AtomicU64,
+        warm_counter: &AtomicU64,
+        counts: ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+    ) {
+        let total = counts.total();
+        if total == 0 {
+            return;
+        }
+        let weight = total.min(MAX_CLASSIFIER_STEPS_PER_SAMPLE) as u64;
+        let scaled_total = weight.saturating_mul(CLASSIFIER_WEIGHT_SCALE);
+        let disk_weight = if counts.disk == 0 {
+            0
+        } else {
+            self.saw_disk_read.store(true, Ordering::Relaxed);
+            ((counts.disk as u128).saturating_mul(scaled_total as u128) / (total as u128)).max(1)
+                as u64
+        };
+        let warm_weight = scaled_total.saturating_sub(disk_weight);
+        if disk_weight > 0 {
+            disk_counter.fetch_add(disk_weight, Ordering::Relaxed);
+        }
+        if warm_weight > 0 {
+            warm_counter.fetch_add(warm_weight, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    fn record_batch(&self, elapsed: std::time::Duration, count: usize) {
+        self.record_batch_counts(
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(elapsed, count),
+        );
+    }
+
+    fn record_batch_counts(
+        &self,
+        counts: ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+    ) {
+        self.record_counts_into(
+            &self.discovery_disk_weight,
+            &self.discovery_warm_weight,
+            counts,
+        );
+    }
+
+    #[cfg(test)]
+    fn record_static_batch(&self, elapsed: std::time::Duration, count: usize) {
+        self.record_static_counts(
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(elapsed, count),
+        );
+    }
+
+    fn record_static_counts(
+        &self,
+        counts: ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+    ) {
+        self.record_counts_into(&self.static_disk_weight, &self.static_warm_weight, counts);
+    }
+
+    fn record_warm_probe(&self, observed_reads: usize) {
+        if observed_reads == 0 {
+            return;
+        }
+        self.zero_miss_probes.fetch_add(1, Ordering::Relaxed);
+        let add = observed_reads.min(MAX_CLASSIFIER_STEPS_PER_SAMPLE);
+        // Defer applying zero-miss cache-hit votes until `finish()` so same-block cache fills
+        // from earlier sender groups cannot override measured disk reads from the same block.
+        let cap = MAX_CLASSIFIER_STEPS_PER_BLOCK
+            - MAX_STATIC_CLASSIFIER_STEPS_PER_BLOCK
+            - MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK;
+        #[allow(deprecated)]
+        let _ =
+            self.zero_miss_warm_steps
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    let next = cur.saturating_add(add).min(cap);
+                    (next > cur).then_some(next)
+                });
+    }
+
+    /// Block-wide sample from Core-0's ordinary store reads, using its own reserved quota so
+    /// cached lightweight probes cannot veto cold reads occurring on unprobed transactions.
+    fn record_execution_reads(&self, disk_reads: u64, total_reads: u64) {
+        if disk_reads > 0 {
+            self.saw_disk_read.store(true, Ordering::Relaxed);
+        }
+        if total_reads == 0 {
+            return;
+        }
+        self.execution_disk_reads
+            .fetch_add(disk_reads.min(total_reads), Ordering::Relaxed);
+        self.execution_total_reads
+            .fetch_add(total_reads, Ordering::Relaxed);
+    }
+
+    /// Block-wide sample from ordinary Wave-1 backing-store reads (excluding Tier-3 read-ahead),
+    /// ensuring cold storage is still detected when Wave-1 warms ahead of Core 0 and units exceed
+    /// `WARM_PROBE_MAX_GAS`.
+    fn record_wave1_reads(&self, disk_reads: u64, total_reads: u64) {
+        if disk_reads > 0 {
+            self.saw_disk_read.store(true, Ordering::Relaxed);
+        }
+        if total_reads == 0 {
+            return;
+        }
+        self.wave1_disk_reads
+            .fetch_add(disk_reads.min(total_reads), Ordering::Relaxed);
+        self.wave1_total_reads
+            .fetch_add(total_reads, Ordering::Relaxed);
+    }
+
+    /// Summarizes one batch source over the whole block into `(steps, target_ppm, disk_steps)`
+    /// bounded by `max_steps`. Inputs are fixed-point weights scaled by [`CLASSIFIER_WEIGHT_SCALE`].
+    fn summarize_weights(
+        disk_weight: u64,
+        warm_weight: u64,
+        max_steps: usize,
+    ) -> (usize, u64, usize) {
+        let total = (disk_weight as u128).saturating_add(warm_weight as u128);
+        if total == 0 || max_steps == 0 {
+            return (0, 0, 0);
+        }
+        let steps_u128 = total / (CLASSIFIER_WEIGHT_SCALE as u128);
+        let steps = usize::try_from(steps_u128)
+            .unwrap_or(max_steps)
+            .max(1)
+            .min(max_steps);
+        let target_ppm = ((disk_weight as u128).saturating_mul(1_000_000) / total) as u64;
+        // Count the source as cold-block evidence when >25% of its sampled weight hit disk
+        // (matching `COLD_STORE_SHARE_PPM`).
+        let disk_steps = if (disk_weight as u128).saturating_mul(4) > total {
+            ((disk_weight as u128).saturating_mul(steps as u128) / total).max(1) as usize
+        } else {
+            0
+        };
+        (steps, target_ppm, disk_steps)
+    }
+
+    fn finish(&self) {
+        let disc_cap = MAX_CLASSIFIER_STEPS_PER_BLOCK
+            - MAX_STATIC_CLASSIFIER_STEPS_PER_BLOCK
+            - MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK;
+        let saw_disk = self.saw_disk_read.load(Ordering::Relaxed);
+
+        let disc_disk = self.discovery_disk_weight.load(Ordering::Relaxed);
+        let mut disc_warm = self.discovery_warm_weight.load(Ordering::Relaxed);
+        if !saw_disk {
+            let zero_miss_scaled = (self.zero_miss_warm_steps.load(Ordering::Relaxed) as u64)
+                .saturating_mul(CLASSIFIER_WEIGHT_SCALE);
+            disc_warm = disc_warm.saturating_add(zero_miss_scaled);
+        }
+        let (disc_steps, disc_ppm, disc_disk_steps) =
+            Self::summarize_weights(disc_disk, disc_warm, disc_cap);
+
+        let (static_steps, static_ppm, static_disk_steps) = Self::summarize_weights(
+            self.static_disk_weight.load(Ordering::Relaxed),
+            self.static_warm_weight.load(Ordering::Relaxed),
+            MAX_STATIC_CLASSIFIER_STEPS_PER_BLOCK,
+        );
+
+        const MIN_EXECUTION_READS: u64 = 8;
+        let summarize_reads = |disk: u64, total: u64, max_steps: usize| -> (usize, u64, usize) {
+            let disk = disk.min(total);
+            if total < MIN_EXECUTION_READS {
+                return (0, 0, 0);
+            }
+            let steps = usize::try_from(total).unwrap_or(max_steps).min(max_steps);
+            let target_ppm = ((disk as u128).saturating_mul(1_000_000) / (total as u128)) as u64;
+            let disk_steps = if disk.saturating_mul(4) > total {
+                ((disk as u128).saturating_mul(steps as u128) / (total as u128)).max(1) as usize
+            } else {
+                0
+            };
+            (steps, target_ppm, disk_steps)
+        };
+
+        let exec_disk = self.execution_disk_reads.load(Ordering::Relaxed);
+        let exec_total = self.execution_total_reads.load(Ordering::Relaxed);
+        let wave1_disk = self.wave1_disk_reads.load(Ordering::Relaxed);
+        let wave1_total = self.wave1_total_reads.load(Ordering::Relaxed);
+
+        let (exec_steps, exec_ppm, exec_disk_steps) = summarize_reads(
+            exec_disk,
+            exec_total,
+            MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK,
+        );
+        let (wave1_steps, wave1_ppm, wave1_disk_steps) = summarize_reads(
+            wave1_disk,
+            wave1_total,
+            MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK,
+        );
+        // Also evaluate combined Core-0 + Wave-1 point reads against the 8-read minimum so a
+        // block splitting cold reads across both paths (e.g. 4 on Core 0 + 4 on Wave 1) still
+        // updates the classifier.
+        let (combined_steps, combined_ppm, combined_disk_steps) = summarize_reads(
+            exec_disk.saturating_add(wave1_disk),
+            exec_total.saturating_add(wave1_total),
+            MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK,
+        );
+        let (combined_only_steps, combined_only_ppm, combined_only_disk_steps) =
+            if exec_steps == 0 && wave1_steps == 0 {
+                (combined_steps, combined_ppm, combined_disk_steps)
+            } else {
+                (0, 0, 0)
+            };
+
+        let total_steps =
+            disc_steps + static_steps + exec_steps + wave1_steps + combined_only_steps;
+        let disk_steps = disc_disk_steps
+            + static_disk_steps
+            + exec_disk_steps
+            + wave1_disk_steps
+            + combined_only_disk_steps
+            + if combined_only_steps == 0 && exec_disk_steps == 0 && wave1_disk_steps == 0 {
+                combined_disk_steps
+            } else {
+                0
+            };
+        let warm_steps = total_steps.saturating_sub(disk_steps);
+        let primary = if total_steps > 0 {
+            let weighted_ppm = (((disc_steps as u128) * (disc_ppm as u128)
+                + (static_steps as u128) * (static_ppm as u128)
+                + (exec_steps as u128) * (exec_ppm as u128)
+                + (wave1_steps as u128) * (wave1_ppm as u128)
+                + (combined_only_steps as u128) * (combined_only_ppm as u128))
+                / (total_steps as u128)) as u64;
+            (
+                weighted_ppm,
+                total_steps.min(MAX_CLASSIFIER_STEPS_PER_BLOCK),
+            )
+        } else {
+            (0, 0)
+        };
+        // Core-0 and ordinary Wave-1 execution stalls are direct ground truth: evaluate each cold
+        // execution source (and their combination) as monotone override candidates alongside the
+        // full weighted block average so warm discovery batches never dilute or amplify cold
+        // execution evidence and more disk reads never reduce the post-block EWMA.
+        let mut overrides = [(0u64, 0usize); 3];
+        let mut override_len = 0usize;
+        if exec_disk_steps > 0 {
+            overrides[override_len] = (exec_ppm, exec_steps.min(MAX_CLASSIFIER_STEPS_PER_BLOCK));
+            override_len += 1;
+        }
+        if wave1_disk_steps > 0 {
+            overrides[override_len] = (wave1_ppm, wave1_steps.min(MAX_CLASSIFIER_STEPS_PER_BLOCK));
+            override_len += 1;
+        }
+        if exec_disk_steps > 0 && wave1_disk_steps > 0 {
+            let both_steps = exec_steps + wave1_steps;
+            let both_ppm = (((exec_steps as u128) * (exec_ppm as u128)
+                + (wave1_steps as u128) * (wave1_ppm as u128))
+                / (both_steps as u128)) as u64;
+            overrides[override_len] = (both_ppm, both_steps.min(MAX_CLASSIFIER_STEPS_PER_BLOCK));
+            override_len += 1;
+        } else if combined_disk_steps > 0 {
+            overrides[override_len] = (
+                combined_ppm,
+                combined_steps.min(MAX_CLASSIFIER_STEPS_PER_BLOCK),
+            );
+            override_len += 1;
+        }
+        self.classifier.commit_block_with_overrides(
+            self.block_number,
+            primary,
+            &overrides[..override_len],
+            disk_steps,
+            warm_steps,
+        );
+    }
+}
+
+#[cfg(feature = "rayon")]
+static COLD_STORE: ColdStoreClassifier = ColdStoreClassifier::new();
 
 /// Whether warming reads have lately been going to the disk, which is when discovery passes
 /// pay for rerunning transactions.
 #[cfg(feature = "rayon")]
 fn store_reads_are_cold() -> bool {
-    DISK_READ_SHARE_PPM.load(Ordering::Relaxed) > COLD_STORE_SHARE_PPM
+    COLD_STORE.is_cold()
+}
+
+/// Controls whether a [`fetch_misses`] call feeds the global cold-store classifier.
+/// Tier-3 [`ReadAhead`] uses [`FetchSampling::LocalOnly`] so cold outlier transactions
+/// cannot trip full-block cold discovery on subsequent blocks.
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy)]
+enum FetchSampling<'a> {
+    Global(&'a BlockReadSampler<'a>),
+    LocalOnly,
 }
 
 /// Reads every missed key through `store`, which keeps what it reads, using batched sorted
@@ -3847,7 +4768,12 @@ fn store_reads_are_cold() -> bool {
 /// Rayon <-> I/O wait cycle even when a freshly-initialized store falls back to parallel trie
 /// walks). Errors are dropped: a key that fails here is read again by whoever needs it.
 #[cfg(feature = "rayon")]
-fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
+fn fetch_misses(
+    store: &Arc<dyn Database>,
+    misses: WarmMisses,
+    sampling: FetchSampling<'_>,
+    in_dedicated_pool: bool,
+) {
     let accounts: Vec<Address> = misses.accounts.into_iter().collect();
     let slots: Vec<(Address, H256)> = misses.slots.into_iter().collect();
     let codes: Vec<H256> = misses.codes.into_iter().collect();
@@ -3859,78 +4785,69 @@ fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
         return;
     }
 
-    fn sample_batch(elapsed: std::time::Duration, count: usize) {
-        if count == 0 {
-            return;
+    let measure_io = matches!(sampling, FetchSampling::Global(_));
+    let sample_counts = |counts: ethrex_common::utils::backend_read_metrics::BatchReadCounts| {
+        if let FetchSampling::Global(sampler) = sampling {
+            sampler.record_batch_counts(counts);
         }
-        // A warm RocksDB page-cache batch takes ~2-15 us/key (including LZ4 + RLP decode and
-        // cache insertion), while a cold NVMe batch takes > 120 us for 1 key or > 25 us/key
-        // for larger batches.
-        let threshold_nanos = (DISK_READ_NANOS
-            + (count.saturating_sub(1).min(4) as u128).saturating_mul(25_000))
-        .max((count as u128).saturating_mul(25_000));
-        let sample: u64 = if elapsed.as_nanos() > threshold_nanos {
-            1_000_000
-        } else {
-            0
-        };
-        let steps = count.min(32);
-        // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
-        #[allow(deprecated)]
-        let _ =
-            DISK_READ_SHARE_PPM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |mut share| {
-                for _ in 0..steps {
-                    share = share - share / 64 + sample / 64;
-                }
-                Some(share)
-            });
-    }
+    };
 
-    fn fetch_slots(store: &Arc<dyn Database>, slots: Vec<(Address, H256)>) {
+    let fetch_slots = |store: &Arc<dyn Database>, slots: Vec<(Address, H256)>| {
         for chunk in slots.chunks(FETCH_CHUNK_KEYS) {
-            let start = std::time::Instant::now();
-            if store.prefetch_storage_batched(chunk).is_err() {
-                break;
+            match store.prefetch_storage_batched(chunk, measure_io) {
+                Ok(counts) => sample_counts(counts),
+                Err(_) => break,
             }
-            sample_batch(start.elapsed(), chunk.len());
         }
-    }
+    };
 
     let fetch_accounts_and_codes = |store: &Arc<dyn Database>,
                                     accounts: Vec<Address>,
                                     mut codes: Vec<H256>,
                                     code_lengths: Vec<H256>| {
         for chunk in accounts.chunks(FETCH_CHUNK_KEYS) {
-            let start = std::time::Instant::now();
-            match store.prefetch_accounts_batched(chunk) {
-                Ok(acct_codes) => {
+            match store.prefetch_accounts_batched(chunk, measure_io) {
+                Ok((acct_codes, counts)) => {
                     codes.extend(acct_codes);
-                    sample_batch(start.elapsed(), chunk.len());
+                    sample_counts(counts);
                 }
                 Err(_) => return,
             }
         }
         for chunk in codes.chunks(FETCH_CHUNK_KEYS) {
-            // Bytecode prefetch includes CPU-heavy jumpdest analysis, so do not feed its
-            // duration into the disk-read EWMA.
-            if store.prefetch_codes(chunk).is_err() {
-                return;
+            // Backend bytecode reads are timed strictly before jumpdest decoding so cold code
+            // I/O sets `saw_disk_read` and feeds the classifier without charging CPU decode time.
+            match store.prefetch_codes_batched(chunk, measure_io) {
+                Ok((_, counts)) => sample_counts(counts),
+                Err(_) => return,
             }
         }
         for hash in code_lengths {
-            let start = std::time::Instant::now();
+            if store.cached_code_metadata(hash).is_some() {
+                continue;
+            }
+            // Scope the lookup so metadata LRU hits record 0 reads and legacy fallbacks to
+            // `get_account_code` time only the backend lookup (excluding jumpdest decode).
+            let scope = measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
             if store.get_code_metadata(hash).is_err() {
                 return;
             }
-            record_read_latency(start.elapsed());
+            if let Some(scope) = scope {
+                let (disk, total) = scope.take();
+                sample_counts(
+                    ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_point_reads(
+                        disk, total,
+                    ),
+                );
+            }
         }
     };
 
     if has_acct_or_code && has_slots {
-        if rayon::current_num_threads() <= READ_AHEAD_THREADS {
-            // Inside the 2-thread `read_ahead_pool`, the sibling thread is parked in
-            // `wait_for_post` and cannot steal `rayon::join` work; use a scoped OS thread
-            // so accounts+codes and storage slots still fetch concurrently.
+        if in_dedicated_pool || rayon::current_num_threads() <= 1 {
+            // Inside `warm_aux_pool`, sibling threads are dedicated to parked read-ahead / Wave-2
+            // loops and cannot steal `rayon::join` work; use a scoped OS thread so accounts+codes
+            // and storage slots still fetch concurrently.
             std::thread::scope(|s| {
                 s.spawn(|| fetch_accounts_and_codes(store, accounts, codes, code_lengths));
                 fetch_slots(store, slots);
@@ -4523,6 +5440,14 @@ impl LEVM {
 
         #[cfg(feature = "rayon")]
         let _overlay_finish = warmed.map(OverlayFinishGuard);
+        // Counts this thread's store reads for the cold-store classifier whenever the speculative
+        // warmer is active (including `prepare_block` system calls), and also triggers Tier-3
+        // read-ahead once transactions are armed in the loop below.
+        #[cfg(feature = "rayon")]
+        let _read_ahead_watch = warmed.map(|w| {
+            let trigger_read_ahead = !is_amsterdam && !is_lstar && matches!(vm_type, VMType::L1);
+            ReadAheadWatch::start(w, trigger_read_ahead)
+        });
         Self::prepare_block(block, db, vm_type, crypto)?;
         // Publish system-contract writes (EIP-4788 / EIP-2935) into the committed overlay
         // so Wave-2 workers re-warming transactions that read those slots see the updated values.
@@ -4570,12 +5495,6 @@ impl LEVM {
         // The value itself can be safely changed.
         let mut tx_since_last_flush = 2;
         let mut reused_txs = 0_usize;
-        // Counts this thread's slow store reads so heavy un-reused transactions that stall on
-        // cold disk reads are read ahead by a warmer worker (see `ReadAhead`).
-        #[cfg(feature = "rayon")]
-        let _read_ahead_watch = warmed
-            .filter(|_| !is_amsterdam && !is_lstar && matches!(vm_type, VMType::L1))
-            .map(ReadAheadWatch::start);
         #[cfg(feature = "rayon")]
         let same_parent_store = warmed.is_some_and(|w| w.matches_parent_store(&db.store));
         #[cfg(not(feature = "rayon"))]
@@ -7124,6 +8043,9 @@ impl LEVM {
         // Signaled as soon as Wave-1 warming completes so concurrent merkleizers can start
         // flushing storage tries immediately while spare cores run Wave-2 conflict re-warming.
         wave1_done: Option<&AtomicBool>,
+        // Optional caller-owned classifier sampler shared with sequential execution when `results`
+        // is `None` (committed by the caller only after both warming and execution finish).
+        external_sampler: Option<&ColdBlockSampler>,
     ) -> Result<(), EvmError> {
         let should_stop = || cancelled.load(Ordering::Relaxed);
         let txs_with_sender = block
@@ -7138,6 +8060,16 @@ impl LEVM {
             rayon::current_num_threads(),
         );
         let cold = store_reads_are_cold();
+        let owned_sampler = external_sampler
+            .is_none()
+            .then(|| COLD_STORE.block_sampler(block.header.number));
+        let sampler: &BlockReadSampler<'static> = match (external_sampler, owned_sampler.as_ref()) {
+            (Some(ext), _) => &ext.0,
+            (None, Some(owned)) => owned,
+            (None, None) => {
+                unreachable!("owned_sampler is constructed when external_sampler is None")
+            }
+        };
         let discovery_gas = DiscoveryGas::new(block.header.gas_limit);
 
         let warmed = if cold {
@@ -7221,22 +8153,35 @@ impl LEVM {
                             (Some(a), Some(s)) => {
                                 rayon::join(
                                     || {
-                                        let _ = prefetch_store.prefetch_accounts_batched(a);
+                                        if let Ok((_, counts)) =
+                                            prefetch_store.prefetch_accounts_batched(a, true)
+                                        {
+                                            sampler.record_static_counts(counts);
+                                        }
                                     },
                                     || {
-                                        let _ = prefetch_store.prefetch_storage_batched(s);
+                                        if let Ok(counts) =
+                                            prefetch_store.prefetch_storage_batched(s, true)
+                                        {
+                                            sampler.record_static_counts(counts);
+                                        }
                                     },
                                 );
                             }
                             (Some(a), None) => {
-                                if prefetch_store.prefetch_accounts_batched(a).is_err() {
+                                let Ok((_, counts)) =
+                                    prefetch_store.prefetch_accounts_batched(a, true)
+                                else {
                                     break;
-                                }
+                                };
+                                sampler.record_static_counts(counts);
                             }
                             (None, Some(s)) => {
-                                if prefetch_store.prefetch_storage_batched(s).is_err() {
+                                let Ok(counts) = prefetch_store.prefetch_storage_batched(s, true)
+                                else {
                                     break;
-                                }
+                                };
+                                sampler.record_static_counts(counts);
                             }
                             (None, None) => break,
                         }
@@ -7255,6 +8200,7 @@ impl LEVM {
                         results,
                         discovery,
                         cold,
+                        sampler,
                         &discovery_gas,
                         wave1_done,
                     )
@@ -7276,12 +8222,35 @@ impl LEVM {
                 results,
                 discovery,
                 cold,
+                sampler,
                 &discovery_gas,
                 wave1_done,
             )
         };
+        let discovery_disk_weight =
+            sampler.discovery_disk_weight.load(Ordering::Relaxed) / CLASSIFIER_WEIGHT_SCALE;
+        let discovery_warm_weight =
+            sampler.discovery_warm_weight.load(Ordering::Relaxed) / CLASSIFIER_WEIGHT_SCALE;
+        let zero_miss_probes = sampler.zero_miss_probes.load(Ordering::Relaxed);
+        if let Some(owned) = owned_sampler {
+            if let Some(results) = results {
+                // Defer recording Core-0 execution reads and committing the classifier transition
+                // until both warming and execution have completed (`WarmedTxs::finish_cold_classifier`).
+                *results
+                    .pending_sampler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(owned);
+            } else {
+                owned.finish();
+            }
+        }
         ::tracing::debug!(
             block = block.header.number,
+            cold,
+            disk_read_share_ppm = COLD_STORE.disk_share_ppm(),
+            discovery_disk_weight,
+            discovery_warm_weight,
+            zero_miss_probes,
             discovery_passes = discovery_gas.passes.load(Ordering::Relaxed),
             discovery_gas_used = discovery_gas.used.load(Ordering::Relaxed),
             discovery_passes_refused = discovery_gas.refused.load(Ordering::Relaxed),
@@ -7333,6 +8302,7 @@ impl LEVM {
             should_stop,
             should_stop,
             None,
+            None,
         )
     }
 
@@ -7341,6 +8311,8 @@ impl LEVM {
     /// skipping sender groups whose transactions were already captured earlier in the same slot.
     /// `should_stop` is checked at sender-group and transaction boundaries (e.g. deadline +
     /// bytecode budget + cancel), while `vm_should_stop` is passed into the per-JUMP cancel hook.
+    /// When `max_workers` is `Some(n)`, concurrency on the global Rayon pool is capped to `n`
+    /// workers so callers like the mempool prewarmer do not need a dedicated Rayon thread pool.
     #[cfg(feature = "rayon")]
     #[allow(clippy::too_many_arguments)]
     pub fn warm_txs_capturing(
@@ -7352,6 +8324,7 @@ impl LEVM {
         should_stop: &(dyn Fn() -> bool + Sync),
         vm_should_stop: &(dyn Fn() -> bool + Sync),
         captured: Option<&PrewarmedTxMap>,
+        max_workers: Option<usize>,
     ) -> Result<(), EvmError> {
         Self::warm_units(
             group_by_sender(txs_with_sender),
@@ -7362,6 +8335,7 @@ impl LEVM {
             should_stop,
             vm_should_stop,
             captured,
+            max_workers,
         )
     }
 
@@ -7387,6 +8361,7 @@ impl LEVM {
         results: Option<&WarmedTxs>,
         discovery: bool,
         cold: bool,
+        sampler: &BlockReadSampler<'_>,
         discovery_gas: &DiscoveryGas,
         wave1_done: Option<&AtomicBool>,
     ) -> Result<(), EvmError> {
@@ -7440,6 +8415,10 @@ impl LEVM {
                         substate_pool: &mut Option<Substate>,
                         unit: &WarmUnit<'_>,
                         passes: usize| {
+            // Keep the unfiltered block handle for Wave-1 read sampling so later units of a
+            // split heavy sender still feed the cold-store classifier even though their results
+            // are not published for reuse.
+            let block_results = results;
             // A whole sender group runs each transaction after the ones before it, as execution
             // will, so its results are kept for execution to take.
             let results = results.filter(|_| {
@@ -7455,10 +8434,12 @@ impl LEVM {
                            using_parent_store: bool| {
                 let mut warmed = Vec::new();
                 let mut gas_used = 0_u64;
+                let mut completed = true;
                 for (tx_in_unit_idx, (tx, &position)) in
                     unit.txs.iter().zip(&unit.positions).enumerate()
                 {
                     if stopped() {
+                        completed = false;
                         break;
                     }
                     // Pre-populate `tx.hash`'s OnceLock on parallel warmer threads so execution
@@ -7474,20 +8455,39 @@ impl LEVM {
                         } else {
                             None
                         };
-                        // On a warm store (`passes == 0`), arm a Wave-1 read-ahead watch on heavy
-                        // single-tx units so cold monster txs (e.g. bulk ENS/airdrop) trigger
-                        // parallel batched discovery at t ~ 1.5ms instead of stalling Core 0 later.
-                        let _wave1_ra_watch = if passes == 0
+                        // Whenever running against the backing store (`publish == true`, both
+                        // warm-store ordinary Wave-1 and discovery fallbacks), sample Wave-1
+                        // backing-store reads for the cold-store classifier (even when `results`
+                        // is `None`, e.g. Amsterdam `--no-bal-prefetch --no-bal-parallel-exec`),
+                        // and trigger Wave-1 read-ahead on heavy single-tx units when `passes == 0`.
+                        let trigger_position = (passes == 0
                             && publish
                             && unit.txs.len() == 1
                             && !unit.split
                             && tx.gas_limit() >= HEAVY_UNIT_GAS
-                            && in_flight.is_some()
-                        {
-                            results.map(|r| ReadAheadWatch::start_wave1(r, position))
+                            && in_flight.is_some())
+                        .then_some(position);
+                        let _wave1_ra_watch = if publish {
+                            block_results.map(|r| ReadAheadWatch::start_wave1(r, trigger_position))
                         } else {
                             None
                         };
+                        let _wave1_direct_scope = (publish && block_results.is_none()).then(|| {
+                            struct DirectWave1Scope<'a> {
+                                scope: ethrex_common::utils::backend_read_metrics::Scope,
+                                sampler: &'a BlockReadSampler<'a>,
+                            }
+                            impl Drop for DirectWave1Scope<'_> {
+                                fn drop(&mut self) {
+                                    let (disk, total) = self.scope.take();
+                                    self.sampler.record_wave1_reads(disk, total);
+                                }
+                            }
+                            DirectWave1Scope {
+                                scope: ethrex_common::utils::backend_read_metrics::Scope::enter(),
+                                sampler,
+                            }
+                        });
                         let coinbase_before = coinbase_balance(db, header.coinbase).ok();
                         db.tx_reads = Some(TxReads::default());
                         let result = Self::run_tx_in_block_with_cancel(
@@ -7542,6 +8542,7 @@ impl LEVM {
                                     TxValidationError::InsufficientAccountFunds
                                 ) =>
                             {
+                                completed = false;
                                 drop(in_flight);
                                 if publish && let Some(results) = results {
                                     results.mark_needs_overlay_warm(position);
@@ -7549,6 +8550,7 @@ impl LEVM {
                                 db.tx_reads = None;
                             }
                             _ => {
+                                completed = false;
                                 drop(in_flight);
                                 db.tx_reads = None;
                                 gas_used = gas_used.saturating_add(tx.gas_limit());
@@ -7556,6 +8558,28 @@ impl LEVM {
                             }
                         }
                     }
+                    let _wave1_unchecked_watch = if publish {
+                        block_results.map(|r| ReadAheadWatch::start_wave1(r, None))
+                    } else {
+                        None
+                    };
+                    let _wave1_unchecked_direct_scope =
+                        (publish && block_results.is_none()).then(|| {
+                            struct DirectWave1Scope<'a> {
+                                scope: ethrex_common::utils::backend_read_metrics::Scope,
+                                sampler: &'a BlockReadSampler<'a>,
+                            }
+                            impl Drop for DirectWave1Scope<'_> {
+                                fn drop(&mut self) {
+                                    let (disk, total) = self.scope.take();
+                                    self.sampler.record_wave1_reads(disk, total);
+                                }
+                            }
+                            DirectWave1Scope {
+                                scope: ethrex_common::utils::backend_read_metrics::Scope::enter(),
+                                sampler,
+                            }
+                        });
                     let report = Self::run_tx_in_block_with_cancel(
                         tx,
                         unit.sender,
@@ -7577,13 +8601,16 @@ impl LEVM {
                     );
                     gas_used = gas_used.saturating_add(match report {
                         Ok(Ok(r)) => r.gas_used,
-                        _ => tx.gas_limit(),
+                        _ => {
+                            completed = false;
+                            tx.gas_limit()
+                        }
                     });
                 }
-                (warmed, gas_used)
+                (warmed, gas_used, completed)
             };
             let unit_gas = unit.gas_limit();
-            for _ in 0..passes {
+            for pass_idx in 0..passes {
                 if stopped() || passed(unit) {
                     return;
                 }
@@ -7591,10 +8618,20 @@ impl LEVM {
                     break;
                 }
                 let pass_start = std::time::Instant::now();
+                let probe_backend_scope =
+                    ethrex_common::utils::backend_read_metrics::Scope::enter();
                 let view = Arc::new(DiscoveryDb::new(store.clone()));
                 let mut db = GeneralizedDatabase::new(WarmingStore::wrap(view.clone(), results));
                 // Absent answers can leave the sender's nonce wrong.
-                let (warmed, pass_gas) = run(&mut db, true, false, true);
+                let (warmed, pass_gas, completed) = run(&mut db, true, false, true);
+                let (probe_disk_reads, probe_total_reads) = probe_backend_scope.take();
+                drop(probe_backend_scope);
+                if probe_total_reads > 0 {
+                    // Uncached `BLOCKHASH` header reads bypass `DiscoveryDb`'s miss sets; record
+                    // both fast and slow reads so slow lookups suppress warm-probe votes while
+                    // fast header reads remain in the Wave-1 denominator.
+                    sampler.record_wave1_reads(probe_disk_reads, probe_total_reads);
+                }
                 discovery_gas.settle(unit_gas, pass_gas);
                 if stopped() {
                     return;
@@ -7602,6 +8639,16 @@ impl LEVM {
                 let pass_elapsed = pass_start.elapsed();
                 let misses = view.take_misses();
                 if misses.is_empty() {
+                    // Count completed first-pass zero-miss hits on pre-block carried-cache keys
+                    // as warm-store evidence (requiring every tx in the unit to finish executing
+                    // with no slow backing-store header reads so validation halts, early aborts,
+                    // or cold `BLOCKHASH` reads never vote warm).
+                    if pass_idx == 0 && completed && probe_disk_reads == 0 {
+                        let observed = view.observed_reads();
+                        if observed > 0 {
+                            sampler.record_warm_probe(observed);
+                        }
+                    }
                     // Only discard a zero-miss parent-state run if an earlier tx actually
                     // invalidated one of its reads in the live overlay (avoid throwing away
                     // non-conflicting transactions just because `prepare_block` set `cid == 1`).
@@ -7627,12 +8674,12 @@ impl LEVM {
                     }
                     if let Some(writes) = writes {
                         let (slots, accounts) = speculative_writes(&db);
-                        writes(slots, accounts);
+                        writes(WarmWritesEvent::Batch { slots, accounts });
                     }
                     return;
                 }
                 let miss_count = misses.len();
-                fetch_misses(&store, misses);
+                fetch_misses(&store, misses, FetchSampling::Global(sampler), false);
                 if pass_elapsed >= std::time::Duration::from_millis(DISCOVERY_SLOW_PASS_MS)
                     && miss_count < DISCOVERY_MIN_SLOW_PASS_MISSES
                 {
@@ -7664,7 +8711,7 @@ impl LEVM {
                 && !stopped()
             {
                 let (slots, accounts) = speculative_writes(&db);
-                writes(slots, accounts);
+                writes(WarmWritesEvent::Batch { slots, accounts });
             }
         };
         // Units are taken in block order, except that a subset of lanes start on the heaviest
@@ -7801,7 +8848,9 @@ impl LEVM {
                 add_stat(&stats.slots, granted);
                 add_stat(&stats.accounts, misses.accounts.len());
                 let start = std::time::Instant::now();
-                fetch_misses(&fetch_store, misses);
+                // Tier-3 only triggers on cold outlier txs; never let it vote in the global
+                // cold-store classifier and trip full-block cold discovery on later blocks.
+                fetch_misses(&fetch_store, misses, FetchSampling::LocalOnly, true);
                 add_stat(
                     &stats.io_nanos,
                     usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX),
@@ -7880,12 +8929,16 @@ impl LEVM {
                 take(i);
             }
             // As soon as half the workers finish Wave 1, all units have been claimed and
-            // spare global Rayon cores are free — release the concurrent merkleizer immediately
-            // rather than waiting on a single straggler heavy transaction.
-            if wave1_finished.fetch_add(1, Ordering::AcqRel) + 1 == wave1_signal_at
-                && let Some(done) = wave1_done
-            {
-                done.store(true, Ordering::Release);
+            // spare global Rayon cores are free — flush any pending speculative trie-warm
+            // batch first, then release the concurrent merkleizer immediately rather than
+            // waiting on a single straggler heavy transaction.
+            if wave1_finished.fetch_add(1, Ordering::AcqRel) + 1 == wave1_signal_at {
+                if let Some(writes) = writes {
+                    writes(WarmWritesEvent::Flush);
+                }
+                if let Some(done) = wave1_done {
+                    done.store(true, Ordering::Release);
+                }
             }
         };
         let run_wave1 = || {
@@ -7895,6 +8948,11 @@ impl LEVM {
                     scope.spawn(move |_| worker(i));
                 }
             });
+            // Flush any partial coalesced speculative trie-warm batch immediately as Wave-1
+            // completes (before joining Tier-3 read-ahead or Wave-2 workers).
+            if let Some(writes) = writes {
+                writes(WarmWritesEvent::Flush);
+            }
             // Release the global Rayon pool immediately for the concurrent merkleizer.
             if let Some(done) = wave1_done {
                 done.store(true, Ordering::Release);
@@ -8103,7 +9161,11 @@ impl LEVM {
         should_stop: &(dyn Fn() -> bool + Sync),
         vm_should_stop: &(dyn Fn() -> bool + Sync),
         captured: Option<&PrewarmedTxMap>,
+        max_workers: Option<usize>,
     ) -> Result<(), EvmError> {
+        if units.is_empty() {
+            return Ok(());
+        }
         // Block-invariant EVM config + chain id, computed once and shared (by copy)
         // across the parallel warming workers.
         let chain_config = store.get_chain_config()?;
@@ -8114,31 +9176,39 @@ impl LEVM {
         let prewarm_env = (evm_config.fork < Fork::Amsterdam && matches!(vm_type, VMType::L1))
             .then(|| PrewarmHeaderEnv::from_header(header, base_blob_fee_per_gas));
 
-        // Parallel across units, sequential within each unit. The stack pool is reused across
-        // all units a worker handles (it is `Send`).
-        units
-            .into_par_iter()
-            .for_each_with(Vec::with_capacity(STACK_LIMIT), |stack_pool, unit| {
+        let next = AtomicUsize::new(0);
+        let rayon_threads = rayon::current_num_threads();
+        // When `max_workers` is set (inter-slot mempool prewarmer), reserve at least one global
+        // Rayon worker for incoming block imports so an in-flight synchronous store read cannot
+        // occupy the entire global pool; if only <= 1 prewarm worker fits, run inline on the
+        // calling coordinator thread (`mempool_prewarmer`) without touching global Rayon.
+        let num_workers = match max_workers {
+            Some(limit) => limit.min(rayon_threads.saturating_sub(1)).min(units.len()),
+            None => rayon_threads.min(units.len()).max(1),
+        };
+        let run_worker = || {
+            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+            let mut memory_pool = Vec::with_capacity(1);
+            let mut initcode_pool = Vec::new();
+            let mut substate_pool: Option<Substate> = None;
+            loop {
                 if should_stop() {
                     return;
                 }
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(unit) = units.get(idx) else {
+                    return;
+                };
                 if let Some(map) = captured
                     && prewarm_env.is_some()
                     && unit.txs.iter().all(|tx| map.contains(&tx.hash(crypto)))
                 {
-                    return;
+                    continue;
                 }
-                // Memory holds an `Rc` (not `Send`), so its pool can't ride the `for_each_with`
-                // init; keep it local to this unit's run, where it still amortizes the buffer
-                // alloc across the unit's txs.
-                let mut memory_pool = Vec::with_capacity(1);
-                // Local to the unit like `memory_pool`, reused across the unit's txs.
-                let mut initcode_pool = Vec::new();
-                let mut substate_pool: Option<Substate> = None;
-                // Each unit gets its own db instance for state propagation
+                // Each unit gets its own db instance for state propagation.
                 let mut group_db = GeneralizedDatabase::new(store.clone());
                 let mut prev_ok = true;
-                for (tx_in_unit_idx, tx) in unit.txs.into_iter().enumerate() {
+                for (tx_in_unit_idx, &tx) in unit.txs.iter().enumerate() {
                     if should_stop() {
                         return;
                     }
@@ -8156,7 +9226,7 @@ impl LEVM {
                             &mut group_db,
                             vm_type,
                             base_blob_fee_per_gas,
-                            stack_pool,
+                            &mut stack_pool,
                             &mut memory_pool,
                             &mut initcode_pool,
                             &mut substate_pool,
@@ -8211,7 +9281,7 @@ impl LEVM {
                         &mut group_db,
                         vm_type,
                         base_blob_fee_per_gas,
-                        stack_pool,
+                        &mut stack_pool,
                         &mut memory_pool,
                         &mut initcode_pool,
                         &mut substate_pool,
@@ -8226,7 +9296,17 @@ impl LEVM {
                         Some(vm_should_stop),
                     );
                 }
+            }
+        };
+        if num_workers <= 1 {
+            run_worker();
+        } else {
+            rayon::scope(|scope| {
+                for _ in 0..num_workers {
+                    scope.spawn(|_| run_worker());
+                }
             });
+        }
         Ok(())
     }
 
@@ -8275,8 +9355,8 @@ impl LEVM {
                 return Ok(());
             }
             let addresses: Vec<Address> = chunk.iter().map(|ac| ac.address).collect();
-            let code_hashes = store
-                .prefetch_accounts_batched(&addresses)
+            let (code_hashes, _) = store
+                .prefetch_accounts_batched(&addresses, false)
                 .map_err(|e| EvmError::Custom(format!("prefetch_accounts_batched: {e}")))?;
             if !cancelled.load(Ordering::Relaxed) && !code_hashes.is_empty() {
                 let _ = store.prefetch_codes(&code_hashes);
@@ -11977,7 +13057,7 @@ mod reuse_tests {
         ra.post_wave1(10);
         ra.arm(0);
         for _ in 0..READ_AHEAD_AFTER_COLD_READS {
-            ra.count_store_read(true);
+            ra.count_store_read(true, true, true);
         }
 
         // Core-0 post MUST be drained strictly before Wave-1 post.
@@ -12035,5 +13115,501 @@ mod reuse_tests {
         assert_eq!(background_io_threads(4), 2);
         assert_eq!(background_io_threads(12), 3);
         assert_eq!(background_io_threads(32), 4);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn cold_store_classifier_recovers_and_resists_single_block_outliers() {
+        let classifier = ColdStoreClassifier::new();
+        // Cold start begins in cold mode.
+        assert!(classifier.is_cold());
+
+        // Cache-only warm probes (zero misses with observed reads) decay cold-start back to warm.
+        for block in 1..=8 {
+            let sampler = classifier.block_sampler(block);
+            for _ in 0..8 {
+                sampler.record_warm_probe(16);
+            }
+            sampler.finish();
+        }
+        assert!(
+            !classifier.is_cold(),
+            "warm cache-hit probes must recover from cold start"
+        );
+        assert!(classifier.disk_share_ppm() <= COLD_STORE_SHARE_PPM);
+
+        // Drain EWMA close to zero, then simulate one noisy outlier block hitting slow batches.
+        for block in 9..=20 {
+            let sampler = classifier.block_sampler(block);
+            for _ in 0..8 {
+                sampler.record_warm_probe(16);
+            }
+            sampler.finish();
+        }
+        let noisy = classifier.block_sampler(21);
+        for _ in 0..10 {
+            noisy.record_batch(std::time::Duration::from_millis(5), 32);
+        }
+        noisy.finish();
+        assert!(
+            !classifier.is_cold(),
+            "a single noisy block must not re-enter cold mode"
+        );
+
+        // A warm-only follow-up block (even with a single 4-step probe leaving EWMA > 250k)
+        // must NOT count as a second cold-evidence block and clears prior single-block evidence.
+        let follow = classifier.block_sampler(22);
+        follow.record_warm_probe(4);
+        follow.finish();
+        assert!(
+            !classifier.is_cold(),
+            "a warm-only follow-up block must not trip cold re-entry"
+        );
+        // Drain back down before testing sustained cold blocks.
+        for block in 23..=30 {
+            let warm_blk = classifier.block_sampler(block);
+            for _ in 0..8 {
+                warm_blk.record_warm_probe(16);
+            }
+            warm_blk.finish();
+        }
+        assert!(!classifier.is_cold());
+
+        // Sustained cold reads across distinct blocks DO re-enter cold mode even when static
+        // prefetch reports fast warm account batches in the same block (separate quotas).
+        for block in 31..=35 {
+            let cold_blk = classifier.block_sampler(block);
+            for _ in 0..8 {
+                cold_blk.record_static_batch(std::time::Duration::from_micros(5), 32);
+            }
+            for _ in 0..10 {
+                cold_blk.record_batch(std::time::Duration::from_millis(5), 32);
+            }
+            cold_blk.finish();
+        }
+        assert!(
+            classifier.is_cold(),
+            "sustained cold reads across distinct blocks must re-enter cold mode"
+        );
+
+        // Even when a lightweight probe hits cache, Core-0's reserved execution-read quota
+        // still records sustained cold execution reads on unprobed transactions.
+        let exec_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = exec_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!exec_cls.is_cold());
+        for block in 21..=45 {
+            let s = exec_cls.block_sampler(block);
+            s.record_warm_probe(2);
+            s.record_execution_reads(16, 16);
+            s.finish();
+        }
+        assert!(
+            exec_cls.is_cold(),
+            "sustained cold Core-0 reads must re-enter cold mode despite cached probes"
+        );
+
+        // Early fast discovery batches cannot exhaust the discovery quota and hide later cold
+        // batches in the same block: whole-block proportional sampling still re-enters cold mode.
+        let late_cold_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = late_cold_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!late_cold_cls.is_cold());
+        for block in 21..=26 {
+            let s = late_cold_cls.block_sampler(block);
+            // 3 fast batches (= 12 weight) followed by 9 slow disk batches (= 36 weight -> 75% disk).
+            for _ in 0..3 {
+                s.record_batch(std::time::Duration::from_micros(5), 16);
+            }
+            for _ in 0..9 {
+                s.record_batch(std::time::Duration::from_millis(5), 16);
+            }
+            s.finish();
+        }
+        assert!(
+            late_cold_cls.is_cold(),
+            "later disk batches after early fast batches must still drive cold re-entry"
+        );
+
+        // Even below `MIN_EXECUTION_READS` (e.g. 7/7 disk reads) or below the 25% execution ratio
+        // (e.g. 2/20 disk reads), any Core-0 disk read suppresses deferred zero-miss cache-hit votes.
+        let low_count_cls = ColdStoreClassifier::new();
+        let start_ppm = low_count_cls.disk_share_ppm();
+        let s = low_count_cls.block_sampler(1);
+        s.record_warm_probe(16);
+        s.record_execution_reads(7, 7);
+        s.finish();
+        assert_eq!(
+            low_count_cls.disk_share_ppm(),
+            start_ppm,
+            "sub-threshold Core-0 disk reads must still suppress deferred zero-miss warm steps"
+        );
+
+        let low_ratio_cls = ColdStoreClassifier::new();
+        let s1 = low_ratio_cls.block_sampler(1);
+        s1.record_execution_reads(2, 20);
+        s1.finish();
+        let exec_only_ppm = low_ratio_cls.disk_share_ppm();
+
+        let low_ratio_with_probe_cls = ColdStoreClassifier::new();
+        let s2 = low_ratio_with_probe_cls.block_sampler(1);
+        s2.record_warm_probe(16);
+        s2.record_execution_reads(2, 20);
+        s2.finish();
+        assert_eq!(
+            low_ratio_with_probe_cls.disk_share_ppm(),
+            exec_only_ppm,
+            "Core-0 disk reads below 25% must still suppress deferred zero-miss warm steps"
+        );
+
+        // Even when fast timed discovery batches fill all 12 discovery steps, sustained cold
+        // Core-0 execution reads must still re-enter cold mode (never trapped at 4 / 16 = 250k ppm)
+        // WITHOUT letting the 12 warm discovery steps amplify the cold update past 4 steps/block.
+        let exec_vs_batches_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = exec_vs_batches_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!exec_vs_batches_cls.is_cold());
+        let exec_only_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = exec_only_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        let s_mixed = exec_vs_batches_cls.block_sampler(21);
+        for _ in 0..4 {
+            s_mixed.record_batch(std::time::Duration::from_micros(5), 16);
+        }
+        s_mixed.record_execution_reads(16, 16);
+        s_mixed.finish();
+        let s_exec = exec_only_cls.block_sampler(21);
+        s_exec.record_execution_reads(16, 16);
+        s_exec.finish();
+        assert_eq!(
+            exec_vs_batches_cls.disk_share_ppm(),
+            exec_only_cls.disk_share_ppm(),
+            "warm discovery samples must not amplify a cold Core-0 execution override beyond its step budget"
+        );
+        for block in 22..=32 {
+            let s = exec_vs_batches_cls.block_sampler(block);
+            for _ in 0..4 {
+                s.record_batch(std::time::Duration::from_micros(5), 16);
+            }
+            s.record_execution_reads(16, 16);
+            s.finish();
+        }
+        assert!(
+            exec_vs_batches_cls.is_cold(),
+            "sustained cold Core-0 reads must re-enter cold mode despite fast timed discovery batches"
+        );
+
+        // Monotonic rounding toward the target must converge cleanly on both sides of the
+        // 250,000 ppm cutoff (no integer-truncation dead band).
+        let boundary_down = ColdStoreClassifier::new();
+        for block in 1..=80 {
+            boundary_down.commit_block(block, COLD_STORE_SHARE_PPM, 12, 0, 12);
+        }
+        assert!(
+            !boundary_down.is_cold(),
+            "sustained 250,000 ppm target from cold must reach <= 250,000 and exit cold mode"
+        );
+
+        let boundary_up = ColdStoreClassifier::new();
+        for block in 1..=30 {
+            boundary_up.commit_block(block, 0, 12, 0, 12);
+        }
+        assert!(!boundary_up.is_cold());
+        for block in 31..=120 {
+            boundary_up.commit_block(block, COLD_STORE_SHARE_PPM + 25, 12, 3, 9);
+        }
+        assert!(
+            boundary_up.is_cold(),
+            "sustained 250,025 ppm target from warm must cross > 250,000 and re-enter cold mode"
+        );
+
+        // Even when Core 0 makes < 8 reads and no discovery batches run (e.g. all units exceed
+        // `WARM_PROBE_MAX_GAS`), sustained cold ordinary Wave-1 reads still re-enter cold mode.
+        let wave1_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = wave1_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!wave1_cls.is_cold());
+        for block in 21..=30 {
+            let s = wave1_cls.block_sampler(block);
+            s.record_execution_reads(0, 3);
+            s.record_wave1_reads(16, 16);
+            s.finish();
+        }
+        assert!(
+            wave1_cls.is_cold(),
+            "sustained cold ordinary Wave-1 reads must re-enter cold mode even when Core 0 has < 8 reads"
+        );
+
+        // A block filling all four sources (12 + 8 + 4 + 4 = 28) must still be capped at
+        // `MAX_CLASSIFIER_STEPS_PER_BLOCK` (24) EWMA steps.
+        let capped_cls = ColdStoreClassifier::new();
+        let s = capped_cls.block_sampler(1);
+        for _ in 0..4 {
+            s.record_batch(std::time::Duration::from_micros(5), 16);
+            s.record_static_batch(std::time::Duration::from_micros(5), 16);
+        }
+        s.record_execution_reads(0, 16);
+        s.record_wave1_reads(0, 16);
+        s.finish();
+
+        let ref_cls = ColdStoreClassifier::new();
+        ref_cls.commit_block(
+            1,
+            0,
+            MAX_CLASSIFIER_STEPS_PER_BLOCK,
+            0,
+            MAX_CLASSIFIER_STEPS_PER_BLOCK,
+        );
+        assert_eq!(
+            capped_cls.disk_share_ppm(),
+            ref_cls.disk_share_ppm(),
+            "combined four-source block update must never exceed MAX_CLASSIFIER_STEPS_PER_BLOCK"
+        );
+
+        // A warm-leaning follow-up block (effective target <= 250k ppm) with one slow discovery
+        // key must NOT advance the cold-reentry streak even if the decaying EWMA is still > 250k.
+        let mixed_follow_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = mixed_follow_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!mixed_follow_cls.is_cold());
+        // Push EWMA above 250k on block 21 (first cold-evidence block).
+        mixed_follow_cls.commit_block(21, 1_000_000, 24, 24, 0);
+        assert!(mixed_follow_cls.disk_share_ppm() > COLD_STORE_SHARE_PPM);
+        assert!(!mixed_follow_cls.is_cold());
+        // Block 22 has 1 slow discovery key (weight 1 -> disc_disk_steps=1) plus 8 warm exec+wave1
+        // steps -> effective target = 1/9 = 111k ppm <= 250k; must NOT re-enter cold mode.
+        let s22 = mixed_follow_cls.block_sampler(22);
+        s22.record_batch(std::time::Duration::from_millis(5), 1);
+        s22.record_execution_reads(0, 16);
+        s22.record_wave1_reads(0, 16);
+        s22.finish();
+        assert!(
+            !mixed_follow_cls.is_cold(),
+            "a warm-leaning follow-up block (target <= 250k ppm) must not trip cold re-entry"
+        );
+
+        // When discovery batches are already cold enough to put `weighted_ppm > 250k`, colder
+        // Core-0 reads must NEVER slow down cold recovery compared to warm Core-0 reads.
+        let both_cold = ColdStoreClassifier::new();
+        let warm_exec = ColdStoreClassifier::new();
+        for cls in [&both_cold, &warm_exec] {
+            for block in 1..=20 {
+                let s = cls.block_sampler(block);
+                for _ in 0..8 {
+                    s.record_warm_probe(16);
+                }
+                s.finish();
+            }
+        }
+        let s_both = both_cold.block_sampler(21);
+        for _ in 0..3 {
+            s_both.record_batch(std::time::Duration::from_millis(5), 16);
+        }
+        s_both.record_batch(std::time::Duration::from_micros(5), 16);
+        s_both.record_execution_reads(16, 16);
+        s_both.finish();
+
+        let s_warm_exec = warm_exec.block_sampler(21);
+        for _ in 0..3 {
+            s_warm_exec.record_batch(std::time::Duration::from_millis(5), 16);
+        }
+        s_warm_exec.record_batch(std::time::Duration::from_micros(5), 16);
+        s_warm_exec.record_execution_reads(0, 16);
+        s_warm_exec.finish();
+
+        assert!(
+            both_cold.disk_share_ppm() > warm_exec.disk_share_ppm(),
+            "colder Core-0 execution reads must never advance EWMA less than warm Core-0 reads"
+        );
+
+        // Sweeping Core-0 disk reads across the 250,000 ppm weighted boundary (e.g. 12/16 vs
+        // 14/16 with 12 discovery steps at 6.25% disk from prior EWMA 240,000 ppm) must be
+        // strictly monotonic non-decreasing with no downward jump.
+        let mut prev_share = 0u64;
+        for exec_disk in 0..=16u64 {
+            let cls = ColdStoreClassifier::new();
+            cls.disk_share_ppm.store(240_000, Ordering::Relaxed);
+            cls.cold_mode.store(false, Ordering::Relaxed);
+            let s = cls.block_sampler(40);
+            s.record_batch(std::time::Duration::from_millis(5), 1);
+            for _ in 0..3 {
+                s.record_batch(std::time::Duration::from_micros(5), 5);
+            }
+            s.record_execution_reads(exec_disk, 16);
+            s.finish();
+            let next_share = cls.disk_share_ppm();
+            assert!(
+                next_share >= prev_share,
+                "EWMA must be monotonic in Core-0 disk reads: {exec_disk}/16 gave {next_share} < {prev_share}"
+            );
+            prev_share = next_share;
+        }
+
+        // Sweeping Wave-1 disk reads while Core 0 is already 16/16 cold must also be monotonic
+        // both below and above the Wave-1 target (no dilution when Wave-1 enters the override set).
+        for initial_share in [200_000u64, 700_000u64] {
+            let mut prev = 0u64;
+            for wave1_disk in 0..=16u64 {
+                let cls = ColdStoreClassifier::new();
+                cls.disk_share_ppm.store(initial_share, Ordering::Relaxed);
+                cls.cold_mode.store(false, Ordering::Relaxed);
+                let s = cls.block_sampler(41);
+                for _ in 0..4 {
+                    s.record_batch(std::time::Duration::from_micros(5), 16);
+                }
+                s.record_execution_reads(16, 16);
+                s.record_wave1_reads(wave1_disk, 16);
+                s.finish();
+                let next = cls.disk_share_ppm();
+                assert!(
+                    next >= prev,
+                    "EWMA must be monotonic in Wave-1 disk reads (init {initial_share}): {wave1_disk}/16 gave {next} < {prev}"
+                );
+                prev = next;
+            }
+        }
+
+        // Fixed-point batch weight scaling must preserve exact fractional ratios across the 25%
+        // cutoff even when each batch is clamped to `MAX_CLASSIFIER_STEPS_PER_SAMPLE` (4):
+        // persistent 2/6 (33.3%) slow trie batches must cross 250,000 ppm and re-enter cold mode.
+        let ratio_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = ratio_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!ratio_cls.is_cold());
+        for block in 21..=60 {
+            let s = ratio_cls.block_sampler(block);
+            for _ in 0..4 {
+                s.record_batch_counts(
+                    ethrex_common::utils::backend_read_metrics::BatchReadCounts {
+                        disk: 2,
+                        warm: 4,
+                    },
+                );
+            }
+            s.finish();
+        }
+        assert!(
+            ratio_cls.is_cold(),
+            "sustained 2/6 (33.3%) slow batches must preserve ratio and re-enter cold mode"
+        );
+
+        // Splitting eight slow point reads across Core 0 (4/4) and Wave 1 (4/4) with no discovery
+        // batches must meet the combined eight-read minimum and re-enter cold mode.
+        let split_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = split_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!split_cls.is_cold());
+        for block in 21..=35 {
+            let s = split_cls.block_sampler(block);
+            s.record_execution_reads(4, 4);
+            s.record_wave1_reads(4, 4);
+            s.finish();
+        }
+        assert!(
+            split_cls.is_cold(),
+            "4/4 slow Core-0 reads + 4/4 slow Wave-1 reads must meet the combined 8-read minimum"
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn warm_io_channel_drains_priority_before_best_effort() {
+        let ch = WarmIoChannel::new(4, 2, 1);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let push = |label: &'static str, priority: bool| {
+            let order = order.clone();
+            ch.try_send(
+                Box::new(move || order.lock().unwrap().push(label)),
+                priority,
+            )
+        };
+
+        assert!(push("be1", false));
+        assert!(push("be2", false));
+        // Best-effort lane is full (cap=2), but priority lane still accepts carry jobs.
+        assert!(!push("be3", false));
+        assert!(push("prio1", true));
+        assert!(push("prio2", true));
+
+        // Drain priority jobs first; each best-effort guard releases the active slot on drop.
+        for _ in 0..4 {
+            let (job, guard) = ch.recv().unwrap();
+            job();
+            drop(guard);
+        }
+        assert_eq!(*order.lock().unwrap(), vec!["prio1", "prio2", "be1", "be2"]);
+
+        // Expired best-effort jobs occupying a full queue must be reclaimed before rejecting
+        // live jobs for a newer block.
+        let expired = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let ran = ran.clone();
+            assert!(ch.try_send_with_expiry(
+                Box::new(move || {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                }),
+                false,
+                Some(expired.clone()),
+            ));
+        }
+        // Full with live jobs -> rejected.
+        assert!(!ch.try_send_with_expiry(Box::new(|| {}), false, Some(live.clone())));
+        // Once prior block expires, new live job reclaims the stale slots and is accepted.
+        expired.store(true, Ordering::Release);
+        let ran_live = ran.clone();
+        assert!(ch.try_send_with_expiry(
+            Box::new(move || {
+                ran_live.fetch_add(10, Ordering::Relaxed);
+            }),
+            false,
+            Some(live),
+        ));
+        let (job, guard) = ch.recv().unwrap();
+        job();
+        drop(guard);
+        assert_eq!(ran.load(Ordering::Relaxed), 10);
     }
 }
