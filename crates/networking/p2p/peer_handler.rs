@@ -1236,8 +1236,7 @@ impl PeerHandlerError {
             // slow handler — requests use spawned-concurrency's 5s default
             // timeout); a stopped actor means p2p is shutting down and must
             // stay fatal.
-            PeerHandlerError::PeerTableError(ActorError::RequestTimeout) => true,
-            PeerHandlerError::PeerTableError(ActorError::ActorStopped) => false,
+            PeerHandlerError::PeerTableError(error) => error.is_timeout(),
             PeerHandlerError::StorageFull | PeerHandlerError::Snap(_) => false,
         }
     }
