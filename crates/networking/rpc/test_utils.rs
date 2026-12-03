@@ -101,6 +101,25 @@ async fn add_blocks_with_transactions(
     block_count: u64,
     txs_per_block: Vec<Transaction>,
 ) {
+    add_blocks(storage, block_count, None, txs_per_block).await;
+}
+
+/// Adds `block_count` blocks with the given coinbase, each holding `txs_per_block`.
+pub async fn add_blocks_with_coinbase(
+    storage: &Store,
+    block_count: u64,
+    coinbase: Address,
+    txs_per_block: Vec<Transaction>,
+) {
+    add_blocks(storage, block_count, Some(coinbase), txs_per_block).await;
+}
+
+async fn add_blocks(
+    storage: &Store,
+    block_count: u64,
+    coinbase: Option<Address>,
+    txs_per_block: Vec<Transaction>,
+) {
     let mut new_canonical_blocks = vec![];
     for block_num in 1..=block_count {
         let block_body = BlockBody {
@@ -108,7 +127,10 @@ async fn add_blocks_with_transactions(
             ommers: Default::default(),
             withdrawals: Default::default(),
         };
-        let block_header = test_header(block_num);
+        let mut block_header = test_header(block_num);
+        if let Some(coinbase) = coinbase {
+            block_header.coinbase = coinbase;
+        }
         let block = Block::new(block_header.clone(), block_body);
         storage.add_block(block).await.unwrap();
         new_canonical_blocks.push((block_num, block_header.hash()));

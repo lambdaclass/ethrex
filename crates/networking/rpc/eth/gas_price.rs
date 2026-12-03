@@ -96,7 +96,9 @@ mod tests {
         let gas_price = GasPrice {};
         let response = gas_price.handle(context.clone()).await.unwrap();
         let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
-        assert_eq!(parsed_result, 2 * BASE_PRICE_IN_WEI);
+        // Base fee plus the median of the 1, 2 and 3 gwei tips sampled per block; the
+        // first transaction of each block tips 0 and is not sampled.
+        assert_eq!(parsed_result, 3 * BASE_PRICE_IN_WEI);
     }
 
     #[tokio::test]
@@ -109,7 +111,9 @@ mod tests {
         let gas_price = GasPrice {};
         let response = gas_price.handle(context.clone()).await.unwrap();
         let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
-        assert_eq!(parsed_result, 2 * BASE_PRICE_IN_WEI);
+        // Base fee plus the median of the 1, 2 and 3 gwei tips sampled per block; the
+        // first transaction of each block tips 0 and is not sampled.
+        assert_eq!(parsed_result, 3 * BASE_PRICE_IN_WEI);
     }
 
     #[tokio::test]
@@ -122,7 +126,9 @@ mod tests {
         let gas_price = GasPrice {};
         let response = gas_price.handle(context.clone()).await.unwrap();
         let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
-        assert_eq!(parsed_result, 2 * BASE_PRICE_IN_WEI);
+        // Base fee plus the median of the 1, 2 and 3 gwei tips sampled per block; the
+        // first transaction of each block tips 0 and is not sampled.
+        assert_eq!(parsed_result, 3 * BASE_PRICE_IN_WEI);
     }
 
     #[tokio::test]
@@ -158,11 +164,10 @@ mod tests {
             "method":"eth_gasPrice",
             "id":1
         });
-        // base_fee (0x3b9aca00) + the estimated tip, which the node floors at
-        // `--mempool.min-tip` (shipped default 1 wei) so this RPC can never
-        // suggest a price its own mempool would reject. The sampled txs here
-        // have a 0 effective tip, so the floor is what shows up in the total.
-        let expected_response = json!("0x3b9aca01");
+        // base_fee (0x3b9aca00) + the estimated tip. The only transaction of each
+        // block tips 0 and is not sampled, so the estimate falls back to
+        // MIN_GAS_TIP (0xf4240).
+        let expected_response = json!("0x3baa0c40");
         let request: RpcRequest = serde_json::from_value(raw_json).expect("Test json is not valid");
         let storage = setup_store().await;
         let context = default_context_with_storage(storage).await;
