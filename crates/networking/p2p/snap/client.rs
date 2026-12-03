@@ -260,7 +260,10 @@ pub async fn request_account_range(
                 completed_tasks += 1;
             }
             if accounts.is_empty() {
-                peers.peer_table.record_failure(peer_id)?;
+                // A proof that the chunk holds no account is not a failure.
+                if chunk_start_end.is_some() {
+                    peers.peer_table.record_failure(peer_id)?;
+                }
                 continue;
             }
             peers.peer_table.record_success(peer_id)?;
@@ -1235,71 +1238,87 @@ async fn request_account_range_worker(
         .await;
     drop(permit);
 
-    let retry = || {
-        (
-            Vec::<AccountRangeUnit>::new(),
-            Some((chunk_start, chunk_end)),
-        )
-    };
     let (accounts_out, chunk_left) = if let Ok(RLPxMessage::AccountRange(AccountRange {
         id: _,
         accounts,
         proof,
     })) = response
     {
-        if accounts.is_empty() {
-            retry()
-        } else {
-            // Validate response — build the verification inputs by borrowing
-            // `accounts` so we can still consume it for the filtered output.
-            let proof = encodable_to_proof(&proof);
-            let account_hashes: Vec<H256> = accounts.iter().map(|u| u.hash).collect();
-            let encoded_accounts: Vec<_> =
-                accounts.iter().map(|u| u.account.encode_to_vec()).collect();
-
-            match verify_range(
-                state_root,
-                &chunk_start,
-                &account_hashes,
-                &encoded_accounts,
-                &proof,
-            ) {
-                Ok(should_continue) => {
-                    let chunk_left = if should_continue {
-                        match account_hashes.last() {
-                            Some(last_hash) => {
-                                let new_start_u256 = U256::from_big_endian(&last_hash.0) + 1;
-                                let new_start = H256::from_uint(&new_start_u256);
-                                Some((new_start, chunk_end))
-                            }
-                            None => {
-                                // Unreachable: accounts is non-empty here.
-                                error!("Account hashes last failed, this shouldn't happen");
-                                Some((chunk_start, chunk_end))
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let filtered = accounts
-                        .into_iter()
-                        .filter(|unit| unit.hash <= chunk_end)
-                        .collect::<Vec<_>>();
-                    (filtered, chunk_left)
-                }
-                Err(_) => {
-                    tracing::debug!("Received invalid account range");
-                    retry()
-                }
-            }
-        }
+        process_account_range_response(state_root, chunk_start, chunk_end, accounts, &proof)
     } else {
         tracing::debug!("Failed to get account range");
-        retry()
+        (Vec::new(), Some((chunk_start, chunk_end)))
     };
 
     tx.send((accounts_out, peer_id, chunk_left)).await.ok();
     Ok::<(), SnapError>(())
+}
+
+/// Checks an AccountRange answer for the chunk `[chunk_start, chunk_end]`.
+///
+/// Returns the accounts of the chunk and the part of the chunk left to download.
+/// An unusable answer returns no account and the whole chunk, to be requested again.
+fn process_account_range_response(
+    state_root: H256,
+    chunk_start: H256,
+    chunk_end: H256,
+    accounts: Vec<AccountRangeUnit>,
+    proof: &[Bytes],
+) -> (Vec<AccountRangeUnit>, Option<(H256, H256)>) {
+    let retry = || {
+        (
+            Vec::<AccountRangeUnit>::new(),
+            Some((chunk_start, chunk_end)),
+        )
+    };
+    // A peer without the state answers with no account and no proof.
+    // No account with a proof is a valid answer: it proves that no account
+    // exists from `chunk_start` on, so the chunk is complete.
+    if accounts.is_empty() && proof.is_empty() {
+        return retry();
+    }
+    // Validate response — build the verification inputs by borrowing
+    // `accounts` so we can still consume it for the filtered output.
+    let proof = encodable_to_proof(proof);
+    let account_hashes: Vec<H256> = accounts.iter().map(|u| u.hash).collect();
+    let encoded_accounts: Vec<_> = accounts.iter().map(|u| u.account.encode_to_vec()).collect();
+
+    match verify_range(
+        state_root,
+        &chunk_start,
+        &account_hashes,
+        &encoded_accounts,
+        &proof,
+    ) {
+        Ok(should_continue) => {
+            let chunk_left = if should_continue {
+                match account_hashes.last() {
+                    Some(last_hash) => {
+                        let new_start_u256 = U256::from_big_endian(&last_hash.0) + 1;
+                        let new_start = H256::from_uint(&new_start_u256);
+                        Some((new_start, chunk_end))
+                    }
+                    None => {
+                        // Unreachable: `verify_range` reports no more accounts
+                        // when the answer holds none.
+                        error!("Account hashes last failed, this shouldn't happen");
+                        Some((chunk_start, chunk_end))
+                    }
+                }
+            } else {
+                None
+            };
+            let filtered = accounts
+                .into_iter()
+                .filter(|unit| unit.hash <= chunk_end)
+                .collect::<Vec<_>>();
+            (filtered, chunk_left)
+        }
+        Err(_) => {
+            tracing::debug!("Received invalid account range");
+            retry()
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1477,4 +1496,80 @@ async fn request_storage_ranges_worker(
     };
     tx.send(task_result).await.ok();
     Ok::<(), SnapError>(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_trie::Trie;
+
+    // A state trie of accounts whose hashes all start below 0x80.
+    fn low_state() -> (H256, Trie, Vec<AccountRangeUnit>) {
+        let mut trie = Trie::new_temp();
+        let mut units = Vec::new();
+        for i in 1..=16_u8 {
+            let hash = H256([i; 32]);
+            let account = AccountState {
+                nonce: u64::from(i),
+                ..Default::default()
+            };
+            trie.insert(hash.0.to_vec(), account.encode_to_vec())
+                .unwrap();
+            units.push(AccountRangeUnit { hash, account });
+        }
+        let root = trie.hash(&NativeCrypto).unwrap();
+        (root, trie, units)
+    }
+
+    #[test]
+    fn absence_proof_completes_chunk() {
+        let (root, trie, _) = low_state();
+        let start = H256([0xf0; 32]);
+        let end = H256([0xff; 32]);
+        let proof: Vec<Bytes> = trie
+            .get_proof(&start.0)
+            .unwrap()
+            .into_iter()
+            .map(Bytes::from)
+            .collect();
+        let (accounts, left) = process_account_range_response(root, start, end, vec![], &proof);
+        assert!(accounts.is_empty());
+        assert_eq!(left, None);
+    }
+
+    #[test]
+    fn empty_reply_retries_chunk() {
+        let (root, _, _) = low_state();
+        let start = H256([0xf0; 32]);
+        let end = H256([0xff; 32]);
+        let (accounts, left) = process_account_range_response(root, start, end, vec![], &[]);
+        assert!(accounts.is_empty());
+        assert_eq!(left, Some((start, end)));
+    }
+
+    #[test]
+    fn absence_proof_with_accounts_after_start_is_rejected() {
+        let (root, trie, _) = low_state();
+        let start = H256([0x08; 32]);
+        let end = H256([0xff; 32]);
+        let proof: Vec<Bytes> = trie
+            .get_proof(&start.0)
+            .unwrap()
+            .into_iter()
+            .map(Bytes::from)
+            .collect();
+        let (accounts, left) = process_account_range_response(root, start, end, vec![], &proof);
+        assert!(accounts.is_empty());
+        assert_eq!(left, Some((start, end)));
+    }
+
+    #[test]
+    fn whole_range_without_proof_completes_chunk() {
+        let (root, _, units) = low_state();
+        let start = H256::zero();
+        let end = H256([0xff; 32]);
+        let (accounts, left) = process_account_range_response(root, start, end, units, &[]);
+        assert_eq!(accounts.len(), 16);
+        assert_eq!(left, None);
+    }
 }
