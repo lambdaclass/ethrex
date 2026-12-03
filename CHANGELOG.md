@@ -19,6 +19,11 @@
   - Fixes a `queue_length` increment-after-send race in `send_state_transitions_tx` and adds L1-only auto-compacting write-only dirty-slot tracking (`MAX_DIRTY_STORAGE_LOG = 4,096`, `MAX_RETAINED_SLOTS_PER_ACCOUNT = 512`) so streaming `get_state_transitions_tx` flushes diff only written slots and keep read-only slots resident across flushes without cloning retained slots on L2 fee-token calls.
   - Adds a 6 ms block-wide cap (`BLOCK_IN_FLIGHT_WAIT_BUDGET`) and 250k gas threshold (`IN_FLIGHT_WAIT_MIN_GAS`) on Core-0 waits in `WarmedTxs::take_or_wait`, using non-blocking `try_lock()` so Core 0 never parks on contended Wave-2 slots.
   - Measured on 128-block real Mainnet replay (500 GiB RocksDB FlatKV DB): stacked on Wave 15, total block time drops 5,471.5 → 5,373.6 ms (−97.9 ms), `p50` drops 15.89 → 15.10 ms (−5.0%), `p90` 35.15 → 33.54 ms (−4.6%), `p95` 54.15 → 51.15 ms (−5.5%), and `ex3` throughput improves −4.2% (1.55 → 1.61 Ggas/s, −19.0% vs pre-wave `main`); standalone vs Wave 14 `ex3` improves −2.2% (and −2.0% on simulated 12-CPU NUC).
+- Bound runtime and warming thread pools to fast/P-core CPUs with affinity-aware hybrid CPU detection (Wave 15):
+  - Cap default global Rayon workers (`1..=16`, honoring `RAYON_NUM_THREADS` and legacy `RAYON_RS_NUM_CPUS`) and Tokio multi-thread workers (`2..=16`, honoring `TOKIO_WORKER_THREADS` with startup validation) in `cmd/ethrex/ethrex.rs`.
+  - Trim `prewarm-*` (`<= 6` on >12-CPU servers, `<= 3` on `<= 12`-CPU NUCs), `warm-bg-*` (`2..=4`), `warm-rewarm-*` (`1..=3`, unified with `wave2_reserve`), and lazy Amsterdam `bal-warmer-*` (`8..=32`).
+  - Intersect `/sys/devices/cpu_core/cpus` with Linux `/proc/thread-self/status` `Cpus_allowed_list` in `effective_fast_cpus()` so E-core-pinned processes keep their full assigned capacity while unpinned hybrid NUCs size worker pools to their allowed P-core budget.
+  - Verified on 128-block Ethereum Mainnet replay (`#26539878`–`#26540005`, 500 GiB RocksDB FlatKV, 3 interleaved rounds): `p50` `17.13 → 16.37 ms` (−4.4%), `p90` `36.82 → 33.38 ms` (−9.3%), `p95` `55.23 → 51.96 ms` (−5.9%), 125-block `ex3` total `2,547.5 → 2,448.7 ms` (`1.48 → 1.54 Ggas/s`, −15.3% vs pre-wave `main`), and live Mainnet tip thread count drops `150 → 108` (−28%).
 
 ### 2026-12-02
 
