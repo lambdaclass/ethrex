@@ -9,7 +9,10 @@ use crate::{
         connection::server::{ConnectionId, ConnectionState, Established, WindowCounter},
         error::PeerConnectionError,
         message::{EthCapVersion, SnapCapVersion},
-        utils::{compress_pubkey, decompress_pubkey, ecdh_xchng, kdf, sha256, sha256_hmac},
+        utils::{
+            compress_pubkey, decompress_pubkey, ecdh_xchng, kdf, sha256, sha256_hmac,
+            sha256_hmac_verify,
+        },
     },
     types::Node,
 };
@@ -419,10 +422,10 @@ fn decrypt_message(
     let aes_key = &buf[..16];
     let mac_key = sha256(&buf[16..]);
 
-    // Verify the MAC.
-    let expected_d = sha256_hmac(&mac_key, &[iv, c], size_data)
+    // Verify the MAC, in constant time.
+    let mac_ok = sha256_hmac_verify(&mac_key, &[iv, c], size_data, d)
         .map_err(|error| PeerConnectionError::CryptographyError(error.to_string()))?;
-    if d != expected_d {
+    if !mac_ok {
         return Err(PeerConnectionError::HandshakeError(String::from(
             "Invalid MAC",
         )));
@@ -479,7 +482,9 @@ pub(crate) fn encrypt_message_with(
         .len()
         .try_into()
         .map_err(|_| PeerConnectionError::CryptographyError("Invalid message length".to_owned()))?;
-    let auth_size = ecies_overhead + encoded_msg_len;
+    let auth_size = ecies_overhead.checked_add(encoded_msg_len).ok_or_else(|| {
+        PeerConnectionError::CryptographyError("Invalid message length".to_owned())
+    })?;
     let auth_size_bytes = auth_size.to_be_bytes();
 
     // Derive a shared secret for this message.

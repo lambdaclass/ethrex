@@ -229,6 +229,13 @@ impl Receipt {
         // byte < 0x7f denotes the EIP-2718 type; otherwise it is a legacy
         // receipt (whose payload starts directly with an RLP list header).
         let (tx_type, payload) = match rlp.first() {
+            // A legacy receipt has no type prefix (EIP-2718), and the encoder never
+            // writes one: `0x00 || rlp(payload)` would be a second encoding of it.
+            Some(0x00) => {
+                return Err(RLPDecodeError::Custom(
+                    "legacy receipt with a type prefix".to_string(),
+                ));
+            }
             Some(byte) if *byte < 0x7f => {
                 let Some(tx_type) = TxType::from_u8(*byte) else {
                     return Err(RLPDecodeError::Custom(format!(
@@ -246,7 +253,8 @@ impl Receipt {
             let (payer, decoder): (Address, _) = decoder.decode_field("payer")?;
             let (frame_receipts, decoder): (Vec<FrameReceipt>, _) =
                 decoder.decode_field("frame_receipts")?;
-            let remaining = decoder.finish_unchecked();
+            // `finish`: extra fields after the known ones are a malformed receipt.
+            let remaining = decoder.finish()?;
             let payer = if payer == Address::zero() {
                 None
             } else {
@@ -276,7 +284,7 @@ impl Receipt {
             // not stored on `Receipt`.
             let (_bloom, decoder): (Bloom, _) = decoder.decode_field("bloom")?;
             let (logs, decoder) = decoder.decode_field("logs")?;
-            let remaining = decoder.finish_unchecked();
+            let remaining = decoder.finish()?;
             Ok((
                 Receipt {
                     tx_type,
@@ -1025,6 +1033,42 @@ mod test {
     }
 
     #[test]
+    fn decode_inner_with_bloom_is_canonical() {
+        // The eth/68 receipt path (`ReceiptItem68`). Found by the `p2p_message` fuzz
+        // target: a type-0 prefix and fields past the known ones were accepted.
+        let crypto = &ethrex_crypto::NativeCrypto;
+        let legacy = Receipt::new(TxType::Legacy, true, 21_000, vec![]);
+        let encoded = legacy.encode_inner_with_bloom(crypto);
+        assert!(Receipt::decode_inner_with_bloom(&encoded).is_ok());
+
+        let mut typed_zero = vec![0x00];
+        typed_zero.extend(&encoded);
+        assert!(Receipt::decode_inner_with_bloom(&typed_zero).is_err());
+
+        for receipt in [legacy, Receipt::new(TxType::EIP1559, true, 21_000, vec![])] {
+            let encoded = receipt.encode_inner_with_bloom(crypto);
+            let (prefix, list) = match receipt.tx_type {
+                TxType::Legacy => (&[][..], &encoded[..]),
+                _ => encoded.split_at(1),
+            };
+            // Append one extra field (`0x80`) inside the receipt's list.
+            let mut fields = ethrex_rlp::decode::decode_rlp_item(list)
+                .unwrap()
+                .1
+                .to_vec();
+            fields.push(0x80);
+            let mut extended = prefix.to_vec();
+            ethrex_rlp::encode::encode_length(fields.len(), &mut extended);
+            extended.extend(fields);
+            assert!(
+                Receipt::decode_inner_with_bloom(&extended).is_err(),
+                "{:?} receipt with an extra field must be rejected",
+                receipt.tx_type
+            );
+        }
+    }
+
+    #[test]
     fn decode_inner_with_bloom_roundtrips_legacy() {
         let receipt = Receipt {
             tx_type: TxType::Legacy,
@@ -1111,7 +1155,7 @@ mod test {
         assert_eq!(encoded[0], 0xb9, "a typed receipt is a long byte string");
         assert_eq!(ReceiptWithBloom::decode(&encoded), Ok(receipt.clone()));
 
-        let mut wrong_length = encoded.clone();
+        let mut wrong_length = encoded;
         wrong_length[1] ^= 0x10;
         assert!(ReceiptWithBloom::decode(&wrong_length).is_err());
 

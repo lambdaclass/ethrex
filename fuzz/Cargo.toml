@@ -70,3 +70,10 @@ path = "fuzz_targets/p2p_message.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "block_headers"
+path = "fuzz_targets/block_headers.rs"
+test = false
+doc = false
+bench = false

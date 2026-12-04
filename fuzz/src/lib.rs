@@ -14,11 +14,21 @@ use ethrex_common::types::{
     Transaction, Withdrawal, WrappedEIP4844Transaction, block_access_list::BlockAccessList,
 };
 use ethrex_p2p::rlpx::{
-    connection::fuzzing::{eth_versions, message_variant, sample_messages, snap_versions},
-    message::{EthCapVersion, Message, SnapCapVersion},
-    utils::snappy_compress,
+    connection::fuzzing::{
+        HeadersHarness, eth_versions, message_variant, sample_messages, snap_versions,
+    },
+    eth::{
+        blocks::{BLOCK_HEADER_LIMIT, GetBlockHeaders, HashOrNumber},
+        eth68::receipts::Receipts68,
+    },
+    message::{EthCapVersion, Message, RLPxMessage, SnapCapVersion},
+    utils::{snappy_compress, snappy_decompress},
 };
-use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+use ethrex_rlp::{
+    decode::{RLPDecode, decode_rlp_item, get_item_with_prefix},
+    encode::RLPEncode,
+    error::RLPDecodeError,
+};
 use ethrex_trie::node::Node;
 
 /// Decodes `data` as `T` and, if that succeeds, re-encodes the value. Encoding a value a
@@ -66,12 +76,22 @@ fn roundtrip<T: RLPDecode + RLPEncode + PartialEq + Debug + 'static>(data: &[u8]
         return;
     }
     let encoded = value.encode_to_vec();
-    assert_eq!(
-        encoded.as_slice(),
-        data,
-        "{} accepted a non-canonical encoding of {value:?}",
-        std::any::type_name::<T>()
-    );
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Receipts68Body>() {
+        // The node drops a receipt's bloom on decode and recomputes it from the logs on
+        // encode, so a wrong bloom is replaced, not kept: compare everything else.
+        assert_eq!(
+            receipt_fields(&encoded),
+            receipt_fields(data),
+            "eth/68 Receipts accepted a non-canonical encoding of {value:?}"
+        );
+    } else {
+        assert_eq!(
+            encoded.as_slice(),
+            data,
+            "{} accepted a non-canonical encoding of {value:?}",
+            std::any::type_name::<T>()
+        );
+    }
     assert_eq!(
         value.length(),
         encoded.len(),
@@ -84,6 +104,137 @@ fn roundtrip<T: RLPDecode + RLPEncode + PartialEq + Debug + 'static>(data: &[u8]
         )
     });
     assert_eq!(again, value);
+}
+
+/// The body of an eth/68 `Receipts` message, `[request-id, [[receipt, ...], ...]]`, as the
+/// node decodes it from a peer: `Receipts68::decode`, which reads each receipt through
+/// `ReceiptItem68` and `Receipt::decode_inner_with_bloom`. Without the snappy layer, so the
+/// fuzzer mutates the RLP directly.
+#[derive(Debug, PartialEq)]
+pub struct Receipts68Body {
+    pub id: u64,
+    pub receipts: Vec<Vec<Receipt>>,
+}
+
+impl RLPDecode for Receipts68Body {
+    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
+        let (body, rest) = get_item_with_prefix(rlp)?;
+        // Like every eth message, `Receipts68` ignores list elements after the ones it
+        // knows (forward compatibility). That leniency is the message's, not a receipt's:
+        // leave it out of the canonical contract.
+        let (_, fields, _) = decode_rlp_item(body)?;
+        let (_, fields) = get_item_with_prefix(fields)?;
+        let (_, fields) = get_item_with_prefix(fields)?;
+        if !fields.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
+        let compressed = snappy_compress(body.to_vec())
+            .map_err(|err| RLPDecodeError::Custom(err.to_string()))?;
+        let Receipts68 { id, receipts } = Receipts68::decode(&compressed)?;
+        Ok((Self { id, receipts }, rest))
+    }
+}
+
+impl RLPEncode for Receipts68Body {
+    fn encode(&self, buf: &mut dyn bytes::BufMut) {
+        let mut compressed = Vec::new();
+        Receipts68::new(self.id, self.receipts.clone())
+            .encode(&mut compressed)
+            .expect("Receipts68 encodes");
+        buf.put_slice(&snappy_decompress(&compressed).expect("the encoder's own snappy"));
+    }
+}
+
+/// The request id, then every field of every receipt, of an eth/68 `Receipts` body, with
+/// the blooms (the only 256-byte fields) left out. A typed receipt contributes its type
+/// byte first; an empty entry closes each receipt and each block.
+fn receipt_fields(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let (_, fields, _) = decode_rlp_item(body).ok()?;
+    let (id, fields) = get_item_with_prefix(fields).ok()?;
+    out.push(id.to_vec());
+    let (blocks, _) = get_item_with_prefix(fields).ok()?;
+    let mut blocks = decode_rlp_item(blocks).ok()?.1;
+    while !blocks.is_empty() {
+        let (block, rest) = get_item_with_prefix(blocks).ok()?;
+        blocks = rest;
+        let mut receipts = decode_rlp_item(block).ok()?.1;
+        while !receipts.is_empty() {
+            let (receipt, rest) = get_item_with_prefix(receipts).ok()?;
+            receipts = rest;
+            let (is_list, payload, _) = decode_rlp_item(receipt).ok()?;
+            let list = if is_list {
+                receipt
+            } else {
+                let (tx_type, list) = payload.split_first()?;
+                out.push(vec![*tx_type]);
+                list
+            };
+            let mut fields = decode_rlp_item(list).ok()?.1;
+            while !fields.is_empty() {
+                let (field, rest) = get_item_with_prefix(fields).ok()?;
+                fields = rest;
+                if !(field.len() == 259 && field.starts_with(&[0xb9, 0x01, 0x00])) {
+                    out.push(field.to_vec());
+                }
+            }
+            out.push(Vec::new());
+        }
+        out.push(Vec::new());
+    }
+    Some(out)
+}
+
+/// The `block_headers` target: `flags || GetBlockHeaders body`. When bit 0 of `flags` is
+/// set the body is snappy-compressed first, as a peer's is, so the fuzzer mutates the RLP.
+/// Decodes the request as the connection does and serves it from [`HeadersHarness`]'s
+/// chain, then checks the response is one the request allows.
+pub fn block_headers(harness: &HeadersHarness, data: &[u8]) {
+    let Some((flags, body)) = data.split_first() else {
+        return;
+    };
+    let body = if flags & 1 == 1 {
+        let Ok(compressed) = snappy_compress(body.to_vec()) else {
+            return;
+        };
+        compressed
+    } else {
+        body.to_vec()
+    };
+    let Ok(request) = GetBlockHeaders::decode(&body) else {
+        return;
+    };
+    let headers = harness.serve(&request);
+
+    let limit = request.limit.min(BLOCK_HEADER_LIMIT);
+    assert!(
+        headers.len() as u64 <= limit,
+        "served {} headers for {request:?}",
+        headers.len()
+    );
+    if let Some(first) = headers.first() {
+        match request.startblock {
+            HashOrNumber::Number(start) => {
+                assert_eq!(first.number, start, "first header of {request:?}")
+            }
+            HashOrNumber::Hash(start) => {
+                assert_eq!(first.hash(), start, "first header of {request:?}")
+            }
+        }
+    }
+    // Consecutive headers are `skip + 1` apart in the requested direction, computed here
+    // without the node's arithmetic. The harness chain is all canonical, so a start by
+    // hash is served by number too, and a parent walk is a reverse walk with skip 0.
+    for pair in headers.windows(2) {
+        let (from, to) = (u128::from(pair[0].number), u128::from(pair[1].number));
+        let step = u128::from(request.skip) + 1;
+        let expected = if request.reverse {
+            from.checked_sub(step)
+        } else {
+            Some(from + step)
+        };
+        assert_eq!(Some(to), expected, "header after {from} for {request:?}");
+    }
 }
 
 /// Calls `$callback!($args; <every type below>)`. The types both RLP targets decode as;
@@ -100,7 +251,7 @@ macro_rules! rlp_types {
             FrameTransaction, WrappedEIP4844Transaction, Vec<Transaction>,
             BlockHeader, Vec<BlockHeader>, BlockBody, Block, Withdrawal,
             Receipt, ReceiptWithBloom, Log, AuthorizationTuple, AccountState, ForkId,
-            BlockAccessList,
+            BlockAccessList, Receipts68Body,
         )
     };
 }

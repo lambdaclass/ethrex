@@ -6,7 +6,8 @@
 //! - the encoded transactions in `crates/common/types/block.rs`'s tests,
 //! - one message of every eth/snap/p2p variant under every version that carries it
 //!   (`sample_messages`), as `p2p_message` inputs and as sealed `rlpx_frame` inputs,
-//! - well-formed auth and ack bodies for `rlpx_handshake`.
+//! - well-formed auth and ack bodies for `rlpx_handshake`,
+//! - `GetBlockHeaders` requests by number and by hash for `block_headers`.
 //!
 //! Run from `fuzz/`: `cargo run --example gen_seeds`. `tests/coverage.rs` fails when the
 //! seeds miss a message or a type, which is the cue to rerun this.
@@ -24,9 +25,15 @@ use ethrex_common::types::{
     FrameTransaction, LegacyTransaction, Log, P2PTransaction, Receipt, ReceiptWithBloom,
     Transaction, TxType, Withdrawal, WrappedEIP4844Transaction, block_access_list::BlockAccessList,
 };
-use ethrex_fuzz::{dispatchable_messages, encode_message, eth_version, rlp_selector};
+use ethrex_fuzz::{
+    Receipts68Body, dispatchable_messages, encode_message, eth_version, rlp_selector,
+};
 use ethrex_p2p::rlpx::{
-    connection::fuzzing::{HandshakeHarness, message_variant, sample_messages},
+    connection::fuzzing::{
+        HEADER_CHAIN_LEN, HandshakeHarness, HeadersHarness, message_variant, sample_messages,
+    },
+    eth::blocks::{GetBlockHeaders, HashOrNumber},
+    message::RLPxMessage,
     utils::snappy_decompress,
 };
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
@@ -269,6 +276,24 @@ fn main() {
             ReceiptWithBloom::new(tx_type, false, 42_000, vec![log.clone()])
         );
     }
+    let receipt = |tx_type, logs| Receipt::new(tx_type, true, 21_000, logs);
+    rlp_seed!(
+        rlp,
+        "mixed",
+        Receipts68Body,
+        Receipts68Body {
+            id: 7,
+            receipts: vec![
+                vec![
+                    receipt(TxType::Legacy, vec![log.clone()]),
+                    receipt(TxType::EIP1559, vec![]),
+                    receipt(TxType::EIP4844, vec![log.clone()]),
+                ],
+                vec![],
+                vec![receipt(TxType::EIP7702, vec![])],
+            ],
+        }
+    );
     for (name, value) in [("0", 0u64), ("127", 127), ("128", 128), ("max", u64::MAX)] {
         rlp_seed!(rlp, name, u8, value as u8);
         rlp_seed!(rlp, name, u16, value as u16);
@@ -370,5 +395,32 @@ fn main() {
         let mut raw = vec![mode + 4];
         raw.extend(harness.seal_eip8(body, 150, iv));
         handshake.add(&format!("raw-{name}"), &raw);
+    }
+
+    // block_headers: requests by number and by hash, in both directions, with ordinary
+    // and extreme skips. Flag 1: the harness snappy-compresses the RLP body.
+    let headers = Seeds::new(root, "block_headers");
+    let hashes = HeadersHarness::new().hashes();
+    let mut starts = vec![
+        ("n0", HashOrNumber::Number(0)),
+        ("nmid", HashOrNumber::Number(HEADER_CHAIN_LEN / 2)),
+        ("nhead", HashOrNumber::Number(HEADER_CHAIN_LEN - 1)),
+        ("nmax", HashOrNumber::Number(u64::MAX)),
+    ];
+    if let (Some(first), Some(last)) = (hashes.first(), hashes.last()) {
+        starts.push(("hfirst", HashOrNumber::Hash(*first)));
+        starts.push(("hhead", HashOrNumber::Hash(*last)));
+    }
+    for (name, start) in starts {
+        for (skip_name, skip) in [("s0", 0), ("s1", 1), ("smax", u64::MAX)] {
+            for reverse in [false, true] {
+                let request = GetBlockHeaders::new(1, start, 4, skip, reverse);
+                let mut compressed = Vec::new();
+                request.encode(&mut compressed).expect("encode request");
+                let mut seed = vec![1];
+                seed.extend(snappy_decompress(&compressed).expect("own snappy"));
+                headers.add(&format!("{name}-{skip_name}-{reverse}"), &seed);
+            }
+        }
     }
 }

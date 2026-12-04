@@ -1,7 +1,8 @@
 name: Fuzz
 
 # cargo-fuzz (libFuzzer + ASan) targets for the decoders that parse peer bytes:
-# RLP, RLPx frames, the RLPx handshake and the eth/snap/p2p message dispatch.
+# RLP, RLPx frames, the RLPx handshake, the eth/snap/p2p message dispatch and the
+# GetBlockHeaders handler.
 # See docs/developers/l1/testing/rust.md (Fuzzing).
 #
 # - Pull requests that touch those decoders: build every target, check the planted
@@ -121,7 +122,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [rlp_decode, rlp_roundtrip, rlpx_frame, rlpx_handshake, p2p_message]
+        target: [rlp_decode, rlp_roundtrip, rlpx_frame, rlpx_handshake, p2p_message, block_headers]
     defaults:
       run:
         working-directory: fuzz
@@ -181,7 +182,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        patch: [rlp_decode--short-string-bound, p2p_message--storage-range-bound]
+        patch:
+          - rlp_decode--short-string-bound
+          - p2p_message--storage-range-bound
+          - block_headers--skip-overflow
     defaults:
       run:
         working-directory: fuzz
@@ -210,20 +214,30 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
 
-      # The patch name is `<target>--<bug>`. The run must crash: a target that no
-      # longer finds the bug it was built to find is testing less than it claims.
+      # The patch name is `<target>--<bug>`. The run must crash, and on the planted
+      # bug: every `Expect:` line of the patch (a source path in the panic's backtrace,
+      # a piece of its message) must appear in the log. A target that no longer finds
+      # the bug it was built to find, or that crashes on something else first, is
+      # testing less than it claims.
       - name: The fuzzer must find it within 5 minutes
         env:
           PATCH: ${{ matrix.patch }}
+          RUST_BACKTRACE: "1"
         run: |
           target="${PATCH%%--*}"
           seeds="seeds/$target"
           mkdir -p "corpus/$target"
           if cargo fuzz run "$target" "corpus/$target" "$seeds" -- \
-              -max_total_time=300 $LIBFUZZER_FLAGS; then
+              -max_total_time=300 $LIBFUZZER_FLAGS 2>&1 | tee fuzz.log; then
             echo "::error::$target did not find the planted bug $PATCH in 300 s"
             exit 1
           fi
           ls artifacts/"$target"/crash-* > /dev/null || {
             echo "::error::$target failed without writing a crash artifact"; exit 1; }
+          sed -n 's/^Expect: //p' "planted/$PATCH.patch" > expected.txt
+          [ -s expected.txt ] || { echo "::error::planted/$PATCH.patch has no Expect: lines"; exit 1; }
+          while IFS= read -r expected; do
+            grep -qF -- "$expected" fuzz.log || {
+              echo "::error::$target crashed, but not on the planted bug: no \"$expected\" in the log"; exit 1; }
+          done < expected.txt
           echo "found: $(ls artifacts/"$target")"

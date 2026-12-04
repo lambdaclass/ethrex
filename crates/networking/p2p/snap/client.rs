@@ -799,8 +799,14 @@ pub async fn request_storage_ranges(
                             remaining_start,
                             (task_start_hash, hash_end),
                         )?;
+                        // Each interval has one task in flight, so this needs broken
+                        // bookkeeping, not a peer. Fail the sync step rather than
+                        // panic the task if that ever happens.
                         if !found {
-                            panic!("Should have found the account hash");
+                            return Err(SnapError::InternalError(
+                                "Storage range overran an interval no account still tracks"
+                                    .to_owned(),
+                            ));
                         }
                     }
                 } else {

@@ -583,3 +583,52 @@ pub fn sample_messages() -> Vec<Message> {
         Message::Snap2BlockAccessLists(Snap2BlockAccessLists { id: 27, bals }),
     ]
 }
+
+/// Number of headers in the chain [`HeadersHarness`] serves from.
+pub const HEADER_CHAIN_LEN: u64 = 16;
+
+/// Answers `GetBlockHeaders` the way a connection does (`GetBlockHeaders::fetch_headers`),
+/// from an in-memory chain of [`HEADER_CHAIN_LEN`] linked, canonical headers.
+pub struct HeadersHarness {
+    store: ethrex_storage::Store,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Default for HeadersHarness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeadersHarness {
+    pub fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let store = runtime.block_on(crate::rlpx::eth::blocks::store_with_header_chain(
+            HEADER_CHAIN_LEN,
+        ));
+        Self { store, runtime }
+    }
+
+    /// The canonical chain's block hashes, by number.
+    pub fn hashes(&self) -> Vec<H256> {
+        self.runtime.block_on(async {
+            let mut hashes = Vec::new();
+            for number in 0..HEADER_CHAIN_LEN {
+                let hash = self.store.get_canonical_block_hash(number).await;
+                hashes.push(hash.ok().flatten().unwrap_or_default());
+            }
+            hashes
+        })
+    }
+
+    /// The headers the node sends back for `request`.
+    pub fn serve(
+        &self,
+        request: &crate::rlpx::eth::blocks::GetBlockHeaders,
+    ) -> Vec<ethrex_common::types::BlockHeader> {
+        self.runtime.block_on(request.fetch_headers(&self.store))
+    }
+}

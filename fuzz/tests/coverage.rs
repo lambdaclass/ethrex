@@ -8,8 +8,12 @@
 
 use std::{collections::BTreeSet, fs, path::Path};
 
-use ethrex_fuzz::{RLP_TYPES, dispatchable_messages, p2p_message};
-use ethrex_p2p::rlpx::connection::fuzzing::{MESSAGE_VARIANTS, eth_versions, snap_versions};
+use ethrex_fuzz::{
+    RLP_TYPES, block_headers, dispatchable_messages, p2p_message, roundtrip_selected,
+};
+use ethrex_p2p::rlpx::connection::fuzzing::{
+    HeadersHarness, MESSAGE_VARIANTS, eth_versions, snap_versions,
+};
 
 fn seeds(target: &str) -> Vec<Vec<u8>> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -103,4 +107,20 @@ fn rlp_seeds_cover_every_type() {
         RLP_TYPES.len() <= 256,
         "a selector byte must reach every type"
     );
+}
+
+/// The seeds pass the targets' own checks: every RLP seed is canonical for its type, and
+/// every `block_headers` seed is served within its request. A seed that fails here would
+/// stop the fuzzer before it mutates anything.
+#[test]
+fn seeds_pass_the_targets_checks() {
+    for seed in seeds("rlp_decode") {
+        if let Some((selector, rlp)) = seed.split_first() {
+            roundtrip_selected(*selector, rlp);
+        }
+    }
+    let harness = HeadersHarness::new();
+    for seed in seeds("block_headers") {
+        block_headers(&harness, &seed);
+    }
 }

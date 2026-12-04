@@ -24,11 +24,12 @@ libFuzzer, with AddressSanitizer) in [`fuzz/`](https://github.com/lambdaclass/et
 
 | Target | What it feeds | Into |
 | --- | --- | --- |
-| `rlp_decode` | a selector byte, then RLP bytes | the decoder of the type the selector picks: integers of every width, `U256`, hashes, addresses, bytes, strings, lists, nested lists, tuples, every typed transaction envelope, headers, bodies, blocks, receipts, logs, withdrawals, block access lists, trie nodes |
+| `rlp_decode` | a selector byte, then RLP bytes | the decoder of the type the selector picks: integers of every width, `U256`, hashes, addresses, bytes, strings, lists, nested lists, tuples, every typed transaction envelope, headers, bodies, blocks, receipts (including an eth/68 `Receipts` body, decoded as the node decodes a peer's), logs, withdrawals, block access lists, trie nodes |
 | `rlp_roundtrip` | the same | whatever decodes must re-encode to the same bytes, and decode back to the same value: RLP has exactly one encoding per value |
 | `rlpx_frame` | frames sealed by a peer with fixed session keys | `RLPxCodec`'s frame decoder: header, frame-size bound, body, message id and message dispatch, delivered in arbitrary read sizes |
 | `rlpx_handshake` | auth and ack messages, EIP-8 and pre-EIP-8, ECIES-sealed to a fixed node key or raw | the node's handshake reader, then session key derivation |
 | `p2p_message` | an eth and snap version, a message id and a payload | `Message::decode`, the dispatch every connection runs |
+| `block_headers` | a `GetBlockHeaders` request | `GetBlockHeaders::fetch_headers`, serving it from an in-memory chain; the response must stay within the limit and follow the requested start, step and direction |
 
 The RLPx targets reach code behind the MAC and ECIES checks through the `fuzzing`
 feature of `ethrex-p2p`, which exposes a session and a handshake with fixed keys
@@ -78,7 +79,9 @@ minimized input, next to the fix.
 - `fuzz/planted/` holds patches that each reintroduce a bug a target must find. Pull
   requests check they still apply (`git apply --check`); if your change moves the code a
   patch touches, regenerate the patch. The nightly job applies each one and requires the
-  target named before `--` in its file name to crash within 5 minutes.
+  target named before `--` in its file name to crash within 5 minutes, on that bug: every
+  `Expect:` line in the patch header (a source path in the panic's backtrace, a piece of
+  its message) must appear in the fuzzer's output.
 
 ### CI
 

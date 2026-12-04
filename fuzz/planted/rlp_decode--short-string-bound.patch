@@ -3,6 +3,9 @@ Drops the bound check on short RLP strings, so a truncated item such as `0x85 0x
 slices past the end of the input and panics. The scheduled job applies this and
 requires a short fuzz run to crash; pull requests only check that it still applies.
 
+Expect: crates/common/rlp/decode.rs
+Expect: out of range for slice
+
 --- a/crates/common/rlp/decode.rs
 +++ b/crates/common/rlp/decode.rs
 @@ -379,7 +379,7 @@

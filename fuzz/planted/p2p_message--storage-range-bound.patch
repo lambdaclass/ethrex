@@ -4,6 +4,9 @@ non-empty starting hash that is not 32 bytes long reaches H256::from_slice and p
 The scheduled job applies this and requires a short fuzz run to crash; pull requests
 only check that it still applies.
 
+Expect: crates/networking/p2p/rlpx/snap/codec.rs
+Expect: right: 32
+
 --- a/crates/networking/p2p/rlpx/snap/codec.rs
 +++ b/crates/networking/p2p/rlpx/snap/codec.rs
 @@ -148,8 +148,7 @@
