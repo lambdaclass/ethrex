@@ -1732,7 +1732,9 @@ impl WarmedTx {
                 }
             } else {
                 *buf.acct_only_count += 1;
-                if *buf.acct_only_count >= 16 {
+                if *buf.acct_only_count >= 16
+                    || buf.pending_accounts.len() >= OVERLAY_MAX_DEFERRED_SLOTS
+                {
                     let force = *buf.deferred_count >= OVERLAY_MAX_DEFERRED_PUBLISHES
                         || buf.pending_accounts.len() >= OVERLAY_MAX_DEFERRED_SLOTS;
                     if buf.overlay.try_publish_iter(
@@ -6224,7 +6226,9 @@ impl LEVM {
                             }
                         } else {
                             overlay_acct_only_count += 1;
-                            if overlay_acct_only_count >= 16 {
+                            if overlay_acct_only_count >= 16
+                                || overlay_accts_buf.len() >= OVERLAY_MAX_DEFERRED_SLOTS
+                            {
                                 let force = overlay_deferred_count
                                     >= OVERLAY_MAX_DEFERRED_PUBLISHES
                                     || overlay_accts_buf.len() >= OVERLAY_MAX_DEFERRED_SLOTS;
@@ -8771,6 +8775,27 @@ impl LEVM {
                                         drop(in_flight);
                                         results.mark_needs_overlay_warm(position);
                                         db.tx_reads = None;
+                                        let _wave1_unchecked_watch =
+                                            ReadAheadWatch::start_wave1(results, None);
+                                        let _ = Self::run_tx_in_block_with_cancel(
+                                            tx,
+                                            unit.sender,
+                                            &block.header,
+                                            &mut db,
+                                            vm_type,
+                                            base_blob_fee_per_gas,
+                                            &mut stack_pool,
+                                            &mut memory_pool,
+                                            &mut initcode_pool,
+                                            &mut substate_pool,
+                                            true,
+                                            unit.split,
+                                            crypto,
+                                            evm_config,
+                                            chain_id,
+                                            None,
+                                            Some(head_stopped_ref),
+                                        );
                                     }
                                     _ => {
                                         drop(in_flight);
@@ -9217,7 +9242,6 @@ impl LEVM {
             // only if Core 0 has already committed that sender's expected starting nonce on the
             // live overlay; otherwise warm caches/precompiles unchecked and let Wave 2 re-warm.
             let prior_overlay_cid = if unit.prior_head_sender
-                && !unit.split
                 && let Some(r) = results
                 && let Some(first_tx) = unit.txs.first()
             {
@@ -9543,7 +9567,7 @@ impl LEVM {
                 (GeneralizedDatabase::new(store.clone()), true)
             };
             let disable_nonce_check =
-                unit.split || (unit.prior_head_sender && prior_overlay_cid.is_none());
+                prior_overlay_cid.is_none() && (unit.split || unit.prior_head_sender);
             let _ = run(&mut db, disable_nonce_check, true, using_parent_store);
             if let Some(writes) = writes
                 && !stopped()
@@ -13810,9 +13834,8 @@ mod reuse_tests {
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
         }
         let before_budget = fresh_slots.wait_budget_ns_left.load(Ordering::Relaxed);
-        let t0 = std::time::Instant::now();
         assert!(fresh_slots.take_or_wait(0, 8_000_000).is_none());
-        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+        assert_eq!(fresh_slots.slots[0].waiters.load(Ordering::Acquire), 0);
         assert_eq!(
             fresh_slots.wait_budget_ns_left.load(Ordering::Relaxed),
             before_budget
