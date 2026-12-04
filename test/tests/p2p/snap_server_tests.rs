@@ -4,6 +4,7 @@
 //! https://github.com/ethereum/go-ethereum/blob/3e567b8b2901611f004b5a6070a9b6d286be128d/cmd/devp2p/internal/ethtest/snap.go#L69
 
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ethrex_common::{
@@ -1201,6 +1202,56 @@ async fn ranges_for_unknown_state_root_get_empty_reply() -> Result<(), SnapError
     let request = GetStorageRanges {
         id: 0,
         root_hash: unknown_root,
+        account_hashes: vec![account_hash],
+        starting_hash: *HASH_MIN,
+        limit_hash: *HASH_MAX,
+        response_bytes: MAX_RESPONSE_BYTES,
+    };
+    let res = process_storage_ranges_request(request, store)
+        .await
+        .unwrap();
+    assert!(res.slots.is_empty(), "got {} slot list(s)", res.slots.len());
+    assert!(
+        res.proof.is_empty(),
+        "got {} proof node(s)",
+        res.proof.len()
+    );
+    Ok(())
+}
+
+/// Generates the flat key-values of the state `store` holds and waits until the generation
+/// finishes, when the frontier is the all-`0xff` sentinel of 131 bytes.
+fn wait_for_full_flat_key_values(store: &Store) {
+    store
+        .generate_flatkeyvalue()
+        .expect("start the flat key-value generation");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let last_written = store
+            .last_written()
+            .expect("read the flat key-value frontier");
+        if last_written.len() == 131 && last_written.iter().all(|&byte| byte == 0xff) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the flat key-value generation did not finish in time"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A request for the empty state root gets an empty reply, even when the account it names
+/// is in the state the node holds and that state's flat key-values have been generated.
+#[tokio::test]
+async fn storage_ranges_for_empty_state_root_get_empty_reply() -> Result<(), SnapError> {
+    let account_hash = H256::from_low_u64_be(0xabcd);
+    let (store, _root) = setup_storage_state(&[(account_hash, 4)])?;
+    wait_for_full_flat_key_values(&store);
+
+    let request = GetStorageRanges {
+        id: 0,
+        root_hash: EMPTY_TRIE_HASH,
         account_hashes: vec![account_hash],
         starting_hash: *HASH_MIN,
         limit_hash: *HASH_MAX,
