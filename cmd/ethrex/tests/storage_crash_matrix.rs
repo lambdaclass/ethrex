@@ -195,6 +195,16 @@ const REORG_LONG: Shape = Shape {
     finalize_after: false,
 };
 
+/// As [`REORG_SHORT`], then `B` goes on to block 120 with safe and finalized moving
+/// along: finality passes the pivot before the reconciliation commit (at block 134),
+/// so the journal entries a restart needs must survive finality pruning.
+const REORG_FINALIZING: Shape = Shape {
+    setup: &[live(A, 1, 140, false), Step::StoreSideChain],
+    workload: &[Step::DeepReorg { to: 15 }, live(B, 16, 120, true)],
+    finalizes: true,
+    finalize_after: true,
+};
+
 /// A full-sync batch of 300 blocks: layers commit by depth while the canonical head
 /// stays at genesis until the batch ends.
 const FULL_SYNC: Shape = Shape {
@@ -346,17 +356,28 @@ const CASES: &[Case] = &[
     // The replayed side-chain blocks are below the flushed marker, so their flushes are
     // counted rather than matched by block.
     case("reorg/replay-block-data-after-write", &REORG_SHORT, BlockDataAfterWrite, Nth(3), Head::At(A, 140)),
+    // The forkchoice update makes B canonical while the state on disk is still A's block
+    // 12, above the pivot, until B's first layer commits (the reconciliation). Startup
+    // unwinds the disk state to the pivot with the journal and re-executes B.
+    case("reorg/forkchoice-after-write", &REORG_SHORT, ForkchoiceAfterWrite, AtBlock(15), Head::At(B, 15)),
+    case("reorg/forkchoice-after-write-18", &REORG_SHORT, ForkchoiceAfterWrite, AtBlock(18), Head::At(B, 18)),
+    case("reorg-long/forkchoice-after-write", &REORG_LONG, ForkchoiceAfterWrite, AtBlock(140), Head::At(B, 140)),
+    case("reorg-finalizing/forkchoice-after-write", &REORG_FINALIZING, ForkchoiceAfterWrite, AtBlock(120), Head::At(B, 120)),
+    // The reconciliation write itself.
+    case("reorg-long/trie-before-write", &REORG_LONG, TrieBeforeWrite, Nth(1), Head::At(B, 140)),
+    // Crashes during that recovery: while it re-executes B, and around the
+    // reconciliation commit the re-execution reaches.
     Case {
-        known_bug: Some(
-            "the forkchoice update makes B canonical while the state on disk is still A's \
-             block 12, above the pivot; startup walks B down to genesis without finding a \
-             state on disk and fails with \"Unknown state found in DB\"",
-        ),
-        ..case("reorg/forkchoice-after-write", &REORG_SHORT, ForkchoiceAfterWrite, AtBlock(15), Head::At(B, 15))
+        recovery_crash: Some((BlockDataAfterWrite, Nth(3))),
+        ..case("reorg/forkchoice-after-write+replay-block-data-after-write", &REORG_SHORT, ForkchoiceAfterWrite, AtBlock(15), Head::At(B, 15))
     },
     Case {
-        known_bug: Some("same as reorg/forkchoice-after-write"),
-        ..case("reorg-long/forkchoice-after-write", &REORG_LONG, ForkchoiceAfterWrite, AtBlock(140), Head::At(B, 140))
+        recovery_crash: Some((TrieBeforeWrite, Nth(1))),
+        ..case("reorg-long/forkchoice-after-write+reconcile-before-write", &REORG_LONG, ForkchoiceAfterWrite, AtBlock(140), Head::At(B, 140))
+    },
+    Case {
+        recovery_crash: Some((TrieAfterWrite, Nth(1))),
+        ..case("reorg-long/forkchoice-after-write+reconcile-after-write", &REORG_LONG, ForkchoiceAfterWrite, AtBlock(140), Head::At(B, 140))
     },
     case("reorg-long/trie-after-write", &REORG_LONG, TrieAfterWrite, Nth(1), Head::At(B, 140)),
     // Full-sync batch: the canonical head stays at genesis while layers commit by depth,

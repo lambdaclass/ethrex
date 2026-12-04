@@ -90,6 +90,7 @@ use crate::{
     journal::JournalEntry,
     layering::apply_prefix,
     layering::{account_leaf_key, prefixed_storage_leaf_key},
+    reorg_marker::DeepReorgMarker,
     store::{
         FLUSHED_UPTO_KEY, Store, chain_data_key, decode_block_number, decode_code_slice,
         root_of_row, state_history_key_number,
@@ -189,7 +190,7 @@ pub const TABLE_COVERAGE: &[(&str, TableCoverage)] = {
         ),
         (
             MISC_VALUES,
-            Checked("flat-key-value frontier and the flushed-blocks marker"),
+            Checked("flat-key-value frontier, flushed-blocks marker and deep-reorg marker"),
         ),
         (
             EXECUTION_WITNESSES,
@@ -916,6 +917,51 @@ fn check_head(
     // journaled block above the head on disk; the node adopts it on start when its
     // headers chain back to the head. Otherwise it falls back to the walk below.
     let journal = check_journal(view, durable, &head_header, disk_state_root, sink, counters)?;
+
+    // A deep reorg made canonical before its reconciliation commit leaves the old
+    // chain's state on disk; the node unwinds it to the pivot with the journal on start
+    // and re-executes from there (see `crate::reorg_marker`).
+    if let Some(marker) = DeepReorgMarker::read(view)? {
+        let pivot = marker.pivot_number;
+        let verdict = crate::reorg_marker::verify(view, &marker)?.and_then(|_| {
+            if pivot > durable {
+                Err(format!("pivot {pivot} is above the durable head {durable}"))
+            } else {
+                Ok(())
+            }
+        });
+        match verdict {
+            Ok(()) => {
+                notes.push(format!(
+                    "interrupted deep reorg: the state on disk belongs to old-chain block {};                      the node unwinds it to pivot {pivot} with the journal and re-executes                      blocks {}..={durable} on start",
+                    marker.old_tip_number,
+                    pivot + 1
+                ));
+                notes.extend(journal.notes);
+                summary.state_block = Some(pivot);
+                summary.expected_state_root = disk_state_root;
+                if pivot < durable {
+                    check_replay_range(view, opts, pivot, durable, sink)?;
+                }
+            }
+            Err(why) => {
+                sink.report(
+                    ProblemKind::HeadStateUnavailable,
+                    Location::Database,
+                    Some(head_header.state_root),
+                    Some(disk_state_root),
+                    format!(
+                        "an interrupted deep reorg to pivot {pivot} cannot be recovered: {why}"
+                    ),
+                );
+                summary.expected_state_root = head_header.state_root;
+            }
+        }
+        if !opts.chain {
+            notes.push("canonical chain scan skipped".into());
+        }
+        return Ok(summary);
+    }
     if let Some(adopted) = journal.adopted {
         notes.push(format!(
             "the state on disk belongs to journaled block {adopted}, above head {durable} \

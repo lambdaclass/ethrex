@@ -3,7 +3,7 @@ use ethrex_common::{
     types::{BlockHash, BlockHeader, BlockNumber},
 };
 use ethrex_metrics::metrics;
-use ethrex_storage::{Store, error::StoreError};
+use ethrex_storage::{Store, error::StoreError, reorg_marker::DeepReorgMarker};
 use std::collections::HashMap;
 use tracing::{error, info, warn};
 
@@ -667,18 +667,42 @@ async fn reorg_apply_deep(
         None
     };
 
+    // The new chain becomes canonical while the state on disk is still the old
+    // chain's block `edge`, until the first new-chain layer commits (the
+    // reconciliation). The marker, written with the forkchoice update, lets a restart
+    // in between rebuild the pivot's state (see `ethrex_storage::reorg_marker`).
+    let reorg_marker = match (
+        store.get_state_history_block_hash(edge)?,
+        store.get_canonical_block_hash_sync(pivot_number)?,
+    ) {
+        (Some(old_tip_hash), Some(pivot_hash)) => DeepReorgMarker {
+            old_tip_number: edge,
+            old_tip_hash,
+            pivot_number,
+            pivot_hash,
+        },
+        _ => {
+            error!(
+                edge,
+                pivot_number, "deep-reorg: old tip or pivot hash missing"
+            );
+            return Err(InvalidForkChoice::StateNotReachable);
+        }
+    };
+
     // Invalidate any in-flight mempool maintenance right before committing the reorged head,
     // restoring any pending sweep if the DB commit fails.
     let (saved_gen, saved_pending) = blockchain.invalidate_fcu_pool_maintenance_returning_pending();
 
     if let Err(err) = store
-        .forkchoice_update_locked(
+        .forkchoice_update_locked_with_marker(
             &fcu_guard,
             new_canonical_blocks,
             head.number,
             head_hash,
             safe_res.map(|h| h.number),
             finalized_res.map(|h| h.number),
+            Some(reorg_marker),
         )
         .await
     {

@@ -1191,8 +1191,24 @@ pub async fn regenerate_head_state(
     let rewound_on_purpose = env::var("SYNC_BLOCK_NUM").is_ok();
     #[cfg(not(feature = "sync-test"))]
     let rewound_on_purpose = false;
+
+    // A deep reorg that became canonical before its reconciliation commit leaves the
+    // old chain's state on disk, above the pivot: rebuild the pivot's state from the
+    // journal so the walk below finds it and re-executes the canonical blocks above.
+    // The journal entries above the head then belong to the old chain, not to an
+    // interrupted batch.
+    let deep_reorg = store.recover_interrupted_deep_reorg()?;
+    if let Some(marker) = deep_reorg {
+        info!(
+            "Recovering an interrupted deep reorg: unwound the state of old block {} to pivot {}",
+            marker.old_tip_number, marker.pivot_number
+        );
+    }
+
     match store.highest_state_history_block_number() {
-        Ok(Some(journaled)) if journaled > head_block_number && !rewound_on_purpose => {
+        Ok(Some(journaled))
+            if journaled > head_block_number && !rewound_on_purpose && deep_reorg.is_none() =>
+        {
             match adopt_committed_head_above(store, head_block_number).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
