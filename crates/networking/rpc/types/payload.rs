@@ -148,7 +148,6 @@ fn payload_pool() -> Option<&'static rayon::ThreadPool> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("engine-payload-{index}"))
-            .start_handler(|_| ethrex_common::utils::pin_current_thread_to_hybrid_workers())
             .build()
             .ok()
     })

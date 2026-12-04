@@ -110,20 +110,10 @@ pub trait Database: Send + Sync {
     fn cached_account_state(&self, _address: Address) -> Option<AccountState> {
         None
     }
-    /// Non-blocking variant of [`Self::cached_account_state`]: returns `None` if an internal
-    /// cache lock is write-contended, or `Some(opt)` with the cached state (if present).
-    fn try_cached_account_state(&self, address: Address) -> Option<Option<AccountState>> {
-        Some(self.cached_account_state(address))
-    }
     /// The storage value this layer already holds in memory, without reading the backing
     /// store. Default: `None`.
     fn cached_storage_value(&self, _address: Address, _key: H256) -> Option<U256> {
         None
-    }
-    /// Non-blocking variant of [`Self::cached_storage_value`]: returns `None` if an internal
-    /// cache lock is write-contended, or `Some(opt)` with the cached value (if present).
-    fn try_cached_storage_value(&self, address: Address, key: H256) -> Option<Option<U256>> {
-        Some(self.cached_storage_value(address, key))
     }
     /// The bytecode this layer already holds in memory, without reading the backing store.
     /// Default: `None`.
@@ -807,23 +797,6 @@ impl Database for CachingDatabase {
             .copied()
     }
 
-    fn try_cached_account_state(&self, address: Address) -> Option<Option<AccountState>> {
-        if let Some(carried) = self.carried.get()
-            && let Some(&state) = carried.accounts.get(&address)
-        {
-            return Some(Some(state));
-        }
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "account_shard_idx masked to CACHE_SHARDS"
-        )]
-        match self.accounts[account_shard_idx(&address)].try_read() {
-            Ok(guard) => Some(guard.get(&address).copied()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-            Err(std::sync::TryLockError::Poisoned(_)) => Some(None),
-        }
-    }
-
     fn cached_storage_value(&self, address: Address, key: H256) -> Option<U256> {
         if let Some(carried) = self.carried.get()
             && let Some(&value) = carried.storage.get(&(address, key))
@@ -834,23 +807,6 @@ impl Database for CachingDatabase {
             .ok()?
             .get(&(address, key))
             .copied()
-    }
-
-    fn try_cached_storage_value(&self, address: Address, key: H256) -> Option<Option<U256>> {
-        if let Some(carried) = self.carried.get()
-            && let Some(&value) = carried.storage.get(&(address, key))
-        {
-            return Some(Some(value));
-        }
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "storage_shard_idx masked to CACHE_SHARDS"
-        )]
-        match self.storage[storage_shard_idx(&address, &key)].try_read() {
-            Ok(guard) => Some(guard.get(&(address, key)).copied()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-            Err(std::sync::TryLockError::Poisoned(_)) => Some(None),
-        }
     }
 
     fn cached_account_code(&self, code_hash: H256) -> Option<Code> {

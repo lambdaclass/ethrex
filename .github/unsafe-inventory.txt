@@ -35,7 +35,7 @@
 
 # --- ethrex-common: OS calls ---
 2 crates/common/fd_limit.rs exempt FFI: libc getrlimit/setrlimit
-12 crates/common/utils.rs exempt FFI: libc sched_getaffinity/sched_setaffinity/CPU_SET
+4 crates/common/utils.rs exempt FFI: libc sched_getaffinity/sched_setaffinity/CPU_SET
 
 # --- zkVM guests: precompile syscalls and guest-only code ---
 18 crates/guest-program/src/crypto/zisk.rs exempt FFI: ZisK zkvm_* precompile syscalls, guest only
