@@ -6343,15 +6343,24 @@ fn apply_trie_phase1(
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
 ) -> Result<(), StoreError> {
     let build: Result<(), StoreError> = (|| {
-        let new_layer = storage_updates
-            .into_iter()
-            .flat_map(|(account_hash, nodes)| {
-                nodes
-                    .into_iter()
-                    .map(move |(path, node)| (apply_prefix(Some(account_hash), path), node))
-            })
-            .chain(account_updates)
-            .collect();
+        let total_nodes = account_updates.len().saturating_add(
+            storage_updates
+                .iter()
+                .map(|(_, nodes)| nodes.len())
+                .sum::<usize>(),
+        );
+        let mut new_layer: Vec<(Nibbles, Vec<u8>)> = Vec::with_capacity(total_nodes);
+        for (account_hash, nodes) in storage_updates {
+            let head = crate::layering::account_leaf_key(&account_hash);
+            for (path, node) in nodes {
+                let mut buf = Vec::with_capacity(66usize.saturating_add(path.len()));
+                buf.extend_from_slice(&head);
+                buf.push(17);
+                buf.extend_from_slice(path.as_ref());
+                new_layer.push((Nibbles::from_hex(buf), node));
+            }
+        }
+        new_layer.extend(account_updates);
         let trie = trie_cache
             .read()
             .map_err(|_| StoreError::LockError)?

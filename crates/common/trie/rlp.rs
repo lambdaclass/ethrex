@@ -1,21 +1,22 @@
 #[cfg(not(feature = "std"))]
-use alloc::{string::ToString, vec::Vec};
+use alloc::{format, string::ToString, vec::Vec};
 use core::array;
 
 // Contains RLP encoding and decoding implementations for Trie Nodes
 // This encoding is only used to store the nodes in the DB, it is not the encoding used for hash computation
+use ethereum_types::H256;
 use ethrex_rlp::{
     constants::RLP_NULL,
-    decode::{RLPDecode, decode_bytes},
+    decode::{RLPDecode, decode_bytes, decode_rlp_item, get_item_with_prefix},
     encode::{RLPEncode, encode_length},
     error::RLPDecodeError,
-    structs::{Decoder, Encoder},
+    structs::Encoder,
 };
 
 use ethrex_crypto::NativeCrypto;
 
 use super::node::{BranchNode, ExtensionNode, LeafNode, Node};
-use crate::{Nibbles, NodeHash};
+use crate::{Nibbles, NodeHash, NodeRef};
 
 // SAFETY: `NativeCrypto` is used here instead of a crypto provider parameter because
 // `RLPEncode` is a fixed trait signature that cannot accept extra parameters.
@@ -258,85 +259,139 @@ impl RLPEncode for Node {
 
 impl RLPDecode for Node {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
-        let mut rlp_items_len = 0;
-        let mut rlp_items: [Option<&[u8]>; 17] = Default::default();
-        let mut decoder = Decoder::new(rlp)?;
-        let mut item;
-        // Get encoded fields
-
-        // Check if we reached the end or if we decoded more items than the ones we need
-        while !decoder.is_done() && rlp_items_len < 17 {
-            (item, decoder) = decoder.get_encoded_item_ref()?;
-            rlp_items[rlp_items_len] = Some(item);
-            rlp_items_len += 1;
+        let (is_list, payload, remaining) = decode_rlp_item(rlp)?;
+        if !is_list {
+            return Err(RLPDecodeError::UnexpectedString);
         }
-        if !decoder.is_done() {
+        if payload.is_empty() {
             return Err(RLPDecodeError::Custom(
-                "Invalid arg count for Node, expected 2 or 17, got more than 17".to_string(),
+                "Invalid arg count for Node, expected 2 or 17, got 0".to_string(),
             ));
         }
-        // Deserialize into node depending on the available fields
-        let node = match rlp_items_len {
-            // Leaf or Extension Node
-            2 => {
-                let (path, _) = decode_bytes(rlp_items[0].expect("we already checked the length"))?;
-                let path = Nibbles::decode_compact(path);
-                if path.is_leaf() {
-                    // Decode as Leaf
-                    let (value, _) =
-                        decode_bytes(rlp_items[1].expect("we already checked the length"))?;
-                    LeafNode {
-                        partial: path,
-                        value: value.to_vec(),
-                    }
-                    .into()
-                } else {
-                    // Decode as Extension
-                    ExtensionNode {
-                        prefix: path,
-                        child: decode_child(rlp_items[1].expect("we already checked the length"))?
-                            .into(),
-                    }
-                    .into()
-                }
-            }
-            // Branch Node
-            17 => {
-                let mut choices = BranchNode::EMPTY_CHOICES;
-                for (choice, item) in choices.iter_mut().zip(&rlp_items) {
-                    *choice = decode_child(item.expect("we already checked the length"))?.into();
-                }
-                let (value, _) =
-                    decode_bytes(rlp_items[16].expect("we already checked the length"))?;
-                BranchNode {
-                    choices,
+
+        let (item0, rest1) = take_rlp_item_fast(payload)?;
+        if rest1.is_empty() {
+            return Err(RLPDecodeError::Custom(
+                "Invalid arg count for Node, expected 2 or 17, got 1".to_string(),
+            ));
+        }
+        let (item1, mut rest) = take_rlp_item_fast(rest1)?;
+
+        // 2-item list: Leaf or Extension node.
+        if rest.is_empty() {
+            let (path, _) = decode_bytes(item0)?;
+            let path = Nibbles::decode_compact(path);
+            let node = if path.is_leaf() {
+                let (value, _) = decode_bytes(item1)?;
+                LeafNode {
+                    partial: path,
                     value: value.to_vec(),
                 }
                 .into()
+            } else {
+                ExtensionNode {
+                    prefix: path,
+                    child: decode_child_fast(item1)?.into(),
+                }
+                .into()
+            };
+            return Ok((node, remaining));
+        }
+
+        // Otherwise must be a 17-item Branch node: decode children in a single pass,
+        // fast-pathing canonical empty (`0x80`) and 32-byte hash (`0xA0 || [u8; 32]`) slots.
+        let mut choices = BranchNode::EMPTY_CHOICES;
+        choices[0] = decode_child_fast(item0)?.into();
+        choices[1] = decode_child_fast(item1)?.into();
+
+        for (i, choice) in choices.iter_mut().enumerate().skip(2) {
+            match rest.first().copied() {
+                None => {
+                    return Err(RLPDecodeError::Custom(format!(
+                        "Invalid arg count for Node, expected 2 or 17, got {i}"
+                    )));
+                }
+                Some(RLP_NULL) => {
+                    rest = &rest[1..];
+                }
+                Some(0xA0) if rest.len() >= 33 => {
+                    *choice = NodeRef::Hash(NodeHash::Hashed(H256::from_slice(&rest[1..33])));
+                    rest = &rest[33..];
+                }
+                Some(_) => {
+                    let (item, next) = get_item_with_prefix(rest)?;
+                    *choice = decode_child(item)?.into();
+                    rest = next;
+                }
             }
-            n => {
-                return Err(RLPDecodeError::Custom(format!(
-                    "Invalid arg count for Node, expected 2 or 17, got {n}"
-                )));
+        }
+
+        if rest.is_empty() {
+            return Err(RLPDecodeError::Custom(
+                "Invalid arg count for Node, expected 2 or 17, got 16".to_string(),
+            ));
+        }
+
+        let value = if rest == [RLP_NULL] {
+            Vec::new()
+        } else {
+            let (item16, after16) = get_item_with_prefix(rest)?;
+            if !after16.is_empty() {
+                return Err(RLPDecodeError::Custom(
+                    "Invalid arg count for Node, expected 2 or 17, got more than 17".to_string(),
+                ));
             }
+            let (value_bytes, _) = decode_bytes(item16)?;
+            value_bytes.to_vec()
         };
-        Ok((node, decoder.finish()?))
+
+        Ok((BranchNode { choices, value }.into(), remaining))
     }
+}
+
+#[inline(always)]
+fn take_rlp_item_fast(data: &[u8]) -> Result<(&[u8], &[u8]), RLPDecodeError> {
+    match data.first().copied() {
+        Some(RLP_NULL) => Ok((&data[..1], &data[1..])),
+        Some(0xA0) if data.len() >= 33 => Ok((&data[..33], &data[33..])),
+        _ => get_item_with_prefix(data),
+    }
+}
+
+#[inline(always)]
+fn decode_child_fast(rlp: &[u8]) -> Result<NodeHash, RLPDecodeError> {
+    if rlp == [RLP_NULL] {
+        return Ok(NodeHash::default());
+    }
+    if rlp.len() == 33 && rlp[0] == 0xA0 {
+        return Ok(NodeHash::Hashed(H256::from_slice(&rlp[1..33])));
+    }
+    decode_child(rlp)
 }
 
 /// Decodes a child reference: an empty string for no child, a 32-byte string
 /// for the child's hash, or the child itself embedded as a list. A child is
-/// embedded exactly when its encoding is shorter than a hash, so an embedded
-/// child of 32 bytes or more is rejected, as is a string of any other length.
-/// `NodeHash::from_slice` would otherwise panic on a longer one and read one of
-/// exactly 32 bytes as a hash (execution-specs #3934).
+/// embedded exactly when its encoding is a canonical RLP list shorter than a
+/// hash, so noncanonical short strings (e.g. `0x81 0x01`), strings of length
+/// other than 0 or 32, and embedded lists of 32 bytes or more are all rejected
+/// (execution-specs #3934).
 fn decode_child(rlp: &[u8]) -> Result<NodeHash, RLPDecodeError> {
-    match decode_bytes(rlp) {
-        Ok((hash, &[])) if hash.len() == 32 => Ok(NodeHash::from_slice(hash)),
-        Ok((&[], &[])) => Ok(NodeHash::default()),
-        Ok(_) => Err(RLPDecodeError::InvalidLength),
-        Err(_) if rlp.len() < 32 => Ok(NodeHash::from_slice(rlp)),
-        Err(_) => Err(RLPDecodeError::InvalidLength),
+    let (is_list, payload, rest) = decode_rlp_item(rlp)?;
+    if !rest.is_empty() {
+        return Err(RLPDecodeError::InvalidLength);
+    }
+    if is_list {
+        if rlp.len() < 32 {
+            Ok(NodeHash::from_slice(rlp))
+        } else {
+            Err(RLPDecodeError::InvalidLength)
+        }
+    } else {
+        match payload.len() {
+            0 => Ok(NodeHash::default()),
+            32 => Ok(NodeHash::from_slice(payload)),
+            _ => Err(RLPDecodeError::InvalidLength),
+        }
     }
 }
 
@@ -384,5 +439,56 @@ mod tests {
         let mut child = vec![0x80 + 20];
         child.extend_from_slice(&[0xab; 20]);
         assert!(Node::decode(&branch_with_raw_child(&child)).is_err());
+    }
+
+    #[test]
+    fn fast_branch_decoder_roundtrips_hashes_values_and_rejects_bad_arities() {
+        // Full 16-hash branch with non-empty value + trailing bytes check
+        let mut choices = BranchNode::EMPTY_CHOICES;
+        for (i, choice) in choices.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                *choice = NodeRef::Hash(NodeHash::Hashed(H256::repeat_byte(i as u8 + 1)));
+            }
+        }
+        let branch: Node = BranchNode {
+            choices,
+            value: vec![0xde, 0xad, 0xbe, 0xef],
+        }
+        .into();
+        let encoded = branch.encode_to_vec();
+        let decoded = Node::decode(&encoded).unwrap();
+        assert_eq!(decoded, branch);
+
+        // Wrong arities: 0, 1, 3, 16, 18 empty items
+        for count in [0usize, 1, 3, 16, 18] {
+            let payload = vec![RLP_NULL; count];
+            let mut buf = Vec::new();
+            encode_length(payload.len(), &mut buf);
+            buf.extend_from_slice(&payload);
+            assert!(Node::decode(&buf).is_err(), "arity {count} must fail");
+        }
+
+        // Non-list input fails
+        assert!(Node::decode(&[0x82, 0xaa, 0xbb]).is_err());
+
+        // Truncated 0xA0 hash item inside branch fails
+        let mut bad_payload = vec![0xA0, 0x11, 0x22];
+        bad_payload.extend_from_slice(&[RLP_NULL; 16]);
+        let mut bad_buf = Vec::new();
+        encode_length(bad_payload.len(), &mut bad_buf);
+        bad_buf.extend_from_slice(&bad_payload);
+        assert!(Node::decode(&bad_buf).is_err());
+
+        // Noncanonical short string (0x81 0x01) as a branch child must be rejected, not
+        // accepted as an embedded inline node.
+        assert!(Node::decode(&branch_with_raw_child(&[0x81, 0x01])).is_err());
+
+        // Trailing suffix bytes: `decode_unfinished` returns the suffix, `decode` rejects it.
+        let mut with_suffix = encoded;
+        with_suffix.extend_from_slice(&[0xCA, 0xFE]);
+        let (decoded_unfinished, rem) = Node::decode_unfinished(&with_suffix).unwrap();
+        assert_eq!(decoded_unfinished, branch);
+        assert_eq!(rem, &[0xCA, 0xFE]);
+        assert!(Node::decode(&with_suffix).is_err());
     }
 }

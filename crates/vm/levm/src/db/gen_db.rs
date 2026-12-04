@@ -719,6 +719,37 @@ impl GeneralizedDatabase {
         );
     }
 
+    /// Bulk counterpart to [`Self::mark_storage_dirty`] for applying a pre-grouped set of slot
+    /// writes to one account without repeating tracking/overflow checks on every slot.
+    #[inline]
+    pub fn mark_storage_dirty_keys<I>(&mut self, address: Address, keys: I)
+    where
+        I: ExactSizeIterator<Item = H256>,
+    {
+        if !self.track_dirty_storage || self.dirty_storage_overflowed {
+            return;
+        }
+        let add = keys.len();
+        if add == 0 {
+            return;
+        }
+        if self.dirty_storage.len().saturating_add(add) > Self::MAX_DIRTY_STORAGE_LOG {
+            self.dirty_storage.sort_unstable();
+            self.dirty_storage.dedup();
+            if self.dirty_storage.len() > Self::MAX_DIRTY_STORAGE_LOG / 2
+                || self.dirty_storage.len().saturating_add(add) > Self::MAX_DIRTY_STORAGE_LOG
+            {
+                self.dirty_storage.clear();
+                self.dirty_storage_overflowed = true;
+                return;
+            }
+        }
+        self.dirty_storage.reserve(add);
+        for key in keys {
+            self.dirty_storage.push((address, key));
+        }
+    }
+
     /// Inserts an account directly into `current_accounts_state` while keeping dirty
     /// tracking in sync so [`Self::get_state_transitions_tx`] observes non-unmodified entries.
     pub fn insert_current_account(&mut self, address: Address, account: LevmAccount) {

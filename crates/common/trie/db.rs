@@ -1,4 +1,4 @@
-use ethrex_rlp::encode::RLPEncode;
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 
 use crate::{Nibbles, Node, error::TrieError};
 use alloc::collections::BTreeMap;
@@ -36,6 +36,27 @@ pub trait TrieDB: Send + Sync {
     /// throughput. Default impl is equivalent to N independent `get` calls.
     fn multi_get(&self, keys: &[Nibbles]) -> Vec<Result<Option<Vec<u8>>, TrieError>> {
         keys.iter().map(|k| self.get(k.clone())).collect()
+    }
+    /// Resolves and RLP-decodes a trie node at `key` directly into an owned [`Node`].
+    ///
+    /// Persistent backends override this to decode zero-copy from in-memory layers or pinned
+    /// RocksDB slices without cloning an intermediate `Vec<u8>` or allocating a prefixed key.
+    fn get_decoded(&self, key: &[u8]) -> Result<Option<Node>, TrieError> {
+        self.get(Nibbles::from_hex(key.to_vec()))?
+            .filter(|rlp| !rlp.is_empty())
+            .map(|rlp| Node::decode(&rlp).map_err(TrieError::RLPDecode))
+            .transpose()
+    }
+    /// Batched counterpart to [`get_decoded`](Self::get_decoded) used by `Trie::prefetch_sorted`.
+    fn multi_get_decoded(&self, keys: &[Nibbles]) -> Vec<Result<Option<Node>, TrieError>> {
+        self.multi_get(keys)
+            .into_iter()
+            .map(|res| {
+                res?.filter(|rlp| !rlp.is_empty())
+                    .map(|rlp| Node::decode(&rlp).map_err(TrieError::RLPDecode))
+                    .transpose()
+            })
+            .collect()
     }
     fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError>;
     // TODO: replace putbatch with this function.

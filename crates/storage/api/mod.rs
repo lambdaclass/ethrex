@@ -122,6 +122,9 @@ pub trait StorageBackend: Debug + Send + Sync {
     }
 }
 
+/// Result slice delivered to [`StorageReadView::multi_get_pinned_with`] callbacks.
+pub type PinnedSliceResult<'a> = Result<Option<&'a [u8]>, StoreError>;
+
 /// Read-only transaction interface.
 /// Provides methods to read data from the database
 pub trait StorageReadView: Send + Sync {
@@ -143,6 +146,26 @@ pub trait StorageReadView: Send + Sync {
                 Ok(true)
             }
             None => Ok(false),
+        }
+    }
+
+    /// Zero-copy batched lookup: invokes `f(idx, res)` exactly once for every index in
+    /// `0..keys.len()` with pinned value slices without copying each hit into a `Vec<u8>`.
+    ///
+    /// Implementations MUST deliver one callback per input index (no omissions or duplicates);
+    /// callers treat missing or duplicate indices as a backend error.
+    fn multi_get_pinned_with(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+    ) {
+        for (idx, res) in self.multi_get(table, keys).into_iter().enumerate() {
+            match res {
+                Ok(Some(v)) => f(idx, Ok(Some(v.as_slice()))),
+                Ok(None) => f(idx, Ok(None)),
+                Err(e) => f(idx, Err(e)),
+            }
         }
     }
 
