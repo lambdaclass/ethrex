@@ -8,6 +8,9 @@
 // the atomic refcount is harmless here and keeps a single unified node type across
 // both builds.
 #![cfg_attr(not(feature = "std"), allow(clippy::arc_with_non_send_sync))]
+// Every `unsafe` block in this crate states the invariant it relies on and is
+// exercised under Miri (see `.github/workflows/pr-main_miri.yaml`).
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 #[macro_use]
 extern crate alloc;

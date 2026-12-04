@@ -108,6 +108,10 @@ workflows:
         - 'actions/upload-artifact@v6.0.0'
         - 'peaceiris/actions-gh-pages@v4.1.0'
         - 'peaceiris/actions-mdbook@v2.0.0'
+    '.github/workflows/pr-main_miri.yaml':
+        - 'actions/checkout@v6.1.0'
+        - 'dtolnay/rust-toolchain@master'
+        - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/pr-weekly_docs_link_check.yaml':
         - 'actions/cache@v4.3.0'
         - 'actions/checkout@v6.1.0'
@@ -136,6 +140,8 @@ workflows:
         - 'actions/checkout@v6.1.0'
         - 'dtolnay/rust-toolchain@master'
         - 'swatinem/rust-cache@v2.9.3'
+    '.github/workflows/pr_lint_unsafe.yaml':
+        - 'actions/checkout@v6.1.0'
     '.github/workflows/pr_loc.yaml':
         - 'actions/checkout@v6.1.0'
         - 'dtolnay/rust-toolchain@master'

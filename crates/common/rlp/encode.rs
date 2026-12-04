@@ -59,6 +59,13 @@ struct ByteCounter {
     count: usize,
 }
 
+// SAFETY: `BufMut` is unsafe to implement because callers may write `chunk_mut()`
+// through raw pointers and then `advance_mut` over those bytes, trusting that the chunk
+// is valid writable memory. `ByteCounter` hands out no memory at all: `chunk_mut`
+// panics instead of returning a slice, and every write method that would need it
+// (`put`, `put_slice`, `put_bytes`, and the provided `put_u8`/`put_uN` that call
+// `put_slice`) is overridden to only add to `count`. So no caller ever writes through a
+// pointer obtained from this type, and `advance_mut` only does arithmetic.
 unsafe impl BufMut for ByteCounter {
     fn remaining_mut(&self) -> usize {
         usize::MAX - self.count
@@ -610,5 +617,41 @@ pub trait PayloadRLPEncode {
         let mut buf = Vec::new();
         self.encode_payload(&mut buf);
         buf
+    }
+}
+
+#[cfg(test)]
+mod byte_counter_tests {
+    use super::*;
+    use alloc::vec;
+
+    fn check<T: RLPEncode + ?Sized>(value: &T) {
+        assert_eq!(value.length(), value.encode_to_vec().len());
+    }
+
+    /// `length()` drives the `unsafe impl BufMut for ByteCounter` through every write
+    /// path the encoders use (single bytes, short and long strings, list headers), so
+    /// Miri checks that nothing reaches `chunk_mut` or writes through a pointer.
+    #[test]
+    fn byte_counter_length_matches_encoding() {
+        check(&true);
+        check(&0u8);
+        check(&0x7fu8);
+        check(&0x80u8);
+        check(&u64::MAX);
+        check(&u128::MAX);
+        check(&U256::MAX);
+        check(&());
+        check("");
+        check("a string longer than fifty-five bytes, to take the long-length path");
+        check(&[0u8; 0][..]);
+        check(&[1u8; 56][..]);
+        check(&[0xAAu8; 32]);
+        check(&Bytes::from_static(&[7u8; 300]));
+        check(&vec![1u64, 2, 3]);
+        check(&vec![vec![0u8; 60]; 5]);
+        check(&(1u8, String::from("x"), vec![U256::one()]));
+        check(&IpAddr::V6(Ipv6Addr::LOCALHOST));
+        check(&ethereum_types::H256::repeat_byte(0x11));
     }
 }
