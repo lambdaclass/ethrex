@@ -846,7 +846,9 @@ struct OverlayPublishBuf<'a> {
     pending_codes: &'a mut Vec<Code>,
     acct_only_count: &'a mut usize,
     deferred_count: &'a mut usize,
-    published_codes: &'a mut FxHashSet<H256>,
+    /// Seeded: code hashes are chosen by whoever deploys the code, and calling deployed code
+    /// again is cheap.
+    published_codes: &'a mut SeededHashSet<H256>,
 }
 
 /// Maximum number of consecutive contended overlay publishes Core 0 will defer before
@@ -6455,7 +6457,7 @@ impl LEVM {
         #[cfg(feature = "rayon")]
         let mut overlay_codes_buf: Vec<Code> = Vec::new();
         #[cfg(feature = "rayon")]
-        let mut published_overlay_codes: FxHashSet<H256> = FxHashSet::default();
+        let mut published_overlay_codes: SeededHashSet<H256> = SeededHashSet::default();
         #[cfg(feature = "rayon")]
         let mut receipts_hasher = if n_txs >= 16 {
             StreamingReceiptsHasher::try_start(n_txs)

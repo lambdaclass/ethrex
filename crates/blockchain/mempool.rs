@@ -11,6 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::error::MempoolError;
 use ethrex_common::{
     Address, H160, H256, U256,
+    seeded_hash::{SeededHashMap, SeededHashSet},
     types::{
         BYTES_PER_CELL, Blob, BlobTuple, BlobsBundle, BlockHeader, CELLS_PER_EXT_BLOB, ChainConfig,
         Commitment, FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, Fork, MempoolTransaction, Proof,
@@ -225,21 +226,26 @@ pub struct Alternate {
     pub tx_size: usize,
 }
 
+/// Maps keyed by values that peers and RPC callers choose (transaction hashes, including hashes
+/// a peer only announces, blob versioned hashes, and sender and paymaster addresses) use a
+/// seeded hasher. With an unseeded one, a caller can pick keys that share a bucket and turn
+/// every insert and lookup made under the mempool lock into a scan. Peer ids and cell indices
+/// are bounded and authenticated, so their maps keep the unseeded hasher.
 #[derive(Debug, Default)]
 struct MempoolInner {
-    broadcast_pool: FxHashSet<H256>,
-    transaction_pool: FxHashMap<H256, MempoolTransaction>,
-    blobs_bundle_pool: FxHashMap<H256, BlobsBundle>,
+    broadcast_pool: SeededHashSet<H256>,
+    transaction_pool: SeededHashMap<H256, MempoolTransaction>,
+    blobs_bundle_pool: SeededHashMap<H256, BlobsBundle>,
     /// Transaction hashes that have been requested via GetPooledTransactions
     /// but whose responses haven't arrived yet, each with the peer it is
     /// requested from. Used to avoid sending duplicate requests when multiple
     /// peers announce the same transaction.
-    in_flight_txs: FxHashMap<H256, H256>,
+    in_flight_txs: SeededHashMap<H256, H256>,
     /// Hashes of transactions admitted with `--mempool.private` set: they
     /// MUST NOT be propagated to peers via any P2P path (broadcast,
     /// new-peer pooled-hash dump, or `GetPooledTransactions` responses).
     /// Cleared on transaction removal alongside `broadcast_pool`.
-    private_pool: FxHashSet<H256>,
+    private_pool: SeededHashSet<H256>,
     /// For each announced hash, the queue of *alternate* announcers that also
     /// advertised it while the hash was already in-flight from someone else.
     /// Each entry carries the announcer's own announced type and size so the
@@ -248,10 +254,10 @@ struct MempoolInner {
     /// request fails or the responding peer disconnects. The `Instant` records
     /// the last time the entry was touched so a periodic pruner can drop stale
     /// entries.
-    alternates: FxHashMap<H256, (VecDeque<Alternate>, Instant)>,
+    alternates: SeededHashMap<H256, (VecDeque<Alternate>, Instant)>,
     /// Maps blob versioned hashes to transaction hashes that include them and a position inside
     /// blob bundle where blob and its adjacent data is available.
-    blobs_bundle_by_versioned_hash: FxHashMap<H256, FxHashMap<H256, usize>>,
+    blobs_bundle_by_versioned_hash: SeededHashMap<H256, SeededHashMap<H256, usize>>,
     txs_by_sender_nonce: BTreeMap<(H160, u64), H256>,
     txs_order: VecDeque<H256>,
     max_mempool_size: usize,
@@ -264,10 +270,10 @@ struct MempoolInner {
     /// FCU v4 `custodyColumns`; defaults to 0 when sampling is disabled).
     custody_columns: u128,
     /// Verified cells for blob transactions that are in the pool.
-    cells: FxHashMap<H256, TxCells>,
+    cells: SeededHashMap<H256, TxCells>,
     /// For each blob tx hash, the set of peer IDs that have announced it
     /// via NewPooledTransactionHashes72 (sampler role tracking).
-    provider_announcers: FxHashMap<H256, FxHashSet<H256>>,
+    provider_announcers: SeededHashMap<H256, FxHashSet<H256>>,
     /// How many hashes each peer holds in `in_flight_txs` (as the peer they are
     /// requested from), `alternates` and `provider_announcers` together, checked
     /// against `MAX_ANNOUNCED_HASHES_PER_PEER`. Every insertion into those maps
@@ -275,7 +281,7 @@ struct MempoolInner {
     announced_per_peer: FxHashMap<H256, usize>,
     /// Transactions of recent head blocks, each with when its block was noted; entries older
     /// than `RECENTLY_INCLUDED_TTL` are dropped as the next block is noted.
-    recently_included: FxHashMap<H256, Instant>,
+    recently_included: SeededHashMap<H256, Instant>,
     /// Last announced cell_mask per peer (peer_id -> mask).
     /// Used to check which peers can serve a given column set.
     peer_cell_availability: FxHashMap<H256, u128>,
@@ -283,23 +289,23 @@ struct MempoolInner {
     /// At most one pending frame tx per sender is allowed to avoid ordering
     /// ambiguity and DoS. Populated on insert; cleared on removal.
     /// Must be kept consistent with `remove_transaction_with_lock`.
-    pending_frame_tx_by_sender: FxHashMap<Address, (H256, u64)>,
+    pending_frame_tx_by_sender: SeededHashMap<Address, (H256, u64)>,
     /// Sum of reserved max-cost (TXPARAM 0x06) per paymaster across all pending
     /// frame txs that paymaster sponsors (EIP-8141). Admission checks a
     /// paymaster's balance against this running total so concurrently-pending
     /// sponsored txs cannot collectively overdraw it. Incremented in the locked
     /// section of `add_transaction`; decremented in `remove_transaction_with_lock`.
-    reserved_pending_cost: FxHashMap<Address, U256>,
+    reserved_pending_cost: SeededHashMap<Address, U256>,
     /// Count of pending frame txs sponsored by each NON-canonical paymaster
     /// (EIP-8141). Bounded by `FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER`.
     /// Incremented in the locked section of `add_transaction`; decremented in
     /// `remove_transaction_with_lock`.
-    noncanonical_paymaster_pending: FxHashMap<Address, u8>,
+    noncanonical_paymaster_pending: SeededHashMap<Address, u8>,
     /// Per-frame-tx reservation record, keyed by tx hash. Carries the paymaster,
     /// reserved cost, canonical flag, and touched sender slots so the single
     /// removal path can decrement the other maps and the post-block revalidation
     /// can bound its affected set. Populated on insert; removed on removal.
-    frame_tx_paymaster: FxHashMap<H256, FramePaymasterReservation>,
+    frame_tx_paymaster: SeededHashMap<H256, FramePaymasterReservation>,
 }
 
 /// Charges `peer` one announced hash against `MAX_ANNOUNCED_HASHES_PER_PEER`.
@@ -328,7 +334,7 @@ impl MempoolInner {
     fn new(max_mempool_size: usize) -> Self {
         MempoolInner {
             txs_order: VecDeque::with_capacity(max_mempool_size * 2),
-            transaction_pool: FxHashMap::with_capacity_and_hasher(
+            transaction_pool: SeededHashMap::with_capacity_and_hasher(
                 max_mempool_size,
                 Default::default(),
             ),
@@ -649,7 +655,7 @@ impl MempoolInner {
             // `blobs_bundle_pool` is keyed by blob-tx hash, so its keys are
             // exactly the blob txs currently held. First pass: lowest pooled
             // blob nonce per sender, the per-sender baseline for the offset.
-            let mut min_nonce_by_sender: FxHashMap<Address, u64> = FxHashMap::default();
+            let mut min_nonce_by_sender: SeededHashMap<Address, u64> = SeededHashMap::default();
             for tx in self
                 .blobs_bundle_pool
                 .keys()
@@ -1417,7 +1423,7 @@ impl Mempool {
     pub fn filter_transactions(
         &self,
         filter: &PendingTxFilter,
-    ) -> Result<FxHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
+    ) -> Result<SeededHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
         let filter_tx = |tx: &Transaction| -> bool {
             // Filter by tx type
             let is_blob_tx = matches!(tx, Transaction::EIP4844Transaction(_));
@@ -1457,9 +1463,9 @@ impl Mempool {
     /// Gets all the transactions in the mempool
     pub fn get_all_txs_by_sender(
         &self,
-    ) -> Result<FxHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
-        let mut txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>> =
-            FxHashMap::with_capacity_and_hasher(128, Default::default());
+    ) -> Result<SeededHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
+        let mut txs_by_sender: SeededHashMap<Address, Vec<MempoolTransaction>> =
+            SeededHashMap::with_capacity_and_hasher(128, Default::default());
         let tx_pool = &self.read()?.transaction_pool;
 
         for (_, tx) in tx_pool.iter() {
@@ -1478,9 +1484,9 @@ impl Mempool {
     pub fn filter_transactions_with_filter_fn(
         &self,
         filter: &dyn Fn(&Transaction) -> bool,
-    ) -> Result<FxHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
-        let mut txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>> =
-            FxHashMap::with_capacity_and_hasher(128, Default::default());
+    ) -> Result<SeededHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
+        let mut txs_by_sender: SeededHashMap<Address, Vec<MempoolTransaction>> =
+            SeededHashMap::with_capacity_and_hasher(128, Default::default());
         let tx_pool = &self.read()?.transaction_pool;
 
         for (_, tx) in tx_pool.iter() {
@@ -1542,7 +1548,7 @@ impl Mempool {
         // otherwise be requested twice — an honest responder then echoes the tx twice, which the
         // response-side duplicate guard (`PooledTransactions::validate_requested`) would wrongly
         // treat as a fault.
-        let mut seen = FxHashSet::default();
+        let mut seen = SeededHashSet::default();
         let mut unknown = Vec::new();
         let now = Instant::now();
         for (i, hash) in hashes.iter().enumerate() {

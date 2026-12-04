@@ -6,8 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustc_hash::FxHashMap;
-
 use ethrex_common::{
     Address, Bloom, Bytes, H256, U256,
     constants::{
@@ -25,6 +23,7 @@ use ethrex_common::{
     },
 };
 
+use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_crypto::NativeCrypto;
 use ethrex_crypto::keccak::Keccak256;
 use ethrex_vm::{Evm, EvmError, check_2d_gas_allowance, compute_burned_fees};
@@ -1635,7 +1634,7 @@ pub struct TransactionQueue {
     // The first transaction for each account along with its tip, sorted by highest tip
     heads: Vec<HeadTransaction>,
     // The remaining txs grouped by account and sorted by nonce
-    txs: FxHashMap<Address, Vec<MempoolTransaction>>,
+    txs: SeededHashMap<Address, Vec<MempoolTransaction>>,
     // Base Fee stored for tip calculations
     base_fee: Option<u64>,
 }
@@ -1663,7 +1662,7 @@ impl From<HeadTransaction> for Transaction {
 impl TransactionQueue {
     /// Creates a new TransactionQueue from a set of transactions grouped by sender and sorted by nonce
     fn new(
-        mut txs: FxHashMap<Address, Vec<MempoolTransaction>>,
+        mut txs: SeededHashMap<Address, Vec<MempoolTransaction>>,
         base_fee: Option<u64>,
     ) -> Result<Self, ChainError> {
         let mut heads = Vec::with_capacity(100);
