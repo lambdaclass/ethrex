@@ -1,5 +1,6 @@
 Planted bug 06 (kzg-version-byte-ignored): Point evaluation ignores the version byte of the versioned hash.
 Caught-by: levm::difffuzz_kzg::difffuzz_kzg_quick
+Expect: ^POINT_EVALUATION \(NativeCrypto, [a-z ]+\) MISMATCH .* levm=ok\(out=[0-9a-f]{128} gas=50000\) expected=halt\(gas=[0-9]+\)$
 
 diff --git a/crates/vm/levm/src/precompiles.rs b/crates/vm/levm/src/precompiles.rs
 index 84d895c..66f21fd 100644

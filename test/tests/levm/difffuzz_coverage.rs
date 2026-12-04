@@ -1,120 +1,196 @@
-//! Every precompile LEVM serves must have a differential fuzzer.
+//! Every precompile LEVM serves, at every fork it supports, must have a differential fuzzer, and
+//! LEVM's three views of which addresses are precompiles must agree.
 //!
-//! `difffuzz_covers_every_precompile` finds the latest `Fork` variant, collects every address
-//! LEVM treats as a precompile there, from three sources (the `PRECOMPILES` table filtered by
-//! `precompiles_for_fork`, `is_precompile` for L1 and L2 over the 16-bit address range, and a
-//! probe of `execute_precompile` itself over the same range), and fails for any address that is
-//! neither in `COVERED`, mapped to the quick test that fuzzes it through the dispatch, nor in
-//! `EXCLUDED` with a reason. A precompile added to LEVM therefore fails this test until it gets
-//! a fuzzer or a written exclusion. The mapping holds function pointers, so renaming or removing
-//! a fuzzer breaks the build rather than the mapping.
+//! `difffuzz_covers_every_precompile` runs over every supported fork, Paris to the latest `Fork`
+//! variant (read from serde, so a new fork is picked up without an edit). For each fork it builds,
+//! with full 20-byte addresses:
+//!
+//! - the registration table: `precompiles_for_fork`;
+//! - `is_precompile` for L1 and for L2;
+//! - the dispatch: every probed address for which `execute_precompile` does not answer "not a
+//!   precompile".
+//!
+//! The probe covers every address below 2^16 plus, for each of the 20 byte positions, every
+//! address with a single non-zero byte there, so a precompile registered at a high address is
+//! seen too. The views must agree exactly, up to the differences LEVM has on purpose, each listed
+//! below: `is_precompile` on L1 adds EXECUTE from LStar; on L2 it adds P256VERIFY at every fork
+//! (RIP-7212) and leaves EXECUTE out; the dispatch is fork-agnostic (the VM gates by fork with
+//! `is_precompile` before it dispatches), so it serves the whole table at every fork, plus
+//! EXECUTE from LStar. Any other disagreement fails, as does any served address that is neither
+//! in `COVERED`, mapped to the quick test that fuzzes it through the dispatch, nor in `EXCLUDED`
+//! with a reason. A precompile added to LEVM, or one moved to another fork or address, therefore
+//! fails this test until the mapping is updated. The mapping holds function pointers, so renaming
+//! or removing a fuzzer breaks the build rather than the mapping.
 
 use std::collections::BTreeSet;
 
-use ethrex_common::{Address, types::Fork};
+use ethrex_common::{Address, H160, types::Fork};
 use ethrex_crypto::NativeCrypto;
 use ethrex_levm::{
     errors::{InternalError, VMError},
-    precompiles::{execute_precompile, is_precompile, precompiles_for_fork},
+    precompiles::{PRECOMPILES, execute_precompile, is_precompile, precompiles_for_fork},
     vm::VMType,
 };
 
-use super::{difffuzz_bls, difffuzz_bls_ops, difffuzz_kzg, difffuzz_precompiles};
+use super::{
+    difffuzz_bls, difffuzz_bls_ops, difffuzz_kzg,
+    difffuzz_precompiles::{self, latest_fork, supported_forks},
+};
 use crate::crypto::difffuzz_bn254;
 
+const fn addr(low: u16) -> Address {
+    let mut a = [0u8; 20];
+    let b = low.to_be_bytes();
+    a[18] = b[0];
+    a[19] = b[1];
+    H160(a)
+}
+
+const P256VERIFY: Address = addr(0x100);
+const EXECUTE: Address = addr(0x101);
+
 /// Each precompile address with the quick test that fuzzes it through `execute_precompile`.
-const COVERED: &[(u16, fn())] = &[
-    (0x01, difffuzz_precompiles::difffuzz_precompiles_quick),
-    (0x02, difffuzz_precompiles::difffuzz_precompiles_quick),
-    (0x03, difffuzz_precompiles::difffuzz_precompiles_quick),
-    (0x04, difffuzz_precompiles::difffuzz_precompiles_quick),
-    (0x05, difffuzz_precompiles::difffuzz_precompiles_quick),
-    (0x06, difffuzz_bn254::difffuzz_bn254_quick),
-    (0x07, difffuzz_bn254::difffuzz_bn254_quick),
-    (0x08, difffuzz_bn254::difffuzz_bn254_quick),
-    (0x09, difffuzz_precompiles::difffuzz_precompiles_quick),
-    (0x0a, difffuzz_kzg::difffuzz_kzg_quick),
-    (0x0b, difffuzz_bls_ops::difffuzz_bls_ops_quick),
-    (0x0c, difffuzz_bls_ops::difffuzz_bls_ops_quick),
-    (0x0d, difffuzz_bls_ops::difffuzz_bls_ops_quick),
-    (0x0e, difffuzz_bls_ops::difffuzz_bls_ops_quick),
-    (0x0f, difffuzz_bls::difffuzz_bls_quick),
-    (0x10, difffuzz_bls_ops::difffuzz_bls_ops_quick),
-    (0x11, difffuzz_bls_ops::difffuzz_bls_ops_quick),
-    (0x100, difffuzz_precompiles::difffuzz_precompiles_quick),
+const COVERED: &[(Address, fn())] = &[
+    (addr(0x01), difffuzz_precompiles::difffuzz_precompiles_quick),
+    (addr(0x02), difffuzz_precompiles::difffuzz_precompiles_quick),
+    (addr(0x03), difffuzz_precompiles::difffuzz_precompiles_quick),
+    (addr(0x04), difffuzz_precompiles::difffuzz_precompiles_quick),
+    (addr(0x05), difffuzz_precompiles::difffuzz_precompiles_quick),
+    (addr(0x06), difffuzz_bn254::difffuzz_bn254_quick),
+    (addr(0x07), difffuzz_bn254::difffuzz_bn254_quick),
+    (addr(0x08), difffuzz_bn254::difffuzz_bn254_quick),
+    (addr(0x09), difffuzz_precompiles::difffuzz_precompiles_quick),
+    (addr(0x0a), difffuzz_kzg::difffuzz_kzg_quick),
+    (addr(0x0b), difffuzz_bls_ops::difffuzz_bls_ops_quick),
+    (addr(0x0c), difffuzz_bls_ops::difffuzz_bls_ops_quick),
+    (addr(0x0d), difffuzz_bls_ops::difffuzz_bls_ops_quick),
+    (addr(0x0e), difffuzz_bls_ops::difffuzz_bls_ops_quick),
+    (addr(0x0f), difffuzz_bls::difffuzz_bls_quick),
+    (addr(0x10), difffuzz_bls_ops::difffuzz_bls_ops_quick),
+    (addr(0x11), difffuzz_bls_ops::difffuzz_bls_ops_quick),
+    (P256VERIFY, difffuzz_precompiles::difffuzz_precompiles_quick),
 ];
 
 /// Precompiles deliberately left out, with the reason.
-const EXCLUDED: &[(u16, &str)] = &[(
-    0x101,
+const EXCLUDED: &[(Address, &str)] = &[(
+    EXECUTE,
     "EXECUTE (EIP-8079, native rollups, LStar): it re-executes a whole L2 block against a \
      stateless witness, so its result is not a function of the input bytes that an independent \
      crypto implementation could model",
 )];
 
-fn address(n: u16) -> Address {
-    let mut a = Address::zero();
-    a.0[18..].copy_from_slice(&n.to_be_bytes());
-    a
+/// Every address below 2^16, and every address with one non-zero byte at any position.
+fn probe_addresses() -> BTreeSet<Address> {
+    let mut out: BTreeSet<Address> = (0..=u16::MAX).map(addr).collect();
+    for pos in 0..20 {
+        for byte in 1..=u8::MAX {
+            let mut a = [0u8; 20];
+            a[pos] = byte;
+            out.insert(H160(a));
+        }
+    }
+    out
 }
 
-/// The last `Fork` variant, read from serde's list of expected variants so that a fork added
-/// after this test was written is picked up without editing it.
-fn latest_fork() -> Fork {
-    let err = serde_json::from_str::<Fork>("\"\"").expect_err("the empty name is no fork");
-    let msg = err.to_string();
-    let last = msg
-        .split('`')
-        .rev()
-        .find(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or_else(|| panic!("no variant list in {msg:?}"));
-    serde_json::from_str(&format!("\"{last}\"")).expect("a listed variant parses")
+fn fmt(set: &BTreeSet<Address>) -> Vec<String> {
+    set.iter().map(|a| format!("{a:#x}")).collect()
+}
+
+/// Asserts that `got` is `want`, naming both differences.
+fn assert_same(fork: Fork, what: &str, got: &BTreeSet<Address>, want: &BTreeSet<Address>) {
+    let extra: BTreeSet<Address> = got.difference(want).copied().collect();
+    let missing: BTreeSet<Address> = want.difference(got).copied().collect();
+    assert!(
+        extra.is_empty() && missing.is_empty(),
+        "{fork:?}: {what} disagrees with the registration table: extra {:?}, missing {:?}",
+        fmt(&extra),
+        fmt(&missing)
+    );
 }
 
 #[test]
 fn difffuzz_covers_every_precompile() {
-    let fork = latest_fork();
-    assert!(fork >= Fork::Osaka, "latest fork parsed as {fork:?}");
+    let forks = supported_forks();
+    assert!(
+        forks.first() == Some(&Fork::Paris) && latest_fork() >= Fork::Osaka,
+        "supported forks parsed as {forks:?}"
+    );
+    let probes = probe_addresses();
+    let whole_table: BTreeSet<Address> = PRECOMPILES.iter().map(|p| p.address).collect();
+    let covered: BTreeSet<Address> = COVERED.iter().map(|(a, _)| *a).collect();
+    let excluded: BTreeSet<Address> = EXCLUDED.iter().map(|(a, _)| *a).collect();
+    assert_eq!(covered.len(), COVERED.len(), "an address is listed twice");
+    let mut served_anywhere = BTreeSet::new();
 
-    let mut served: BTreeSet<u16> = precompiles_for_fork(fork)
-        .map(|p| u16::from_be_bytes([p.address.0[18], p.address.0[19]]))
-        .collect();
-    for n in 0..=u16::MAX {
-        let a = address(n);
-        if is_precompile(&a, fork, VMType::L1)
-            || is_precompile(&a, fork, VMType::L2(Default::default()))
-        {
-            served.insert(n);
-        }
-        // The dispatch itself: anything but "not a precompile" means it serves the address.
-        let mut gas = 0;
-        let probe = execute_precompile(a, &[], &mut gas, fork, None, &NativeCrypto, None);
-        if !matches!(&probe, Err(VMError::Internal(e)) if **e == InternalError::InvalidPrecompileAddress)
-        {
-            served.insert(n);
-        }
+    for fork in forks {
+        let table: BTreeSet<Address> = precompiles_for_fork(fork).map(|p| p.address).collect();
+        let l1: BTreeSet<Address> = probes
+            .iter()
+            .copied()
+            .filter(|a| is_precompile(a, fork, VMType::L1))
+            .collect();
+        let l2: BTreeSet<Address> = probes
+            .iter()
+            .copied()
+            .filter(|a| is_precompile(a, fork, VMType::L2(Default::default())))
+            .collect();
+        let dispatch: BTreeSet<Address> = probes
+            .iter()
+            .copied()
+            .filter(|a| {
+                let mut gas = 0;
+                let probe = execute_precompile(*a, &[], &mut gas, fork, None, &NativeCrypto, None);
+                !matches!(&probe, Err(VMError::Internal(e))
+                    if **e == InternalError::InvalidPrecompileAddress)
+            })
+            .collect();
+
+        let with_execute = |mut s: BTreeSet<Address>| {
+            if fork >= Fork::LStar {
+                s.insert(EXECUTE);
+            }
+            s
+        };
+        assert_same(
+            fork,
+            "is_precompile (L1)",
+            &l1,
+            &with_execute(table.clone()),
+        );
+        let mut l2_want = table.clone();
+        l2_want.insert(P256VERIFY);
+        assert_same(fork, "is_precompile (L2)", &l2, &l2_want);
+        assert_same(
+            fork,
+            "the dispatch",
+            &dispatch,
+            &with_execute(whole_table.clone()),
+        );
+
+        let served: BTreeSet<Address> = table.iter().chain(&l1).chain(&l2).copied().collect();
+        let uncovered: BTreeSet<Address> = served
+            .difference(&covered.union(&excluded).copied().collect())
+            .copied()
+            .collect();
+        assert!(
+            uncovered.is_empty(),
+            "precompiles served at {fork:?} with no differential fuzzer: {:?}; add one and list \
+             it in COVERED, or list the address in EXCLUDED with the reason",
+            fmt(&uncovered)
+        );
+        served_anywhere.extend(served);
+        served_anywhere.extend(dispatch);
     }
 
-    let covered: BTreeSet<u16> = COVERED.iter().map(|(n, _)| *n).collect();
-    let excluded: BTreeSet<u16> = EXCLUDED.iter().map(|(n, _)| *n).collect();
-    let uncovered: Vec<String> = served
-        .iter()
-        .filter(|n| !covered.contains(n) && !excluded.contains(n))
-        .map(|n| format!("{n:#06x}"))
-        .collect();
-    assert!(
-        uncovered.is_empty(),
-        "precompiles served at {fork:?} with no differential fuzzer: {uncovered:?}; add one and \
-         list it in COVERED, or list the address in EXCLUDED with the reason"
-    );
     // Stale entries: a mapping for an address LEVM no longer serves is a fuzzer testing nothing.
-    let stale: Vec<String> = covered
+    let stale: BTreeSet<Address> = covered
         .union(&excluded)
-        .filter(|n| !served.contains(n))
-        .map(|n| format!("{n:#06x}"))
+        .filter(|a| !served_anywhere.contains(a))
+        .copied()
         .collect();
     assert!(
         stale.is_empty(),
-        "listed but not served at {fork:?}: {stale:?}"
+        "listed but served at no supported fork: {:?}",
+        fmt(&stale)
     );
 }

@@ -14,12 +14,15 @@
 //! with x = 0, off-curve points and infinity, combined as doubling, negation and random pairs,
 //! then corrupted: coordinates at or above p, non-zero padding, and inputs a byte short or long.
 //! MSMs take 1 to 8 pairs, and in optimized builds also 127 to 130 pairs, around the end of the
-//! discount table; scalars are 0, 1, r - 1, r, r + 1, 2^256 - 1, small or random. The map inputs
+//! discount table; scalars are 0, 1, r - 1, r, r + 1, 2^256 - 1, small or random. A deterministic
+//! sweep also prices a valid MSM of every size from 1 to 130 pairs in both groups (every entry of
+//! both discount tables and the cap), at exactly its cost and one gas short. The map inputs
 //! are 0, 1, p - 1, p, random and badly padded field elements.
 //!
 //! `difffuzz_bls_ops_quick` runs a fixed seed as part of the regular suite. In the dev profile
 //! (`debug_assertions` on), where the CI runs it, the arkworks arithmetic is slow, so it checks
-//! 25 inputs per precompile instead of 250 and no MSM of more than 8 pairs. The release quick run
+//! 25 random inputs per precompile instead of 250, none of them an MSM of more than 8 pairs (the
+//! deterministic sweep still covers every size). The release quick run
 //! and the ignored `difffuzz_bls_ops_long` cover the rest. The long test generates cases until
 //! a deadline, configured through `DIFFFUZZ_SECS` (default 60), `DIFFFUZZ_SEED` (default 1) and
 //! `DIFFFUZZ_THREADS` (default 1):
@@ -499,6 +502,58 @@ fn run(r: &mut Rng, pools: &Pools, per_op: usize, max_k: usize) -> (usize, usize
     (cases, oks, bad)
 }
 
+/// Valid G1MSM and G2MSM calls of every size from 1 to 130 pairs, so that every entry of both
+/// discount tables and the cap past 128 is priced at least once, each with exactly its cost (must
+/// succeed) and one gas short (must fail). The first pair of each call has a random scalar; the
+/// others are small (0, 1 or 2), to keep the reference cheap. Returns (cases, mismatches).
+fn msm_sweep(r: &mut Rng, pools: &Pools) -> (usize, usize) {
+    let providers: [(&str, &dyn Crypto); 1] = [("NativeCrypto", &NativeCrypto)];
+    let (mut cases, mut bad) = (0, 0);
+    for (name, address, pool, pair_len, mul_cost, table, model) in [
+        (
+            "G1MSM",
+            BLS12_G1MSM.address,
+            &pools.g1,
+            160,
+            12000,
+            &G1_DISCOUNT,
+            g1msm_model as Model,
+        ),
+        (
+            "G2MSM",
+            BLS12_G2MSM.address,
+            &pools.g2,
+            288,
+            22500,
+            &G2_DISCOUNT,
+            g2msm_model as Model,
+        ),
+    ] {
+        for k in 1..=130 {
+            let mut input = Vec::with_capacity(k * pair_len);
+            for i in 0..k {
+                input.extend(&pool.subgroup[i % pool.subgroup.len()]);
+                let mut scalar = [0u8; 32];
+                if i == 0 {
+                    scalar = msm_scalar(r);
+                } else {
+                    scalar[31] = (i % 3) as u8;
+                }
+                input.extend(scalar);
+            }
+            let cost = msm_cost(input.len(), pair_len, mul_cost, table);
+            let out = model(&input);
+            assert!(out.is_some(), "{name} sweep input of {k} pairs is valid");
+            for gas in [cost, cost - 1] {
+                let exp = expected(cost, out.clone(), gas);
+                check_case(name, address, &input, gas, &exp, &providers, &mut bad);
+                cases += 1;
+            }
+        }
+    }
+    (cases, bad)
+}
+
 /// Unoptimized builds run the arkworks arithmetic far slower, so they run fewer cases.
 const QUICK_PER_OP: usize = if cfg!(debug_assertions) { 25 } else { 250 };
 const QUICK_MAX_K: usize = if cfg!(debug_assertions) { 8 } else { 130 };
@@ -508,9 +563,13 @@ pub(crate) fn difffuzz_bls_ops_quick() {
     let mut r = Rng(0x2537_0B0C);
     let pools = Pools::new(&mut r);
     let (n, oks, bad) = run(&mut r, &pools, QUICK_PER_OP, QUICK_MAX_K);
-    eprintln!("difffuzz_bls_ops_quick: cases={n} successes={oks} mismatches={bad}");
+    let (n_sweep, bad_sweep) = msm_sweep(&mut r, &pools);
+    eprintln!(
+        "difffuzz_bls_ops_quick: cases={n} successes={oks} mismatches={bad}; \
+         msm sweep cases={n_sweep} mismatches={bad_sweep}"
+    );
     assert!(oks > n / 3, "too few successful calls: {oks}");
-    assert_eq!(bad, 0);
+    assert_eq!(bad + bad_sweep, 0);
 }
 
 #[test]
@@ -526,6 +585,9 @@ fn difffuzz_bls_ops_long() {
                 let mut r = Rng(seed ^ (t as u64).wrapping_mul(0xA24B_AED4_963E_E407));
                 let mut pools = Pools::new(&mut r);
                 let (mut n, mut oks, mut bad) = (0, 0, 0);
+                let (sweep_cases, sweep_bad) = msm_sweep(&mut r, &pools);
+                n += sweep_cases;
+                bad += sweep_bad;
                 let mut rounds = 0u64;
                 while std::time::Instant::now() < deadline {
                     let (a, b, c) = run(&mut r, &pools, 20, 130);

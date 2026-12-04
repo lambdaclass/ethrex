@@ -1,5 +1,6 @@
 Planted bug 02 (ecrecover-v-low-byte): ECRECOVER reads only the low byte of v, accepting v = 27 + 256.
 Caught-by: levm::difffuzz_precompiles::difffuzz_precompiles_quick
+Expect: ^ECRECOVER \(NativeCrypto, [a-z ]+\) MISMATCH .* levm=ok\(out=0{24}[0-9a-f]{40} gas=3000\) expected=ok\(out= gas=3000\)$
 
 diff --git a/crates/vm/levm/src/precompiles.rs b/crates/vm/levm/src/precompiles.rs
 index 84d895c..a68c948 100644

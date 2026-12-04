@@ -1,5 +1,6 @@
 Planted bug 01 (p256-rejects-high-s): P256VERIFY rejects s with the top bit set, a low-s rule EIP-7951 does not have.
 Caught-by: levm::difffuzz_precompiles::difffuzz_precompiles_quick
+Expect: ^P256VERIFY \(NativeCrypto, [a-z ]+\) MISMATCH .* levm=ok\(out= gas=6900\) expected=ok\(out=0{63}1 gas=6900\)$
 
 diff --git a/crates/common/crypto/p256_awslc.rs b/crates/common/crypto/p256_awslc.rs
 index 6cad658..bc78773 100644
