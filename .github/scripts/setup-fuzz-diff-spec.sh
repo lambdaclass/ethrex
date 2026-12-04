@@ -17,7 +17,9 @@ if [ ! -x "$dir/.venv/bin/python" ]; then
   rm -rf "$dir"
   git clone --quiet --depth 1 --branch "$TAG" https://github.com/ethereum/execution-specs "$dir"
   python3 -m pip install --quiet --user "uv==$UV_VERSION"
-  (cd "$dir" && "$HOME/.local/bin/uv" sync --frozen --quiet)
+  # 3.12, the interpreter the fuzzer was set up and run with: the spec's locked dependencies
+  # have wheels for it (lxml has none for the newest, and building it needs libxml2 headers).
+  (cd "$dir" && "$HOME/.local/bin/uv" sync --frozen --quiet --python 3.12)
 fi
 "$dir/.venv/bin/python" -c "import execution_testing.evm_tools"
 echo "FUZZ_DIFF_SPEC_PYTHON=$dir/.venv/bin/python" >> "${GITHUB_ENV:-/dev/null}"

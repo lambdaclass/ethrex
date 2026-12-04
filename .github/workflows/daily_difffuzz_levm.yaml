@@ -60,7 +60,7 @@ jobs:
         uses: actions/cache@v5.1.0
         with:
           path: ~/fuzz-diff-spec
-          key: fuzz-diff-spec-tests-zkevm-v21.0.7-uv-0.13.9-${{ runner.os }}
+          key: fuzz-diff-spec-tests-zkevm-v21.0.7-uv-0.13.9-py3.12-${{ runner.os }}
 
       - name: Install the execution spec
         working-directory: .
@@ -100,7 +100,7 @@ jobs:
         uses: actions/cache@v5.1.0
         with:
           path: ~/fuzz-diff-spec
-          key: fuzz-diff-spec-tests-zkevm-v21.0.7-uv-0.13.9-${{ runner.os }}
+          key: fuzz-diff-spec-tests-zkevm-v21.0.7-uv-0.13.9-py3.12-${{ runner.os }}
 
       - name: Install the execution spec
         run: .github/scripts/setup-fuzz-diff-spec.sh "$HOME/fuzz-diff-spec"
