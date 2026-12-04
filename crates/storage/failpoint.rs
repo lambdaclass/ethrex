@@ -66,7 +66,9 @@ impl CrashPoint {
 
     /// The point named `name`.
     pub fn from_name(name: &str) -> Option<CrashPoint> {
-        CrashPoint::ALL.into_iter().find(|point| point.name() == name)
+        CrashPoint::ALL
+            .into_iter()
+            .find(|point| point.name() == name)
     }
 }
 
@@ -87,7 +89,9 @@ static ARMED: Mutex<Armed> = Mutex::new(Armed {
 /// reaches `point`, and stall every thread that reaches `stall` until then. Arm it only in
 /// a process that is meant to die: there is no way back from the abort.
 pub fn arm(point: CrashPoint, nth: u32, stall: Option<CrashPoint>) {
-    let mut armed = ARMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut armed = ARMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     armed.crash = Some((point, nth.max(1)));
     armed.stall = stall;
     armed.hits = 0;
@@ -100,7 +104,9 @@ pub(crate) fn hit(point: CrashPoint) {
         return;
     }
     let stall = {
-        let mut armed = ARMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut armed = ARMED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((crash_at, nth)) = armed.crash
             && crash_at == point
         {

@@ -162,7 +162,10 @@ const REORG_SHORT: Shape = Shape {
 /// reorg overlay into disk.
 const REORG_LONG: Shape = Shape {
     setup: &[live(Branch::A, 1, 140, false), Step::StoreSideChain],
-    workload: &[Step::DeepReorg { to: 140 }, live(Branch::B, 141, 145, false)],
+    workload: &[
+        Step::DeepReorg { to: 140 },
+        live(Branch::B, 141, 145, false),
+    ],
     finalize: false,
 };
 
@@ -235,10 +238,34 @@ use CrashPoint::*;
 const CASES: &[Case] = &[
     // Short chain. Nothing commits to disk; the durable head is the lower of the
     // forkchoice head and the flushed blocks.
-    case("short/block-data-before-write", &SHORT, BlockDataBeforeWrite, 4, (Branch::A, 3)),
-    case("short/block-data-after-write", &SHORT, BlockDataAfterWrite, 4, (Branch::A, 3)),
-    case("short/forkchoice-before-write", &SHORT, ForkchoiceBeforeWrite, 4, (Branch::A, 3)),
-    case("short/forkchoice-after-write", &SHORT, ForkchoiceAfterWrite, 4, (Branch::A, 4)),
+    case(
+        "short/block-data-before-write",
+        &SHORT,
+        BlockDataBeforeWrite,
+        4,
+        (Branch::A, 3),
+    ),
+    case(
+        "short/block-data-after-write",
+        &SHORT,
+        BlockDataAfterWrite,
+        4,
+        (Branch::A, 3),
+    ),
+    case(
+        "short/forkchoice-before-write",
+        &SHORT,
+        ForkchoiceBeforeWrite,
+        4,
+        (Branch::A, 3),
+    ),
+    case(
+        "short/forkchoice-after-write",
+        &SHORT,
+        ForkchoiceAfterWrite,
+        4,
+        (Branch::A, 4),
+    ),
     // The forkchoice update is durable, block 4's header, body and number are not:
     // startup must rewind past the canonical pointer that resolves to nothing.
     Case {
@@ -263,12 +290,48 @@ const CASES: &[Case] = &[
     },
     // Long chain: the state on disk trails the head by 128 blocks.
     // The first layer of the workload commits when forkchoice moves to block 201.
-    case("long/trie-before-write", &LONG, TrieBeforeWrite, 1, (Branch::A, 201)),
-    case("long/trie-after-write", &LONG, TrieAfterWrite, 1, (Branch::A, 201)),
-    case("long/trie-after-write-3", &LONG, TrieAfterWrite, 3, (Branch::A, 203)),
-    case("long/block-data-after-write", &LONG, BlockDataAfterWrite, 3, (Branch::A, 202)),
-    case("long/forkchoice-before-write", &LONG, ForkchoiceBeforeWrite, 3, (Branch::A, 202)),
-    case("long/forkchoice-after-write", &LONG, ForkchoiceAfterWrite, 3, (Branch::A, 203)),
+    case(
+        "long/trie-before-write",
+        &LONG,
+        TrieBeforeWrite,
+        1,
+        (Branch::A, 201),
+    ),
+    case(
+        "long/trie-after-write",
+        &LONG,
+        TrieAfterWrite,
+        1,
+        (Branch::A, 201),
+    ),
+    case(
+        "long/trie-after-write-3",
+        &LONG,
+        TrieAfterWrite,
+        3,
+        (Branch::A, 203),
+    ),
+    case(
+        "long/block-data-after-write",
+        &LONG,
+        BlockDataAfterWrite,
+        3,
+        (Branch::A, 202),
+    ),
+    case(
+        "long/forkchoice-before-write",
+        &LONG,
+        ForkchoiceBeforeWrite,
+        3,
+        (Branch::A, 202),
+    ),
+    case(
+        "long/forkchoice-after-write",
+        &LONG,
+        ForkchoiceAfterWrite,
+        3,
+        (Branch::A, 203),
+    ),
     Case {
         stall: Some(BlockDataBeforeWrite),
         ..case(
@@ -303,15 +366,33 @@ const CASES: &[Case] = &[
         )
     },
     // Deep reorg in flight.
-    case("reorg/forkchoice-before-write", &REORG_SHORT, ForkchoiceBeforeWrite, 1, (Branch::A, 140)),
-    case("reorg/replay-block-data-after-write", &REORG_SHORT, BlockDataAfterWrite, 3, (Branch::A, 140)),
+    case(
+        "reorg/forkchoice-before-write",
+        &REORG_SHORT,
+        ForkchoiceBeforeWrite,
+        1,
+        (Branch::A, 140),
+    ),
+    case(
+        "reorg/replay-block-data-after-write",
+        &REORG_SHORT,
+        BlockDataAfterWrite,
+        3,
+        (Branch::A, 140),
+    ),
     Case {
         known_bug: Some(
             "the forkchoice update makes B canonical while the state on disk is still A's \
              block 12, above the pivot; startup walks B down to genesis without finding a \
              state on disk and fails with \"Unknown state found in DB\"",
         ),
-        ..case("reorg/forkchoice-after-write", &REORG_SHORT, ForkchoiceAfterWrite, 1, (Branch::B, 15))
+        ..case(
+            "reorg/forkchoice-after-write",
+            &REORG_SHORT,
+            ForkchoiceAfterWrite,
+            1,
+            (Branch::B, 15),
+        )
     },
     Case {
         known_bug: Some("same as reorg/forkchoice-after-write"),
@@ -323,13 +404,43 @@ const CASES: &[Case] = &[
             (Branch::B, 140),
         )
     },
-    case("reorg-long/trie-after-write", &REORG_LONG, TrieAfterWrite, 1, (Branch::B, 140)),
+    case(
+        "reorg-long/trie-after-write",
+        &REORG_LONG,
+        TrieAfterWrite,
+        1,
+        (Branch::B, 140),
+    ),
     // Full-sync batch: the canonical head stays at genesis while layers commit by depth,
     // so startup adopts the journaled block whose state is on disk.
-    case("full-sync/trie-after-write", &FULL_SYNC, TrieAfterWrite, 1, (Branch::A, 1)),
-    case("full-sync/trie-after-write-50", &FULL_SYNC, TrieAfterWrite, 50, (Branch::A, 50)),
-    case("full-sync/trie-before-write-50", &FULL_SYNC, TrieBeforeWrite, 50, (Branch::A, 49)),
-    case("full-sync/block-data-after-write-200", &FULL_SYNC, BlockDataAfterWrite, 200, (Branch::A, 71)),
+    case(
+        "full-sync/trie-after-write",
+        &FULL_SYNC,
+        TrieAfterWrite,
+        1,
+        (Branch::A, 1),
+    ),
+    case(
+        "full-sync/trie-after-write-50",
+        &FULL_SYNC,
+        TrieAfterWrite,
+        50,
+        (Branch::A, 50),
+    ),
+    case(
+        "full-sync/trie-before-write-50",
+        &FULL_SYNC,
+        TrieBeforeWrite,
+        50,
+        (Branch::A, 49),
+    ),
+    case(
+        "full-sync/block-data-after-write-200",
+        &FULL_SYNC,
+        BlockDataAfterWrite,
+        200,
+        (Branch::A, 71),
+    ),
     // The final forkchoice update races the worker's commit of the last due layer.
     Case {
         head_slack: 1,
@@ -341,7 +452,13 @@ const CASES: &[Case] = &[
             (Branch::A, 172),
         )
     },
-    case("full-sync/forkchoice-after-write", &FULL_SYNC, ForkchoiceAfterWrite, 1, (Branch::A, 300)),
+    case(
+        "full-sync/forkchoice-after-write",
+        &FULL_SYNC,
+        ForkchoiceAfterWrite,
+        1,
+        (Branch::A, 300),
+    ),
     // A crash between the adoption's forkchoice update and its marker write.
     Case {
         recovery_crash: Some((ForkchoiceAfterWrite, 1)),
@@ -385,8 +502,8 @@ impl Chains {
 }
 
 fn genesis() -> Genesis {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/genesis/execution-api.json");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/genesis/execution-api.json");
     serde_json::from_reader(File::open(path).unwrap()).unwrap()
 }
 
@@ -662,7 +779,14 @@ fn integrity_options() -> IntegrityOptions {
 fn integrity_report(store: &Store) -> Option<String> {
     let report = store.check_integrity(&integrity_options()).unwrap();
     // The head of the report: kinds repeat, and a broken root repeats per worker.
-    (!report.is_consistent()).then(|| report.to_string().lines().take(16).collect::<Vec<_>>().join("\n"))
+    (!report.is_consistent()).then(|| {
+        report
+            .to_string()
+            .lines()
+            .take(16)
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
 }
 
 /// Boots on `dir` and asserts (a) the integrity check right after the open and that
@@ -786,7 +910,11 @@ async fn run_rows(prefix: &str, known_bugs: bool) {
         let started = Instant::now();
         run_case(case).await;
         ran.insert(case.name, started.elapsed());
-        eprintln!("crash matrix: {} recovered in {:?}", case.name, started.elapsed());
+        eprintln!(
+            "crash matrix: {} recovered in {:?}",
+            case.name,
+            started.elapsed()
+        );
     }
     if only.is_none() {
         assert!(!ran.is_empty() || known_bugs, "no rows match {prefix}");
