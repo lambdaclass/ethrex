@@ -58,6 +58,7 @@ async fn resolve_postmerge_floor(store: &Store) -> Result<Option<BlockNumber>, S
 /// Returns `Ok(None)` when even `head` is still PoW (the chain has not merged).
 ///
 /// Runs in O(log head) evaluations of `is_pos`.
+#[allow(clippy::arithmetic_side_effects)]
 fn first_pos_block<F, E>(head: BlockNumber, mut is_pos: F) -> Result<Option<BlockNumber>, E>
 where
     F: FnMut(BlockNumber) -> Result<bool, E>,
@@ -128,6 +129,7 @@ async fn resolve_floor(
 /// pivot.
 ///
 /// Also used by snap sync to record the true frontier at the end of each cycle.
+#[allow(clippy::arithmetic_side_effects)]
 pub(crate) async fn reconcile_frontier(store: &Store) -> Result<BlockNumber, SyncError> {
     let head = store.get_latest_block_number()?;
     if head == 0 {
@@ -217,6 +219,7 @@ const TX_INDEX_SEARCH_LOG_INTERVAL: u64 = 1_000_000;
 /// little: a height loses its canonical block only to a forkchoice update that
 /// moves the head below it, which happens near the head, among the first blocks
 /// checked.
+#[allow(clippy::arithmetic_side_effects)]
 async fn find_tx_index_floor(store: &Store) -> Result<BlockNumber, SyncError> {
     let earliest = store.get_earliest_block_number().await?;
     let head = store.get_latest_block_number()?;
@@ -336,6 +339,7 @@ async fn reconcile_history_bounds_when(
 /// large request to receive a handful of blocks. This is sized to stay under that
 /// limit for recent mainnet blocks.
 const BACKFILL_BATCH_SIZE: u64 = 64;
+#[allow(clippy::as_conversions)]
 const _: () = assert!(
     BACKFILL_BATCH_SIZE <= MAX_BLOCK_BODIES_TO_REQUEST as u64,
     "batch must not exceed the eth GetBlockBodies limit"
@@ -486,6 +490,7 @@ pub async fn run_history_backfill(
 /// Performs one backfill step: resolve the floor, read the next batch of
 /// (already-canonical) headers just below the frontier, fetch and validate their
 /// bodies and receipts, persist them, and lower the frontier.
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 async fn backfill_step(
     peers: &mut PeerHandler,
     store: &Store,

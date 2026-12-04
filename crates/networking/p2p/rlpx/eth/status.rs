@@ -96,6 +96,7 @@ impl StatusDataPost68 {
         Ok(())
     }
 
+    #[allow(clippy::as_conversions)]
     pub fn decode(msg_data: &[u8], expected_version: u8) -> Result<Self, RLPDecodeError> {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;

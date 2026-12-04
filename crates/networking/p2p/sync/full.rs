@@ -158,6 +158,11 @@ pub fn first_resume_point_in_batch(
 /// # Returns
 ///
 /// Returns an error if the sync fails at any given step and aborts all active processes
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub async fn sync_cycle_full(
     peers: &mut PeerHandler,
     blockchain: Arc<Blockchain>,
@@ -667,6 +672,7 @@ pub async fn sync_cycle_full(
     Ok(())
 }
 
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
 async fn add_blocks_in_batch(
     blockchain: Arc<Blockchain>,
     cancel_token: CancellationToken,

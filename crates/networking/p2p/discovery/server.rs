@@ -424,6 +424,7 @@ impl DiscoveryServer {
 
     /// `source` names the protocol/path that produced the winning vote
     /// ("discv4", "discv5", or "timeout"), purely for the convergence log line.
+    #[allow(clippy::expect_used)]
     pub fn apply_predicted_ip(&mut self, winning_ip: IpAddr, source: &str) {
         // `winning_ip` is already routability-filtered upstream: `record_ip_vote`
         // drops only unroutable addresses (loopback/link-local/unspecified) via
@@ -486,6 +487,7 @@ impl DiscoveryServer {
     /// not an error worth logging every tick. A `None` in the channel is the seed for
     /// a chain that could not supply a fork id at startup; there is nothing to
     /// republish until the publisher replaces it.
+    #[allow(clippy::expect_used)]
     fn refresh_fork_id(&mut self) {
         if !self.fork_id.has_changed().unwrap_or(false) {
             return;
@@ -520,9 +522,8 @@ pub fn is_discv4_packet(data: &[u8]) -> bool {
     if data.len() < DISCV4_MIN_PACKET_SIZE {
         return false;
     }
-    let packet_hash = &data[0..32];
-    let computed_hash = keccak(&data[32..]);
-    packet_hash == computed_hash.as_bytes()
+    data.split_at_checked(32)
+        .is_some_and(|(packet_hash, rest)| packet_hash == keccak(rest).as_bytes())
 }
 
 #[cfg(any(test, feature = "test-utils"))]

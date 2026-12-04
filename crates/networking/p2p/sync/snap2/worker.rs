@@ -155,6 +155,7 @@ pub async fn request_account_range(
 /// `start` is the first slot hash wanted. It is only meaningful for a single
 /// account, since the request carries one starting hash for the whole batch, so
 /// a resuming contract is requested on its own.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub async fn request_storage_ranges(
     peer_id: H256,
     mut connection: PeerConnection,

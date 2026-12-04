@@ -126,6 +126,32 @@ The layout is what [OSS-Fuzz] expects from a Rust project (a cargo-fuzz crate, s
 corpora and dictionaries). `fuzz/oss-fuzz/` holds a draft of the `projects/ethrex`
 entry (`project.yaml`, `Dockerfile`, `build.sh`); nothing has been submitted.
 
+### Panic lints
+
+`ethrex-rlp`, `ethrex-trie` and `ethrex-p2p` take LEVM's panic-relevant clippy lints
+(`indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used`, `panic`,
+`as_conversions`; see their `Cargo.toml`), since they decode what peers send. Tests and
+benchmarks are exempt. Code that predates the lints carries an `#[allow(clippy::...)]`
+on its function; the peer-facing decoders (RLP items, discv4 and discv5 packets, the RLPx
+frame codec, the handshake reader, snappy) were fixed instead. The remaining allowed
+sites, as clippy counts them, are the backlog:
+
+| Lint | `ethrex-rlp` | `ethrex-trie` | `ethrex-p2p` |
+| --- | ---: | ---: | ---: |
+| `arithmetic_side_effects` | 31 | 128 | 319 |
+| `as_conversions` | 20 | 50 | 122 |
+| `indexing_slicing` | 8 | 186 | 86 |
+| `expect_used` | 0 | 5 | 76 |
+| `unwrap_used` | 1 | 8 | 0 |
+| `panic` | 0 | 0 | 1 |
+| total | 60 | 377 | 604 |
+
+These are 1,041 sites under 283 `#[allow]` attributes, counted with all of
+`ethrex-p2p`'s features on, out of 1,219 when the lints were added (the 178 fixed are the
+decoders above). To count them again, delete those attributes in a scratch copy and run
+`cargo clippy -p ethrex-rlp -p ethrex-trie -p ethrex-p2p` there; a change that fixes
+sites should lower the numbers here.
+
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
 [rustup]: https://rustup.rs
 [OSS-Fuzz]: https://google.github.io/oss-fuzz/

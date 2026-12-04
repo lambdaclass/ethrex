@@ -62,6 +62,18 @@
 //! - **eth/68**: Block and transaction exchange
 //! - **snap/1**: State snapshot synchronization
 //!
+// Tests may panic: the crate's panic lints (see Cargo.toml) apply to the code they test.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used,
+    )
+)]
 pub mod backend;
 pub mod discovery;
 pub mod discv4;

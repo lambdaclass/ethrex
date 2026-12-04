@@ -59,6 +59,7 @@ pub struct FlatApplyStats {
 /// eventually covers it is served at a later root and already carries this
 /// change, so patching it now would be undone, and patching it after the
 /// response lands would apply it twice.
+#[allow(clippy::arithmetic_side_effects)]
 pub fn apply_bal_flat(
     flat: &FlatState,
     cursor: &DownloadCursor,

@@ -80,6 +80,7 @@ impl CodeHashCollector {
     }
 
     /// Flushes the given buffer to a file
+    #[allow(clippy::arithmetic_side_effects)]
     fn flush_buffer(&mut self, buffer: HashSet<H256>) {
         let file_name = get_code_hashes_snapshot_file(&self.snapshots_dir, self.file_index);
         let encoded = buffer.into_iter().collect::<Vec<_>>().encode_to_vec();

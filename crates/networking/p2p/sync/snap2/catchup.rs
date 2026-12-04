@@ -91,7 +91,11 @@ type ServedBals = Option<(Vec<Option<BlockAccessList>>, H256)>;
 /// [`catch_up`] with the request step injected, so tests can script what the
 /// peers answer while the real peer table scores and ranks them. The step takes
 /// the pending block hashes and the peers not to ask.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::too_many_arguments
+)]
 async fn catch_up_via<F>(
     store: &Store,
     peer_table: &PeerTable,
@@ -271,6 +275,7 @@ where
 /// the escape hatch the same section gives instead, and discards. A reorg
 /// deeper than the pivot's distance from the head has not occurred on mainnet
 /// and is bounded by finality.
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub fn gap_headers(
     store: &Store,
     from: &BlockHeader,
