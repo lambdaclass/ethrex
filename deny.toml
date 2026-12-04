@@ -1,0 +1,80 @@
+# cargo-deny configuration for the root workspace (the ethrex node, L2 and
+# prover binaries) and for crates/l2/tee/quote-gen, which builds the same
+# crates into the TDX image. The zkVM guest lockfiles use
+# crates/guest-program/deny.toml instead, because their bumps move the
+# verification keys.
+#
+# CI runs it from .github/workflows/pr-daily_cargo_deny.yaml; run it locally
+# with `make deny`. docs/developers/ci/cargo_deny.md explains how to fix or
+# ignore an advisory, and why dependency licenses are not checked here.
+
+[graph]
+# Release binaries are built with optional features (l2, sp1, risc0, ...), so
+# check the union of every feature rather than only the defaults.
+all-features = true
+
+[advisories]
+# Vulnerabilities are always errors. Unmaintained and unsound advisories are
+# reported for every crate in the graph; CI and `make deny` downgrade them to
+# warnings with `-W unmaintained -W unsound` (cargo-deny has no config-file
+# switch for that).
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+# Every entry needs a reason. Remove an entry as soon as the fix lands: an
+# ignore that no longer matches anything is reported as a warning.
+ignore = [
+  # rsa 0.9 via rzup <- risc0-build: build-time toolchain installer, never
+  # decrypts or signs with RSA. No fixed rsa release exists.
+  { id = "RUSTSEC-2023-0071", reason = "rsa via risc0-build/rzup, no RSA private-key operations; no fixed release upstream" },
+  # tracing-subscriber 0.2 via ark-relations <- ark-groth16 <- risc0-groth16.
+  { id = "RUSTSEC-2025-0055", reason = "tracing-subscriber 0.2 via risc0's ark-relations, never installed as a subscriber; fix is 0.3 and needs an arkworks upgrade upstream" },
+  # rustls 0.22 / rustls-webpki 0.102 / h2 0.3 via libsql 0.9 (hyper-rustls
+  # 0.25, tonic 0.11). ethrex only opens local SQLite files
+  # (Builder::new_local), so the remote TLS/gRPC client is never used.
+  { id = "RUSTSEC-2026-0049", reason = "rustls-webpki 0.102 via libsql remote client; ethrex uses libsql local files only; fix needs libsql on rustls 0.23" },
+  { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.102 via libsql remote client; ethrex uses libsql local files only; fix needs libsql on rustls 0.23" },
+  { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.102 via libsql remote client; ethrex uses libsql local files only; fix needs libsql on rustls 0.23" },
+  { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.102 via libsql remote client; ethrex uses libsql local files only; fix needs libsql on rustls 0.23" },
+  { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.102 via libsql remote client; ethrex uses libsql local files only; fix needs libsql on rustls 0.23" },
+  { id = "RUSTSEC-2026-0346", reason = "rustls 0.22 via libsql remote client; ethrex uses libsql local files only; fix needs libsql on rustls 0.23" },
+  { id = "RUSTSEC-2026-0349", reason = "rustls 0.22 via libsql remote client; ethrex uses libsql local files only; fix needs libsql on rustls 0.23" },
+  { id = "RUSTSEC-2026-0258", reason = "h2 0.3 via libsql's tonic 0.11 gRPC client, unused for local files; the h2 0.4 copy is already on the fixed release" },
+  # quick-xml 0.39 via inferno <- pprof_util <- jemalloc_pprof.
+  { id = "RUSTSEC-2026-0194", reason = "quick-xml via inferno flamegraph rendering of our own heap profiles, no untrusted XML; fix is 0.41 and needs an inferno release" },
+  { id = "RUSTSEC-2026-0195", reason = "quick-xml via inferno flamegraph rendering of our own heap profiles, no untrusted XML; fix is 0.41 and needs an inferno release" },
+  # ruzstd 0.7/0.8 via object <- addr2line/backtrace.
+  { id = "RUSTSEC-2026-0344", reason = "ruzstd via object/backtrace, only decompresses debug sections of our own binary; fix is 0.9 and needs an object release" },
+  # zip 2.4 via risc0-circuit-recursion <- risc0-zkvm.
+  { id = "RUSTSEC-2026-0367", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never extracts to disk; fix is zip 9 and needs a risc0 release" },
+  { id = "RUSTSEC-2026-0368", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never extracts to disk; fix is zip 9 and needs a risc0 release" },
+  { id = "RUSTSEC-2026-0369", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never extracts to disk; fix is zip 9 and needs a risc0 release" },
+  { id = "RUSTSEC-2026-0429", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never extracts to disk; fix is zip 9 and needs a risc0 release" },
+  { id = "RUSTSEC-2026-0545", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled, unencrypted archives; fix is zip 9 and needs a risc0 release" },
+  { id = "RUSTSEC-2026-0548", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never streams untrusted input; fix is zip 9 and needs a risc0 release" },
+  # crypto-bigint 0.5 via elliptic-curve 0.13 <- k256 / alloy-signer.
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via k256/elliptic-curve 0.13; fix is 0.7, which needs the RustCrypto 0.14 stack upstream (k256, alloy)" },
+  # curve25519-dalek 4.1 via sp1-curves. The AVX-512 backend is compiled only
+  # on a nightly compiler (cfg(nightly) in its build script); ethrex builds on
+  # the stable toolchain in rust-toolchain.toml.
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend is nightly-only and ethrex builds on stable; fix is 5.x and needs an SP1 release" },
+]
+
+[bans]
+# A node this size carries many duplicate versions. Report them, do not fail.
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Every git dependency must be listed here explicitly.
+allow-git = [
+  "https://github.com/0xPolygonHermez/zisk.git",
+  "https://github.com/Plonky3/Plonky3.git",
+  "https://github.com/axiom-crypto/openvm-kzg.git",
+  "https://github.com/lambdaclass/lambdaworks.git",
+  "https://github.com/openvm-org/openvm.git",
+  "https://github.com/yetanotherco/aligned_layer",
+]

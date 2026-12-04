@@ -1,0 +1,76 @@
+# cargo-deny configuration for the zkVM guest lockfiles:
+#   crates/guest-program/bin/{sp1,zisk,openvm}
+#   crates/guest-program/stateless-validator/bin/{sp1,zisk,openvm}
+#   crates/guest-program-v2/bin/zisk
+# (risc0 is skipped, as in `make check-cargo-lock`: its lockfile does not
+# resolve today.)
+#
+# These locks decide the bytes of the guest ELFs, and so the verification
+# keys. A `cargo update` here is a VK change and has to ship as one, so
+# advisories against these locks are ignored below with a reason until that
+# bump is made deliberately. The root deny.toml covers the host side.
+#
+# Run locally with `make deny`.
+
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+# Every entry needs a reason. Not every advisory fires in every guest lock, so
+# some entries show up as unused for some of them; that is a warning only.
+ignore = [
+  # rkyv deserializes the L2 guest input (ethrex-guest-program l2/program.rs).
+  # That input comes from the prover, so a crafted archive is in scope: this
+  # is the one to fix first. Needs rkyv >= 0.8.17 in the L2 guest locks, which
+  # changes the L2 ELFs and VKs.
+  { id = "RUSTSEC-2026-0233", reason = "rkyv 0.8.14 in L2 guest locks; fix needs a guest lock bump that changes the VKs, to ship with the next VK rotation" },
+  { id = "RUSTSEC-2026-0234", reason = "rkyv 0.8.14 in L2 guest locks; fix needs a guest lock bump that changes the VKs, to ship with the next VK rotation" },
+  { id = "RUSTSEC-2026-0235", reason = "rkyv 0.8.14 in L2 guest locks; fix needs a guest lock bump that changes the VKs, to ship with the next VK rotation" },
+  { id = "RUSTSEC-2026-0007", reason = "bytes 1.11.0 in L2 guest locks (BytesMut::reserve overflow on a split buffer); fix needs a guest lock bump that changes the VKs, to ship with the rkyv fix" },
+  { id = "RUSTSEC-2026-0204", reason = "crossbeam-epoch 0.9.18 in guest locks: only the fmt::Pointer impl is affected and guests never format epoch pointers; fix changes the VKs" },
+  # Timing side channels do not apply inside a zkVM: execution is proven, not
+  # observed, and the guest holds no secret keys (it only recovers senders).
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint timing variability; guests hold no secrets and zkVM execution has no timing side channel; fix needs RustCrypto 0.14 upstream" },
+  # tokio 1.54.0 via ziskos in the guest-program-v2 ZisK guest.
+  { id = "RUSTSEC-2026-0384", reason = "tokio 1.54.0 via ziskos in the v2 ZisK guest, which runs single-threaded and never uses tokio::time::Interval; fix is a guest lock bump that changes the ELF" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Every git dependency must be listed here explicitly. Most are the zkVM
+# vendors' patched crypto crates that the guests use for precompiles.
+allow-git = [
+  # ZisK
+  "https://github.com/0xPolygonHermez/zisk",
+  "https://github.com/0xPolygonHermez/zisk.git",
+  # OpenVM
+  "https://github.com/openvm-org/openvm.git",
+  "https://github.com/Plonky3/Plonky3.git",
+  "https://github.com/axiom-crypto/halo2curves.git",
+  "https://github.com/axiom-crypto/openvm-eth",
+  "https://github.com/axiom-crypto/openvm-kzg.git",
+  "https://github.com/zkcrypto/bls12_381",
+  # SP1
+  "https://github.com/succinctlabs/sp1",
+  "https://github.com/succinctlabs/kzg-rs",
+  "https://github.com/sp1-patches/RustCrypto-bigint",
+  "https://github.com/sp1-patches/RustCrypto-hashes",
+  "https://github.com/sp1-patches/bls12_381",
+  "https://github.com/sp1-patches/bn",
+  "https://github.com/sp1-patches/elliptic-curves",
+  "https://github.com/sp1-patches/rust-secp256k1",
+  "https://github.com/sp1-patches/signatures",
+  "https://github.com/sp1-patches/tiny-keccak",
+  # ere (stateless validator platform layer) and the zkVM standards
+  "https://github.com/eth-act/ere",
+  "https://github.com/eth-act/zkvm-standards",
+]
