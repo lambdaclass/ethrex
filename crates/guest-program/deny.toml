@@ -34,7 +34,19 @@ ignore = [
   { id = "RUSTSEC-2026-0233", reason = "rkyv 0.8.14 decodes prover-controlled L2 guest input; published case needs strings, absent from ProgramInput, but a guest abort is plausible; fix rotates VKs, tracked in https://github.com/lambdaclass/ethrex/issues/7729" },
   { id = "RUSTSEC-2026-0234", reason = "rkyv 0.8.14 decodes prover-controlled L2 guest input; published case needs hash tables, absent from ProgramInput, but a guest abort is plausible; fix rotates VKs, tracked in https://github.com/lambdaclass/ethrex/issues/7729" },
   { id = "RUSTSEC-2026-0235", reason = "rkyv 0.8.14 decodes prover-controlled L2 guest input; published case needs Rc/Arc to unsized data, ProgramInput only has sized Arc<Node>, but a guest abort is plausible; fix rotates VKs, tracked in https://github.com/lambdaclass/ethrex/issues/7729" },
-  { id = "RUSTSEC-2026-0007", reason = "bytes 1.11.0 in L2 guest locks (BytesMut::reserve overflow on a split buffer); fix rotates VKs, ships with the rkyv fix in https://github.com/lambdaclass/ethrex/issues/7729" },
+  # bytes 1.11.0: the overflow is in BytesMut::reserve's reclaim path, as
+  # `new_cap + offset`, where offset > 0 only for a buffer that was split or
+  # advanced. The guests do call reserve, through InitcodeBuffer::set and
+  # Code::from_initcode_buffer (crates/common/types/account.rs) via
+  # extend_from_slice. But that buffer is never split or advanced, so offset
+  # is 0. The reserved size is the CREATE initcode length plus 33 bytes of
+  # padding, capped by the EIP-3860/EIP-7954 initcode limit (before Shanghai,
+  # by memory-expansion gas), so it is nowhere near usize::MAX either. The
+  # other BytesMut users in the guest graph are ethrex-rlp's
+  # BytesMut::from(slice), which does not reserve, and the `rlp` crate's
+  # RlpStream, which only appends to a buffer it never splits or advances. So
+  # the guests do not reach the affected path.
+  { id = "RUSTSEC-2026-0007", reason = "bytes 1.11.0 in L2 guest locks: guests reserve only on never-split initcode buffers, sized by the initcode limit, so the split-buffer overflow path is unreachable; fix rotates VKs, ships with https://github.com/lambdaclass/ethrex/issues/7729" },
   { id = "RUSTSEC-2026-0204", reason = "crossbeam-epoch 0.9.18 in guest locks: only the fmt::Pointer impl is affected and guests never format epoch pointers; fix rotates VKs, ships with https://github.com/lambdaclass/ethrex/issues/7729" },
   # Timing side channels do not apply inside a zkVM: execution is proven, not
   # observed, and the guest holds no secret keys (it only recovers senders).
