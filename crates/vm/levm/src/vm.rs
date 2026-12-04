@@ -270,16 +270,20 @@ impl Substate {
 
     /// Build an access list from all accessed addresses and storage slots and the initial
     /// access-list addresses.
-    ///
-    /// An address in `excluded` appears only with a storage slot it accessed: these are the
-    /// addresses that are warm from the start of the transaction anyway. Precompiles never
-    /// appear without a slot, since they are not stored in `accessed_addresses`.
-    pub fn make_access_list(&self, excluded: &[Address]) -> Vec<AccessListEntry> {
+    pub fn make_access_list(&self) -> Vec<AccessListEntry> {
+        self.make_access_list_excluding(&[])
+    }
+
+    /// [`Substate::make_access_list`], where an address in `excluded` appears only with a
+    /// storage slot it accessed, whether it was accessed during execution or supplied in the
+    /// transaction's access list.
+    pub fn make_access_list_excluding(&self, excluded: &[Address]) -> Vec<AccessListEntry> {
         let mut entries = BTreeMap::<Address, BTreeSet<H256>>::new();
-        for &address in &self.initial_access_list_addresses {
-            entries.entry(address).or_default();
-        }
-        for &address in &self.accessed_addresses {
+        for &address in self
+            .initial_access_list_addresses
+            .iter()
+            .chain(&self.accessed_addresses)
+        {
             if !excluded.contains(&address) {
                 entries.entry(address).or_default();
             }
@@ -381,6 +385,12 @@ impl Substate {
     #[inline]
     pub fn is_address_accessed(&self, address: &Address) -> bool {
         self.is_warm_precompile(address) || self.accessed_addresses.contains(address)
+    }
+
+    /// Mark an address as not accessed and return whether it was accessed. Not journaled, so
+    /// it is meant for the initial accesses, before execution starts.
+    pub fn remove_accessed_address(&mut self, address: &Address) -> bool {
+        self.accessed_addresses.remove(address)
     }
 
     /// Mark an address as a new account and return whether is was already marked.
