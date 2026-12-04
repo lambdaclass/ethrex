@@ -17,6 +17,7 @@ use ethrex_common::H256;
 #[cfg(feature = "rayon")]
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::constants::EMPTY_TRIE_HASH;
+use ethrex_common::evm::calculate_create_address;
 #[cfg(feature = "rayon")]
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
 #[cfg(feature = "rayon")]
@@ -10436,12 +10437,26 @@ impl LEVM {
         adjust_disabled_base_fee(&mut env);
 
         let converted_tx = generic_tx_to_transaction(&tx)?;
+
+        // The sender, the recipient (or the created contract) and, from Shanghai (EIP-3651),
+        // the coinbase are warm from the start, so the list holds them only with a storage key.
+        let callee = match converted_tx.to() {
+            TxKind::Call(to) => to,
+            TxKind::Create => {
+                calculate_create_address(env.origin, db.get_account(env.origin)?.info.nonce)
+            }
+        };
+        let mut excluded = vec![env.origin, callee];
+        if env.config.fork >= Fork::Shanghai {
+            excluded.push(env.coinbase);
+        }
+
         let mut vm = vm_from_generic(&converted_tx, env.clone(), db, vm_type, crypto, None)?;
 
         vm.stateless_execute()?;
 
         // Execute the tx again, now with the created access list.
-        tx.access_list = vm.substate.make_access_list();
+        tx.access_list = vm.substate.make_access_list(&excluded);
         let converted_tx = generic_tx_to_transaction(&tx)?;
         let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, None)?;
 
