@@ -123,14 +123,14 @@ jobs:
   # The self-test checks that every harness with planted patches is called here.
   planted-levm-difffuzz:
     name: Planted bugs (levm-difffuzz)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     uses: ./.github/workflows/daily_difffuzz_levm.yaml
     with:
       planted_only: true
 
   planted-fuzz-decoders:
     name: Planted bugs (fuzz-decoders)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     uses: ./.github/workflows/pr-daily_fuzz.yaml
     with:
       planted_only: true
