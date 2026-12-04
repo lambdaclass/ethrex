@@ -28,7 +28,7 @@ use std::{
 };
 
 const DEFAULT_FORKS: [&str; 6] = [
-    "Merge",
+    "Paris",
     "Shanghai",
     "Cancun",
     "Prague",
@@ -243,7 +243,7 @@ pub struct Test {
     pub test_cases: Vec<TestCase>, // A vector of specific cases to be tested under these conditions (transactions).
 }
 
-fn get_chain_config_from_fork(fork: &Fork) -> ChainConfig {
+pub fn get_chain_config_from_fork(fork: &Fork) -> ChainConfig {
     let mut basic_chain_config = ChainConfig {
         chain_id: 1,
         homestead_block: Some(0),
@@ -289,6 +289,15 @@ fn get_chain_config_from_fork(fork: &Fork) -> ChainConfig {
     }
     if *fork >= Fork::Osaka {
         basic_chain_config.osaka_time = Some(0);
+    }
+    // The test forks after Osaka include the BPO forks before them, as in
+    // EEST's fork definitions and geth's state-test configs: Amsterdam runs
+    // with BPO2's blob schedule, which it inherits under EIP-7892.
+    if *fork >= Fork::BPO1 {
+        basic_chain_config.bpo1_time = Some(0);
+    }
+    if *fork >= Fork::BPO2 {
+        basic_chain_config.bpo2_time = Some(0);
     }
     if *fork >= Fork::Amsterdam {
         basic_chain_config.amsterdam_time = Some(0);
@@ -582,6 +591,19 @@ pub struct RawTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each test fork runs with the blob schedule EEST and geth give it:
+    /// Prague's for Prague and Osaka, BPO2's for Amsterdam (EIP-7892: a named
+    /// fork inherits the latest BPO entry). Prague's schedule under Amsterdam
+    /// made BLOBBASEFEE 2 instead of 1 at an excess blob gas of 5,000,000.
+    #[test]
+    fn test_forks_use_their_blob_schedule() {
+        let schedule = BlobSchedule::default();
+        let at = |fork| get_chain_config_from_fork(&fork).get_fork_blob_schedule(1000);
+        assert_eq!(at(Fork::Prague), Some(schedule.prague));
+        assert_eq!(at(Fork::Osaka), Some(schedule.osaka));
+        assert_eq!(at(Fork::Amsterdam), Some(schedule.bpo2));
+    }
 
     /// Minimal fixture body — Tests::deserialize parses every test object as a
     /// (test_name -> raw fields) map, so the inner fields just need to be
