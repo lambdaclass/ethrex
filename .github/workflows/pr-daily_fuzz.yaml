@@ -1,0 +1,243 @@
+name: Fuzz
+
+# cargo-fuzz (libFuzzer + ASan) targets for the decoders that parse peer bytes:
+# RLP, RLPx frames, the RLPx handshake, the eth/snap/p2p message dispatch and the
+# GetBlockHeaders handler.
+# See docs/developers/l1/testing/rust.md (Fuzzing).
+#
+# - Pull requests that touch those decoders: build every target, check the planted
+#   bugs still apply, run the coverage tests, then fuzz each target for 60 s.
+# - Nightly: fuzz each target for 10 min from the corpus the previous nightly run
+#   left, upload any crash, and require every planted bug to be found.
+on:
+  pull_request:
+    branches: ["**"]
+    paths:
+      - "crates/common/rlp/**"
+      - "crates/common/types/**"
+      - "crates/networking/p2p/rlpx/**"
+      - "fuzz/**"
+      - ".github/workflows/pr-daily_fuzz.yaml"
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds to fuzz each target"
+        default: "600"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must match the version the docs tell contributors to install.
+  CARGO_FUZZ_VERSION: "0.13.2"
+  # Count out-of-memory and hangs as crashes, not as slow runs.
+  LIBFUZZER_FLAGS: "-rss_limit_mb=2048 -timeout=10 -dict=rlp.dict -print_final_stats=1"
+
+jobs:
+  pr:
+    name: Build and smoke-fuzz
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      # A PR that moves the code a planted bug mutates must regenerate the patch,
+      # or the nightly sensitivity check rots silently.
+      - name: Planted-bug patches apply
+        working-directory: .
+        run: |
+          for p in fuzz/planted/*.patch; do
+            git apply --check "$p" || { echo "::error file=$p::no longer applies; regenerate it against this tree"; exit 1; }
+          done
+
+      - name: Read the pinned nightly
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install the pinned nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: rustfmt, clippy
+
+      - name: Cache
+        uses: swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Fails when a message type, eth/snap version or RLP type is not reached by the
+      # checked-in seeds; see fuzz/tests/coverage.rs.
+      - name: Coverage tests
+        run: cargo test
+
+      - name: Build fuzz targets
+        run: cargo fuzz build
+
+      - name: Fuzz each target for 60 s
+        run: |
+          for target in $(cargo fuzz list); do
+            seeds="seeds/$target"
+            [ "$target" = rlp_roundtrip ] && seeds=seeds/rlp_decode
+            mkdir -p "corpus/$target"
+            echo "::group::$target"
+            cargo fuzz run "$target" "corpus/$target" "$seeds" -- \
+              -max_total_time=60 $LIBFUZZER_FLAGS
+            echo "::endgroup::"
+          done
+
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v6.0.0
+        with:
+          name: fuzz-crashes-pr
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+
+  nightly:
+    name: Fuzz ${{ matrix.target }}
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [rlp_decode, rlp_roundtrip, rlpx_frame, rlpx_handshake, p2p_message, block_headers]
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Read the pinned nightly
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install the pinned nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Cache
+        uses: swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: fuzz
+
+      # The corpus grows run over run: restore the newest one, save this run's.
+      - name: Corpus
+        uses: actions/cache@v5.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+
+      - name: Fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          SECONDS_PER_TARGET: ${{ inputs.seconds || '600' }}
+        run: |
+          seeds="seeds/$TARGET"
+          [ "$TARGET" = rlp_roundtrip ] && seeds=seeds/rlp_decode
+          mkdir -p "corpus/$TARGET"
+          cargo fuzz run "$TARGET" "corpus/$TARGET" "$seeds" -- \
+            -max_total_time="$SECONDS_PER_TARGET" $LIBFUZZER_FLAGS
+
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v6.0.0
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+
+  planted:
+    name: Planted bug ${{ matrix.patch }}
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        patch:
+          - rlp_decode--short-string-bound
+          - p2p_message--storage-range-bound
+          - block_headers--skip-overflow
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Apply the planted bug
+        working-directory: .
+        run: git apply "fuzz/planted/${{ matrix.patch }}.patch"
+
+      - name: Read the pinned nightly
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install the pinned nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Cache
+        uses: swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+
+      # The patch name is `<target>--<bug>`. The run must crash, and on the planted
+      # bug: every `Expect:` line of the patch (a source path in the panic's backtrace,
+      # a piece of its message) must appear in the log. A target that no longer finds
+      # the bug it was built to find, or that crashes on something else first, is
+      # testing less than it claims.
+      - name: The fuzzer must find it within 5 minutes
+        env:
+          PATCH: ${{ matrix.patch }}
+          RUST_BACKTRACE: "1"
+        run: |
+          target="${PATCH%%--*}"
+          seeds="seeds/$target"
+          mkdir -p "corpus/$target"
+          if cargo fuzz run "$target" "corpus/$target" "$seeds" -- \
+              -max_total_time=300 $LIBFUZZER_FLAGS 2>&1 | tee fuzz.log; then
+            echo "::error::$target did not find the planted bug $PATCH in 300 s"
+            exit 1
+          fi
+          ls artifacts/"$target"/crash-* > /dev/null || {
+            echo "::error::$target failed without writing a crash artifact"; exit 1; }
+          sed -n 's/^Expect: //p' "planted/$PATCH.patch" > expected.txt
+          [ -s expected.txt ] || { echo "::error::planted/$PATCH.patch has no Expect: lines"; exit 1; }
+          while IFS= read -r expected; do
+            grep -qF -- "$expected" fuzz.log || {
+              echo "::error::$target crashed, but not on the planted bug: no \"$expected\" in the log"; exit 1; }
+          done < expected.txt
+          echo "found: $(ls artifacts/"$target")"
