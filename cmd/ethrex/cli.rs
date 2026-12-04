@@ -826,6 +826,68 @@ pub enum Subcommand {
         )]
         genesis_path: PathBuf,
     },
+    #[command(
+        name = "check-db",
+        about = "Check the database for consistency (run it on a stopped node)",
+        long_about = "Check the database for consistency: walk the state tries from the state \
+                      root, rebuild the roots from the flat tables and check the canonical chain. \
+                      The database is opened read-only and never written to. Run it on a stopped \
+                      node or on a checkpoint copy of its datadir: on a running node it sees the \
+                      database as of the moment it opened it, without the state the node holds \
+                      in memory, and may report problems that are not there. Exits non-zero \
+                      when a problem is found."
+    )]
+    CheckDb {
+        #[arg(
+            long = "accounts-only",
+            action = ArgAction::SetTrue,
+            help = "Check the account trie only: skip storage tries and flat storage entries"
+        )]
+        accounts_only: bool,
+        #[arg(long = "skip-trie", action = ArgAction::SetTrue, help = "Skip the trie walk")]
+        skip_trie: bool,
+        #[arg(
+            long = "skip-flat",
+            action = ArgAction::SetTrue,
+            help = "Skip the flat key-value checks (leaf matching and root rebuild)"
+        )]
+        skip_flat: bool,
+        #[arg(
+            long = "skip-chain",
+            action = ArgAction::SetTrue,
+            help = "Skip the canonical chain scan (head pointers and head state are still checked)"
+        )]
+        skip_chain: bool,
+        #[arg(
+            long = "chain-from",
+            value_name = "NUMBER",
+            help = "First block of the canonical chain scan (default: earliest stored block)"
+        )]
+        chain_from: Option<u64>,
+        #[arg(
+            long = "account-start",
+            value_name = "HASH",
+            requires = "account_end",
+            help = "Walk only accounts whose hashed address is in [account-start, account-end]; \
+                    disables the flat root rebuild"
+        )]
+        account_start: Option<ethrex_common::H256>,
+        #[arg(long = "account-end", value_name = "HASH", requires = "account_start")]
+        account_end: Option<ethrex_common::H256>,
+        #[arg(
+            long = "max-problems",
+            value_name = "N",
+            default_value_t = 50,
+            help = "Problems to print (all are counted)"
+        )]
+        max_problems: usize,
+        #[arg(
+            long = "workers",
+            value_name = "N",
+            help = "Worker threads (default: available cores, at most 16)"
+        )]
+        workers: Option<usize>,
+    },
     #[command(name = "repl", about = "Interactive REPL for Ethereum JSON-RPC")]
     Repl {
         /// JSON-RPC endpoint URL
@@ -967,6 +1029,31 @@ impl Subcommand {
             Subcommand::Export { path, first, last } => {
                 export_blocks(&path, &effective_datadir, first, last).await
             }
+            Subcommand::CheckDb {
+                accounts_only,
+                skip_trie,
+                skip_flat,
+                skip_chain,
+                chain_from,
+                account_start,
+                account_end,
+                max_problems,
+                workers,
+            } => {
+                let defaults = ethrex_storage::integrity::IntegrityOptions::default();
+                let check_opts = ethrex_storage::integrity::IntegrityOptions {
+                    trie: !skip_trie,
+                    flat: !skip_flat,
+                    chain: !skip_chain,
+                    chain_from,
+                    accounts_only,
+                    account_range: account_start.zip(account_end),
+                    max_problems,
+                    workers: workers.unwrap_or(defaults.workers),
+                    ..defaults
+                };
+                check_db(&effective_datadir, check_opts).await?;
+            }
             Subcommand::ComputeStateRoot { genesis_path } => {
                 let genesis = Network::from(genesis_path).get_genesis()?;
                 let state_root = genesis.compute_state_root();
@@ -1055,6 +1142,53 @@ pub fn remove_db(datadir: &Path, force: bool) {
         }
     } else {
         warn!("Data directory does not exist: {datadir:?}");
+    }
+}
+
+/// Runs the offline integrity checker on the database at `datadir`, prints the
+/// report and fails when it found a problem.
+///
+/// The database is opened read-only, so nothing is written to it: no WAL flush, no
+/// column family created or dropped, no migration. A database of another schema
+/// version is refused, since this binary may not read it correctly.
+pub async fn check_db(
+    datadir: &Path,
+    opts: ethrex_storage::integrity::IntegrityOptions,
+) -> eyre::Result<()> {
+    if is_memory_datadir(datadir) || !has_valid_db(datadir) {
+        return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
+    }
+    match ethrex_storage::store::read_store_schema_version(datadir)? {
+        Some(version) if version == ethrex_storage::STORE_SCHEMA_VERSION => {}
+        other => {
+            return Err(eyre::eyre!(
+                "database schema version {other:?} differs from this binary's {}; run the \
+                 matching ethrex version",
+                ethrex_storage::STORE_SCHEMA_VERSION
+            ));
+        }
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    return Err(eyre::eyre!(
+        "check-db needs a binary built with the rocksdb feature ({opts:?})"
+    ));
+    #[cfg(feature = "rocksdb")]
+    {
+        info!("Checking database at {datadir:?} (read-only)");
+        let path = datadir.to_path_buf();
+        let report = tokio::task::spawn_blocking(move || {
+            ethrex_storage::integrity::check_rocksdb_read_only(&path, &opts)
+        })
+        .await??;
+        println!("{report}");
+        if report.is_consistent() {
+            Ok(())
+        } else {
+            Err(eyre::eyre!(
+                "database integrity check failed: {} problem(s)",
+                report.total_problems
+            ))
+        }
     }
 }
 

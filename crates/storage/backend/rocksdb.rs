@@ -910,6 +910,39 @@ impl RocksDBBackend {
         })
     }
 
+    /// Opens an existing database read-only, for offline inspection.
+    ///
+    /// Unlike [`Self::open`] it never writes: no file or column family is created or
+    /// dropped, the WAL is replayed into memory only, and no flush, compaction or
+    /// migration runs. Every column family on disk is opened, so the caller sees what
+    /// is there rather than what this binary's [`TABLES`] expects. The view is the
+    /// database as of the open: writes a running node makes afterwards are not seen.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let opts = Options::default();
+        let existing_cfs = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, path.as_ref())
+            .map_err(|e| StoreError::Custom(format!("Failed to list RocksDB CFs: {e}")))?;
+        let cf_descriptors = existing_cfs.iter().map(|cf_name| {
+            let mut cf_opts = Options::default();
+            // Reads of merge operands need the operator that wrote them.
+            if cf_name == TRANSACTION_LOCATIONS {
+                cf_opts.set_merge_operator_associative("tx_locations_merge", tx_locations_merge_op);
+            }
+            ColumnFamilyDescriptor::new(cf_name, cf_opts)
+        });
+        let db = DBWithThreadMode::<MultiThreaded>::open_cf_descriptors_read_only(
+            &opts,
+            path.as_ref(),
+            cf_descriptors,
+            false,
+        )
+        .map_err(|e| StoreError::Custom(format!("Failed to open RocksDB read-only: {e}")))?;
+        Ok(Self {
+            db: Arc::new(db),
+            db_opts: None,
+            range_deletes: Arc::new(Default::default()),
+        })
+    }
+
     /// Drops column families that exist on disk but are no longer listed in
     /// `TABLES`. Must be called **after** migrations so that migration code
     /// can still read from legacy CFs (e.g. `receipts` during v1→v2).

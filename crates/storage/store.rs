@@ -249,7 +249,7 @@ fn register_trie_warming_thread() {
 /// Decodes a stored bytecode entry for `hash`. This is the bulk prefetch warm path; a legacy
 /// row is recomputed here and self-healed later when `get_account_code` reads it on the hot
 /// path.
-fn decode_code_slice(hash: &H256, bytes: &[u8]) -> Result<Code, StoreError> {
+pub(crate) fn decode_code_slice(hash: &H256, bytes: &[u8]) -> Result<Code, StoreError> {
     let (bytecode_slice, jumpdests) = decode_bytes(bytes)?;
     let (jumpdests, _was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
     Ok(Code::from_parts_unchecked(*hash, bytecode_slice, jumpdests))
@@ -773,7 +773,7 @@ const CODE_CACHE_MAX_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 const CODE_METADATA_CACHE_MAX_ENTRIES: usize = (16 * 1024 * 1024) / 64;
 
 /// Key used to persist the `flushed_upto` block number in `MISC_VALUES`.
-const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
+pub(crate) const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
 
 /// Single key under which the bounded list of bad blocks is stored in `BAD_BLOCKS`.
 const BAD_BLOCKS_KEY: &[u8] = b"bad_blocks";
@@ -6385,6 +6385,11 @@ impl Store {
         }
     }
 
+    /// The storage backend, for the offline integrity checker.
+    pub(crate) fn backend_for_integrity(&self) -> &Arc<dyn StorageBackend> {
+        &self.backend
+    }
+
     pub fn last_written(&self) -> Result<Vec<u8>, StoreError> {
         let last_computed_flatkeyvalue = self
             .last_computed_flatkeyvalue
@@ -6412,7 +6417,7 @@ impl Store {
     /// Pure completeness test for the durable `last_written` marker: complete iff it is the
     /// exact 1-byte `[0xff]` sentinel. Any in-progress frontier is a nibble path (bytes
     /// `0x00..=0x0f`) and an unset marker is absent, so neither matches.
-    fn flatkeyvalue_generation_complete(marker: Option<&[u8]>) -> bool {
+    pub(crate) fn flatkeyvalue_generation_complete(marker: Option<&[u8]>) -> bool {
         marker == Some([0xff].as_slice())
     }
 
@@ -6611,7 +6616,7 @@ pub fn write_flushed_upto(
 /// source of truth for both `from_backend` and [`Store::read_flushed_upto`].
 /// Decodes a `STATE_HISTORY` key (`block_number.to_be_bytes()`). A length mismatch is
 /// an error rather than a silent default, which could prune the wrong range.
-fn state_history_key_number(key: &[u8]) -> Result<BlockNumber, StoreError> {
+pub(crate) fn state_history_key_number(key: &[u8]) -> Result<BlockNumber, StoreError> {
     let arr = <[u8; 8]>::try_from(key).map_err(|_| {
         StoreError::Custom(format!(
             "STATE_HISTORY key has unexpected length: {}",
@@ -6867,7 +6872,7 @@ fn collect_state_trie_changes(state_trie: &mut Trie) -> (H256, Vec<TrieNode>) {
 /// The root of the state trie whose root row is `row`, the value kept at the empty path: the
 /// empty-trie root when there is no row or an empty state wrote its `RLP_NULL` there, and
 /// otherwise the hash of the root node the row holds.
-fn root_of_row(row: Option<&[u8]>) -> Result<H256, StoreError> {
+pub(crate) fn root_of_row(row: Option<&[u8]>) -> Result<H256, StoreError> {
     match row {
         None => Ok(EMPTY_TRIE_HASH),
         Some(row) if row == [RLP_NULL] => Ok(EMPTY_TRIE_HASH),
@@ -7734,12 +7739,12 @@ pub fn hash_key_fixed(key: &H256) -> [u8; 32] {
     keccak_hash(key.to_fixed_bytes())
 }
 
-fn chain_data_key(index: ChainDataIndex) -> Vec<u8> {
+pub(crate) fn chain_data_key(index: ChainDataIndex) -> Vec<u8> {
     (index as u8).encode_to_vec()
 }
 
 /// Decodes a block number stored as little-endian bytes.
-fn decode_block_number(bytes: Vec<u8>) -> Result<BlockNumber, StoreError> {
+pub(crate) fn decode_block_number(bytes: Vec<u8>) -> Result<BlockNumber, StoreError> {
     let array: [u8; 8] = bytes
         .try_into()
         .map_err(|_| StoreError::Custom("Invalid BlockNumber bytes".to_string()))?;
@@ -7815,7 +7820,7 @@ impl StoreMetadata {
 ///
 /// Returns `Some(version)` when metadata.json is present and valid,
 /// or `None` when the file does not exist.
-fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError> {
+pub fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError> {
     let metadata_path = path.join(STORE_METADATA_FILENAME);
     if !metadata_path.exists() {
         return Ok(None);
