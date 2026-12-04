@@ -730,3 +730,173 @@ async fn ws_bench_measures_fan_out_and_head_of_line_stalls() {
     assert!(run.pending_full.as_ref().unwrap().unique >= 20);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `workload.json` exactly as earlier versions of the tool wrote it.
+const LEGACY_META: &str = r#"{
+  "tool_version": "0.1.0",
+  "url": "http://127.0.0.1:8545",
+  "chain_id": 1,
+  "created_at_unix": 1764790000,
+  "seed": 42,
+  "head": 16,
+  "body_floor": 1,
+  "sample_from": 1,
+  "harvest_blocks": 4,
+  "head_relative": {"seed": 42, "blocks": 2, "depth_min": 1, "depth_max": 2},
+  "targets": [
+    {"name": "eth_chainId", "class": "cheap", "head_relative": false, "requests": 1, "variants": {"default": 1}, "rejected": 0},
+    {"name": "eth_getBalance", "class": "cheap", "head_relative": false, "requests": 2, "variants": {"default": 2}, "rejected": 0},
+    {"name": "eth_getBlockByNumber", "class": "medium", "head_relative": false, "requests": 5, "variants": {"full": 2, "hashes": 2, "latest": 1}, "rejected": 3},
+    {"name": "eth_simulateV1", "class": "heavy", "head_relative": false, "requests": 5, "variants": {"1block": 2, "1block_overrides": 1, "3block": 1, "3block_overrides": 1}, "rejected": 40}
+  ]
+}"#;
+
+/// The target files of [`LEGACY_META`], one request per line.
+const LEGACY_TARGETS: &[(&str, &str)] = &[
+    (
+        "eth_chainId",
+        r#"{"variant":"default","body":{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}}"#,
+    ),
+    (
+        "eth_getBalance",
+        r#"{"variant":"default","body":{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x00000000000000000000000000000000000000aa","latest"]}}
+{"variant":"default","body":{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x00000000000000000000000000000000000000bb","latest"]}}"#,
+    ),
+    (
+        "eth_getBlockByNumber",
+        r#"{"variant":"hashes","body":{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x3",false]},"fingerprint":"0011223344556677"}
+{"variant":"full","body":{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x3",true]},"fingerprint":"8899aabbccddeeff"}
+{"variant":"hashes","body":{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x5",false]},"fingerprint":"0123456789abcdef"}
+{"variant":"full","body":{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x5",true]},"fingerprint":"fedcba9876543210"}
+{"variant":"latest","body":{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}}"#,
+    ),
+    (
+        "eth_simulateV1",
+        r#"{"variant":"1block","body":{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"calls":[{"from":"0x00000000000000000000000000000000000000aa","to":"0x00000000000000000000000000000000000000cc","input":"0x01","value":"0x0","gas":"0x5208"}]}]},"latest"]}}
+{"variant":"1block_overrides","body":{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"calls":[{"from":"0x00000000000000000000000000000000000000aa","to":"0x00000000000000000000000000000000000000cc","input":"0x01","value":"0x1","gas":"0x5208"}],"stateOverrides":{"0x00000000000000000000000000000000000000aa":{"balance":"0x33b2e3c9fd0803ce8000000"}}}]},"latest"]}}
+{"variant":"3block","body":{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"calls":[]},{"calls":[]},{"calls":[]}]},"latest"]}}
+{"variant":"1block","body":{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"calls":[{"from":"0x00000000000000000000000000000000000000bb","to":"0x00000000000000000000000000000000000000cc","input":"0x02","value":"0x0","gas":"0x5208"}]}]},"latest"]}}
+{"variant":"3block_overrides","body":{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"calls":[]},{"calls":[]},{"calls":[]}]},"latest"]}}"#,
+    ),
+];
+
+fn legacy_workload(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("workload.json"), LEGACY_META).unwrap();
+    for (name, lines) in LEGACY_TARGETS {
+        std::fs::write(dir.join(format!("{name}.jsonl")), format!("{lines}\n")).unwrap();
+    }
+}
+
+/// `target @ rate: variant=scheduled ...` for every step of a report.
+fn scheduled_per_variant(report: &bench::BenchReport) -> Vec<String> {
+    report
+        .steps
+        .iter()
+        .map(|step| {
+            let variants: Vec<String> = step
+                .variants
+                .iter()
+                .map(|v| format!("{}={}", v.name, v.counters.scheduled))
+                .collect();
+            format!(
+                "{} @ {}: {}",
+                step.target,
+                step.target_rps,
+                variants.join(" ")
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_workload_replays_with_the_same_draws() {
+    let url = http_server(false).await;
+    let dir = temp_dir("legacy");
+    let workload = dir.join("workload");
+    legacy_workload(&workload);
+    let common = [
+        "--workload",
+        workload.to_str().unwrap(),
+        "--url",
+        url.as_str(),
+        "--connections",
+        "2",
+        "--duration",
+        "500ms",
+        "--cooldown",
+        "0s",
+        "--seed",
+        "7",
+    ];
+
+    let sweep = dir.join("sweep.json");
+    let mut argv: Vec<&str> = common.to_vec();
+    argv.extend([
+        "--targets",
+        "eth_simulateV1,eth_chainId,eth_getBalance,eth_getBlockByNumber",
+        "--rates-cheap",
+        "40",
+        "--rates-medium",
+        "30",
+        "--rates-heavy",
+        "20",
+        "--report",
+        sweep.to_str().unwrap(),
+    ]);
+    bench::run(bench_args(&argv)).await.unwrap();
+    let report: bench::BenchReport =
+        serde_json::from_slice(&std::fs::read(&sweep).unwrap()).unwrap();
+    // Recorded with the version that wrote LEGACY_META.
+    assert_eq!(
+        scheduled_per_variant(&report),
+        [
+            "eth_chainId @ 40: eth_chainId=20",
+            "eth_getBalance @ 40: eth_getBalance=20",
+            "eth_getBlockByNumber @ 30: eth_getBlockByNumber:hashes=3 eth_getBlockByNumber:full=6 eth_getBlockByNumber:latest=6",
+            "eth_simulateV1 @ 20: eth_simulateV1:1block=1 eth_simulateV1:1block_overrides=5 eth_simulateV1:3block=4 eth_simulateV1:3block_overrides=0",
+        ]
+    );
+
+    let mix = dir.join("mix.json");
+    let mut argv: Vec<&str> = common.to_vec();
+    argv.extend([
+        "--mode",
+        "mix",
+        "--rate",
+        "100",
+        "--report",
+        mix.to_str().unwrap(),
+    ]);
+    bench::run(bench_args(&argv)).await.unwrap();
+    let report: bench::BenchReport = serde_json::from_slice(&std::fs::read(&mix).unwrap()).unwrap();
+    assert_eq!(
+        scheduled_per_variant(&report),
+        [
+            "mix @ 100: eth_chainId=10 eth_getBalance=18 eth_getBlockByNumber:hashes=0 eth_getBlockByNumber:full=2 eth_getBlockByNumber:latest=0 eth_simulateV1:1block=3 eth_simulateV1:1block_overrides=7 eth_simulateV1:3block=7 eth_simulateV1:3block_overrides=3",
+        ]
+    );
+    assert_eq!(report.notes.len(), 10, "{:?}", report.notes);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_legacy_report_still_compares() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-sweep-report.json");
+    let report: bench::BenchReport =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(report.steps.len(), 1);
+    let comparison = compare::compare_bench(&report, &report, LatencyKind::Corrected, true);
+    assert_eq!(comparison.rows.len(), 4);
+    assert!(comparison.unmatched.is_empty());
+    compare::run(compare::CompareArgs {
+        base: path.clone(),
+        candidate: path,
+        latency: LatencyKind::Corrected,
+        variants: false,
+        out: None,
+        json: None,
+    })
+    .unwrap();
+}

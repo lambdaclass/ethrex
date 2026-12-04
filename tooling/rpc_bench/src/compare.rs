@@ -363,6 +363,14 @@ pub fn run(args: CompareArgs) -> Result<()> {
     if cand["kind"].as_str().unwrap_or("") != kind {
         bail!("the two reports are of different kinds");
     }
+    // A cold sweep and a sweep share target names and rates, so their rows would pair up.
+    if kind == "bench" && base["mode"] != cand["mode"] {
+        bail!(
+            "the two reports ran different modes ({} and {})",
+            base["mode"],
+            cand["mode"]
+        );
+    }
     let comparison = match kind {
         "bench" => compare_bench(
             &serde_json::from_value(base)?,

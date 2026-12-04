@@ -14,6 +14,7 @@
 //! execution). Results that never change are fingerprinted for parity checks.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -41,10 +42,47 @@ const SELECTOR_GET_RESERVES: &str = "0x0902f1ac";
 const SELECTOR_SLOT0: &str = "0x3850c7bd";
 /// Balance given to senders by simulations with state overrides (10^27 wei).
 const OVERRIDE_BALANCE: &str = "0x33b2e3c9fd0803ce8000000";
+/// Balance every other simulation pins on its senders (100 ETH). Calls carry no fee
+/// fields, so their value is the only cost a sender pays, and a pinned balance keeps a
+/// request valid when the sender's real balance changes after the harvest.
+const CALLER_BALANCE: &str = "0x56bc75e2d63100000";
 /// Bundle sizes drawn for `eth_callBundle`.
 const BUNDLE_SIZES: &[usize] = &[1, 1, 2, 2, 3, 5];
 /// Deepest pin allowed; the node serves state about 128 blocks back, and runs take time.
 const MAX_PIN_DEPTH: u64 = 100;
+
+/// Wrapped-ether `Deposit(address,uint256)`; such logs carry exactly 2 topics.
+const DEPOSIT_TOPIC: &str = "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c";
+const SELECTOR_DEPOSIT: &str = "0xd0e30db0";
+const SELECTOR_TRANSFER: &str = "0xa9059cbb";
+/// Blocks in a state-mutating simulation, and calls in each block.
+const MUTATING_BLOCKS: usize = 8;
+const MUTATING_CALLS_PER_BLOCK: usize = 6;
+/// Senders of one state-mutating simulation, drawn from a fixed set.
+const MUTATING_SENDERS: usize = 4;
+const MUTATING_SENDER_SET: usize = 16;
+/// Wrapped by each sender at the start of a state-mutating simulation (1 ETH).
+const WRAP_VALUE: &str = "0xde0b6b3a7640000";
+/// Value of each later transfer, deposit and wrapped-ether transfer (0.001 ETH).
+const TRANSFER_VALUE: &str = "0x38d7ea4c68000";
+/// Token units moved by each token transfer.
+const TOKEN_TRANSFER_AMOUNT: u64 = 1000;
+/// Token balance a state override gives each sender (10^24 units).
+const TOKEN_SENDER_BALANCE: &str = "0xd3c21bcecceda1000000";
+/// Gas of a transfer or deposit, and of a token transfer, generous for proxies.
+const TRANSFER_GAS: &str = "0x186a0";
+const TOKEN_TRANSFER_GAS: &str = "0x30d40";
+/// Contracts tried as wrapped ether, tokens probed for their balance slot, and the
+/// tokens kept.
+const WRAPPED_CANDIDATES: usize = 3;
+const PROBED_TOKENS: usize = 12;
+const MUTATING_TOKENS: usize = 8;
+/// Storage slots probed for a token's balance mapping, and holders tried per token.
+const MAX_BALANCE_SLOT: u64 = 10;
+const PROBED_HOLDERS: usize = 3;
+/// Blocks this close to the head stay out of the cold pool: they are the ones a node has
+/// just written and is most likely to still hold in memory.
+const COLD_HEAD_MARGIN: u64 = 1024;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct HarvestArgs {
@@ -78,6 +116,12 @@ pub struct HarvestArgs {
     /// Deepest pin, in blocks below the head.
     #[arg(long, default_value_t = 48)]
     pub pin_depth_max: u64,
+    /// Distinct historical blocks per cold target, for `bench --mode cold-sweep` (0: no
+    /// cold pool). Each of the four cold targets gets its own blocks, none shared with
+    /// another cold target or with the rest of the workload, drawn from the whole retained
+    /// window except the last 1024 blocks.
+    #[arg(long, default_value_t = 2048)]
+    pub cold_blocks: usize,
     /// Requests in flight while harvesting and validating.
     #[arg(long, default_value_t = 16)]
     pub concurrency: usize,
@@ -190,6 +234,62 @@ fn all_simulated_calls_succeed(result: &Value) -> bool {
                         .all(|call| call["status"].as_str() == Some("0x1"))
             })
         })
+}
+
+fn all_mutating_blocks_succeed(result: &Value) -> bool {
+    result
+        .as_array()
+        .is_some_and(|blocks| blocks.len() == MUTATING_BLOCKS)
+        && all_simulated_calls_succeed(result)
+}
+
+/// Every simulated call succeeded, and every call that returned data returned `true`, as
+/// a token transfer does; a token that answers a failed transfer with `false` is caught.
+fn simulated_transfers_succeed(result: &Value) -> bool {
+    all_simulated_calls_succeed(result)
+        && result.as_array().into_iter().flatten().all(|block| {
+            block["calls"].as_array().into_iter().flatten().all(|call| {
+                call["returnData"]
+                    .as_str()
+                    .is_some_and(|data| data == "0x" || is_one(data))
+            })
+        })
+}
+
+/// Whether a hex word or quantity equals 1.
+fn is_one(hex: &str) -> bool {
+    hex.strip_prefix("0x")
+        .is_some_and(|digits| digits.trim_start_matches('0') == "1")
+}
+
+/// Whether two hex quantities or words hold the same number.
+fn same_number(a: &str, b: &str) -> bool {
+    let digits = |text: &str| {
+        text.strip_prefix("0x")
+            .map(|d| d.trim_start_matches('0').to_lowercase())
+    };
+    matches!((digits(a), digits(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// A number as a 32-byte ABI word, without the `0x` prefix.
+fn abi_word(n: u64) -> String {
+    format!("{n:064x}")
+}
+
+/// A hex quantity as a 32-byte word, without the `0x` prefix.
+fn quantity_word(quantity: &str) -> Option<String> {
+    let digits = quantity.strip_prefix("0x")?;
+    (digits.len() <= 64).then(|| format!("{digits:0>64}"))
+}
+
+/// An address no account is likely to hold yet: a transfer to it creates an account.
+fn fresh_address(rng: &mut Prng) -> String {
+    format!(
+        "0x{:016x}{:016x}{:08x}",
+        rng.next_u64(),
+        rng.next_u64(),
+        rng.next_u64() as u32
+    )
 }
 
 fn all_bundle_txs_succeed(result: &Value) -> bool {
@@ -468,6 +568,404 @@ pub async fn head_relative_targets(
     Ok(targets)
 }
 
+/// `count` distinct blocks drawn uniformly from `lo..=hi`, leaving out `exclude`, in the
+/// order drawn; `None` when the range holds fewer eligible blocks.
+fn draw_cold_blocks(
+    rng: &mut Prng,
+    lo: u64,
+    hi: u64,
+    exclude: &BTreeSet<u64>,
+    count: usize,
+) -> Option<Vec<u64>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if hi < lo {
+        return None;
+    }
+    let excluded = exclude.range(lo..=hi).count() as u64;
+    let eligible = (hi - lo).saturating_add(1).saturating_sub(excluded);
+    let wanted = count as u64;
+    if eligible < wanted {
+        return None;
+    }
+    // When most of the range is wanted, rejection sampling would keep drawing blocks it
+    // already has; shuffling the whole range is exact and bounded.
+    if eligible <= wanted.saturating_mul(4) {
+        let mut all: Vec<u64> = (lo..=hi).filter(|n| !exclude.contains(n)).collect();
+        rng.shuffle(&mut all);
+        all.truncate(count);
+        return Some(all);
+    }
+    let mut seen = BTreeSet::new();
+    let mut drawn = Vec::with_capacity(count);
+    while drawn.len() < count {
+        let number = rng.range_inclusive(lo, hi);
+        if !exclude.contains(&number) && seen.insert(number) {
+            drawn.push(number);
+        }
+    }
+    Some(drawn)
+}
+
+/// The cold pool: `per_target` consecutive blocks of `blocks` for each of
+/// [`workload::COLD_TARGETS`], one request per block, so no block is read by two cold
+/// requests. A node that keeps blocks and receipts in memory keys them by block hash, and
+/// answers a transaction's receipt from its block's receipts, so any two requests on one
+/// block could share a cached result. Requests keep the order drawn: `bench --mode
+/// cold-sweep` sends them in that order and never reuses one.
+async fn cold_targets(
+    client: &RpcClient,
+    blocks: &[u64],
+    per_target: usize,
+    rng: &mut Prng,
+    concurrency: usize,
+) -> Result<Vec<Target>> {
+    let chunk = |index: usize| &blocks[index * per_target..(index + 1) * per_target];
+    // Block hashes and transaction hashes for the targets that address blocks by hash or
+    // receipts by transaction.
+    let lookups: Vec<u64> = workload::COLD_TARGETS
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| matches!(**name, "eth_getTransactionReceipt" | "eth_getBlockByHash"))
+        .flat_map(|(index, _)| chunk(index).iter().copied())
+        .collect();
+    let headers: BTreeMap<u64, SampledBlock> = ordered(lookups, concurrency, |number| async move {
+        let block = client
+            .optional("eth_getBlockByNumber", json!([hex_quantity(number), false]))
+            .await
+            .ok()
+            .flatten()?;
+        let sampled = SampledBlock {
+            number,
+            hash: str_of(&block, "hash")?.to_string(),
+            tx_hashes: block["transactions"]
+                .as_array()
+                .map(|t| {
+                    t.iter()
+                        .filter_map(|h| h.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        Some((number, sampled))
+    })
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let mut targets = Vec::new();
+    for (index, name) in workload::COLD_TARGETS.iter().enumerate() {
+        // Block reads alternate between hash-only and hydrated blocks.
+        let shape = |position: usize| {
+            if position.is_multiple_of(2) {
+                ("hashes", false)
+            } else {
+                ("full", true)
+            }
+        };
+        let mut candidates = Vec::with_capacity(per_target);
+        for (position, &number) in chunk(index).iter().enumerate() {
+            let candidate = match *name {
+                "eth_getTransactionReceipt" => {
+                    let Some(tx) = headers.get(&number).and_then(|b| rng.pick(&b.tx_hashes)) else {
+                        continue;
+                    };
+                    Candidate::new("default", name, json!([tx]))
+                }
+                "eth_getBlockByNumber" => {
+                    let (variant, hydrated) = shape(position);
+                    Candidate::new(variant, name, json!([hex_quantity(number), hydrated]))
+                }
+                "eth_getBlockByHash" => {
+                    let Some(block) = headers.get(&number) else {
+                        continue;
+                    };
+                    let (variant, hydrated) = shape(position);
+                    Candidate::new(variant, name, json!([block.hash, hydrated]))
+                }
+                "eth_getBlockReceipts" => {
+                    Candidate::new("default", name, json!([hex_quantity(number)]))
+                }
+                other => anyhow::bail!("{other} has no cold pool"),
+            };
+            candidates.push(candidate.fingerprinted());
+        }
+        targets.push(build_target(client, name, candidates, usize::MAX, concurrency).await?);
+    }
+    Ok(targets)
+}
+
+/// What state-mutating simulations touch besides plain ETH balances.
+#[derive(Debug, Default)]
+struct MutatingContracts {
+    /// Wrapped-ether contracts: `deposit()` mints a balance that `transfer` then moves.
+    wrapped: Vec<String>,
+    /// Tokens and the slot of their balance mapping, so an override can fund a sender.
+    tokens: Vec<(String, u64)>,
+    /// Balance-mapping key of each `(sender, slot)`.
+    keys: BTreeMap<(String, u64), String>,
+}
+
+/// The storage key of `holder` in a mapping at `slot`, `keccak256(holder . slot)`,
+/// hashed by the node so the tool needs no hash function of its own.
+async fn mapping_key(client: &RpcClient, holder: &str, slot: u64) -> Option<String> {
+    let data = format!("0x{}{}", abi_address(holder)?, abi_word(slot));
+    match client.optional("web3_sha3", json!([data])).await {
+        Ok(Some(Value::String(key))) => Some(key),
+        _ => None,
+    }
+}
+
+/// The slot of `token`'s balance mapping: the one whose entry for a real holder equals
+/// that holder's `balanceOf`. `None` for tokens that keep balances any other way.
+async fn balance_slot(client: &RpcClient, token: &str, holders: &[String]) -> Option<u64> {
+    for holder in holders.iter().take(PROBED_HOLDERS) {
+        let Some(word) = abi_address(holder) else {
+            continue;
+        };
+        let call = json!([{"to": token, "data": format!("{SELECTOR_BALANCE_OF}{word}")}, "latest"]);
+        let balance = match client.optional("eth_call", call).await {
+            Ok(Some(Value::String(balance))) if !same_number(&balance, "0x0") => balance,
+            _ => continue,
+        };
+        for slot in 0..=MAX_BALANCE_SLOT {
+            // Without web3_sha3 no slot can be probed.
+            let key = mapping_key(client, holder, slot).await?;
+            if let Ok(Some(Value::String(stored))) = client
+                .optional("eth_getStorageAt", json!([token, key, "latest"]))
+                .await
+                && same_number(&stored, &balance)
+            {
+                return Some(slot);
+            }
+        }
+    }
+    None
+}
+
+fn eth_transfer(from: &str, to: &str) -> Value {
+    json!({"from": from, "to": to, "value": TRANSFER_VALUE, "gas": TRANSFER_GAS})
+}
+
+fn wrap(from: &str, wrapped: &str, value: &str) -> Value {
+    json!({"from": from, "to": wrapped, "value": value, "input": SELECTOR_DEPOSIT, "gas": TRANSFER_GAS})
+}
+
+/// An ERC-20 `transfer(to, amount)` call; `amount` is a 32-byte word without `0x`.
+fn token_transfer(from: &str, token: &str, to: &str, amount: &str, gas: &str) -> Option<Value> {
+    let input = format!("{SELECTOR_TRANSFER}{}{amount}", abi_address(to)?);
+    Some(json!({"from": from, "to": token, "input": input, "gas": gas}))
+}
+
+/// `eth_simulateV1` parameters for one block at the latest state.
+fn one_block_simulation(overrides: Value, calls: Vec<Value>) -> Value {
+    json!([{"blockStateCalls": [{"stateOverrides": overrides, "calls": calls}]}, "latest"])
+}
+
+/// Finds wrapped-ether contracts and tokens that state-mutating simulations can use, and
+/// keeps only those a one-block simulation proves usable: a deposit then a transfer of it,
+/// or a transfer funded by a balance override on the probed slot.
+async fn mutating_contracts(
+    client: &RpcClient,
+    wrapped_candidates: &[String],
+    tokens: &[String],
+    holders: &BTreeMap<String, BTreeSet<String>>,
+    senders: &[String],
+    rng: &mut Prng,
+    concurrency: usize,
+) -> MutatingContracts {
+    let mut found = MutatingContracts::default();
+    let Some(sender) = senders.first() else {
+        return found;
+    };
+    let recipient = fresh_address(rng);
+    let sender_balance = json!({"balance": CALLER_BALANCE});
+    let simulate = |params: Value| async move {
+        client
+            .optional("eth_simulateV1", params)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|result| simulated_transfers_succeed(&result))
+    };
+
+    for wrapped in wrapped_candidates.iter().take(WRAPPED_CANDIDATES) {
+        let Some(amount) = quantity_word(TRANSFER_VALUE) else {
+            break;
+        };
+        let Some(transfer) = token_transfer(sender, wrapped, &recipient, &amount, TRANSFER_GAS)
+        else {
+            continue;
+        };
+        let calls = vec![wrap(sender, wrapped, WRAP_VALUE), transfer];
+        let overrides = json!({ sender.as_str(): sender_balance.clone() });
+        if simulate(one_block_simulation(overrides, calls)).await {
+            found.wrapped.push(wrapped.clone());
+        }
+    }
+
+    let probed: Vec<String> = tokens
+        .iter()
+        .filter(|token| !found.wrapped.contains(token))
+        .take(PROBED_TOKENS)
+        .cloned()
+        .collect();
+    let slots = ordered(probed, concurrency, |token| async move {
+        let token_holders: Vec<String> = holders
+            .get(&token)
+            .map(|h| h.iter().cloned().collect())
+            .unwrap_or_default();
+        let slot = balance_slot(client, &token, &token_holders).await;
+        (token, slot)
+    })
+    .await;
+    let Some(balance_word) = quantity_word(TOKEN_SENDER_BALANCE) else {
+        return found;
+    };
+    let balance_word = format!("0x{balance_word}");
+    let amount = abi_word(TOKEN_TRANSFER_AMOUNT);
+    for (token, slot) in slots {
+        if found.tokens.len() >= MUTATING_TOKENS {
+            break;
+        }
+        let Some(slot) = slot else {
+            continue;
+        };
+        let Some(key) = mapping_key(client, sender, slot).await else {
+            continue;
+        };
+        let Some(transfer) =
+            token_transfer(sender, &token, &recipient, &amount, TOKEN_TRANSFER_GAS)
+        else {
+            continue;
+        };
+        let overrides = json!({
+            sender.as_str(): sender_balance.clone(),
+            token.as_str(): {"stateDiff": {key: balance_word}},
+        });
+        if simulate(one_block_simulation(overrides, vec![transfer])).await {
+            found.tokens.push((token, slot));
+        }
+    }
+
+    // Every sender's balance key in every slot in use.
+    let slots: BTreeSet<u64> = found.tokens.iter().map(|(_, slot)| *slot).collect();
+    let pairs: Vec<(String, u64)> = senders
+        .iter()
+        .flat_map(|sender| slots.iter().map(move |slot| (sender.clone(), *slot)))
+        .collect();
+    let keys = ordered(pairs, concurrency, |(sender, slot)| async move {
+        let key = mapping_key(client, &sender, slot).await;
+        ((sender, slot), key)
+    })
+    .await;
+    for (pair, key) in keys {
+        match key {
+            Some(key) => {
+                found.keys.insert(pair, key);
+            }
+            // A sender without a key cannot be funded; drop the tokens rather than send
+            // transfers that would revert.
+            None => {
+                found.tokens.clear();
+                found.keys.clear();
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// One state-mutating simulation: [`MUTATING_BLOCKS`] blocks at the latest state, whose
+/// senders are funded by overrides and wrap ether in the first block, then move ether,
+/// wrapped ether and tokens to existing accounts and to new ones. Every call succeeds
+/// whatever the live state does after the harvest, and every block changes state, so the
+/// node computes a new state root for each.
+fn mutating_simulation(
+    rng: &mut Prng,
+    sender_set: &[String],
+    recipients: &[String],
+    contracts: &MutatingContracts,
+) -> Option<Value> {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Ether,
+        Wrap,
+        WrappedTransfer,
+        TokenTransfer,
+    }
+    let mut senders = sender_set.to_vec();
+    rng.shuffle(&mut senders);
+    senders.truncate(MUTATING_SENDERS);
+    if senders.is_empty() {
+        return None;
+    }
+    let mut overrides = serde_json::Map::new();
+    for sender in &senders {
+        overrides.insert(sender.clone(), json!({"balance": CALLER_BALANCE}));
+    }
+    let balance_word = format!("0x{}", quantity_word(TOKEN_SENDER_BALANCE)?);
+    for (token, slot) in &contracts.tokens {
+        let mut diff = serde_json::Map::new();
+        for sender in &senders {
+            let key = contracts.keys.get(&(sender.clone(), *slot))?;
+            diff.insert(key.clone(), json!(balance_word));
+        }
+        overrides.insert(token.clone(), json!({"stateDiff": diff}));
+    }
+
+    let wrapped = rng.pick(&contracts.wrapped).cloned();
+    let mut kinds = vec![Kind::Ether];
+    if wrapped.is_some() {
+        kinds.extend([Kind::Wrap, Kind::WrappedTransfer]);
+    }
+    if !contracts.tokens.is_empty() {
+        kinds.push(Kind::TokenTransfer);
+    }
+    let wrapped_amount = quantity_word(TRANSFER_VALUE)?;
+    let token_amount = abi_word(TOKEN_TRANSFER_AMOUNT);
+
+    let mut blocks = Vec::with_capacity(MUTATING_BLOCKS);
+    for index in 0..MUTATING_BLOCKS {
+        let mut calls = Vec::new();
+        if index == 0
+            && let Some(wrapped) = &wrapped
+        {
+            for sender in &senders {
+                calls.push(wrap(sender, wrapped, WRAP_VALUE));
+            }
+        }
+        for _ in 0..MUTATING_CALLS_PER_BLOCK {
+            let from = rng.pick(&senders)?.clone();
+            // Half the recipients exist, half are new accounts.
+            let to = match rng.pick(recipients) {
+                Some(existing) if rng.below(2) == 0 => existing.clone(),
+                _ => fresh_address(rng),
+            };
+            let call = match (*rng.pick(&kinds)?, &wrapped) {
+                (Kind::Wrap, Some(wrapped)) => wrap(&from, wrapped, TRANSFER_VALUE),
+                (Kind::WrappedTransfer, Some(wrapped)) => {
+                    token_transfer(&from, wrapped, &to, &wrapped_amount, TRANSFER_GAS)?
+                }
+                (Kind::TokenTransfer, _) => {
+                    let (token, _) = rng.pick(&contracts.tokens)?;
+                    token_transfer(&from, token, &to, &token_amount, TOKEN_TRANSFER_GAS)?
+                }
+                _ => eth_transfer(&from, &to),
+            };
+            calls.push(call);
+        }
+        let mut block = json!({ "calls": calls });
+        if index == 0 {
+            block["stateOverrides"] = Value::Object(overrides.clone());
+        }
+        blocks.push(block);
+    }
+    Some(json!([{"blockStateCalls": blocks}, "latest"]))
+}
+
 pub async fn run(args: HarvestArgs) -> Result<()> {
     ensure!(
         args.sample > 0 && args.heavy_sample > 0,
@@ -509,6 +1007,28 @@ pub async fn run(args: HarvestArgs) -> Result<()> {
         "chain {chain_id}, head {head}, body floor {floor}, sampling blocks {sample_from}..={head} ({} blocks)",
         head - sample_from + 1
     );
+    // The cold pool spans the whole retained window but the newest blocks. Check now that
+    // it fits, before the long part of the harvest.
+    let cold_from = floor + margin;
+    let cold_to = head.saturating_sub(COLD_HEAD_MARGIN.max(args.harvest_blocks));
+    if args.cold_blocks > 0 {
+        let span = if cold_to >= cold_from {
+            cold_to - cold_from + 1
+        } else {
+            0
+        };
+        let needed = args
+            .cold_blocks
+            .saturating_mul(workload::COLD_TARGETS.len())
+            .saturating_add(args.sample) as u64;
+        ensure!(
+            span >= needed,
+            "a cold pool of {} blocks per target needs {needed} blocks in {cold_from}..={cold_to} \
+             (the four cold targets plus room for the warm sample), and the node retains {span}; \
+             lower --cold-blocks, or pass --cold-blocks 0 to harvest without a cold pool",
+            args.cold_blocks
+        );
+    }
 
     // Recent activity: transactions and logs of the last `harvest_blocks` blocks.
     let recent_numbers: Vec<u64> = (head - args.harvest_blocks + 1..=head).collect();
@@ -569,6 +1089,7 @@ pub async fn run(args: HarvestArgs) -> Result<()> {
     let mut holders: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut pairs: BTreeMap<String, usize> = BTreeMap::new();
     let mut pools: BTreeMap<String, usize> = BTreeMap::new();
+    let mut deposits: BTreeMap<String, usize> = BTreeMap::new();
     for (address, topics) in recent.iter().flat_map(|b| &b.logs) {
         match topics.first().map(String::as_str) {
             Some(TRANSFER_TOPIC) if topics.len() == 3 => {
@@ -578,6 +1099,9 @@ pub async fn run(args: HarvestArgs) -> Result<()> {
             }
             Some(PAIR_SYNC_TOPIC) => *pairs.entry(address.clone()).or_insert(0) += 1,
             Some(POOL_SWAP_TOPIC) => *pools.entry(address.clone()).or_insert(0) += 1,
+            Some(DEPOSIT_TOPIC) if topics.len() == 2 => {
+                *deposits.entry(address.clone()).or_insert(0) += 1
+            }
             _ => {}
         }
     }
@@ -909,10 +1433,10 @@ pub async fn run(args: HarvestArgs) -> Result<()> {
             block[start..start + len].to_vec()
         };
         let call_object = |tx: &Tx| json!({"from": tx.from, "to": tx.to, "input": tx.input, "value": tx.value, "gas": tx.gas});
-        let overrides = |txs: &[&Tx]| {
+        let overrides = |txs: &[&Tx], balance: &str| {
             let mut map = serde_json::Map::new();
             for tx in txs {
-                map.insert(tx.from.clone(), json!({"balance": OVERRIDE_BALANCE}));
+                map.insert(tx.from.clone(), json!({ "balance": balance }));
             }
             Value::Object(map)
         };
@@ -927,12 +1451,24 @@ pub async fn run(args: HarvestArgs) -> Result<()> {
                 ("3block_overrides", 3, true),
             ] {
                 let max_calls = if blocks == 1 { 3 } else { 2 };
-                let block_calls: Vec<Value> = (0..blocks)
-                    .map(|i| {
-                        let txs = group(&mut rng, max_calls);
+                let groups: Vec<Vec<&Tx>> =
+                    (0..blocks).map(|_| group(&mut rng, max_calls)).collect();
+                // Every sender in every block gets a pinned balance, so a sender that
+                // spends its ether after the harvest cannot turn the request into an
+                // insufficient-funds error.
+                let senders: Vec<&Tx> = groups.iter().flatten().copied().collect();
+                let balance = if with_overrides {
+                    OVERRIDE_BALANCE
+                } else {
+                    CALLER_BALANCE
+                };
+                let block_calls: Vec<Value> = groups
+                    .iter()
+                    .enumerate()
+                    .map(|(i, txs)| {
                         let mut state_call = json!({"calls": txs.iter().map(|tx| call_object(tx)).collect::<Vec<_>>()});
-                        if with_overrides && i == 0 {
-                            state_call["stateOverrides"] = overrides(&txs);
+                        if i == 0 {
+                            state_call["stateOverrides"] = overrides(&senders, balance);
                         }
                         state_call
                     })
@@ -948,16 +1484,53 @@ pub async fn run(args: HarvestArgs) -> Result<()> {
             }
         }
     }
-    targets.push(
-        build_target(
-            &client,
-            "eth_simulateV1",
-            candidates,
-            args.heavy_sample,
-            concurrency,
-        )
-        .await?,
+    // State-mutating simulations over eight blocks, drawn from their own stream so the
+    // draws above stay as they were.
+    let mut mutating_rng = Prng::derive(args.seed, "mutating");
+    let mut senders = eoas.clone();
+    mutating_rng.shuffle(&mut senders);
+    senders.truncate(MUTATING_SENDER_SET);
+    while senders.len() < MUTATING_SENDERS {
+        senders.push(fresh_address(&mut mutating_rng));
+    }
+    let contracts = mutating_contracts(
+        &client,
+        &ranked(&deposits, WRAPPED_CANDIDATES),
+        &top_tokens,
+        &holders,
+        &senders,
+        &mut mutating_rng,
+        concurrency,
+    )
+    .await;
+    eprintln!(
+        "state-mutating simulations: {} senders, {} wrapped-ether contracts, {} tokens with a known balance slot",
+        senders.len(),
+        contracts.wrapped.len(),
+        contracts.tokens.len()
     );
+    for _ in 0..args.heavy_sample * 2 {
+        if let Some(params) = mutating_simulation(&mut mutating_rng, &senders, &eoas, &contracts) {
+            candidates.push(
+                Candidate::new("8block_mutating", "eth_simulateV1", params)
+                    .check(all_mutating_blocks_succeed),
+            );
+        }
+    }
+    let simulations = build_target(
+        &client,
+        "eth_simulateV1",
+        candidates,
+        args.heavy_sample,
+        concurrency,
+    )
+    .await?;
+    let kept = simulations.info().variants;
+    eprintln!("  eth_simulateV1 variants: {kept:?}");
+    if !kept.contains_key("8block_mutating") {
+        eprintln!("warning: no state-mutating simulation survived validation");
+    }
+    targets.push(simulations);
 
     let head_relative = HeadRelativeParams {
         seed: args.seed,
@@ -1013,6 +1586,44 @@ pub async fn run(args: HarvestArgs) -> Result<()> {
     };
     workload.save(&args.out)?;
     eprintln!("workload written to {}", args.out.display());
+
+    // A cold pool left by an earlier harvest into this directory would not match the new
+    // sample, so it is replaced or removed.
+    let cold_dir = args.out.join(workload::COLD_DIR);
+    if cold_dir.exists() {
+        fs::remove_dir_all(&cold_dir)
+            .with_context(|| format!("removing the old cold pool {}", cold_dir.display()))?;
+    }
+    if args.cold_blocks > 0 {
+        let warm: BTreeSet<u64> = sampled.iter().map(|b| b.number).collect();
+        let mut cold_rng = Prng::derive(args.seed, "cold");
+        let total = args.cold_blocks * workload::COLD_TARGETS.len();
+        let blocks = draw_cold_blocks(&mut cold_rng, cold_from, cold_to, &warm, total)
+            .with_context(|| {
+                format!("{cold_from}..={cold_to} holds fewer than {total} blocks outside the warm sample")
+            })?;
+        eprintln!(
+            "cold pool: {} blocks for each of {}, drawn from {cold_from}..={cold_to}",
+            args.cold_blocks,
+            workload::COLD_TARGETS.join(", ")
+        );
+        let cold = Workload {
+            meta: WorkloadMeta {
+                sample_from: cold_from,
+                ..workload.meta.clone()
+            },
+            targets: cold_targets(
+                &client,
+                &blocks,
+                args.cold_blocks,
+                &mut cold_rng,
+                concurrency,
+            )
+            .await?,
+        };
+        cold.save(&cold_dir)?;
+        eprintln!("cold pool written to {}", cold_dir.display());
+    }
     Ok(())
 }
 
@@ -1080,6 +1691,133 @@ mod tests {
         assert!(!all_bundle_txs_succeed(&json!({"results": []})));
         assert!(has_transactions(&json!([{"txHash": "0x1"}])));
         assert!(!has_transactions(&json!([])));
+    }
+
+    #[test]
+    fn cold_blocks_are_distinct_in_range_and_outside_the_warm_sample() {
+        let warm: BTreeSet<u64> = [105, 150, 151].into_iter().collect();
+        for (lo, hi, count) in [(100, 10_000, 500), (100, 160, 55), (100, 160, 58)] {
+            let draw = |seed| draw_cold_blocks(&mut Prng::new(seed), lo, hi, &warm, count).unwrap();
+            let blocks = draw(1);
+            assert_eq!(blocks, draw(1));
+            assert_ne!(blocks, draw(2));
+            assert_eq!(blocks.len(), count);
+            let distinct: BTreeSet<u64> = blocks.iter().copied().collect();
+            assert_eq!(distinct.len(), count);
+            assert!(
+                blocks
+                    .iter()
+                    .all(|n| (lo..=hi).contains(n) && !warm.contains(n))
+            );
+        }
+        // 61 blocks in 100..=160, 3 of them warm: 58 fit, 59 do not.
+        assert!(draw_cold_blocks(&mut Prng::new(1), 100, 160, &warm, 59).is_none());
+        assert!(draw_cold_blocks(&mut Prng::new(1), 200, 100, &warm, 1).is_none());
+        assert_eq!(
+            draw_cold_blocks(&mut Prng::new(1), 200, 100, &warm, 0),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn mutating_simulations_fund_every_sender_and_mutate_every_block() {
+        let senders: Vec<String> = (1..=6).map(|i| format!("0x{i:040x}")).collect();
+        let recipients: Vec<String> = (7..=9).map(|i| format!("0x{i:040x}")).collect();
+        let token = format!("0x{:040x}", 0xaa);
+        let wrapped = format!("0x{:040x}", 0xbb);
+        let mut contracts = MutatingContracts {
+            wrapped: vec![wrapped.clone()],
+            tokens: vec![(token.clone(), 3)],
+            keys: BTreeMap::new(),
+        };
+        for (i, sender) in senders.iter().enumerate() {
+            contracts
+                .keys
+                .insert((sender.clone(), 3), format!("0x{i:064x}"));
+        }
+        let params =
+            mutating_simulation(&mut Prng::new(9), &senders, &recipients, &contracts).unwrap();
+        assert_eq!(params[1], "latest");
+        let blocks = params[0]["blockStateCalls"].as_array().unwrap();
+        assert_eq!(blocks.len(), MUTATING_BLOCKS);
+        let overrides = blocks[0]["stateOverrides"].as_object().unwrap();
+        let funded: Vec<&String> = overrides
+            .iter()
+            .filter(|(_, o)| o["balance"] == CALLER_BALANCE)
+            .map(|(a, _)| a)
+            .collect();
+        assert_eq!(funded.len(), MUTATING_SENDERS);
+        assert_eq!(
+            overrides[&token]["stateDiff"].as_object().unwrap().len(),
+            MUTATING_SENDERS
+        );
+        // Each sender wraps first, then every block makes its calls, all from funded
+        // senders and all with explicit gas.
+        let first = blocks[0]["calls"].as_array().unwrap();
+        assert_eq!(first.len(), MUTATING_SENDERS + MUTATING_CALLS_PER_BLOCK);
+        for call in &first[..MUTATING_SENDERS] {
+            assert_eq!(call["to"], wrapped.as_str());
+            assert_eq!(call["value"], WRAP_VALUE);
+        }
+        for (index, block) in blocks.iter().enumerate() {
+            assert_eq!(index == 0, block.get("stateOverrides").is_some());
+            for call in block["calls"].as_array().unwrap() {
+                assert!(funded.contains(&&call["from"].as_str().unwrap().to_string()));
+                assert!(call["gas"].is_string());
+                let mutates = call.get("value").is_some()
+                    || call["input"]
+                        .as_str()
+                        .is_some_and(|input| input.starts_with(SELECTOR_TRANSFER));
+                assert!(mutates, "{call}");
+            }
+        }
+        // The same seed draws the same simulation; without tokens or wrapped ether, only
+        // ether moves.
+        assert_eq!(
+            Some(params),
+            mutating_simulation(&mut Prng::new(9), &senders, &recipients, &contracts)
+        );
+        let ether_only = mutating_simulation(
+            &mut Prng::new(9),
+            &senders,
+            &[],
+            &MutatingContracts::default(),
+        )
+        .unwrap();
+        for block in ether_only[0]["blockStateCalls"].as_array().unwrap() {
+            for call in block["calls"].as_array().unwrap() {
+                assert_eq!(call["value"], TRANSFER_VALUE);
+                assert!(call.get("input").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn transfer_results_and_hex_words() {
+        assert!(simulated_transfers_succeed(&json!([{"calls": [
+            {"status": "0x1", "returnData": "0x"},
+            {"status": "0x1", "returnData": format!("0x{:064x}", 1)},
+        ]}])));
+        assert!(!simulated_transfers_succeed(&json!([{"calls": [
+            {"status": "0x1", "returnData": format!("0x{:064x}", 0)},
+        ]}])));
+        assert!(!simulated_transfers_succeed(
+            &json!([{"calls": [{"status": "0x0", "returnData": "0x"}]}])
+        ));
+        let eight = json!(vec![json!({"calls": [{"status": "0x1"}]}); MUTATING_BLOCKS]);
+        assert!(all_mutating_blocks_succeed(&eight));
+        assert!(!all_mutating_blocks_succeed(
+            &json!([{"calls": [{"status": "0x1"}]}])
+        ));
+        assert!(same_number("0x00ff", "0xFF"));
+        assert!(same_number("0x0", "0x"));
+        assert!(!same_number("0x1", "0x10"));
+        assert!(!same_number("1", "1"));
+        assert_eq!(abi_word(1000), format!("{:0>64}", "3e8"));
+        assert_eq!(quantity_word("0x38d7ea4c68000").unwrap().len(), 64);
+        assert!(quantity_word("38d7").is_none());
+        assert_eq!(fresh_address(&mut Prng::new(3)).len(), 42);
+        assert!(abi_address(&fresh_address(&mut Prng::new(3))).is_some());
     }
 
     #[test]

@@ -69,6 +69,26 @@ pub const HEAD_RELATIVE_TARGETS: &[&str] = &[
     "debug_traceBlockByHash",
 ];
 
+/// Targets with a cold pool: historical reads that a node can keep in memory once served.
+/// A cold pool lives in the [`COLD_DIR`] subdirectory of a workload, as a workload bundle
+/// of its own, so the targets above never draw from it.
+pub const COLD_TARGETS: &[&str] = &[
+    "eth_getTransactionReceipt",
+    "eth_getBlockByNumber",
+    "eth_getBlockByHash",
+    "eth_getBlockReceipts",
+];
+
+pub const COLD_DIR: &str = "cold";
+
+/// Splits `target:variant` into its parts; a bare `target` has no variant.
+pub fn split_key(key: &str) -> (&str, Option<&str>) {
+    match key.split_once(':') {
+        Some((target, variant)) => (target, Some(variant)),
+        None => (key, None),
+    }
+}
+
 pub fn class_of(target: &str) -> Option<Class> {
     TARGETS
         .iter()
@@ -179,6 +199,21 @@ pub struct Target {
 }
 
 impl Target {
+    /// The same target with only the requests of one variant.
+    pub fn only_variant(&self, variant: &str) -> Target {
+        Target {
+            name: self.name.clone(),
+            class: self.class,
+            requests: self
+                .requests
+                .iter()
+                .filter(|request| request.variant == variant)
+                .cloned()
+                .collect(),
+            rejected: 0,
+        }
+    }
+
     pub fn info(&self) -> TargetInfo {
         let mut variants = BTreeMap::new();
         for request in &self.requests {
@@ -486,6 +521,24 @@ mod tests {
         assert!(MixWeights::resolve(&[("eth_nope".to_string(), 1.0)], &pools).is_err());
         assert!(MixWeights::resolve(&[("eth_call".to_string(), -1.0)], &pools).is_err());
         assert!(MixWeights::resolve(&[("eth_call".to_string(), 0.0)], &pools).is_err());
+    }
+
+    #[test]
+    fn keys_and_variant_filters() {
+        assert_eq!(split_key("eth_call"), ("eth_call", None));
+        assert_eq!(
+            split_key("eth_simulateV1:8block_mutating"),
+            ("eth_simulateV1", Some("8block_mutating"))
+        );
+        let full = target("eth_getBlockByNumber", &[("hashes", 3), ("full", 2)]);
+        let only = full.only_variant("full");
+        assert_eq!(only.name, "eth_getBlockByNumber");
+        assert_eq!(only.requests.len(), 2);
+        assert!(only.requests.iter().all(|r| r.variant == "full"));
+        assert!(full.only_variant("latest").requests.is_empty());
+        for name in COLD_TARGETS {
+            assert_eq!(class_of(name), Some(Class::Medium), "{name}");
+        }
     }
 
     #[test]

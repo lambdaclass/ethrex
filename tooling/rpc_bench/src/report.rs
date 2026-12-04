@@ -199,6 +199,19 @@ pub fn bench_markdown(report: &BenchReport) -> String {
     if !report.notes.is_empty() {
         let _ = writeln!(out, "\nNotes:\n- {}", report.notes.join("\n- "));
     }
+    if !report.cold_pools.is_empty() {
+        let pools: Vec<String> = report
+            .cold_pools
+            .iter()
+            .map(|p| {
+                format!(
+                    "- {}: {} of {} cold requests sent",
+                    p.target, p.used, p.entries
+                )
+            })
+            .collect();
+        let _ = writeln!(out, "\nCold pools:\n{}", pools.join("\n"));
+    }
 
     let mut engine_rows = Vec::new();
     if let Some(idle) = &report.idle_engine {

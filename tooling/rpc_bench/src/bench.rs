@@ -30,6 +30,10 @@ pub enum Mode {
     Sweep,
     /// One weighted mix of all targets at each `--rate`.
     Mix,
+    /// Step each cold target (the workload's `cold/` pool) through `--rates-cold`,
+    /// sending every request at most once, so each reads a block nothing else in the run
+    /// has read.
+    ColdSweep,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -54,7 +58,8 @@ pub struct BenchArgs {
     pub h2_streams: usize,
     #[arg(long, value_enum, default_value_t = Mode::Sweep)]
     pub mode: Mode,
-    /// Only these targets (comma-separated names).
+    /// Only these targets (comma-separated names). In a sweep, `target:variant` sweeps
+    /// one variant of a target on its own.
     #[arg(long, value_delimiter = ',')]
     pub targets: Vec<String>,
     /// Only targets of these classes.
@@ -72,6 +77,10 @@ pub struct BenchArgs {
     /// Sweep rates for batch requests (batches/s).
     #[arg(long, value_parser = parse_rate, value_delimiter = ',', default_value = "20,100,500")]
     pub rates_batch: Vec<f64>,
+    /// Cold-sweep rates. Every request of a cold sweep is new, so a target needs as many
+    /// cold requests as all its steps send together.
+    #[arg(long, value_parser = parse_rate, value_delimiter = ',', default_value = "20,100")]
+    pub rates_cold: Vec<f64>,
     /// Mix rates (requests/s); each is one step.
     #[arg(long = "rate", value_parser = parse_rate, value_delimiter = ',', default_value = "200,500")]
     pub mix_rates: Vec<f64>,
@@ -168,6 +177,9 @@ pub enum Picker {
     Single(usize),
     /// `(pool, variant)` slots with cumulative probabilities.
     Mix(Vec<(usize, usize, f64)>),
+    /// The entries of one pool in order from `start`, each sent once; the step ends when
+    /// they run out.
+    Sequence { pool: usize, start: usize },
 }
 
 impl Picker {
@@ -186,7 +198,7 @@ impl Picker {
 
     fn pools(&self) -> Vec<usize> {
         let mut pools: Vec<usize> = match self {
-            Picker::Single(pool) => vec![*pool],
+            Picker::Single(pool) | Picker::Sequence { pool, .. } => vec![*pool],
             Picker::Mix(slots) => slots.iter().map(|s| s.0).collect(),
         };
         pools.sort_unstable();
@@ -206,10 +218,23 @@ impl Picker {
                 let at = slots.partition_point(|s| s.2 <= r).min(slots.len() - 1);
                 (slots[at].0, slots[at].1)
             }
+            Picker::Sequence { .. } => return self.pick_slot(pools, rng, 0),
         };
         let entries = pools.get(pool_index)?.by_variant.get(variant)?;
         let entry = *rng.pick(entries)?;
         Some((pool_index, entry))
+    }
+
+    /// The request for the `slot`-th send of a step. Only a sequence looks at `slot`; it
+    /// returns `None` once its entries run out.
+    fn pick_slot(&self, pools: &[Pool], rng: &mut Prng, slot: usize) -> Option<(usize, usize)> {
+        match self {
+            Picker::Sequence { pool, start } => {
+                let entry = start.checked_add(slot)?;
+                (entry < pools.get(*pool)?.entries.len()).then_some((*pool, entry))
+            }
+            _ => self.pick(pools, rng),
+        }
     }
 }
 
@@ -405,7 +430,14 @@ pub async fn run_open_loop(
             let mut lag = new_histogram();
             let mut scheduled: Vec<Vec<u64>> =
                 pools.iter().map(|p| vec![0; p.variants.len()]).collect();
-            for offset in Schedule::new(rate, duration, arrival, seed) {
+            for (slot, offset) in Schedule::new(rate, duration, arrival, seed).enumerate() {
+                let Some((pool, entry)) = picker.pick_slot(&pools, &mut rng, slot) else {
+                    // A sequence ends the step when it has sent every entry once.
+                    if matches!(picker, Picker::Sequence { .. }) {
+                        break;
+                    }
+                    bail!("the picker found no request");
+                };
                 let intended = start + offset;
                 let now = std::time::Instant::now();
                 if intended > now {
@@ -414,9 +446,6 @@ pub async fn run_open_loop(
                 lag.saturating_record(micros(
                     std::time::Instant::now().saturating_duration_since(intended),
                 ));
-                let Some((pool, entry)) = picker.pick(&pools, &mut rng) else {
-                    bail!("the picker found no request");
-                };
                 scheduled[pool][pools[pool].entries[entry].variant] += 1;
                 let job = Job {
                     pool,
@@ -545,7 +574,25 @@ pub struct BenchReport {
     /// Targets dropped from a mix and other deviations from the requested plan.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// How much of each cold pool a cold sweep used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cold_pools: Vec<ColdPoolUsage>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColdPoolUsage {
+    pub target: String,
+    /// Requests in the pool; no two read the same block.
+    pub entries: usize,
+    /// Requests sent from it, each once.
+    pub used: usize,
+}
+
+/// What a cold sweep can and cannot promise, written into its report.
+pub const COLD_SWEEP_NOTE: &str = "cold sweep: every request reads a block that no other \
+request of the pool reads, and none is sent twice. The results were not cached by the node \
+only if it was started after the harvest (which reads every cold request once) and served \
+no earlier cold sweep; the operating system's page cache may still hold the data.";
 
 /// The node's state as seen by the health gate.
 #[derive(Debug, Clone, Copy)]
@@ -749,27 +796,38 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     };
     let total_before = monitor.snapshot().await;
 
-    let selected: Vec<(&str, Class)> = TARGETS
-        .iter()
-        .copied()
-        .filter(|(name, class)| {
-            (args.targets.is_empty() || args.targets.iter().any(|t| t == name))
-                && (args.classes.is_empty()
-                    || args.classes.iter().any(|c| Class::from(*c) == *class))
-        })
-        .collect();
+    // Sweep units in catalog order: a whole target, or one of its variants when
+    // `--targets` names `target:variant`.
+    let mut selected: Vec<(&str, Class, Option<&str>)> = Vec::new();
+    for (name, class) in TARGETS.iter().copied() {
+        if !(args.classes.is_empty() || args.classes.iter().any(|c| Class::from(*c) == class)) {
+            continue;
+        }
+        if args.targets.is_empty() {
+            selected.push((name, class, None));
+            continue;
+        }
+        for wanted in &args.targets {
+            let (target, variant) = workload::split_key(wanted);
+            if target == name && !selected.contains(&(name, class, variant)) {
+                selected.push((name, class, variant));
+            }
+        }
+    }
     for wanted in &args.targets {
+        let (target, variant) = workload::split_key(wanted);
         ensure!(
-            workload::class_of(wanted).is_some(),
+            workload::class_of(target).is_some() && variant.is_none_or(|v| !v.is_empty()),
             "unknown target {wanted:?}"
         );
     }
+    let mut cold_pools = Vec::new();
 
     let mut steps = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     match args.mode {
         Mode::Sweep => {
-            for (name, class) in selected {
+            for (name, class, variant) in selected {
                 if workload.target(name).is_none_or(|t| t.requests.is_empty()) {
                     eprintln!("skipping {name}: no requests in the workload");
                     continue;
@@ -791,12 +849,30 @@ pub async fn run(args: BenchArgs) -> Result<()> {
                     steps.push(StepReport::skipped(name, Some(class), 0.0, reason));
                     continue;
                 }
+                let only_variant;
+                let (target, label) = match variant {
+                    None => (target, name.to_string()),
+                    Some(variant) => {
+                        only_variant = target.only_variant(variant);
+                        let label = workload::variant_label(name, variant);
+                        if only_variant.requests.is_empty() {
+                            eprintln!("skipping {label}: no requests of that variant");
+                            continue;
+                        }
+                        (&only_variant, label)
+                    }
+                };
                 let pools = Arc::new(vec![Pool::from_target(target)?]);
                 let picker = Picker::Single(0);
                 let mut give_up: Option<String> = None;
                 for &rate in rates_for(&args, class) {
                     if let Some(reason) = &give_up {
-                        steps.push(StepReport::skipped(name, Some(class), rate, reason.clone()));
+                        steps.push(StepReport::skipped(
+                            &label,
+                            Some(class),
+                            rate,
+                            reason.clone(),
+                        ));
                         continue;
                     }
                     let step = run_step(
@@ -804,7 +880,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
                         &config,
                         &client,
                         &monitor,
-                        name,
+                        &label,
                         Some(class),
                         pools.clone(),
                         &picker,
@@ -892,6 +968,108 @@ pub async fn run(args: BenchArgs) -> Result<()> {
                 tokio::time::sleep(args.cooldown).await;
             }
         }
+        Mode::ColdSweep => {
+            ensure!(
+                selected.iter().all(|(_, _, variant)| variant.is_none()),
+                "a cold sweep runs whole targets; drop the :variant from --targets"
+            );
+            let cold_dir = args.workload.join(workload::COLD_DIR);
+            ensure!(
+                cold_dir.join("workload.json").exists(),
+                "{} has no cold pool; harvest one with --cold-blocks",
+                args.workload.display()
+            );
+            let cold = Workload::load(&cold_dir)?;
+            let plan: Vec<(&str, Class, Pool)> = selected
+                .iter()
+                .filter_map(|(name, class, _)| {
+                    let target = cold.target(name).filter(|t| !t.requests.is_empty())?;
+                    Some(Pool::from_target(target).map(|pool| (*name, *class, pool)))
+                })
+                .collect::<Result<_>>()?;
+            ensure!(
+                !plan.is_empty(),
+                "no selected target has a cold pool (cold targets: {})",
+                workload::COLD_TARGETS.join(", ")
+            );
+            // Steps never reuse a request, so the whole plan must fit before any load.
+            let needed: u64 = args
+                .rates_cold
+                .iter()
+                .map(|rate| Schedule::new(*rate, args.duration, args.arrival, 0).expected_len())
+                .sum();
+            let short: Vec<String> = plan
+                .iter()
+                .filter(|(_, _, pool)| (pool.entries.len() as u64) < needed)
+                .map(|(name, _, pool)| format!("{name} has {}", pool.entries.len()))
+                .collect();
+            ensure!(
+                short.is_empty(),
+                "a cold sweep at {:?} req/s for {:?} per step sends {needed} requests per target, \
+                 but {}; harvest with a larger --cold-blocks, or lower --rates-cold or --duration",
+                args.rates_cold,
+                args.duration,
+                short.join(", ")
+            );
+            notes.push(COLD_SWEEP_NOTE.to_string());
+            for (name, class, pool) in plan {
+                let entries = pool.entries.len();
+                let pools = Arc::new(vec![pool]);
+                let mut used = 0usize;
+                let mut give_up: Option<String> = None;
+                for &rate in &args.rates_cold {
+                    if let Some(reason) = &give_up {
+                        steps.push(StepReport::skipped(name, Some(class), rate, reason.clone()));
+                        continue;
+                    }
+                    let picker = Picker::Sequence {
+                        pool: 0,
+                        start: used,
+                    };
+                    let step = run_step(
+                        &args,
+                        &config,
+                        &client,
+                        &monitor,
+                        name,
+                        Some(class),
+                        pools.clone(),
+                        &picker,
+                        rate,
+                        steps.len() as u64,
+                    )
+                    .await?;
+                    used += step
+                        .total
+                        .as_ref()
+                        .map_or(0, |total| total.counters.scheduled as usize);
+                    if let Some(total) = &step.total
+                        && total.error_rate > args.max_error_rate
+                    {
+                        give_up = Some(format!(
+                            "previous rate failed {:.0}% of requests",
+                            total.error_rate * 100.0
+                        ));
+                    }
+                    if step.skipped.is_some() {
+                        give_up = step.skipped.clone();
+                    }
+                    if used >= entries && give_up.is_none() {
+                        notes.push(format!(
+                            "cold sweep: {name} used its whole pool of {entries} at {rate} req/s"
+                        ));
+                        give_up = Some("the cold pool is used up".to_string());
+                    }
+                    steps.push(step);
+                    tokio::time::sleep(args.cooldown).await;
+                }
+                cold_pools.push(ColdPoolUsage {
+                    target: name.to_string(),
+                    entries,
+                    used,
+                });
+            }
+        }
     }
 
     let engine_total = Monitor::delta(&total_before, &monitor.snapshot().await);
@@ -921,6 +1099,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         engine_total,
         steps,
         notes,
+        cold_pools,
     };
     report::write_json(&args.report, &report)?;
     println!("{}", report::bench_markdown(&report));
@@ -1020,6 +1199,20 @@ mod tests {
                 "share {share} vs {expected}"
             );
         }
+    }
+
+    #[test]
+    fn a_sequence_sends_each_entry_once_in_order() {
+        let pools = vec![pool("eth_a", &["x", "y"])];
+        let picker = Picker::Sequence { pool: 0, start: 4 };
+        let mut rng = Prng::new(1);
+        let picked: Vec<_> = (0..4)
+            .map(|slot| picker.pick_slot(&pools, &mut rng, slot))
+            .collect();
+        assert_eq!(picked, vec![Some((0, 4)), Some((0, 5)), None, None]);
+        assert_eq!(picker.pools(), vec![0]);
+        // A sequence draws nothing from the generator.
+        assert_eq!(rng.next_u64(), Prng::new(1).next_u64());
     }
 
     #[test]
