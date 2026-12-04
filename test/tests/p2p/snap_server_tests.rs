@@ -1308,3 +1308,36 @@ async fn storage_ranges_origin_past_the_last_slot_proves_absence() -> Result<(),
     assert!(!should_continue);
     Ok(())
 }
+
+/// An account with no slots in the range after a served range ends the reply with that
+/// range, so the reply carries the proof of the served range and none for the account
+/// after it, whose slots all precede the starting hash.
+#[tokio::test]
+async fn storage_ranges_leave_a_later_account_without_slots_unproved() -> Result<(), SnapError> {
+    let first = H256::from_low_u64_be(0xaaaa);
+    let behind_origin = H256::from_low_u64_be(0x1111);
+    let (store, root) = setup_storage_state(&[(first, 8), (behind_origin, 2)])?;
+    let request = |account_hashes| GetStorageRanges {
+        id: 0,
+        root_hash: root,
+        account_hashes,
+        starting_hash: storage_key(3),
+        limit_hash: *HASH_MAX,
+        response_bytes: MAX_RESPONSE_BYTES,
+    };
+
+    let first_only = process_storage_ranges_request(request(vec![first]), store.clone())
+        .await
+        .unwrap();
+    let res = process_storage_ranges_request(request(vec![first, behind_origin]), store)
+        .await
+        .unwrap();
+
+    let first_range: Vec<H256> = (3..=8).map(storage_key).collect();
+    assert_eq!(slot_hashes(&res), vec![first_range]);
+    assert_eq!(
+        res.proof, first_only.proof,
+        "the reply must carry the proof of the first range only"
+    );
+    Ok(())
+}
