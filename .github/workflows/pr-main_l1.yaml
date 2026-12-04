@@ -277,6 +277,34 @@ jobs:
       - name: Run fuzz-diff's tests and the quick differential run
         run: cargo test --release -p fuzz-diff -- --nocapture
 
+  # Runs a pinned set of EEST state tests through geth's `evm statetest` and
+  # `ethrex-evm statetest` and diffs their EIP-3155 traces with goevmlab's own
+  # drivers and comparison, so a change to LEVM's execution or tracing that
+  # goevmlab could no longer consume fails here. See
+  # tooling/ethrex-evm/README.md.
+  goevmlab-trace-compat:
+    name: goevmlab trace compatibility
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Setup Rust Environment
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l1
+
+      # The runner's Go fetches the toolchain goevmlab-check/go.mod asks for.
+      - name: Compare traces with geth through goevmlab
+        env:
+          GOTOOLCHAIN: auto
+        run: tooling/ethrex-evm/goevmlab-check/run.sh
+
   engine-ef-tests:
     name: Engine EF tests
     needs: detect-changes
