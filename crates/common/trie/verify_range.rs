@@ -48,6 +48,14 @@ pub fn verify_range(
         )));
     }
 
+    // The range starts at the left bound, so no key may precede it, even in a reply without a
+    // proof
+    if keys.first().is_some_and(|first| first < left_bound) {
+        return Err(TrieError::Verify(String::from(
+            "key range starts before the left bound",
+        )));
+    }
+
     let mut trie = Trie::stateless();
 
     // Special Case: No proofs given, the range is expected to be the full set of leaves
@@ -77,13 +85,6 @@ pub fn verify_range(
         } else {
             return Ok(false);
         };
-    }
-
-    // The range starts at the left bound, so no key may precede it
-    if keys[0] < *left_bound {
-        return Err(TrieError::Verify(String::from(
-            "key range starts before the left bound",
-        )));
     }
 
     let last_key = keys.last().unwrap();

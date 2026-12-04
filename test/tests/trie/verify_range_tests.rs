@@ -53,6 +53,25 @@ fn verify_range_rejects_key_before_left_bound() {
 }
 
 #[test]
+fn verify_range_without_proof_rejects_key_before_left_bound() {
+    // The trie holds the keys 25-100, written as i -> [i;32]
+    let mut trie = Trie::new_temp();
+    for k in 25..100_u8 {
+        trie.insert([k; 32].to_vec(), [k; 32].to_vec()).unwrap()
+    }
+    let root = trie.hash(&NativeCrypto).unwrap();
+    // A reply without a proof holds every key of the trie
+    let keys = (25_u8..100).map(|i| H256([i; 32])).collect::<Vec<_>>();
+    let values = (25_u8..100).map(|i| [i; 32].to_vec()).collect::<Vec<_>>();
+    // The trie matches the root, but its first key, 25, lies before the left bound
+    let left_bound = H256([26; 32]);
+    assert!(verify_range(root, &left_bound, &keys, &values, &[]).is_err());
+    // From a left bound at or before the first key, the same reply is accepted
+    assert!(!verify_range(root, &H256([25; 32]), &keys, &values, &[]).unwrap());
+    assert!(!verify_range(root, &H256::zero(), &keys, &values, &[]).unwrap());
+}
+
+#[test]
 fn verify_range_regular_case_only_branch_nodes() {
     // The trie will have keys and values ranging from 25-100
     // We will prove the range from 50-75
