@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
-    cache::{PARALLEL_BUILD_MIN_TXS, TraceCacheKey, TracerCacheSpec, map_each_in_order},
+    cache::{
+        MAX_KEPT_TRACE_BYTES, PARALLEL_BUILD_MIN_TXS, TraceCacheKey, TracerCacheSpec,
+        map_each_in_order,
+    },
     eth::{
         RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking_with_timeout,
         transaction::simulation_gas_limit,
@@ -580,8 +583,11 @@ async fn cached_block_trace(
         trace_block(block, tracer, reexec, deadline, context.clone(), |output| {
             let mut json =
                 serde_json::to_vec(&output).map_err(|error| RpcErr::Internal(error.to_string()))?;
-            // The cache charges the length, so the trace must not keep spare capacity.
-            json.shrink_to_fit();
+            // The cache charges the length, so a trace it keeps must not keep spare
+            // capacity; one too long to keep is not copied to shed it.
+            if json.len() <= MAX_KEPT_TRACE_BYTES {
+                json.shrink_to_fit();
+            }
             Ok(Bytes::from(json))
         })
         .await
@@ -1258,6 +1264,89 @@ mod tests {
             };
             assert_eq!(again, raw);
         }
+    }
+
+    /// The senders and hashes recovered ahead of a trace SHALL be the ones each
+    /// transaction gives on its own, and a block with enough transactions for them to be
+    /// recovered in parallel SHALL be traced as the blockchain traces it without them.
+    #[tokio::test]
+    async fn senders_recovered_ahead_leave_traces_unchanged() {
+        let (store, _) = store().await;
+        let second = store.get_block_header(2).unwrap().unwrap();
+        let transfers: Vec<Transaction> = (6..6 + 2 * PARALLEL_BUILD_MIN_TXS as u64)
+            .map(|nonce| {
+                signed(
+                    nonce,
+                    TxKind::Call(Address::repeat_byte(0xe2)),
+                    1,
+                    vec![],
+                    21_000,
+                )
+            })
+            .collect();
+        let third = add_block(&store, &second, transfers).await;
+        // Read back from the store, so no sender or hash is known yet.
+        let read = async || {
+            store
+                .get_block_by_hash(third.hash())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        let recovered = read().await;
+        recover_senders(std::iter::once(&recovered));
+        let alone = read().await;
+        for (ahead, own) in recovered
+            .body
+            .transactions
+            .iter()
+            .zip(&alone.body.transactions)
+        {
+            let Transaction::EIP1559Transaction(inner) = ahead else {
+                panic!("the fixture signs EIP-1559 transactions");
+            };
+            assert_eq!(
+                inner.sender_cache.get().copied(),
+                Some(own.sender(&NativeCrypto).unwrap())
+            );
+            assert_eq!(
+                inner.inner_hash.get().copied(),
+                Some(own.hash(&NativeCrypto))
+            );
+        }
+
+        let context = context_without_p2p(store.clone());
+        let req = request(
+            "debug_traceBlockByHash",
+            json!([format!("{:#x}", third.hash()), {}]),
+        );
+        let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, context.clone()).await else {
+            panic!("expected a serialized result");
+        };
+        let parents = context
+            .blockchain
+            .trace_parents(third.parent_hash, DEFAULT_REEXEC)
+            .await
+            .unwrap();
+        let direct: BlockTrace<CallTraceFrame> = context
+            .blockchain
+            .trace_block_calls_with_cancel(
+                &read().await,
+                parents,
+                false,
+                false,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(hash, trace)| (hash, trace.into_iter().next().unwrap()).into())
+            .collect();
+        assert_eq!(direct.len(), 2 * PARALLEL_BUILD_MIN_TXS);
+        assert_eq!(
+            raw.as_ref(),
+            serde_json::to_vec(&direct).unwrap().as_slice()
+        );
     }
 
     /// A block trace SHALL be kept per block and tracer configuration: asked for again, by

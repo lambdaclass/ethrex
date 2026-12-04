@@ -53,6 +53,9 @@ const TRACE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// Shards the trace cache is split into: fewer than the others', so a trace of up to a
 /// quarter of the budget can be kept.
 const TRACE_CACHE_SHARDS: usize = 4;
+/// Longest serialized trace the trace cache keeps.
+pub(crate) const MAX_KEPT_TRACE_BYTES: usize =
+    TRACE_CACHE_BYTES / TRACE_CACHE_SHARDS - ENTRY_OVERHEAD;
 /// Bytes charged per entry beyond its result: the key, the LRU node and its table slot.
 const ENTRY_OVERHEAD: usize = 128;
 /// Fewest transactions for which a build recovers senders and builds results in parallel.
