@@ -269,6 +269,19 @@ const REORG_RETURN: Shape = Shape {
     finalize_after: false,
 };
 
+/// [`REORG_RETURN`], then `A` on to 140: the first layer built on the disk state after
+/// the return commits at 135, which it can only do once the overlay is gone.
+const REORG_RETURN_LONG: Shape = Shape {
+    setup: &[live(A, 1, 134, false), Step::StoreSideChain],
+    workload: &[
+        Step::DeepReorg { branch: B, to: 15 },
+        Step::Forkchoice { branch: A, to: 6 },
+        live(A, 7, 140, false),
+    ],
+    finalizes: false,
+    finalize_after: false,
+};
+
 /// A full-sync batch of 300 blocks: layers commit by depth while the canonical head
 /// stays at genesis until the batch ends.
 const FULL_SYNC: Shape = Shape {
@@ -452,6 +465,7 @@ const CASES: &[Case] = &[
     case("after-reorg/fork-above-pivot/forkchoice-after-write-20", &REORG_FORK_ABOVE_PIVOT, ForkchoiceAfterWrite, AtBlock(20), Head::At(B2, 20)),
     case("after-reorg/return/forkchoice-after-write", &REORG_RETURN, ForkchoiceAfterWrite, Nth(2), Head::At(A, 6)),
     case("after-reorg/return/forkchoice-after-write-20", &REORG_RETURN, ForkchoiceAfterWrite, AtBlock(20), Head::At(A, 20)),
+    case("after-reorg/return/trie-after-write", &REORG_RETURN_LONG, TrieAfterWrite, AtBlock(7), Head::At(A, 135)),
     case("reorg-long/trie-after-write", &REORG_LONG, TrieAfterWrite, Nth(1), Head::At(B, 140)),
     // Full-sync batch: the canonical head stays at genesis while layers commit by depth,
     // so startup adopts the journaled block whose state is on disk.
