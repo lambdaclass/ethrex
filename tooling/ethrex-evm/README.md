@@ -49,6 +49,9 @@ Output, as geth prints it:
 
 The flags take the values geth's do: memory and return data are left out of the trace unless
 `--trace.nomemory=false` or `--trace.noreturndata=false`. `--trace.format` accepts only `json`.
+Results name each case's fork as its fixture does (`Paris` or `Merge` for the Merge), and
+`--statetest.fork` selects by that name; for the Merge either name works (geth takes only the
+fixture's).
 
 ### Differences from geth's output
 

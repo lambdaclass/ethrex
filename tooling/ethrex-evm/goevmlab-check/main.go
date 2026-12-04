@@ -32,7 +32,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/holiman/goevmlab/evms"
@@ -86,8 +88,10 @@ func run() int {
 				var stalled stalledError
 				if errors.As(err, &stalled) {
 					// The stalled child can't take another test, and
-					// closing it would wait on it: stop here.
+					// closing it would wait on it: kill the clients
+					// and stop here.
 					fmt.Printf("FAIL %s %s\n%v\n", fixture, test.name, err)
+					killDescendants()
 					os.Exit(1)
 				}
 				fmt.Printf("FAIL %s %s\n%v\n", fixture, test.name, err)
@@ -195,6 +199,46 @@ func bounded(name string, timeout time.Duration, f func() error) error {
 		return err
 	case <-time.After(timeout):
 		return stalledError{fmt.Sprintf("%s did not finish within %v (no state root?)", name, timeout)}
+	}
+}
+
+// killDescendants kills every process this one started, directly or not, so a
+// stalled client does not outlive the check. goevmlab's drivers own their
+// exec.Cmd values, so the processes are found through /proc (Linux).
+func killDescendants() {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot list processes to kill: %v\n", err)
+		return
+	}
+	children := make(map[int][]int)
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		stat, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		// The command name, in parentheses, may hold spaces: the parent
+		// pid is the second field after its closing parenthesis.
+		fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
+		if len(fields) < 2 {
+			continue
+		}
+		if ppid, err := strconv.Atoi(fields[1]); err == nil {
+			children[ppid] = append(children[ppid], pid)
+		}
+	}
+	queue := []int{os.Getpid()}
+	for len(queue) > 0 {
+		pid := queue[0]
+		queue = queue[1:]
+		for _, child := range children[pid] {
+			_ = syscall.Kill(child, syscall.SIGKILL)
+			queue = append(queue, child)
+		}
 	}
 }
 
