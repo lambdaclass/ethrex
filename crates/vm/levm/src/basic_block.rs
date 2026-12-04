@@ -14,15 +14,15 @@
 //! so exceptional halt reasons (e.g. `StackUnderflow` vs `OutOfGas` ordering) match consensus
 //! byte-for-byte. Tracing (`TRACED`) and EIP-8141 validation (`VALIDATING`) bypass fusion.
 
-use crate::{
-    call_frame::CallFrame,
-    opcode_handlers::{
-        arithmetic::wrapping_mul,
-        bitwise_comparison::{shift_left, shift_right, store_u64},
-    },
+#[cfg(not(feature = "perf_opcode_timings"))]
+use crate::opcode_handlers::{
+    arithmetic::wrapping_mul,
+    bitwise_comparison::{shift_left, shift_right, store_u64},
 };
+#[cfg(not(feature = "perf_opcode_timings"))]
+use ethrex_common::U256;
 use ethrex_common::{
-    H256, U256,
+    H256,
     types::{BYTECODE_PADDING, Code},
 };
 use std::{
@@ -744,11 +744,10 @@ impl BasicBlockTable {
         })
     }
 
-    /// Returns a pointer to the quickened dispatch buffer (same padded length as
-    /// `Code::dispatch_buf()`).
+    /// Returns the quickened dispatch buffer (same padded length as `Code::dispatch_buf()`).
     #[inline(always)]
-    pub fn quickened_ptr(&self) -> *const u8 {
-        self.quickened.as_ptr()
+    pub fn quickened(&self) -> &[u8] {
+        &self.quickened
     }
 
     /// Logical bytecode length this table was analyzed for.
@@ -786,6 +785,7 @@ impl BasicBlockTable {
     }
 }
 
+#[cfg(not(feature = "perf_opcode_timings"))]
 #[inline(always)]
 fn u256_from_20_be(bytes: &[u8; 20]) -> U256 {
     let limb0 = u64::from_be_bytes([
@@ -798,8 +798,23 @@ fn u256_from_20_be(bytes: &[u8; 20]) -> U256 {
     U256([limb0, limb1, limb2, 0])
 }
 
+/// Zero-copy borrowed view of immutable `CallFrame` metadata used by `execute_fused_block_regs`
+/// so the caller's dispatch loop can keep `pc`, `sp`, `gas`, stack slice, and memory reference
+/// pinned in registers without copying frame fields on every inner-loop entry.
+#[cfg(not(feature = "perf_opcode_timings"))]
+pub(crate) struct FusedBlockEnv<'a> {
+    pub(crate) to: &'a [u8; 20],
+    pub(crate) msg_sender: &'a [u8; 20],
+    pub(crate) msg_value: &'a U256,
+    pub(crate) calldata_len: usize,
+    pub(crate) bytecode_len: usize,
+    pub(crate) sub_return_data_len: usize,
+    pub(crate) memory_len: usize,
+}
+
 /// Executes a verified fused basic block `[start_pc .. end_pc)` with zero per-opcode gas or
-/// stack bounds checks.
+/// stack bounds checks, taking `sp` directly and returning the updated `(pc, sp)` in registers.
+#[cfg(not(feature = "perf_opcode_timings"))]
 #[inline]
 #[expect(
     unsafe_code,
@@ -808,11 +823,17 @@ fn u256_from_20_be(bytes: &[u8; 20]) -> U256 {
     clippy::indexing_slicing,
     reason = "caller verified gas, stack depth bounds, and analyzed bytecode range"
 )]
-pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc: usize) {
+pub(crate) fn execute_fused_block_regs(
+    stack_values: &mut [U256; crate::constants::STACK_LIMIT],
+    dispatch_buf: &[u8],
+    env: &FusedBlockEnv<'_>,
+    start_pc: usize,
+    end_pc: usize,
+    mut sp: usize,
+) -> (usize, usize) {
     let mut pc = start_pc;
-    let mut sp = frame.stack.offset;
-    let vals = frame.stack.values.as_mut_ptr();
-    let buf = frame.bytecode.dispatch_buf().as_ptr();
+    let vals = stack_values.as_mut_ptr();
+    let buf = dispatch_buf.as_ptr();
 
     while pc < end_pc {
         let op_pc = pc;
@@ -1033,27 +1054,27 @@ pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc
             },
             0x30 => {
                 sp -= 1;
-                unsafe { *vals.add(sp) = u256_from_20_be(&frame.to.0) };
+                unsafe { *vals.add(sp) = u256_from_20_be(env.to) };
             }
             0x33 => {
                 sp -= 1;
-                unsafe { *vals.add(sp) = u256_from_20_be(&frame.msg_sender.0) };
+                unsafe { *vals.add(sp) = u256_from_20_be(env.msg_sender) };
             }
             0x34 => {
                 sp -= 1;
-                unsafe { *vals.add(sp) = frame.msg_value };
+                unsafe { *vals.add(sp) = *env.msg_value };
             }
             0x36 => {
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), frame.calldata.len() as u64) };
+                unsafe { store_u64(&mut *vals.add(sp), env.calldata_len as u64) };
             }
             0x38 => {
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), frame.bytecode.len() as u64) };
+                unsafe { store_u64(&mut *vals.add(sp), env.bytecode_len as u64) };
             }
             0x3D => {
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), frame.sub_return_data.len() as u64) };
+                unsafe { store_u64(&mut *vals.add(sp), env.sub_return_data_len as u64) };
             }
             0x58 => {
                 sp -= 1;
@@ -1061,7 +1082,7 @@ pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc
             }
             0x59 => {
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), frame.memory.len() as u64) };
+                unsafe { store_u64(&mut *vals.add(sp), env.memory_len as u64) };
             }
             _ => {
                 unreachable!("unexpected opcode {op:#x} inside fused basic block");
@@ -1069,8 +1090,7 @@ pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc
         }
     }
 
-    frame.stack.offset = sp;
-    frame.pc = pc;
+    (pc, sp)
 }
 
 #[cfg(test)]
