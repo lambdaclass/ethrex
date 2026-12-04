@@ -774,11 +774,28 @@ const CODE_METADATA_CACHE_MAX_ENTRIES: usize = (16 * 1024 * 1024) / 64;
 
 /// Reaches a crash point of the storage write path (see [`crate::failpoint`]). Compiles to
 /// nothing outside tests and the `testing` feature.
+/// `$block` is the block the write is about, if any, and `$detail` a closure returning
+/// what it writes, as `key=value` pairs, for the crash report.
 macro_rules! crash_point {
     ($point:ident) => {
-        #[cfg(any(test, feature = "testing"))]
-        crate::failpoint::hit(crate::failpoint::CrashPoint::$point);
+        crash_point!($point, None, String::new)
     };
+    ($point:ident, $block:expr, $detail:expr) => {
+        #[cfg(any(test, feature = "testing"))]
+        crate::failpoint::hit(crate::failpoint::CrashPoint::$point, $block, $detail);
+    };
+}
+
+/// Lowercase hex, for crash reports.
+#[cfg(any(test, feature = "testing"))]
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A block number or `-`, for crash reports.
+#[cfg(any(test, feature = "testing"))]
+fn number_or_dash(number: Option<BlockNumber>) -> String {
+    number.map_or_else(|| "-".to_string(), |n| n.to_string())
 }
 
 /// Key used to persist the `flushed_upto` block number in `MISC_VALUES`.
@@ -2668,9 +2685,17 @@ impl Store {
                 }
             }
 
-            crash_point!(ForkchoiceBeforeWrite);
+            #[cfg(any(test, feature = "testing"))]
+            let detail = || {
+                format!(
+                    "hash={head_hash:#x} safe={} finalized={} prev_latest={latest}",
+                    number_or_dash(safe),
+                    number_or_dash(finalized)
+                )
+            };
+            crash_point!(ForkchoiceBeforeWrite, Some(head_number), detail);
             txn.commit()?;
-            crash_point!(ForkchoiceAfterWrite);
+            crash_point!(ForkchoiceAfterWrite, Some(head_number), detail);
             Ok(())
         })
         .await
@@ -6459,7 +6484,9 @@ impl Store {
         }
         let mut tx = self.backend.begin_write()?;
         write_flushed_upto(tx.as_mut(), block_number)?;
+        crash_point!(FlushedUptoBeforeWrite, Some(block_number), String::new);
         tx.commit()?;
+        crash_point!(FlushedUptoAfterWrite, Some(block_number), String::new);
         mutate_block_buffer(&self.block_data_buffer, |b| {
             b.set_flushed_upto(block_number)
         })
@@ -6605,7 +6632,11 @@ impl Store {
             if rewrite_marker {
                 write_flushed_upto(tx.as_mut(), head)?;
             }
+            #[cfg(any(test, feature = "testing"))]
+            let detail = || format!("reanchor={reanchor} prev_latest={latest}");
+            crash_point!(AnchorBeforeWrite, Some(head), detail);
             tx.commit()?;
+            crash_point!(AnchorAfterWrite, Some(head), detail);
         }
         Ok(())
     }
@@ -6783,6 +6814,8 @@ fn flush_block_data(
         (to_flush, hashes, codes, max_number)
     };
     let flushed_code_hashes: Vec<H256> = codes.iter().map(|(h, _)| *h).collect();
+    #[cfg(any(test, feature = "testing"))]
+    let prev_flushed = max_number;
 
     let mut tx = backend.begin_write()?;
     for b in &to_flush {
@@ -6807,9 +6840,17 @@ fn flush_block_data(
         )?;
     }
     write_flushed_upto(tx.as_mut(), max_number)?;
-    crash_point!(BlockDataBeforeWrite);
+    #[cfg(any(test, feature = "testing"))]
+    let detail = || {
+        let blocks: Vec<String> = to_flush
+            .iter()
+            .map(|b| format!("{}:{:#x}", b.number, b.header.hash()))
+            .collect();
+        format!("prev_flushed={prev_flushed} blocks={}", blocks.join(","))
+    };
+    crash_point!(BlockDataBeforeWrite, Some(max_number), detail);
     tx.commit()?;
-    crash_point!(BlockDataAfterWrite);
+    crash_point!(BlockDataAfterWrite, Some(max_number), detail);
 
     // Phase 3: evict only the exact committed hashes after the commit succeeded.
     mutate_block_buffer(buffer, |b| {
@@ -7469,10 +7510,24 @@ fn commit_to_disk(
     }
 
     if result.is_ok() {
-        crash_point!(TrieBeforeWrite);
+        #[cfg(any(test, feature = "testing"))]
+        let (top, detail) = {
+            let prev_root = disk_state_root(read_view.as_ref()).unwrap_or_default();
+            let top = committed_layers.last().map(|layer| layer.block_number);
+            let journaled = top.is_some_and(&journals_layer);
+            let first = committed_layers.first().map(|layer| layer.block_number);
+            let detail = move || {
+                format!(
+                    "root={root:#x} prev_root={prev_root:#x} journaled={journaled} first={}",
+                    number_or_dash(first)
+                )
+            };
+            (top, detail)
+        };
+        crash_point!(TrieBeforeWrite, top, detail);
         result = write_tx.commit();
         if result.is_ok() {
-            crash_point!(TrieAfterWrite);
+            crash_point!(TrieAfterWrite, top, detail);
         }
     }
     // We want to send this message even if there was an error during the batch write
@@ -7550,7 +7605,9 @@ fn flatkeyvalue_generator(
     if initial_last_written.is_empty() {
         // First time generating the FKV. Remove all FKV entries just in case
         backend.clear_table(ACCOUNT_FLATKEYVALUE)?;
+        crash_point!(FlatKeyValueAccountsCleared);
         backend.clear_table(STORAGE_FLATKEYVALUE)?;
+        crash_point!(FlatKeyValueStorageCleared);
     } else if initial_last_written == [0xff] {
         // FKV was already generated
         info!("FlatKeyValue already generated. Skipping.");
@@ -7605,8 +7662,11 @@ fn flatkeyvalue_generator(
             write_txn.put(ACCOUNT_FLATKEYVALUE, path.as_ref(), &node.value)?;
             ctr += 1;
             if ctr > 10_000 {
-                crash_point!(FlatKeyValueBeforeWrite);
+                #[cfg(any(test, feature = "testing"))]
+                let detail = || format!("frontier={}", hex_bytes(path.as_ref()));
+                crash_point!(FlatKeyValueBeforeWrite, None, detail);
                 write_txn.commit()?;
+                crash_point!(FlatKeyValueAfterWrite, None, detail);
                 write_txn = backend.begin_write()?;
                 *last_computed_fkv
                     .write()
@@ -7637,8 +7697,11 @@ fn flatkeyvalue_generator(
                 write_txn.put(STORAGE_FLATKEYVALUE, key.as_ref(), &node.value)?;
                 ctr += 1;
                 if ctr > 10_000 {
-                    crash_point!(FlatKeyValueBeforeWrite);
+                    #[cfg(any(test, feature = "testing"))]
+                    let detail = || format!("frontier={}", hex_bytes(key.as_ref()));
+                    crash_point!(FlatKeyValueBeforeWrite, None, detail);
                     write_txn.commit()?;
+                    crash_point!(FlatKeyValueAfterWrite, None, detail);
                     write_txn = backend.begin_write()?;
                     *last_computed_fkv
                         .write()
@@ -7668,8 +7731,11 @@ fn flatkeyvalue_generator(
             Err(err) => return Err(err),
             Ok(()) => {
                 write_txn.put(MISC_VALUES, "last_written".as_bytes(), &[0xff])?;
-                crash_point!(FlatKeyValueBeforeWrite);
+                #[cfg(any(test, feature = "testing"))]
+                let detail = || "frontier=ff".to_string();
+                crash_point!(FlatKeyValueBeforeWrite, None, detail);
                 write_txn.commit()?;
+                crash_point!(FlatKeyValueAfterWrite, None, detail);
                 *last_computed_fkv
                     .write()
                     .map_err(|_| StoreError::LockError)? = vec![0xff; 131];

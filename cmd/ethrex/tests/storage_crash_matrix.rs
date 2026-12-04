@@ -3,20 +3,24 @@
 //!
 //! Each row runs a workload (a chain shape) in a child process on a RocksDB datadir,
 //! with one [`CrashPoint`] armed: when the storage write path reaches it, the child
-//! aborts on the spot, leaving what a `SIGKILL` there would leave. The test then
-//! reopens the datadir the way the node boots and asserts that
+//! aborts on the spot, leaving what a process crash there would leave. The child writes
+//! a report of the write it crashed around. The test then
 //!
-//! - (a) the offline integrity checker finds the database consistent;
-//! - (b) startup recovery reaches the expected head, on the expected chain, and the
-//!   state at that head, rebuilt from its leaves, has the root its header commits to,
-//!   which is the root a run without a crash reaches;
-//! - (c) the next blocks import on top, and the database is consistent again after a
-//!   clean shutdown and reopen.
+//! - opens the datadir read-only, before anything boots on it, and checks that exactly
+//!   that write is on disk (after-write points) or is not (before-write points), and
+//!   that safe and finalized are what the last durable forkchoice update set;
+//! - reopens it the way the node boots and asserts (a) the offline integrity checker
+//!   finds it consistent, (b) startup recovery reaches the expected head on the
+//!   expected chain, with the state at that head rebuilding to the root its header
+//!   commits to (the root a run without a crash reaches), and safe and finalized
+//!   unchanged, and (c) the next blocks import on top, with their receipts and
+//!   transaction lookups, and the database is consistent again after a clean shutdown
+//!   and reopen.
 //!
-//! The chain shapes are a short chain whose state never reaches disk, a long chain
-//! whose state on disk trails the head by `DB_COMMIT_THRESHOLD` (128) blocks, a deep
-//! reorg in flight, and a full-sync batch. Some rows crash a second time while the
-//! node recovers.
+//! The abort models a process crash, not a power loss: the node writes with
+//! `sync = false` and `use_fsync = false`, so a write that returned is in the operating
+//! system's page cache, which survives the process but not the machine. See
+//! [`ethrex_storage::failpoint`].
 //!
 //! Run one row by name with `CRASH_MATRIX_ONLY=<row>`.
 
@@ -45,20 +49,31 @@ use ethrex_blockchain::{
     payload::{BuildPayloadArgs, create_payload},
 };
 use ethrex_common::{
-    Address, H160, H256,
+    Address, H160, H256, U256,
     types::{
-        Block, BlockHeader, BlockNumber, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis,
-        Withdrawal,
+        Block, BlockHeader, BlockNumber, DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction,
+        ELASTICITY_MULTIPLIER, Genesis, GenesisAccount, Transaction, TxKind, Withdrawal,
     },
 };
-use ethrex_crypto::NativeCrypto;
-use ethrex_rlp::encode::RLPEncode as _;
+use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
+use ethrex_rlp::{decode::RLPDecode as _, encode::RLPEncode as _};
 use ethrex_storage::{
-    EngineType, Store,
-    failpoint::{self, CrashPoint},
+    Store,
+    api::{
+        StorageBackend as _,
+        tables::{
+            ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA,
+            HEADERS, MISC_VALUES, RECEIPTS_V2, STATE_HISTORY, STORAGE_FLATKEYVALUE,
+            TRANSACTION_LOCATIONS,
+        },
+    },
+    backend::rocksdb::RocksDBBackend,
+    failpoint::{self, CrashPoint, Trigger},
     integrity::IntegrityOptions,
+    utils::ChainDataIndex,
 };
 use ethrex_trie::{EMPTY_TRIE_HASH, Trie};
+use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
 use tokio_util::sync::CancellationToken;
 
 /// Blocks on the main chain `A`.
@@ -74,6 +89,11 @@ const SAFE_LAG: BlockNumber = 64;
 const FINALIZED_LAG: BlockNumber = 96;
 /// Blocks imported after recovery.
 const NEXT_BLOCKS: BlockNumber = 4;
+/// Transactions in every block, so receipts and transaction lookups are written.
+const TXS_PER_BLOCK: u64 = 2;
+/// Extra genesis accounts: more than the flat key-value generator's 10 000-entry
+/// chunk, so generation writes a chunk that is not its last.
+const FILLER_ACCOUNTS: u64 = 10_500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Branch {
@@ -130,15 +150,18 @@ const fn live_racing(branch: Branch, from: BlockNumber, to: BlockNumber) -> Step
 struct Shape {
     setup: &'static [Step],
     workload: &'static [Step],
-    /// Whether the shape moves finality along, for the blocks imported after recovery.
-    finalize: bool,
+    /// Whether the forkchoice updates of `setup` and `workload` set safe and finalized.
+    finalizes: bool,
+    /// Whether the blocks imported after recovery do.
+    finalize_after: bool,
 }
 
 /// Eight blocks: the state on disk stays at genesis, every block is replayed.
 const SHORT: Shape = Shape {
     setup: &[],
     workload: &[live(Branch::A, 1, 8, true)],
-    finalize: true,
+    finalizes: true,
+    finalize_after: true,
 };
 
 /// 200 blocks, then ten more: the state on disk trails the head by 128 blocks, and
@@ -146,7 +169,8 @@ const SHORT: Shape = Shape {
 const LONG: Shape = Shape {
     setup: &[live(Branch::A, 1, 200, true)],
     workload: &[live(Branch::A, 201, 210, true)],
-    finalize: true,
+    finalizes: true,
+    finalize_after: true,
 };
 
 /// `A` is canonical up to 140, with its state on disk at block 12; a forkchoice update
@@ -154,7 +178,8 @@ const LONG: Shape = Shape {
 const REORG_SHORT: Shape = Shape {
     setup: &[live(Branch::A, 1, 140, false), Step::StoreSideChain],
     workload: &[Step::DeepReorg { to: 15 }, live(Branch::B, 16, 20, false)],
-    finalize: false,
+    finalizes: false,
+    finalize_after: false,
 };
 
 /// As [`REORG_SHORT`], but onto `B`'s block 140, far enough above the pivot that the
@@ -166,7 +191,8 @@ const REORG_LONG: Shape = Shape {
         Step::DeepReorg { to: 140 },
         live(Branch::B, 141, 145, false),
     ],
-    finalize: false,
+    finalizes: false,
+    finalize_after: false,
 };
 
 /// A full-sync batch of 300 blocks: layers commit by depth while the canonical head
@@ -174,7 +200,8 @@ const REORG_LONG: Shape = Shape {
 const FULL_SYNC: Shape = Shape {
     setup: &[],
     workload: &[Step::Batch { from: 1, to: 300 }],
-    finalize: true,
+    finalizes: false,
+    finalize_after: true,
 };
 
 /// After this many blocks the forkchoice update cannot land before the block-data
@@ -182,33 +209,43 @@ const FULL_SYNC: Shape = Shape {
 const SHORT_STALLED: Shape = Shape {
     setup: &[live(Branch::A, 1, 3, true)],
     workload: &[live_racing(Branch::A, 4, 8)],
-    finalize: true,
+    finalizes: true,
+    finalize_after: true,
 };
 
 const LONG_STALLED: Shape = Shape {
     setup: &[live(Branch::A, 1, 200, true)],
     workload: &[live_racing(Branch::A, 201, 210)],
-    finalize: true,
+    finalizes: true,
+    finalize_after: true,
 };
+
+/// The head startup recovery must reach.
+#[derive(Clone, Copy, Debug)]
+enum Head {
+    /// This block of this chain.
+    At(Branch, BlockNumber),
+    /// The highest journaled block on disk, on `A`, which an interrupted full-sync batch
+    /// is adopted at. It is read from the crashed datadir and must be within the bounds:
+    /// which layer is the last to commit before the crash depends on how the persist
+    /// worker grouped the blocks, as it does in production.
+    JournalTip { min: BlockNumber, max: BlockNumber },
+}
 
 /// One row of the matrix.
 struct Case {
     name: &'static str,
     shape: &'static Shape,
-    /// Abort at the `nth` time the write path reaches this point after `setup`.
-    crash: (CrashPoint, u32),
+    /// Abort when this point's trigger fires after `setup`.
+    crash: (CrashPoint, Trigger),
     /// Block every thread that reaches this point, so later writes overtake it.
     stall: Option<CrashPoint>,
     /// Arm before the first boot instead of after `setup`.
     at_first_boot: bool,
-    /// Crash again, at the `nth` time this point is reached while the node boots on
-    /// the crashed datadir.
-    recovery_crash: Option<(CrashPoint, u32)>,
-    /// The head startup recovery must reach.
-    head: (Branch, BlockNumber),
-    /// How many blocks below `head` recovery may also stop, for rows whose crash
-    /// races the persist worker the way it does in production.
-    head_slack: BlockNumber,
+    /// Crash again, when this point's trigger fires while the node boots on the crashed
+    /// datadir.
+    recovery_crash: Option<(CrashPoint, Trigger)>,
+    head: Head,
     /// A known recovery bug: the row runs only with `--ignored`.
     known_bug: Option<&'static str>,
 }
@@ -216,259 +253,130 @@ struct Case {
 const fn case(
     name: &'static str,
     shape: &'static Shape,
-    crash: CrashPoint,
-    nth: u32,
-    head: (Branch, BlockNumber),
+    point: CrashPoint,
+    trigger: Trigger,
+    head: Head,
 ) -> Case {
     Case {
         name,
         shape,
-        crash: (crash, nth),
+        crash: (point, trigger),
         stall: None,
         at_first_boot: false,
         recovery_crash: None,
         head,
-        head_slack: 0,
         known_bug: None,
     }
 }
 
+use Branch::{A, B};
 use CrashPoint::*;
+use Trigger::{AtBlock, Nth};
 
+const fn first_boot(name: &'static str, point: CrashPoint, nth: u32) -> Case {
+    Case {
+        at_first_boot: true,
+        ..case(name, &SHORT, point, Nth(nth), Head::At(A, 0))
+    }
+}
+
+// One row per line, so the table reads as a table.
+#[rustfmt::skip]
 const CASES: &[Case] = &[
     // Short chain. Nothing commits to disk; the durable head is the lower of the
     // forkchoice head and the flushed blocks.
-    case(
-        "short/block-data-before-write",
-        &SHORT,
-        BlockDataBeforeWrite,
-        4,
-        (Branch::A, 3),
-    ),
-    case(
-        "short/block-data-after-write",
-        &SHORT,
-        BlockDataAfterWrite,
-        4,
-        (Branch::A, 3),
-    ),
-    case(
-        "short/forkchoice-before-write",
-        &SHORT,
-        ForkchoiceBeforeWrite,
-        4,
-        (Branch::A, 3),
-    ),
-    case(
-        "short/forkchoice-after-write",
-        &SHORT,
-        ForkchoiceAfterWrite,
-        4,
-        (Branch::A, 4),
-    ),
+    case("short/block-data-before-write", &SHORT, BlockDataBeforeWrite, AtBlock(4), Head::At(A, 3)),
+    case("short/block-data-after-write", &SHORT, BlockDataAfterWrite, AtBlock(4), Head::At(A, 3)),
+    case("short/forkchoice-before-write", &SHORT, ForkchoiceBeforeWrite, AtBlock(4), Head::At(A, 3)),
+    case("short/forkchoice-after-write", &SHORT, ForkchoiceAfterWrite, AtBlock(4), Head::At(A, 4)),
     // The forkchoice update is durable, block 4's header, body and number are not:
     // startup must rewind past the canonical pointer that resolves to nothing.
     Case {
         stall: Some(BlockDataBeforeWrite),
-        ..case(
-            "short/canonical-before-block-data",
-            &SHORT_STALLED,
-            ForkchoiceAfterWrite,
-            1,
-            (Branch::A, 3),
-        )
+        ..case("short/canonical-before-block-data", &SHORT_STALLED, ForkchoiceAfterWrite, Nth(1), Head::At(A, 3))
     },
-    Case {
-        at_first_boot: true,
-        ..case(
-            "short/flat-key-value-before-write",
-            &SHORT,
-            FlatKeyValueBeforeWrite,
-            1,
-            (Branch::A, 0),
-        )
-    },
-    // Long chain: the state on disk trails the head by 128 blocks.
-    // The first layer of the workload commits when forkchoice moves to block 201.
-    case(
-        "long/trie-before-write",
-        &LONG,
-        TrieBeforeWrite,
-        1,
-        (Branch::A, 201),
-    ),
-    case(
-        "long/trie-after-write",
-        &LONG,
-        TrieAfterWrite,
-        1,
-        (Branch::A, 201),
-    ),
-    case(
-        "long/trie-after-write-3",
-        &LONG,
-        TrieAfterWrite,
-        3,
-        (Branch::A, 203),
-    ),
-    case(
-        "long/block-data-after-write",
-        &LONG,
-        BlockDataAfterWrite,
-        3,
-        (Branch::A, 202),
-    ),
-    case(
-        "long/forkchoice-before-write",
-        &LONG,
-        ForkchoiceBeforeWrite,
-        3,
-        (Branch::A, 202),
-    ),
-    case(
-        "long/forkchoice-after-write",
-        &LONG,
-        ForkchoiceAfterWrite,
-        3,
-        (Branch::A, 203),
-    ),
+    // And crash again in the startup write that re-anchors that head.
     Case {
         stall: Some(BlockDataBeforeWrite),
-        ..case(
-            "long/canonical-before-block-data",
-            &LONG_STALLED,
-            ForkchoiceAfterWrite,
-            1,
-            (Branch::A, 200),
-        )
+        recovery_crash: Some((AnchorBeforeWrite, Nth(1))),
+        ..case("short/canonical-before-block-data+anchor-before-write", &SHORT_STALLED, ForkchoiceAfterWrite, Nth(1), Head::At(A, 3))
+    },
+    Case {
+        stall: Some(BlockDataBeforeWrite),
+        recovery_crash: Some((AnchorAfterWrite, Nth(1))),
+        ..case("short/canonical-before-block-data+anchor-after-write", &SHORT_STALLED, ForkchoiceAfterWrite, Nth(1), Head::At(A, 3))
+    },
+    // Flat key-value generation on the first boot: the clears, a chunk that is not the
+    // last, and the last one.
+    first_boot("short/flat-key-value-accounts-cleared", FlatKeyValueAccountsCleared, 1),
+    first_boot("short/flat-key-value-storage-cleared", FlatKeyValueStorageCleared, 1),
+    first_boot("short/flat-key-value-before-write", FlatKeyValueBeforeWrite, 1),
+    first_boot("short/flat-key-value-after-write", FlatKeyValueAfterWrite, 1),
+    first_boot("short/flat-key-value-last-before-write", FlatKeyValueBeforeWrite, 2),
+    first_boot("short/flat-key-value-last-after-write", FlatKeyValueAfterWrite, 2),
+    // Long chain: the state on disk trails the head by 128 blocks. Block 73's layer is
+    // the first of the workload; it commits when forkchoice moves to block 201.
+    case("long/trie-before-write", &LONG, TrieBeforeWrite, AtBlock(73), Head::At(A, 201)),
+    case("long/trie-after-write", &LONG, TrieAfterWrite, AtBlock(73), Head::At(A, 201)),
+    case("long/trie-after-write-75", &LONG, TrieAfterWrite, AtBlock(75), Head::At(A, 203)),
+    case("long/block-data-after-write", &LONG, BlockDataAfterWrite, AtBlock(203), Head::At(A, 202)),
+    case("long/forkchoice-before-write", &LONG, ForkchoiceBeforeWrite, AtBlock(203), Head::At(A, 202)),
+    case("long/forkchoice-after-write", &LONG, ForkchoiceAfterWrite, AtBlock(203), Head::At(A, 203)),
+    Case {
+        stall: Some(BlockDataBeforeWrite),
+        ..case("long/canonical-before-block-data", &LONG_STALLED, ForkchoiceAfterWrite, Nth(1), Head::At(A, 200))
     },
     // A second crash while startup replays the 128 blocks above the state on disk.
     // The replay commits by depth, so a 128-block gap commits no layer: the replay's
     // only writes are block data.
     Case {
-        recovery_crash: Some((BlockDataBeforeWrite, 64)),
-        ..case(
-            "long/trie-after-write+replay-block-data-before-write",
-            &LONG,
-            TrieAfterWrite,
-            1,
-            (Branch::A, 201),
-        )
+        recovery_crash: Some((BlockDataBeforeWrite, Nth(64))),
+        ..case("long/trie-after-write+replay-block-data-before-write", &LONG, TrieAfterWrite, AtBlock(73), Head::At(A, 201))
     },
     Case {
-        recovery_crash: Some((BlockDataAfterWrite, 5)),
-        ..case(
-            "long/forkchoice-after-write+replay-block-data-after-write",
-            &LONG,
-            ForkchoiceAfterWrite,
-            3,
-            (Branch::A, 203),
-        )
+        recovery_crash: Some((BlockDataAfterWrite, Nth(5))),
+        ..case("long/forkchoice-after-write+replay-block-data-after-write", &LONG, ForkchoiceAfterWrite, AtBlock(203), Head::At(A, 203))
     },
     // Deep reorg in flight.
-    case(
-        "reorg/forkchoice-before-write",
-        &REORG_SHORT,
-        ForkchoiceBeforeWrite,
-        1,
-        (Branch::A, 140),
-    ),
-    case(
-        "reorg/replay-block-data-after-write",
-        &REORG_SHORT,
-        BlockDataAfterWrite,
-        3,
-        (Branch::A, 140),
-    ),
+    case("reorg/forkchoice-before-write", &REORG_SHORT, ForkchoiceBeforeWrite, AtBlock(15), Head::At(A, 140)),
+    // The replayed side-chain blocks are below the flushed marker, so their flushes are
+    // counted rather than matched by block.
+    case("reorg/replay-block-data-after-write", &REORG_SHORT, BlockDataAfterWrite, Nth(3), Head::At(A, 140)),
     Case {
         known_bug: Some(
             "the forkchoice update makes B canonical while the state on disk is still A's \
              block 12, above the pivot; startup walks B down to genesis without finding a \
              state on disk and fails with \"Unknown state found in DB\"",
         ),
-        ..case(
-            "reorg/forkchoice-after-write",
-            &REORG_SHORT,
-            ForkchoiceAfterWrite,
-            1,
-            (Branch::B, 15),
-        )
+        ..case("reorg/forkchoice-after-write", &REORG_SHORT, ForkchoiceAfterWrite, AtBlock(15), Head::At(B, 15))
     },
     Case {
         known_bug: Some("same as reorg/forkchoice-after-write"),
-        ..case(
-            "reorg-long/forkchoice-after-write",
-            &REORG_LONG,
-            ForkchoiceAfterWrite,
-            1,
-            (Branch::B, 140),
-        )
+        ..case("reorg-long/forkchoice-after-write", &REORG_LONG, ForkchoiceAfterWrite, AtBlock(140), Head::At(B, 140))
     },
-    case(
-        "reorg-long/trie-after-write",
-        &REORG_LONG,
-        TrieAfterWrite,
-        1,
-        (Branch::B, 140),
-    ),
+    case("reorg-long/trie-after-write", &REORG_LONG, TrieAfterWrite, Nth(1), Head::At(B, 140)),
     // Full-sync batch: the canonical head stays at genesis while layers commit by depth,
     // so startup adopts the journaled block whose state is on disk.
-    case(
-        "full-sync/trie-after-write",
-        &FULL_SYNC,
-        TrieAfterWrite,
-        1,
-        (Branch::A, 1),
-    ),
-    case(
-        "full-sync/trie-after-write-50",
-        &FULL_SYNC,
-        TrieAfterWrite,
-        50,
-        (Branch::A, 50),
-    ),
-    case(
-        "full-sync/trie-before-write-50",
-        &FULL_SYNC,
-        TrieBeforeWrite,
-        50,
-        (Branch::A, 49),
-    ),
-    case(
-        "full-sync/block-data-after-write-200",
-        &FULL_SYNC,
-        BlockDataAfterWrite,
-        200,
-        (Branch::A, 71),
-    ),
-    // The final forkchoice update races the worker's commit of the last due layer.
+    case("full-sync/trie-after-write", &FULL_SYNC, TrieAfterWrite, AtBlock(1), Head::JournalTip { min: 1, max: 3 }),
+    case("full-sync/trie-after-write-50", &FULL_SYNC, TrieAfterWrite, AtBlock(50), Head::JournalTip { min: 50, max: 52 }),
+    case("full-sync/trie-before-write-50", &FULL_SYNC, TrieBeforeWrite, AtBlock(50), Head::JournalTip { min: 47, max: 49 }),
+    case("full-sync/block-data-after-write-200", &FULL_SYNC, BlockDataAfterWrite, AtBlock(200), Head::JournalTip { min: 60, max: 80 }),
+    // The batch-end forkchoice update races the worker's commit of the last due layers.
+    case("full-sync/forkchoice-before-write", &FULL_SYNC, ForkchoiceBeforeWrite, AtBlock(300), Head::JournalTip { min: 160, max: 172 }),
+    case("full-sync/forkchoice-after-write", &FULL_SYNC, ForkchoiceAfterWrite, AtBlock(300), Head::At(A, 300)),
+    // Crashes inside the adoption: after its forkchoice update, and around the marker
+    // write that ends it.
     Case {
-        head_slack: 1,
-        ..case(
-            "full-sync/forkchoice-before-write",
-            &FULL_SYNC,
-            ForkchoiceBeforeWrite,
-            1,
-            (Branch::A, 172),
-        )
+        recovery_crash: Some((ForkchoiceAfterWrite, Nth(1))),
+        ..case("full-sync/trie-after-write-50+adopt-forkchoice-after-write", &FULL_SYNC, TrieAfterWrite, AtBlock(50), Head::JournalTip { min: 50, max: 52 })
     },
-    case(
-        "full-sync/forkchoice-after-write",
-        &FULL_SYNC,
-        ForkchoiceAfterWrite,
-        1,
-        (Branch::A, 300),
-    ),
-    // A crash between the adoption's forkchoice update and its marker write.
     Case {
-        recovery_crash: Some((ForkchoiceAfterWrite, 1)),
-        ..case(
-            "full-sync/trie-after-write-50+adopt-forkchoice-after-write",
-            &FULL_SYNC,
-            TrieAfterWrite,
-            50,
-            (Branch::A, 50),
-        )
+        recovery_crash: Some((FlushedUptoBeforeWrite, Nth(1))),
+        ..case("full-sync/trie-after-write-50+adopt-marker-before-write", &FULL_SYNC, TrieAfterWrite, AtBlock(50), Head::JournalTip { min: 50, max: 52 })
+    },
+    Case {
+        recovery_crash: Some((FlushedUptoAfterWrite, Nth(1))),
+        ..case("full-sync/trie-after-write-50+adopt-marker-after-write", &FULL_SYNC, TrieAfterWrite, AtBlock(50), Head::JournalTip { min: 50, max: 52 })
     },
 ];
 
@@ -476,6 +384,53 @@ const CASES: &[Case] = &[
 // Fixture: the two chains, built once per test process and handed to the children
 // as RLP files.
 // ---------------------------------------------------------------------------
+
+/// The key that signs the transactions of `branch`, funded in genesis. Each chain has
+/// its own sender, so `B`'s nonces start at 0 above the pivot.
+fn sender_key(branch: Branch) -> SecretKey {
+    SecretKey::from_slice(&[if branch == A { 7 } else { 8 }; 32]).unwrap()
+}
+
+fn sender(branch: Branch) -> Address {
+    let public =
+        PublicKey::from_secret_key(SECP256K1, &sender_key(branch)).serialize_uncompressed();
+    Address::from_slice(&keccak_hash(&public[1..])[12..])
+}
+
+/// The execution-API genesis, plus the funded senders and [`FILLER_ACCOUNTS`] accounts.
+fn genesis() -> Genesis {
+    static GENESIS: OnceLock<Genesis> = OnceLock::new();
+    GENESIS
+        .get_or_init(|| {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/genesis/execution-api.json");
+            let mut genesis: Genesis = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+            let account = |balance: U256| GenesisAccount {
+                code: Bytes::new(),
+                storage: Default::default(),
+                balance,
+                nonce: 0,
+            };
+            for branch in [A, B] {
+                genesis
+                    .alloc
+                    .insert(sender(branch), account(U256::from(10u64).pow(24.into())));
+            }
+            for i in 0..FILLER_ACCOUNTS {
+                genesis.alloc.insert(
+                    Address::from_low_u64_be(0x0100_0000 + i),
+                    account(U256::one()),
+                );
+            }
+            genesis
+        })
+        .clone()
+}
+
+fn genesis_block() -> Block {
+    static BLOCK: OnceLock<Block> = OnceLock::new();
+    BLOCK.get_or_init(|| genesis().get_block()).clone()
+}
 
 struct Chains {
     /// `a[n]` is block `n`; `a[0]` is genesis.
@@ -492,36 +447,74 @@ impl Chains {
         }
     }
 
+    fn by_hash(&self, hash: H256) -> &Block {
+        self.a
+            .iter()
+            .chain(&self.b)
+            .find(|block| block.hash() == hash)
+            .expect("a fixture block")
+    }
+
     fn load(dir: &Path) -> Chains {
-        let genesis = genesis().get_block();
-        let mut a = vec![genesis];
+        let mut a = vec![genesis_block()];
         a.extend(chain_file(File::open(dir.join("a.rlp")).unwrap()).unwrap());
         let b = chain_file(File::open(dir.join("b.rlp")).unwrap()).unwrap();
         Chains { a, b }
     }
 }
 
-fn genesis() -> Genesis {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/genesis/execution-api.json");
-    serde_json::from_reader(File::open(path).unwrap()).unwrap()
+/// An EIP-1559 transfer from `branch`'s [`sender`], signed.
+fn transfer(branch: Branch, chain_id: u64, nonce: u64, to: Address) -> Transaction {
+    let mut tx = EIP1559Transaction {
+        chain_id,
+        nonce,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: 100_000_000_000,
+        gas_limit: 21_000,
+        to: TxKind::Call(to),
+        value: U256::from(1_000_000 + nonce),
+        ..Default::default()
+    };
+    let (payload, _) = Transaction::EIP1559Transaction(tx.clone())
+        .signing_payload()
+        .unwrap()
+        .unwrap();
+    let message = Message::from_digest(keccak_hash(&payload));
+    let (recovery_id, signature) = SECP256K1
+        .sign_ecdsa_recoverable(&message, &sender_key(branch))
+        .serialize_compact();
+    tx.signature_r = U256::from_big_endian(&signature[..32]);
+    tx.signature_s = U256::from_big_endian(&signature[32..]);
+    tx.signature_y_parity = U256::from(i32::from(recovery_id) as u64);
+    Transaction::EIP1559Transaction(tx)
 }
 
-/// Builds `count` blocks on `parent`. Each pays one withdrawal, so every block changes
-/// accounts as well as the beacon-roots contract's storage. `step` and `salt` keep the
-/// two chains apart.
-fn build_on(
+/// Builds `count` blocks on `parent`, each with [`TXS_PER_BLOCK`] transfers and one
+/// withdrawal, so every block changes accounts, the system contracts' storage,
+/// receipts and transaction lookups. `step` and `salt` keep the two chains apart.
+async fn build_on(
     store: &Store,
     blockchain: &Blockchain,
+    branch: Branch,
     parent: &BlockHeader,
     count: u64,
     step: u64,
     salt: u64,
 ) -> Vec<Block> {
+    let chain_id = store.get_chain_config().chain_id;
+    let first = parent.number + 1;
     let mut parent = parent.clone();
     let mut blocks = Vec::new();
     for _ in 0..count {
         let number = parent.number + 1;
+        for i in 0..TXS_PER_BLOCK {
+            let nonce = (number - first) * TXS_PER_BLOCK + i;
+            let to = Address::from_low_u64_be(salt + 0x100 + nonce % 23);
+            blockchain
+                .add_transaction_to_pool(transfer(branch, chain_id, nonce, to))
+                .await
+                .unwrap();
+        }
         let args = BuildPayloadArgs {
             parent: parent.hash(),
             timestamp: parent.timestamp + step,
@@ -541,7 +534,19 @@ fn build_on(
         };
         let payload = create_payload(&args, store, Bytes::new()).unwrap();
         let block = blockchain.build_payload(payload).unwrap().payload;
+        assert_eq!(
+            block.body.transactions.len() as u64,
+            TXS_PER_BLOCK,
+            "fixture block {number} must carry its transfers"
+        );
         blockchain.add_block(block.clone()).unwrap();
+        blockchain
+            .remove_block_transactions_from_pool(&block)
+            .unwrap();
+        store
+            .forkchoice_update(vec![], number, block.hash(), None, None)
+            .await
+            .unwrap();
         parent = block.header.clone();
         blocks.push(block);
     }
@@ -565,13 +570,31 @@ fn fixture_dir() -> &'static Path {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let mut store = Store::new("", EngineType::InMemory).unwrap();
+                let mut store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
                 store.add_initial_state(genesis()).await.unwrap();
-                let blockchain = Blockchain::default_with_store(store.clone());
                 let genesis_header = store.get_block_header(0).unwrap().unwrap();
-                let a = build_on(&store, &blockchain, &genesis_header, MAIN_LEN, 12, 0x1000);
+                // One mempool per chain: transactions of one must not land in the other.
+                let a = build_on(
+                    &store,
+                    &Blockchain::default_with_store(store.clone()),
+                    A,
+                    &genesis_header,
+                    MAIN_LEN,
+                    12,
+                    0x1000,
+                )
+                .await;
                 let pivot = a[(PIVOT - 1) as usize].header.clone();
-                let b = build_on(&store, &blockchain, &pivot, SIDE_LEN, 13, 0x2000);
+                let b = build_on(
+                    &store,
+                    &Blockchain::default_with_store(store.clone()),
+                    B,
+                    &pivot,
+                    SIDE_LEN,
+                    13,
+                    0x2000,
+                )
+                .await;
                 let dir = tempfile::Builder::new()
                     .prefix("ethrex-crash-matrix-chains")
                     .tempdir()
@@ -717,8 +740,8 @@ fn crash_matrix_child() {
         .unwrap();
     runtime.block_on(async {
         if phase == "recover" {
-            let (point, nth) = case.recovery_crash.unwrap();
-            failpoint::arm(point, nth, None);
+            let (point, trigger) = case.recovery_crash.unwrap();
+            failpoint::arm(point, trigger, None);
             boot(&dir).await;
             return;
         }
@@ -737,9 +760,45 @@ fn crash_matrix_child() {
     });
 }
 
-/// Runs `phase` of `case` in a child process on `dir` and asserts it crashed at the
-/// armed point.
-fn crash(case: &Case, dir: &Path, phase: &str) {
+/// What the child wrote about the write it crashed around.
+#[derive(Debug)]
+struct Report {
+    point: CrashPoint,
+    block: Option<BlockNumber>,
+    fields: HashMap<String, String>,
+}
+
+impl Report {
+    fn field(&self, key: &str) -> &str {
+        self.fields
+            .get(key)
+            .unwrap_or_else(|| panic!("crash report has no {key}: {self:?}"))
+    }
+
+    fn number(&self, key: &str) -> Option<BlockNumber> {
+        match self.field(key) {
+            "-" => None,
+            n => Some(n.parse().unwrap()),
+        }
+    }
+
+    fn hash(&self, key: &str) -> H256 {
+        hash_from_hex(self.field(key))
+    }
+
+    fn block(&self) -> BlockNumber {
+        self.block.expect("the crashed write is about a block")
+    }
+}
+
+fn hash_from_hex(hex: &str) -> H256 {
+    H256::from_slice(&hex::decode(hex.trim_start_matches("0x")).unwrap())
+}
+
+/// Runs `phase` of `case` in a child process on `dir`, asserts it crashed at the armed
+/// point, and returns its report.
+fn crash(case: &Case, dir: &Path, phase: &str) -> Report {
+    let report_path = dir.with_file_name(format!("report-{phase}"));
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "crash_matrix_child",
@@ -752,6 +811,7 @@ fn crash(case: &Case, dir: &Path, phase: &str) {
         .env(CHILD_DIR, dir)
         .env(CHILD_CHAINS, fixture_dir())
         .env(CHILD_PHASE, phase)
+        .env(failpoint::REPORT_ENV, &report_path)
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -762,6 +822,241 @@ fn crash(case: &Case, dir: &Path, phase: &str) {
         output.status,
         stderr.lines().rev().take(40).collect::<Vec<_>>().join("\n")
     );
+    let text = std::fs::read_to_string(&report_path).unwrap();
+    let mut fields: HashMap<String, String> = text
+        .split_whitespace()
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let point = CrashPoint::from_name(&fields.remove("point").unwrap()).unwrap();
+    let block = match fields.remove("block").unwrap().as_str() {
+        "-" => None,
+        n => Some(n.parse().unwrap()),
+    };
+    Report {
+        point,
+        block,
+        fields,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The crashed datadir, read-only, before anything boots on it.
+// ---------------------------------------------------------------------------
+
+struct Snapshot(RocksDBBackend);
+
+impl Snapshot {
+    fn open(dir: &Path) -> Snapshot {
+        Snapshot(RocksDBBackend::open_read_only(dir).unwrap())
+    }
+
+    fn get(&self, table: &'static str, key: &[u8]) -> Option<Vec<u8>> {
+        self.0.begin_read().unwrap().get(table, key).unwrap()
+    }
+
+    fn number(bytes: Vec<u8>) -> BlockNumber {
+        BlockNumber::from_le_bytes(bytes.try_into().unwrap())
+    }
+
+    fn chain_number(&self, index: ChainDataIndex) -> Option<BlockNumber> {
+        self.get(CHAIN_DATA, &(index as u8).encode_to_vec())
+            .map(Self::number)
+    }
+
+    fn latest(&self) -> BlockNumber {
+        self.chain_number(ChainDataIndex::LatestBlockNumber)
+            .unwrap()
+    }
+
+    fn safe_finalized(&self) -> (Option<BlockNumber>, Option<BlockNumber>) {
+        (
+            self.chain_number(ChainDataIndex::SafeBlockNumber),
+            self.chain_number(ChainDataIndex::FinalizedBlockNumber),
+        )
+    }
+
+    fn flushed(&self) -> Option<BlockNumber> {
+        self.get(MISC_VALUES, b"bodies_flushed_upto")
+            .map(Self::number)
+    }
+
+    fn canonical(&self, number: BlockNumber) -> Option<H256> {
+        self.get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())
+            .map(|bytes| H256::decode(&bytes).unwrap())
+    }
+
+    fn journal_tip(&self) -> Option<BlockNumber> {
+        let key = self
+            .0
+            .begin_read()
+            .unwrap()
+            .last_key(STATE_HISTORY)
+            .unwrap()?;
+        Some(BlockNumber::from_be_bytes(key.try_into().unwrap()))
+    }
+
+    fn disk_root(&self) -> H256 {
+        match self.get(ACCOUNT_TRIE_NODES, &[]) {
+            None => EMPTY_TRIE_HASH,
+            Some(row) if row == [0x80] => EMPTY_TRIE_HASH,
+            Some(row) => H256(keccak_hash(&row)),
+        }
+    }
+
+    fn last_written(&self) -> String {
+        hex::encode(self.get(MISC_VALUES, b"last_written").unwrap_or_default())
+    }
+
+    fn is_empty(&self, table: &'static str) -> bool {
+        self.0
+            .begin_read()
+            .unwrap()
+            .first_key(table)
+            .unwrap()
+            .is_none()
+    }
+
+    /// Asserts `block`'s header, body, receipts and transaction lookups are on disk.
+    fn assert_block_data(&self, name: &str, block: &Block) {
+        let hash = block.hash();
+        let key = hash.encode_to_vec();
+        assert!(
+            self.get(HEADERS, &key).is_some() && self.get(BODIES, &key).is_some(),
+            "{name}: block {} {hash:#x} has no header or body on disk",
+            block.header.number
+        );
+        for (index, tx) in block.body.transactions.iter().enumerate() {
+            let mut receipt = hash.as_bytes().to_vec();
+            receipt.extend_from_slice(&(index as u64).to_be_bytes());
+            assert!(
+                self.get(RECEIPTS_V2, &receipt).is_some(),
+                "{name}: block {} has no receipt {index} on disk",
+                block.header.number
+            );
+            assert!(
+                self.get(TRANSACTION_LOCATIONS, tx.hash(&NativeCrypto).as_bytes())
+                    .is_some(),
+                "{name}: transaction {index} of block {} has no lookup entry",
+                block.header.number
+            );
+        }
+    }
+
+    /// Asserts the write in `report` is on disk at an after-write point and is not at a
+    /// before-write point.
+    fn assert_crashed_write(&self, name: &str, report: &Report, chains: &Chains) {
+        let what = format!("{name}: at {} for {:?}", report.point.name(), report.block);
+        match report.point {
+            BlockDataBeforeWrite => {
+                assert_eq!(
+                    self.flushed(),
+                    report.number("prev_flushed"),
+                    "{what}: marker"
+                );
+            }
+            BlockDataAfterWrite => {
+                assert_eq!(self.flushed(), Some(report.block()), "{what}: marker");
+                for entry in report.field("blocks").split(',') {
+                    let (_, hash) = entry.split_once(':').unwrap();
+                    self.assert_block_data(name, chains.by_hash(hash_from_hex(hash)));
+                }
+            }
+            TrieBeforeWrite => {
+                assert_eq!(
+                    self.disk_root(),
+                    report.hash("prev_root"),
+                    "{what}: state root"
+                );
+            }
+            TrieAfterWrite => {
+                assert_eq!(self.disk_root(), report.hash("root"), "{what}: state root");
+                if report.field("journaled") == "true" {
+                    assert_eq!(self.journal_tip(), Some(report.block()), "{what}: journal");
+                }
+            }
+            ForkchoiceBeforeWrite => {
+                assert_eq!(
+                    Some(self.latest()),
+                    report.number("prev_latest"),
+                    "{what}: head"
+                );
+            }
+            ForkchoiceAfterWrite => {
+                assert_eq!(self.latest(), report.block(), "{what}: head");
+                assert_eq!(
+                    self.canonical(report.block()),
+                    Some(report.hash("hash")),
+                    "{what}: canonical hash"
+                );
+                let (safe, finalized) = self.safe_finalized();
+                if let Some(written) = report.number("safe") {
+                    assert_eq!(safe, Some(written), "{what}: safe");
+                }
+                if let Some(written) = report.number("finalized") {
+                    assert_eq!(finalized, Some(written), "{what}: finalized");
+                }
+            }
+            FlatKeyValueBeforeWrite => {
+                assert_ne!(
+                    self.last_written(),
+                    report.field("frontier"),
+                    "{what}: frontier"
+                );
+            }
+            FlatKeyValueAfterWrite => {
+                assert_eq!(
+                    self.last_written(),
+                    report.field("frontier"),
+                    "{what}: frontier"
+                );
+            }
+            FlatKeyValueAccountsCleared => {
+                assert!(self.is_empty(ACCOUNT_FLATKEYVALUE), "{what}: flat accounts");
+            }
+            FlatKeyValueStorageCleared => {
+                assert!(
+                    self.is_empty(ACCOUNT_FLATKEYVALUE) && self.is_empty(STORAGE_FLATKEYVALUE),
+                    "{what}: flat tables"
+                );
+            }
+            AnchorBeforeWrite => {
+                assert_eq!(
+                    Some(self.latest()),
+                    report.number("prev_latest"),
+                    "{what}: head"
+                );
+            }
+            AnchorAfterWrite => {
+                assert_eq!(self.latest(), report.block(), "{what}: head");
+                assert_eq!(self.flushed(), Some(report.block()), "{what}: marker");
+            }
+            FlushedUptoBeforeWrite => {
+                assert!(
+                    self.flushed().is_none_or(|f| f < report.block()),
+                    "{what}: marker"
+                );
+            }
+            FlushedUptoAfterWrite => {
+                assert_eq!(self.flushed(), Some(report.block()), "{what}: marker");
+            }
+        }
+    }
+}
+
+/// The safe and finalized numbers after forkchoice moves to `head`, when it moves them.
+fn safe_finalized_at(
+    finalizes: bool,
+    head: BlockNumber,
+    previous: (Option<BlockNumber>, Option<BlockNumber>),
+) -> (Option<BlockNumber>, Option<BlockNumber>) {
+    if !finalizes {
+        return previous;
+    }
+    (
+        head.checked_sub(SAFE_LAG).or(previous.0),
+        head.checked_sub(FINALIZED_LAG).or(previous.1),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -838,30 +1133,56 @@ fn assert_state_rebuilds_to(case: &Case, store: &Store, root: H256) {
     );
 }
 
+/// Asserts the store's head is `number` on `branch`, with its state, receipts and
+/// transaction lookups, and safe and finalized as given.
 async fn assert_head(
     case: &Case,
     store: &Store,
     chains: &Chains,
     branch: Branch,
     number: BlockNumber,
-    slack: BlockNumber,
-) -> BlockNumber {
-    let head = store.get_latest_block_number().unwrap();
-    let number = if (number.saturating_sub(slack)..=number).contains(&head) {
-        head
-    } else {
-        number
-    };
+    safe_finalized: (Option<BlockNumber>, Option<BlockNumber>),
+) {
     let expected = chains.block(branch, number);
+    let head = store.get_latest_block_number().unwrap();
     assert_eq!(
         (head, store.get_canonical_block_hash(head).await.unwrap()),
         (number, Some(expected.hash())),
         "{}: recovered to the wrong head (expected {branch:?} block {number})",
         case.name
     );
+    assert_eq!(
+        (
+            store.get_safe_block_number().await.unwrap(),
+            store.get_finalized_block_number().await.unwrap()
+        ),
+        safe_finalized,
+        "{}: safe and finalized",
+        case.name
+    );
     // The block's own state root is the root a run without a crash reaches.
     assert_state_rebuilds_to(case, store, expected.header.state_root);
-    head
+    for n in 1..=number {
+        let block = chains.block(branch, n);
+        let receipts = store.get_receipts_for_block(&block.hash()).await.unwrap();
+        assert_eq!(
+            receipts.len(),
+            block.body.transactions.len(),
+            "{}: receipts of block {n}",
+            case.name
+        );
+        for (index, tx) in block.body.transactions.iter().enumerate() {
+            assert_eq!(
+                store
+                    .get_transaction_location(tx.hash(&NativeCrypto))
+                    .await
+                    .unwrap(),
+                Some((n, block.hash(), index as u64)),
+                "{}: lookup of transaction {index} of block {n}",
+                case.name
+            );
+        }
+    }
 }
 
 async fn run_case(case: &Case) {
@@ -869,47 +1190,75 @@ async fn run_case(case: &Case) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("datadir");
 
-    crash(case, &dir, "run");
+    // The crash, and what it left: exactly the crashed write, and safe and finalized as
+    // the last forkchoice update that landed set them.
+    let report = crash(case, &dir, "run");
+    eprintln!("crash matrix: {} crashed at {report:?}", case.name);
+    let snapshot = Snapshot::open(&dir);
+    snapshot.assert_crashed_write(case.name, &report, &chains);
+    let safe_finalized = snapshot.safe_finalized();
+    assert_eq!(
+        safe_finalized,
+        safe_finalized_at(case.shape.finalizes, snapshot.latest(), (None, None)),
+        "{}: safe and finalized on disk after the crash",
+        case.name
+    );
+    let (branch, head) = match case.head {
+        Head::At(branch, head) => (branch, head),
+        Head::JournalTip { min, max } => {
+            let tip = snapshot.journal_tip().expect("a journaled block");
+            assert!(
+                (min..=max).contains(&tip),
+                "{}: journaled up to {tip}, expected {min}..={max}",
+                case.name
+            );
+            (A, tip)
+        }
+    };
+    drop(snapshot);
+
     if case.recovery_crash.is_some() {
-        crash(case, &dir, "recover");
+        let report = crash(case, &dir, "recover");
+        Snapshot::open(&dir).assert_crashed_write(case.name, &report, &chains);
     }
 
     // (a) and (b): reopen as the node does, check the disk, recover.
     let (store, blockchain) = reopen(case, &dir, "after the crash").await;
-    let (branch, head) = case.head;
-    let head = assert_head(case, &store, &chains, branch, head, case.head_slack).await;
+    assert_head(case, &store, &chains, branch, head, safe_finalized).await;
 
     // (c): import the next blocks.
     let next = head + NEXT_BLOCKS;
+    let finalize = case.shape.finalize_after;
     run_step(
         &store,
         &blockchain,
         &chains,
-        live(branch, head + 1, next, case.shape.finalize),
+        live(branch, head + 1, next, finalize),
     )
     .await;
-    assert_head(case, &store, &chains, branch, next, 0).await;
+    let safe_finalized = safe_finalized_at(finalize, next, safe_finalized);
+    assert_head(case, &store, &chains, branch, next, safe_finalized).await;
 
     // And once more after a clean shutdown.
     store.shutdown().await.unwrap();
     drop(blockchain);
     drop(store);
     let (store, _blockchain) = reopen(case, &dir, "after a clean shutdown").await;
-    assert_head(case, &store, &chains, branch, next, 0).await;
+    assert_head(case, &store, &chains, branch, next, safe_finalized).await;
 }
 
 /// Runs the rows whose name starts with `prefix`: the known bugs when `known_bugs`, the
 /// others otherwise. `CRASH_MATRIX_ONLY` narrows them to one row.
 async fn run_rows(prefix: &str, known_bugs: bool) {
     let only = std::env::var("CRASH_MATRIX_ONLY").ok();
-    let mut ran = HashMap::new();
+    let mut ran = 0;
     for case in CASES.iter().filter(|c| c.name.starts_with(prefix)) {
         if case.known_bug.is_some() != known_bugs || only.as_ref().is_some_and(|o| o != case.name) {
             continue;
         }
         let started = Instant::now();
         run_case(case).await;
-        ran.insert(case.name, started.elapsed());
+        ran += 1;
         eprintln!(
             "crash matrix: {} recovered in {:?}",
             case.name,
@@ -917,7 +1266,7 @@ async fn run_rows(prefix: &str, known_bugs: bool) {
         );
     }
     if only.is_none() {
-        assert!(!ran.is_empty() || known_bugs, "no rows match {prefix}");
+        assert!(ran > 0 || known_bugs, "no rows match {prefix}");
     }
 }
 
