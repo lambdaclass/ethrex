@@ -2,7 +2,7 @@ use crate::discovery::lookup::IterativeLookup;
 use crate::discv5::messages::Message;
 use crate::{
     discv5::messages::Packet,
-    types::{Node, NodeRecord},
+    types::{Node, NodeError, NodeRecord},
 };
 use bytes::Bytes;
 use ethrex_common::H256;
@@ -149,14 +149,15 @@ impl Discv5State {
 /// Every other entry is left as it is.
 ///
 /// [`NodeRecord::edit`] commits only once the new signature is in hand, so a
-/// failed re-sign leaves both the node and the record untouched.
+/// failed re-sign leaves both the node and the record untouched and returns
+/// the error for the caller to report.
 pub(crate) fn update_local_ip(
     local_node: &mut Node,
     local_node_record: &mut NodeRecord,
     signer: &secp256k1::SecretKey,
     new_ip: IpAddr,
-) {
-    let edited = local_node_record.edit(signer, |pairs| match new_ip.to_canonical() {
+) -> Result<(), NodeError> {
+    local_node_record.edit(signer, |pairs| match new_ip.to_canonical() {
         IpAddr::V4(ip) => {
             pairs.ip = Some(ip);
             pairs.ip6 = None;
@@ -165,13 +166,10 @@ pub(crate) fn update_local_ip(
             pairs.ip6 = Some(ip);
             pairs.ip = None;
         }
-    });
-    if let Err(err) = edited {
-        tracing::error!(%new_ip, %err, "Failed to re-sign ENR for IP update");
-        return;
-    }
+    })?;
 
     local_node.ip = new_ip;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -228,7 +226,7 @@ mod tests {
         // silently dropped the first time discv5's IP voting fired.
         let (mut node, mut record, signer) = local_identity(None);
 
-        update_local_ip(&mut node, &mut record, &signer, NEW_IP);
+        update_local_ip(&mut node, &mut record, &signer, NEW_IP).unwrap();
 
         assert_eq!(node.ip, NEW_IP);
         assert_eq!(record.pairs().ip, Some(Ipv4Addr::new(203, 0, 113, 7)));
@@ -255,7 +253,7 @@ mod tests {
         let (mut node, mut record, signer) = local_identity(Some(fork_id.clone()));
         let seq_before = record.seq;
 
-        update_local_ip(&mut node, &mut record, &signer, NEW_IP);
+        update_local_ip(&mut node, &mut record, &signer, NEW_IP).unwrap();
 
         assert_eq!(record.seq, seq_before + 1);
         assert_eq!(record.get_fork_id(), Some(&fork_id));
@@ -277,7 +275,7 @@ mod tests {
             .unwrap();
         assert_eq!(record.pairs().ip6, Some(old_ipv6));
 
-        update_local_ip(&mut node, &mut record, &signer, NEW_IP);
+        update_local_ip(&mut node, &mut record, &signer, NEW_IP).unwrap();
 
         assert_eq!(record.pairs().ip, Some(Ipv4Addr::new(203, 0, 113, 7)));
         assert_eq!(record.pairs().ip6, None, "the stale entry must be cleared");

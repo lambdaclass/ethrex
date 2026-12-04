@@ -1,20 +1,22 @@
 use bytes::Bytes;
 use ethrex_common::H256;
-use ethrex_p2p::discovery::DiscoveryServer;
+use ethrex_p2p::discovery::{DiscoveryConfig, DiscoveryServer};
 use ethrex_p2p::discv5::messages::PongMessage;
 use ethrex_p2p::discv5::session::Session;
 use ethrex_p2p::peer_table::{PeerTable, PeerTableServer, PeerTableServerProtocol as _};
-use ethrex_p2p::types::{Node, NodeRecord};
+use ethrex_p2p::types::{LocalNode, Node, NodeRecord, SharedLocalNode};
+use ethrex_p2p::utils::public_key_from_signing_key;
 use ethrex_storage::{EngineType, Store};
 use rand::{SeedableRng, rngs::StdRng};
 use rustc_hash::FxHashSet;
 use secp256k1::SecretKey;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::net::UdpSocket;
+use tokio::sync::watch;
 
 async fn test_server(peer_table: Option<PeerTable>) -> DiscoveryServer {
     let local_node = Node::from_enode_url(
@@ -261,7 +263,7 @@ async fn test_enr_update_request_on_pong() {
 #[tokio::test]
 async fn test_ip_voting_updates_ip_on_threshold() {
     let mut server = test_server(None).await;
-    let original_ip = server.local_node.ip;
+    let original_ip = server.local_node.load().node.ip;
 
     let new_ip: IpAddr = "203.0.113.50".parse().unwrap();
     let voter1 = H256::from_low_u64_be(1);
@@ -269,10 +271,10 @@ async fn test_ip_voting_updates_ip_on_threshold() {
     let voter3 = H256::from_low_u64_be(3);
 
     assert_eq!(server.ip_predictor.record_ip_vote(new_ip, voter1), None);
-    assert_eq!(server.local_node.ip, original_ip);
+    assert_eq!(server.local_node.load().node.ip, original_ip);
 
     assert_eq!(server.ip_predictor.record_ip_vote(new_ip, voter2), None);
-    assert_eq!(server.local_node.ip, original_ip);
+    assert_eq!(server.local_node.load().node.ip, original_ip);
 
     // Vote 3 triggers round end and returns the winning IP
     let result = server.ip_predictor.record_ip_vote(new_ip, voter3);
@@ -281,8 +283,8 @@ async fn test_ip_voting_updates_ip_on_threshold() {
 
     // Applying the winner must update the local node IP (the point of the test).
     server.apply_predicted_ip(result.unwrap(), "test");
-    assert_eq!(server.local_node.ip, new_ip);
-    assert_ne!(server.local_node.ip, original_ip);
+    assert_eq!(server.local_node.load().node.ip, new_ip);
+    assert_ne!(server.local_node.load().node.ip, original_ip);
 }
 
 #[tokio::test]
@@ -305,7 +307,7 @@ async fn test_ip_voting_same_peer_votes_once() {
 #[tokio::test]
 async fn test_ip_voting_no_update_if_same_ip() {
     let mut server = test_server(None).await;
-    let original_ip = server.local_node.ip;
+    let original_ip = server.local_node.load().node.ip;
 
     let voter1 = H256::from_low_u64_be(1);
     let voter2 = H256::from_low_u64_be(2);
@@ -315,7 +317,7 @@ async fn test_ip_voting_no_update_if_same_ip() {
     server.ip_predictor.record_ip_vote(original_ip, voter2);
     server.ip_predictor.record_ip_vote(original_ip, voter3);
 
-    assert_eq!(server.local_node.ip, original_ip);
+    assert_eq!(server.local_node.load().node.ip, original_ip);
     assert!(server.ip_predictor.ip_votes.is_empty());
     assert!(server.ip_predictor.first_ip_vote_round_completed);
 }
@@ -323,8 +325,8 @@ async fn test_ip_voting_no_update_if_same_ip() {
 #[tokio::test]
 async fn test_handle_pong_same_ip_does_not_bump_enr_seq() {
     let mut server = test_server(None).await;
-    let original_ip = server.local_node.ip;
-    let original_seq = server.local_node_record.seq;
+    let original_ip = server.local_node.load().node.ip;
+    let original_seq = server.local_node.load().record.seq;
 
     let recipient_addr = SocketAddr::new(original_ip, 30303);
     let make_pong = || PongMessage {
@@ -346,14 +348,14 @@ async fn test_handle_pong_same_ip_does_not_bump_enr_seq() {
     assert!(server.ip_predictor.first_ip_vote_round_completed);
     // Voting round reached threshold with the local IP as winner; the guard at
     // apply_predicted_ip must skip update_local_ip and leave the ENR sequence intact.
-    assert_eq!(server.local_node.ip, original_ip);
-    assert_eq!(server.local_node_record.seq, original_seq);
+    assert_eq!(server.local_node.load().node.ip, original_ip);
+    assert_eq!(server.local_node.load().record.seq, original_seq);
 }
 
 #[tokio::test]
 async fn test_ip_voting_split_votes_no_update() {
     let mut server = test_server(None).await;
-    let original_ip = server.local_node.ip;
+    let original_ip = server.local_node.load().node.ip;
 
     let ip1: IpAddr = "203.0.113.50".parse().unwrap();
     let ip2: IpAddr = "203.0.113.51".parse().unwrap();
@@ -362,13 +364,13 @@ async fn test_ip_voting_split_votes_no_update() {
     let voter3 = H256::from_low_u64_be(3);
 
     server.ip_predictor.record_ip_vote(ip1, voter1);
-    assert_eq!(server.local_node.ip, original_ip);
+    assert_eq!(server.local_node.load().node.ip, original_ip);
 
     server.ip_predictor.record_ip_vote(ip2, voter2);
-    assert_eq!(server.local_node.ip, original_ip);
+    assert_eq!(server.local_node.load().node.ip, original_ip);
 
     server.ip_predictor.record_ip_vote(ip1, voter3);
-    assert_eq!(server.local_node.ip, original_ip);
+    assert_eq!(server.local_node.load().node.ip, original_ip);
     assert!(server.ip_predictor.ip_votes.is_empty());
     assert!(server.ip_predictor.first_ip_vote_round_completed);
 }
@@ -439,4 +441,116 @@ async fn test_ip_voting_ignores_unroutable_but_keeps_private() {
         Some(1),
         "IPv6 unique-local must remain a valid vote candidate"
     );
+}
+
+/// A node on localhost whose identity matches its socket, so a peer can
+/// complete a discv5 handshake with it.
+async fn localhost_node() -> (SecretKey, Node, Arc<UdpSocket>, PeerTable) {
+    let signer = SecretKey::new(&mut rand::rngs::OsRng);
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let port = socket.local_addr().unwrap().port();
+    let node = Node::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port,
+        port,
+        public_key_from_signing_key(&signer),
+    );
+    let peer_table = PeerTableServer::spawn(
+        node.node_id(),
+        10,
+        Store::new("", EngineType::InMemory).expect("Failed to create store"),
+    );
+    (signer, node, socket, peer_table)
+}
+
+fn discv5_only() -> DiscoveryConfig {
+    DiscoveryConfig {
+        discv4_enabled: false,
+        discv5_enabled: true,
+        nat_extip_set: false,
+    }
+}
+
+#[tokio::test]
+async fn a_consumer_edit_is_what_peers_fetch() {
+    // A consumer edits A's record through its own clone of the slot after A's
+    // server is already running. B, which has never seen A, then gets A's
+    // record over discv5 and must get the edited one: discovery serves the
+    // slot, not a copy it took at startup.
+    let (a_signer, a_node, a_socket, a_table) = localhost_node().await;
+    let (b_signer, b_node, b_socket, b_table) = localhost_node().await;
+    let (a_id, b_id) = (a_node.node_id(), b_node.node_id());
+    let a_record = NodeRecord::from_node(&a_node, 1, &a_signer).unwrap();
+    let a_slot = SharedLocalNode::new(LocalNode {
+        node: a_node,
+        record: a_record.clone(),
+    });
+
+    // Only A is told about B, so every handshake between them is A's to open.
+    DiscoveryServer::spawn(
+        a_slot.clone(),
+        a_signer,
+        a_socket,
+        a_table.clone(),
+        vec![b_node.clone()],
+        discv5_only(),
+        watch::channel(None).1,
+    )
+    .await
+    .unwrap();
+
+    // A is running once its revalidation has pinged B. B is not reading its
+    // socket yet, so the packets A sent wait there.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let contact = a_table.get_contact(b_id).await.unwrap();
+        if contact.is_some_and(|contact| contact.ping_id.is_some()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "A never pinged B");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // An `eth2` value is an SSZ ENRForkID: fork digest, next fork version,
+    // next fork epoch.
+    let eth2 = vec![0xab; 16];
+    let edited = a_slot
+        .edit_record(&a_signer, |entries| {
+            assert!(entries.set_extra(b"eth2", eth2.clone()));
+        })
+        .unwrap();
+
+    // B answers A's queued packets with a WHOAREYOU naming enr-seq 0, the only
+    // version of A's record it holds, so A attaches its current record to the
+    // handshake that follows.
+    let b_record = NodeRecord::from_node(&b_node, 1, &b_signer).unwrap();
+    DiscoveryServer::spawn(
+        SharedLocalNode::new(LocalNode {
+            node: b_node,
+            record: b_record,
+        }),
+        b_signer,
+        b_socket,
+        b_table.clone(),
+        vec![],
+        discv5_only(),
+        watch::channel(None).1,
+    )
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let fetched = loop {
+        let contact = b_table.get_contact(a_id).await.unwrap();
+        if let Some(record) = contact.and_then(|contact| contact.record) {
+            break record;
+        }
+        assert!(Instant::now() < deadline, "B never received A's record");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    assert_eq!(fetched, edited.record, "B must hold the edited record");
+    assert_eq!(fetched.seq, a_record.seq + 1, "the edit bumps seq once");
+    assert_eq!(fetched.pairs().extra(b"eth2"), Some(eth2.into()));
+    assert!(fetched.verify_signature());
 }

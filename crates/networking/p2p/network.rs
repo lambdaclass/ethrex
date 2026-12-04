@@ -13,7 +13,7 @@ use crate::{
         p2p::SUPPORTED_SNAP_CAPABILITIES,
     },
     tx_broadcaster::{TxBroadcaster, TxBroadcasterError},
-    types::{INITIAL_ENR_SEQ, NetworkConfig, Node, NodeError, NodeRecord, SharedLocalNode},
+    types::{LocalNode, NetworkConfig, Node, NodeError, SharedLocalNode},
 };
 use ethrex_blockchain::Blockchain;
 use ethrex_common::H256;
@@ -125,45 +125,55 @@ pub enum NetworkError {
     LocalNodeRecordError(#[from] NodeError),
 }
 
-/// The ENR this node publishes: whatever `local_node` advertises, plus our own
-/// EIP-2124 fork id and the `snap` entry.
+/// Adds what this node announces about itself to the record in `local_node`:
+/// our own EIP-2124 fork id and the `snap` entry.
 ///
-/// Built here rather than inside discovery, which has no say in what this node
+/// Done here rather than inside discovery, which has no say in what this node
 /// announces about itself.
+///
+/// An edit on top of the record the slot holds, not a rebuild. The initializer
+/// seeds the slot with a `seq` past the one persisted at the last shutdown, so
+/// the served `seq` keeps growing across restarts instead of falling back to
+/// [`INITIAL_ENR_SEQ`](crate::types::INITIAL_ENR_SEQ), and entries a consumer
+/// set before the network started survive. `signer` must own the record.
 ///
 /// A chain that cannot supply a fork id leaves the entry out instead of failing
 /// startup. The record is still usable for discovery, and a peer that requires
 /// `eth` simply passes us over until we republish with it. A record we cannot
 /// sign is different, and is reported.
 ///
-/// Also returns the fork id the record was built with, so the refresh channel can
-/// be seeded with the exact value the ENR advertises: seeding from a second
-/// storage read could straddle a fork crossing, and a seed the ENR never carried
-/// is a change the refresh would never see.
-async fn build_local_node_record(
-    context: &P2PContext,
-) -> Result<(NodeRecord, Option<ForkId>), NodeError> {
-    let fork_id = context.storage.get_fork_id().await.ok();
-    let record = local_node_record(&context.local_node, fork_id.clone(), &context.signer)?;
-    Ok((record, fork_id))
-}
-
 /// Every connection offers snap (see
 /// [`advertised_snap_capabilities`](crate::rlpx::p2p::advertised_snap_capabilities)),
 /// so the record always carries the `snap` entry, listing the served versions
 /// (ethereum/devp2p#286). DNS discovery lists such as the EIP-1459 `snap.*` trees
 /// select snap servers by this entry.
+pub(crate) fn advertise_local_entries(
+    local_node: &SharedLocalNode,
+    fork_id: Option<ForkId>,
+    signer: &SecretKey,
+) -> Result<Arc<LocalNode>, NodeError> {
+    local_node.edit_record(signer, |entries| {
+        entries.set_eth(fork_id.clone());
+        entries.set_snap(Some(vec![1, 2]));
+    })
+}
+
+/// The record [`advertise_local_entries`] makes of a fresh record for `node`,
+/// signed at [`INITIAL_ENR_SEQ`](crate::types::INITIAL_ENR_SEQ).
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn local_node_record(
     node: &Node,
     fork_id: Option<ForkId>,
     signer: &SecretKey,
-) -> Result<NodeRecord, NodeError> {
-    let mut record = NodeRecord::from_node(node, INITIAL_ENR_SEQ, signer)?;
-    record.edit(signer, |pairs| {
-        pairs.eth = fork_id;
-        pairs.snap = Some(vec![1, 2]);
-    })?;
-    Ok(record)
+) -> Result<crate::types::NodeRecord, NodeError> {
+    let record = crate::types::NodeRecord::from_node(node, crate::types::INITIAL_ENR_SEQ, signer)?;
+    let local_node = SharedLocalNode::new(LocalNode {
+        node: node.clone(),
+        record,
+    });
+    Ok(advertise_local_entries(&local_node, fork_id, signer)?
+        .record
+        .clone())
 }
 
 pub async fn start_network(
@@ -178,7 +188,14 @@ pub async fn start_network(
             .map_err(NetworkError::UdpSocketError)?,
     );
 
-    let (local_node_record, initial_fork_id) = build_local_node_record(&context).await?;
+    // Read once, so the refresh channel below is seeded with the exact fork id
+    // the ENR advertises: a second storage read could straddle a fork crossing,
+    // and a seed the ENR never carried is a change the refresh would never see.
+    let initial_fork_id = context.storage.get_fork_id().await.ok();
+    // Discovery serves straight from the shared slot, so this is the record
+    // peers get, and the one RPC and shutdown read back. The slot was seeded
+    // from `context.local_node`, so the endpoint already matches it.
+    advertise_local_entries(&shared_local_node, initial_fork_id.clone(), &context.signer)?;
 
     // The ENR's `eth` entry is only correct for the fork the chain is on. Nothing
     // recomputed it after startup, so once the chain crossed a fork we kept
@@ -188,14 +205,12 @@ pub async fn start_network(
     let fork_id_rx = spawn_fork_id_publisher(&context, initial_fork_id);
 
     DiscoveryServer::spawn(
-        context.local_node.clone(),
-        local_node_record,
+        shared_local_node,
         context.signer,
         udp_socket,
         context.table.clone(),
         bootnodes,
         config,
-        shared_local_node,
         fork_id_rx,
     )
     .await
@@ -926,4 +941,62 @@ fn spawn_fork_id_publisher(
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::NodeRecord;
+    use crate::utils::public_key_from_signing_key;
+    use ethrex_common::H32;
+
+    #[test]
+    fn advertising_local_entries_edits_the_seeded_record_instead_of_rebuilding_it() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let node = Node::new(
+            "203.0.113.7".parse().unwrap(),
+            30303,
+            30303,
+            public_key_from_signing_key(&signer),
+        );
+        // The slot as the initializer seeds it after a restart, at the persisted
+        // `seq` plus one, with an entry a consumer set before the network started.
+        let mut record = NodeRecord::from_node(&node, 100, &signer).unwrap();
+        record
+            .edit(&signer, |pairs| {
+                assert!(pairs.set_extra(b"eth2", vec![0xab; 16]));
+            })
+            .unwrap();
+        assert_eq!(record.seq, 101);
+        let local_node = SharedLocalNode::new(LocalNode {
+            node: node.clone(),
+            record: record.clone(),
+        });
+        let fork_id = ForkId {
+            fork_hash: H32::from_low_u64_be(0xdead_beef),
+            fork_next: 42,
+        };
+
+        let advertised =
+            advertise_local_entries(&local_node, Some(fork_id.clone()), &signer).unwrap();
+
+        assert_eq!(
+            advertised.record.seq, 102,
+            "one bump on top of the seeded seq, never back to INITIAL_ENR_SEQ"
+        );
+        let (before, after) = (record.pairs(), advertised.record.pairs());
+        assert_eq!(after.eth, Some(fork_id));
+        assert_eq!(after.snap, Some(vec![1, 2]));
+        assert_eq!(after.extra(b"eth2"), Some(vec![0xab; 16].into()));
+        assert_eq!(
+            (after.ip, after.ip6, after.tcp_port, after.udp_port),
+            (before.ip, before.ip6, before.tcp_port, before.udp_port)
+        );
+        assert_eq!(advertised.node, node);
+        assert!(advertised.record.verify_signature());
+        assert!(
+            Arc::ptr_eq(&local_node.load(), &advertised),
+            "the advertised record must be what the slot serves"
+        );
+    }
 }

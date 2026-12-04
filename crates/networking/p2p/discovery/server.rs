@@ -9,9 +9,10 @@ use crate::{
         server::{Discv5Message, Discv5State, update_local_ip},
     },
     peer_table::{DiscoveryProtocol, PeerTable, PeerTableServerProtocol as _},
-    types::{Node, NodeRecord, SharedLocalNode},
+    types::{Node, SharedLocalNode},
 };
 use bytes::BytesMut;
+use ethrex_common::H256;
 use ethrex_common::types::ForkId;
 use ethrex_common::utils::keccak;
 use futures::StreamExt;
@@ -89,8 +90,14 @@ pub trait DiscoveryServerProtocol: Send + Sync {
 }
 
 pub struct DiscoveryServer {
-    pub local_node: Node,
-    pub local_node_record: NodeRecord,
+    /// The live local identity, shared with RPC, shutdown and any consumer that
+    /// edits the record. Every packet that carries our record or its `seq`
+    /// reads it from here, so an edit made through any clone of the slot is
+    /// what peers see next.
+    pub local_node: SharedLocalNode,
+    /// The identity key never changes, and packet decoding needs the id on
+    /// every packet, so it is kept outside the slot.
+    pub(crate) local_node_id: H256,
     pub(crate) signer: SecretKey,
     pub(crate) udp_socket: Arc<UdpSocket>,
     pub peer_table: PeerTable,
@@ -101,8 +108,6 @@ pub struct DiscoveryServer {
     pub ip_predictor: IpPredictor,
     /// When true the user supplied `--nat extip:<addr>` and we must not override it.
     pub(crate) ip_override_locked: bool,
-    /// Live-updated local node identity shared with the RPC layer.
-    pub shared_local_node: SharedLocalNode,
     /// Current EIP-2124 fork id, published by the network layer. `None` inside the
     /// channel means the chain could not supply one yet.
     ///
@@ -127,24 +132,25 @@ impl std::fmt::Debug for DiscoveryServer {
 
 #[actor(protocol = DiscoveryServerProtocol)]
 impl DiscoveryServer {
-    /// Starts the discovery actor, advertising `local_node_record` as this
-    /// node's ENR.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "caller-supplied values; bundling them would only hide the call site"
-    )]
+    /// Starts the discovery actor, advertising the record in `local_node` as
+    /// this node's ENR.
+    ///
+    /// `local_node` stays live: the server serves whatever the slot holds when
+    /// a packet goes out, and writes its own changes (IP voting, fork id) back
+    /// into it, so the caller keeps a clone to read or edit the record.
+    /// `signer` must be the key that record is signed with.
     pub async fn spawn(
-        local_node: Node,
-        local_node_record: NodeRecord,
+        local_node: SharedLocalNode,
         signer: SecretKey,
         udp_socket: Arc<UdpSocket>,
         peer_table: PeerTable,
         bootnodes: Vec<Node>,
         config: DiscoveryConfig,
-        shared_local_node: SharedLocalNode,
         fork_id: watch::Receiver<Option<ForkId>>,
     ) -> Result<(), DiscoveryServerError> {
         debug!("Starting discovery server");
+
+        let local_node_id = local_node.load().node.node_id();
 
         let discv4 = if config.discv4_enabled {
             info!(
@@ -172,8 +178,8 @@ impl DiscoveryServer {
 
         let ip_override_locked = config.nat_extip_set;
         let mut server = Self {
-            local_node: local_node.clone(),
-            local_node_record,
+            local_node,
+            local_node_id,
             signer,
             udp_socket: udp_socket.clone(),
             peer_table: peer_table.clone(),
@@ -182,7 +188,6 @@ impl DiscoveryServer {
             config,
             discv4,
             discv5,
-            shared_local_node,
             fork_id,
         };
 
@@ -383,7 +388,7 @@ impl DiscoveryServer {
         if self.discv5.is_none() {
             return;
         }
-        match Discv5Packet::decode(&self.local_node.node_id(), data) {
+        match Discv5Packet::decode(&self.local_node_id, data) {
             Ok(packet) => {
                 let msg = Discv5Message::from(packet, from);
                 let _ = self.discv5_handle_packet(msg).await.inspect_err(
@@ -435,36 +440,51 @@ impl DiscoveryServer {
         if self.ip_override_locked {
             return;
         }
-        if winning_ip == self.local_node.ip {
-            return;
-        }
-        if winning_ip.is_ipv4() != self.local_node.ip.is_ipv4() {
-            warn!(
+        // Swapped in, not written over: a consumer may be editing the record
+        // through its own clone of the slot, and neither edit may erase the
+        // other. Both checks judge the identity being replaced, not an earlier
+        // snapshot, because a retry runs on a newer one: if that one already
+        // carries `winning_ip`, re-signing it would bump `seq` for nothing.
+        let mut replaced_ip = None;
+        let updated = self.local_node.update(|current| {
+            replaced_ip = None;
+            let local_ip = current.node.ip;
+            if winning_ip == local_ip {
+                return Ok(None);
+            }
+            if winning_ip.is_ipv4() != local_ip.is_ipv4() {
+                warn!(
+                    predicted_ip = %winning_ip,
+                    %local_ip,
+                    "Predicted external IP has different address family than local IP, ignoring"
+                );
+                return Ok(None);
+            }
+            let mut next = current.clone();
+            update_local_ip(&mut next.node, &mut next.record, &self.signer, winning_ip)?;
+            replaced_ip = Some(local_ip);
+            Ok(Some(next))
+        });
+        match updated {
+            Ok(local) => {
+                if let Some(old_ip) = replaced_ip {
+                    info!(
+                        source,
+                        %old_ip,
+                        new_ip = %winning_ip,
+                        seq = local.record.seq,
+                        "External IP detected via PONG voting, updated local ENR"
+                    );
+                }
+            }
+            // Peers keep dialing the old address until a later round succeeds.
+            Err(err) => warn!(
+                source,
                 predicted_ip = %winning_ip,
-                local_ip = %self.local_node.ip,
-                "Predicted external IP has different address family than local IP, ignoring"
-            );
-            return;
+                %err,
+                "Could not update the local ENR with the predicted external IP"
+            ),
         }
-        info!(
-            source,
-            old_ip = %self.local_node.ip,
-            new_ip = %winning_ip,
-            "External IP detected via PONG voting, updating local ENR"
-        );
-        update_local_ip(
-            &mut self.local_node,
-            &mut self.local_node_record,
-            &self.signer,
-            winning_ip,
-        );
-        // Propagate to the shared Arc so RPC and shutdown see the current identity.
-        let mut guard = self
-            .shared_local_node
-            .write()
-            .expect("shared_local_node poisoned");
-        guard.node = self.local_node.clone();
-        guard.record = self.local_node_record.clone();
     }
 
     pub(crate) async fn get_lookup_interval(&self) -> Duration {
@@ -482,7 +502,8 @@ impl DiscoveryServer {
     /// Republish the ENR when the network layer reports a new fork id.
     ///
     /// `has_changed` is only true once per send, so a steady chain costs a flag check
-    /// per tick. A closed channel means the network layer is gone, which is shutdown,
+    /// per tick. A fork id that could not be set is retried every tick until it is.
+    /// A closed channel means the network layer is gone, which is shutdown,
     /// not an error worth logging every tick. A `None` in the channel is the seed for
     /// a chain that could not supply a fork id at startup; there is nothing to
     /// republish until the publisher replaces it.
@@ -493,24 +514,30 @@ impl DiscoveryServer {
         let Some(fork_id) = self.fork_id.borrow_and_update().clone() else {
             return;
         };
-        match self.local_node_record.set_fork_id(fork_id, &self.signer) {
-            Ok(()) => {
+        // Swapped in on top of the current identity, so it cannot erase a
+        // consumer edit or an IP update that landed since the last read.
+        let updated = self.local_node.update(|current| {
+            let mut next = current.clone();
+            next.record.set_fork_id(fork_id.clone(), &self.signer)?;
+            Ok(Some(next))
+        });
+        match updated {
+            Ok(local) => {
                 info!(
-                    seq = self.local_node_record.seq,
+                    seq = local.record.seq,
                     "Chain crossed a fork; republished the local ENR with the new fork id"
                 );
-                // Mirror the re-signed record into the shared identity, as
-                // apply_predicted_ip does: RPC serves the record from there, and
-                // without this it would keep answering with the pre-fork ENR.
-                let mut guard = self
-                    .shared_local_node
-                    .write()
-                    .expect("shared_local_node poisoned");
-                guard.record = self.local_node_record.clone();
             }
             // A record we cannot sign is worth surfacing: peers that require an `eth`
             // entry keep skipping us until this succeeds.
-            Err(e) => warn!(error = ?e, "Could not set the new fork id on the local ENR"),
+            Err(e) => {
+                warn!(error = ?e, "Could not set the new fork id on the local ENR");
+                // The fork id was marked seen before the update ran, so a newer one
+                // sent meanwhile still flags the channel. Flag it again here, or the
+                // next tick finds nothing changed and never retries, even once a
+                // consumer frees room in a record that was too large.
+                self.fork_id.mark_changed();
+            }
         }
     }
 }
@@ -532,20 +559,20 @@ impl DiscoveryServer {
     /// Uses a dummy initial lookup interval.
     pub fn new_for_discv5_test(
         local_node: Node,
-        local_node_record: NodeRecord,
+        local_node_record: crate::types::NodeRecord,
         signer: SecretKey,
         udp_socket: Arc<UdpSocket>,
         peer_table: PeerTable,
     ) -> Self {
         use crate::types::LocalNode;
-        use std::sync::{Arc, RwLock};
-        let shared_local_node = Arc::new(RwLock::new(LocalNode {
-            node: local_node.clone(),
-            record: local_node_record.clone(),
-        }));
+
+        let local_node_id = local_node.node_id();
         Self {
-            local_node,
-            local_node_record,
+            local_node: SharedLocalNode::new(LocalNode {
+                node: local_node,
+                record: local_node_record,
+            }),
+            local_node_id,
             signer,
             udp_socket,
             peer_table,
@@ -558,7 +585,6 @@ impl DiscoveryServer {
             discv5: Some(Discv5State::default()),
             ip_predictor: IpPredictor::default(),
             ip_override_locked: false,
-            shared_local_node,
             // Tests drive the ENR directly; there is no publisher to listen to. The
             // sender is dropped, so `has_changed` errs and the refresh is a no-op.
             fork_id: watch::channel(None).1,
@@ -571,33 +597,30 @@ mod tests {
     use super::*;
     use crate::{
         peer_table::{PeerTableServer, TARGET_PEERS},
-        types::{INITIAL_ENR_SEQ, LocalNode},
+        types::{INITIAL_ENR_SEQ, LocalNode, NodeRecord},
     };
     use ethrex_common::H256;
     use secp256k1::SecretKey;
-    use std::{
-        net::Ipv4Addr,
-        sync::{Arc, RwLock},
-    };
+    use std::{net::Ipv4Addr, sync::Arc};
     use tokio::net::UdpSocket;
 
     async fn make_server(ip: IpAddr, ip_override_locked: bool) -> DiscoveryServer {
         let signer = SecretKey::new(&mut rand::rngs::OsRng);
         let pubkey = crate::utils::public_key_from_signing_key(&signer);
         let local_node = Node::new(ip, 30303, 30303, pubkey);
+        let local_node_id = local_node.node_id();
         let local_node_record =
             NodeRecord::from_node(&local_node, INITIAL_ENR_SEQ, &signer).unwrap();
-        let shared_local_node = Arc::new(RwLock::new(LocalNode {
-            node: local_node.clone(),
-            record: local_node_record.clone(),
-        }));
         let udp_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let peer_table = PeerTableServer::spawn(H256::random(), TARGET_PEERS, {
             ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap()
         });
         DiscoveryServer {
-            local_node,
-            local_node_record,
+            local_node: SharedLocalNode::new(LocalNode {
+                node: local_node,
+                record: local_node_record,
+            }),
+            local_node_id,
             signer,
             udp_socket,
             peer_table,
@@ -612,40 +635,35 @@ mod tests {
             ip_override_locked,
             // No publisher in these tests; the dropped sender makes refresh a no-op.
             fork_id: tokio::sync::watch::channel(None).1,
-            shared_local_node,
         }
     }
 
-    /// apply_predicted_ip from unspecified -> public must update local_node, bump ENR seq,
-    /// and propagate the new identity into the shared Arc.
+    /// apply_predicted_ip from unspecified -> public must update the node, bump ENR seq,
+    /// and land in the shared slot, where every clone of it sees the new identity.
     #[tokio::test]
     async fn apply_predicted_ip_updates_shared_arc() {
         let unspecified = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
         let public_ip: IpAddr = "1.2.3.4".parse().unwrap();
 
         let mut server = make_server(unspecified, false).await;
-        let original_seq = server.local_node_record.seq;
+        let shared = server.local_node.clone();
+        let original_seq = shared.load().record.seq;
 
         server.apply_predicted_ip(public_ip, "test");
 
+        let local = shared.load();
+        assert_eq!(local.node.ip, public_ip, "shared node.ip must be updated");
         assert_eq!(
-            server.local_node.ip, public_ip,
-            "local_node.ip must be updated"
-        );
-        assert!(
-            server.local_node_record.seq > original_seq,
-            "ENR seq must be bumped"
-        );
-
-        let guard = server.shared_local_node.read().unwrap();
-        assert_eq!(
-            guard.node.ip, public_ip,
-            "shared Arc node.ip must be updated"
+            local.record.pairs().ip,
+            Some(Ipv4Addr::new(1, 2, 3, 4)),
+            "the served record must carry the new ip"
         );
         assert_eq!(
-            guard.record.seq, server.local_node_record.seq,
-            "shared Arc record.seq must match"
+            local.record.seq,
+            original_seq + 1,
+            "ENR seq must be bumped once"
         );
+        assert!(local.record.verify_signature());
     }
 
     /// With ip_override_locked=true (--nat.extip set), apply_predicted_ip is a no-op.
@@ -655,23 +673,162 @@ mod tests {
         let public_ip: IpAddr = "1.2.3.4".parse().unwrap();
 
         let mut server = make_server(unspecified, true).await;
-        let original_seq = server.local_node_record.seq;
+        let before = server.local_node.load();
 
         server.apply_predicted_ip(public_ip, "test");
 
+        let local = server.local_node.load();
         assert_eq!(
-            server.local_node.ip, unspecified,
-            "local_node.ip must not change when locked"
+            local.node.ip, unspecified,
+            "node.ip must not change when locked"
         );
         assert_eq!(
-            server.local_node_record.seq, original_seq,
+            local.record.seq, before.record.seq,
             "ENR seq must not change when locked"
         );
+        assert!(
+            Arc::ptr_eq(&local, &before),
+            "nothing may be swapped into the slot when locked"
+        );
+    }
 
-        let guard = server.shared_local_node.read().unwrap();
+    /// A consumer edit and IP voting both write the slot. Whichever swaps in
+    /// second must build on the first, or the first is silently lost.
+    #[tokio::test]
+    async fn consumer_edit_racing_an_ip_update_keeps_both() {
+        let public_ip: IpAddr = "1.2.3.4".parse().unwrap();
+        let mut server = make_server(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false).await;
+        let signer = server.signer;
+        let consumer = server.local_node.clone();
+        let original_seq = consumer.load().record.seq;
+
+        let mut runs = 0;
+        consumer
+            .edit_record(&signer, |entries| {
+                runs += 1;
+                // IP voting swaps a record in after the consumer read the slot
+                // and before its own swap, so that swap must fail and retry.
+                if runs == 1 {
+                    server.apply_predicted_ip(public_ip, "test");
+                }
+                entries.set_extra(b"eth2", vec![0xab; 16]);
+            })
+            .unwrap();
+
+        assert_eq!(runs, 2, "the edit must be retried on the newer record");
+        let local = consumer.load();
+        assert_eq!(local.node.ip, public_ip);
+        assert_eq!(local.record.pairs().ip, Some(Ipv4Addr::new(1, 2, 3, 4)));
         assert_eq!(
-            guard.node.ip, unspecified,
-            "shared Arc must not be updated when locked"
+            local.record.pairs().extra(b"eth2"),
+            Some(vec![0xab; 16].into())
+        );
+        assert_eq!(local.record.seq, original_seq + 2, "one bump per edit");
+        assert!(local.record.verify_signature());
+    }
+
+    /// IP voting re-signs the record discovery serves. Every entry a consumer
+    /// added must survive it, or a consensus client's `eth2` disappears from
+    /// the network the first time the external IP is learned.
+    #[tokio::test]
+    async fn ip_update_after_consumer_edit_preserves_extra_entries() {
+        let public_ip: IpAddr = "1.2.3.4".parse().unwrap();
+        let mut server = make_server(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false).await;
+        let signer = server.signer;
+        let consumer = server.local_node.clone();
+        let fork_id = ForkId {
+            fork_hash: ethrex_common::H32::from_low_u64_be(0xdead_beef),
+            fork_next: 42,
+        };
+
+        let edited = consumer
+            .edit_record(&signer, |entries| {
+                entries.set_eth(Some(fork_id.clone()));
+                assert!(entries.set_extra(b"eth2", vec![0xab; 16]));
+                assert!(entries.set_extra(b"attnets", vec![0xff; 8]));
+                assert!(entries.set_extra_int(b"quic", 9001));
+                assert!(entries.set_extra_int(b"cgc", 4));
+            })
+            .unwrap();
+
+        server.apply_predicted_ip(public_ip, "test");
+
+        let local = consumer.load();
+        let pairs = local.record.pairs();
+        assert_eq!(local.node.ip, public_ip);
+        assert_eq!(pairs.ip, Some(Ipv4Addr::new(1, 2, 3, 4)));
+        assert_eq!(pairs.eth, Some(fork_id));
+        assert_eq!(pairs.extra(b"eth2"), Some(vec![0xab; 16].into()));
+        assert_eq!(pairs.extra(b"attnets"), Some(vec![0xff; 8].into()));
+        assert_eq!(pairs.extra_int::<u16>(b"quic"), Some(9001));
+        assert_eq!(pairs.extra_int::<u64>(b"cgc"), Some(4));
+        assert_eq!(local.record.seq, edited.record.seq + 1);
+        assert!(local.record.verify_signature());
+    }
+
+    /// A fork id that does not fit in the record must stay pending, so it is
+    /// published on a later tick once a consumer frees room, instead of being
+    /// dropped after the first failure.
+    #[tokio::test]
+    async fn fork_id_that_does_not_fit_is_published_once_room_is_freed() {
+        let mut server = make_server(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false).await;
+        let (fork_id_sender, fork_id_receiver) = watch::channel(None);
+        server.fork_id = fork_id_receiver;
+        let signer = server.signer;
+        let consumer = server.local_node.clone();
+        let old_fork_id = ForkId {
+            fork_hash: ethrex_common::H32::from_low_u64_be(0xdead_beef),
+            fork_next: 0,
+        };
+        let new_fork_id = ForkId {
+            fork_hash: ethrex_common::H32::from_low_u64_be(0xcafe_babe),
+            fork_next: 1_800_000_000,
+        };
+
+        // Pad `eth2` to the longest payload the 300-byte limit allows, so the
+        // record has no room for the larger `fork_next` of the new fork id.
+        let full = (0..300)
+            .rev()
+            .find_map(|len| {
+                consumer
+                    .edit_record(&signer, |entries| {
+                        entries.set_eth(Some(old_fork_id.clone()));
+                        assert!(entries.set_extra(b"eth2", vec![0xab; len]));
+                    })
+                    .ok()
+            })
+            .expect("some `eth2` length fits in the record");
+
+        fork_id_sender.send(Some(new_fork_id.clone())).unwrap();
+        server.refresh_fork_id();
+
+        assert!(
+            Arc::ptr_eq(&consumer.load(), &full),
+            "a fork id that does not fit must leave the slot exactly as it was"
+        );
+        assert!(
+            server.fork_id.has_changed().unwrap(),
+            "the fork id must stay pending after a failed update"
+        );
+
+        let shrunk = consumer
+            .edit_record(&signer, |entries| {
+                assert!(entries.set_extra(b"eth2", vec![0xab; 16]));
+            })
+            .unwrap();
+        server.refresh_fork_id();
+
+        let local = consumer.load();
+        assert_eq!(local.record.pairs().eth, Some(new_fork_id));
+        assert_eq!(
+            local.record.pairs().extra(b"eth2"),
+            Some(vec![0xab; 16].into())
+        );
+        assert_eq!(local.record.seq, shrunk.record.seq + 1);
+        assert!(local.record.verify_signature());
+        assert!(
+            !server.fork_id.has_changed().unwrap(),
+            "a published fork id must not stay pending"
         );
     }
 }

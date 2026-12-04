@@ -398,8 +398,7 @@ pub struct NodeData {
     /// JWT secret for authenticating Engine API requests from consensus clients.
     pub jwt_secret: Bytes,
     /// Live-updated local node identity (public key, address, and ENR).
-    /// Guarded by a std RwLock; callers must clone values out and drop the guard
-    /// before any `.await` to avoid holding a !Send guard across await points.
+    /// Read it with `load()`, which returns a lock-free snapshot.
     pub shared_local_node: SharedLocalNode,
     /// Client version information.
     pub client_version: ClientVersion,
@@ -3053,10 +3052,8 @@ mod tests {
             .unwrap();
         let context = default_context_with_storage(storage).await;
         let (local_p2p_node, enr_url) = {
-            let guard = context.node_data.shared_local_node.read().unwrap();
-            let node = guard.node.clone();
-            let enr_url = guard.record.enr_url().unwrap();
-            (node, enr_url)
+            let local = context.node_data.shared_local_node.load();
+            (local.node.clone(), local.record.enr_url().unwrap())
         };
         let result = map_http_requests(&request, context.clone()).await;
         let rpc_response = rpc_response(request.id, result).unwrap();
