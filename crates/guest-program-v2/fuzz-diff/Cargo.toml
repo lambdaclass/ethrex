@@ -32,5 +32,6 @@ ethrex-vm = { path = "../../vm", features = ["c-kzg"] }
 ethrex-levm = { path = "../../vm/levm", features = ["c-kzg"] }
 ethrex-common = { path = "../../common", features = ["c-kzg"] }
 ethrex-crypto = { path = "../../common/crypto", features = ["c-kzg"] }
+ethrex-rlp = { path = "../../common/rlp" }
 # Oracle 1: revm, the version `REVM_VERSION` in src/lib.rs names. Oracle 2, geth's `evm t8n`, is a subprocess.
 revm = { version = "=43.0.1", default-features = false, features = ["std", "secp256k1", "portable", "c-kzg", "blst"] }

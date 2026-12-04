@@ -140,6 +140,7 @@ fn spec(options: &Options, trace: bool) -> Spec {
         runner: options.spec_python.clone(),
         trace,
         bal: true,
+        timeout: fuzz_diff::oracle::spec::TIMEOUT,
     }
 }
 
