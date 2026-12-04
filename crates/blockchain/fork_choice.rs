@@ -584,18 +584,42 @@ async fn reorg_apply_deep(
         return Err(InvalidForkChoice::StateNotReachable);
     }
 
-    // Pre-build the OLD canonical chain's hash lookup for journal verification.
-    // This must reflect the chain BEFORE we update CANONICAL_BLOCK_HASHES below.
+    // An earlier deep reorg that has not reconciled yet leaves the disk on ITS old chain:
+    // the journal entries above its pivot are that chain's, not the canonical one's. The
+    // journal can unwind the disk to a pivot at or below the earlier one; a fork above it
+    // branches off the earlier reorg's new chain, whose state is only in the cached
+    // layers, so it is not reachable from the journal.
+    let unreconciled = store.unreconciled_deep_reorg()?;
+    if let Some((earlier, _)) = &unreconciled
+        && (pivot_number > earlier.pivot_number || edge != earlier.old_tip_number)
+    {
+        warn!(
+            pivot_number,
+            earlier_pivot = earlier.pivot_number,
+            edge,
+            "deep-reorg: fork above an unreconciled deep reorg's pivot is not reachable from the journal"
+        );
+        return Err(InvalidForkChoice::StateNotReachable);
+    }
+
+    // Pre-build the OLD chain's hash lookup for journal verification: the canonical
+    // chain BEFORE we update CANONICAL_BLOCK_HASHES below, or, above an unreconciled
+    // earlier reorg's pivot, that reorg's old chain.
     let mut canonical_hashes: HashMap<BlockNumber, H256> = HashMap::new();
     for n in to_block..=edge {
-        if let Some(hash) = store.get_canonical_block_hash_sync(n)? {
+        let hash = match &unreconciled {
+            Some((earlier, old_chain)) if n > earlier.pivot_number => old_chain.get(&n).copied(),
+            _ => store.get_canonical_block_hash_sync(n)?,
+        };
+        if let Some(hash) = hash {
             canonical_hashes.insert(n, hash);
         }
     }
 
-    // Install the overlay. On failure the existing cache stays intact.
+    // Install the overlay, held until the forkchoice update below is durable. On failure
+    // the existing cache stays intact.
     store
-        .install_overlay_for_reorg(edge, to_block, |n| canonical_hashes.get(&n).copied())
+        .install_overlay_for_reorg(edge, to_block, |n| canonical_hashes.get(&n).copied(), true)
         .map_err(|e| {
             error!(error = %e, "deep-reorg: overlay install failed");
             InvalidForkChoice::StateNotReachable

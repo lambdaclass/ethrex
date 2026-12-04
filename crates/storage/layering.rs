@@ -89,7 +89,7 @@ use std::{
     hash::{BuildHasher, BuildHasherDefault, Hasher},
     sync::{
         Arc, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -643,10 +643,51 @@ impl TrieLayerCache {
     /// eth_call/getProof at the old cache-edge `D`, or any unrelated historical root)
     /// must fall through to disk, which still holds that root's canonical state while
     /// the overlay is alive. Returns `false` when no overlay is installed.
+    ///
+    /// A layer counts only when its chain bottoms out on the overlay's root: a layer built
+    /// on the old chain's disk state while the overlay is installed (a payload that
+    /// extends the old chain) must read the disk, not the pivot's values.
     pub fn overlay_serves(&self, state_root: H256) -> bool {
-        self.overlay
-            .as_ref()
-            .is_some_and(|o| state_root == o.serves_root() || self.layers.contains_key(&state_root))
+        self.overlay.as_ref().is_some_and(|o| {
+            state_root == o.serves_root() || self.descends_from(state_root, o.serves_root())
+        })
+    }
+
+    /// Whether `state_root` is a layer whose chain of layers starts on `base`: its oldest
+    /// layer's parent is `base`.
+    pub(crate) fn descends_from(&self, state_root: H256, base: H256) -> bool {
+        let Some(entry) = self.layers.get(&state_root) else {
+            return false;
+        };
+        let chain = entry.chain.get_or_init(|| self.resolve_chain(state_root));
+        !chain.cyclic
+            && chain
+                .layers
+                .last()
+                .is_some_and(|layer| layer.parent == base)
+    }
+
+    /// Removes the installed overlay together with every layer built on it, keeping the
+    /// layers built on disk state. Used when the canonical chain returns to the chain whose
+    /// state is on disk: the overlay and the new-chain layers on it no longer describe
+    /// anything canonical, and a commit must not fold them in.
+    pub fn drop_overlay_and_dependents(&mut self) {
+        let Some(base) = self.overlay.as_ref().map(|o| o.serves_root()) else {
+            return;
+        };
+        let dependents: Vec<H256> = self
+            .layers
+            .keys()
+            .copied()
+            .filter(|root| self.descends_from(*root, base))
+            .collect();
+        self.clear_chains();
+        let removed: Vec<Arc<TrieLayer>> = dependents
+            .iter()
+            .filter_map(|root| self.layers.remove(root).map(|entry| entry.layer))
+            .collect();
+        self.index.retire(removed.iter().map(Arc::as_ref));
+        self.overlay = None;
     }
 
     /// Looks up `key` in the installed overlay. Three-state return:
@@ -1463,6 +1504,12 @@ pub struct Overlay {
     /// cache do not get pivot values in place of the on-disk canonical state.
     /// `H256::zero()` for a default/empty overlay (never a real reconstructed root).
     serves_root: H256,
+    /// Whether a commit may fold this overlay into disk (the reconciliation). A live deep
+    /// reorg installs it held: until the forkchoice update that makes the new chain
+    /// canonical (and writes the deep-reorg marker) is durable, folding it would move
+    /// the disk state onto a chain that is not canonical, with nothing on disk saying how
+    /// to get back. Shared by every clone of the cache holding this overlay.
+    reconcilable: AtomicBool,
 }
 
 impl fmt::Debug for Overlay {
@@ -1491,6 +1538,7 @@ impl Default for Overlay {
             from_block: 0,
             to_block: 0,
             serves_root: H256::zero(),
+            reconcilable: AtomicBool::new(true),
         }
     }
 }
@@ -1657,6 +1705,22 @@ impl Overlay {
     /// layer roots derived from it; see [`TrieWrapper::get`].
     pub fn serves_root(&self) -> H256 {
         self.serves_root
+    }
+
+    /// Keeps commits from folding this overlay into disk until
+    /// [`Self::allow_reconciliation`].
+    pub fn hold_reconciliation(&self) {
+        self.reconcilable.store(false, Ordering::Release);
+    }
+
+    /// Lets the next commit fold this overlay into disk.
+    pub fn allow_reconciliation(&self) {
+        self.reconcilable.store(true, Ordering::Release);
+    }
+
+    /// Whether a commit may fold this overlay into disk.
+    pub fn is_reconcilable(&self) -> bool {
+        self.reconcilable.load(Ordering::Acquire)
     }
 
     /// Lowest block number covered by the overlay (= `pivot + 1`).

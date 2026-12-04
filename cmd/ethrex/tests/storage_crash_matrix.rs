@@ -101,7 +101,22 @@ enum Branch {
     A,
     /// The side chain: `A` up to [`PIVOT`], then its own blocks.
     B,
+    /// A second side chain, forking off `A` below `B`'s pivot, at [`C_PIVOT`].
+    C,
+    /// A fork of `B`, above `B`'s pivot, at [`B2_PIVOT`].
+    B2,
 }
+
+/// The block `C` forks from: below [`PIVOT`], so a deep reorg onto `C` after one onto `B`
+/// unwinds further than the first.
+const C_PIVOT: BlockNumber = 3;
+/// Blocks on `C`, above its pivot.
+const C_LEN: BlockNumber = 25;
+/// The block of `B` that `B2` forks from: above [`PIVOT`], so its state is in the layers
+/// the deep reorg onto `B` built.
+const B2_PIVOT: BlockNumber = 10;
+/// Blocks on `B2`, above its pivot.
+const B2_LEN: BlockNumber = 20;
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -122,8 +137,10 @@ enum Step {
     /// Store the side chain's blocks without executing them, as payloads received
     /// while their parent state is unknown.
     StoreSideChain,
-    /// `forkchoiceUpdated` to the side chain's block `to`, which is a deep reorg.
-    DeepReorg { to: BlockNumber },
+    /// `forkchoiceUpdated` to `branch`'s block `to`, which is a deep reorg.
+    DeepReorg { branch: Branch, to: BlockNumber },
+    /// `forkchoiceUpdated` to `branch`'s block `to`, already known, without a payload.
+    Forkchoice { branch: Branch, to: BlockNumber },
 }
 
 const fn live(branch: Branch, from: BlockNumber, to: BlockNumber, finalize: bool) -> Step {
@@ -177,7 +194,10 @@ const LONG: Shape = Shape {
 /// moves to `B`'s block 15, forking at block 5 below the state on disk, then `B` goes on.
 const REORG_SHORT: Shape = Shape {
     setup: &[live(Branch::A, 1, 140, false), Step::StoreSideChain],
-    workload: &[Step::DeepReorg { to: 15 }, live(Branch::B, 16, 20, false)],
+    workload: &[
+        Step::DeepReorg { branch: B, to: 15 },
+        live(Branch::B, 16, 20, false),
+    ],
     finalizes: false,
     finalize_after: false,
 };
@@ -188,7 +208,7 @@ const REORG_SHORT: Shape = Shape {
 const REORG_LONG: Shape = Shape {
     setup: &[live(Branch::A, 1, 140, false), Step::StoreSideChain],
     workload: &[
-        Step::DeepReorg { to: 140 },
+        Step::DeepReorg { branch: B, to: 140 },
         live(Branch::B, 141, 145, false),
     ],
     finalizes: false,
@@ -200,9 +220,53 @@ const REORG_LONG: Shape = Shape {
 /// so the journal entries a restart needs must survive finality pruning.
 const REORG_FINALIZING: Shape = Shape {
     setup: &[live(A, 1, 140, false), Step::StoreSideChain],
-    workload: &[Step::DeepReorg { to: 15 }, live(B, 16, 120, true)],
+    workload: &[
+        Step::DeepReorg { branch: B, to: 15 },
+        live(B, 16, 120, true),
+    ],
     finalizes: true,
     finalize_after: true,
+};
+
+/// Two deep reorgs before the first reconciles: onto `B`'s block 15, then onto `C`'s,
+/// which forks below `B`'s pivot. The second unwinds the same old-chain disk state
+/// further, and replaces the marker.
+const REORG_TWICE: Shape = Shape {
+    setup: &[live(A, 1, 140, false), Step::StoreSideChain],
+    workload: &[
+        Step::DeepReorg { branch: B, to: 15 },
+        Step::DeepReorg { branch: C, to: 15 },
+        live(C, 16, 20, false),
+    ],
+    finalizes: false,
+    finalize_after: false,
+};
+
+/// A deep reorg onto `B`'s block 15, then a switch to `B2`, a fork of `B` above the
+/// pivot: the state comes from the layers on the overlay, and the marker stays.
+const REORG_FORK_ABOVE_PIVOT: Shape = Shape {
+    setup: &[live(A, 1, 140, false), Step::StoreSideChain],
+    workload: &[
+        Step::DeepReorg { branch: B, to: 15 },
+        live(B2, 11, 20, false),
+    ],
+    finalizes: false,
+    finalize_after: false,
+};
+
+/// `A` canonical to 134, so the state on disk is block 6, right above the pivot. A deep
+/// reorg onto `B`'s block 15, then a forkchoice update straight back to `A`'s block 6,
+/// whose state is the one on disk, and `A` goes on: the marker is cleared and the overlay
+/// dropped.
+const REORG_RETURN: Shape = Shape {
+    setup: &[live(A, 1, 134, false), Step::StoreSideChain],
+    workload: &[
+        Step::DeepReorg { branch: B, to: 15 },
+        Step::Forkchoice { branch: A, to: 6 },
+        live(A, 7, 20, false),
+    ],
+    finalizes: false,
+    finalize_after: false,
 };
 
 /// A full-sync batch of 300 blocks: layers commit by depth while the canonical head
@@ -283,7 +347,7 @@ const fn case(
     }
 }
 
-use Branch::{A, B};
+use Branch::{A, B, B2, C};
 use CrashPoint::*;
 use Trigger::{AtBlock, Nth};
 
@@ -379,6 +443,15 @@ const CASES: &[Case] = &[
         recovery_crash: Some((TrieAfterWrite, Nth(1))),
         ..case("reorg-long/forkchoice-after-write+reconcile-after-write", &REORG_LONG, ForkchoiceAfterWrite, AtBlock(140), Head::At(B, 140))
     },
+    // Forkchoice updates after a deep reorg, before it reconciles: a second deep reorg
+    // below its pivot (replaces the marker), a switch to a fork above its pivot (keeps
+    // it), and a return to the block whose state is on disk (clears it).
+    case("after-reorg/twice/forkchoice-after-write", &REORG_TWICE, ForkchoiceAfterWrite, Nth(2), Head::At(C, 15)),
+    case("after-reorg/twice/forkchoice-after-write-18", &REORG_TWICE, ForkchoiceAfterWrite, AtBlock(18), Head::At(C, 18)),
+    case("after-reorg/fork-above-pivot/forkchoice-after-write", &REORG_FORK_ABOVE_PIVOT, ForkchoiceAfterWrite, Nth(2), Head::At(B2, 11)),
+    case("after-reorg/fork-above-pivot/forkchoice-after-write-20", &REORG_FORK_ABOVE_PIVOT, ForkchoiceAfterWrite, AtBlock(20), Head::At(B2, 20)),
+    case("after-reorg/return/forkchoice-after-write", &REORG_RETURN, ForkchoiceAfterWrite, Nth(2), Head::At(A, 6)),
+    case("after-reorg/return/forkchoice-after-write-20", &REORG_RETURN, ForkchoiceAfterWrite, AtBlock(20), Head::At(A, 20)),
     case("reorg-long/trie-after-write", &REORG_LONG, TrieAfterWrite, Nth(1), Head::At(B, 140)),
     // Full-sync batch: the canonical head stays at genesis while layers commit by depth,
     // so startup adopts the journaled block whose state is on disk.
@@ -413,7 +486,13 @@ const CASES: &[Case] = &[
 /// The key that signs the transactions of `branch`, funded in genesis. Each chain has
 /// its own sender, so `B`'s nonces start at 0 above the pivot.
 fn sender_key(branch: Branch) -> SecretKey {
-    SecretKey::from_slice(&[if branch == A { 7 } else { 8 }; 32]).unwrap()
+    let byte = match branch {
+        A => 7,
+        B => 8,
+        C => 9,
+        B2 => 10,
+    };
+    SecretKey::from_slice(&[byte; 32]).unwrap()
 }
 
 fn sender(branch: Branch) -> Address {
@@ -436,7 +515,7 @@ fn genesis() -> Genesis {
                 balance,
                 nonce: 0,
             };
-            for branch in [A, B] {
+            for branch in [A, B, C, B2] {
                 genesis
                     .alloc
                     .insert(sender(branch), account(U256::from(10u64).pow(24.into())));
@@ -462,12 +541,19 @@ struct Chains {
     a: Vec<Block>,
     /// `b[i]` is block `PIVOT + 1 + i`.
     b: Vec<Block>,
+    /// `c[i]` is block `C_PIVOT + 1 + i`.
+    c: Vec<Block>,
+    /// `b2[i]` is block `B2_PIVOT + 1 + i`.
+    b2: Vec<Block>,
 }
 
 impl Chains {
     fn block(&self, branch: Branch, number: BlockNumber) -> &Block {
         match branch {
-            Branch::B if number > PIVOT => &self.b[(number - PIVOT - 1) as usize],
+            B if number > PIVOT => &self.b[(number - PIVOT - 1) as usize],
+            C if number > C_PIVOT => &self.c[(number - C_PIVOT - 1) as usize],
+            B2 if number > B2_PIVOT => &self.b2[(number - B2_PIVOT - 1) as usize],
+            B2 => self.block(B, number),
             _ => &self.a[number as usize],
         }
     }
@@ -476,6 +562,8 @@ impl Chains {
         self.a
             .iter()
             .chain(&self.b)
+            .chain(&self.c)
+            .chain(&self.b2)
             .find(|block| block.hash() == hash)
             .expect("a fixture block")
     }
@@ -483,8 +571,13 @@ impl Chains {
     fn load(dir: &Path) -> Chains {
         let mut a = vec![genesis_block()];
         a.extend(chain_file(File::open(dir.join("a.rlp")).unwrap()).unwrap());
-        let b = chain_file(File::open(dir.join("b.rlp")).unwrap()).unwrap();
-        Chains { a, b }
+        let side = |name: &str| chain_file(File::open(dir.join(name)).unwrap()).unwrap();
+        Chains {
+            a,
+            b: side("b.rlp"),
+            c: side("c.rlp"),
+            b2: side("b2.rlp"),
+        }
     }
 }
 
@@ -620,6 +713,26 @@ fn fixture_dir() -> &'static Path {
                     0x2000,
                 )
                 .await;
+                let c = build_on(
+                    &store,
+                    &Blockchain::default_with_store(store.clone()),
+                    C,
+                    &a[(C_PIVOT - 1) as usize].header,
+                    C_LEN,
+                    14,
+                    0x3000,
+                )
+                .await;
+                let b2 = build_on(
+                    &store,
+                    &Blockchain::default_with_store(store.clone()),
+                    B2,
+                    &b[(B2_PIVOT - PIVOT - 1) as usize].header,
+                    B2_LEN,
+                    15,
+                    0x4000,
+                )
+                .await;
                 let dir = tempfile::Builder::new()
                     .prefix("ethrex-crash-matrix-chains")
                     .tempdir()
@@ -627,6 +740,8 @@ fn fixture_dir() -> &'static Path {
                     .keep();
                 write_chain(&dir.join("a.rlp"), &a);
                 write_chain(&dir.join("b.rlp"), &b);
+                write_chain(&dir.join("c.rlp"), &c);
+                write_chain(&dir.join("b2.rlp"), &b2);
                 dir
             })
         })
@@ -728,12 +843,16 @@ async fn run_step(store: &Store, blockchain: &Arc<Blockchain>, chains: &Chains, 
                 .await
                 .unwrap();
         }
-        Step::StoreSideChain => store.add_blocks(chains.b.clone()).await.unwrap(),
-        Step::DeepReorg { to } => {
-            let hash = chains.block(Branch::B, to).hash();
+        Step::StoreSideChain => {
+            for side in [&chains.b, &chains.c, &chains.b2] {
+                store.add_blocks(side.clone()).await.unwrap();
+            }
+        }
+        Step::DeepReorg { branch, to } | Step::Forkchoice { branch, to } => {
+            let hash = chains.block(branch, to).hash();
             apply_fork_choice_with_deep_reorg(blockchain, hash, H256::zero(), H256::zero())
                 .await
-                .unwrap_or_else(|e| panic!("deep reorg to side-chain block {to}: {e:?}"));
+                .unwrap_or_else(|e| panic!("forkchoice to {branch:?} block {to}: {e:?}"));
         }
     }
 }
@@ -1318,6 +1437,12 @@ async fn crash_matrix_long_chain() {
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_matrix_reorg() {
     run_rows("reorg", false).await;
+}
+
+/// Forkchoice updates after a deep reorg, before its reconciliation.
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_matrix_after_reorg() {
+    run_rows("after-reorg/", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

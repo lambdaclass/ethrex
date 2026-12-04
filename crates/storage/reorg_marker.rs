@@ -25,6 +25,26 @@
 //! alone, with no marker, depends on entries finality pruning can delete; delaying
 //! the forkchoice update until the reconciliation leaves the opposite window, a disk
 //! state on a chain that is not canonical yet.
+//!
+//! ## Lifecycle
+//!
+//! - A deep reorg's forkchoice update **writes** the marker, replacing any earlier one.
+//!   Its overlay is installed held: no commit folds it into disk before that update is
+//!   durable, so a crash never finds the disk on a chain that is not canonical with no
+//!   marker saying how to get back.
+//! - A later forkchoice update that keeps the pivot canonical and does not return to the
+//!   old tip (the new chain goes on, or switches to a fork above the pivot whose state
+//!   the cached layers hold) **keeps** it.
+//! - One that makes the old tip canonical again **clears** it, and the overlay and the
+//!   layers built on it are dropped: the state on disk is canonical again.
+//! - One that makes neither canonical is **refused**: only a deep reorg can move below
+//!   the pivot, and it writes its own marker. A second deep reorg before the
+//!   reconciliation pivots at or below the first one's, and checks the journal entries
+//!   above the first pivot against the old chain, not the canonical one.
+//! - The reconciliation commit **deletes** it, whichever block its layer is at.
+//! - A marker that no longer matches the disk (its old tip's state is not the disk
+//!   state) is **stale**: deleted when a forkchoice update meets it, instead of pinning
+//!   the journal for good.
 
 use std::collections::HashMap;
 
@@ -63,6 +83,27 @@ pub struct DeepReorgMarker {
 
 const ENCODED_LEN: usize = 80;
 
+/// How far finality may pass a marker's pivot before a forkchoice update checks the
+/// marker against the disk. The reconciliation normally runs `DB_COMMIT_THRESHOLD`
+/// blocks after the pivot at most, while finality trails the head, so a live marker
+/// never gets near this.
+pub const PIN_SANITY_LIMIT: BlockNumber = 512;
+
+/// What a forkchoice update does with the deep-reorg marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerFate {
+    /// The update is a deep reorg and writes its own marker.
+    Written,
+    /// There is no marker, or the update keeps it: the pivot stays canonical.
+    Keep,
+    /// The update makes the old tip canonical again: the marker is deleted.
+    Clear,
+    /// The marker no longer matches the disk: it is deleted.
+    Stale,
+    /// The update would leave neither the pivot nor the old tip canonical: refused.
+    Strand,
+}
+
 impl DeepReorgMarker {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(ENCODED_LEN);
@@ -99,6 +140,57 @@ impl DeepReorgMarker {
             .map(|bytes| Self::decode(&bytes))
             .transpose()
     }
+}
+
+/// Whether `marker` still describes the disk: the state on disk is its old tip's.
+pub fn is_live(view: &dyn StorageReadView, marker: &DeepReorgMarker) -> Result<bool, StoreError> {
+    let Some(tip) = header(view, marker.old_tip_hash)? else {
+        return Ok(false);
+    };
+    Ok(tip.state_root == root_of_row(view.get(ACCOUNT_TRIE_NODES, &[])?.as_deref())?)
+}
+
+fn canonical_hash(
+    view: &dyn StorageReadView,
+    number: BlockNumber,
+) -> Result<Option<H256>, StoreError> {
+    Ok(view
+        .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
+        .map(|bytes| H256::decode(&bytes))
+        .transpose()?)
+}
+
+/// Decides what a forkchoice update to `head_number` / `head_hash`, writing
+/// `new_canonical_blocks`, does with `marker` (see the module docs).
+pub fn fate_after_forkchoice(
+    view: &dyn StorageReadView,
+    marker: &DeepReorgMarker,
+    new_canonical_blocks: &[(BlockNumber, H256)],
+    head_number: BlockNumber,
+    head_hash: H256,
+) -> Result<MarkerFate, StoreError> {
+    let hash_after = |number: BlockNumber| -> Result<Option<H256>, StoreError> {
+        if number > head_number {
+            return Ok(None);
+        }
+        if number == head_number {
+            return Ok(Some(head_hash));
+        }
+        match new_canonical_blocks.iter().find(|(n, _)| *n == number) {
+            Some((_, hash)) => Ok(Some(*hash)),
+            None => canonical_hash(view, number),
+        }
+    };
+    if !is_live(view, marker)? {
+        return Ok(MarkerFate::Stale);
+    }
+    if hash_after(marker.old_tip_number)? == Some(marker.old_tip_hash) {
+        return Ok(MarkerFate::Clear);
+    }
+    if hash_after(marker.pivot_number)? == Some(marker.pivot_hash) {
+        return Ok(MarkerFate::Keep);
+    }
+    Ok(MarkerFate::Strand)
 }
 
 fn header(view: &dyn StorageReadView, hash: H256) -> Result<Option<BlockHeader>, StoreError> {
@@ -149,6 +241,9 @@ pub fn verify(
         )));
     }
     let mut hashes = HashMap::new();
+    // The state root of each old-chain block's parent, which its journal entry must
+    // record: the entries chain the disk state back to the pivot's.
+    let mut parent_roots = HashMap::new();
     let mut current = tip;
     let mut hash = old_tip_hash;
     while current.number > pivot_number {
@@ -160,6 +255,7 @@ pub fn verify(
                 current.number - 1
             )));
         };
+        parent_roots.insert(current.number, parent.state_root);
         current = parent;
     }
     if current.number != pivot_number || hash != pivot_hash {
@@ -178,13 +274,22 @@ pub fn verify(
         let Some(bytes) = view.get(STATE_HISTORY, &number.to_be_bytes())? else {
             return Ok(Err(format!("the journal has no entry for block {number}")));
         };
-        match JournalEntry::decode_block_hash(&bytes) {
-            Ok(named) if Some(&named) == hashes.get(&number) => {}
-            _ => {
-                return Ok(Err(format!(
-                    "the journal entry for block {number} is not the old chain's"
-                )));
-            }
+        let Ok(entry) = JournalEntry::decode(&bytes) else {
+            return Ok(Err(format!(
+                "the journal entry for block {number} does not decode"
+            )));
+        };
+        if Some(&entry.block_hash) != hashes.get(&number) {
+            return Ok(Err(format!(
+                "the journal entry for block {number} is not the old chain's"
+            )));
+        }
+        if Some(&entry.parent_state_root) != parent_roots.get(&number) {
+            return Ok(Err(format!(
+                "the journal entry for block {number} records parent state root {:#x}, not \
+                 its parent block's",
+                entry.parent_state_root
+            )));
         }
     }
     Ok(Ok(hashes))
@@ -193,6 +298,137 @@ pub fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{api::StorageBackend, backend::in_memory::InMemoryBackend, journal::JournalEntry};
+    use ethrex_trie::EMPTY_TRIE_HASH;
+
+    /// An old chain 1 (pivot) - 2 - 3 (old tip, whose state is the empty disk state), with
+    /// the pivot canonical and journal entries for 2 and 3.
+    struct Fixture {
+        backend: InMemoryBackend,
+        marker: DeepReorgMarker,
+        hashes: Vec<H256>,
+    }
+
+    fn fixture() -> Fixture {
+        let backend = InMemoryBackend::open().unwrap();
+        let roots = [
+            H256::repeat_byte(0xa1),
+            H256::repeat_byte(0xa2),
+            EMPTY_TRIE_HASH,
+        ];
+        let mut parent = H256::repeat_byte(0x99);
+        let mut hashes = Vec::new();
+        let mut tx = backend.begin_write().unwrap();
+        for (i, root) in roots.iter().enumerate() {
+            let header = BlockHeader {
+                number: i as u64 + 1,
+                parent_hash: parent,
+                state_root: *root,
+                ..Default::default()
+            };
+            let raw = header.encode_to_vec();
+            let hash = H256(keccak_hash(&raw));
+            tx.put(HEADERS, &hash.encode_to_vec(), &raw).unwrap();
+            if i > 0 {
+                let entry = JournalEntry {
+                    block_hash: hash,
+                    parent_state_root: roots[i - 1],
+                    account_trie_diff: vec![],
+                    storage_trie_diff: vec![],
+                    account_flat_diff: vec![],
+                    storage_flat_diff: vec![],
+                };
+                tx.put(
+                    STATE_HISTORY,
+                    &(i as u64 + 1).to_be_bytes(),
+                    &entry.encode(),
+                )
+                .unwrap();
+            }
+            hashes.push(hash);
+            parent = hash;
+        }
+        tx.put(
+            CANONICAL_BLOCK_HASHES,
+            &1u64.to_le_bytes(),
+            &hashes[0].encode_to_vec(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let marker = DeepReorgMarker {
+            old_tip_number: 3,
+            old_tip_hash: hashes[2],
+            pivot_number: 1,
+            pivot_hash: hashes[0],
+        };
+        Fixture {
+            backend,
+            marker,
+            hashes,
+        }
+    }
+
+    #[test]
+    fn verify_checks_hashes_and_parent_roots() {
+        let f = fixture();
+        let view = f.backend.begin_read().unwrap();
+        let hashes = verify(view.as_ref(), &f.marker).unwrap().unwrap();
+        assert_eq!(hashes.get(&2), Some(&f.hashes[1]));
+        assert_eq!(hashes.get(&3), Some(&f.hashes[2]));
+        drop(view);
+
+        // An entry that names the right block but records another parent root does not
+        // unwind the disk to the pivot's state.
+        let mut tx = f.backend.begin_write().unwrap();
+        let entry = JournalEntry {
+            block_hash: f.hashes[2],
+            parent_state_root: H256::repeat_byte(0xee),
+            account_trie_diff: vec![],
+            storage_trie_diff: vec![],
+            account_flat_diff: vec![],
+            storage_flat_diff: vec![],
+        };
+        tx.put(STATE_HISTORY, &3u64.to_be_bytes(), &entry.encode())
+            .unwrap();
+        tx.commit().unwrap();
+        let view = f.backend.begin_read().unwrap();
+        let why = verify(view.as_ref(), &f.marker).unwrap().unwrap_err();
+        assert!(why.contains("parent state root"), "{why}");
+    }
+
+    #[test]
+    fn forkchoice_keeps_clears_or_refuses_the_marker() {
+        let f = fixture();
+        let view = f.backend.begin_read().unwrap();
+        let fate = |blocks: &[(BlockNumber, H256)], head: BlockNumber, hash: H256| {
+            fate_after_forkchoice(view.as_ref(), &f.marker, blocks, head, hash).unwrap()
+        };
+        let other = H256::repeat_byte(0x77);
+        // The new chain goes on above the pivot.
+        assert_eq!(fate(&[(2, other)], 3, other), MarkerFate::Keep);
+        // Back to the old tip, or past it on the old chain.
+        assert_eq!(fate(&[(2, f.hashes[1])], 3, f.hashes[2]), MarkerFate::Clear);
+        assert_eq!(
+            fate(&[(2, f.hashes[1]), (3, f.hashes[2])], 4, other),
+            MarkerFate::Clear
+        );
+        // Below the pivot, with neither canonical.
+        assert_eq!(fate(&[(1, other)], 2, other), MarkerFate::Strand);
+        drop(view);
+
+        // A marker whose old tip is not the disk state any more is stale.
+        let stale = DeepReorgMarker {
+            old_tip_hash: H256::repeat_byte(0x55),
+            ..f.marker
+        };
+        let view = f.backend.begin_read().unwrap();
+        assert_eq!(
+            fate_after_forkchoice(view.as_ref(), &stale, &[], 3, other).unwrap(),
+            MarkerFate::Stale
+        );
+        assert!(!is_live(view.as_ref(), &stale).unwrap());
+        assert!(is_live(view.as_ref(), &f.marker).unwrap());
+    }
 
     #[test]
     fn marker_round_trips() {
