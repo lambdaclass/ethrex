@@ -7860,8 +7860,13 @@ fn flatkeyvalue_generator(
                 account_state.storage_root,
             )
             .into_iter();
+            // The storage cursor belongs to the account the frontier stopped in. If a commit
+            // removed that account since, the iterator resumed at the next one, whose
+            // storage starts from its first slot.
             if last_written_storage > Nibbles::default() {
-                iter_inner.advance(last_written_storage.to_bytes())?;
+                if path.as_ref().get(..64) == last_written.get(..64) {
+                    iter_inner.advance(last_written_storage.to_bytes())?;
+                }
                 last_written_storage = Nibbles::default();
             }
             iter_inner.try_for_each(|(path, node)| -> Result<(), StoreError> {
@@ -12332,6 +12337,45 @@ mod wiped_storage_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(progress().1, 60_000);
+    }
+
+    /// The generator resumes from its frontier. When a commit removed the account the
+    /// frontier stopped in, the next account's storage SHALL be generated from its first
+    /// slot, not from the removed account's storage cursor.
+    #[test]
+    fn the_generator_resumes_past_a_removed_account_from_the_next_ones_first_slot() {
+        let (store, _dir) = fkv_store();
+        let address = Address::from_low_u64_be(0xeeee);
+        let slots: Vec<(H256, u64)> = (1..=40u64).map(|n| (H256::from_low_u64_be(n), n)).collect();
+        seed(&store, address, &slots);
+        store.backend.clear_table(STORAGE_FLATKEYVALUE).unwrap();
+        // A frontier inside the storage of an account before every other, which no longer
+        // exists, past every slot path.
+        let mut frontier = vec![0u8; 64];
+        frontier.extend([16, 17]);
+        frontier.extend([0x0f; 64]);
+        frontier.push(16);
+        let mut tx = store.backend.begin_write().unwrap();
+        tx.put(MISC_VALUES, b"last_written", &frontier).unwrap();
+        tx.commit().unwrap();
+        *store.last_computed_flatkeyvalue.write().unwrap() = frontier.clone();
+        store
+            .fkv_complete
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        store.generate_flatkeyvalue().unwrap();
+        let started = std::time::Instant::now();
+        while !store.flatkeyvalue_fully_generated().unwrap() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for (slot, value) in &slots {
+            assert_eq!(
+                flat_row(&store, address, *slot),
+                Some(U256::from(*value).encode_to_vec()),
+                "slot {slot:?} was skipped"
+            );
+        }
     }
 
     /// Execution preloads the storage tries it reads for the witness. A destroy and
