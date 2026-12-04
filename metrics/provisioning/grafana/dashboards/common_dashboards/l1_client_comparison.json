@@ -293,9 +293,10 @@
           "editorMode": "code",
           "range": true,
           "legendFormat": "{{client}}",
-          "expr": "label_replace(1000 * (rate(execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"}[10m]) / rate(execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"}[10m])), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")"
+          "expr": "label_replace(avg_over_time(((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)))[10m:12s]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")"
         }
-      ]
+      ],
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report."
     },
     {
       "type": "timeseries",
@@ -404,9 +405,10 @@
           "editorMode": "code",
           "range": true,
           "legendFormat": "{{client}}",
-          "expr": "label_replace(1000*histogram_quantile(0.50, sum by (le,instance)(rate(execution_layer_request_times_bucket{method=\"new_payload\",instance=~\"($node):5054\"}[10m]))), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")"
+          "expr": "label_replace(quantile_over_time(0.50, ((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)))[10m:12s]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")"
         }
-      ]
+      ],
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report."
     },
     {
       "type": "timeseries",
@@ -515,9 +517,10 @@
           "editorMode": "code",
           "range": true,
           "legendFormat": "{{client}}",
-          "expr": "label_replace(1000*histogram_quantile(0.95, sum by (le,instance)(rate(execution_layer_request_times_bucket{method=\"new_payload\",instance=~\"($node):5054\"}[10m]))), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")"
+          "expr": "label_replace(quantile_over_time(0.95, ((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)))[10m:12s]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")"
         }
-      ]
+      ],
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report."
     },
     {
       "type": "timeseries",
@@ -626,9 +629,10 @@
           "editorMode": "code",
           "range": true,
           "legendFormat": "{{client}}",
-          "expr": "label_replace(1000*histogram_quantile(0.99, sum by (le,instance)(rate(execution_layer_request_times_bucket{method=\"new_payload\",instance=~\"($node):5054\"}[10m]))), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")"
+          "expr": "label_replace(quantile_over_time(0.99, ((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)))[10m:12s]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")"
         }
-      ]
+      ],
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report."
     },
     {
       "type": "bargauge",
@@ -670,10 +674,11 @@
           "editorMode": "code",
           "range": false,
           "legendFormat": "{{client}}",
-          "expr": "sort(label_replace(1000 * (rate(execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"}[$__range]) / rate(execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"}[$__range])), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\"))",
+          "expr": "sort(label_replace(avg_over_time(((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)))[$__range:12s]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\"))",
           "instant": true
         }
-      ]
+      ],
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report."
     },
     {
       "type": "bargauge",
@@ -715,10 +720,11 @@
           "editorMode": "code",
           "range": false,
           "legendFormat": "{{client}}",
-          "expr": "sort(label_replace(1000*histogram_quantile(0.50, sum by (le,instance)(rate(execution_layer_request_times_bucket{method=\"new_payload\",instance=~\"($node):5054\"}[$__range]))), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\"))",
+          "expr": "sort(label_replace(quantile_over_time(0.50, ((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)))[$__range:12s]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\"))",
           "instant": true
         }
-      ]
+      ],
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report."
     },
     {
       "type": "bargauge",
@@ -776,10 +782,11 @@
           "editorMode": "code",
           "range": false,
           "legendFormat": "{{client}}",
-          "expr": "sort(label_replace(1000*histogram_quantile(0.95, sum by (le,instance)(rate(execution_layer_request_times_bucket{method=\"new_payload\",instance=~\"($node):5054\"}[$__range]))), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\"))",
+          "expr": "sort(label_replace(quantile_over_time(0.95, ((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)))[$__range:12s]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\"))",
           "instant": true
         }
-      ]
+      ],
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report."
     },
     {
       "type": "bargauge",
@@ -821,10 +828,11 @@
           "editorMode": "code",
           "range": false,
           "legendFormat": "{{client}}",
-          "expr": "sort(label_replace(1000*histogram_quantile(0.99, sum by (le,instance)(rate(execution_layer_request_times_bucket{method=\"new_payload\",instance=~\"($node):5054\"}[$__range]))), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\"))",
+          "expr": "sort(label_replace(quantile_over_time(0.99, ((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)))[$__range:12s]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\"))",
           "instant": true
         }
-      ]
+      ],
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report."
     },
     {
       "type": "piechart",
@@ -947,9 +955,10 @@
           "range": false,
           "refId": "A",
           "legendFormat": "{{client}}",
-          "expr": "100 * avg_over_time( ( label_replace(rate(execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"}[2m]) / rate(execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"}[2m]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\") == bool ignoring(client,instance) group_left min without(client,instance)(label_replace(rate(execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"}[2m]) / rate(execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"}[2m]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")) )[$__range:1m] )"
+          "expr": "100 * avg_over_time((label_replace(((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s))), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\") == bool ignoring(client, instance, job) group_left min without(client, instance, job) (label_replace(((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s))), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")))[$__range:12s])"
         }
-      ]
+      ],
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report. Win = the client had the lowest per-slot time among the clients that returned VALID in that slot; the share is over the slots that client was timed in."
     },
     {
       "type": "timeseries",
@@ -1067,9 +1076,10 @@
           "range": true,
           "refId": "A",
           "legendFormat": "{{client}}",
-          "expr": "100 * avg_over_time( ( label_replace(rate(execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"}[2m]) / rate(execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"}[2m]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\") == bool ignoring(client,instance) group_left min without(client,instance)(label_replace(rate(execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"}[2m]) / rate(execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"}[2m]), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")) )[30m:1m] )"
+          "expr": "100 * avg_over_time((label_replace(((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s))), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\") == bool ignoring(client, instance, job) group_left min without(client, instance, job) (label_replace(((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"($node):5054\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"($node):5054\"} offset 13s))), \"client\", \"$1\", \"instance\", \"([a-z]+)-mainnet.*\")))[30m:12s])"
         }
-      ]
+      ],
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report. Win = the client had the lowest per-slot time among the clients that returned VALID in that slot; the share is over the slots that client was timed in."
     },
     {
       "type": "xychart",
@@ -1333,7 +1343,7 @@
           "range": true,
           "refId": "ethrex",
           "legendFormat": "ethrex",
-          "expr": "1000 * ( rate(execution_layer_request_times_sum{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\"}[$__rate_interval]) / rate(execution_layer_request_times_count{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\"}[$__rate_interval]) )"
+          "expr": "((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"ethrex-mainnet-2:5054\",instance=~\"($node):.*\"} offset 13s)))"
         },
         {
           "datasource": {
@@ -1345,7 +1355,7 @@
           "range": true,
           "refId": "reth",
           "legendFormat": "reth",
-          "expr": "1000 * ( rate(execution_layer_request_times_sum{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\"}[$__rate_interval]) / rate(execution_layer_request_times_count{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\"}[$__rate_interval]) )"
+          "expr": "((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"reth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s)))"
         },
         {
           "datasource": {
@@ -1357,7 +1367,7 @@
           "range": true,
           "refId": "nethermind",
           "legendFormat": "nethermind",
-          "expr": "1000 * ( rate(execution_layer_request_times_sum{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\"}[$__rate_interval]) / rate(execution_layer_request_times_count{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\"}[$__rate_interval]) )"
+          "expr": "((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"nethermind-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s)))"
         },
         {
           "datasource": {
@@ -1369,7 +1379,7 @@
           "range": true,
           "refId": "geth",
           "legendFormat": "geth",
-          "expr": "1000 * ( rate(execution_layer_request_times_sum{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\"}[$__rate_interval]) / rate(execution_layer_request_times_count{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\"}[$__rate_interval]) )"
+          "expr": "((1000 * (execution_layer_request_times_sum{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_sum{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s) / (execution_layer_request_times_count{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s)) and ((execution_layer_request_times_count{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s) >= 1) and on(instance) ((execution_layer_payload_status{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\",status=\"valid\"} offset 1s - execution_layer_payload_status{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\",status=\"valid\"} offset 13s) == ignoring(status) (execution_layer_request_times_count{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 1s - execution_layer_request_times_count{method=\"new_payload\",instance=~\"geth-mainnet-1:5054\",instance=~\"($node):.*\"} offset 13s)))"
         },
         {
           "datasource": {
@@ -1385,7 +1395,8 @@
         }
       ],
       "interval": "5s",
-      "pluginVersion": "12.2.1"
+      "pluginVersion": "12.2.1",
+      "description": "Per-block engine_newPayload wall-clock from each node's Lighthouse: \u0394sum/\u0394count of execution_layer_request_times per 12 s slot, kept only when every call in the slot returned VALID (SYNCING/ACCEPTED replies, errors and timeouts imported no block). Quantiles are taken over those per-slot values, not interpolated from histogram buckets. Same method as the daily report."
     },
     {
       "type": "row",
