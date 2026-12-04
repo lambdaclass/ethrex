@@ -1,5 +1,6 @@
 use prometheus::Histogram;
 use prometheus::HistogramOpts;
+use prometheus::HistogramVec;
 use prometheus::{Encoder, Gauge, IntGauge, Registry, TextEncoder};
 use std::sync::LazyLock;
 
@@ -37,6 +38,25 @@ pub struct MetricsBlocks {
     warmer_ms: Gauge,
     /// Warmer finished early (positive) or late (negative) relative to exec, in ms
     warmer_early_ms: Gauge,
+    /// Per-block duration of each import phase (validate, exec, merkle_drain, store, total),
+    /// in ms. Histograms, so tails can be read per phase instead of from the last value.
+    block_phase_ms: HistogramVec,
+    /// Time an engine payload waited for the block executor thread before its import
+    /// started, in ms. Not part of the block's own timing, but the CL sees it.
+    newpayload_queue_wait_ms: Histogram,
+    /// Blocks queued for or being persisted in the background when a block's import starts.
+    persist_backlog_at_block_start: Histogram,
+    /// How long the background persist worker spent on its most recent block, in ms.
+    persist_last_block_ms: Gauge,
+}
+
+/// Millisecond buckets fine enough to separate a 25 ms block from a 40 ms one, and wide
+/// enough to place multi-second outliers.
+fn ms_buckets() -> Vec<f64> {
+    vec![
+        0.5, 1.0, 2.0, 3.0, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 50.0, 60.0, 75.0,
+        100.0, 125.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0, 750.0, 1000.0, 2000.0, 5000.0,
+    ]
 }
 
 impl Default for MetricsBlocks {
@@ -157,7 +177,69 @@ impl MetricsBlocks {
                 "Warmer finished early (positive) or late (negative) relative to exec in milliseconds",
             )
             .expect("Failed to create warmer_early_ms metric"),
+            block_phase_ms: HistogramVec::new(
+                HistogramOpts::new(
+                    "block_phase_ms",
+                    "Per-block duration of each block import phase in milliseconds",
+                )
+                .buckets(ms_buckets()),
+                &["phase"],
+            )
+            .expect("Failed to create block_phase_ms metric"),
+            newpayload_queue_wait_ms: Histogram::with_opts(
+                HistogramOpts::new(
+                    "newpayload_queue_wait_ms",
+                    "Time an engine payload waited for the block executor before import started, in milliseconds",
+                )
+                .buckets(ms_buckets()),
+            )
+            .expect("Failed to create newpayload_queue_wait_ms metric"),
+            persist_backlog_at_block_start: Histogram::with_opts(
+                HistogramOpts::new(
+                    "persist_backlog_at_block_start",
+                    "Blocks queued for or being persisted in the background when a block's import starts",
+                )
+                .buckets(vec![0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 16.0, 32.0]),
+            )
+            .expect("Failed to create persist_backlog_at_block_start metric"),
+            persist_last_block_ms: Gauge::new(
+                "persist_last_block_ms",
+                "How long the background persist worker spent on its most recent block, in milliseconds",
+            )
+            .expect("Failed to create persist_last_block_ms metric"),
         }
+    }
+
+    /// Records one block's import phases, in ms.
+    pub fn observe_block_phases(
+        &self,
+        validate_ms: f64,
+        exec_ms: f64,
+        merkle_drain_ms: f64,
+        store_ms: f64,
+        total_ms: f64,
+    ) {
+        for (phase, ms) in [
+            ("validate", validate_ms),
+            ("exec", exec_ms),
+            ("merkle_drain", merkle_drain_ms),
+            ("store", store_ms),
+            ("total", total_ms),
+        ] {
+            self.block_phase_ms.with_label_values(&[phase]).observe(ms);
+        }
+    }
+
+    pub fn observe_newpayload_queue_wait_ms(&self, ms: f64) {
+        self.newpayload_queue_wait_ms.observe(ms);
+    }
+
+    pub fn observe_persist_backlog_at_block_start(&self, backlog: usize) {
+        self.persist_backlog_at_block_start.observe(backlog as f64);
+    }
+
+    pub fn set_persist_last_block_ms(&self, ms: f64) {
+        self.persist_last_block_ms.set(ms);
     }
 
     pub fn set_transaction_count(&self, transaction_count: i64) {
@@ -277,6 +359,14 @@ impl MetricsBlocks {
         r.register(Box::new(self.warmer_ms.clone()))
             .map_err(|e| MetricsError::PrometheusErr(e.to_string()))?;
         r.register(Box::new(self.warmer_early_ms.clone()))
+            .map_err(|e| MetricsError::PrometheusErr(e.to_string()))?;
+        r.register(Box::new(self.block_phase_ms.clone()))
+            .map_err(|e| MetricsError::PrometheusErr(e.to_string()))?;
+        r.register(Box::new(self.newpayload_queue_wait_ms.clone()))
+            .map_err(|e| MetricsError::PrometheusErr(e.to_string()))?;
+        r.register(Box::new(self.persist_backlog_at_block_start.clone()))
+            .map_err(|e| MetricsError::PrometheusErr(e.to_string()))?;
+        r.register(Box::new(self.persist_last_block_ms.clone()))
             .map_err(|e| MetricsError::PrometheusErr(e.to_string()))?;
 
         let encoder = TextEncoder::new();

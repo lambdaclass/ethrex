@@ -3391,6 +3391,15 @@ impl Blockchain {
         // already read the parent while deciding whether the block is executable, so
         // it hands it over rather than having it read again here; anything it passes
         // is verified against the block's own parent hash before being trusted.
+        // Whether this block starts while earlier blocks are still being persisted in the
+        // background: their disk work competes with this block's, which its own timing hides.
+        metrics!(
+            METRICS_BLOCKS
+                .observe_persist_backlog_at_block_start(self.storage.persist_stats().backlog());
+            METRICS_BLOCKS.set_persist_last_block_ms(
+                self.storage.persist_stats().last_block_persist().as_secs_f64() * 1000.0,
+            );
+        );
         let parent_header = match parent_header {
             Some(header) if header.hash() == block.header.parent_hash => header,
             _ => match find_parent_header(&block.header, &self.storage) {
@@ -3588,7 +3597,7 @@ impl Blockchain {
         merkleized: Instant,
         stored: Instant,
     ) {
-        let interval = stored.duration_since(since).as_millis() as f64;
+        let interval = stored.duration_since(since).as_secs_f64() * 1000.0;
         if interval != 0f64 {
             let as_gigas = gas_used as f64 / 10_f64.powf(9_f64);
             let throughput = as_gigas / interval * 1000_f64;
@@ -3803,6 +3812,7 @@ impl Blockchain {
             METRICS_BLOCKS.set_merkle_concurrent_ms(merkle_concurrent_ms);
             METRICS_BLOCKS.set_merkle_drain_ms(merkle_drain_ms);
             METRICS_BLOCKS.set_merkle_ms(_merkle_total_ms);
+            METRICS_BLOCKS.observe_block_phases(validate_ms, exec_ms, merkle_drain_ms, store_ms, total_ms);
             METRICS_BLOCKS.set_merkle_overlap_pct(overlap_pct);
             METRICS_BLOCKS.set_store_ms(store_ms);
             METRICS_BLOCKS.set_warmer_ms(warmer_ms);
