@@ -594,6 +594,50 @@ fn split_heavy_sender_groups(groups: Vec<WarmUnit<'_>>, workers: usize) -> Vec<W
     units
 }
 
+/// Minimum single-transaction gas limit inside a multi-tx sender group on a warm store above
+/// which the group is split so later transactions still warm caches and precompiles in parallel
+/// instead of stalling behind a single multi-million-gas leader.
+#[cfg(feature = "rayon")]
+const WARM_SPLIT_MONSTER_TX_GAS: u64 = 8_000_000;
+
+/// On a warm store, keeps ordinary heavy sender groups whole so every transaction in the sender's
+/// nonce chain stays capture-eligible for speculative reuse, splitting only extreme multi-tx
+/// groups that exceed half the block's gas limit or contain a `>= 8M` gas transaction (where
+/// sequential warming on one core would stall behind the leader and miss parallel cache/precompile
+/// warming for the remaining transactions).
+#[cfg(feature = "rayon")]
+fn split_warm_monster_sender_groups(
+    groups: Vec<WarmUnit<'_>>,
+    block_gas_limit: u64,
+) -> Vec<WarmUnit<'_>> {
+    let half_block_gas = block_gas_limit / 2;
+    let mut units = Vec::with_capacity(groups.len());
+    for group in groups {
+        let has_monster_tx = group
+            .txs
+            .iter()
+            .any(|tx| tx.gas_limit() >= WARM_SPLIT_MONSTER_TX_GAS);
+        if group.txs.len() > 1 && (group.gas_limit() > half_block_gas || has_monster_tx) {
+            units.extend(
+                group
+                    .txs
+                    .into_iter()
+                    .zip(group.positions)
+                    .map(|(tx, position)| WarmUnit {
+                        sender: group.sender,
+                        txs: vec![tx],
+                        positions: vec![position],
+                        split: true,
+                    }),
+            );
+        } else {
+            units.push(group);
+        }
+    }
+    units.sort_by_key(WarmUnit::first_position);
+    units
+}
+
 /// Most storage slots carried from one block's cache to the next; past it the carry starts
 /// over from the last block alone. Kept bounded so carried state stays L3/RAM-friendly.
 const CARRY_MAX_SLOTS: usize = 500_000;
@@ -8548,7 +8592,20 @@ impl LEVM {
         {
             let head_with_sender =
                 recover_tx_slice_senders(&txs[..HEAD_PRE_RECOVER_TXS], crypto, true)?;
-            let mut head_units = group_by_sender(&head_with_sender);
+            let mut head_units = split_warm_monster_sender_groups(
+                group_by_sender(&head_with_sender),
+                block.header.gas_limit,
+            );
+            let mut head_first_split: FxHashMap<Address, usize> = FxHashMap::default();
+            for unit in head_units.iter().filter(|unit| unit.split) {
+                let first = head_first_split.entry(unit.sender).or_insert(usize::MAX);
+                *first = (*first).min(unit.first_position());
+            }
+            for unit in head_units.iter().filter(|unit| unit.split) {
+                if head_first_split.get(&unit.sender) != Some(&unit.first_position()) {
+                    results.mark_needs_overlay_warm(unit.first_position());
+                }
+            }
             head_units.sort_by_key(|u| (u.gas_limit() < HEAD_HEAVY_GAS, u.first_position()));
             let head_senders: FxHashSet<Address> = head_units.iter().map(|u| u.sender).collect();
 
@@ -8577,6 +8634,7 @@ impl LEVM {
             rayon::scope(|outer_scope| -> Result<(), EvmError> {
                 for _ in 0..head_workers {
                     let head_units_ref = &head_units;
+                    let head_first_split_ref = &head_first_split;
                     let head_next_ref = &head_next;
                     let head_stopped_ref = &head_stopped;
                     let head_store_ref = head_store.clone();
@@ -8601,6 +8659,9 @@ impl LEVM {
                             {
                                 continue;
                             }
+                            let keep_results = !unit.split
+                                || head_first_split_ref.get(&unit.sender)
+                                    == Some(&unit.first_position());
                             let mut db = GeneralizedDatabase::new(head_store_ref.clone());
                             for (tx_in_unit_idx, (tx, &position)) in
                                 unit.txs.iter().zip(&unit.positions).enumerate()
@@ -8609,8 +8670,33 @@ impl LEVM {
                                     break;
                                 }
                                 let _ = tx.hash(crypto);
+                                if !keep_results {
+                                    let _wave1_unchecked_watch =
+                                        ReadAheadWatch::start_wave1(results, None);
+                                    let _ = Self::run_tx_in_block_with_cancel(
+                                        tx,
+                                        unit.sender,
+                                        &block.header,
+                                        &mut db,
+                                        vm_type,
+                                        base_blob_fee_per_gas,
+                                        &mut stack_pool,
+                                        &mut memory_pool,
+                                        &mut initcode_pool,
+                                        &mut substate_pool,
+                                        true,
+                                        unit.split,
+                                        crypto,
+                                        evm_config,
+                                        chain_id,
+                                        None,
+                                        Some(head_stopped_ref),
+                                    );
+                                    continue;
+                                }
                                 let in_flight = results.try_begin_in_flight(position);
                                 let trigger_position = (unit.txs.len() == 1
+                                    && !unit.split
                                     && tx.gas_limit() >= HEAVY_UNIT_GAS
                                     && in_flight.is_some())
                                 .then_some(position);
@@ -8704,7 +8790,8 @@ impl LEVM {
                         tail_units.push(unit);
                     }
                 }
-                tail_units.sort_by_key(WarmUnit::first_position);
+                let tail_units =
+                    split_warm_monster_sender_groups(tail_units, block.header.gas_limit);
 
                 Self::warm_units_discovering(
                     tail_units,
@@ -8741,17 +8828,18 @@ impl LEVM {
             };
 
             // On a cold store, split heavy sender groups so their storage reads fan out in parallel;
-            // on a warm store, keep sender groups whole so every transaction in the sender's nonce
-            // chain stays capture-eligible for speculative reuse.
+            // on a warm store, keep ordinary heavy sender groups whole for speculative reuse and
+            // split only extreme monster-tx groups.
             let units = if cold {
                 split_heavy_sender_groups(
                     group_by_sender(&txs_with_sender),
                     rayon::current_num_threads(),
                 )
             } else {
-                let mut units = group_by_sender(&txs_with_sender);
-                units.sort_by_key(WarmUnit::first_position);
-                units
+                split_warm_monster_sender_groups(
+                    group_by_sender(&txs_with_sender),
+                    block.header.gas_limit,
+                )
             };
 
             if cold {
