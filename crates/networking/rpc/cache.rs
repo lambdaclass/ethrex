@@ -48,14 +48,12 @@ const BLOCK_CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// Byte budget of the serialized block receipts: a mainnet block's take about 0.8 MiB, so
 /// this keeps the receipts of some 300 recent blocks.
 const RECEIPTS_CACHE_BYTES: usize = 256 * 1024 * 1024;
-/// Byte budget of the serialized block traces.
-const TRACE_CACHE_BYTES: usize = 128 * 1024 * 1024;
-/// Shards the trace cache is split into: fewer than the others', so a trace of up to a
-/// quarter of the budget can be kept.
-const TRACE_CACHE_SHARDS: usize = 4;
-/// Longest serialized trace the trace cache keeps.
-pub(crate) const MAX_KEPT_TRACE_BYTES: usize =
-    TRACE_CACHE_BYTES / TRACE_CACHE_SHARDS - ENTRY_OVERHEAD;
+/// Byte budget of the serialized block traces: a mainnet block's `prestateTracer` trace in
+/// diff mode takes about 8 MiB, so this keeps some 30 of them.
+const TRACE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Shards the trace cache is split into: fewer than the others', so a trace of up to an
+/// eighth of the budget can be kept.
+const TRACE_CACHE_SHARDS: usize = 8;
 /// Bytes charged per entry beyond its result: the key, the LRU node and its table slot.
 const ENTRY_OVERHEAD: usize = 128;
 /// Fewest transactions for which a build recovers senders and builds results in parallel.
@@ -229,25 +227,30 @@ pub(crate) struct BlockReceiptsJson {
 impl BlockReceiptsJson {
     /// Serializes `receipts` as `serde_json::to_vec` would serialize the slice.
     pub(crate) fn serialize<T: Serialize>(receipts: &[T]) -> Result<Self, RpcErr> {
-        let mut all = Vec::with_capacity(receipts.len().saturating_mul(1024).saturating_add(2));
-        let mut ranges = Vec::with_capacity(receipts.len());
-        all.push(b'[');
-        for (index, receipt) in receipts.iter().enumerate() {
-            if index > 0 {
-                all.push(b',');
-            }
-            let start = all.len();
-            serde_json::to_writer(&mut all, receipt)
-                .map_err(|error| RpcErr::Internal(error.to_string()))?;
-            ranges.push(start..all.len());
-        }
-        all.push(b']');
-        // The budget charges the length, so the cache must not keep spare capacity.
-        all.shrink_to_fit();
-        Ok(Self {
-            all: Bytes::from(all),
+        let receipts = receipts
+            .iter()
+            .map(|receipt| serde_json::to_vec(receipt).map_err(internal_error))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::from_serialized(&receipts))
+    }
+
+    /// The array of `receipts`, each already serialized, as `serde_json::to_vec` would
+    /// serialize the slice of them (see [`join_json_array`]).
+    pub(crate) fn from_serialized(receipts: &[Vec<u8>]) -> Self {
+        // Each element starts past the opening bracket, the ones before it and their commas.
+        let mut start = 1;
+        let ranges = receipts
+            .iter()
+            .map(|receipt| {
+                let range = start..start + receipt.len();
+                start = range.end + 1;
+                range
+            })
+            .collect();
+        Self {
+            all: Bytes::from(join_json_array(receipts)),
             receipts: ranges,
-        })
+        }
     }
 
     /// The whole array.
@@ -265,6 +268,60 @@ impl BlockReceiptsJson {
         self.all
             .len()
             .saturating_add(self.receipts.len() * std::mem::size_of::<Range<usize>>())
+    }
+}
+
+fn internal_error(error: serde_json::Error) -> RpcErr {
+    RpcErr::Internal(error.to_string())
+}
+
+/// The JSON array of `elements`, each already serialized, byte for byte as
+/// `serde_json::to_vec` writes an array of them, in one buffer allocated at its exact
+/// length: a cache charges a result by its length, so it must not keep spare capacity, and
+/// shedding it would copy the result again.
+pub(crate) fn join_json_array(elements: &[Vec<u8>]) -> Vec<u8> {
+    // The brackets, and a comma between each two elements.
+    let length = elements
+        .iter()
+        .map(Vec::len)
+        .fold(2 + elements.len().saturating_sub(1), usize::saturating_add);
+    let mut array = Vec::with_capacity(length);
+    array.push(b'[');
+    for (index, element) in elements.iter().enumerate() {
+        if index > 0 {
+            array.push(b',');
+        }
+        array.extend_from_slice(element);
+    }
+    array.push(b']');
+    debug_assert_eq!(array.len(), length);
+    array
+}
+
+/// `value` serialized as `serde_json::to_vec` serializes it, in one buffer allocated at its
+/// exact length, measured by serializing it once without writing anything: cheap next to
+/// the copies a growing buffer makes, for a value most of whose bytes are already
+/// serialized parts, such as `RawValue`s, that are measured without being copied.
+pub(crate) fn to_vec_exact<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, RpcErr> {
+    let mut length = ByteCount(0);
+    serde_json::to_writer(&mut length, value).map_err(internal_error)?;
+    let mut json = Vec::with_capacity(length.0);
+    serde_json::to_writer(&mut json, value).map_err(internal_error)?;
+    debug_assert_eq!(json.len(), length.0);
+    Ok(json)
+}
+
+/// A writer that only counts the bytes written to it.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1051,6 +1108,31 @@ mod tests {
         assert!(json.receipt(items.len()).is_none());
         let empty = BlockReceiptsJson::serialize::<serde_json::Value>(&[]).unwrap();
         assert_eq!(empty.all(), "[]");
+    }
+
+    /// An array joined from serialized elements, and a value serialized at its measured
+    /// length, SHALL be byte for byte what `serde_json::to_vec` gives, in a buffer with no
+    /// spare capacity, for no element, one, and many.
+    #[test]
+    fn exact_serializations_match_serde_json_without_spare_capacity() {
+        let item = |index: usize| serde_json::json!({"i": index, "s": "a,]\"}", "n": null});
+        for len in [0, 1, 2, PARALLEL_BUILD_MIN_TXS, 300] {
+            let items: Vec<serde_json::Value> = (0..len).map(item).collect();
+            let elements: Vec<Vec<u8>> = items
+                .iter()
+                .map(|item| serde_json::to_vec(item).unwrap())
+                .collect();
+            let expected = serde_json::to_vec(&items).unwrap();
+            for json in [join_json_array(&elements), to_vec_exact(&items).unwrap()] {
+                assert_eq!(json, expected, "{len} elements");
+                assert_eq!(json.len(), json.capacity(), "{len} elements");
+            }
+            let receipts = BlockReceiptsJson::from_serialized(&elements);
+            assert_eq!(receipts.all(), expected);
+            for (index, element) in elements.iter().enumerate() {
+                assert_eq!(receipts.receipt(index).unwrap(), element.as_slice());
+            }
+        }
     }
 
     /// Building in parallel SHALL keep the items' order and report the first failure.

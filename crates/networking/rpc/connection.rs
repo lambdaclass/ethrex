@@ -9,7 +9,9 @@
 //!
 //! Notifications arrive on two channels. `newHeads` has one of its own, drained before
 //! anything else is written, so a burst of pending-transaction or log notifications can
-//! neither delay a new head nor fill the channel a new head needs.
+//! neither delay a new head nor fill the channel a new head needs. Notifications already
+//! queued are written in one go and flushed once, up to [`MAX_NOTIFICATIONS_PER_FLUSH`]
+//! at a time, with any new head queued meanwhile written before the next of the others.
 
 use std::future::Future;
 
@@ -24,7 +26,8 @@ use crate::{
         handle_ws_wrapper, ws_error_response,
     },
     subscription_manager::{
-        NotificationSinks, SUBSCRIBER_CHANNEL_CAPACITY, SubscriptionManagerProtocol,
+        NotificationSinks, OTHER_SUBSCRIBER_CHANNEL_CAPACITY, SUBSCRIBER_CHANNEL_CAPACITY,
+        SubscriptionManagerProtocol,
     },
     utils::{RpcErrorMetadata, RpcRequest},
 };
@@ -32,11 +35,16 @@ use crate::{
 /// Most requests one connection may have pending at once.
 pub const MAX_IN_FLIGHT_PER_CONNECTION: usize = 32;
 
+/// Most notification entries written between two flushes while other notifications are
+/// queued behind them, so a long queue does not keep the connection's responses waiting.
+const MAX_NOTIFICATIONS_PER_FLUSH: usize = 64;
+
 /// How a connection receives and sends JSON-RPC messages.
 pub(crate) trait MessageTransport {
-    /// The next message's text; `None` once the connection is closed or unusable.
+    /// The next message, read as a request or a batch (see [`parse_message`]), or the
+    /// error response to send for it; `None` once the connection is closed or unusable.
     /// Must be cancel-safe: a message must not be lost if the future is dropped.
-    fn recv(&mut self) -> impl Future<Output = Option<String>> + Send;
+    fn recv(&mut self) -> impl Future<Output = Option<Result<RpcRequestWrapper, String>>> + Send;
 
     /// Writes one message. `false` if the connection can no longer be written to.
     fn send(&mut self, message: String) -> impl Future<Output = bool> + Send;
@@ -55,8 +63,9 @@ pub(crate) trait MessageTransport {
         }
     }
 
-    /// Writes a notification entry, which holds one notification per line.
-    fn send_notifications(&mut self, entry: String) -> impl Future<Output = bool> + Send
+    /// Writes a notification entry, which holds one notification per line. What it writes
+    /// may wait in a buffer until the next [`Self::flush`].
+    fn feed_notifications(&mut self, entry: String) -> impl Future<Output = bool> + Send
     where
         Self: Send,
     {
@@ -71,6 +80,12 @@ pub(crate) trait MessageTransport {
             }
             true
         }
+    }
+
+    /// Writes out what [`Self::feed_notifications`] left in a buffer. `false` if the
+    /// connection can no longer be written to.
+    fn flush(&mut self) -> impl Future<Output = bool> + Send {
+        std::future::ready(true)
     }
 }
 
@@ -109,23 +124,21 @@ pub(crate) async fn run_connection<T, R, RF, O, E, D, DF>(
     DF: Future<Output = ResponseBytes>,
 {
     let (heads, mut heads_rx) = mpsc::channel::<String>(SUBSCRIBER_CHANNEL_CAPACITY);
-    let (others, mut others_rx) = mpsc::channel::<String>(SUBSCRIBER_CHANNEL_CAPACITY);
+    let (others, mut others_rx) = mpsc::channel::<String>(OTHER_SUBSCRIBER_CHANNEL_CAPACITY);
     let sinks = ConnectionSinks { heads, others };
     // The IDs of this connection's subscriptions, of every type: the manager
     // tells the types apart by ID.
     let mut subscription_ids: Vec<String> = Vec::new();
     let mut in_flight = FuturesUnordered::new();
 
-    'conn: loop {
+    loop {
         // New heads first, whatever else is waiting.
-        while let Ok(notification) = heads_rx.try_recv() {
-            if !transport.send_notifications(notification).await {
-                break 'conn;
-            }
+        if !write_notifications(transport, &mut heads_rx, None, None, None).await {
+            break;
         }
         tokio::select! {
-            Some(notification) = heads_rx.recv() => {
-                if !transport.send_notifications(notification).await {
+            Some(head) = heads_rx.recv() => {
+                if !write_notifications(transport, &mut heads_rx, Some(head), None, None).await {
                     break;
                 }
             }
@@ -136,7 +149,7 @@ pub(crate) async fn run_connection<T, R, RF, O, E, D, DF>(
             }
             message = transport.recv(), if in_flight.len() < MAX_IN_FLIGHT_PER_CONNECTION => {
                 let Some(message) = message else { break };
-                match parse_message(&message) {
+                match message {
                     Err(error_response) => {
                         if !transport.send(error_response).await {
                             break;
@@ -160,8 +173,16 @@ pub(crate) async fn run_connection<T, R, RF, O, E, D, DF>(
                     Ok(wrapper) => in_flight.push(dispatch(wrapper)),
                 }
             }
-            Some(notification) = others_rx.recv() => {
-                if !transport.send_notifications(notification).await {
+            Some(other) = others_rx.recv() => {
+                let written = write_notifications(
+                    transport,
+                    &mut heads_rx,
+                    None,
+                    Some(other),
+                    Some(&mut others_rx),
+                )
+                .await;
+                if !written {
                     break;
                 }
             }
@@ -175,9 +196,42 @@ pub(crate) async fn run_connection<T, R, RF, O, E, D, DF>(
     }
 }
 
+/// Writes notification entries, then flushes once: `head` and the new heads queued behind
+/// it, then `other` and, when `others` is given, the entries queued behind it, up to
+/// [`MAX_NOTIFICATIONS_PER_FLUSH`] in all. New heads are looked for again before each
+/// entry, so a head queued meanwhile is the next one written. `false` if the connection
+/// can no longer be written to.
+async fn write_notifications<T: MessageTransport + Send>(
+    transport: &mut T,
+    heads: &mut mpsc::Receiver<String>,
+    mut head: Option<String>,
+    mut other: Option<String>,
+    mut others: Option<&mut mpsc::Receiver<String>>,
+) -> bool {
+    let mut written = 0;
+    loop {
+        let entry = if let Some(entry) = head.take().or_else(|| heads.try_recv().ok()) {
+            entry
+        } else if let Some(entry) = other.take() {
+            entry
+        } else if written < MAX_NOTIFICATIONS_PER_FLUSH
+            && let Some(entry) = others.as_mut().and_then(|others| others.try_recv().ok())
+        {
+            entry
+        } else {
+            break;
+        };
+        if !transport.feed_notifications(entry).await {
+            return false;
+        }
+        written += 1;
+    }
+    written == 0 || transport.flush().await
+}
+
 /// Parses a message into a request or a batch, or returns the error response to send:
-/// `-32700` for malformed JSON, `-32600` for JSON that is not a request, an empty or
-/// oversize batch, and the limit error for a batch over the `eth_getProof` key cap.
+/// `-32700` for malformed JSON, `-32600` for JSON that is not a request, and the errors
+/// of [`check_message`].
 pub(crate) fn parse_message(message: &str) -> Result<RpcRequestWrapper, String> {
     let wrapper: RpcRequestWrapper = match serde_json::from_str(message) {
         Ok(wrapper) => wrapper,
@@ -186,16 +240,33 @@ pub(crate) fn parse_message(message: &str) -> Result<RpcRequestWrapper, String> 
         // parse error alone cannot: it stops at the first problem, and a value of the wrong
         // type can come before a syntax error.
         Err(_) if serde_json::from_str::<IgnoredAny>(message).is_err() => {
-            return Err(ws_error_response(None, -32700, "Parse error"));
+            return Err(parse_error_response());
         }
-        Err(_) => return Err(ws_error_response(None, -32600, "Invalid Request")),
+        Err(_) => return Err(invalid_request_response()),
     };
+    check_message(wrapper)
+}
+
+/// The response to a message that is not JSON.
+pub(crate) fn parse_error_response() -> String {
+    ws_error_response(None, -32700, "Parse error")
+}
+
+/// The response to a message that is JSON but not a request or a batch of them.
+pub(crate) fn invalid_request_response() -> String {
+    ws_error_response(None, -32600, "Invalid Request")
+}
+
+/// `wrapper` if it can be served, or the error response to send instead: `-32600` for an
+/// empty or oversize batch, and the limit error for a batch over the `eth_getProof` key
+/// cap.
+pub(crate) fn check_message(wrapper: RpcRequestWrapper) -> Result<RpcRequestWrapper, String> {
     if let RpcRequestWrapper::Multiple(requests) = &wrapper {
         // Per JSON-RPC 2.0 spec, an empty batch is an invalid request. An oversize
         // one was only parsed up to `MAX_BATCH_SIZE + 1` requests, so it must be
         // rejected rather than served partially.
         if requests.is_empty() || requests.len() > MAX_BATCH_SIZE {
-            return Err(ws_error_response(None, -32600, "Invalid Request"));
+            return Err(invalid_request_response());
         }
         if let Some(err) = batch_proof_keys_error(requests) {
             let error = RpcErrorMetadata::from(err);
@@ -243,8 +314,9 @@ mod tests {
     }
 
     impl MessageTransport for ScriptedTransport {
-        fn recv(&mut self) -> impl Future<Output = Option<String>> + Send {
-            self.incoming.recv()
+        async fn recv(&mut self) -> Option<Result<RpcRequestWrapper, String>> {
+            let message = self.incoming.recv().await?;
+            Some(parse_message(&message))
         }
 
         async fn send(&mut self, message: String) -> bool {
@@ -324,6 +396,61 @@ mod tests {
 
     fn subscribe(kind: &str, id: u64) -> String {
         format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"eth_subscribe","params":["{kind}"]}}"#)
+    }
+
+    /// A burst of pending transactions announced while the connection's writes are stalled
+    /// SHALL reach the client whole once writes resume: every hash to the hashes
+    /// subscription and every transaction to the full one, each in the order announced,
+    /// although the two subscriptions between them queue several times what the `newHeads`
+    /// channel holds.
+    #[tokio::test]
+    async fn a_pending_transaction_burst_reaches_the_client_whole() {
+        const BURST: u64 = 2_000;
+        assert!(2 * BURST as usize <= OTHER_SUBSCRIBER_CHANNEL_CAPACITY);
+        assert!(2 * BURST as usize > 2 * SUBSCRIBER_CHANNEL_CAPACITY);
+        let route = |request: RpcRequest| async move { Ok(Value::String(request.method)) };
+        // Room for the two subscription responses only.
+        let (mut client, manager) = connect(2, route).await;
+        client.send(&subscribe("newPendingTransactions", 1));
+        let hashes = client.next().await["result"].clone();
+        client.send(
+            r#"{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newPendingTransactions",true]}"#,
+        );
+        let full = client.next().await["result"].clone();
+
+        let transaction = MempoolTransaction::new(
+            Transaction::LegacyTransaction(Default::default()),
+            Address::zero(),
+        );
+        for nonce in 0..BURST {
+            manager
+                .new_pending_transaction(H256::from_low_u64_be(nonce), transaction.clone())
+                .unwrap();
+        }
+        // A request round trip: the manager has handled everything sent before it.
+        manager.pending_transaction_subscribers().await.unwrap();
+
+        client.writable.add_permits(usize::MAX >> 4);
+        let (mut next_hash, mut next_full) = (0u64, 0u64);
+        for _ in 0..2 * BURST {
+            let notification = client.next().await;
+            let params = &notification["params"];
+            if params["subscription"] == hashes {
+                let expected = format!("{:#x}", H256::from_low_u64_be(next_hash));
+                assert_eq!(params["result"], expected.as_str(), "{notification}");
+                next_hash += 1;
+            } else {
+                assert_eq!(params["subscription"], full, "{notification}");
+                let expected = format!("{:#x}", H256::from_low_u64_be(next_full));
+                assert_eq!(
+                    params["result"]["hash"],
+                    expected.as_str(),
+                    "{notification}"
+                );
+                next_full += 1;
+            }
+        }
+        assert_eq!((next_hash, next_full), (BURST, BURST));
     }
 
     /// A request still running holds up neither the connection's other responses nor its

@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use serde::de::IgnoredAny;
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -28,9 +28,12 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    connection::{MessageTransport, run_connection},
+    connection::{
+        MessageTransport, check_message, invalid_request_response, parse_error_response,
+        run_connection,
+    },
     response::{ResponseBytes, null_id_error_bytes},
-    rpc::{RpcApiContext, dispatch_public_request, spawn_routed},
+    rpc::{RpcApiContext, RpcRequestWrapper, dispatch_public_request, spawn_routed},
     utils::{RpcErr, RpcRequest},
 };
 
@@ -149,6 +152,7 @@ pub(crate) async fn serve_ipc_connection(stream: UnixStream, context: RpcApiCont
         reader,
         writer,
         buffer: BytesMut::with_capacity(8 * 1024),
+        incomplete: false,
     };
     let route_context = context.clone();
     let route = move |request: RpcRequest| {
@@ -172,12 +176,18 @@ struct IpcTransport {
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
     buffer: BytesMut,
+    /// Whether the message at the start of the buffer was found still being written: until
+    /// it is whole, it is only scanned for its end, which costs less than reading it as a
+    /// request every time more of it arrives.
+    incomplete: bool,
 }
 
 /// What the buffer holds at its start.
 enum Framed {
-    /// A whole JSON value, this many bytes long.
-    Message(usize),
+    /// A whole request or batch, this many bytes long.
+    Request(RpcRequestWrapper, usize),
+    /// A whole JSON value that is not a request or a batch of them, this many bytes long.
+    NotRequest(usize),
     /// Only whitespace.
     Empty,
     /// The start of a value still being written.
@@ -187,15 +197,58 @@ enum Framed {
 }
 
 impl IpcTransport {
-    fn frame(&self) -> Framed {
+    /// Reads the message at the start of the buffer. A message already whole is read as a
+    /// request straight from the buffer, in one pass, and scanned again as plain JSON only
+    /// if it is not one, to tell what it is. A message still being written is scanned for
+    /// its end each time more of it arrives, and read as a request once, when whole.
+    fn frame(&mut self) -> Framed {
+        if !self.incomplete {
+            let mut requests =
+                serde_json::Deserializer::from_slice(&self.buffer).into_iter::<RpcRequestWrapper>();
+            match requests.next() {
+                None => return Framed::Empty,
+                Some(Ok(wrapper)) => return Framed::Request(wrapper, requests.byte_offset()),
+                Some(Err(err)) if err.is_eof() => {
+                    self.incomplete = true;
+                    return Framed::Incomplete;
+                }
+                // The error alone cannot tell a value that is not a request from bytes that
+                // are not JSON, or from a value not yet whole: it stops at the first problem,
+                // and a value of the wrong type can come before a syntax error or the end.
+                Some(Err(_)) => {}
+            }
+        }
         let mut values =
             serde_json::Deserializer::from_slice(&self.buffer).into_iter::<IgnoredAny>();
         match values.next() {
-            None => Framed::Empty,
-            Some(Ok(_)) => Framed::Message(values.byte_offset()),
-            Some(Err(err)) if err.is_eof() => Framed::Incomplete,
+            None => {
+                self.incomplete = false;
+                Framed::Empty
+            }
+            Some(Ok(_)) => {
+                let length = values.byte_offset();
+                if std::mem::take(&mut self.incomplete)
+                    && let Ok(wrapper) = serde_json::from_slice(&self.buffer[..length])
+                {
+                    Framed::Request(wrapper, length)
+                } else {
+                    Framed::NotRequest(length)
+                }
+            }
+            Some(Err(err)) if err.is_eof() => {
+                self.incomplete = true;
+                Framed::Incomplete
+            }
             Some(Err(_)) => Framed::Invalid,
         }
+    }
+
+    /// Takes the whole message of `length` bytes at the start of the buffer off it. `false`
+    /// if it is not UTF-8.
+    fn take_message(&mut self, length: usize) -> bool {
+        let utf8 = std::str::from_utf8(&self.buffer[..length]).is_ok();
+        self.buffer.advance(length);
+        utf8
     }
 
     /// Answers a message that cannot be read as JSON, after which the connection is
@@ -205,28 +258,38 @@ impl IpcTransport {
         response.push(b'\n');
         let _ = self.writer.write_all(&response).await;
     }
+
+    async fn reject_not_utf8(&mut self) {
+        self.reject(RpcErr::InvalidRequest(
+            "message is not valid UTF-8".to_string(),
+        ))
+        .await;
+    }
 }
 
 impl MessageTransport for IpcTransport {
-    async fn recv(&mut self) -> Option<String> {
+    async fn recv(&mut self) -> Option<Result<RpcRequestWrapper, String>> {
         loop {
             match self.frame() {
-                Framed::Message(length) if length > IPC_MAX_MESSAGE_SIZE => {
+                Framed::Request(_, length) | Framed::NotRequest(length)
+                    if length > IPC_MAX_MESSAGE_SIZE =>
+                {
                     self.reject(too_large()).await;
                     return None;
                 }
-                Framed::Message(length) => {
-                    let message = self.buffer.split_to(length);
-                    return match String::from_utf8(message.to_vec()) {
-                        Ok(message) => Some(message),
-                        Err(_) => {
-                            self.reject(RpcErr::InvalidRequest(
-                                "message is not valid UTF-8".to_string(),
-                            ))
-                            .await;
-                            None
-                        }
-                    };
+                Framed::Request(wrapper, length) => {
+                    if !self.take_message(length) {
+                        self.reject_not_utf8().await;
+                        return None;
+                    }
+                    return Some(check_message(wrapper));
+                }
+                Framed::NotRequest(length) => {
+                    if !self.take_message(length) {
+                        self.reject_not_utf8().await;
+                        return None;
+                    }
+                    return Some(Err(invalid_request_response()));
                 }
                 Framed::Empty => self.buffer.clear(),
                 Framed::Incomplete if self.buffer.len() > IPC_MAX_MESSAGE_SIZE => {
@@ -235,7 +298,7 @@ impl MessageTransport for IpcTransport {
                 }
                 Framed::Incomplete => {}
                 Framed::Invalid => {
-                    let mut response = crate::rpc::ws_error_response(None, -32700, "Parse error");
+                    let mut response = parse_error_response();
                     response.push('\n');
                     let _ = self.writer.write_all(response.as_bytes()).await;
                     return None;
@@ -272,7 +335,7 @@ impl MessageTransport for IpcTransport {
             .is_ok()
     }
 
-    fn send_notifications(
+    fn feed_notifications(
         &mut self,
         entry: String,
     ) -> impl std::future::Future<Output = bool> + Send {
@@ -479,6 +542,180 @@ mod tests {
             lines.next_line().await.unwrap().is_none(),
             "connection closed"
         );
+    }
+
+    /// A client of an IPC connection, reading one JSON value per line.
+    struct LineClient {
+        lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        writer: OwnedWriteHalf,
+    }
+
+    impl LineClient {
+        async fn connect() -> Self {
+            let context = default_context_with_storage(setup_store().await)
+                .await
+                .into_detached();
+            let (client, server) = UnixStream::pair().unwrap();
+            tokio::spawn(serve_ipc_connection(server, context));
+            let (reader, writer) = client.into_split();
+            Self {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            }
+        }
+
+        /// The next line, or `None` once the server closed the connection.
+        async fn next(&mut self) -> Option<serde_json::Value> {
+            let line =
+                tokio::time::timeout(std::time::Duration::from_secs(10), self.lines.next_line())
+                    .await
+                    .expect("timed out waiting for a line")
+                    .unwrap()?;
+            Some(serde_json::from_str(&line).unwrap())
+        }
+
+        /// The next `count` lines, which must all come.
+        async fn take(&mut self, count: usize) -> Vec<serde_json::Value> {
+            let mut lines = Vec::with_capacity(count);
+            for _ in 0..count {
+                lines.push(self.next().await.expect("connection closed early"));
+            }
+            lines
+        }
+    }
+
+    fn chain_id_request(id: u64) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"eth_chainId","params":[]}}"#)
+    }
+
+    /// The error code of the responses in `responses` with a null id, sorted.
+    fn null_id_error_codes(responses: &[serde_json::Value]) -> Vec<i64> {
+        let mut codes: Vec<i64> = responses
+            .iter()
+            .filter(|response| response.is_object() && response["id"].is_null())
+            .map(|response| response["error"]["code"].as_i64().unwrap())
+            .collect();
+        codes.sort_unstable();
+        codes
+    }
+
+    /// Requests, batches and JSON values that are neither, written back to back in one go
+    /// with no separator, SHALL each get their own answer: a response per request or batch,
+    /// `-32600` for a value that is not a request, an empty or oversize batch, the limit
+    /// error for a batch over the `eth_getProof` key cap, and the connection stays open.
+    #[tokio::test]
+    async fn back_to_back_messages_are_told_apart_and_answered() {
+        let mut client = LineClient::connect().await;
+        let oversize_batch = format!(
+            "[{}]",
+            vec![chain_id_request(9); crate::rpc::MAX_BATCH_SIZE + 1].join(",")
+        );
+        let keys = vec![format!("\"0x{}\"", "00".repeat(32)); 1025].join(",");
+        let proof_batch = format!(
+            r#"[{{"jsonrpc":"2.0","id":3,"method":"eth_getProof","params":["0x{}",[{keys}],"latest"]}}]"#,
+            "00".repeat(20)
+        );
+        let messages = [
+            chain_id_request(1),
+            r#"{"not":"a request"}"#.to_string(),
+            "[]".to_string(),
+            r#""text""#.to_string(),
+            format!("[{}]", chain_id_request(2)),
+            oversize_batch,
+            proof_batch,
+            " \n\t".to_string(),
+            chain_id_request(4),
+        ];
+        client
+            .writer
+            .write_all(messages.concat().as_bytes())
+            .await
+            .unwrap();
+        let responses = client.take(8).await;
+        let by_id = |id: u64| {
+            responses
+                .iter()
+                .find(|response| response["id"] == id)
+                .unwrap_or_else(|| panic!("no response with id {id}: {responses:?}"))
+        };
+        assert!(by_id(1)["result"].is_string(), "{responses:?}");
+        assert!(by_id(4)["result"].is_string(), "{responses:?}");
+        let batch = responses
+            .iter()
+            .find(|response| response.is_array())
+            .expect("the batch is answered");
+        assert_eq!(batch[0]["id"], 2, "{batch}");
+        let limit_code =
+            crate::utils::RpcErrorMetadata::from(RpcErr::LimitExceeded(String::new())).code;
+        let mut expected = vec![-32600, -32600, -32600, -32600, i64::from(limit_code)];
+        expected.sort_unstable();
+        assert_eq!(null_id_error_codes(&responses), expected, "{responses:?}");
+
+        // Still open.
+        client
+            .writer
+            .write_all(chain_id_request(5).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(client.next().await.unwrap()["id"], 5);
+    }
+
+    /// Messages that arrive a few bytes at a time SHALL be answered once whole, including a
+    /// value that is not a request and whose start already shows it is not one.
+    #[tokio::test]
+    async fn trickled_messages_are_answered_once_whole() {
+        let mut client = LineClient::connect().await;
+        let bytes = format!("{}[1, 2]\n{}", chain_id_request(7), chain_id_request(8));
+        for chunk in bytes.as_bytes().chunks(5) {
+            client.writer.write_all(chunk).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let responses = client.take(3).await;
+        for id in [7, 8] {
+            assert!(
+                responses
+                    .iter()
+                    .any(|response| response["id"] == id && response["result"].is_string()),
+                "{responses:?}"
+            );
+        }
+        assert_eq!(null_id_error_codes(&responses), [-32600], "{responses:?}");
+    }
+
+    /// A message that is JSON but not UTF-8, whether the bytes are in a field a request
+    /// reads or in one it ignores, SHALL be refused and its connection closed.
+    #[tokio::test]
+    async fn messages_that_are_not_utf8_are_refused() {
+        let ignored_field: &[u8] =
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[],\"x\":\"\xff\"}";
+        let method: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_\xffchainId\"}";
+        for message in [ignored_field, method] {
+            let mut client = LineClient::connect().await;
+            client.writer.write_all(message).await.unwrap();
+            let response = client.next().await.expect("an answer before closing");
+            assert_eq!(response["error"]["code"], -32600, "{response}");
+            assert!(response["id"].is_null());
+            assert!(client.next().await.is_none(), "connection closed");
+        }
+    }
+
+    /// Malformed JSON after a well-formed request SHALL get a parse error, and close the
+    /// connection, once the request before it was read.
+    #[tokio::test]
+    async fn malformed_json_after_a_request_closes_the_connection() {
+        let mut client = LineClient::connect().await;
+        client
+            .writer
+            .write_all(format!(r#"{}{{"jsonrpc":]"#, chain_id_request(1)).as_bytes())
+            .await
+            .unwrap();
+        let mut codes = Vec::new();
+        while let Some(response) = client.next().await {
+            if response["id"].is_null() {
+                codes.push(response["error"]["code"].as_i64().unwrap());
+            }
+        }
+        assert_eq!(codes, [-32700]);
     }
 
     /// Malformed JSON gets a parse error and the connection is closed.

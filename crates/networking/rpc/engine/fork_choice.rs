@@ -385,6 +385,10 @@ async fn handle_forkchoice(
         return Ok((None, PayloadStatus::syncing().into()));
     }
 
+    // The canonical head before this update, so that an update that keeps it (one that
+    // only moves the safe or finalized block, or repeats the last one) does not notify it
+    // again. A reorg always changes the head's hash, even at the same height.
+    let previous_head_hash = context.storage.get_latest_block_header().hash();
     match apply_fork_choice_with_deep_reorg(
         &context.blockchain,
         fork_choice_state.head_block_hash,
@@ -398,9 +402,11 @@ async fn handle_forkchoice(
             // Marked before newHeads goes out, so a subscriber that asks eth_syncing as soon
             // as it hears of the first head already finds the node synced.
             context.blockchain.set_synced();
-            // Notify all eth_subscribe("newHeads") subscribers as soon as the head is
+            // Notify all eth_subscribe("newHeads") subscribers as soon as a new head is
             // canonical, before the mempool housekeeping below reads the block back.
-            if let Some(ws) = &context.ws {
+            if let Some(ws) = &context.ws
+                && head.hash() != previous_head_hash
+            {
                 let _ = ws.subscription_manager.new_head(head.clone());
             }
             // Capture the post-transition generation (invalidating again in case a concurrent

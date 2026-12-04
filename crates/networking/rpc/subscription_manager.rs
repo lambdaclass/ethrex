@@ -66,6 +66,13 @@ use tracing::{debug, warn};
 /// each notification is already serialized JSON).
 pub const SUBSCRIBER_CHANNEL_CAPACITY: usize = 512;
 
+/// Notifications a WebSocket or IPC connection buffers for its subscriptions other than
+/// `newHeads` before dropping more. Larger than [`SUBSCRIBER_CHANNEL_CAPACITY`]: the
+/// connection's `newPendingTransactions` subscriptions, hashes and full transactions
+/// alike, and its `logs` and `syncing` ones all share the channel, and a burst of
+/// transactions gossiped at once queues one entry per transaction for each of them.
+pub const OTHER_SUBSCRIBER_CHANNEL_CAPACITY: usize = 4096;
+
 /// Maximum number of active subscriptions allowed per WebSocket connection.
 pub const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 128;
 

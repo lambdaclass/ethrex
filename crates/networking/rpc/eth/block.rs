@@ -614,7 +614,11 @@ async fn serialized_block(
         };
         let inline = body.transactions.is_empty();
         run_build(context, inline, move || {
-            serialize_result(&RpcBlock::build_in_parallel(header, body, hash, hydrated)?)
+            if hydrated {
+                RpcBlock::serialize_hydrated_in_parallel(header, body, hash).map(Bytes::from)
+            } else {
+                serialize_result(&RpcBlock::build_in_parallel(header, body, hash, false)?)
+            }
         })
         .await
         .map(Some)
@@ -639,9 +643,21 @@ async fn serialize_block_receipts(
     };
     let inline = body.transactions.is_empty();
     run_build(context, inline, move || {
-        let receipts =
-            build_block_rpc_receipts(header, body.transactions, receipts, blob_base_fee, true)?;
-        BlockReceiptsJson::serialize(&receipts).map(|json| Some(Arc::new(json)))
+        // Each receipt is serialized where it is built, on the build pool for a large block,
+        // and the array is then joined at its exact length.
+        let receipts = build_block_rpc_receipts(
+            header,
+            body.transactions,
+            receipts,
+            blob_base_fee,
+            true,
+            |receipt| {
+                serde_json::to_vec(&receipt).map_err(|error| RpcErr::Internal(error.to_string()))
+            },
+        )?;
+        Ok(Some(Arc::new(BlockReceiptsJson::from_serialized(
+            &receipts,
+        ))))
     })
     .await
 }
@@ -696,7 +712,14 @@ pub async fn get_all_block_rpc_receipts(
     else {
         return Ok(Vec::new());
     };
-    build_block_rpc_receipts(header, body.transactions, receipts, blob_base_fee, false)
+    build_block_rpc_receipts(
+        header,
+        body.transactions,
+        receipts,
+        blob_base_fee,
+        false,
+        Ok,
+    )
 }
 
 /// The receipts of `header`'s block, checked against its `tx_count` transactions, and the
@@ -728,15 +751,17 @@ async fn block_receipts_of(
 }
 
 /// Builds the RPC receipts of a block from its transactions and their receipts, consuming
-/// both. `in_parallel` recovers a large block's senders in parallel, and must only be set
-/// in a blocking context.
-fn build_block_rpc_receipts(
+/// both, and hands each to `finish`, which gives what is returned for it. `in_parallel`
+/// recovers a large block's senders and runs `finish` in parallel, and must only be set in
+/// a blocking context.
+fn build_block_rpc_receipts<T: Send>(
     header: BlockHeader,
     transactions: Vec<Transaction>,
     receipts: Vec<Receipt>,
     blob_base_fee: u64,
     in_parallel: bool,
-) -> Result<Vec<RpcReceipt>, RpcErr> {
+    finish: impl Fn(RpcReceipt) -> Result<T, RpcErr> + Send + Sync,
+) -> Result<Vec<T>, RpcErr> {
     let base_fee_per_gas = header.base_fee_per_gas;
     let block_timestamp = header.timestamp;
     let block_info = RpcReceiptBlockInfo::from_block_header(header);
@@ -762,7 +787,7 @@ fn build_block_rpc_receipts(
             blob_base_fee,
             base_fee_per_gas,
         )?;
-        Ok(RpcReceipt::new(
+        finish(RpcReceipt::new(
             receipt,
             tx_info,
             block_info.clone(),

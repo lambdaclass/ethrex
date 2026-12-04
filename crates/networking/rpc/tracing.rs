@@ -16,8 +16,7 @@ use serde_json::{Value, value::RawValue};
 
 use crate::{
     cache::{
-        MAX_KEPT_TRACE_BYTES, PARALLEL_BUILD_MIN_TXS, TraceCacheKey, TracerCacheSpec,
-        map_each_in_order,
+        PARALLEL_BUILD_MIN_TXS, TraceCacheKey, TracerCacheSpec, join_json_array, map_each_in_order,
     },
     eth::{
         RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking_with_timeout,
@@ -406,46 +405,72 @@ pub(crate) enum BlockTraceOutput {
     Opcode(Vec<(H256, OpcodeTraceResult)>, StructLoggerEmit),
 }
 
-impl Serialize for BlockTraceOutput {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
+impl BlockTraceOutput {
+    /// Each transaction's `{txHash, result}` entry, in order.
+    fn entries(&self) -> Vec<BlockTraceEntry<'_>> {
         match self {
-            BlockTraceOutput::Call(trace) => trace.serialize(serializer),
-            BlockTraceOutput::Prestate(traces) => {
-                let mut seq = serializer.serialize_seq(Some(traces.len()))?;
-                for (tx_hash, result) in traces {
-                    match result {
-                        PrestateResult::Prestate(trace) => {
-                            seq.serialize_element(&BlockTraceComponent {
-                                tx_hash: *tx_hash,
-                                result: trace,
-                            })?
-                        }
-                        PrestateResult::Diff(diff) => {
-                            seq.serialize_element(&BlockTraceComponent {
-                                tx_hash: *tx_hash,
-                                result: diff,
-                            })?
-                        }
-                    }
-                }
-                seq.end()
-            }
-            BlockTraceOutput::Opcode(traces, emit) => {
-                let mut seq = serializer.serialize_seq(Some(traces.len()))?;
-                for (tx_hash, result) in traces {
-                    seq.serialize_element(&BlockTraceComponent {
-                        tx_hash: *tx_hash,
-                        result: StructLoggerResult {
-                            result,
-                            emit: *emit,
-                        },
-                    })?;
-                }
-                seq.end()
-            }
+            BlockTraceOutput::Call(trace) => trace.iter().map(BlockTraceEntry::Call).collect(),
+            BlockTraceOutput::Prestate(traces) => traces
+                .iter()
+                .map(|(tx_hash, result)| BlockTraceEntry::Prestate(*tx_hash, result))
+                .collect(),
+            BlockTraceOutput::Opcode(traces, emit) => traces
+                .iter()
+                .map(|(tx_hash, result)| BlockTraceEntry::Opcode(*tx_hash, result, *emit))
+                .collect(),
         }
     }
+}
+
+impl Serialize for BlockTraceOutput {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.entries())
+    }
+}
+
+/// One transaction's `{txHash, result}` entry in a [`BlockTraceOutput`].
+enum BlockTraceEntry<'a> {
+    Call(&'a BlockTraceComponent<CallTraceFrame>),
+    Prestate(H256, &'a PrestateResult),
+    Opcode(H256, &'a OpcodeTraceResult, StructLoggerEmit),
+}
+
+impl Serialize for BlockTraceEntry<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            BlockTraceEntry::Call(component) => component.serialize(serializer),
+            BlockTraceEntry::Prestate(tx_hash, PrestateResult::Prestate(trace)) => {
+                BlockTraceComponent {
+                    tx_hash,
+                    result: trace,
+                }
+                .serialize(serializer)
+            }
+            BlockTraceEntry::Prestate(tx_hash, PrestateResult::Diff(diff)) => BlockTraceComponent {
+                tx_hash,
+                result: diff,
+            }
+            .serialize(serializer),
+            BlockTraceEntry::Opcode(tx_hash, result, emit) => BlockTraceComponent {
+                tx_hash,
+                result: StructLoggerResult { result, emit },
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+/// `output` serialized, byte for byte as `serde_json::to_vec` serializes it, with each
+/// transaction's entry serialized on the RPC build pool, in parallel for a block with
+/// many, and the entries joined in a buffer allocated at the trace's exact length. Call
+/// from a blocking context.
+fn serialize_block_trace(output: &BlockTraceOutput) -> Result<Vec<u8>, RpcErr> {
+    let entries = output.entries();
+    let serialized = map_each_in_order(&entries, PARALLEL_BUILD_MIN_TXS, serde_json::to_vec)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| RpcErr::Internal(error.to_string()))?;
+    Ok(join_json_array(&serialized))
 }
 
 /// The tracer a block trace runs, with its configuration.
@@ -581,14 +606,7 @@ async fn cached_block_trace(
             .await?
             .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
         trace_block(block, tracer, reexec, deadline, context.clone(), |output| {
-            let mut json =
-                serde_json::to_vec(&output).map_err(|error| RpcErr::Internal(error.to_string()))?;
-            // The cache charges the length, so a trace it keeps must not keep spare
-            // capacity; one too long to keep is not copied to shed it.
-            if json.len() <= MAX_KEPT_TRACE_BYTES {
-                json.shrink_to_fit();
-            }
-            Ok(Bytes::from(json))
+            serialize_block_trace(&output).map(Bytes::from)
         })
         .await
     };
@@ -1347,6 +1365,76 @@ mod tests {
             raw.as_ref(),
             serde_json::to_vec(&direct).unwrap().as_slice()
         );
+    }
+
+    /// The trace of a block with enough transactions for their entries to be serialized in
+    /// parallel SHALL be byte for byte what serializing the typed result gives, for every
+    /// tracer, in a buffer with no spare capacity; and an empty trace SHALL be `[]`.
+    #[tokio::test]
+    async fn parallel_serialized_block_traces_match_the_typed_results() {
+        let (store, _) = store().await;
+        let second = store.get_block_header(2).unwrap().unwrap();
+        let transfers: Vec<Transaction> = (6..6 + 2 * PARALLEL_BUILD_MIN_TXS as u64)
+            .map(|nonce| {
+                signed(
+                    nonce,
+                    TxKind::Call(Address::repeat_byte(0xe2)),
+                    1,
+                    vec![],
+                    21_000,
+                )
+            })
+            .collect();
+        let third = add_block(&store, &second, transfers).await;
+        let context = context_without_p2p(store);
+        let hash = json!(format!("{:#x}", third.hash()));
+        for config in [
+            json!({}),
+            json!({"tracer": "callTracer", "tracerConfig": {"withLog": true}}),
+            json!({"tracer": "prestateTracer"}),
+            json!({"tracer": "prestateTracer", "tracerConfig": {"diffMode": true}}),
+            json!({"tracer": "opcodeTracer", "tracerConfig": {"enableMemory": true}}),
+        ] {
+            let req = request("debug_traceBlockByHash", json!([hash, config]));
+            let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, context.clone()).await
+            else {
+                panic!("{config}: expected a serialized result");
+            };
+            let typed = TraceBlockByHashRequest::parse(&req.params)
+                .unwrap()
+                .handle_typed(context.clone())
+                .await
+                .unwrap();
+            let expected = serde_json::to_vec(&typed).unwrap();
+            assert_eq!(raw.as_ref(), expected.as_slice(), "{config}");
+            let json = serialize_block_trace(&typed).unwrap();
+            assert_eq!(json, expected, "{config}");
+            assert_eq!(json.len(), json.capacity(), "{config}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&raw)
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2 * PARALLEL_BUILD_MIN_TXS,
+                "{config}"
+            );
+        }
+        for empty in [
+            BlockTraceOutput::Call(Vec::new()),
+            BlockTraceOutput::Prestate(Vec::new()),
+            BlockTraceOutput::Opcode(
+                Vec::new(),
+                StructLoggerEmit {
+                    mem_size: false,
+                    return_data: false,
+                    refund: false,
+                },
+            ),
+        ] {
+            assert_eq!(serialize_block_trace(&empty).unwrap(), b"[]");
+            assert_eq!(serde_json::to_vec(&empty).unwrap(), b"[]");
+        }
     }
 
     /// A block trace SHALL be kept per block and tracer configuration: asked for again, by

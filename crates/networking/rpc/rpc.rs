@@ -1967,14 +1967,17 @@ pub async fn serve_websocket<F, Fut, O, E>(
 }
 
 /// A WebSocket as a [`MessageTransport`]: text frames are messages, other frames are
-/// skipped.
+/// skipped. Notifications are fed to the socket's write buffer, one text frame each, and
+/// go out when it is flushed; everything else is flushed as it is written.
 struct WsTransport<'a>(&'a mut WebSocket);
 
 impl MessageTransport for WsTransport<'_> {
-    async fn recv(&mut self) -> Option<String> {
+    async fn recv(&mut self) -> Option<Result<RpcRequestWrapper, String>> {
         loop {
             match self.0.recv().await? {
-                Ok(Message::Text(text)) => return Some(text.to_string()),
+                Ok(Message::Text(text)) => {
+                    return Some(crate::connection::parse_message(text.as_str()));
+                }
                 Ok(Message::Close(_)) | Err(_) => return None,
                 Ok(_) => continue,
             }
@@ -1983,6 +1986,29 @@ impl MessageTransport for WsTransport<'_> {
 
     async fn send(&mut self, message: String) -> bool {
         self.0.send(Message::Text(message.into())).await.is_ok()
+    }
+
+    async fn feed_notifications(&mut self, entry: String) -> bool {
+        let socket: &mut WebSocket = self.0;
+        if !entry.contains('\n') {
+            return futures::SinkExt::feed(socket, Message::Text(entry.into()))
+                .await
+                .is_ok();
+        }
+        let frames: Vec<Message> = entry
+            .split('\n')
+            .map(|notification| Message::Text(notification.to_string().into()))
+            .collect();
+        for frame in frames {
+            if futures::SinkExt::feed(&mut *socket, frame).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn flush(&mut self) -> bool {
+        futures::SinkExt::flush(&mut *self.0).await.is_ok()
     }
 }
 
@@ -4581,5 +4607,50 @@ mod tests {
             !socket_path.exists(),
             "the IPC socket is removed on shutdown"
         );
+    }
+
+    /// Notification entries fed to a WebSocket SHALL reach the client once flushed, one
+    /// text frame per notification, in order, whether an entry holds one notification or
+    /// several, one per line.
+    #[tokio::test]
+    async fn fed_notifications_reach_websocket_clients_one_frame_each() {
+        use futures::StreamExt;
+
+        let entries = [
+            r#"{"n":1}"#.to_string(),
+            "{\"n\":2}\n{\"n\":3}\n{\"n\":4}".to_string(),
+            r#"{"n":5}"#.to_string(),
+        ];
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    let mut transport = WsTransport(&mut socket);
+                    for entry in entries {
+                        assert!(transport.feed_notifications(entry).await);
+                    }
+                    assert!(transport.flush().await);
+                    // Open until the client closes it.
+                    while socket.recv().await.is_some_and(|message| message.is_ok()) {}
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        for n in 1..=5 {
+            let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("timed out waiting for a notification")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                message,
+                tokio_tungstenite::tungstenite::Message::Text(format!(r#"{{"n":{n}}}"#).into())
+            );
+        }
     }
 }
