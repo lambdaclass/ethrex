@@ -1424,6 +1424,7 @@ mod interrupted_batch_recovery_tests {
             storage_trie_diff: vec![],
             account_flat_diff: vec![],
             storage_flat_diff: vec![],
+            flat_unjournaled_after: None,
         };
         store
             .put_state_history_entry_for_test(header.number, &entry.encode())

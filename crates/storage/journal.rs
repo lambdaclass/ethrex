@@ -66,27 +66,27 @@
 //! ## Version strategy
 //!
 //! [`JOURNAL_VERSION`] is a single byte at offset 0 of every entry. The decoder
-//! rejects any version other than the current one with
-//! [`JournalDecodeError::VersionMismatch`]. On a codec bump, the journal should
-//! be drained at a finality boundary so the new binary starts with an empty
-//! journal and never encounters old-format entries. A future bump that needs to
-//! keep history across the upgrade should introduce per-version `decode_vN` arms
-//! rather than re-encoding existing entries.
+//! reads the current version and the one before it, so entries written by the
+//! previous binary stay usable across an upgrade, and rejects any other with
+//! [`JournalDecodeError::VersionMismatch`]. Version 2 appended
+//! `flat_unjournaled_after`; version-1 entries decode as incomplete from the first key.
 
 use ethrex_common::H256;
 
 /// Current version of the journal entry codec.
 ///
-/// Bumping this constant changes the wire format. The decoder rejects any
-/// other version with [`JournalDecodeError::VersionMismatch`]: a v(N) binary
-/// will refuse to interpret v(N+1) entries (forward safety) and will also
-/// refuse to read v(N-1) entries written by a previous binary (no implicit
-/// fallback). The plan for the rollback consumer (the deep-reorg overlay) is to drain
-/// the journal at a finality boundary on upgrade, so the v(N) journal
-/// starts empty after the bump; a future bump that needs to keep history
-/// across the upgrade should introduce per-version `decode_vN` arms here
-/// rather than re-encoding existing entries.
-pub const JOURNAL_VERSION: u8 = 1;
+/// Bumping this constant changes the wire format. The decoder rejects a later
+/// version with [`JournalDecodeError::VersionMismatch`] (forward safety) and
+/// reads the previous one through its own arm.
+pub const JOURNAL_VERSION: u8 = 2;
+
+/// The previous codec version, which [`JournalEntry::decode`] still reads: entries of the
+/// previous binary can be in the journal across an upgrade. It lacks
+/// [`JournalEntry::flat_unjournaled_after`]. Such an entry may lack flat pre-images (it
+/// skipped keys past the generator's frontier, and its pre-images may predate a
+/// regeneration), so it decodes as incomplete from the first key: a rollback across it
+/// regenerates the flat tables.
+const JOURNAL_VERSION_1: u8 = 1;
 
 /// A single reverse-diff entry: `(on_disk_key, previous_value_or_none)`.
 ///
@@ -122,6 +122,13 @@ pub struct JournalEntry {
     /// Reverse diff for `STORAGE_FLATKEYVALUE`. Keys carry the nibble-encoded
     /// account-hash prefix as written on disk.
     pub storage_flat_diff: FlatDiff,
+    /// The flat-key-value key past which the flat diffs above are incomplete, if any: flat
+    /// rows with greater keys may have changed in this commit without a reverse diff. Set
+    /// when the commit ran while the flat tables were still being generated (keys past the
+    /// generator's frontier are not journaled) or when it wiped an account's flat storage
+    /// rows (they are range-deleted, not journaled one by one). A rollback across this
+    /// entry has the flat tables regenerated from this key on.
+    pub flat_unjournaled_after: Option<Vec<u8>>,
 }
 
 /// Errors that can occur when decoding a journal entry from disk.
@@ -169,6 +176,14 @@ impl JournalEntry {
         encode_flat_diff(&mut out, &self.storage_trie_diff);
         encode_flat_diff(&mut out, &self.account_flat_diff);
         encode_flat_diff(&mut out, &self.storage_flat_diff);
+        match &self.flat_unjournaled_after {
+            None => out.push(0),
+            Some(key) => {
+                out.push(1);
+                encode_varint(&mut out, key.len() as u64);
+                out.extend_from_slice(key);
+            }
+        }
 
         out
     }
@@ -184,7 +199,7 @@ impl JournalEntry {
                 expected: 1,
             });
         };
-        if version != JOURNAL_VERSION {
+        if version != JOURNAL_VERSION && version != JOURNAL_VERSION_1 {
             return Err(JournalDecodeError::VersionMismatch {
                 expected: JOURNAL_VERSION,
                 found: version,
@@ -209,7 +224,7 @@ impl JournalEntry {
         let mut cur = Cursor::new(bytes);
 
         let version = cur.read_byte()?;
-        if version != JOURNAL_VERSION {
+        if version != JOURNAL_VERSION && version != JOURNAL_VERSION_1 {
             return Err(JournalDecodeError::VersionMismatch {
                 expected: JOURNAL_VERSION,
                 found: version,
@@ -223,6 +238,33 @@ impl JournalEntry {
         let storage_trie_diff = decode_flat_diff(&mut cur)?;
         let account_flat_diff = decode_flat_diff(&mut cur)?;
         let storage_flat_diff = decode_flat_diff(&mut cur)?;
+        let flat_unjournaled_after = if version == JOURNAL_VERSION_1 {
+            Some(Vec::new())
+        } else {
+            let presence_offset = cur.offset;
+            match cur.read_byte()? {
+                0 => None,
+                1 => {
+                    let len_offset = cur.offset;
+                    let len = cur.read_varint()?;
+                    let remaining = cur.remaining();
+                    if len > remaining as u64 {
+                        return Err(JournalDecodeError::LengthExceedsRemaining {
+                            offset: len_offset,
+                            claimed: len,
+                            remaining,
+                        });
+                    }
+                    Some(cur.read_slice(len as usize)?.to_vec())
+                }
+                found => {
+                    return Err(JournalDecodeError::InvalidPresenceByte {
+                        offset: presence_offset,
+                        found,
+                    });
+                }
+            }
+        };
 
         // Reject trailing bytes: a corrupt or mixed-version record that happens to
         // have a valid prefix must not be silently treated as valid.
@@ -240,6 +282,7 @@ impl JournalEntry {
             storage_trie_diff,
             account_flat_diff,
             storage_flat_diff,
+            flat_unjournaled_after,
         })
     }
 }
@@ -455,10 +498,11 @@ mod tests {
             storage_trie_diff: vec![],
             account_flat_diff: vec![],
             storage_flat_diff: vec![],
+            flat_unjournaled_after: None,
         };
         round_trip(&entry);
-        // 1 (version) + 32 + 32 + 1 (count=0) * 4 = 69 bytes.
-        assert_eq!(entry.encode().len(), 69);
+        // 1 (version) + 32 + 32 + 1 (count=0) * 4 + 1 (no flat key) = 70 bytes.
+        assert_eq!(entry.encode().len(), 70);
     }
 
     #[test]
@@ -473,6 +517,7 @@ mod tests {
             storage_trie_diff: vec![(vec![0x0a; 67], Some(vec![0xff])), (vec![0x0b; 68], None)],
             account_flat_diff: vec![(vec![0xaa; 65], Some(vec![0x01, 0x02, 0x03]))],
             storage_flat_diff: vec![(vec![0xbb; 131], None)],
+            flat_unjournaled_after: None,
         };
         round_trip(&entry);
     }
@@ -486,6 +531,7 @@ mod tests {
             storage_trie_diff: vec![],
             account_flat_diff: vec![(vec![0xaa; 32], None)],
             storage_flat_diff: vec![],
+            flat_unjournaled_after: None,
         };
         round_trip(&entry);
     }
@@ -509,8 +555,37 @@ mod tests {
             storage_trie_diff: vec![],
             account_flat_diff: vec![],
             storage_flat_diff: vec![],
+            flat_unjournaled_after: None,
         };
         round_trip(&entry);
+    }
+
+    /// An entry with a key past which its flat diffs are incomplete SHALL round-trip, and
+    /// an entry of the previous codec SHALL decode as incomplete from the first key.
+    #[test]
+    fn flat_unjournaled_after_round_trips_and_v1_entries_decode() {
+        let mut entry = JournalEntry {
+            block_hash: h(0x11),
+            parent_state_root: h(0x22),
+            account_trie_diff: vec![(vec![1], Some(vec![2]))],
+            storage_trie_diff: vec![],
+            account_flat_diff: vec![],
+            storage_flat_diff: vec![(vec![3; 131], None)],
+            flat_unjournaled_after: Some(vec![7; 65]),
+        };
+        round_trip(&entry);
+
+        entry.flat_unjournaled_after = None;
+        let mut v1 = entry.encode();
+        assert_eq!(
+            v1.pop(),
+            Some(0),
+            "the v2 encoding ends with the absent key"
+        );
+        v1[0] = JOURNAL_VERSION_1;
+        entry.flat_unjournaled_after = Some(Vec::new());
+        assert_eq!(JournalEntry::decode(&v1).unwrap(), entry);
+        assert_eq!(JournalEntry::decode_block_hash(&v1).unwrap(), h(0x11));
     }
 
     #[test]
@@ -538,6 +613,7 @@ mod tests {
             storage_trie_diff: vec![],
             account_flat_diff: vec![],
             storage_flat_diff: vec![],
+            flat_unjournaled_after: None,
         };
         let bytes = entry.encode();
         let err = JournalEntry::decode(&bytes[..bytes.len() - 1]).unwrap_err();
@@ -680,6 +756,7 @@ mod tests {
             storage_trie_diff: vec![],
             account_flat_diff: vec![],
             storage_flat_diff: vec![],
+            flat_unjournaled_after: None,
         };
         let mut bytes = entry.encode();
         bytes.push(0xff); // unexpected trailing byte
@@ -714,6 +791,7 @@ mod tests {
                 storage_trie_diff: b,
                 account_flat_diff: c,
                 storage_flat_diff: d,
+                flat_unjournaled_after: None,
             });
         proptest!(|(entry in entry_strategy)| {
             let bytes = entry.encode();
@@ -749,6 +827,7 @@ mod tests {
             storage_trie_diff: vec![(vec![0x0a; 67], None)],
             account_flat_diff: vec![(vec![0xcc; 65], Some(vec![0xdd]))],
             storage_flat_diff: vec![],
+            flat_unjournaled_after: None,
         };
         let baseline = entry.encode();
         proptest!(|(idx in 0..baseline.len(), bit in 0u8..8)| {
@@ -798,6 +877,7 @@ mod tests {
             storage_trie_diff: vec![],
             account_flat_diff: vec![(vec![9], None)],
             storage_flat_diff: vec![],
+            flat_unjournaled_after: None,
         };
         let bytes = entry.encode();
         assert_eq!(

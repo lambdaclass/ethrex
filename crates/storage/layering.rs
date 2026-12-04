@@ -1572,6 +1572,10 @@ pub struct Overlay {
     /// cache do not get pivot values in place of the on-disk canonical state.
     /// `H256::zero()` for a default/empty overlay (never a real reconstructed root).
     serves_root: H256,
+    /// The smallest [`JournalEntry::flat_unjournaled_after`] of the entries absorbed:
+    /// past it the overlay's flat entries may miss pivot values, so the commit that folds
+    /// the overlay into disk has the flat tables regenerated from it.
+    flat_unjournaled_after: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for Overlay {
@@ -1600,6 +1604,7 @@ impl Default for Overlay {
             from_block: 0,
             to_block: 0,
             serves_root: H256::zero(),
+            flat_unjournaled_after: None,
         }
     }
 }
@@ -1686,6 +1691,12 @@ impl Overlay {
     /// the OLDEST in-range entry's `prev` value win, which is the correct value at
     /// the pivot.
     fn absorb(&mut self, entry: JournalEntry) {
+        if let Some(key) = entry.flat_unjournaled_after {
+            match &self.flat_unjournaled_after {
+                Some(current) if *current <= key => {}
+                _ => self.flat_unjournaled_after = Some(key),
+            }
+        }
         for (k, v) in entry.account_trie_diff {
             self.bloom.insert(&k);
             self.account_trie.insert(k, v);
@@ -1776,15 +1787,9 @@ impl Overlay {
     /// Iterates every overlay entry across the four CFs as `(cf, key, value)`. Used
     /// by the reconciliation step in `commit_to_disk` to fold overlay-only entries
     /// into the first new-chain commit.
-    /// The overlay's entries for `account`'s flat storage rows.
-    pub(crate) fn storage_flat_entries_of(
-        &self,
-        account: &H256,
-    ) -> impl Iterator<Item = (&Vec<u8>, &Option<Vec<u8>>)> {
-        let account = *account;
-        self.storage_flat
-            .iter()
-            .filter(move |(key, _)| storage_leaf_account(key) == Some(account))
+    /// The key past which the overlay's flat entries may miss pivot values, if any.
+    pub(crate) fn flat_unjournaled_after(&self) -> Option<&[u8]> {
+        self.flat_unjournaled_after.as_deref()
     }
 
     pub fn iter_all_entries(
@@ -1833,6 +1838,7 @@ mod overlay_tests {
                 storage_trie_diff: vec![],
                 account_flat_diff: vec![],
                 storage_flat_diff: vec![],
+                flat_unjournaled_after: None,
             };
             tx.put(STATE_HISTORY, &n.to_be_bytes(), &entry.encode())
                 .unwrap();
@@ -1987,6 +1993,7 @@ mod overlay_tests {
                 storage_trie_diff: vec![],
                 account_flat_diff: vec![],
                 storage_flat_diff: vec![],
+                flat_unjournaled_after: None,
             };
             tx.put(STATE_HISTORY, &n.to_be_bytes(), &entry.encode())
                 .unwrap();
@@ -2224,6 +2231,7 @@ mod overlay_tests {
             storage_trie_diff: vec![(vec![0x20; 67], Some(b"stor-trie".to_vec()))],
             account_flat_diff: vec![(vec![0x30; 65], Some(b"acct-flat".to_vec()))],
             storage_flat_diff: vec![(vec![0x40; 131], None)],
+            flat_unjournaled_after: None,
         };
         let mut tx = backend.begin_write().unwrap();
         tx.put(STATE_HISTORY, &1u64.to_be_bytes(), &entry.encode())
@@ -2340,6 +2348,7 @@ mod overlay_tests {
             storage_trie_diff: vec![(vec![0x20; 67], Some(b"st".to_vec()))],
             account_flat_diff: vec![(vec![0x30; 65], None)],
             storage_flat_diff: vec![(vec![0x40; 131], Some(b"sf".to_vec()))],
+            flat_unjournaled_after: None,
         };
         let mut tx = backend.begin_write().unwrap();
         tx.put(STATE_HISTORY, &1u64.to_be_bytes(), &entry.encode())
@@ -2660,6 +2669,7 @@ mod tests {
                 (key(2).as_ref().to_vec(), Some(b"pivot-2".to_vec())),
             ],
             storage_flat_diff: vec![],
+            flat_unjournaled_after: None,
         });
 
         // As after a deep reorg: a fresh cache with the overlay, then new-chain layers on top

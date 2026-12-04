@@ -109,6 +109,10 @@ fn flat_read_view_bound() {
 
 #[cfg(test)]
 thread_local! {
+    /// Runs on this thread once a fast-path flat read has seen the tables complete, before
+    /// it reads disk.
+    static FLAT_FAST_READ_TRUSTED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Runs on this thread once a batched flat-table read has cloned the layer cache, before
     /// it takes its disk snapshot.
     static FLAT_READ_CACHE_CLONED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -155,6 +159,13 @@ fn trie_walk_fault(state_root: H256, chunk: &[usize]) -> Result<(), StoreError> 
         return Err(StoreError::Custom("trie walk failed".to_string()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn flat_fast_read_trusted() {
+    if let Some(trusted) = FLAT_FAST_READ_TRUSTED.take() {
+        trusted();
+    }
 }
 
 #[cfg(test)]
@@ -752,24 +763,111 @@ enum FKVGeneratorControlMessage {
     Continue,
 }
 
-/// Pauses the flat-key-value generator and waits until it has parked (see
-/// [`FKVGeneratorControlMessage::Stop`]). Returns at once when no generator runs.
-fn stop_flatkeyvalue_generator(fkv_ctl: &SyncSender<FKVGeneratorControlMessage>) {
-    let (parked_tx, parked_rx) = sync_channel(1);
-    if fkv_ctl
-        .send(FKVGeneratorControlMessage::Stop(parked_tx))
-        .is_ok()
-    {
-        // An error means the generator dropped the message unanswered as it exited, which
-        // it does only after its last commit.
-        let _ = parked_rx.recv();
+/// The flat-key-value generator's control channel, with the in-memory frontier and
+/// completion flag that readers use, which commits may lower.
+#[derive(Clone, Debug)]
+struct FlatKeyValueControl {
+    tx: SyncSender<FKVGeneratorControlMessage>,
+    /// [`Store::last_computed_flatkeyvalue`].
+    frontier: Arc<RwLock<Vec<u8>>>,
+    /// [`Store::fkv_complete`].
+    complete: Arc<std::sync::atomic::AtomicBool>,
+    /// Moves whenever flat rows a reader may already trust can go away: when the frontier
+    /// is lowered or reloaded, and after a commit that deleted flat rows has landed. A read
+    /// that trusts the flat tables without binding a snapshot loads it before it looks at
+    /// the completion flag or the frontier and again after its last disk read, and is taken
+    /// again if it moved (`Store::retry_on_flat_change`): a second look at the flag could
+    /// miss a lowering and the rebuild that followed.
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl FlatKeyValueControl {
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Pauses the generator and waits until it has parked (see
+    /// [`FKVGeneratorControlMessage::Stop`]). Returns at once when no generator runs.
+    fn stop(&self) {
+        let (parked_tx, parked_rx) = sync_channel(1);
+        if self
+            .tx
+            .send(FKVGeneratorControlMessage::Stop(parked_tx))
+            .is_ok()
+        {
+            // An error means the generator dropped the message unanswered as it exited,
+            // which it does only after its last commit.
+            let _ = parked_rx.recv();
+        }
+    }
+
+    /// Lets a stopped generator go on, or start.
+    fn resume(&self) {
+        let _ = self.tx.send(FKVGeneratorControlMessage::Continue);
+    }
+
+    /// Stops the generator until the returned guard drops, which resumes it, whatever path
+    /// the caller leaves by.
+    fn pause(&self) -> PausedGenerator<'_> {
+        self.stop();
+        PausedGenerator(self)
+    }
+
+    /// Lowers the frontier readers trust the flat tables up to, to `to`, so keys past it are
+    /// read off the trie. Never raises it: only the generator does, as it writes the keys.
+    fn lower_frontier(&self, to: &[u8]) -> Result<(), StoreError> {
+        let mut frontier = self.frontier.write().map_err(|_| StoreError::LockError)?;
+        if to < frontier.as_slice() {
+            // The flag first: a reader that still sees it set loaded the epoch before this.
+            self.complete.store(false, Ordering::SeqCst);
+            *frontier = to.to_vec();
+            self.bump_epoch();
+        }
+        Ok(())
+    }
+
+    /// Sets the frontier readers trust to the one on disk, undoing a lowering that no
+    /// commit carried to disk.
+    fn reload_frontier(&self, backend: &dyn StorageBackend) -> Result<(), StoreError> {
+        let on_disk = backend
+            .begin_read()?
+            .get(MISC_VALUES, "last_written".as_bytes())?;
+        let complete = on_disk.as_deref() == Some([0xff].as_slice());
+        let mut frontier = self.frontier.write().map_err(|_| StoreError::LockError)?;
+        *frontier = match on_disk {
+            _ if complete => vec![0xff; 64],
+            Some(key) => key,
+            None => vec![0u8; 64],
+        };
+        self.complete.store(complete, Ordering::SeqCst);
+        self.bump_epoch();
+        Ok(())
     }
 }
 
-/// `MISC_VALUES` marker, written by the v4 → v5 migration: the flat tables were written by
-/// a binary whose storage wipes left flat rows behind, and whether to regenerate them is
-/// still to be decided (see `Store::regenerate_flat_tables_from_before_wipe_fix`).
-pub(crate) const FLAT_STORAGE_WIPES_PENDING_KEY: &[u8] = b"flat_storage_wipes_pending";
+/// A paused flat-key-value generator; resumes it when dropped.
+struct PausedGenerator<'a>(&'a FlatKeyValueControl);
+
+impl Drop for PausedGenerator<'_> {
+    fn drop(&mut self) {
+        self.0.resume();
+    }
+}
+
+/// The flat-key-value key that a key read off the journal or an overlay as the point to
+/// regenerate the flat tables from stands for: any key shorter than an account path stands
+/// for none generated, as an absent frontier does.
+fn flat_regeneration_frontier(key: &[u8]) -> Vec<u8> {
+    if key.len() < 64 {
+        vec![0u8; 64]
+    } else {
+        key.to_vec()
+    }
+}
 
 /// Byte budget for the in-memory bytecode cache.
 ///
@@ -796,6 +894,11 @@ const CODE_METADATA_CACHE_MAX_ENTRIES: usize = (16 * 1024 * 1024) / 64;
 
 /// Key used to persist the `flushed_upto` block number in `MISC_VALUES`.
 const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
+
+/// `MISC_VALUES` marker, written by the v4 → v5 migration: the flat tables were written by
+/// a binary whose storage wipes left flat rows behind, and whether to regenerate them is
+/// still to be decided (see `Store::regenerate_flat_tables_from_before_wipe_fix`).
+pub(crate) const FLAT_STORAGE_WIPES_PENDING_KEY: &[u8] = b"flat_storage_wipes_pending";
 
 /// Single key under which the bounded list of bad blocks is stored in `BAD_BLOCKS`.
 const BAD_BLOCKS_KEY: &[u8] = b"bad_blocks";
@@ -978,7 +1081,7 @@ pub struct Store {
     /// Commits of `trie_cache` layers to disk.
     trie_commits: Arc<TrieCommits>,
     /// Channel for controlling the FlatKeyValue generator background task.
-    flatkeyvalue_control_tx: std::sync::mpsc::SyncSender<FKVGeneratorControlMessage>,
+    flatkeyvalue_control_tx: FlatKeyValueControl,
     /// In-memory overlay of block data not yet flushed to disk.
     block_data_buffer: Arc<RwLock<BlockDataBuffer>>,
     /// Channel to the single persist worker (`apply_updates` → `PersistMessage::Block`,
@@ -3455,6 +3558,8 @@ impl Store {
 
         let mut background_threads = Vec::new();
         let safe_commit_root = Arc::new(RwLock::new(H256::zero()));
+        let last_computed_flatkeyvalue = Arc::new(RwLock::new(last_written));
+        let fkv_complete = Arc::new(std::sync::atomic::AtomicBool::new(fkv_is_complete));
         let mut store = Self {
             db_path,
             backend,
@@ -3465,13 +3570,18 @@ impl Store {
                 safe_commit_root.clone(),
             )))),
             trie_commits: Arc::default(),
-            flatkeyvalue_control_tx: fkv_tx,
+            flatkeyvalue_control_tx: FlatKeyValueControl {
+                tx: fkv_tx,
+                frontier: last_computed_flatkeyvalue.clone(),
+                complete: fkv_complete.clone(),
+                epoch: Arc::default(),
+            },
             block_data_buffer: Arc::new(RwLock::new(initial_buffer)),
             persist_tx: Arc::new(Mutex::new(Some(persist_tx))),
             last_flush_error: Arc::new(Mutex::new(None)),
             pending_trie_roots: Arc::new(PendingTrieRoots::default()),
-            last_computed_flatkeyvalue: Arc::new(RwLock::new(last_written)),
-            fkv_complete: Arc::new(std::sync::atomic::AtomicBool::new(fkv_is_complete)),
+            last_computed_flatkeyvalue,
+            fkv_complete,
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
                 initial_has_invalid_chains,
             )),
@@ -3492,27 +3602,32 @@ impl Store {
         background_threads.push(std::thread::spawn(move || {
             ethrex_common::utils::pin_current_thread_to_hybrid_e_cores();
             let rx = fkv_rx;
-            // Wait for the first Continue to start generation
+            // Each Continue runs the generator: it returns at once when the flat tables are
+            // complete, and regenerates them when a reorg lowered the frontier on disk.
             loop {
-                match rx.recv() {
-                    Ok(FKVGeneratorControlMessage::Continue) => break,
-                    Ok(FKVGeneratorControlMessage::Stop(parked)) => {
-                        let _ = parked.send(());
-                    }
-                    Err(std::sync::mpsc::RecvError) => {
-                        debug!("Closing FlatKeyValue generator.");
-                        return;
+                loop {
+                    match rx.recv() {
+                        Ok(FKVGeneratorControlMessage::Continue) => break,
+                        Ok(FKVGeneratorControlMessage::Stop(parked)) => {
+                            let _ = parked.send(());
+                        }
+                        Err(std::sync::mpsc::RecvError) => {
+                            debug!("Closing FlatKeyValue generator.");
+                            return;
+                        }
                     }
                 }
-            }
 
-            let _ = flatkeyvalue_generator(
-                &backend_clone,
-                &last_computed_fkv,
-                &fkv_complete_clone,
-                &rx,
-            )
-            .inspect_err(|err| error!("Error while generating FlatKeyValue: {err}"));
+                if let Err(err) = flatkeyvalue_generator(
+                    &backend_clone,
+                    &last_computed_fkv,
+                    &fkv_complete_clone,
+                    &rx,
+                ) {
+                    error!("Error while generating FlatKeyValue: {err}");
+                    return;
+                }
+            }
         }));
         // The single persist worker: sole swapper of `block_data_buffer`, sole
         // builder of trie diff-layers. One DB transaction per `Block` message.
@@ -4592,9 +4707,13 @@ impl Store {
             .cancun_time
             .is_none_or(|cancun| cancun > genesis_timestamp);
         let regenerate = started && wipes_possible;
-        // This runs before anything starts the generator: on the next trie commit, or on
-        // `generate_flatkeyvalue`, which startup calls in full sync mode. In snap mode, which
-        // must not generate over a state still being downloaded, it waits for the commit.
+        // Generation resumes on the next trie commit, or on `generate_flatkeyvalue`, which
+        // startup calls in full sync mode; in snap mode, which must not generate over a
+        // state still being downloaded, it waits for the commit. Stopping the generator here
+        // keeps this safe if it runs already.
+        if regenerate {
+            self.flatkeyvalue_control_tx.stop();
+        }
         let mut tx = self.backend.begin_write()?;
         if regenerate {
             warn!(
@@ -4608,12 +4727,8 @@ impl Store {
         tx.delete(MISC_VALUES, FLAT_STORAGE_WIPES_PENDING_KEY)?;
         tx.commit()?;
         if regenerate {
-            // As `Store::from_backend` loads an absent frontier.
-            *self
-                .last_computed_flatkeyvalue
-                .write()
-                .map_err(|_| StoreError::LockError)? = vec![0u8; 64];
-            self.fkv_complete.store(false, Ordering::Release);
+            self.flatkeyvalue_control_tx
+                .lower_frontier(&flat_regeneration_frontier(&[]))?;
         }
         Ok(())
     }
@@ -4643,6 +4758,34 @@ impl Store {
     }
 
     pub fn get_storage_at_root(
+        &self,
+        state_root: H256,
+        address: Address,
+        storage_key: H256,
+    ) -> Result<Option<U256>, StoreError> {
+        self.retry_on_flat_change(|| self.storage_at_root_once(state_root, address, storage_key))
+    }
+
+    /// Runs a read that consults the flat tables through a frontier it loaded itself, not
+    /// through a bound snapshot, until no commit lowered the frontier or deleted flat rows
+    /// while it ran (see `FlatKeyValueControl::epoch`). A read that overlapped one may
+    /// have trusted a row that went away, or missed one, and is taken again; the next
+    /// attempt sees the lowered frontier. Commits that change the epoch are rare: a deep
+    /// reorg, the startup repair, a commit that wipes a contract's storage.
+    fn retry_on_flat_change<T>(
+        &self,
+        mut read: impl FnMut() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        loop {
+            let epoch = self.flatkeyvalue_control_tx.epoch();
+            let result = read();
+            if self.flatkeyvalue_control_tx.epoch() == epoch {
+                return result;
+            }
+        }
+    }
+
+    fn storage_at_root_once(
         &self,
         state_root: H256,
         address: Address,
@@ -4731,6 +4874,18 @@ impl Store {
         storage_root: H256,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
+        self.retry_on_flat_change(|| {
+            self.storage_at_known_root_once(state_root, account_hash, storage_root, storage_key)
+        })
+    }
+
+    fn storage_at_known_root_once(
+        &self,
+        state_root: H256,
+        account_hash: H256,
+        storage_root: H256,
+        storage_key: H256,
+    ) -> Result<Option<U256>, StoreError> {
         // The empty state holds no slot, and neither does a storage trie with the empty root,
         // whatever the flat tables still hold for accounts from before their storage was removed.
         if state_root == EMPTY_TRIE_HASH || storage_root == EMPTY_TRIE_HASH {
@@ -4738,7 +4893,7 @@ impl Store {
         }
         // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
         // and no deep-reorg overlay serves `state_root`.
-        if self.fkv_complete.load(Ordering::Acquire) {
+        if self.fkv_complete.load(Ordering::SeqCst) {
             let cache = self.gated_snapshot(state_root)?;
             if !cache.overlay_serves(state_root) {
                 let hashed_key = hash_key_fixed(&storage_key);
@@ -4763,6 +4918,8 @@ impl Store {
                 }) {
                     return decoded;
                 }
+                #[cfg(test)]
+                flat_fast_read_trusted();
                 let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
                 let io_start = ethrex_common::utils::backend_read_metrics::is_active()
                     .then(std::time::Instant::now);
@@ -5029,9 +5186,17 @@ impl Store {
         state_root: H256,
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
+        self.retry_on_flat_change(|| self.account_state_by_root_once(state_root, address))
+    }
+
+    fn account_state_by_root_once(
+        &self,
+        state_root: H256,
+        address: Address,
+    ) -> Result<Option<AccountState>, StoreError> {
         // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
         // and no deep-reorg overlay serves `state_root`.
-        if self.fkv_complete.load(Ordering::Acquire) {
+        if self.fkv_complete.load(Ordering::SeqCst) {
             let cache = self.gated_snapshot(state_root)?;
             if !cache.overlay_serves(state_root) {
                 let hashed_address = hash_address_fixed(&address);
@@ -5052,6 +5217,8 @@ impl Store {
                 }) {
                     return decoded;
                 }
+                #[cfg(test)]
+                flat_fast_read_trusted();
                 let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
                 let io_start = ethrex_common::utils::backend_read_metrics::is_active()
                     .then(std::time::Instant::now);
@@ -6299,6 +6466,17 @@ impl Store {
             Overlay::from_journal(self.backend.as_ref(), from_block, to_block, expected_hash)
                 .map_err(|e| StoreError::Custom(format!("overlay construction failed: {e}")))?;
 
+        // Flat rows the unwound entries did not journal are regenerated once the new chain's
+        // first commit folds the overlay into disk. Readers stop trusting them now: reads at
+        // the roots the overlay serves already skip the flat tables, and this keeps every
+        // other read off them before that commit deletes them.
+        if let Some(from) = overlay
+            .flat_unjournaled_after()
+            .map(flat_regeneration_frontier)
+        {
+            self.flatkeyvalue_control_tx.lower_frontier(&from)?;
+        }
+
         let threshold = {
             let current = self.trie_cache.read().map_err(|_| StoreError::LockError)?;
             current.commit_threshold()
@@ -6398,7 +6576,11 @@ impl Store {
             threshold,
             self.safe_commit_root.clone(),
         ));
-        Ok(())
+        drop(guard);
+        // The overlay may have lowered the flat-key-value frontier for a reconciliation
+        // that will not happen now.
+        self.flatkeyvalue_control_tx
+            .reload_frontier(self.backend.as_ref())
     }
 
     /// Takes a block hash and returns an iterator to its ancestors. Block headers are returned
@@ -6422,6 +6604,7 @@ impl Store {
 
     pub fn generate_flatkeyvalue(&self) -> Result<(), StoreError> {
         self.flatkeyvalue_control_tx
+            .tx
             .send(FKVGeneratorControlMessage::Continue)
             .map_err(|_| StoreError::Custom("FlatKeyValue thread disconnected.".to_string()))
     }
@@ -7247,7 +7430,7 @@ fn commit_trie_if_due(
     backend: &dyn StorageBackend,
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
     commits: &TrieCommits,
-    fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
+    fkv_ctl: &FlatKeyValueControl,
     parent_state_root: H256,
     commit_depth: Option<usize>,
     is_batch: bool,
@@ -7279,7 +7462,7 @@ fn commit_trie_if_due(
 /// flow (block import) would never persist, because the commit step only runs while blocks execute.
 fn commit_to_disk(
     backend: &dyn StorageBackend,
-    fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
+    fkv_ctl: &FlatKeyValueControl,
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
     commits: &TrieCommits,
     trie: &Arc<TrieLayerCache>,
@@ -7304,7 +7487,7 @@ fn commit_to_disk(
     // and wait until it has parked: a batch it committed after `last_written` is read below
     // would hold rows of the state this commit replaces, past the frontier this commit
     // writes and deletes up to, and the generator would resume after them.
-    stop_flatkeyvalue_generator(fkv_ctl);
+    let paused_generator = fkv_ctl.pause();
 
     // RCU to remove the bottom layer: update step needs to happen after disk layer is updated.
     let mut trie_mut = (**trie).clone();
@@ -7323,7 +7506,7 @@ fn commit_to_disk(
     // completes before block execution commits layers. So every `.get()` below
     // sees on-disk state as of the begin_read call.
     let read_view = backend.begin_read()?;
-    let last_written = read_view
+    let mut last_written = read_view
         .get(MISC_VALUES, "last_written".as_bytes())?
         .unwrap_or_default();
 
@@ -7406,6 +7589,31 @@ fn commit_to_disk(
         }
         None => Vec::new(),
     };
+    // A reconciliation folds into disk the pivot's state as the overlay rebuilt it from the
+    // journal. Where an unwound entry's flat diffs are incomplete (it ran during generation,
+    // or it wiped an account's flat storage rows), the flat tables past that key cannot be
+    // rebuilt from the journal: they are dropped and the generator regenerates them from the
+    // trie, from that key on. Readers were already sent to the trie for those keys when the
+    // overlay was installed (`Store::install_overlay_for_reorg`).
+    let mut flat_rows_dropped = false;
+    if let Some(from) = overlay_for_reconciliation
+        .as_ref()
+        .and_then(|overlay| overlay.flat_unjournaled_after())
+        .map(flat_regeneration_frontier)
+        .filter(|from| from.as_slice() < last_written.as_slice())
+    {
+        fkv_ctl.lower_frontier(&from)?;
+        flat_rows_dropped = true;
+        let mut start = from.clone();
+        start.push(0);
+        write_tx.delete_range(ACCOUNT_FLATKEYVALUE, &start, &[0xff])?;
+        write_tx.delete_range(STORAGE_FLATKEYVALUE, &start, &[0xff])?;
+        write_tx.put(MISC_VALUES, "last_written".as_bytes(), &from)?;
+        last_written = from;
+    }
+    // Whether the flat tables are complete, so every flat write is staged and journaled.
+    let flat_complete = last_written == [0xff];
+
     // Pivot heights (T, D) for the reconciliation commit; `None` in steady state.
     let reorg_heights = overlay_for_reconciliation
         .as_ref()
@@ -7454,6 +7662,9 @@ fn commit_to_disk(
     // later layer reads it, so a single-layer commit records nothing.
     let record_staged_storage = committed_layers.len() > 1;
     let mut staged_storage: rustc_hash::FxHashMap<H256, Vec<Vec<u8>>> = Default::default();
+    // The accounts a layer of this commit wiped: disk still shows their rows until the
+    // write batch lands, so a later pre-image of one of them not staged since is absent.
+    let mut wiped_in_commit: rustc_hash::FxHashSet<H256> = Default::default();
 
     // From before the first write, which some backends show at once, until the swap below
     // drops the committed layers from the cache, a reader may see either side of each write;
@@ -7514,88 +7725,61 @@ fn commit_to_disk(
         // "delete on rollback" entry.
         let pivot_overlay = overlay_for_reconciliation.as_ref();
 
+        // The key past which this layer's flat diffs are incomplete: past the generator's
+        // frontier, which this commit neither writes nor journals, and from the first account
+        // whose flat storage rows a wipe below deletes.
+        let mut unjournaled_after: Option<Vec<u8>> = (!flat_complete).then(|| last_written.clone());
+
         // Storage wipes: the layer reads every slot of a wiped account it does not write as
         // absent (see `storage_wipe_marker`), so the account's flat rows from before it go,
         // in one range delete staged ahead of the layer's own writes, which land after it.
-        // The rows present before the layer are journaled with their values, so a rollback
-        // puts them back, and enter the overlay as deleted, so later pre-images see the wipe.
-        // The keys journaled here are not journaled again by the layer's writes below.
-        let mut wiped_rows_journaled: rustc_hash::FxHashSet<Vec<u8>> = Default::default();
+        // The deleted rows are not journaled: that would cost as much as the account has
+        // slots. The journal entry records instead that flat rows from the account's key on
+        // may have changed without a reverse diff, and a rollback across it has them
+        // regenerated from the trie. Within this commit, the account's rows staged by earlier
+        // layers enter the overlay as deleted, and pre-images of its other rows read as absent
+        // (`wiped_in_commit`).
         for account in &layer.storage_wipes {
             let (start, end) = storage_flat_range(account);
-            let mut on_disk: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-            let rows = match read_view.prefix_iterator(STORAGE_FLATKEYVALUE, &start) {
+            let mut rows = match read_view.prefix_iterator(STORAGE_FLATKEYVALUE, &start) {
                 Ok(rows) => rows,
                 Err(e) => {
                     result = Err(e);
                     break 'layers;
                 }
             };
-            for row in rows {
-                let (key, value) = match row {
-                    Ok(row) => row,
-                    Err(e) => {
-                        result = Err(e);
-                        break 'layers;
-                    }
-                };
-                if key.as_ref() >= end.as_slice() {
-                    break;
+            let on_disk = match rows.next() {
+                Some(Ok((key, _))) => key.as_ref() < end.as_slice(),
+                Some(Err(e)) => {
+                    result = Err(e);
+                    break 'layers;
                 }
-                on_disk.push((key.into_vec(), value.into_vec()));
-                // Without an overlay to keep, one row is enough to know the range holds some.
-                if !track_overlay {
-                    break;
-                }
-            }
-            let staged = staged_storage.get(account);
-            if track_overlay {
-                // The value of each row before this layer: staged in this commit, else the
-                // pivot's for the reconciliation layer, else on disk; as for pre-images below.
-                let mut seen: rustc_hash::FxHashSet<Vec<u8>> = Default::default();
-                let mut present = Vec::new();
-                for (key, value) in on_disk.iter() {
-                    seen.insert(key.clone());
-                    let before = match overlay.get(key) {
-                        Some(staged) => staged.clone(),
-                        None => match pivot_overlay
-                            .and_then(|ov| ov.lookup(OverlayCf::StorageFlat, key))
-                        {
-                            Some(pivot) => pivot,
-                            None => Some(value.clone()),
-                        },
-                    };
-                    present.push((key.clone(), before));
-                }
-                for key in staged.into_iter().flatten() {
-                    if seen.insert(key.clone()) {
-                        present.push((key.clone(), overlay.get(key).cloned().flatten()));
-                    }
-                }
-                if let Some(ov) = pivot_overlay {
-                    for (key, pivot) in ov.storage_flat_entries_of(account) {
-                        if !seen.contains(key) && !overlay.contains_key(key) {
-                            seen.insert(key.clone());
-                            present.push((key.clone(), pivot.clone()));
-                        }
-                    }
-                }
-                for (key, before) in present {
-                    if let Some(value) = before {
-                        if journal_layer {
-                            journal_storage_flat.push((key.clone(), Some(value)));
-                            wiped_rows_journaled.insert(key.clone());
-                        }
-                        overlay.insert(key, None);
-                    }
-                }
-            }
-            if !on_disk.is_empty() || staged.is_some() {
+                None => false,
+            };
+            drop(rows);
+            let staged = staged_storage.remove(account);
+            if on_disk || staged.is_some() {
                 result = write_tx.delete_range(STORAGE_FLATKEYVALUE, &start, &end);
                 if result.is_err() {
                     break 'layers;
                 }
+                flat_rows_dropped = true;
             }
+            // In the reconciliation layer the wipe also drops the pivot's rows the bridge
+            // would have written, which disk need not show: an old branch that cleared every
+            // slot left none there. Their values are not journaled either.
+            if on_disk || staged.is_some() || is_reconciliation_layer {
+                let from = account_leaf_key(account).to_vec();
+                if unjournaled_after.as_ref().is_none_or(|after| from < *after) {
+                    unjournaled_after = Some(from);
+                }
+            }
+            if track_overlay {
+                for key in staged.into_iter().flatten() {
+                    overlay.insert(key, None);
+                }
+            }
+            wiped_in_commit.insert(*account);
         }
 
         // Batch-prefetch all on-disk pre-images for this journaled layer via sorted `multi_get`
@@ -7611,6 +7795,8 @@ fn commit_to_disk(
                     continue;
                 }
                 if overlay.contains_key(key)
+                    || storage_leaf_account(key)
+                        .is_some_and(|account| wiped_in_commit.contains(&account))
                     || pivot_overlay
                         .and_then(|ov| ov.lookup(OverlayCf::classify_by_key_length(key.len()), key))
                         .is_some()
@@ -7680,6 +7866,12 @@ fn commit_to_disk(
             let prev_value = if journal_layer {
                 match overlay.get(key) {
                     Some(v) => Some(v.clone()),
+                    // A row of an account a layer of this commit wiped, not staged since.
+                    None if storage_leaf_account(key)
+                        .is_some_and(|account| wiped_in_commit.contains(&account)) =>
+                    {
+                        Some(None)
+                    }
                     None => match pivot_overlay
                         .and_then(|ov| ov.lookup(OverlayCf::classify_by_key_length(key.len()), key))
                     {
@@ -7723,11 +7915,8 @@ fn commit_to_disk(
             }
 
             // Record the reverse-diff entry after the put/delete is staged, so a write
-            // error doesn't accumulate state we won't persist. A row a wipe of this layer
-            // journaled already has its pre-layer value recorded.
-            if let Some(prev) = prev_value
-                && !wiped_rows_journaled.contains(key)
-            {
+            // error doesn't accumulate state we won't persist.
+            if let Some(prev) = prev_value {
                 let bucket = match (is_leaf, is_account) {
                     (false, true) => &mut journal_account_trie,
                     (false, false) => &mut journal_storage_trie,
@@ -7788,6 +7977,7 @@ fn commit_to_disk(
                 storage_trie_diff: journal_storage_trie,
                 account_flat_diff: journal_account_flat,
                 storage_flat_diff: journal_storage_flat,
+                flat_unjournaled_after: unjournaled_after,
             };
             result = write_tx.put(
                 STATE_HISTORY,
@@ -7803,8 +7993,15 @@ fn commit_to_disk(
     if result.is_ok() {
         result = write_tx.commit();
     }
-    // We want to send this message even if there was an error during the batch write
-    let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
+    // Rows past a lowered frontier, or of a wiped account, are gone now: a fast-path read
+    // that trusted them, whenever it loaded the epoch, sees it move (see
+    // `FlatKeyValueControl::epoch`).
+    if flat_rows_dropped {
+        fkv_ctl.bump_epoch();
+    }
+    // Resumed whatever the result: an error leaves the generator paused only until here,
+    // and an early return above resumes it as the guard drops.
+    drop(paused_generator);
     result?;
 
     // Reconciliation succeeded: drop the overlay from the cache. Subsequent
@@ -7869,20 +8066,20 @@ fn flatkeyvalue_generator(
     fkv_complete: &std::sync::atomic::AtomicBool,
     control_rx: &std::sync::mpsc::Receiver<FKVGeneratorControlMessage>,
 ) -> Result<(), StoreError> {
-    info!("Generation of FlatKeyValue started.");
     let initial_last_written = backend
         .begin_read()?
         .get(MISC_VALUES, "last_written".as_bytes())?
         .unwrap_or_default();
-
+    if initial_last_written == [0xff] {
+        // FKV was already generated
+        debug!("FlatKeyValue already generated. Skipping.");
+        return Ok(());
+    }
+    info!("Generation of FlatKeyValue started.");
     if initial_last_written.is_empty() {
         // First time generating the FKV. Remove all FKV entries just in case
         backend.clear_table(ACCOUNT_FLATKEYVALUE)?;
         backend.clear_table(STORAGE_FLATKEYVALUE)?;
-    } else if initial_last_written == [0xff] {
-        // FKV was already generated
-        info!("FlatKeyValue already generated. Skipping.");
-        return Ok(());
     }
 
     loop {
@@ -8032,11 +8229,8 @@ fn fkv_check_for_stop_msg(
         Err(TryRecvError::Disconnected) => {
             return Err(StoreError::PivotChanged);
         }
-        Ok(FKVGeneratorControlMessage::Continue) => {
-            return Err(StoreError::Custom(
-                "Unexpected Continue message".to_string(),
-            ));
-        }
+        // A request to start generating, from `Store::generate_flatkeyvalue`, while it runs.
+        Ok(FKVGeneratorControlMessage::Continue) => {}
         Err(TryRecvError::Empty) => {}
     }
     Ok(())
@@ -9141,6 +9335,7 @@ mod state_history_tests {
                 storage_trie_diff: vec![],
                 account_flat_diff: vec![],
                 storage_flat_diff: vec![],
+                flat_unjournaled_after: None,
             };
             tx.put(STATE_HISTORY, &n.to_be_bytes(), &entry.encode())
                 .unwrap();
@@ -9655,6 +9850,7 @@ mod state_history_tests {
                     storage_trie_diff: vec![],
                     account_flat_diff: vec![],
                     storage_flat_diff: vec![],
+                    flat_unjournaled_after: None,
                 };
                 tx.put(STATE_HISTORY, &n.to_be_bytes(), &entry.encode())
                     .unwrap();
@@ -9774,6 +9970,7 @@ mod state_history_tests {
                     storage_trie_diff: vec![],
                     account_flat_diff: vec![],
                     storage_flat_diff: vec![],
+                    flat_unjournaled_after: None,
                 };
                 tx.put(STATE_HISTORY, &n.to_be_bytes(), &entry.encode())
                     .unwrap();
@@ -12277,6 +12474,8 @@ mod wiped_storage_tests {
         let address = Address::from_low_u64_be(0xbbbb);
         let slot = |n: u64| H256::from_low_u64_be(n);
         let reads = |root: H256, expected: &[(u64, Option<u64>)], context: &str| {
+            // A reconciliation across a wipe has the flat tables regenerated.
+            wait_generated(&store);
             for (s, value) in expected {
                 assert_reads(
                     &store,
@@ -12412,7 +12611,7 @@ mod wiped_storage_tests {
             std::thread::yield_now();
         }
         for _ in 0..3 {
-            stop_flatkeyvalue_generator(&store.flatkeyvalue_control_tx);
+            store.flatkeyvalue_control_tx.stop();
             let parked = progress();
             std::thread::sleep(std::time::Duration::from_millis(50));
             assert_eq!(progress(), parked, "the generator wrote after it stopped");
@@ -12428,45 +12627,6 @@ mod wiped_storage_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(progress().1, 60_000);
-    }
-
-    /// The generator resumes from its frontier. When a commit removed the account the
-    /// frontier stopped in, the next account's storage SHALL be generated from its first
-    /// slot, not from the removed account's storage cursor.
-    #[test]
-    fn the_generator_resumes_past_a_removed_account_from_the_next_ones_first_slot() {
-        let (store, _dir) = fkv_store();
-        let address = Address::from_low_u64_be(0xeeee);
-        let slots: Vec<(H256, u64)> = (1..=40u64).map(|n| (H256::from_low_u64_be(n), n)).collect();
-        seed(&store, address, &slots);
-        store.backend.clear_table(STORAGE_FLATKEYVALUE).unwrap();
-        // A frontier inside the storage of an account before every other, which no longer
-        // exists, past every slot path.
-        let mut frontier = vec![0u8; 64];
-        frontier.extend([16, 17]);
-        frontier.extend([0x0f; 64]);
-        frontier.push(16);
-        let mut tx = store.backend.begin_write().unwrap();
-        tx.put(MISC_VALUES, b"last_written", &frontier).unwrap();
-        tx.commit().unwrap();
-        *store.last_computed_flatkeyvalue.write().unwrap() = frontier.clone();
-        store
-            .fkv_complete
-            .store(false, std::sync::atomic::Ordering::Release);
-
-        store.generate_flatkeyvalue().unwrap();
-        let started = std::time::Instant::now();
-        while !store.flatkeyvalue_fully_generated().unwrap() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(60));
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        for (slot, value) in &slots {
-            assert_eq!(
-                flat_row(&store, address, *slot),
-                Some(U256::from(*value).encode_to_vec()),
-                "slot {slot:?} was skipped"
-            );
-        }
     }
 
     /// Execution preloads the storage tries it reads for the witness. A destroy and
@@ -12516,6 +12676,174 @@ mod wiped_storage_tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    fn journal_entry(store: &Store, number: BlockNumber) -> JournalEntry {
+        let bytes = store
+            .backend
+            .begin_read()
+            .unwrap()
+            .get(STATE_HISTORY, &number.to_be_bytes())
+            .unwrap()
+            .unwrap();
+        JournalEntry::decode(&bytes).unwrap()
+    }
+
+    /// A wipe SHALL cost the commit what the layer writes, not what the account held: its
+    /// rows go in one range delete, and the journal entry records the key they start at
+    /// instead of their values.
+    #[test]
+    fn a_wipe_journals_no_row_of_the_storage_it_drops() {
+        let (store, _dir) = fkv_store();
+        let address = Address::from_low_u64_be(0xdddd);
+        let slots: Vec<(H256, u64)> = (1..=2_000u64)
+            .map(|n| (H256::from_low_u64_be(n), n))
+            .collect();
+        let base = seed(&store, address, &slots);
+        let kept = H256::from_low_u64_be(5_000);
+
+        let mut update = AccountUpdate::new(address);
+        update.info = info(1);
+        update.removed_storage = true;
+        update.added_storage.insert(kept, U256::from(1));
+        let root = apply_layer(&store, base, 1, &[update]);
+        commit(&store, root);
+
+        let entry = journal_entry(&store, 1);
+        assert!(
+            entry.storage_flat_diff.len() <= 1,
+            "the wipe journaled {} flat storage rows",
+            entry.storage_flat_diff.len()
+        );
+        assert_eq!(
+            entry.flat_unjournaled_after,
+            Some(account_leaf_key(&hash_address_fixed(&address)).to_vec())
+        );
+        for (slot, _) in slots.iter().step_by(97) {
+            assert_eq!(flat_row(&store, address, *slot), None);
+        }
+        assert_reads(&store, root, address, kept, Some(U256::from(1)), "kept");
+        assert_reads(&store, root, address, slots[0].0, None, "dropped");
+    }
+
+    /// The generator resumes from its frontier. When a commit removed the account the
+    /// frontier stopped in, the next account's storage SHALL be generated from its first
+    /// slot, not from the removed account's storage cursor.
+    #[test]
+    fn the_generator_resumes_past_a_removed_account_from_the_next_ones_first_slot() {
+        let (store, _dir) = fkv_store();
+        let address = Address::from_low_u64_be(0xeeee);
+        let slots: Vec<(H256, u64)> = (1..=40u64).map(|n| (H256::from_low_u64_be(n), n)).collect();
+        seed(&store, address, &slots);
+        store.backend.clear_table(STORAGE_FLATKEYVALUE).unwrap();
+        // A frontier inside the storage of an account before every other, which no longer
+        // exists, past every slot path.
+        let mut frontier = vec![0u8; 64];
+        frontier.extend([16, 17]);
+        frontier.extend([0x0f; 64]);
+        frontier.push(16);
+        let mut tx = store.backend.begin_write().unwrap();
+        tx.put(MISC_VALUES, b"last_written", &frontier).unwrap();
+        tx.commit().unwrap();
+        store
+            .flatkeyvalue_control_tx
+            .reload_frontier(store.backend.as_ref())
+            .unwrap();
+
+        store.generate_flatkeyvalue().unwrap();
+        wait_generated(&store);
+        for (slot, value) in &slots {
+            assert_eq!(
+                flat_row(&store, address, *slot),
+                Some(U256::from(*value).encode_to_vec()),
+                "slot {slot:?} was skipped"
+            );
+        }
+    }
+
+    /// A wipe committed while the flat tables are still generated, past the frontier, is
+    /// journaled without the flat rows the generator writes later. A deep reorg that unwinds
+    /// it once generation is done SHALL leave the flat tables agreeing with the pivot's trie:
+    /// the reconciliation has them regenerated from the unjournaled key.
+    #[test]
+    fn a_deep_reorg_across_a_wipe_committed_during_generation_regenerates_its_rows() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        // Generation started, before every account.
+        let frontier = account_leaf_key(&H256::zero()).to_vec();
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(MISC_VALUES, b"last_written", &frontier).unwrap();
+        tx.commit().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        let address = Address::from_low_u64_be(0xffff);
+        let slot = |n: u64| H256::from_low_u64_be(n);
+        let pivot = seed(&store, address, &[(slot(1), 7), (slot(2), 8)]);
+        store.backend.clear_table(STORAGE_FLATKEYVALUE).unwrap();
+        store.backend.clear_table(ACCOUNT_FLATKEYVALUE).unwrap();
+        let block = |parent: H256, number: u64, clock: u64, update: Option<AccountUpdate>| {
+            let mut tick = AccountUpdate::new(Address::from_low_u64_be(CLOCK));
+            tick.info = info(clock);
+            let updates: Vec<_> = update.into_iter().chain([tick]).collect();
+            let root = apply_layer(&store, parent, number, &updates);
+            commit(&store, root);
+            root
+        };
+
+        let mut wipe = AccountUpdate::new(address);
+        wipe.info = info(1);
+        wipe.removed_storage = true;
+        wipe.added_storage.insert(slot(2), U256::from(9));
+        let old_1 = block(pivot, 1, 1, Some(wipe));
+        assert_eq!(
+            journal_entry(&store, 1).flat_unjournaled_after,
+            Some(frontier)
+        );
+        let old_2 = block(old_1, 2, 2, None);
+        store.generate_flatkeyvalue().unwrap();
+        wait_generated(&store);
+        assert_eq!(flat_row(&store, address, slot(1)), None);
+        assert_reads(&store, old_2, address, slot(2), Some(U256::from(9)), "old");
+
+        store
+            .install_overlay_for_reorg(2, 1, |n| Some(H256::from_low_u64_be(n)))
+            .unwrap();
+        let new_1 = block(pivot, 1, 101, None);
+        for committed_rows in [false, true] {
+            if committed_rows {
+                wait_generated(&store);
+            }
+            let context = format!("after the reorg, regenerated: {committed_rows}");
+            assert_reads(
+                &store,
+                new_1,
+                address,
+                slot(1),
+                Some(U256::from(7)),
+                &context,
+            );
+            assert_reads(
+                &store,
+                new_1,
+                address,
+                slot(2),
+                Some(U256::from(8)),
+                &context,
+            );
+        }
+        assert_eq!(
+            flat_row(&store, address, slot(1)),
+            Some(U256::from(7).encode_to_vec())
+        );
+        assert_eq!(
+            flat_row(&store, address, slot(2)),
+            Some(U256::from(8).encode_to_vec())
+        );
     }
 
     /// A database where a contract was destroyed before Cancun and redeployed, both by an
@@ -12712,6 +13040,64 @@ mod wiped_storage_tests {
                 "{context}: flat row"
             );
         }
+    }
+
+    /// A read that found the flat tables complete, and reads disk after a reconciliation
+    /// dropped the rows past a lowered frontier, SHALL NOT report the slot or account as
+    /// absent: it is read again, through the trie.
+    #[test]
+    fn a_fast_read_overlapping_a_frontier_reset_reads_again_through_the_trie() {
+        let (store, _dir) = fkv_store();
+        let address = Address::from_low_u64_be(0x789a);
+        let slot = H256::from_low_u64_be(1);
+        let root = seed(&store, address, &[(slot, 7)]);
+        let account_hash = hash_address_fixed(&address);
+        let storage_root = store
+            .get_account_state_by_root(root, address)
+            .unwrap()
+            .unwrap()
+            .storage_root;
+        // What a reconciliation that regenerates from the first key does to the store.
+        let reset = || {
+            let store = store.clone();
+            Box::new(move || {
+                let ctl = &store.flatkeyvalue_control_tx;
+                ctl.stop();
+                ctl.lower_frontier(&flat_regeneration_frontier(&[]))
+                    .unwrap();
+                let mut tx = store.backend.begin_write().unwrap();
+                tx.delete_range(ACCOUNT_FLATKEYVALUE, &[0], &[0xff])
+                    .unwrap();
+                tx.delete_range(STORAGE_FLATKEYVALUE, &[0], &[0xff])
+                    .unwrap();
+                tx.put(MISC_VALUES, b"last_written", &[0; 64]).unwrap();
+                tx.commit().unwrap();
+                ctl.bump_epoch();
+            }) as Box<dyn FnOnce()>
+        };
+        let regenerate = || {
+            store.generate_flatkeyvalue().unwrap();
+            wait_generated(&store);
+        };
+
+        FLAT_FAST_READ_TRUSTED.set(Some(reset()));
+        assert_eq!(
+            store
+                .get_storage_at_root_with_known_storage_root(root, account_hash, storage_root, slot)
+                .unwrap(),
+            Some(U256::from(7))
+        );
+        assert!(FLAT_FAST_READ_TRUSTED.take().is_none(), "no fast read ran");
+        regenerate();
+
+        FLAT_FAST_READ_TRUSTED.set(Some(reset()));
+        assert!(
+            store
+                .get_account_state_by_root(root, address)
+                .unwrap()
+                .is_some()
+        );
+        assert!(FLAT_FAST_READ_TRUSTED.take().is_none(), "no fast read ran");
     }
 
     const SLOTS: u64 = 4;
@@ -13977,10 +14363,14 @@ mod flat_regeneration_cost {
         );
 
         let (storage_flat, account_flat) = read_latency(&store, root, accounts, slots);
-        // The generator has finished and exited; readers see the frontier a regeneration
-        // starts from.
-        *store.last_computed_flatkeyvalue.write().unwrap() = vec![0u8; 64];
-        store.fkv_complete.store(false, Ordering::Release);
+        store.flatkeyvalue_control_tx.stop();
+        let mut tx = store.backend.begin_write().unwrap();
+        tx.delete(MISC_VALUES, "last_written".as_bytes()).unwrap();
+        tx.commit().unwrap();
+        store
+            .flatkeyvalue_control_tx
+            .lower_frontier(&flat_regeneration_frontier(&[]))
+            .unwrap();
         let (storage_trie, account_trie) = read_latency(&store, root, accounts, slots);
         eprintln!(
             "storage read: {storage_flat:.2?} complete, {storage_trie:.2?} regenerating ({:.1}x)",

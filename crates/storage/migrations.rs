@@ -35,6 +35,7 @@ pub const MIGRATIONS: &[MigrationFn] = &[
     migrate_2_to_3,
     migrate_3_to_4,
     migrate_4_to_5,
+    migrate_5_to_6,
 ];
 
 // Compile-time check: the number of migration functions must match the number
@@ -75,6 +76,17 @@ fn migrate_4_to_5(backend: &dyn StorageBackend) -> Result<(), StoreError> {
     let mut tx = backend.begin_write()?;
     tx.put(MISC_VALUES, FLAT_STORAGE_WIPES_PENDING_KEY, &[1])?;
     tx.commit()
+}
+
+/// v5 → v6: no data change.
+///
+/// State-history journal entries are written in codec v2, which records the key past which
+/// an entry's flat diffs are incomplete. This binary reads v1 entries, as incomplete from the
+/// first key. The bump exists for the other direction: a v5 binary cannot decode a v2 entry,
+/// so the store refuses to open a v6 database (`IncompatibleDBVersion`) instead of letting it
+/// fail on a deep reorg or on interrupted-import recovery.
+fn migrate_5_to_6(_backend: &dyn StorageBackend) -> Result<(), StoreError> {
+    Ok(())
 }
 
 /// Minimum interval between migration progress log lines.
