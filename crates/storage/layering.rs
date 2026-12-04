@@ -931,6 +931,21 @@ impl TrieLayerCache {
         );
     }
 
+    /// Whether `ancestor` is `state_root` or one of the layers below it in this cache.
+    pub(crate) fn chain_passes_through(&self, state_root: H256, ancestor: H256) -> bool {
+        let mut current = state_root;
+        for _ in 0..=self.layers.len() {
+            if current == ancestor {
+                return true;
+            }
+            match self.layers.get(&current) {
+                Some(entry) => current = entry.layer.parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// Whether `state_root` has a diff layer. Not every canonical root does: [`Self::put_batch`]
     /// skips blocks whose state root equals their parent's, and flushed roots are pruned. Callers
     /// holding a root from outside the cache must check this before treating it as committable.
@@ -2256,6 +2271,28 @@ mod tests {
     /// A dummy trie key, distinct per layer so `put_batch`'s empty-block guard does not skip it.
     fn key(b: u8) -> Nibbles {
         Nibbles::from_bytes(&[b; 32])
+    }
+
+    /// `chain_passes_through` SHALL hold exactly for a root itself and the roots its layers
+    /// descend from, including a parent that is no longer a layer once it was committed.
+    #[test]
+    fn chain_passes_through_a_root_and_its_ancestors() {
+        let mut cache =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let roots = build_chain(&mut cache, 3);
+        let (first, middle, top) = (roots[0], roots[1], roots[2]);
+        assert!(cache.chain_passes_through(top, top));
+        assert!(cache.chain_passes_through(top, middle));
+        assert!(cache.chain_passes_through(top, first));
+        assert!(cache.chain_passes_through(top, H256::zero()));
+        assert!(!cache.chain_passes_through(first, middle));
+        assert!(!cache.chain_passes_through(top, h256(0xee)));
+        assert!(!cache.chain_passes_through(h256(0xee), top));
+
+        cache.commit(middle).expect("middle is a layer");
+        assert!(!cache.has_layer(middle));
+        assert!(cache.chain_passes_through(top, middle));
+        assert!(!cache.chain_passes_through(top, first));
     }
 
     /// Build a linear chain of N layers on top of an on-disk floor (`H256::zero()`),

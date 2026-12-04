@@ -4,8 +4,8 @@ use crate::api::tables::{
     STORAGE_TRIE_NODES, TRANSACTION_LOCATIONS,
 };
 use crate::api::{
-    PrefixResult, StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch,
-    tables::TABLES,
+    PinnedSliceResult, PrefixResult, StorageBackend, StorageLockedView, StorageReadView,
+    StorageWriteBatch, tables::TABLES,
 };
 use crate::error::StoreError;
 use rocksdb::DBWithThreadMode;
@@ -50,6 +50,477 @@ fn tx_locations_merge_op(
     operands: &MergeOperands,
 ) -> Option<Vec<u8>> {
     tx_locations_merge(existing, operands)
+}
+
+/// How urgently a RocksDB batched read is needed. Speculative reads, which only warm the
+/// block cache, may hold at most half of the batched-read queue's capacity and threads, so a
+/// read something is waiting on always finds room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadLane {
+    /// A read whose caller needs the values.
+    Foreground,
+    /// A read that only warms the block cache.
+    Speculative,
+}
+
+/// Runs a RocksDB batched read (`batched_multi_get_cf_opt`) of `keys` keys without leaving an
+/// `io_uring` ring behind.
+///
+/// With `io_uring` enabled, RocksDB serves the file reads of a batched read through an
+/// `io_uring` instance it creates for the calling thread, on that thread's first batched read
+/// that misses the block cache. When the thread exits, the bundled RocksDB frees the instance's
+/// memory but never tears the ring down, so the ring's file descriptor and its locked kernel
+/// memory stay allocated until the process exits: every short-lived thread that issues a
+/// batched read leaks one ring. Point reads and iterators read with `pread` and create none.
+///
+/// So `batched` runs on the calling thread only when that thread is a batched-read thread or
+/// one of the bounded set of registered threads that live as long as the process (see
+/// [`batched_reads::reads_inline`]). On any other thread, a read of at most
+/// [`batched_reads::POINT_READ_KEYS`] keys is read with `point_reads`, which reads the keys one
+/// by one at a single point in time, without handing the read to another thread. A larger read
+/// is handed to the batched-read threads, and read with `point_reads` if none of them can be
+/// started.
+#[cfg(feature = "rocksdb-io-uring")]
+fn run_batched_read<R: Send>(
+    keys: usize,
+    lane: ReadLane,
+    batched: impl FnOnce() -> R + Send + Copy,
+    point_reads: impl FnOnce() -> R,
+) -> R {
+    match batched_read_route(keys) {
+        BatchedReadRoute::Inline => batched(),
+        BatchedReadRoute::PointReads => point_reads(),
+        BatchedReadRoute::Pool => batched_reads::POOL
+            .run(keys, lane, batched)
+            .unwrap_or_else(point_reads),
+    }
+}
+
+/// Where a batched read of `keys` keys runs; see [`run_batched_read`].
+#[cfg(feature = "rocksdb-io-uring")]
+enum BatchedReadRoute {
+    /// As one batch on the calling thread, which may keep an `io_uring` ring.
+    Inline,
+    /// With point reads on the calling thread.
+    PointReads,
+    /// As one batch on a batched-read thread, or with point reads if none can be started.
+    Pool,
+}
+
+#[cfg(feature = "rocksdb-io-uring")]
+fn batched_read_route(keys: usize) -> BatchedReadRoute {
+    #[cfg(test)]
+    if batched_reads::point_reads_forced() {
+        return BatchedReadRoute::PointReads;
+    }
+    if batched_reads::reads_inline() {
+        BatchedReadRoute::Inline
+    } else if keys <= batched_reads::POINT_READ_KEYS {
+        BatchedReadRoute::PointReads
+    } else {
+        BatchedReadRoute::Pool
+    }
+}
+
+/// Hands `f` the values of a batched read of `keys` keys, one call per key in input order,
+/// routed as [`run_batched_read`] routes a read: `pinned` reads them as one batch on the calling
+/// thread and passes `f` slices pinned in RocksDB, `point_reads` reads them one by one at a single
+/// point in time on the calling thread and passes `f` pinned slices too, and `owned` reads them
+/// as one batch on a batched-read thread, whose values are copied back for `f`, which always runs
+/// on the calling thread.
+#[cfg(feature = "rocksdb-io-uring")]
+fn deliver_batched_read(
+    keys: usize,
+    f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+    pinned: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
+    owned: impl FnOnce() -> Vec<Result<Option<Vec<u8>>, StoreError>> + Send + Copy,
+    point_reads: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
+) {
+    match batched_read_route(keys) {
+        BatchedReadRoute::Inline => pinned(f),
+        BatchedReadRoute::PointReads => point_reads(f),
+        BatchedReadRoute::Pool => {
+            match batched_reads::POOL.run(keys, ReadLane::Foreground, owned) {
+                Some(values) => {
+                    for (idx, value) in values.into_iter().enumerate() {
+                        match value {
+                            Ok(value) => f(idx, Ok(value.as_deref())),
+                            Err(e) => f(idx, Err(e)),
+                        }
+                    }
+                }
+                None => point_reads(f),
+            }
+        }
+    }
+}
+
+/// Without `io_uring`, the batch is read on the calling thread with pinned slices.
+#[cfg(not(feature = "rocksdb-io-uring"))]
+fn deliver_batched_read(
+    _keys: usize,
+    f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+    pinned: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
+    _owned: impl FnOnce() -> Vec<Result<Option<Vec<u8>>, StoreError>>,
+    _point_reads: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
+) {
+    pinned(f)
+}
+
+/// Without `io_uring`, batched reads hold no per-thread resources, so they run on the calling
+/// thread.
+#[cfg(not(feature = "rocksdb-io-uring"))]
+fn run_batched_read<R>(
+    _keys: usize,
+    _lane: ReadLane,
+    batched: impl FnOnce() -> R,
+    _point_reads: impl FnOnce() -> R,
+) -> R {
+    batched()
+}
+
+/// Lets the calling thread run RocksDB batched reads itself instead of handing them to the
+/// batched-read threads. Only a thread that lives as long as the process may ask, since each
+/// one may keep an `io_uring` ring. At most `REGISTERED_THREADS` threads get the permission;
+/// returns whether this one has it.
+pub(crate) fn read_batches_on_this_thread() -> bool {
+    #[cfg(feature = "rocksdb-io-uring")]
+    {
+        batched_reads::register_this_thread()
+    }
+    #[cfg(not(feature = "rocksdb-io-uring"))]
+    {
+        true
+    }
+}
+
+/// The threads that run RocksDB batched reads for threads that may not keep an `io_uring`
+/// ring, and the bounded sets of threads that may run them themselves.
+#[cfg(any(test, feature = "rocksdb-io-uring"))]
+#[cfg_attr(not(feature = "rocksdb-io-uring"), allow(dead_code))]
+pub(crate) mod batched_reads {
+    use super::ReadLane;
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::sync_channel;
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
+
+    /// Threads of the batched-read pool.
+    pub(crate) const READ_THREADS: usize = 32;
+
+    /// Threads that live as long as the process and register to run batched reads themselves:
+    /// the store's 64 shard-read threads and its up to 16 trie-warming threads.
+    pub(crate) const REGISTERED_THREADS: usize = 80;
+
+    /// Most keys a batched read on any other thread reads with point reads, on that thread.
+    /// Point reads read uncached keys one after another, while a batched read reads the blocks
+    /// it needs from one file at once: from a rayon worker with the page cache dropped, 2 keys
+    /// took about as long either way, but 4 to 16 keys took 1.7 to 3.3 times as long as handing
+    /// a batched read to the batched-read threads, which costs about 10 µs more for keys
+    /// already cached. Merkleization reads a single key per trie level for most accounts.
+    pub(crate) const POINT_READ_KEYS: usize = 2;
+
+    /// Most `io_uring` rings the process can hold for batched reads: one per thread that may
+    /// run them, plus the ring RocksDB's default file system leaks once per process when it
+    /// checks at start-up whether `io_uring` works.
+    #[cfg(test)]
+    pub(crate) const MAX_RINGS: usize = READ_THREADS + REGISTERED_THREADS + 1;
+
+    /// Most reads waiting for or running on the pool. Speculative reads get half.
+    const MAX_READS: usize = 4 * READ_THREADS;
+
+    /// Most keys among the reads waiting for or running on the pool. Speculative reads get
+    /// half. A larger read still runs once nothing else is outstanding.
+    const MAX_KEYS: usize = 1 << 16;
+
+    /// How long after failing to start any pool thread the next read tries again.
+    const START_RETRY: Duration = Duration::from_secs(1);
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    struct Queued {
+        job: Job,
+        keys: usize,
+        lane: ReadLane,
+    }
+
+    /// A running read's share of its pool's limits, given back when dropped, also when the read
+    /// panics.
+    struct Held {
+        pool: &'static ReadPool,
+        keys: usize,
+        lane: ReadLane,
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.pool.release(self.keys, self.lane);
+        }
+    }
+
+    struct State {
+        foreground: VecDeque<Queued>,
+        speculative: VecDeque<Queued>,
+        /// Reads waiting or running.
+        reads: usize,
+        /// Keys among the reads waiting or running.
+        keys: usize,
+        speculative_running: usize,
+    }
+
+    /// A fixed set of threads running batched reads from a bounded queue. Submitting a read
+    /// waits for room rather than running it on the caller, which could leave a ring behind.
+    pub(crate) struct ReadPool {
+        name: &'static str,
+        threads: usize,
+        max_reads: usize,
+        max_keys: usize,
+        state: Mutex<State>,
+        /// Signalled when a read is queued or a speculative read finishes.
+        work: Condvar,
+        /// Signalled when a read finishes.
+        room: Condvar,
+        started: AtomicUsize,
+        last_start: Mutex<Option<Instant>>,
+    }
+
+    pub(crate) static POOL: ReadPool =
+        ReadPool::new("rocksdb-read", READ_THREADS, MAX_READS, MAX_KEYS);
+
+    thread_local! {
+        /// Whether this thread runs batched reads itself: set on pool threads and on threads
+        /// that registered.
+        static READS_INLINE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    static REGISTERED: AtomicUsize = AtomicUsize::new(0);
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn claim(slots: &AtomicUsize, max: usize) -> bool {
+        slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+                (taken < max).then_some(taken + 1)
+            })
+            .is_ok()
+    }
+
+    /// Whether the calling thread runs batched reads itself: a pool thread or a registered
+    /// thread.
+    pub(crate) fn reads_inline() -> bool {
+        READS_INLINE.get() == Some(true)
+    }
+
+    pub(crate) fn register_this_thread() -> bool {
+        if READS_INLINE.get() == Some(true) {
+            return true;
+        }
+        let registered = claim(&REGISTERED, REGISTERED_THREADS);
+        if registered {
+            READS_INLINE.set(Some(true));
+        }
+        registered
+    }
+
+    impl ReadPool {
+        pub(crate) const fn new(
+            name: &'static str,
+            threads: usize,
+            max_reads: usize,
+            max_keys: usize,
+        ) -> Self {
+            Self {
+                name,
+                threads,
+                max_reads,
+                max_keys,
+                state: Mutex::new(State {
+                    foreground: VecDeque::new(),
+                    speculative: VecDeque::new(),
+                    reads: 0,
+                    keys: 0,
+                    speculative_running: 0,
+                }),
+                work: Condvar::new(),
+                room: Condvar::new(),
+                started: AtomicUsize::new(0),
+                last_start: Mutex::new(None),
+            }
+        }
+
+        /// Runs `read` of `keys` keys on one of the pool's threads and waits for its result.
+        /// A panic in `read` resumes on the caller. Returns `None`, without running `read`,
+        /// when no pool thread could be started.
+        pub(crate) fn run<R: Send>(
+            &'static self,
+            keys: usize,
+            lane: ReadLane,
+            read: impl FnOnce() -> R + Send + Copy,
+        ) -> Option<R> {
+            if !self.start() {
+                return None;
+            }
+            let (done, result) = sync_channel(1);
+            let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+                let held = Held {
+                    pool: self,
+                    keys,
+                    lane,
+                };
+                let outcome = catch_unwind(AssertUnwindSafe(read));
+                // Give back the read's share of the pool's limits before the caller sees the
+                // outcome, so that once `run` returns, the read no longer counts against them.
+                drop(held);
+                let _ = done.send(outcome);
+            });
+            // SAFETY: `job` may borrow from the caller's frame. This function returns only
+            // after `result.recv()` does, which happens once `job` has run `read` to completion
+            // and sent its outcome, or once `job` was dropped without running. In the second
+            // case nothing borrowed is touched either, because `read` is `Copy` and so owns
+            // nothing that runs code on drop. Either way `job` never uses a borrow after this
+            // function returns.
+            let job = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + '_>, Job>(job) };
+            self.submit(Queued { job, keys, lane });
+            match result.recv() {
+                Ok(Ok(value)) => Some(value),
+                Ok(Err(panic)) => resume_unwind(panic),
+                Err(_) => None,
+            }
+        }
+
+        /// Starts the pool's threads on first use. Returns whether at least one is running;
+        /// after a start that got none, the next attempt waits `START_RETRY`.
+        fn start(&'static self) -> bool {
+            if self.started.load(Ordering::Acquire) > 0 {
+                return true;
+            }
+            let mut last_start = lock(&self.last_start);
+            if self.started.load(Ordering::Acquire) > 0 {
+                return true;
+            }
+            if last_start.is_some_and(|at| at.elapsed() < START_RETRY) {
+                return false;
+            }
+            *last_start = Some(Instant::now());
+            for i in 0..self.threads {
+                let spawned = std::thread::Builder::new()
+                    .name(format!("{}-{i}", self.name))
+                    .spawn(move || self.serve());
+                if spawned.is_err() {
+                    break;
+                }
+                self.started.fetch_add(1, Ordering::Release);
+            }
+            self.started.load(Ordering::Acquire) > 0
+        }
+
+        /// Queues `queued`, first waiting until it fits within the pool's limits.
+        fn submit(&self, queued: Queued) {
+            let mut state = lock(&self.state);
+            while !self.admits(&state, queued.keys, queued.lane) {
+                state = self
+                    .room
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            state.reads += 1;
+            state.keys = state.keys.saturating_add(queued.keys);
+            match queued.lane {
+                ReadLane::Foreground => state.foreground.push_back(queued),
+                ReadLane::Speculative => state.speculative.push_back(queued),
+            }
+            drop(state);
+            self.work.notify_one();
+        }
+
+        /// Whether a read of `keys` keys in `lane` fits now: speculative reads may use half of
+        /// the read and key limits, and a read over the key limit fits once nothing else is
+        /// outstanding.
+        fn admits(&self, state: &State, keys: usize, lane: ReadLane) -> bool {
+            let share = match lane {
+                ReadLane::Foreground => 1,
+                ReadLane::Speculative => 2,
+            };
+            state.reads < (self.max_reads / share).max(1)
+                && (state.keys == 0 || state.keys.saturating_add(keys) <= self.max_keys / share)
+        }
+
+        /// A pool thread: runs foreground reads first, and speculative ones on at most half of
+        /// the pool's threads at a time.
+        fn serve(&'static self) {
+            READS_INLINE.set(Some(true));
+            let speculative_limit = (self.threads / 2).max(1);
+            let mut state = lock(&self.state);
+            loop {
+                let queued = if let Some(queued) = state.foreground.pop_front() {
+                    queued
+                } else if state.speculative_running < speculative_limit
+                    && let Some(queued) = state.speculative.pop_front()
+                {
+                    state.speculative_running += 1;
+                    queued
+                } else {
+                    state = self
+                        .work
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                };
+                drop(state);
+                // `job` catches a panic in its read and gives back its share of the limits;
+                // this keeps the thread serving even if a panic escaped it.
+                let _ = catch_unwind(AssertUnwindSafe(queued.job));
+                state = lock(&self.state);
+            }
+        }
+
+        /// Gives back the share of the pool's limits a read of `keys` keys in `lane` held.
+        fn release(&self, keys: usize, lane: ReadLane) {
+            let mut state = lock(&self.state);
+            state.reads -= 1;
+            state.keys = state.keys.saturating_sub(keys);
+            if lane == ReadLane::Speculative {
+                state.speculative_running -= 1;
+                self.work.notify_one();
+            }
+            drop(state);
+            self.room.notify_all();
+        }
+
+        #[cfg(test)]
+        pub(crate) fn outstanding_reads(&self) -> usize {
+            lock(&self.state).reads
+        }
+
+        /// The pool's threads, starting them if none runs yet.
+        #[cfg(test)]
+        pub(crate) fn started_threads(&'static self) -> usize {
+            self.start();
+            self.started.load(Ordering::Acquire)
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static POINT_READS_FORCED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether this test thread reads batches with point reads, as if no pool thread could be
+    /// started.
+    #[cfg(test)]
+    pub(crate) fn point_reads_forced() -> bool {
+        POINT_READS_FORCED.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_point_reads(forced: bool) {
+        POINT_READS_FORCED.set(forced);
+    }
 }
 
 /// RocksDB backend
@@ -705,15 +1176,25 @@ impl StorageReadView for RocksDBReadTx {
         let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
         #[cfg_attr(not(feature = "rocksdb-io-uring"), expect(unused_mut))]
         let mut read_opts = ReadOptions::default();
-        // `warm_multi_get` is only called by bounded warmer I/O worker threads, keeping
-        // per-thread `io_uring` ring allocation bounded under `rocksdb-io-uring`.
+        // The warm path is the only batched read that asks for async I/O.
         #[cfg(feature = "rocksdb-io-uring")]
         read_opts.set_async_io(true);
-        self.db
-            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
-            .into_iter()
-            .filter(|res| matches!(res, Ok(Some(_))))
-            .count()
+        run_batched_read(
+            keys.len(),
+            ReadLane::Speculative,
+            || {
+                self.db
+                    .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+                    .into_iter()
+                    .filter(|res| matches!(res, Ok(Some(_))))
+                    .count()
+            },
+            || {
+                keys.iter()
+                    .filter(|key| matches!(self.db.get_pinned_cf(&cf, key), Ok(Some(_))))
+                    .count()
+            },
+        )
     }
 
     fn multi_get(
@@ -731,19 +1212,30 @@ impl StorageReadView for RocksDBReadTx {
                 .collect();
         };
         let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
-        // Do not enable `set_async_io(true)` here: general `multi_get` is called from
-        // elastic Tokio `spawn_blocking` threads (RPC/P2P/sync), and RocksDB allocates an
-        // unbounded per-thread `io_uring` ring (~200 KiB RLIMIT_MEMLOCK) on each caller.
-        // `warm_multi_get` keeps async I/O restricted to bounded warmer I/O threads.
+        // General reads keep synchronous I/O; only `warm_multi_get` asks for async I/O.
         let read_opts = ReadOptions::default();
-        self.db
-            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
-            .into_iter()
-            .map(|res| {
-                res.map(|opt| opt.map(|slice| slice.to_vec()))
-                    .map_err(|e| StoreError::Custom(format!("multi_get {}: {}", table, e)))
-            })
-            .collect()
+        let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {}: {}", table, e));
+        run_batched_read(
+            keys.len(),
+            ReadLane::Foreground,
+            || {
+                self.db
+                    .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+                    .into_iter()
+                    .map(|res| {
+                        res.map(|opt| opt.map(|slice| slice.to_vec()))
+                            .map_err(error)
+                    })
+                    .collect()
+            },
+            // One batched read sees every key at the same point in time; so do these.
+            || {
+                let snapshot = self.db.snapshot();
+                keys.iter()
+                    .map(|key| snapshot.get_cf(&cf, key).map_err(error))
+                    .collect()
+            },
+        )
     }
 
     fn multi_get_pinned_with(
@@ -764,21 +1256,46 @@ impl StorageReadView for RocksDBReadTx {
         };
         let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
         let read_opts = ReadOptions::default();
-        for (idx, res) in self
-            .db
-            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
-            .into_iter()
-            .enumerate()
-        {
-            match res {
-                Ok(Some(slice)) => f(idx, Ok(Some(slice.as_ref()))),
-                Ok(None) => f(idx, Ok(None)),
-                Err(e) => f(
-                    idx,
-                    Err(StoreError::Custom(format!("multi_get {}: {}", table, e))),
-                ),
-            }
-        }
+        let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {}: {}", table, e));
+        deliver_batched_read(
+            keys.len(),
+            f,
+            |f| {
+                for (idx, res) in self
+                    .db
+                    .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+                    .into_iter()
+                    .enumerate()
+                {
+                    match res {
+                        Ok(value) => f(idx, Ok(value.as_deref())),
+                        Err(e) => f(idx, Err(error(e))),
+                    }
+                }
+            },
+            || {
+                self.db
+                    .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+                    .into_iter()
+                    .map(|res| {
+                        res.map(|opt| opt.map(|slice| slice.to_vec()))
+                            .map_err(error)
+                    })
+                    .collect()
+            },
+            // One batched read sees every key at the same point in time; so do these.
+            |f| {
+                let snapshot = self.db.snapshot();
+                let mut snapshot_opts = ReadOptions::default();
+                snapshot_opts.set_snapshot(&snapshot);
+                for (idx, key) in keys.iter().enumerate() {
+                    match self.db.get_pinned_cf_opt(&cf, key, &snapshot_opts) {
+                        Ok(value) => f(idx, Ok(value.as_deref())),
+                        Err(e) => f(idx, Err(error(e))),
+                    }
+                }
+            },
+        );
     }
 
     fn prefix_iterator(
@@ -1036,14 +1553,26 @@ impl StorageReadView for RocksDBSnapshotReadTx {
         let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
         let mut read_opts = ReadOptions::default();
         read_opts.set_snapshot(&self.snapshot);
-        self.db_ref()
-            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
-            .into_iter()
-            .map(|res| {
-                res.map(|opt| opt.map(|slice| slice.to_vec()))
-                    .map_err(|e| StoreError::Custom(format!("multi_get {table}: {e}")))
-            })
-            .collect()
+        let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
+        run_batched_read(
+            keys.len(),
+            ReadLane::Foreground,
+            || {
+                self.db_ref()
+                    .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+                    .into_iter()
+                    .map(|res| {
+                        res.map(|opt| opt.map(|slice| slice.to_vec()))
+                            .map_err(error)
+                    })
+                    .collect()
+            },
+            || {
+                keys.iter()
+                    .map(|key| self.snapshot.get_cf(&cf, key).map_err(error))
+                    .collect()
+            },
+        )
     }
 
     fn multi_get_pinned_with(
@@ -1068,21 +1597,42 @@ impl StorageReadView for RocksDBSnapshotReadTx {
         let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
         let mut read_opts = ReadOptions::default();
         read_opts.set_snapshot(&self.snapshot);
-        for (idx, res) in self
-            .db_ref()
-            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
-            .into_iter()
-            .enumerate()
-        {
-            match res {
-                Ok(Some(slice)) => f(idx, Ok(Some(slice.as_ref()))),
-                Ok(None) => f(idx, Ok(None)),
-                Err(e) => f(
-                    idx,
-                    Err(StoreError::Custom(format!("multi_get {table}: {e}"))),
-                ),
-            }
-        }
+        let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
+        deliver_batched_read(
+            keys.len(),
+            f,
+            |f| {
+                for (idx, res) in self
+                    .db_ref()
+                    .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+                    .into_iter()
+                    .enumerate()
+                {
+                    match res {
+                        Ok(value) => f(idx, Ok(value.as_deref())),
+                        Err(e) => f(idx, Err(error(e))),
+                    }
+                }
+            },
+            || {
+                self.db_ref()
+                    .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+                    .into_iter()
+                    .map(|res| {
+                        res.map(|opt| opt.map(|slice| slice.to_vec()))
+                            .map_err(error)
+                    })
+                    .collect()
+            },
+            |f| {
+                for (idx, key) in keys.iter().enumerate() {
+                    match self.db_ref().get_pinned_cf_opt(&cf, key, &read_opts) {
+                        Ok(value) => f(idx, Ok(value.as_deref())),
+                        Err(e) => f(idx, Err(error(e))),
+                    }
+                }
+            },
+        );
     }
 
     fn prefix_iterator(
@@ -1161,7 +1711,7 @@ impl Drop for RocksDBLocked {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::encode_tx_location_operand;
     use ethrex_common::H256;
@@ -1465,6 +2015,726 @@ mod tests {
                 .lines()
                 .any(|line| line.trim() == "advise_random_on_open=true"),
             "{options}"
+        );
+    }
+
+    /// Key `index` of reader `reader`'s range. Ranges of different readers are disjoint,
+    /// and every range sorts after the previous reader's.
+    pub(crate) fn reader_key(reader: usize, index: usize) -> [u8; 16] {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&(reader as u64).to_be_bytes());
+        key[8..].copy_from_slice(&(index as u64).to_be_bytes());
+        key
+    }
+
+    /// A 512-byte value that does not compress, so a data block holds only a few values and
+    /// each reader's range spans data blocks of its own.
+    pub(crate) fn reader_value(reader: usize, index: usize) -> Vec<u8> {
+        let mut state = ((reader as u64) << 32) | index as u64 | 1;
+        (0..512)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// Opens a backend whose `table` holds `readers` disjoint ranges of `keys_per_reader`
+    /// keys, flushed to SST files so reads go to disk.
+    fn backend_with_reader_ranges(
+        dir: &Path,
+        table: &'static str,
+        readers: usize,
+        keys_per_reader: usize,
+    ) -> RocksDBBackend {
+        let backend =
+            RocksDBBackend::open(dir, crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES).unwrap();
+        let mut tx = backend.begin_write().unwrap();
+        for reader in 0..readers {
+            for index in 0..keys_per_reader {
+                tx.put(
+                    table,
+                    &reader_key(reader, index),
+                    &reader_value(reader, index),
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        backend.flush().unwrap();
+        backend
+    }
+
+    fn values(results: Vec<Result<Option<Vec<u8>>, StoreError>>) -> Vec<Option<Vec<u8>>> {
+        results.into_iter().map(Result::unwrap).collect()
+    }
+
+    /// Every batched read SHALL return each key's value in input order, and `None` for a key
+    /// that is absent, whether it reads the latest state or a snapshot.
+    #[test]
+    fn batched_reads_return_each_value_in_input_order() {
+        use crate::api::tables::STORAGE_FLATKEYVALUE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, 4, 32);
+        let mut keys: Vec<[u8; 16]> = (0..4)
+            .flat_map(|reader| (0..32).map(move |index| reader_key(reader, index)))
+            .collect();
+        keys.push(reader_key(9, 0));
+        keys.reverse();
+        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+
+        let latest = backend.begin_read().unwrap();
+        let expected: Vec<Option<Vec<u8>>> = keys
+            .iter()
+            .map(|key| latest.get(STORAGE_FLATKEYVALUE, key).unwrap())
+            .collect();
+        assert_eq!(expected.iter().filter(|value| value.is_some()).count(), 128);
+
+        assert_eq!(
+            values(latest.multi_get(STORAGE_FLATKEYVALUE, &keys)),
+            expected
+        );
+        let snapshot = backend.begin_snapshot_read().unwrap();
+        assert_eq!(
+            values(snapshot.multi_get(STORAGE_FLATKEYVALUE, &keys)),
+            expected
+        );
+        assert_eq!(latest.warm_multi_get(STORAGE_FLATKEYVALUE, &keys), 128);
+    }
+
+    /// A batched read that falls back to point reads SHALL return what the batched read
+    /// returns, and its latest-state variant SHALL read every key at one point in time.
+    #[cfg(feature = "rocksdb-io-uring")]
+    #[test]
+    fn point_read_fallback_returns_what_the_batched_read_returns() {
+        use crate::api::tables::STORAGE_FLATKEYVALUE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, 4, 32);
+        let mut keys: Vec<[u8; 16]> = (0..4)
+            .flat_map(|reader| (0..32).map(move |index| reader_key(reader, index)))
+            .collect();
+        keys.push(reader_key(9, 0));
+        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+        let latest = backend.begin_read().unwrap();
+        let snapshot = backend.begin_snapshot_read().unwrap();
+        let batched = values(latest.multi_get(STORAGE_FLATKEYVALUE, &keys));
+
+        batched_reads::force_point_reads(true);
+        let from_latest = values(latest.multi_get(STORAGE_FLATKEYVALUE, &keys));
+        let from_snapshot = values(snapshot.multi_get(STORAGE_FLATKEYVALUE, &keys));
+        let warmed = latest.warm_multi_get(STORAGE_FLATKEYVALUE, &keys);
+        batched_reads::force_point_reads(false);
+
+        assert_eq!(from_latest, batched);
+        assert_eq!(from_snapshot, batched);
+        assert_eq!(warmed, 128);
+    }
+
+    mod read_pool {
+        use super::super::ReadLane;
+        use super::super::batched_reads::{ReadPool, reads_inline};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        fn pool(threads: usize, max_reads: usize, max_keys: usize) -> &'static ReadPool {
+            Box::leak(Box::new(ReadPool::new(
+                "test-read",
+                threads,
+                max_reads,
+                max_keys,
+            )))
+        }
+
+        /// Polls `condition` for up to five seconds.
+        fn eventually(condition: impl Fn() -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if condition() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            condition()
+        }
+
+        /// Foreground reads SHALL run before queued speculative reads, which may occupy at
+        /// most half of the pool's threads.
+        #[test]
+        fn foreground_reads_overtake_queued_speculative_reads() {
+            let pool = pool(2, 16, 1 << 16);
+            let (started, speculative_started) = channel();
+            let (release, released) = channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            let second_ran = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let (started, released) = (&started, &released);
+                let first = scope.spawn(move || {
+                    pool.run(1, ReadLane::Speculative, || {
+                        started.send(()).unwrap();
+                        released.lock().unwrap().recv().unwrap();
+                    })
+                });
+                speculative_started.recv().unwrap();
+                let second_ran = &second_ran;
+                let second = scope.spawn(move || {
+                    pool.run(1, ReadLane::Speculative, || {
+                        second_ran.store(true, Ordering::SeqCst)
+                    })
+                });
+                assert!(eventually(|| pool.outstanding_reads() == 2));
+
+                assert_eq!(pool.run(1, ReadLane::Foreground, || 7), Some(7));
+                assert!(
+                    !second_ran.load(Ordering::SeqCst),
+                    "a speculative read took the thread kept for foreground reads"
+                );
+
+                release.send(()).unwrap();
+                first.join().unwrap().unwrap();
+                second.join().unwrap().unwrap();
+            });
+            assert!(second_ran.load(Ordering::SeqCst));
+        }
+
+        /// The pool SHALL hold at most its read limit of reads, speculative reads at most half
+        /// of it; a read over the limit waits until one finishes.
+        #[test]
+        fn reads_over_the_limit_wait_for_room() {
+            let pool = pool(1, 4, 1 << 16);
+            let (started, running) = channel();
+            let (release, released) = channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            std::thread::scope(|scope| {
+                let (started, released) = (&started, &released);
+                let blocking = scope.spawn(move || {
+                    pool.run(1, ReadLane::Foreground, || {
+                        started.send(()).unwrap();
+                        released.lock().unwrap().recv().unwrap();
+                    })
+                });
+                running.recv().unwrap();
+                let first_speculative =
+                    scope.spawn(move || pool.run(1, ReadLane::Speculative, || ()));
+                assert!(eventually(|| pool.outstanding_reads() == 2));
+                let second_speculative =
+                    scope.spawn(move || pool.run(1, ReadLane::Speculative, || ()));
+                let foreground = scope.spawn(move || pool.run(1, ReadLane::Foreground, || ()));
+                assert!(eventually(|| pool.outstanding_reads() == 3));
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(
+                    pool.outstanding_reads(),
+                    3,
+                    "a speculative read was admitted past half of the read limit"
+                );
+
+                release.send(()).unwrap();
+                for read in [blocking, first_speculative, second_speculative, foreground] {
+                    read.join().unwrap().unwrap();
+                }
+            });
+            assert_eq!(pool.outstanding_reads(), 0);
+        }
+
+        /// A read SHALL give back its share of the pool's limits before its caller has the
+        /// result: once `run` returns the read no longer counts, so the next read is admitted at
+        /// once even at the limit.
+        #[test]
+        fn a_read_no_longer_counts_once_its_caller_has_the_result() {
+            let pool = pool(1, 1, 1 << 16);
+            for _ in 0..2_000 {
+                assert_eq!(pool.run(1, ReadLane::Foreground, || 7), Some(7));
+                assert_eq!(pool.outstanding_reads(), 0);
+            }
+            // A read that panics gives its share back too.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pool.run(1, ReadLane::Speculative, || -> u8 { panic!("read failed") })
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(pool.outstanding_reads(), 0);
+        }
+
+        /// The keys of the reads in the pool SHALL stay within its key limit, except for a
+        /// single read larger than the limit, which runs once nothing else is outstanding.
+        #[test]
+        fn reads_over_the_key_limit_wait_for_room() {
+            let pool = pool(2, 16, 10);
+            let (started, running) = channel();
+            let (release, released) = channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            std::thread::scope(|scope| {
+                let (started, released) = (&started, &released);
+                let blocking = scope.spawn(move || {
+                    pool.run(8, ReadLane::Foreground, || {
+                        started.send(()).unwrap();
+                        released.lock().unwrap().recv().unwrap();
+                    })
+                });
+                running.recv().unwrap();
+                let waiting = scope.spawn(move || pool.run(5, ReadLane::Foreground, || ()));
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(
+                    pool.outstanding_reads(),
+                    1,
+                    "a read was admitted past the key limit"
+                );
+                release.send(()).unwrap();
+                blocking.join().unwrap().unwrap();
+                waiting.join().unwrap().unwrap();
+            });
+            assert_eq!(pool.run(50, ReadLane::Foreground, || 1), Some(1));
+        }
+
+        /// A panic in a read SHALL resume on its caller, and the pool SHALL keep serving.
+        #[test]
+        fn a_panicking_read_resumes_on_the_caller() {
+            let pool = pool(1, 4, 1 << 16);
+            let panicked = std::panic::catch_unwind(|| {
+                pool.run(1, ReadLane::Foreground, || -> u8 { panic!("read failed") })
+            });
+            assert!(panicked.is_err());
+            assert_eq!(pool.run(1, ReadLane::Foreground, || 3), Some(3));
+        }
+
+        /// A batched read issued on a pool thread SHALL run on that thread, so a read nested
+        /// in another never waits for the pool it occupies.
+        #[test]
+        fn pool_threads_run_batched_reads_themselves() {
+            let pool = pool(1, 4, 1 << 16);
+            assert_eq!(pool.run(1, ReadLane::Foreground, reads_inline), Some(true));
+        }
+    }
+
+    /// The `io_uring` instances open in this process.
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    pub(crate) fn io_uring_rings() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|fd| {
+                std::fs::read_link(fd.path())
+                    .is_ok_and(|target| target.to_string_lossy().contains("io_uring"))
+            })
+            .count()
+    }
+
+    /// A pinned batched read SHALL hand its callback every key once, with the value a copying
+    /// batched read returns for it, whether the batch is read on a thread that may keep a ring,
+    /// handed to the batched-read threads, or read with point reads, through a live and a
+    /// snapshot view.
+    #[test]
+    fn pinned_batched_reads_deliver_every_key_once_on_every_route() {
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, 1, 6);
+        // Keys found and keys missing, unsorted.
+        let keys: Vec<[u8; 16]> = [(0, 4), (1, 0), (0, 1), (0, 5), (1, 3), (0, 0)]
+            .map(|(reader, index)| reader_key(reader, index))
+            .to_vec();
+        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+        let pinned = |view: &dyn StorageReadView, keys: &[&[u8]]| -> Vec<Option<Vec<u8>>> {
+            let mut got: Vec<Option<Option<Vec<u8>>>> = vec![None; keys.len()];
+            view.multi_get_pinned_with(STORAGE_FLATKEYVALUE, keys, &mut |idx, value| {
+                assert!(got[idx].is_none(), "index {idx} delivered twice");
+                got[idx] = Some(value.unwrap().map(<[u8]>::to_vec));
+            });
+            got.into_iter()
+                .map(|value| value.expect("an index was not delivered"))
+                .collect()
+        };
+        let views = [
+            backend.begin_read().unwrap(),
+            backend.begin_snapshot_read().unwrap(),
+        ];
+        for view in &views {
+            let view = view.as_ref();
+            for count in [keys.len(), 2] {
+                let keys = &keys[..count];
+                let expected: Vec<Option<Vec<u8>>> = view
+                    .multi_get(STORAGE_FLATKEYVALUE, keys)
+                    .into_iter()
+                    .map(Result::unwrap)
+                    .collect();
+                assert!(expected.iter().any(Option::is_some));
+                // A thread that may not keep a ring hands larger batches to the batched-read
+                // threads and reads small ones, or all when told to, with point reads.
+                for point_reads in [false, true] {
+                    let got = std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                batched_reads::force_point_reads(point_reads);
+                                pinned(view, keys)
+                            })
+                            .join()
+                            .unwrap()
+                    });
+                    assert_eq!(got, expected, "{count} keys, point reads {point_reads}");
+                }
+                // A batched-read thread reads the batch itself.
+                assert_eq!(
+                    batched_reads::POOL.run(count, ReadLane::Foreground, || pinned(view, keys)),
+                    Some(expected.clone())
+                );
+            }
+        }
+    }
+
+    /// Serializes the tests that count `io_uring` rings, which are process-wide, with the tests
+    /// whose reads may give the threads that hold rings their first one.
+    pub(crate) static RING_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Holds each thread that arrives until `expected` have, or until it is cancelled or a
+    /// minute has passed, which cancels it too, so a thread that never arrives cannot hold the
+    /// others forever.
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    struct Rendezvous {
+        expected: usize,
+        /// Threads arrived so far, and whether the rendezvous was cancelled.
+        state: std::sync::Mutex<(usize, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    impl Rendezvous {
+        fn new(expected: usize) -> Self {
+            Self {
+                expected,
+                state: std::sync::Mutex::new((0, false)),
+                changed: std::sync::Condvar::new(),
+            }
+        }
+
+        fn wait(&self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut state = self.state.lock().unwrap();
+            state.0 += 1;
+            self.changed.notify_all();
+            while state.0 < self.expected && !state.1 {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    state.1 = true;
+                    self.changed.notify_all();
+                    break;
+                }
+                state = self.changed.wait_timeout(state, left).unwrap().0;
+            }
+        }
+
+        fn cancel(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.changed.notify_all();
+        }
+
+        fn cancelled(&self) -> bool {
+            self.state.lock().unwrap().1
+        }
+    }
+
+    /// Batched reads from any number of short-lived threads and short-lived rayon workers,
+    /// through every entry point, under saturation, read with point reads when small, and
+    /// through the point-read fallback, including from a table that keeps its values in blob
+    /// files, SHALL open no `io_uring` ring beyond the one each batched-read thread holds.
+    /// Fails when the kernel refuses `io_uring`, because then it could not tell a leak from no
+    /// leak.
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    #[test]
+    fn batched_reads_open_no_io_uring_rings_beyond_their_threads() {
+        use crate::api::tables::{ACCOUNT_CODES, STORAGE_FLATKEYVALUE};
+        use batched_reads::{MAX_RINGS, POINT_READ_KEYS, POOL, READ_THREADS};
+
+        const KEYS: usize = 64;
+        const READERS_PER_ENTRY_POINT: usize = 2 * MAX_RINGS;
+        const POSITIVE_CONTROL: usize = 16;
+        const CONCURRENT: usize = 64;
+        const SATURATION_ROUNDS: usize = 4;
+        const FALLBACK_READERS: usize = 64;
+        const SMALL_READERS: usize = 64;
+        const CODE_READERS: usize = 64;
+        const RAYON_POOL: usize = 8;
+        const RAYON_WORKERS: usize = 256;
+
+        type Read = fn(&RocksDBBackend, &[&[u8]]) -> usize;
+        fn found(results: Vec<Result<Option<Vec<u8>>, StoreError>>) -> usize {
+            results
+                .into_iter()
+                .filter(|value| matches!(value, Ok(Some(_))))
+                .count()
+        }
+        fn pinned_found(view: Arc<dyn StorageReadView>, keys: &[&[u8]]) -> usize {
+            let mut delivered = vec![false; keys.len()];
+            let mut found = 0;
+            view.multi_get_pinned_with(STORAGE_FLATKEYVALUE, keys, &mut |idx, value| {
+                assert!(!std::mem::replace(&mut delivered[idx], true));
+                found += usize::from(matches!(value, Ok(Some(_))));
+            });
+            assert!(delivered.into_iter().all(|delivered| delivered));
+            found
+        }
+        let entry_points: [(&str, Read); 5] = [
+            ("multi_get", |backend, keys| {
+                found(
+                    backend
+                        .begin_read()
+                        .unwrap()
+                        .multi_get(STORAGE_FLATKEYVALUE, keys),
+                )
+            }),
+            ("warm_multi_get", |backend, keys| {
+                backend
+                    .begin_read()
+                    .unwrap()
+                    .warm_multi_get(STORAGE_FLATKEYVALUE, keys)
+            }),
+            ("snapshot multi_get", |backend, keys| {
+                found(
+                    backend
+                        .begin_snapshot_read()
+                        .unwrap()
+                        .multi_get(STORAGE_FLATKEYVALUE, keys),
+                )
+            }),
+            ("pinned multi_get", |backend, keys| {
+                pinned_found(backend.begin_read().unwrap(), keys)
+            }),
+            ("snapshot pinned multi_get", |backend, keys| {
+                pinned_found(backend.begin_snapshot_read().unwrap(), keys)
+            }),
+        ];
+
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let ranges = READ_THREADS
+            + POSITIVE_CONTROL
+            + entry_points.len() * READERS_PER_ENTRY_POINT
+            + CONCURRENT * SATURATION_ROUNDS
+            + entry_points.len() * FALLBACK_READERS
+            + entry_points.len() * SMALL_READERS
+            + RAYON_WORKERS;
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, ranges, KEYS);
+        // Values of 512 bytes, which this table keeps in blob files.
+        let mut tx = backend.begin_write().unwrap();
+        for reader in 0..2 * CODE_READERS {
+            for index in 0..KEYS {
+                tx.put(
+                    ACCOUNT_CODES,
+                    &reader_key(reader, index),
+                    &reader_value(reader, index),
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        backend.flush().unwrap();
+        let cf = backend.db.cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+        let mut next_range = 0;
+        let mut take_ranges = |count: usize| {
+            let first = next_range;
+            next_range += count;
+            assert!(next_range <= ranges);
+            first..next_range
+        };
+        let range_keys =
+            |range: usize| -> Vec<[u8; 16]> { (0..KEYS).map(|i| reader_key(range, i)).collect() };
+        // A batched read straight through RocksDB, bypassing the backend's routing.
+        let raw_read = |range: usize| {
+            let keys = range_keys(range);
+            let read = backend.db.batched_multi_get_cf(&cf, keys.iter(), true);
+            assert_eq!(
+                read.iter()
+                    .filter(|value| matches!(value, Ok(Some(_))))
+                    .count(),
+                KEYS
+            );
+        };
+        let read_on_new_thread = |read: Read, range: usize| {
+            let keys = range_keys(range);
+            let found = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+                        read(&backend, &keys)
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(found, KEYS);
+        };
+
+        // Give every batched-read thread its ring: one cold read on each at the same time. The
+        // rendezvous counts the threads that started, which may be fewer than asked for.
+        let pool_threads = POOL.started_threads();
+        assert!(pool_threads > 0, "no batched-read thread started");
+        let rendezvous = Rendezvous::new(pool_threads);
+        let before_pool = io_uring_rings();
+        std::thread::scope(|scope| {
+            for range in take_ranges(pool_threads) {
+                let (rendezvous, raw_read) = (&rendezvous, &raw_read);
+                let caller = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let read = POOL.run(KEYS, ReadLane::Foreground, || {
+                        rendezvous.wait();
+                        raw_read(range);
+                    });
+                    if read.is_none() {
+                        rendezvous.cancel();
+                    }
+                });
+                if caller.is_err() {
+                    rendezvous.cancel();
+                }
+            }
+        });
+        assert!(
+            !rendezvous.cancelled(),
+            "the reads did not all reach the batched-read threads at once"
+        );
+        let pool_rings = io_uring_rings() - before_pool;
+        assert!(
+            pool_rings <= pool_threads,
+            "{pool_rings} rings for {pool_threads} threads"
+        );
+
+        // Positive control: batched reads run straight on short-lived threads leave rings.
+        let before = io_uring_rings();
+        for range in take_ranges(POSITIVE_CONTROL) {
+            std::thread::scope(|scope| {
+                scope.spawn(|| raw_read(range));
+            });
+        }
+        let leaked = io_uring_rings() - before;
+        assert!(
+            leaked >= POSITIVE_CONTROL / 2,
+            "{leaked} rings left by {POSITIVE_CONTROL} short-lived readers: io_uring is \
+             unavailable on this kernel, so this test cannot tell a leak from no leak"
+        );
+
+        let rings = io_uring_rings();
+        for (name, read) in entry_points {
+            for range in take_ranges(READERS_PER_ENTRY_POINT) {
+                read_on_new_thread(read, range);
+            }
+            assert_eq!(
+                io_uring_rings(),
+                rings,
+                "{name}: {READERS_PER_ENTRY_POINT} short-lived readers opened rings"
+            );
+        }
+
+        for _ in 0..SATURATION_ROUNDS {
+            let readers = take_ranges(CONCURRENT);
+            std::thread::scope(|scope| {
+                for (reader, range) in readers.enumerate() {
+                    let read = entry_points[reader % entry_points.len()].1;
+                    let read_on_new_thread = &read_on_new_thread;
+                    scope.spawn(move || read_on_new_thread(read, range));
+                }
+            });
+        }
+        assert_eq!(
+            io_uring_rings(),
+            rings,
+            "concurrent short-lived readers opened rings"
+        );
+
+        for (name, read) in entry_points {
+            for range in take_ranges(FALLBACK_READERS) {
+                let keys = range_keys(range);
+                let found = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            batched_reads::force_point_reads(true);
+                            let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+                            read(&backend, &keys)
+                        })
+                        .join()
+                        .unwrap()
+                });
+                assert_eq!(found, KEYS);
+            }
+            assert_eq!(
+                io_uring_rings(),
+                rings,
+                "{name}: the point-read fallback opened rings"
+            );
+        }
+
+        // Reads of a few keys from short-lived threads are read with point reads there.
+        for (name, read) in entry_points {
+            for range in take_ranges(SMALL_READERS) {
+                let keys: Vec<[u8; 16]> =
+                    (0..POINT_READ_KEYS).map(|i| reader_key(range, i)).collect();
+                let found = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+                            read(&backend, &keys)
+                        })
+                        .join()
+                        .unwrap()
+                });
+                assert_eq!(found, POINT_READ_KEYS);
+            }
+            assert_eq!(
+                io_uring_rings(),
+                rings,
+                "{name}: small reads on short-lived threads opened rings"
+            );
+        }
+
+        // Values kept in blob files: point reads, small and forced, and batched reads.
+        for (reader, forced) in (0..2 * CODE_READERS).map(|reader| (reader, reader % 2 == 0)) {
+            let count = if reader % 4 == 1 {
+                POINT_READ_KEYS
+            } else {
+                KEYS
+            };
+            let keys: Vec<[u8; 16]> = (0..count).map(|i| reader_key(reader, i)).collect();
+            let found = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        batched_reads::force_point_reads(forced);
+                        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+                        found(
+                            backend
+                                .begin_read()
+                                .unwrap()
+                                .multi_get(ACCOUNT_CODES, &keys),
+                        )
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(found, count);
+        }
+        assert_eq!(
+            io_uring_rings(),
+            rings,
+            "reads of values kept in blob files opened rings"
+        );
+
+        // Short-lived rayon workers hand their batched reads to the pool like any other
+        // short-lived thread.
+        let rayon_read = |ranges: std::ops::Range<usize>| {
+            for first in ranges.step_by(RAYON_POOL) {
+                let workers = rayon::ThreadPoolBuilder::new()
+                    .num_threads(RAYON_POOL)
+                    .build()
+                    .unwrap();
+                workers.broadcast(|worker| {
+                    let keys = range_keys(first + worker.index());
+                    let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+                    assert_eq!(entry_points[0].1(&backend, &keys), KEYS);
+                });
+            }
+        };
+        rayon_read(take_ranges(RAYON_WORKERS));
+        assert_eq!(
+            io_uring_rings(),
+            rings,
+            "{RAYON_WORKERS} short-lived rayon workers opened rings"
         );
     }
 }
