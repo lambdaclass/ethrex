@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       run_tests: ${{ steps.finish.outputs.run_tests }}
+      storage_changed: ${{ steps.filter.outputs.storage }}
     steps:
       - uses: actions/checkout@v6.1.0
       - uses: $/.github/actions/detect-changes
@@ -36,6 +37,10 @@ jobs:
           filters: |
             run_tests:
               - '!crates/l2/**'
+            storage:
+              - 'crates/storage/**'
+              - 'crates/common/trie/**'
+              - '.github/workflows/pr-main_l1.yaml'
       - name: finish
         id: finish
         run: |
@@ -96,6 +101,30 @@ jobs:
       - name: Run tooling cargo fmt
         run: cargo fmt --all -- --check
         working-directory: tooling
+
+  storage-integrity:
+    # Drift guard for the offline database checker (`ethrex check-db`): its
+    # planted-corruption tests build a database through the storage crate's own
+    # write paths, damage it, and assert each damage is reported, and a coverage
+    # test fails when a table is added without being classified. They run on
+    # their own so a storage or trie change gets this signal fast and by name.
+    name: Storage integrity checker
+    needs: detect-changes
+    if: ${{ github.event_name != 'pull_request' || needs.detect-changes.outputs.storage_changed == 'true' }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Setup Rust Environment
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l1
+
+      - name: Run integrity checker tests
+        run: |
+          cargo test -p ethrex-storage --features rocksdb --lib integrity
+          cargo test -p ethrex-storage --features rocksdb --test integrity
 
   test:
     name: Test - ${{ matrix.runner }}

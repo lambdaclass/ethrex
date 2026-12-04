@@ -771,7 +771,7 @@ const CODE_CACHE_MAX_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 const CODE_METADATA_CACHE_MAX_ENTRIES: usize = (16 * 1024 * 1024) / 64;
 
 /// Key used to persist the `flushed_upto` block number in `MISC_VALUES`.
-const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
+pub(crate) const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
 
 /// Single key under which the bounded list of bad blocks is stored in `BAD_BLOCKS`.
 const BAD_BLOCKS_KEY: &[u8] = b"bad_blocks";
@@ -6381,6 +6381,11 @@ impl Store {
         }
     }
 
+    /// The storage backend, for the offline integrity checker.
+    pub(crate) fn backend_for_integrity(&self) -> &Arc<dyn StorageBackend> {
+        &self.backend
+    }
+
     pub fn last_written(&self) -> Result<Vec<u8>, StoreError> {
         let last_computed_flatkeyvalue = self
             .last_computed_flatkeyvalue
@@ -6863,7 +6868,7 @@ fn collect_state_trie_changes(state_trie: &mut Trie) -> (H256, Vec<TrieNode>) {
 /// The root of the state trie whose root row is `row`, the value kept at the empty path: the
 /// empty-trie root when there is no row or an empty state wrote its `RLP_NULL` there, and
 /// otherwise the hash of the root node the row holds.
-fn root_of_row(row: Option<&[u8]>) -> Result<H256, StoreError> {
+pub(crate) fn root_of_row(row: Option<&[u8]>) -> Result<H256, StoreError> {
     match row {
         None => Ok(EMPTY_TRIE_HASH),
         Some(row) if row == [RLP_NULL] => Ok(EMPTY_TRIE_HASH),
@@ -7730,12 +7735,12 @@ pub fn hash_key_fixed(key: &H256) -> [u8; 32] {
     keccak_hash(key.to_fixed_bytes())
 }
 
-fn chain_data_key(index: ChainDataIndex) -> Vec<u8> {
+pub(crate) fn chain_data_key(index: ChainDataIndex) -> Vec<u8> {
     (index as u8).encode_to_vec()
 }
 
 /// Decodes a block number stored as little-endian bytes.
-fn decode_block_number(bytes: Vec<u8>) -> Result<BlockNumber, StoreError> {
+pub(crate) fn decode_block_number(bytes: Vec<u8>) -> Result<BlockNumber, StoreError> {
     let array: [u8; 8] = bytes
         .try_into()
         .map_err(|_| StoreError::Custom("Invalid BlockNumber bytes".to_string()))?;
@@ -7811,7 +7816,7 @@ impl StoreMetadata {
 ///
 /// Returns `Some(version)` when metadata.json is present and valid,
 /// or `None` when the file does not exist.
-fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError> {
+pub fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError> {
     let metadata_path = path.join(STORE_METADATA_FILENAME);
     if !metadata_path.exists() {
         return Ok(None);
