@@ -80,7 +80,10 @@ pub async fn run_test(
             .expected_exceptions
             .clone()
             .unwrap_or_default();
-        let needs_txbytes_validation = test_case.secret_key.is_none()
+        // A fixture with neither `secretKey` nor `txbytes` names only its `sender`: it runs
+        // unsigned from that sender below, as in `get_tx_from_test_case` and geth.
+        let needs_txbytes_validation = (test_case.secret_key.is_none()
+            && !test_case.tx_bytes.is_empty())
             || expected.iter().any(|e| {
                 matches!(
                     e,
