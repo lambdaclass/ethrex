@@ -21,6 +21,7 @@ use crate::{
         Overlay, OverlayCf, TrieLayerCache, TrieWrapper, account_leaf_key,
         prefixed_storage_leaf_key,
     },
+    reorg_marker::{DEEP_REORG_MARKER_KEY, DeepReorgMarker},
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, BackendTrieDBLocked, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
@@ -2553,6 +2554,27 @@ impl Store {
             .await
     }
 
+    /// [`Self::forkchoice_update_inner_with`] without a deep-reorg marker.
+    #[cfg(test)]
+    async fn forkchoice_update_inner(
+        &self,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
+        self.forkchoice_update_inner_with(
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+            None,
+        )
+        .await
+    }
+
     /// DB mutation step of `forkchoice_update`.
     ///
     /// Callers MUST hold `fcu_lock` (only `forkchoice_update` should invoke this).
@@ -2567,13 +2589,17 @@ impl Store {
     /// transaction; without serialization, two concurrent callers could race on
     /// `prev_finalized` and double-prune. Tests that call this directly must not
     /// run concurrently with another FCU.
-    async fn forkchoice_update_inner(
+    ///
+    /// Also writes `reorg_marker` (see [`crate::reorg_marker`]) in the same batch when
+    /// it is given.
+    async fn forkchoice_update_inner_with(
         &self,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<(), StoreError> {
         let latest = self.load_latest_block_number().await?.unwrap_or(0);
         let db = self.backend.clone();
@@ -2601,6 +2627,12 @@ impl Store {
             let head_key = head_number.to_le_bytes();
             let head_value = head_hash.encode_to_vec();
             txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
+
+            // A deep reorg becomes canonical before the state on disk follows it: record
+            // how to get the state back, until the reconciliation commit moves it.
+            if let Some(marker) = &reorg_marker {
+                txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
+            }
 
             // Update chain data
             let latest_key = chain_data_key(ChainDataIndex::LatestBlockNumber);
@@ -2668,18 +2700,27 @@ impl Store {
                 // with a spurious `MissingEntry`. The finalized-number update above
                 // still lands; pruning catches up on the next advance after the
                 // pass ends, because the range starts at whatever entry is lowest.
+                //
+                // While a deep reorg awaits its reconciliation commit, the entries above its
+                // pivot are what a restart unwinds the disk state with (see
+                // `crate::reorg_marker`): pruning stops at the pivot until the marker is gone.
+                let pinned_from = match &reorg_marker {
+                    Some(marker) => Some(marker.pivot_number),
+                    None => DeepReorgMarker::read(read.as_ref())?.map(|m| m.pivot_number),
+                };
+                let prune_upto = pinned_from.map_or(finalized, |pivot| finalized.min(pivot));
                 if finalized > prev_finalized
                     && !journal_pruning_paused.load(std::sync::atomic::Ordering::Acquire)
                     && let Some(lowest) = read.first_key(STATE_HISTORY)?
                 {
                     let lowest = state_history_key_number(&lowest)?;
-                    if lowest <= finalized {
+                    if lowest <= prune_upto {
                         // `first_key` returned an entry, so `last_key` returns one too.
                         let highest = match read.last_key(STATE_HISTORY)? {
                             Some(key) => state_history_key_number(&key)?,
-                            None => finalized,
+                            None => prune_upto,
                         };
-                        let end = finalized.min(highest).saturating_add(1);
+                        let end = prune_upto.min(highest).saturating_add(1);
                         txn.delete_range(STATE_HISTORY, &lowest.to_be_bytes(), &end.to_be_bytes())?;
                     }
                 }
@@ -4674,12 +4715,38 @@ impl Store {
     /// All operations are performed in a single database transaction.
     pub async fn forkchoice_update_locked(
         &self,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
+        self.forkchoice_update_locked_with_marker(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::forkchoice_update_locked`] for a deep reorg: writes `reorg_marker` in
+    /// the same batch, so a restart before the reconciliation commit can rebuild the
+    /// pivot's state (see [`crate::reorg_marker`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forkchoice_update_locked_with_marker(
+        &self,
         _guard: &tokio::sync::MutexGuard<'_, ()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<(), StoreError> {
         // Updates first the latest_block_header to avoid nonce inconsistencies #3927.
         // Snapshot the previous header so we can roll the cache back if the DB
@@ -4691,12 +4758,13 @@ impl Store {
             .ok_or_else(|| StoreError::MissingLatestBlockNumber)?;
         self.latest_block_header.update(new_head);
         if let Err(err) = self
-            .forkchoice_update_inner(
+            .forkchoice_update_inner_with(
                 new_canonical_blocks,
                 head_number,
                 head_hash,
                 safe,
                 finalized,
+                reorg_marker,
             )
             .await
         {
@@ -6133,6 +6201,35 @@ impl Store {
         Ok(())
     }
 
+    /// Rebuilds the overlay of a deep reorg that became canonical before the node
+    /// stopped but whose reconciliation commit did not happen (see
+    /// [`crate::reorg_marker`]), so the state at its pivot is readable again and the
+    /// canonical blocks above it can be re-executed. Returns the marker, or `None`
+    /// when there was no interrupted deep reorg. Call it on start, before looking for
+    /// the state to re-execute from.
+    pub fn recover_interrupted_deep_reorg(&self) -> Result<Option<DeepReorgMarker>, StoreError> {
+        let read = self.backend.begin_read()?;
+        let Some(marker) = DeepReorgMarker::read(read.as_ref())? else {
+            return Ok(None);
+        };
+        let hashes = crate::reorg_marker::verify(read.as_ref(), &marker)?.map_err(|why| {
+            StoreError::Custom(format!(
+                "interrupted deep reorg to pivot {} cannot be recovered: {why}",
+                marker.pivot_number
+            ))
+        })?;
+        drop(read);
+        self.install_overlay_for_reorg(marker.old_tip_number, marker.pivot_number + 1, |n| {
+            hashes.get(&n).copied()
+        })?;
+        info!(
+            pivot = marker.pivot_number,
+            old_tip = marker.old_tip_number,
+            "Rebuilt the state of an interrupted deep reorg at its pivot"
+        );
+        Ok(Some(marker))
+    }
+
     /// Waits for the persist worker to be idle before a layer-cache swap. That
     /// worker owns the trie-layer install (`apply_trie_phase1`, run from the
     /// `PersistMessage::Block` handler): it reads `trie_cache`, mutates a local
@@ -7471,6 +7568,12 @@ fn commit_to_disk(
                 let start = t.to_be_bytes();
                 let end = d.saturating_add(1).to_be_bytes();
                 result = write_tx.delete_range(STATE_HISTORY, &start, &end);
+                if result.is_err() {
+                    break 'layers;
+                }
+                // The disk state leaves the old chain in this write: a restart no longer
+                // needs to unwind it.
+                result = write_tx.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY);
                 if result.is_err() {
                     break 'layers;
                 }
