@@ -1,0 +1,16 @@
+Planted bug 06 (kzg-version-byte-ignored): Point evaluation ignores the version byte of the versioned hash.
+Caught-by: levm::difffuzz_kzg::difffuzz_kzg_quick
+
+diff --git a/crates/vm/levm/src/precompiles.rs b/crates/vm/levm/src/precompiles.rs
+index 84d895c..66f21fd 100644
+--- a/crates/vm/levm/src/precompiles.rs
++++ b/crates/vm/levm/src/precompiles.rs
+@@ -1285,7 +1285,7 @@ fn point_evaluation(
+     // Perform the evaluation
+ 
+     // This checks if the commitment is equal to the versioned hash
+-    if kzg_commitment_to_versioned_hash(&commitment, crypto) != H256::from(versioned_hash) {
++    if kzg_commitment_to_versioned_hash(&commitment, crypto).0[1..] != versioned_hash[1..] {
+         return Err(PrecompileError::ParsingInputError.into());
+     }
+ 
