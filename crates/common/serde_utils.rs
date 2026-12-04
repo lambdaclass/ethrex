@@ -862,8 +862,14 @@ pub mod duration {
 /// The units accepted are: Hours(h), Minutes(m), Senconds(s), Milliseconds(ms), Microseconds (us|µs) and Nanoseconds(ns)
 /// For example, a duration such as "1h30m" or "1.6m" will be accepted but "-1s" or "30mh" will not
 /// Some imprecision can be expected when using milliseconds/microseconds/nanoseconds with significant decimal components
-/// If the format is incorrect this function will return None
+/// As in Go's `time.ParseDuration`, a lone "0" is accepted without a unit
+/// If the format is incorrect, a number lacks its unit, or the value does not fit in a Duration, this function will return None
 pub fn parse_duration(input: String) -> Option<Duration> {
+    if input == "0" {
+        return Some(Duration::ZERO);
+    }
+    // Converts a non-negative float to u64, or None if it does not fit (an `as` cast would saturate)
+    let to_u64 = |value: f64| (value < u64::MAX as f64).then_some(value as u64);
     let mut res = Duration::ZERO;
     let mut integer_buffer = String::new();
     let mut chars = input.chars().peekable();
@@ -878,23 +884,23 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                 // Obtain the duration component based off of the unit of measurement
                 let duration_component = match char {
                     // Hour
-                    'h' => Duration::from_secs_f64(60_f64 * 60_f64 * integer),
+                    'h' => Duration::try_from_secs_f64(60_f64 * 60_f64 * integer).ok()?,
                     'm' => {
                         if chars.peek().is_some_and(|c| *c == 's') {
                             chars.next();
                             // Millisecond
-                            Duration::from_micros((integer * 1000_f64).round() as u64)
+                            Duration::from_micros(to_u64((integer * 1000_f64).round())?)
                         } else {
                             // Minute
-                            Duration::from_secs_f64(60_f64 * integer)
+                            Duration::try_from_secs_f64(60_f64 * integer).ok()?
                         }
                     }
                     // Second
-                    's' => Duration::from_secs_f64(integer),
+                    's' => Duration::try_from_secs_f64(integer).ok()?,
                     // Microsecond
                     'u' | 'µ' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos((integer * 1000_f64).round() as u64)
+                            Duration::from_nanos(to_u64((integer * 1000_f64).round())?)
                         } else {
                             return None;
                         }
@@ -902,7 +908,7 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                     // Nanosecond
                     'n' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos(integer.round() as u64)
+                            Duration::from_nanos(to_u64(integer.round())?)
                         } else {
                             return None;
                         }
@@ -910,11 +916,15 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                     _ => return None,
                 };
                 // Add duration component to result
-                res += duration_component;
+                res = res.checked_add(duration_component)?;
                 // Clear state so we can parse the next value
                 integer_buffer.clear();
             }
         }
+    }
+    // Reject empty input and a trailing number without a unit
+    if input.is_empty() || !integer_buffer.is_empty() {
+        return None;
     }
     Some(res)
 }
@@ -1024,5 +1034,40 @@ mod tests {
         // Odd-length and non-hex strings must fail cleanly.
         assert!(decode_hex_into("0xabc", &mut buf).is_err());
         assert!(decode_hex_into("0xzzzz", &mut buf).is_err());
+    }
+
+    #[test]
+    fn parse_duration_accepts_valid_inputs() {
+        let parse = |s: &str| parse_duration(s.to_string());
+        assert_eq!(parse("0"), Some(Duration::ZERO));
+        assert_eq!(parse("1h30m"), Some(Duration::from_secs(5400)));
+        assert_eq!(parse("1.5s"), Some(Duration::from_millis(1500)));
+        assert_eq!(parse("10ms"), Some(Duration::from_millis(10)));
+        assert_eq!(parse("5us"), Some(Duration::from_micros(5)));
+        assert_eq!(parse("7ns"), Some(Duration::from_nanos(7)));
+    }
+
+    #[test]
+    fn parse_duration_rejects_missing_unit_and_empty_input() {
+        let parse = |s: &str| parse_duration(s.to_string());
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("5"), None);
+        assert_eq!(parse("1s5"), None);
+        assert_eq!(parse("s"), None);
+    }
+
+    #[test]
+    fn parse_duration_rejects_out_of_range_values() {
+        let parse = |s: &str| parse_duration(s.to_string());
+        let huge = "9".repeat(400);
+        for unit in ["h", "m", "s", "ms", "us", "ns"] {
+            assert_eq!(parse(&format!("99999999999999999999999{unit}")), None);
+            assert_eq!(parse(&format!("{huge}{unit}")), None);
+        }
+        // Each component fits in a Duration, but their sum does not.
+        assert_eq!(
+            parse("9000000000000000000s9000000000000000000s9000000000000000000s"),
+            None
+        );
     }
 }
