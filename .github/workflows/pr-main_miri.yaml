@@ -11,6 +11,10 @@ on:
       - "crates/common/crypto/keccak/**"
       - "crates/common/Cargo.toml"
       - "crates/common/crypto/Cargo.toml"
+      - "crates/guest-program-v2/crates/crypto/**"
+      - "crates/guest-program-v2/crates/primitives/**"
+      - "crates/guest-program-v2/Cargo.toml"
+      - "crates/guest-program-v2/Cargo.lock"
       - "Cargo.lock"
       - ".github/scripts/miri.sh"
       - ".github/workflows/pr-main_miri.yaml"
@@ -23,6 +27,10 @@ on:
       - "crates/common/crypto/keccak/**"
       - "crates/common/Cargo.toml"
       - "crates/common/crypto/Cargo.toml"
+      - "crates/guest-program-v2/crates/crypto/**"
+      - "crates/guest-program-v2/crates/primitives/**"
+      - "crates/guest-program-v2/Cargo.toml"
+      - "crates/guest-program-v2/Cargo.lock"
       - "Cargo.lock"
       - ".github/scripts/miri.sh"
       - ".github/workflows/pr-main_miri.yaml"
@@ -51,8 +59,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Two parallel jobs of about 6 minutes each from a cold cache.
-        group: [trie, rlp-common]
+        # Parallel jobs of about 6 minutes each from a cold cache. guest-keccak is
+        # guest-program-v2, a separate workspace with its own lockfile.
+        group: [trie, rlp-common, guest-keccak]
     steps:
       - name: Checkout sources
         uses: actions/checkout@v6.1.0
@@ -69,6 +78,9 @@ jobs:
         uses: swatinem/rust-cache@v2.9.3
         with:
           key: miri-${{ env.MIRI_TOOLCHAIN }}-${{ matrix.group }}
+          workspaces: |
+            . -> target
+            crates/guest-program-v2 -> target
 
       - name: Set up the Miri sysroots
         run: |
