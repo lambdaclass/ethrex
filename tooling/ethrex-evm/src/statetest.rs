@@ -17,6 +17,7 @@
 //! Fixtures are loaded and executed by `ef_tests-statev2`, the runner behind
 //! ethrex's state-test suite. Only forks from the Merge on are supported.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -27,7 +28,7 @@ use ef_tests_statev2::modules::{
     statetest::{CaseExecution, execute_case, fork_name},
     types::TestCase,
 };
-use ethrex_common::{H256, tracing::Eip3155Step, utils::keccak};
+use ethrex_common::{H256, tracing::Eip3155Step, types::Fork, utils::keccak};
 use ethrex_levm::{errors::TxResult, opcode_tracer::OpcodeTracerConfig};
 use ethrex_rlp::encode::RLPEncode;
 use serde::Serialize;
@@ -186,18 +187,23 @@ async fn run_file(
         ));
     }
 
+    let keys = post_fork_keys(path)?;
     let mut results = Vec::new();
     let mut stderr = BufWriter::new(std::io::stderr().lock());
     for test in &tests {
-        let mut indexes = std::collections::HashMap::<_, usize>::new();
+        let mut indexes = HashMap::<_, usize>::new();
+        let test_keys = keys.get(&test.name).map(Vec::as_slice).unwrap_or_default();
         for test_case in &test.test_cases {
-            let fork = fork_name(test_case.fork);
+            let fork = fork_label(test_case.fork, test_keys);
             // Position of this case in its fork's post list, as geth counts it.
             let slot = indexes.entry(test_case.fork).or_default();
             let index = *slot;
             *slot += 1;
             if args.index.is_some_and(|want| want != index)
-                || args.fork.as_ref().is_some_and(|want| *want != fork)
+                || args
+                    .fork
+                    .as_ref()
+                    .is_some_and(|want| !fork_selected(want, test_case.fork, &fork))
             {
                 continue;
             }
@@ -306,9 +312,66 @@ fn runner_error(err: &RunnerError) -> String {
     }
 }
 
+/// The `post` fork names of each test in a fixture file, as the file spells
+/// them: geth reports and filters cases by these, and the Merge has two
+/// (`Paris` and `Merge`) that parse to the same fork.
+fn post_fork_keys(path: &Path) -> Result<HashMap<String, Vec<String>>, String> {
+    #[derive(serde::Deserialize)]
+    struct RawTest {
+        #[serde(default)]
+        post: HashMap<String, serde::de::IgnoredAny>,
+    }
+    let data =
+        std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let tests: HashMap<String, RawTest> = serde_json::from_slice(&data)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    Ok(tests
+        .into_iter()
+        .map(|(name, test)| (name, test.post.into_keys().collect()))
+        .collect())
+}
+
+/// The fork name of a case as its fixture spells it, falling back to ethrex's
+/// name when the fixture's key can't be told apart.
+fn fork_label(fork: Fork, keys: &[String]) -> String {
+    let name = fork_name(fork);
+    if fork == Fork::Paris {
+        for alias in MERGE_NAMES {
+            if keys.iter().any(|key| key == alias) {
+                return alias.to_string();
+            }
+        }
+    }
+    name
+}
+
+/// The two names state tests use for the Merge.
+const MERGE_NAMES: [&str; 2] = ["Paris", "Merge"];
+
+/// Whether `--statetest.fork <want>` selects a case of `fork`, spelled `label`
+/// in its fixture. Either name of the Merge selects it.
+fn fork_selected(want: &str, fork: Fork, label: &str) -> bool {
+    want == label || (fork == Fork::Paris && MERGE_NAMES.contains(&want))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_cases_keep_the_fixture_fork_name() {
+        let keys = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(fork_label(Fork::Paris, &keys(&["Paris"])), "Paris");
+        assert_eq!(fork_label(Fork::Paris, &keys(&["Merge"])), "Merge");
+        assert_eq!(fork_label(Fork::Osaka, &keys(&["Osaka"])), "Osaka");
+        for want in ["Paris", "Merge"] {
+            assert!(fork_selected(want, Fork::Paris, "Paris"));
+            assert!(fork_selected(want, Fork::Paris, "Merge"));
+        }
+        assert!(!fork_selected("Shanghai", Fork::Paris, "Paris"));
+        assert!(fork_selected("Osaka", Fork::Osaka, "Osaka"));
+        assert!(!fork_selected("Merge", Fork::Osaka, "Osaka"));
+    }
 
     #[test]
     fn stateroot_line_matches_geth_bytes() {
