@@ -14,7 +14,7 @@ use crate::{
                 BLOCK_HEADER_LIMIT, BlockBodies, BlockHeaders, GetBlockBodies, GetBlockHeaders,
                 HashOrNumber,
             },
-            receipts::{GetReceipts, GetReceipts70},
+            receipts::{GetReceipts, GetReceipts70, Receipts70},
         },
         message::Message as RLPxMessage,
         p2p::{Capability, SUPPORTED_ETH_CAPABILITIES},
@@ -792,7 +792,6 @@ impl PeerHandler {
                 let response = connection
                     .outgoing_request(request, PEER_REPLY_TIMEOUT)
                     .await;
-                drop(permit);
                 // The peer replies with the `Receipts` variant matching its own
                 // negotiated eth version; all of them decode to `Vec<Vec<Receipt>>`.
                 let receipts = match response {
@@ -801,12 +800,29 @@ impl PeerHandler {
                     Ok(RLPxMessage::Receipts70(msg)) if msg.id == request_id => {
                         let mut receipts = msg.receipts;
                         // A truncated trailing list holds only part of that block's
-                        // receipts, so its root can't be checked. Drop it and treat
-                        // the response as a shorter prefix — the caller already
-                        // handles short prefixes, so every stored block stays
-                        // root-verified without a separate validation path.
+                        // receipts. Ask the same peer for the rest from its first
+                        // missing index (EIP-7975). If that fails, the list's root
+                        // can't be checked: drop it and treat the response as a
+                        // shorter prefix — the caller already handles short
+                        // prefixes, so every stored block stays root-verified.
                         if msg.last_block_incomplete {
-                            receipts.pop();
+                            let block_hash = receipts
+                                .len()
+                                .checked_sub(1)
+                                .and_then(|last| block_hashes.get(last).copied());
+                            let completed = match (block_hash, receipts.last_mut()) {
+                                (Some(block_hash), Some(partial)) => {
+                                    let mut source = PeerReceiptsSource {
+                                        connection: &mut connection,
+                                        block_hash,
+                                    };
+                                    complete_block_receipts(partial, &mut source).await
+                                }
+                                _ => false,
+                            };
+                            if !completed {
+                                receipts.pop();
+                            }
                         }
                         receipts
                     }
@@ -817,6 +833,7 @@ impl PeerHandler {
                         return Ok(None);
                     }
                 };
+                drop(permit);
                 // An empty response is spec-conformant for a peer that holds
                 // none of the requested range — the norm for old history after
                 // the history-expiry rollout — so it earns only a soft penalty:
@@ -1242,6 +1259,71 @@ impl PeerHandlerError {
     }
 }
 
+/// Most continuation requests sent to complete the receipts of one block that
+/// an eth/70 peer split across responses.
+const MAX_RECEIPTS_CONTINUATIONS: usize = 16;
+
+/// Where the rest of a block's receipts split across eth/70 responses comes from.
+trait ReceiptsContinuationSource {
+    /// Requests the block's receipts from `first_index` on, returning the matching
+    /// response or `None` if the peer did not answer it.
+    async fn request_from(&mut self, first_index: u64) -> Option<Receipts70>;
+}
+
+/// Asks the peer that split a block's receipts for the rest of them.
+struct PeerReceiptsSource<'a> {
+    connection: &'a mut PeerConnection,
+    block_hash: H256,
+}
+
+impl ReceiptsContinuationSource for PeerReceiptsSource<'_> {
+    async fn request_from(&mut self, first_index: u64) -> Option<Receipts70> {
+        let request_id = rand::random();
+        let request = RLPxMessage::GetReceipts70(GetReceipts70::new(
+            request_id,
+            first_index,
+            vec![self.block_hash],
+        ));
+        match self
+            .connection
+            .outgoing_request(request, PEER_REPLY_TIMEOUT)
+            .await
+        {
+            Ok(RLPxMessage::Receipts70(msg)) if msg.id == request_id => Some(msg),
+            _ => None,
+        }
+    }
+}
+
+/// Completes the receipts of a block whose response was cut with
+/// `lastBlockIncomplete` (EIP-7975), by requesting the rest from the first
+/// missing index until a response marks the list complete.
+///
+/// Returns `false` if the peer ends a response before the block (it may not have
+/// the receipts), answers with more than that block, or stops making progress.
+async fn complete_block_receipts(
+    receipts: &mut Vec<Receipt>,
+    source: &mut impl ReceiptsContinuationSource,
+) -> bool {
+    for _ in 0..MAX_RECEIPTS_CONTINUATIONS {
+        let Some(response) = source.request_from(receipts.len() as u64).await else {
+            return false;
+        };
+        let mut lists = response.receipts.into_iter();
+        let (Some(rest), None) = (lists.next(), lists.next()) else {
+            return false;
+        };
+        if response.last_block_incomplete && rest.is_empty() {
+            return false;
+        }
+        receipts.extend(rest);
+        if !response.last_block_incomplete {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,6 +1455,66 @@ mod tests {
             let mut response = vec![Some(bal)];
             assert!(drop_mismatched_block_access_lists(&mut response, &headers));
             assert_eq!(response, vec![None]);
+        }
+    }
+
+    /// Serves the continuation requests of one block from a fixed list of
+    /// responses, recording the first index of each request.
+    struct ScriptedReceipts {
+        responses: VecDeque<Receipts70>,
+        first_indices: Vec<u64>,
+    }
+
+    impl ReceiptsContinuationSource for ScriptedReceipts {
+        async fn request_from(&mut self, first_index: u64) -> Option<Receipts70> {
+            self.first_indices.push(first_index);
+            self.responses.pop_front()
+        }
+    }
+
+    fn scripted(responses: Vec<(bool, Vec<Vec<Receipt>>)>) -> ScriptedReceipts {
+        ScriptedReceipts {
+            responses: responses
+                .into_iter()
+                .map(|(incomplete, receipts)| Receipts70::new(0, incomplete, receipts))
+                .collect(),
+            first_indices: Vec::new(),
+        }
+    }
+
+    fn receipts(gas: std::ops::Range<u64>) -> Vec<Receipt> {
+        gas.map(|gas| Receipt::new(Default::default(), true, gas, Vec::new()))
+            .collect()
+    }
+
+    /// The rest of a split block SHALL be requested from its first missing index
+    /// until a response marks the list complete.
+    #[tokio::test]
+    async fn split_block_receipts_are_completed_from_the_first_missing_index() {
+        let mut partial = receipts(0..2);
+        let mut source = scripted(vec![
+            (true, vec![receipts(2..5)]),
+            (false, vec![receipts(5..6)]),
+        ]);
+        assert!(complete_block_receipts(&mut partial, &mut source).await);
+        assert_eq!(partial, receipts(0..6));
+        assert_eq!(source.first_indices, vec![2, 5]);
+    }
+
+    /// A peer that ends its continuation response before the block, answers with
+    /// another block too, or stops making progress leaves the block incomplete.
+    #[tokio::test]
+    async fn split_block_receipts_stay_incomplete_without_progress() {
+        for responses in [
+            vec![],
+            vec![(false, vec![])],
+            vec![(false, vec![receipts(2..3), receipts(0..1)])],
+            vec![(true, vec![vec![]])],
+            vec![(true, vec![receipts(2..3)]); MAX_RECEIPTS_CONTINUATIONS],
+        ] {
+            let mut partial = receipts(0..2);
+            let mut source = scripted(responses);
+            assert!(!complete_block_receipts(&mut partial, &mut source).await);
         }
     }
 }
