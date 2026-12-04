@@ -489,6 +489,14 @@ impl GeneralizedDatabase {
         self.load_account_inner(address, true)
     }
 
+    pub fn pending_dirty_storage_slots(&self) -> usize {
+        if self.dirty_storage_overflowed {
+            usize::MAX
+        } else {
+            self.dirty_storage.len()
+        }
+    }
+
     fn load_account_inner(
         &mut self,
         address: Address,

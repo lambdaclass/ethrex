@@ -183,6 +183,15 @@ impl Receipt {
         // Bloom is already 256 bytes, so we preallocate at least that much plus some,
         // to avoid multiple small allocations.
         let mut encode_buf = Vec::with_capacity(512);
+        self.encode_inner_with_precomputed_bloom_into(bloom, &mut encode_buf);
+        encode_buf
+    }
+
+    /// Encodes the receipt into caller-provided `encode_buf` (clearing it first) using an
+    /// already-computed bloom so streaming and batch receipts-root builders avoid per-receipt
+    /// heap allocations.
+    pub fn encode_inner_with_precomputed_bloom_into(&self, bloom: Bloom, encode_buf: &mut Vec<u8>) {
+        encode_buf.clear();
         if self.tx_type != TxType::Legacy {
             encode_buf.push(self.tx_type as u8);
         }
@@ -191,7 +200,7 @@ impl Receipt {
             // [cumulative_gas_used, payer, [frame_receipt, ...]]
             // No succeeded, no bloom, no top-level logs.
             let empty_frame_receipts = Vec::new();
-            Encoder::new(&mut encode_buf)
+            Encoder::new(encode_buf)
                 .encode_field(&self.cumulative_gas_used)
                 .encode_field(&self.payer.unwrap_or_default())
                 .encode_field(
@@ -201,14 +210,13 @@ impl Receipt {
                 )
                 .finish();
         } else {
-            Encoder::new(&mut encode_buf)
+            Encoder::new(encode_buf)
                 .encode_field(&self.succeeded)
                 .encode_field(&self.cumulative_gas_used)
                 .encode_field(&bloom)
                 .encode_field(&self.logs)
                 .finish();
         }
-        encode_buf
     }
 
     /// Inverse of [`Receipt::encode_inner_with_bloom`].
