@@ -117,6 +117,16 @@ impl RLPxMessage for AccountRange {
     }
 }
 
+/// Reads an optional slot hash of `GetStorageRanges`: empty means `default`, and any
+/// length other than 0 or 32 bytes is an error.
+fn hash_or_default(bytes: &[u8], default: H256) -> Result<H256, RLPDecodeError> {
+    match bytes.len() {
+        0 => Ok(default),
+        32 => Ok(H256::from_slice(bytes)),
+        _ => Err(RLPDecodeError::InvalidLength),
+    }
+}
+
 impl RLPxMessage for GetStorageRanges {
     const CODE: u8 = codes::GET_STORAGE_RANGES;
 
@@ -144,18 +154,10 @@ impl RLPxMessage for GetStorageRanges {
         let (account_hashes, decoder) = decoder.decode_field("accountHashes")?;
         // Handle empty starting_hash as default (zero hash)
         let (starting_hash, decoder): (Bytes, _) = decoder.decode_field("startingHash")?;
-        let starting_hash = if !starting_hash.is_empty() {
-            H256::from_slice(&starting_hash)
-        } else {
-            Default::default()
-        };
+        let starting_hash = hash_or_default(&starting_hash, H256::zero())?;
         // Handle empty limit_hash as max hash
         let (limit_hash, decoder): (Bytes, _) = decoder.decode_field("limitHash")?;
-        let limit_hash = if !limit_hash.is_empty() {
-            H256::from_slice(&limit_hash)
-        } else {
-            H256([0xFF; 32])
-        };
+        let limit_hash = hash_or_default(&limit_hash, H256([0xFF; 32]))?;
         let (response_bytes, decoder) = decoder.decode_field("responseBytes")?;
         decoder.finish()?;
 
@@ -477,5 +479,45 @@ impl RLPDecode for StorageSlot {
         let (data, decoder) = decoder.get_encoded_item()?;
         let data = U256::decode(ethrex_rlp::decode::decode_bytes(&data)?.0)?;
         Ok((Self { hash, data }, decoder.finish()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_get_storage_ranges(starting_hash: &[u8], limit_hash: &[u8]) -> Vec<u8> {
+        let mut data = vec![];
+        Encoder::new(&mut data)
+            .encode_field(&1u64)
+            .encode_field(&H256::zero())
+            .encode_field(&vec![H256::zero()])
+            .encode_field(&Bytes::copy_from_slice(starting_hash))
+            .encode_field(&Bytes::copy_from_slice(limit_hash))
+            .encode_field(&1024u64)
+            .finish();
+        snappy_compress(data).expect("compress")
+    }
+
+    #[test]
+    fn get_storage_ranges_reads_empty_and_full_hashes() {
+        let empty = GetStorageRanges::decode(&encode_get_storage_ranges(&[], &[])).unwrap();
+        assert_eq!(empty.starting_hash, H256::zero());
+        assert_eq!(empty.limit_hash, H256([0xFF; 32]));
+
+        let full =
+            GetStorageRanges::decode(&encode_get_storage_ranges(&[1; 32], &[2; 32])).unwrap();
+        assert_eq!(full.starting_hash, H256([1; 32]));
+        assert_eq!(full.limit_hash, H256([2; 32]));
+    }
+
+    #[test]
+    fn get_storage_ranges_rejects_hashes_not_32_bytes() {
+        for (start, limit) in [(&[1u8; 5][..], &[][..]), (&[][..], &[2u8; 33][..])] {
+            assert!(matches!(
+                GetStorageRanges::decode(&encode_get_storage_ranges(start, limit)),
+                Err(RLPDecodeError::InvalidLength)
+            ));
+        }
     }
 }
