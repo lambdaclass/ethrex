@@ -1,11 +1,12 @@
 //! Differential fuzzing of the BN254 precompiles ECADD (0x06), ECMUL (0x07) and ECPAIRING (0x08).
 //!
-//! Every input goes through LEVM's precompile functions twice, once with `NativeCrypto` (the
+//! Every input goes through LEVM's precompile dispatch twice, once with `NativeCrypto` (the
 //! dedicated G1 and pairing code in `ethrex_crypto::bn254`) and once with a provider that keeps
 //! the `Crypto` trait defaults (the generic `ark-bn254` code), and each output must be
 //! byte-identical to `substrate-bn`, an independent implementation that shares no code with
 //! arkworks, wrapped here directly from EIP-196/197. When the reference rejects an input, both
-//! providers must reject it too. A panic in any of the three counts as a mismatch.
+//! providers must reject it too; when it accepts, the call must charge the EIP-1108 gas. A panic
+//! in any of the three counts as a mismatch.
 //!
 //! Inputs cover points from random scalars and from random x coordinates, infinity, negations,
 //! off-curve points, coordinates at, above or just below p, scalars of every bit length, around
@@ -35,7 +36,7 @@ use ark_ec::{AffineRepr, CurveGroup, scalar_mul::glv::GLVConfig};
 use ark_ff::{AdditiveGroup, BigInt, BigInteger, PrimeField, Zero};
 use ethrex_common::types::Fork;
 use ethrex_crypto::{Crypto, NativeCrypto};
-use ethrex_levm::precompiles::{ecadd, ecmul, ecpairing};
+use ethrex_levm::precompiles::{ECADD, ECMUL, ECPAIRING, execute_precompile};
 
 use super::difffuzz_bls_crypto::{env_or, guarded};
 
@@ -121,15 +122,26 @@ enum Op {
 /// `Ok(None)` is a rejected input, `Err` a panic message.
 type Outcome = Result<Option<Vec<u8>>, String>;
 
+/// Runs `input` through LEVM's precompile dispatch. A success must charge the EIP-1108 gas
+/// (150, 6000, `45000 + 34000 k`); any other charge panics, which counts as a mismatch.
 fn levm(op: Op, input: &[u8], crypto: &dyn Crypto) -> Outcome {
     guarded(|| {
-        let mut gas = 1u64 << 40;
-        let result = match op {
-            Op::Add => ecadd(input, &mut gas, Fork::Prague, crypto),
-            Op::Mul => ecmul(input, &mut gas, Fork::Prague, crypto),
-            Op::Pairing => ecpairing(input, &mut gas, Fork::Prague, crypto),
+        let (address, cost) = match op {
+            Op::Add => (ECADD.address, 150),
+            Op::Mul => (ECMUL.address, 6000),
+            Op::Pairing => (
+                ECPAIRING.address,
+                45_000 + 34_000 * (input.len() / 192) as u64,
+            ),
         };
-        result.ok().map(|b| b.to_vec())
+        let limit = 1u64 << 40;
+        let mut gas = limit;
+        let result = execute_precompile(address, input, &mut gas, Fork::Prague, None, crypto, None);
+        let out = result.ok().map(|b| b.to_vec());
+        if out.is_some() && limit - gas != cost {
+            panic!("charged {} gas instead of {cost}", limit - gas);
+        }
+        out
     })
 }
 
@@ -741,7 +753,7 @@ const QUICK_G1_RANDOM: usize = if UNOPTIMIZED { 24 } else { 120 };
 const QUICK_G2_POOL: usize = if UNOPTIMIZED { 8 } else { 32 };
 
 #[test]
-fn difffuzz_bn254_quick() {
+pub(crate) fn difffuzz_bn254_quick() {
     let mut r = Rng(0xB254_0B25);
     let c = Consts::new();
     let mut pools = Pools::new(&mut r, QUICK_G1_RANDOM, QUICK_G2_POOL);
