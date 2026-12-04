@@ -269,6 +269,7 @@ impl SyncManager {
     /// Attempts to sync to the last received fcu head
     /// Will do nothing if the syncer is already involved in a sync process
     /// If the sync process would require multiple sync cycles (such as snap sync), starts all required sync cycles until the sync is complete
+    #[allow(clippy::arithmetic_side_effects)]
     fn start_sync(&self) {
         let syncer = self.syncer.clone();
         let store = self.store.clone();
@@ -364,6 +365,7 @@ async fn was_recently_at_tip(store: &Store) -> bool {
 /// executed (delivered via `engine_newPayload`). Returns true if it did, in which case a
 /// sync cycle would be wasted work. Re-reads the head on every poll so newer FCUs arriving
 /// during the wait are accounted for.
+#[allow(clippy::arithmetic_side_effects)]
 async fn wait_for_newpayload_heal(store: &Store, last_fcu_head: &Arc<Mutex<H256>>) -> bool {
     let deadline = tokio::time::Instant::now() + NEWPAYLOAD_HEAL_WAIT;
     while tokio::time::Instant::now() < deadline {

@@ -75,6 +75,7 @@ const CAPABILITY_NAME_MAX_LENGTH: usize = 8;
 
 // Pads the input array to the right with zeros to ensure it is 8 bytes long.
 // Panics if the input is longer than 8 bytes.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 const fn pad_right<const N: usize>(input: &[u8; N]) -> [u8; 8] {
     assert!(
         N <= CAPABILITY_NAME_MAX_LENGTH,
@@ -119,6 +120,7 @@ impl Capability {
         }
     }
 
+    #[allow(clippy::expect_used, clippy::indexing_slicing)]
     pub fn protocol(&self) -> &str {
         let len = self
             .protocol
@@ -139,6 +141,7 @@ impl RLPEncode for Capability {
 }
 
 impl RLPDecode for Capability {
+    #[allow(clippy::indexing_slicing)]
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         // `[name, version]`. Decoded as a list, so the header's kind and length are checked
         // against the fields; this used to skip one byte, assuming a short list header.
@@ -194,6 +197,7 @@ impl RLPxMessage for HelloMessage {
         Ok(())
     }
 
+    #[allow(clippy::as_conversions)]
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
         // decode hello message: [protocolVersion: P, clientId: B, capabilities, listenPort: P, nodeId: B_64, ...]
         let decoder = Decoder::new(msg_data)?;
@@ -322,6 +326,7 @@ impl From<u8> for DisconnectReason {
 }
 
 impl From<DisconnectReason> for u8 {
+    #[allow(clippy::as_conversions)]
     fn from(val: DisconnectReason) -> Self {
         val as u8
     }
@@ -371,7 +376,7 @@ impl RLPxMessage for DisconnectMessage {
         let reason = match msg_data.len() {
             0 => None,
             // As a single u8
-            1 => Some(msg_data[0]),
+            1 => msg_data.first().copied(),
             // As an RLP encoded Vec<u8>
             _ => {
                 let decoder = Decoder::new(&msg_data)?;

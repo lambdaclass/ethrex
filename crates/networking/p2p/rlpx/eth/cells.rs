@@ -58,6 +58,7 @@ pub const MAX_CELLS_SERVED: usize = MAX_CELLS_RESPONSE_BYTES / BYTES_PER_CELL;
 
 /// Worst-case cells one requested hash can pull, used to size a `GetCells`
 /// request so a peer applying [`MAX_CELLS_SERVED`] can answer it in full.
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub const fn cells_per_hash(cell_mask: u128) -> usize {
     let columns = cell_mask.count_ones() as usize;
     if columns == 0 {
@@ -314,6 +315,7 @@ impl GetCells {
     /// [`Self::handle`] with the per-hash cell expansion injected. The expansion
     /// is the only KZG work in this path, so a caller can count how often it
     /// runs: once per served hash, never for a hash the plan dropped.
+    #[allow(clippy::arithmetic_side_effects)]
     fn handle_with(
         &self,
         mempool: &Mempool,
@@ -347,6 +349,7 @@ impl GetCells {
     /// `blob count * served columns`, read from the pool's bookkeeping; hashes are
     /// admitted in order until one would exceed [`MAX_CELLS_SERVED`], which drops
     /// that hash and every later one.
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     pub(crate) fn plan(&self, mempool: &Mempool) -> ServePlan {
         let mut seen = FxHashSet::default();
         let distinct: Vec<H256> = self
@@ -403,6 +406,7 @@ pub(crate) struct ServePlan {
 /// When the tx has a full blob payload (non-empty blobs), compute cells from
 /// the bundle on demand (requires `c-kzg`). Otherwise fall back to the stored
 /// sampled cells.
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 fn get_cells_for_tx(mempool: &Mempool, tx_hash: H256, served_mask: u128) -> Vec<Cell> {
     if served_mask == 0 {
         return Vec::new();

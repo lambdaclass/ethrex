@@ -194,6 +194,7 @@ impl PeerHandler {
     /// Returns the block headers or None if:
     /// - There are no available peers (the node just started up or was rejected by all other nodes)
     /// - No peer returned a valid response in the given time and retry limits
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     pub async fn request_block_headers(
         &mut self,
         start: u64,
@@ -507,6 +508,7 @@ impl PeerHandler {
     /// Requests block headers from any suitable peer, starting from the `start` block hash towards either older or newer blocks depending on the order
     /// - No peer returned a valid response in the given time and retry limits
     ///   Since request_block_headers brought problems in cases of reorg seen in this pr https://github.com/lambdaclass/ethrex/pull/4028, we have this other function to request block headers only for full sync.
+    #[allow(clippy::indexing_slicing)]
     pub async fn request_block_headers_from_hash(
         &mut self,
         start: H256,
@@ -681,6 +683,7 @@ impl PeerHandler {
     /// - There are no available peers (the node just started up or was rejected by all other nodes)
     /// - No peer returned a valid response in the given time and retry limits
     /// - The block bodies are invalid given the block headers
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub async fn request_block_bodies(
         &mut self,
         block_headers: &[BlockHeader],
@@ -852,6 +855,7 @@ impl PeerHandler {
     /// omitted from eth/69 onward is reconstructed as part of validation. The
     /// request form follows the peer's negotiated version (see
     /// `request_receipts_inner`).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub async fn request_receipts(
         &mut self,
         block_headers: &[BlockHeader],
@@ -1126,6 +1130,7 @@ impl PeerHandler {
 
 /// Validates the block headers received from a peer by checking that the parent hash of each header
 /// matches the hash of the previous one, i.e. the headers are chained
+#[allow(clippy::indexing_slicing)]
 fn are_block_headers_chained(block_headers: &[BlockHeader], order: &BlockRequestOrder) -> bool {
     block_headers.windows(2).all(|headers| match order {
         BlockRequestOrder::OldToNew => headers[1].parent_hash == headers[0].hash(),
@@ -1149,6 +1154,7 @@ fn header_behind(headers: &[BlockHeader], head: H256, distance: u64) -> Option<B
 
 /// Truncates headers sorted old to new to their longest prefix that forms a single chain,
 /// returning how many were dropped.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn truncate_to_single_chain(block_headers: &mut Vec<BlockHeader>) -> usize {
     let Some(break_at) = block_headers
         .windows(2)

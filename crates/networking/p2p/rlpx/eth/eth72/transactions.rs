@@ -82,6 +82,7 @@ pub struct NewPooledTransactionHashes72 {
 }
 
 impl NewPooledTransactionHashes72 {
+    #[allow(clippy::as_conversions)]
     pub fn new(
         transactions: Vec<Transaction>,
         blockchain: &Blockchain,
@@ -297,6 +298,7 @@ pub fn encode_elided_canonical(wrapped: &WrappedEIP4844Transaction) -> Vec<u8> {
 }
 
 /// The length of [`encode_elided_canonical`]'s output, without encoding it.
+#[allow(clippy::arithmetic_side_effects)]
 pub fn elided_canonical_len(wrapped: &WrappedEIP4844Transaction) -> usize {
     // An empty `Vec` does not allocate.
     let empty_blobs: Vec<Vec<u8>> = Vec::new();
@@ -352,6 +354,7 @@ impl PooledTransactions72 {
     /// while eth/72 uses elided encoding.
     /// Validates that the received TXs match the request, returning each one's hash with its
     /// size as delivered (blob transactions without their blobs).
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn validate_requested(
         &self,
         requested: &NewPooledTransactionHashes72,

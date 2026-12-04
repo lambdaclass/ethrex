@@ -58,6 +58,7 @@ impl LeafNode {
     }
 
     /// Zero-allocation slice-cursor variant of [`insert`](Self::insert) for the hot existing-leaf update path.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn insert_slice(
         &mut self,
         remaining: &[u8],
@@ -129,6 +130,7 @@ impl LeafNode {
     }
 
     /// Stores the received value and returns the new root of the subtrie previously consisting of self
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn insert(&mut self, path: Nibbles, value: ValueOrHash) -> Result<Option<Node>, TrieError> {
         /* Possible flow paths:
             Leaf { SelfValue } -> Leaf { Value }

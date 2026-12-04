@@ -232,8 +232,8 @@ impl Node {
         let ip = socket_address.ip();
         let port = socket_address.port();
 
-        let udp_port = match enode.find("?discport=") {
-            Some(pos) => enode[pos + 10..]
+        let udp_port = match enode.split_once("?discport=") {
+            Some((_, discport)) => discport
                 .parse()
                 .map_err(|_| NodeError::ParseError("Could not parse discport".into()))?,
             None => port,
@@ -243,7 +243,10 @@ impl Node {
     }
 
     pub fn from_enr_url(enr: &str) -> Result<Self, NodeError> {
-        let base64_decoded = ethrex_common::base64::decode(&enr.as_bytes()[4..]);
+        let enr = enr
+            .strip_prefix("enr:")
+            .ok_or_else(|| NodeError::ParseError("Expected enr:<base64 record>".into()))?;
+        let base64_decoded = ethrex_common::base64::decode(enr.as_bytes());
         let record = NodeRecord::decode(&base64_decoded).map_err(NodeError::from)?;
         Node::from_enr(&record)
     }
@@ -627,6 +630,7 @@ impl NodeRecord {
     /// carries the entries [`Self::from_node`] knows how to derive, so anything
     /// the caller added separately is silently lost, and stitching the lost
     /// entries back on afterwards bumps `seq` a second time.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn edit<F>(&mut self, signer: &SecretKey, apply_edit: F) -> Result<(), NodeError>
     where
         F: FnOnce(&mut NodeRecordPairs),

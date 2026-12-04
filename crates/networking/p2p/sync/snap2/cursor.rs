@@ -74,6 +74,7 @@ impl DownloadCursor {
     ///
     /// Splitting only decides how the work is handed to peers; the predicates
     /// treat the ranges as one contiguous frontier either way.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn new(chunks: usize) -> Self {
         let chunks = chunks.max(1);
         let span = U256::MAX / U256::from(chunks);
@@ -160,6 +161,7 @@ impl DownloadCursor {
 
     /// Record that every account up to and including `served_through` in the
     /// range owning it has been served, along with their storage and code.
+    #[allow(clippy::indexing_slicing)]
     pub fn advance_accounts(&mut self, served_through: H256) {
         let Some(index) = self
             .account_ranges
@@ -216,6 +218,7 @@ impl DownloadCursor {
 
     /// Record that a contract's slots up to and including `served_through` are
     /// in. Draining the last range completes the account's storage.
+    #[allow(clippy::indexing_slicing)]
     pub fn advance_storage(&mut self, account_hash: H256, served_through: H256) {
         let Some(ranges) = self.storage_ranges.get_mut(&account_hash) else {
             return;
