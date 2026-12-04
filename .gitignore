@@ -117,6 +117,8 @@ store-test-db-*/
 *.diff
 # ...except the planted bugs the fuzz targets must find (see fuzz/planted).
 !fuzz/planted/*.patch
+# The differential fuzzer's planted-bug patches are kept (crates/guest-program-v2/fuzz-diff/README.md).
+!crates/guest-program-v2/fuzz-diff/planted/*.patch
 
 # Editor/merge temporary files
 *.swp

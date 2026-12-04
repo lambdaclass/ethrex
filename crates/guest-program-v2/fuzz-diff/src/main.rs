@@ -219,7 +219,7 @@ struct Tally {
     /// Per transaction type: executed, rejected.
     types: [[u64; 2]; 5],
     excluded: BTreeMap<String, u64>,
-    unsupported: BTreeMap<&'static str, u64>,
+    unsupported: BTreeMap<(&'static str, String), u64>,
     failed: BTreeMap<&'static str, u64>,
 }
 
@@ -326,8 +326,8 @@ fn main() -> ExitCode {
                                         .or_default() += 1;
                                 }
                             }
-                            Verdict::Unsupported(_) => {
-                                *tally.unsupported.entry(name).or_default() += 1
+                            Verdict::Unsupported(reason) => {
+                                *tally.unsupported.entry((name, reason.clone())).or_default() += 1
                             }
                             Verdict::Failed(_) => *tally.failed.entry(name).or_default() += 1,
                             _ => {}
@@ -398,7 +398,7 @@ fn main() -> ExitCode {
             *total.excluded.entry(name.clone()).or_default() += count;
         }
         for (name, count) in &tally.unsupported {
-            *total.unsupported.entry(name).or_default() += count;
+            *total.unsupported.entry(name.clone()).or_default() += count;
         }
         for (name, count) in &tally.failed {
             *total.failed.entry(name).or_default() += count;
@@ -417,8 +417,8 @@ fn main() -> ExitCode {
     for (name, count) in &total.excluded {
         println!("excluded: {name}: {count} cases");
     }
-    for (name, count) in &total.unsupported {
-        println!("not run by {name}: {count} cases (a broken transaction signature on purpose)");
+    for ((name, reason), count) in &total.unsupported {
+        println!("not run by {name}: {count} cases ({reason})");
     }
     for (name, count) in &total.failed {
         println!("FAILED oracle {name}: {count} cases");

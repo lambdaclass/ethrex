@@ -187,7 +187,7 @@ fn cpulist_contains(ranges: &[(usize, usize)], cpu: usize) -> bool {
 /// Returns `Some(narrowed)` only when the current mask contains BOTH at least one P-core AND at
 /// least one non-P-core; returns `None` when the thread is already restricted to P-cores or
 /// pinned exclusively to E-cores.
-#[cfg(test)]
+#[cfg(any(target_os = "linux", test))]
 fn select_p_core_cpus(current: &[usize], p_ranges: &[(usize, usize)]) -> Option<Vec<usize>> {
     let mut narrowed = Vec::new();
     let mut has_non_p = false;
@@ -203,6 +203,88 @@ fn select_p_core_cpus(current: &[usize], p_ranges: &[(usize, usize)]) -> Option<
     } else {
         Some(narrowed)
     }
+}
+
+/// Partition of logical CPUs on a Linux Intel hybrid (P-core + E-core) host so canonical
+/// sequential block execution owns one physical P-core exclusively (excluding both SMT siblings
+/// from worker pools), while workers use all remaining P-cores and E-cores and low-priority
+/// background threads stay on E-cores.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HybridCorePartition {
+    /// Single logical CPU on the reserved physical P-core dedicated to canonical block execution.
+    exec_cpu: usize,
+    /// Full physical-core SMT sibling set for `exec_cpu` (unfiltered by any narrower thread mask)
+    /// so every worker thread excludes every sibling of the reserved physical core.
+    reserved_physical_core: Vec<usize>,
+    /// Host E-core ranges (intersected per-thread with the caller's own affinity mask).
+    e_ranges: Vec<(usize, usize)>,
+}
+
+/// Computes a dedicated-P-core partition from the process's startup allowed CPUs, host
+/// P-core/E-core ranges, and a physical-core sibling lookup (Linux
+/// `topology/thread_siblings_list`).
+///
+/// Returns `None` unless at least two distinct physical P-cores are allowed (so reserving one
+/// physical P-core still leaves P-core capacity for parallel warmer and merkleizer workers) and
+/// the reserved core's sibling list is readable and non-empty.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_hybrid_core_partition<F>(
+    allowed_cpus: &[usize],
+    p_ranges: &[(usize, usize)],
+    e_ranges: &[(usize, usize)],
+    mut siblings_of: F,
+) -> Option<HybridCorePartition>
+where
+    F: FnMut(usize) -> Option<Vec<usize>>,
+{
+    let allowed_p: Vec<usize> = allowed_cpus
+        .iter()
+        .copied()
+        .filter(|&cpu| cpulist_contains(p_ranges, cpu))
+        .collect();
+    if allowed_p.len() < 2 {
+        return None;
+    }
+
+    let exec_cpu = allowed_p[0];
+    let mut reserved_physical_core = siblings_of(exec_cpu)?;
+    if reserved_physical_core.is_empty() {
+        return None;
+    }
+    if !reserved_physical_core.contains(&exec_cpu) {
+        reserved_physical_core.push(exec_cpu);
+    }
+    reserved_physical_core.sort_unstable();
+    reserved_physical_core.dedup();
+
+    // Require at least one remaining allowed P-core CPU outside the reserved physical core so
+    // parallel warming and merkleization never run solely on E-cores.
+    let has_other_p_core = allowed_p
+        .iter()
+        .any(|cpu| !reserved_physical_core.contains(cpu));
+    if !has_other_p_core {
+        return None;
+    }
+
+    Some(HybridCorePartition {
+        exec_cpu,
+        reserved_physical_core,
+        e_ranges: e_ranges.to_vec(),
+    })
+}
+
+/// Expands sorted inclusive CPU ranges into individual CPU IDs, rejecting any ID >= `max_cpu`.
+#[cfg(any(target_os = "linux", test))]
+fn expand_cpulist_ranges(ranges: &[(usize, usize)], max_cpu: usize) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for &(start, end) in ranges {
+        if end >= max_cpu {
+            return None;
+        }
+        cpus.extend(start..=end);
+    }
+    (!cpus.is_empty()).then_some(cpus)
 }
 
 /// Cached Intel hybrid P-core CPU ranges on Linux (`/sys/devices/cpu_core/cpus` when
@@ -228,29 +310,284 @@ fn hybrid_p_core_ranges() -> Option<&'static [(usize, usize)]> {
         .as_deref()
 }
 
+/// Cached Intel hybrid core partition computed once from the process's initial Linux affinity
+/// mask, `/sys/devices/cpu_{core,atom}/cpus`, and `topology/thread_siblings_list`.
+/// `None` on non-hybrid hosts (AMD Ryzen/EPYC, Xeon) or when fewer than two physical P-cores
+/// are permitted.
+#[cfg(target_os = "linux")]
+fn hybrid_core_partition() -> Option<&'static HybridCorePartition> {
+    static PARTITION: std::sync::OnceLock<Option<HybridCorePartition>> = std::sync::OnceLock::new();
+    PARTITION
+        .get_or_init(|| {
+            let p_ranges = hybrid_p_core_ranges()?;
+            let e_raw = std::fs::read_to_string("/sys/devices/cpu_atom/cpus").ok()?;
+            let e_ranges = parse_linux_cpulist_ranges(&e_raw)?;
+            let max_e = e_ranges.last().map(|&(_, end)| end)?;
+            if max_e >= libc::CPU_SETSIZE as usize {
+                return None;
+            }
+            // Query initial process affinity mask.
+            // SAFETY: `cpu_set_t` is a plain bitmask POD struct; `sched_getaffinity(0, ...)`
+            // populates it for the calling thread and returns `0` on success.
+            #[allow(unsafe_code)]
+            let allowed_cpus = unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0
+                {
+                    return None;
+                }
+                let mut cpus = Vec::new();
+                for cpu in 0..(libc::CPU_SETSIZE as usize) {
+                    if libc::CPU_ISSET(cpu, &set) {
+                        cpus.push(cpu);
+                    }
+                }
+                cpus
+            };
+            resolve_hybrid_core_partition(&allowed_cpus, p_ranges, &e_ranges, |cpu| {
+                let path =
+                    format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+                let raw = std::fs::read_to_string(path).ok()?;
+                let ranges = parse_linux_cpulist_ranges(&raw)?;
+                expand_cpulist_ranges(&ranges, libc::CPU_SETSIZE as usize)
+            })
+        })
+        .as_ref()
+}
+
+/// Excludes the reserved canonical-execution physical P-core (both SMT siblings) from the
+/// calling worker thread's Linux scheduler affinity on Intel hybrid hosts.
+///
+/// No-op on non-Linux targets, non-hybrid CPUs, hosts with fewer than two allowed physical
+/// P-cores, or threads whose current mask has no CPUs outside the reserved core.
+pub fn pin_current_thread_to_hybrid_workers() {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(part) = hybrid_core_partition() else {
+            return;
+        };
+        // SAFETY: `cpu_set_t` is a plain bitmask POD struct; `sched_getaffinity(0, ...)`
+        // populates it for the calling thread and returns `0` on success.
+        #[allow(unsafe_code)]
+        let saved = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+                return;
+            }
+            set
+        };
+        let current = cpu_set_to_vec(&saved);
+        let Some(target) = select_hybrid_worker_cpus(&current, part) else {
+            return;
+        };
+        let narrowed = vec_to_cpu_set(&target);
+        // SAFETY: `narrowed` is a valid non-empty subset of `saved` for the calling thread.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &narrowed);
+        }
+    }
+}
+
+/// Explicitly initializes the cached Linux Intel hybrid core partition from the calling
+/// startup thread's affinity mask before thread pools narrow their own masks.
+///
+/// Call once during process startup before spawning Rayon/Tokio pools. No-op on non-Linux or
+/// non-hybrid hosts.
+pub fn init_hybrid_core_partition() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = hybrid_core_partition();
+    }
+}
+
+/// Coordinates exclusive ownership of the reserved canonical-execution physical P-core so two
+/// concurrent sequential executors never pin onto the same single logical CPU; the second falls
+/// back to the remaining allowed P-cores.
+#[cfg(target_os = "linux")]
+static RESERVED_EXEC_CORE_CLAIMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Selects the narrowed worker CPU mask excluding `part.reserved_physical_core`, returning
+/// `None` if no CPUs would remain or none were excluded.
+#[cfg(any(target_os = "linux", test))]
+fn select_hybrid_worker_cpus(current: &[usize], part: &HybridCorePartition) -> Option<Vec<usize>> {
+    let mut kept = Vec::new();
+    let mut excluded = 0usize;
+    for &cpu in current {
+        if part.reserved_physical_core.contains(&cpu) {
+            excluded += 1;
+        } else {
+            kept.push(cpu);
+        }
+    }
+    if kept.is_empty() || excluded == 0 {
+        None
+    } else {
+        Some(kept)
+    }
+}
+
+/// Selects the narrowed E-core mask for background threads, falling back to
+/// [`select_hybrid_worker_cpus`] when the caller has no eligible E-cores so background threads
+/// still exclude the reserved canonical-execution physical core.
+#[cfg(any(target_os = "linux", test))]
+fn select_hybrid_e_core_or_worker_cpus(
+    current: &[usize],
+    part: &HybridCorePartition,
+) -> Option<Vec<usize>> {
+    let mut e_cpus = Vec::new();
+    let mut non_e = 0usize;
+    for &cpu in current {
+        if cpulist_contains(&part.e_ranges, cpu) && !part.reserved_physical_core.contains(&cpu) {
+            e_cpus.push(cpu);
+        } else {
+            non_e += 1;
+        }
+    }
+    if !e_cpus.is_empty() {
+        (non_e > 0).then_some(e_cpus)
+    } else {
+        select_hybrid_worker_cpus(current, part)
+    }
+}
+
+/// Selects the fallback CPU mask for a secondary sequential executor that did not claim the
+/// reserved physical P-core: prefers non-reserved P-cores, and if none are allowed falls back to
+/// any non-reserved CPU (e.g. an E-core) so the reserved physical core is still excluded whenever
+/// another CPU is available.
+#[cfg(any(target_os = "linux", test))]
+fn select_hybrid_exec_fallback_p_cpus(
+    current: &[usize],
+    p_ranges: &[(usize, usize)],
+    part: &HybridCorePartition,
+) -> Option<Vec<usize>> {
+    let mut p_cpus = Vec::new();
+    let mut non_reserved = Vec::new();
+    let mut reserved_count = 0usize;
+    let mut non_p_count = 0usize;
+    for &cpu in current {
+        let is_reserved = part.reserved_physical_core.contains(&cpu);
+        if is_reserved {
+            reserved_count += 1;
+            non_p_count += 1;
+        } else {
+            non_reserved.push(cpu);
+            if cpulist_contains(p_ranges, cpu) {
+                p_cpus.push(cpu);
+            } else {
+                non_p_count += 1;
+            }
+        }
+    }
+    if !p_cpus.is_empty() {
+        (non_p_count > 0).then_some(p_cpus)
+    } else if reserved_count > 0 && !non_reserved.is_empty() {
+        Some(non_reserved)
+    } else {
+        None
+    }
+}
+
+/// Collects the CPU IDs currently set in `set`.
+#[cfg(target_os = "linux")]
+fn cpu_set_to_vec(set: &libc::cpu_set_t) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    // SAFETY: `cpu < libc::CPU_SETSIZE as usize` for every iteration.
+    #[allow(unsafe_code)]
+    unsafe {
+        for cpu in 0..(libc::CPU_SETSIZE as usize) {
+            if libc::CPU_ISSET(cpu, set) {
+                cpus.push(cpu);
+            }
+        }
+    }
+    cpus
+}
+
+/// Builds a Linux `cpu_set_t` from `cpus` (caller ensures every ID `< libc::CPU_SETSIZE`).
+#[cfg(target_os = "linux")]
+fn vec_to_cpu_set(cpus: &[usize]) -> libc::cpu_set_t {
+    // SAFETY: `cpu_set_t` is a plain bitmask POD struct; `CPU_ZERO`/`CPU_SET` operate on
+    // stack-local storage with bounded `cpu < libc::CPU_SETSIZE as usize`.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &cpu in cpus {
+            if cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        set
+    }
+}
+
+/// Restricts a non-critical background thread (e.g. deferred drops, inter-slot prewarmer) to
+/// allowed E-cores on Intel hybrid Linux hosts so P-cores remain idle and cool for
+/// `engine_newPayload`. If the calling thread has no allowed E-cores (e.g. a P-core-only
+/// container mask), falls back to [`pin_current_thread_to_hybrid_workers`] so the reserved
+/// physical execution core is still excluded.
+///
+/// No-op on non-Linux targets or non-hybrid CPUs.
+pub fn pin_current_thread_to_hybrid_e_cores() {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(part) = hybrid_core_partition() else {
+            return;
+        };
+        // SAFETY: `cpu_set_t` is a plain bitmask POD struct; `sched_getaffinity(0, ...)`
+        // populates it for the calling thread and returns `0` on success.
+        #[allow(unsafe_code)]
+        let saved = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+                return;
+            }
+            set
+        };
+        let current = cpu_set_to_vec(&saved);
+        let Some(target) = select_hybrid_e_core_or_worker_cpus(&current, part) else {
+            return;
+        };
+        let narrowed = vec_to_cpu_set(&target);
+        // SAFETY: `narrowed` is a valid non-empty subset of `saved` for the calling thread.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &narrowed);
+        }
+    }
+}
+
 /// Same-thread RAII guard that temporarily restricts the calling thread's Linux scheduler
-/// affinity to the intersection of its current affinity mask and the host's Intel hybrid P-cores,
-/// restoring the previous mask on [`Drop`].
+/// affinity to the dedicated canonical-execution P-core (when a hybrid core partition is active
+/// and unclaimed) or to the intersection of its current affinity mask and the host's Intel hybrid
+/// P-cores, restoring the previous mask on [`Drop`].
 ///
 /// No-op on non-Linux targets, non-hybrid CPUs (AMD Ryzen/EPYC, Xeon), threads already restricted
-/// to P-cores, threads pinned exclusively to E-cores, oversized kernel CPU masks, or containers
-/// denying `sched_setaffinity`. Marked `!Send` so drop always restores the same OS thread.
+/// to the target mask, threads pinned exclusively to E-cores, oversized kernel CPU masks, or
+/// containers denying `sched_setaffinity`. Marked `!Send` so drop always restores the same OS
+/// thread.
 pub struct HybridPCorePinGuard {
     #[cfg(target_os = "linux")]
     saved: Option<libc::cpu_set_t>,
+    #[cfg(target_os = "linux")]
+    owns_exec_core: bool,
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl HybridPCorePinGuard {
-    /// Pins the current thread to its allowed hybrid P-cores if both P-cores and E-cores are
-    /// currently permitted. Call only AFTER spawning any child worker threads so child threads
-    /// do not inherit the narrower mask.
+    /// Pins the current thread to its dedicated hybrid P-core (or remaining allowed hybrid P-cores
+    /// if sibling topology is unavailable or another sequential executor currently holds the
+    /// reserved core). Call only AFTER spawning any child worker threads so child threads do not
+    /// inherit the narrower mask.
     pub fn enter() -> Self {
         #[cfg(target_os = "linux")]
         {
             let Some(p_ranges) = hybrid_p_core_ranges() else {
                 return Self {
                     saved: None,
+                    owns_exec_core: false,
                     _not_send: std::marker::PhantomData,
                 };
             };
@@ -263,37 +600,70 @@ impl HybridPCorePinGuard {
                 {
                     return Self {
                         saved: None,
+                        owns_exec_core: false,
                         _not_send: std::marker::PhantomData,
                     };
                 }
                 set
             };
-            // SAFETY: `CPU_ZERO`, `CPU_ISSET`, and `CPU_SET` operate on stack-local `cpu_set_t`
-            // with `cpu < libc::CPU_SETSIZE as usize`.
-            #[allow(unsafe_code)]
-            let (narrowed, p_count, non_p_count) = unsafe {
-                let mut narrowed: libc::cpu_set_t = std::mem::zeroed();
-                libc::CPU_ZERO(&mut narrowed);
-                let mut p_count = 0usize;
-                let mut non_p_count = 0usize;
-                for cpu in 0..(libc::CPU_SETSIZE as usize) {
-                    if libc::CPU_ISSET(cpu, &saved) {
-                        if cpulist_contains(p_ranges, cpu) {
-                            libc::CPU_SET(cpu, &mut narrowed);
-                            p_count += 1;
-                        } else {
-                            non_p_count += 1;
-                        }
+            // Prefer exclusive ownership of the dedicated logical CPU on the reserved physical
+            // P-core (whose SMT siblings are excluded from all worker pools via
+            // `pin_current_thread_to_hybrid_workers`). Any fallback path (whether because another
+            // sequential executor holds the lease or because `exec_cpu` is outside `saved`)
+            // excludes every sibling in `part.reserved_physical_core` so it never collides with
+            // the reserved physical core.
+            let partition = hybrid_core_partition();
+            if let Some(part) = partition {
+                // SAFETY: `part.exec_cpu < libc::CPU_SETSIZE as usize` is enforced when building
+                // `HybridCorePartition`.
+                #[allow(unsafe_code)]
+                let exec_allowed = unsafe { libc::CPU_ISSET(part.exec_cpu, &saved) };
+                if exec_allowed
+                    && RESERVED_EXEC_CORE_CLAIMED
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    // SAFETY: `narrowed` holds a single allowed CPU from `saved`.
+                    #[allow(unsafe_code)]
+                    let applied = unsafe {
+                        let mut narrowed: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_ZERO(&mut narrowed);
+                        libc::CPU_SET(part.exec_cpu, &mut narrowed);
+                        libc::sched_setaffinity(
+                            0,
+                            std::mem::size_of::<libc::cpu_set_t>(),
+                            &narrowed,
+                        ) == 0
+                    };
+                    if applied {
+                        return Self {
+                            saved: Some(saved),
+                            owns_exec_core: true,
+                            _not_send: std::marker::PhantomData,
+                        };
                     }
+                    RESERVED_EXEC_CORE_CLAIMED.store(false, std::sync::atomic::Ordering::Release);
                 }
-                (narrowed, p_count, non_p_count)
+            }
+            let current = cpu_set_to_vec(&saved);
+            let target = if let Some(part) = partition {
+                select_hybrid_exec_fallback_p_cpus(&current, p_ranges, part)
+            } else {
+                select_p_core_cpus(&current, p_ranges)
             };
-            if p_count == 0 || non_p_count == 0 {
+            let Some(target) = target else {
                 return Self {
                     saved: None,
+                    owns_exec_core: false,
                     _not_send: std::marker::PhantomData,
                 };
-            }
+            };
+            let narrowed = vec_to_cpu_set(&target);
             // SAFETY: `narrowed` is a valid non-empty subset of `saved` for the calling thread.
             #[allow(unsafe_code)]
             let applied = unsafe {
@@ -301,6 +671,7 @@ impl HybridPCorePinGuard {
             };
             Self {
                 saved: applied.then_some(saved),
+                owns_exec_core: false,
                 _not_send: std::marker::PhantomData,
             }
         }
@@ -316,11 +687,17 @@ impl HybridPCorePinGuard {
 impl Drop for HybridPCorePinGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some(saved) = self.saved {
-            // SAFETY: `saved` is the original mask queried on this same thread (`!Send`).
-            #[allow(unsafe_code)]
-            unsafe {
-                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &saved);
+        {
+            if let Some(saved) = self.saved {
+                // SAFETY: `saved` is the original mask queried on this same thread (`!Send`).
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ =
+                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &saved);
+                }
+            }
+            if self.owns_exec_core {
+                RESERVED_EXEC_CORE_CLAIMED.store(false, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -581,8 +958,11 @@ pub mod backend_read_metrics {
 #[cfg(test)]
 mod tests {
     use super::{
-        HybridPCorePinGuard, parse_linux_cpulist, parse_proc_cpus_allowed_list,
-        resolve_hybrid_fast_cpus, select_p_core_cpus,
+        HybridCorePartition, HybridPCorePinGuard, parse_linux_cpulist,
+        parse_proc_cpus_allowed_list, pin_current_thread_to_hybrid_e_cores,
+        pin_current_thread_to_hybrid_workers, resolve_hybrid_core_partition,
+        resolve_hybrid_fast_cpus, select_hybrid_e_core_or_worker_cpus,
+        select_hybrid_exec_fallback_p_cpus, select_hybrid_worker_cpus, select_p_core_cpus,
     };
 
     #[test]
@@ -622,7 +1002,96 @@ mod tests {
         assert_eq!(select_p_core_cpus(&[0, 2, 4], &p_ranges), None);
         // Pinned exclusively to E-cores: no-op.
         assert_eq!(select_p_core_cpus(&[12, 13, 14, 15], &p_ranges), None);
-        // Smoke-test entering and dropping the RAII guard on the host OS.
-        let _guard = HybridPCorePinGuard::enter();
+        // Smoke-test entering and dropping the RAII guard, and exercise worker/E-core helpers on
+        // dedicated threads outside the guard so they observe the full process affinity mask.
+        {
+            let _guard = HybridPCorePinGuard::enter();
+        }
+        std::thread::spawn(pin_current_thread_to_hybrid_workers)
+            .join()
+            .unwrap();
+        std::thread::spawn(pin_current_thread_to_hybrid_e_cores)
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn resolve_hybrid_core_partition_reserves_one_physical_p_core_and_both_siblings() {
+        // Intel 6P(0-11, SMT pairs (0,1),(2,3),...) + 8E(12-19) host.
+        let all: Vec<usize> = (0..20).collect();
+        let p_ranges = [(0, 11)];
+        let e_ranges = [(12, 19)];
+        let part = resolve_hybrid_core_partition(&all, &p_ranges, &e_ranges, |cpu| {
+            let base = cpu & !1;
+            Some(vec![base, base + 1])
+        })
+        .expect("6P+8E host must produce a partition");
+        assert_eq!(
+            part,
+            HybridCorePartition {
+                exec_cpu: 0,
+                reserved_physical_core: vec![0, 1],
+                e_ranges: vec![(12, 19)],
+            }
+        );
+
+        // Narrower startup mask omitting sibling 1 still retains full SMT sibling list [0, 1]
+        // so wider worker threads cannot land on the reserved physical core's sibling.
+        let subset: Vec<usize> = vec![0, 2, 3, 12, 13];
+        let sub_part = resolve_hybrid_core_partition(&subset, &p_ranges, &e_ranges, |cpu| {
+            let base = cpu & !1;
+            Some(vec![base, base + 1])
+        })
+        .expect("2+ physical P-core subset must produce a partition");
+        assert_eq!(sub_part.exec_cpu, 0);
+        assert_eq!(sub_part.reserved_physical_core, vec![0, 1]);
+
+        // Worker mask excludes both SMT siblings [0, 1].
+        assert_eq!(
+            select_hybrid_worker_cpus(&all, &part),
+            Some((2..20).collect())
+        );
+        // E-core mask selects E-cores when present, and falls back to worker mask (excluding
+        // [0, 1]) when a container mask allows only P-cores (zero E-cores).
+        assert_eq!(
+            select_hybrid_e_core_or_worker_cpus(&all, &part),
+            Some((12..20).collect())
+        );
+        assert_eq!(
+            select_hybrid_e_core_or_worker_cpus(&[0, 1, 2, 3, 4, 5], &part),
+            Some(vec![2, 3, 4, 5])
+        );
+        // Secondary sequential executor fallback excludes reserved SMT sibling 1 even when
+        // exec_cpu 0 was not in the contender's mask ({1, 2, 12} -> {2}), and when no non-reserved
+        // P-core is available falls back to remaining non-reserved CPUs ({1, 12} -> {12}).
+        assert_eq!(
+            select_hybrid_exec_fallback_p_cpus(&[1, 2, 12], &p_ranges, &part),
+            Some(vec![2])
+        );
+        assert_eq!(
+            select_hybrid_exec_fallback_p_cpus(&[1, 12], &p_ranges, &part),
+            Some(vec![12])
+        );
+
+        // Single physical P-core (only siblings 0 and 1 allowed + E-cores): refuses to starve
+        // workers of P-cores.
+        let single_p: Vec<usize> = [0, 1, 12, 13, 14, 15].into();
+        assert_eq!(
+            resolve_hybrid_core_partition(&single_p, &p_ranges, &e_ranges, |_| Some(vec![0, 1])),
+            None
+        );
+
+        // E-cores only: returns None.
+        let e_only: Vec<usize> = (12..20).collect();
+        assert_eq!(
+            resolve_hybrid_core_partition(&e_only, &p_ranges, &e_ranges, |c| Some(vec![c])),
+            None
+        );
+
+        // Unreadable topology: returns None (falls back to all allowed P-cores).
+        assert_eq!(
+            resolve_hybrid_core_partition(&all, &p_ranges, &e_ranges, |_| None),
+            None
+        );
     }
 }

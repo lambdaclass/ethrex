@@ -223,6 +223,7 @@ fn build_trie_warm_pool() -> Option<rayon::ThreadPool> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(ethrex_common::utils::effective_fast_cpus().clamp(2, TRIE_WARM_THREADS))
         .thread_name(|i| format!("trie-warm-{i}"))
+        .start_handler(|_| ethrex_common::utils::pin_current_thread_to_hybrid_workers())
         .build()
         .ok()
 }
@@ -412,6 +413,7 @@ fn shard_queue() -> Option<&'static ShardQueue> {
 /// A shard-read thread. It lives as long as the process, so it runs its RocksDB batched reads
 /// itself.
 fn serve_shard_reads(queue: &'static ShardQueue) {
+    ethrex_common::utils::pin_current_thread_to_hybrid_workers();
     ON_SHARD_READ_THREAD.set(true);
     #[cfg(feature = "rocksdb")]
     crate::backend::rocksdb::read_batches_on_this_thread();
@@ -3466,6 +3468,7 @@ impl Store {
         let last_computed_fkv = store.last_computed_flatkeyvalue.clone();
         let fkv_complete_clone = store.fkv_complete.clone();
         background_threads.push(std::thread::spawn(move || {
+            ethrex_common::utils::pin_current_thread_to_hybrid_e_cores();
             let rx = fkv_rx;
             // Wait for the first Continue to start generation
             loop {
@@ -3497,6 +3500,7 @@ impl Store {
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
         background_threads.push(std::thread::spawn(move || {
+            ethrex_common::utils::pin_current_thread_to_hybrid_workers();
             let rx = persist_rx;
             loop {
                 match rx.recv() {
