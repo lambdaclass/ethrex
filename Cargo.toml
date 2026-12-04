@@ -25,6 +25,7 @@ members = [
   "crates/vm/levm/runner",
   "crates/common/config",
   "tooling/history_validator",
+  "tooling/monitor",
   "tooling/partial",
   "tooling/repl",
   "test",
