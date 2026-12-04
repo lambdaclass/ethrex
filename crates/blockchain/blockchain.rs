@@ -2513,8 +2513,14 @@ impl Blockchain {
                                         }
                                     }
 
-                                    let (root_hash, nodes) =
+                                    let (root_hash, mut nodes) =
                                         trie.collect_changes_since_last_hash(&NativeCrypto);
+                                    // Slots written into an empty storage trie: the account
+                                    // may still have flat rows from a wipe committed before
+                                    // wipes deleted them.
+                                    if storage_root == *EMPTY_TRIE_HASH {
+                                        nodes.push(ethrex_storage::storage_wipe_marker());
+                                    }
                                     results.push((idx, root_hash, nodes));
                                 }
                                 Ok(results)
@@ -2552,13 +2558,16 @@ impl Blockchain {
                     .iter()
                     .map(|(k, v)| (keccak(k), *v))
                     .collect();
-                let (root_hash, nodes) = compute_sharded_storage_root(
+                let (root_hash, mut nodes) = compute_sharded_storage_root(
                     &self.storage,
                     parent_state_root,
                     *hashed_address,
                     storage_root,
                     &hashed_storage,
                 )?;
+                if storage_root == *EMPTY_TRIE_HASH {
+                    nodes.push(ethrex_storage::storage_wipe_marker());
+                }
                 storage_roots[idx] = Some(root_hash);
                 storage_updates.push((*hashed_address, nodes));
             }
@@ -5730,10 +5739,11 @@ fn handle_subtrie(
     let mut state_trie = storage.open_state_trie(parent_state_root)?;
     let mut storage_nodes: Vec<(H256, Vec<TrieNode>)> = vec![];
     let mut accounts: FxHashMap<H256, AccountState> = Default::default();
-    // For each account this shard owns whose storage the block wipes, the storage root the
-    // wipe drops, as of `parent_state_root`. Its slots are deleted when the account's new
-    // storage root resolves (see `Store::with_storage_wipe_deletions`).
-    let mut wiped_storage_roots: FxHashMap<H256, H256> = Default::default();
+    // The accounts this shard owns whose storage the block restarts from the empty root:
+    // it drops a non-empty storage trie, or writes slots into an empty one. Each gets a
+    // storage wipe marker (`ethrex_storage::storage_wipe_marker`) once its storage root
+    // resolves, so its layer hides, and its commit deletes, the account's older flat rows.
+    let mut storage_wipes: FxHashSet<H256> = Default::default();
     let mut expected_shards: FxHashMap<H256, u16> = Default::default();
     let mut storage_state: FxHashMap<H256, PreMerkelizedAccountState> = Default::default();
     let mut received_shards: FxHashMap<H256, u16> = Default::default();
@@ -5950,11 +5960,9 @@ fn handle_subtrie(
                     let account = accounts.get_mut(&prefix).expect("just loaded");
                     // Until the account's storage resolves, which happens once every update
                     // has been routed, its root is the parent's, or empty after an earlier
-                    // wipe in this block, which keeps the parent's recorded here.
+                    // wipe in this block.
                     if account.storage_root != *EMPTY_TRIE_HASH {
-                        wiped_storage_roots
-                            .entry(prefix)
-                            .or_insert(account.storage_root);
+                        storage_wipes.insert(prefix);
                     }
                     account.storage_root = *EMPTY_TRIE_HASH;
                     if expected_shards.insert(prefix, 0xFFFF).is_none() {
@@ -5971,6 +5979,11 @@ fn handle_subtrie(
                         .get(&prefix)
                         .map(|a| a.storage_root)
                         .unwrap_or(*EMPTY_TRIE_HASH);
+                    // Slots written into an empty storage trie: the account may still have flat
+                    // rows from a wipe committed before wipes deleted them.
+                    if storage_root == *EMPTY_TRIE_HASH {
+                        storage_wipes.insert(prefix);
+                    }
 
                     let is_new = !expected_shards.contains_key(&prefix);
                     let mut route_slot =
@@ -6161,16 +6174,10 @@ fn handle_subtrie(
                     } else {
                         *EMPTY_TRIE_HASH
                     };
-                    let nodes = match wiped_storage_roots.remove(&prefix) {
-                        Some(wiped_root) => storage.with_storage_wipe_deletions(
-                            parent_state_root,
-                            prefix,
-                            wiped_root,
-                            state.nodes,
-                        )?,
-                        None => state.nodes,
-                    };
-                    storage_nodes.push((prefix, nodes));
+                    if storage_wipes.remove(&prefix) {
+                        state.nodes.push(ethrex_storage::storage_wipe_marker());
+                    }
+                    storage_nodes.push((prefix, state.nodes));
 
                     // Update account's storage root and re-insert into state trie
                     let old_state = accounts.get_mut(&prefix).expect("loaded in ProcessAccount");
