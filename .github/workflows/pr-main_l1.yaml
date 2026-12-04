@@ -99,7 +99,8 @@ jobs:
 
   simulator:
     # Keeps the crates actors use runnable on Spawned's deterministic simulator:
-    # a direct Tokio task or timer call there fails this job.
+    # a direct Tokio task or timer call, a failing seed or a run that does not
+    # replay identically fails this job.
     name: Deterministic simulation
     runs-on: ubuntu-26.04
     needs: detect-changes
@@ -118,6 +119,21 @@ jobs:
 
       - name: Lint direct Tokio calls (simulator build)
         run: make lint-sim
+
+      # Seed sweeps of the p2p actors on the simulator, run twice in separate
+      # processes: a failure or a difference between the runs fails the job.
+      - name: Simulator tests
+        env:
+          SPAWNED_SIM_TAPE_DIR: ${{ runner.temp }}/sim-tapes
+        run: make test-sim
+
+      - name: Upload failing decision tapes
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v6.0.0
+        with:
+          name: sim-tapes
+          path: ${{ runner.temp }}/sim-tapes
+          if-no-files-found: ignore
 
   test:
     name: Test - ${{ matrix.runner }}

@@ -394,6 +394,10 @@ pub enum ContactValidation {
 pub struct RequestPermit {
     peer_table: PeerTable,
     peer_id: H256,
+    /// The connection the slot was taken on. A node that reconnects gets a new
+    /// entry, and a permit from its old connection must not release a slot
+    /// of the new one.
+    connection_id: Option<ConnectionId>,
 }
 
 /// A peer picked for one request: its node id, a live connection, the permit
@@ -403,10 +407,15 @@ pub struct RequestPermit {
 pub type SelectedPeer = (H256, PeerConnection, RequestPermit, Vec<Capability>);
 
 impl RequestPermit {
-    pub(crate) fn new(peer_table: PeerTable, peer_id: H256) -> Self {
+    pub(crate) fn new(
+        peer_table: PeerTable,
+        peer_id: H256,
+        connection_id: Option<ConnectionId>,
+    ) -> Self {
         Self {
             peer_table,
             peer_id,
+            connection_id,
         }
     }
 }
@@ -423,7 +432,9 @@ impl Drop for RequestPermit {
     fn drop(&mut self) {
         // Fire-and-forget. If the actor mailbox is closed, p2p is already
         // shutting down — the lost decrement is a non-issue.
-        let _ = self.peer_table.dec_requests(self.peer_id);
+        let _ = self
+            .peer_table
+            .dec_requests(self.peer_id, self.connection_id);
     }
 }
 
@@ -437,7 +448,11 @@ pub trait PeerTableServerProtocol: Send + Sync {
     /// Removes `node_id`'s entry if it was registered for `connection_id`, and drops
     /// the node's discv5 session unless another connection still holds the entry.
     fn remove_peer(&self, node_id: H256, connection_id: ConnectionId) -> Result<(), ActorError>;
-    fn dec_requests(&self, node_id: H256) -> Result<(), ActorError>;
+    fn dec_requests(
+        &self,
+        node_id: H256,
+        connection_id: Option<ConnectionId>,
+    ) -> Result<(), ActorError>;
     fn set_unwanted(&self, node_id: H256) -> Result<(), ActorError>;
     fn record_success(&self, node_id: H256) -> Result<(), ActorError>;
     fn record_failure(&self, node_id: H256) -> Result<(), ActorError>;
@@ -684,10 +699,14 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) {
         self.peers.entry(msg.node_id).and_modify(|peer_data| {
+            // A permit taken on an earlier connection of this node: its slot
+            // went with that connection's entry, and releasing it here would
+            // free a slot the new connection still holds.
+            if peer_data.connection_id != msg.connection_id {
+                return;
+            }
             if peer_data.requests <= 0 {
-                // Expected under the reconnect race (stale permit fires
-                // after remove_peer + new_connected_peer), self-heals.
-                // Otherwise points to a bookkeeping bug worth chasing.
+                // Points to a bookkeeping bug worth chasing.
                 tracing::debug!(
                     peer_id = ?msg.node_id,
                     requests = peer_data.requests,
@@ -932,11 +951,17 @@ impl PeerTableServer {
         ctx: &Context<Self>,
     ) -> Option<(H256, PeerConnection, RequestPermit)> {
         let (peer_id, conn) = self.do_get_best_peer(&msg.capabilities)?;
-        self.peers
+        let peer = self
+            .peers
             .get_mut(&peer_id)
-            .expect("peer returned by do_get_best_peer must be present in self.peers")
-            .requests += 1;
-        Some((peer_id, conn, RequestPermit::new(ctx.actor_ref(), peer_id)))
+            .expect("peer returned by do_get_best_peer must be present in self.peers");
+        peer.requests += 1;
+        let connection_id = peer.connection_id;
+        Some((
+            peer_id,
+            conn,
+            RequestPermit::new(ctx.actor_ref(), peer_id, connection_id),
+        ))
     }
 
     #[request_handler]
@@ -946,11 +971,17 @@ impl PeerTableServer {
         ctx: &Context<Self>,
     ) -> Option<(H256, PeerConnection, RequestPermit)> {
         let (peer_id, conn) = self.do_get_best_peer_excluding(&msg.capabilities, &msg.excluded)?;
-        self.peers
+        let peer = self
+            .peers
             .get_mut(&peer_id)
-            .expect("peer returned by do_get_best_peer_excluding must be present in self.peers")
-            .requests += 1;
-        Some((peer_id, conn, RequestPermit::new(ctx.actor_ref(), peer_id)))
+            .expect("peer returned by do_get_best_peer_excluding must be present in self.peers");
+        peer.requests += 1;
+        let connection_id = peer.connection_id;
+        Some((
+            peer_id,
+            conn,
+            RequestPermit::new(ctx.actor_ref(), peer_id, connection_id),
+        ))
     }
 
     #[request_handler]
@@ -962,11 +993,17 @@ impl PeerTableServer {
         let picks = self.do_get_best_n_peers(&msg.capabilities, msg.n);
         let mut out = Vec::with_capacity(picks.len());
         for (peer_id, conn) in picks {
-            self.peers
+            let peer = self
+                .peers
                 .get_mut(&peer_id)
-                .expect("peer returned by do_get_best_n_peers must be present in self.peers")
-                .requests += 1;
-            out.push((peer_id, conn, RequestPermit::new(ctx.actor_ref(), peer_id)));
+                .expect("peer returned by do_get_best_n_peers must be present in self.peers");
+            peer.requests += 1;
+            let connection_id = peer.connection_id;
+            out.push((
+                peer_id,
+                conn,
+                RequestPermit::new(ctx.actor_ref(), peer_id, connection_id),
+            ));
         }
         out
     }
@@ -1092,14 +1129,16 @@ impl PeerTableServer {
         ctx: &Context<Self>,
     ) -> Option<SelectedPeer> {
         let (peer_id, conn, capabilities) = self.do_get_random_peer(msg.capabilities)?;
-        self.peers
+        let peer = self
+            .peers
             .get_mut(&peer_id)
-            .expect("peer returned by do_get_random_peer must be present in self.peers")
-            .requests += 1;
+            .expect("peer returned by do_get_random_peer must be present in self.peers");
+        peer.requests += 1;
+        let connection_id = peer.connection_id;
         Some((
             peer_id,
             conn,
-            RequestPermit::new(ctx.actor_ref(), peer_id),
+            RequestPermit::new(ctx.actor_ref(), peer_id, connection_id),
             capabilities,
         ))
     }

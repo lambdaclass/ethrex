@@ -43,6 +43,9 @@ lint-sim: ## 🧹 Check that actor crates route Tokio calls through spawned_rt
 		cargo clippy $(SIM_CRATES) -F ethrex-p2p/l2 --all-targets -- \
 		-A clippy::all -D clippy::disallowed_methods -D clippy::disallowed_types
 
+test-sim: ## 🧪 Run the deterministic simulator tests twice and compare
+	./scripts/sim_tests.sh
+
 lint: lint-l1 lint-l2 ## 🧹 Linter check
 
 CRATE ?= *

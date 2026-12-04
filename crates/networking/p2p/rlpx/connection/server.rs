@@ -202,6 +202,8 @@ impl PeerConnection {
         let connection = PeerConnectionServer {
             state,
             _admission_permit: Some(admission_permit),
+            #[cfg(test)]
+            fake_wire: None,
         };
         Self {
             handle: connection.start(),
@@ -217,6 +219,8 @@ impl PeerConnection {
         let connection = PeerConnectionServer {
             state,
             _admission_permit: None,
+            #[cfg(test)]
+            fake_wire: None,
         };
         Self {
             handle: connection.start(),
@@ -280,12 +284,51 @@ impl PeerConnection {
         let connection = PeerConnectionServer {
             state: ConnectionState::HandshakeFailed,
             _admission_permit: None,
+            fake_wire: None,
         };
         Self {
             handle: connection.start(),
         }
     }
+
+    /// A connection whose far end is `wire` instead of a socket: it skips the
+    /// handshake, records every message sent to the peer and holds every
+    /// request until the test answers it (or the caller times out). Used by
+    /// the simulator tests in `sim_tests`.
+    #[cfg(spawned_sim)]
+    pub(crate) fn fake(wire: SharedFakeWire) -> PeerConnection {
+        let connection = PeerConnectionServer {
+            state: ConnectionState::HandshakeFailed,
+            _admission_permit: None,
+            fake_wire: Some(wire),
+        };
+        Self {
+            handle: connection.start(),
+        }
+    }
+
+    /// The connection actor behind this handle: clones of one handle share it.
+    #[cfg(spawned_sim)]
+    pub(crate) fn actor_id(&self) -> spawned_concurrency::ActorId {
+        self.handle.id()
+    }
 }
+
+/// The far end of a [`PeerConnection::fake`] connection.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct FakeWire {
+    /// Messages sent to the peer, in order.
+    pub sent: Vec<Message>,
+    /// Requests sent to the peer that the test has not answered yet.
+    pub pending: Vec<(Message, oneshot::Sender<Message>)>,
+    /// Set once the peer has gone: later messages and requests are dropped,
+    /// as a closed socket would drop them.
+    pub closed: bool,
+}
+
+#[cfg(test)]
+pub(crate) type SharedFakeWire = Arc<std::sync::Mutex<FakeWire>>;
 
 #[derive(Debug)]
 pub struct Initiator {
@@ -530,12 +573,19 @@ pub struct PeerConnectionServer {
     /// initiate). Held for the actor's lifetime and released when the actor is dropped, so the
     /// inbound connection count stays bounded. See `P2PContext::inbound_admission`.
     _admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Test-only far end that replaces the socket (see [`PeerConnection::fake`]).
+    #[cfg(test)]
+    fake_wire: Option<SharedFakeWire>,
 }
 
 #[actor(protocol = PeerConnectionServerProtocol, allow_shared_state)]
 impl PeerConnectionServer {
     #[started]
     async fn started(&mut self, ctx: &Context<Self>) {
+        #[cfg(test)]
+        if self.fake_wire.is_some() {
+            return;
+        }
         // Set a default eth version that we can update after we negotiate peer capabilities.
         // This eth version will only be used to encode & decode the initial `Hello` messages.
         let eth_version = Arc::new(RwLock::new(EthCapVersion::default()));
@@ -695,6 +745,14 @@ impl PeerConnectionServer {
         msg: peer_connection_server_protocol::OutgoingMessage,
         ctx: &Context<Self>,
     ) {
+        #[cfg(test)]
+        if let Some(wire) = &self.fake_wire {
+            let mut wire = wire.lock().unwrap_or_else(|p| p.into_inner());
+            if !wire.closed {
+                wire.sent.push(msg.message);
+            }
+            return;
+        }
         if let ConnectionState::Established(ref mut established_state) = self.state {
             trace!(
                 peer=%established_state.node,
@@ -714,6 +772,16 @@ impl PeerConnectionServer {
         msg: peer_connection_server_protocol::OutgoingRequest,
         ctx: &Context<Self>,
     ) {
+        #[cfg(test)]
+        if let Some(wire) = &self.fake_wire {
+            let mut wire = wire.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(sender) = Arc::<oneshot::Sender<Message>>::into_inner(msg.sender)
+                && !wire.closed
+            {
+                wire.pending.push((msg.message, sender));
+            }
+            return;
+        }
         if let ConnectionState::Established(ref mut established_state) = self.state {
             trace!(
                 peer=%established_state.node,
