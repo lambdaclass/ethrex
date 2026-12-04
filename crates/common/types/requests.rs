@@ -194,15 +194,21 @@ impl Deposit {
             INDEX_SIZE,
         ];
 
+        // The 32-byte big-endian word holding `value`. EIP-6110 compares whole words,
+        // so the high bytes of an offset or a size must be zero too.
+        let word = |value: u32| {
+            let mut word = [0u8; WORD];
+            word[U32_TAIL..].copy_from_slice(&value.to_be_bytes());
+            word
+        };
+
         // Validate Offsets & Sizes
         for (i, (expected_offset, expected_size)) in
             OFFSETS.into_iter().zip(SIZES.into_iter()).enumerate()
         {
             let offset = fixed_bytes::<WORD>(data, i * WORD)?;
             let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;
-            if offset[U32_TAIL..] != expected_offset.to_be_bytes()
-                || size[U32_TAIL..] != expected_size.to_be_bytes()
-            {
+            if offset != word(expected_offset) || size != word(expected_size) {
                 return None;
             }
         }
@@ -267,4 +273,70 @@ pub fn compute_requests_hash(requests: &[EncodedRequests]) -> H256 {
         }
     }
     H256::from_slice(&hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The data of a `DepositEvent` log in the canonical ABI layout.
+    fn deposit_event_data() -> Vec<u8> {
+        let fields: [(u64, &[u8], usize); 5] = [
+            (160, &[0x11; 48], 64),
+            (256, &[0x22; 32], 32),
+            (320, &32_000_000_000u64.to_le_bytes(), 32),
+            (384, &[0x33; 96], 96),
+            (512, &7u64.to_le_bytes(), 32),
+        ];
+        let mut data = Vec::with_capacity(576);
+        for (offset, _, _) in fields {
+            data.extend_from_slice(&[0; 24]);
+            data.extend_from_slice(&offset.to_be_bytes());
+        }
+        for (_, field, padded) in fields {
+            data.extend_from_slice(&[0; 24]);
+            data.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            data.extend_from_slice(field);
+            data.resize(data.len() + padded - field.len(), 0);
+        }
+        data
+    }
+
+    #[test]
+    fn deposit_event_in_canonical_layout_is_parsed() {
+        let deposit = Deposit::from_abi_byte_array(&deposit_event_data()).unwrap();
+        assert_eq!(deposit.pub_key, [0x11; 48]);
+        assert_eq!(deposit.withdrawal_credentials, [0x22; 32]);
+        assert_eq!(deposit.amount, 32_000_000_000);
+        assert_eq!(deposit.signature, [0x33; 96]);
+        assert_eq!(deposit.index, 7);
+    }
+
+    #[test]
+    fn deposit_event_with_high_bytes_in_an_offset_is_rejected() {
+        // Each offset word, with a nonzero byte above its low 4 bytes.
+        for word in 0..5 {
+            let mut data = deposit_event_data();
+            data[word * 32 + 27] = 1;
+            assert!(
+                Deposit::from_abi_byte_array(&data).is_none(),
+                "offset {word}"
+            );
+        }
+    }
+
+    #[test]
+    fn deposit_event_with_high_bytes_in_a_size_is_rejected() {
+        // Each size word, with a nonzero byte above its low 4 bytes, then in its top byte.
+        for offset in [160, 256, 320, 384, 512] {
+            for byte in [0, 27] {
+                let mut data = deposit_event_data();
+                data[offset + byte] = 1;
+                assert!(
+                    Deposit::from_abi_byte_array(&data).is_none(),
+                    "size at {offset}"
+                );
+            }
+        }
+    }
 }
