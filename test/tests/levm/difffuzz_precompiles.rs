@@ -3,10 +3,12 @@
 //!
 //! Every input goes through LEVM's precompile dispatch, `execute_precompile`, with a gas limit,
 //! the way a CALL reaches it: once without a precompile cache, then twice through one cache (a
-//! miss and, for cacheable inputs, a hit). The observable outcome, the output bytes and the gas
-//! charged or a failure, must match an independent model written from the EIPs, whose gas is the
-//! EIP formula rather than LEVM's constants. A failure consumes all the gas the call forwarded,
-//! so a failing case compares only the failure itself.
+//! miss and, for cacheable inputs, a hit), and the result goes through the VM's own handler,
+//! `VM::handle_precompile_result`, as the calling frame would see it. That outcome must match an
+//! independent model written from the EIPs, whose gas is the EIP formula rather than LEVM's
+//! constants: on success the output and the gas used; on failure an exceptional halt that
+//! consumes all the gas the call was given. An error that propagates out of the call instead (an
+//! internal error) is always a mismatch.
 //!
 //! - ECRECOVER: `NativeCrypto` (libsecp256k1) against public key recovery written on `k256`
 //!   field and group arithmetic, `Q = r^-1 (s R - e G)`, hashed with `tiny-keccak`. Signatures
@@ -20,9 +22,12 @@
 //!   across the 512-byte threshold under which LEVM skips the precompile cache.
 //! - IDENTITY: the input itself, with the word-based gas.
 //! - MODEXP: the whole precompile, which `crypto::difffuzz_crypto` checks only at the `Crypto`
-//!   API: EIP-198 parsing with zero-filled missing bytes, the EIP-7823 1024-byte bounds and the
-//!   EIP-7883 gas, against `num-bigint`. Declared lengths of 0 to 1024 and past the bound,
-//!   exponents longer than 32 bytes with a zero head, and truncated or extended inputs.
+//!   API: EIP-198 parsing with zero-filled missing bytes, against `num-bigint`. Every input runs
+//!   at Paris and Prague (EIP-2565 pricing, no length bound), Osaka (EIP-7823 1024-byte bounds,
+//!   EIP-7883 pricing) and the latest fork, so each one crosses the Osaka transition. Declared
+//!   lengths of 0 to 1024, just past the bound and absurd, exponents longer than 32 bytes with a
+//!   zero head, and truncated or extended inputs. EIP-198's own pricing (Byzantium to Berlin) is
+//!   modelled too, in an ignored test: ethrex executes post-merge forks only.
 //! - BLAKE2F: LEVM's `blake2b_f` against an RFC 7693 compression function written here (checked
 //!   against the RFC's BLAKE2b-512("abc") digest first), with round counts of 0, 1, 12, 2^32 - 1
 //!   and in between, final flags 0, 1, 2, 0x80 and 0xff, counters near 2^64, and inputs one byte
@@ -33,8 +38,13 @@
 //!   arithmetic, with the curve equation checked on `num-bigint`. Signatures are real, then
 //!   corrupted: `r` or `s` at 0, n, n + 1 and 2^256 - 1, high-s malleated signatures (valid
 //!   under EIP-7951), public keys at (0, 0), off the curve, with a coordinate at or above p,
-//!   negated or wrong, keys built so that `R'` is the point at infinity, messages at or above
-//!   n, and inputs of every length but 160.
+//!   negated or wrong, keys built so that `R'` is the point at infinity, signatures built so
+//!   that `R'.x` is at or above n (valid only with `r = R'.x - n`; one x in 2^32, never hit at
+//!   random), messages at or above n, and inputs of every length but 160. The independent
+//!   comparison is `NativeCrypto` (aws-lc-rs) against the model. The trait-default provider runs
+//!   the same RustCrypto `p256` field and group arithmetic as the model, so for it the check
+//!   covers the EIP-7951 logic around that arithmetic (range checks, curve and infinity checks,
+//!   the `mod n` comparison) but not the arithmetic itself.
 //!
 //! Gas limits are drawn around each case's cost: generous, exact, one short and zero.
 //!
@@ -52,9 +62,13 @@
 use bitcoin_hashes::{Hash, ripemd160, sha256};
 use ethrex_common::{Address, types::Fork};
 use ethrex_crypto::{Crypto, NativeCrypto};
-use ethrex_levm::precompiles::{
-    BLAKE2F, ECRECOVER, IDENTITY, MODEXP, P256VERIFY, PrecompileCache, RIPEMD_160, SHA2_256,
-    execute_precompile,
+use ethrex_levm::{
+    errors::{TxResult, VMError},
+    precompiles::{
+        BLAKE2F, ECRECOVER, IDENTITY, MODEXP, P256VERIFY, PrecompileCache, RIPEMD_160, SHA2_256,
+        execute_precompile,
+    },
+    vm::VM,
 };
 use num_bigint::BigUint;
 use tiny_keccak::{Hasher, Keccak};
@@ -87,11 +101,21 @@ impl Rng {
     }
 }
 
-/// What a CALL to the precompile observes: the output and the gas charged, or a failure.
-pub(crate) type Outcome = Result<(Vec<u8>, u64), ()>;
+/// What a CALL to the precompile observes, as LEVM's call path reports it
+/// (`VM::handle_precompile_result`): the output and the gas used on success; on an exceptional
+/// halt, an empty output and all the gas the call was given (the EIPs' "consumes all gas"); or
+/// an error that propagates out of the call instead of failing it, which no input should cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Success { output: Vec<u8>, gas_used: u64 },
+    Halt { gas_used: u64 },
+    Propagated(String),
+}
 
-/// Runs `input` through LEVM's precompile dispatch at Osaka with `gas_limit`.
-pub(crate) fn levm(
+/// Runs `input` through LEVM's precompile dispatch with `gas_limit`, and turns the result into
+/// what the calling frame sees with the VM's own handler.
+pub(crate) fn levm_at(
+    fork: Fork,
     address: Address,
     input: &[u8],
     gas_limit: u64,
@@ -99,18 +123,75 @@ pub(crate) fn levm(
     cache: Option<&PrecompileCache>,
 ) -> Outcome {
     let mut gas = gas_limit;
-    execute_precompile(address, input, &mut gas, Fork::Osaka, cache, crypto, None)
-        .map(|out| (out.to_vec(), gas_limit - gas))
-        .map_err(|_| ())
+    let result = execute_precompile(address, input, &mut gas, fork, cache, crypto, None);
+    match VM::handle_precompile_result(result, gas_limit, gas) {
+        Ok(ctx) => match ctx.result {
+            TxResult::Success => Outcome::Success {
+                output: ctx.output.to_vec(),
+                gas_used: ctx.gas_used,
+            },
+            TxResult::Revert(VMError::ExceptionalHalt(_)) if ctx.output.is_empty() => {
+                Outcome::Halt {
+                    gas_used: ctx.gas_used,
+                }
+            }
+            TxResult::Revert(e) => Outcome::Propagated(format!("unexpected revert: {e:?}")),
+        },
+        Err(e) => Outcome::Propagated(format!("{e:?}")),
+    }
 }
 
 /// The model's outcome: `cost` is the EIP gas formula, `output` is `None` when the call fails
-/// regardless of gas.
+/// regardless of gas. A failure consumes the whole `gas_limit`.
 pub(crate) fn expected(cost: u64, output: Option<Vec<u8>>, gas_limit: u64) -> Outcome {
     match output {
-        Some(out) if gas_limit >= cost => Ok((out, cost)),
-        _ => Err(()),
+        Some(output) if gas_limit >= cost => Outcome::Success {
+            output,
+            gas_used: cost,
+        },
+        _ => halt(gas_limit),
     }
+}
+
+/// A failed call: it consumes all the gas it was given.
+pub(crate) fn halt(gas_limit: u64) -> Outcome {
+    Outcome::Halt {
+        gas_used: gas_limit,
+    }
+}
+
+/// The last `Fork` variant, read from serde's list of expected variants so that a fork added
+/// after this was written is picked up without an edit.
+pub(crate) fn latest_fork() -> Fork {
+    *all_forks().last().expect("Fork has variants")
+}
+
+/// Every `Fork` variant, in declaration order (from serde's "expected one of" list).
+pub(crate) fn all_forks() -> Vec<Fork> {
+    let err = serde_json::from_str::<Fork>("\"\"").expect_err("the empty name is no fork");
+    let msg = err.to_string();
+    let (_, list) = msg
+        .split_once("expected one of")
+        .unwrap_or_else(|| panic!("no variant list in {msg:?}"));
+    let forks: Vec<Fork> = list
+        .split('`')
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(|name| serde_json::from_str(&format!("\"{name}\"")).expect("a listed variant"))
+        .collect();
+    assert!(
+        forks.windows(2).all(|w| w[0] < w[1]),
+        "forks out of order: {forks:?}"
+    );
+    forks
+}
+
+/// The forks ethrex executes: Paris (the Merge) and later. LEVM documents pre-merge forks as
+/// unsupported.
+pub(crate) fn supported_forks() -> Vec<Fork> {
+    all_forks()
+        .into_iter()
+        .filter(|f| *f >= Fork::Paris)
+        .collect()
 }
 
 /// A gas limit around `cost`: mostly generous, sometimes exact, one short or zero.
@@ -126,15 +207,44 @@ pub(crate) fn gas_limit(r: &mut Rng, cost: u64) -> u64 {
 
 fn fmt_outcome(o: &Result<Outcome, String>) -> String {
     match o {
-        Ok(Ok((out, gas))) => format!("ok(out={} gas={gas})", hex(out)),
-        Ok(Err(())) => "failure".into(),
+        Ok(Outcome::Success { output, gas_used }) => {
+            format!("ok(out={} gas={gas_used})", hex(output))
+        }
+        Ok(Outcome::Halt { gas_used }) => format!("halt(gas={gas_used})"),
+        Ok(Outcome::Propagated(e)) => format!("PROPAGATED({e})"),
         Err(panic) => format!("PANIC({panic})"),
     }
 }
 
-/// Compares one case through every provider, without a cache and through a fresh cache twice.
-/// Returns whether all of them matched.
+/// Compares one case at Osaka; see [`check_case_at`].
 pub(crate) fn check_case(
+    name: &str,
+    address: Address,
+    input: &[u8],
+    gas_limit: u64,
+    expected: &Outcome,
+    providers: &[(&str, &dyn Crypto)],
+    bad: &mut usize,
+) {
+    check_case_at(
+        Fork::Osaka,
+        name,
+        address,
+        input,
+        gas_limit,
+        expected,
+        providers,
+        bad,
+    );
+}
+
+/// Compares one case at `fork` through every provider, without a cache and through a fresh cache
+/// twice (a miss, then a hit for a cacheable success), counting mismatches in `bad`. Each
+/// mismatch prints a line `NAME (provider, path) MISMATCH ... levm=... expected=...`, the first
+/// 20 of them; the planted-bug runner matches these lines.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_case_at(
+    fork: Fork,
     name: &str,
     address: Address,
     input: &[u8],
@@ -145,27 +255,19 @@ pub(crate) fn check_case(
 ) {
     for (provider, crypto) in providers {
         let cache = PrecompileCache::new();
+        let run = |cache| guarded(|| levm_at(fork, address, input, gas_limit, *crypto, cache));
         let runs = [
-            (
-                "uncached",
-                guarded(|| levm(address, input, gas_limit, *crypto, None)),
-            ),
-            (
-                "cache miss",
-                guarded(|| levm(address, input, gas_limit, *crypto, Some(&cache))),
-            ),
-            (
-                "cache hit",
-                guarded(|| levm(address, input, gas_limit, *crypto, Some(&cache))),
-            ),
+            ("uncached", run(None)),
+            ("cache miss", run(Some(&cache))),
+            ("cache hit", run(Some(&cache))),
         ];
         for (path, got) in runs {
             if got.as_ref() != Ok(expected) {
                 *bad += 1;
                 if *bad <= 20 {
                     eprintln!(
-                        "{name} ({provider}, {path}) MISMATCH input={} gas_limit={gas_limit} \
-                         levm={} expected={}",
+                        "{name} ({provider}, {path}) MISMATCH fork={fork:?} input={} \
+                         gas_limit={gas_limit} levm={} expected={}",
                         hex(input),
                         fmt_outcome(&got),
                         fmt_outcome(&Ok(expected.clone()))
@@ -488,60 +590,110 @@ fn hashes_check(r: &mut Rng, n: usize, max: usize) -> usize {
 
 // ------------------------------------------------------------------ MODEXP
 
-fn bit_len(bytes: &[u8]) -> u64 {
-    BigUint::from_bytes_be(bytes).bits()
+/// The index of the highest set bit, 0 for zero: EIP-198's `log2` of the exponent's head.
+fn msb(bytes: &[u8]) -> u64 {
+    BigUint::from_bytes_be(bytes).bits().saturating_sub(1)
 }
 
-/// EIP-198 input parsing with EIP-7823 bounds and EIP-7883 (Osaka) gas: `(cost, output)`, or
-/// `None` when a declared length exceeds 1024 bytes. Operand bytes past the end of the input read
-/// as zero. For an exponent longer than 32 bytes whose first 32 bytes are zero, the iteration
-/// count is `16 * (len - 32)`, as EIP-198 defines the adjusted exponent length; EIP-7883's
-/// pseudo-code would subtract one more.
-fn modexp_model(input: &[u8]) -> Option<(u64, Vec<u8>)> {
-    let read = |start: usize, len: usize| -> Vec<u8> {
+/// The three declared lengths, the input read with zeros past its end, and its operands.
+struct ModexpInput<'a> {
+    input: &'a [u8],
+    lens: [BigUint; 3],
+}
+
+impl<'a> ModexpInput<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        let lens = [0, 1, 2].map(|i| BigUint::from_bytes_be(&Self::read(input, 32 * i, 32)));
+        Self { input, lens }
+    }
+
+    fn read(input: &[u8], start: usize, len: usize) -> Vec<u8> {
         (start..start + len)
             .map(|i| input.get(i).copied().unwrap_or(0))
             .collect()
-    };
-    let lens: Vec<BigUint> = (0..3)
-        .map(|i| BigUint::from_bytes_be(&read(32 * i, 32)))
-        .collect();
-    if lens.iter().any(|l| *l > BigUint::from(1024u32)) {
+    }
+
+    /// The first 32 bytes of the exponent (fewer if it is shorter), zero-filled.
+    fn exp_head(&self) -> Vec<u8> {
+        let head_len = self.lens[1].clone().min(BigUint::from(32u8));
+        let head_len = usize::try_from(&head_len).unwrap();
+        match usize::try_from(&self.lens[0]) {
+            Ok(b_len) => Self::read(self.input, 96usize.saturating_add(b_len), head_len),
+            // The exponent starts past any input: it reads as zeros.
+            Err(_) => vec![0; head_len],
+        }
+    }
+}
+
+/// The MODEXP gas at `fork`, as an unbounded integer; `None` when the call fails whatever the gas
+/// (from Osaka, a declared length over EIP-7823's 1024 bytes).
+///
+/// - EIP-198 (Byzantium): `mult_complexity(max(b, m)) * max(adjusted_exp_len, 1) / 20`, with the
+///   piecewise `x^2`, `x^2/4 + 96x - 3072`, `x^2/16 + 480x - 199680`.
+/// - EIP-2565 (Berlin): `max(200, ceil(max(b, m) / 8)^2 * max(iterations, 1) / 3)`.
+/// - EIP-7883 (Osaka): `max(500, c * max(iterations, 1))` with `c = 16` up to 32 bytes and
+///   `2 * ceil(max(b, m) / 8)^2` above, and a factor of 16 instead of 8 per exponent byte past 32.
+///
+/// `adjusted_exp_len` / `iterations` is `msb(exp)` for an exponent of at most 32 bytes and
+/// `factor * (e - 32) + msb(head)` past that, with `msb(0) = 0` as EIP-198 defines it (EIP-7883's
+/// pseudo-code would subtract one more for a zero head).
+fn modexp_cost(m: &ModexpInput, fork: Fork) -> Option<BigUint> {
+    let [b_len, e_len, m_len] = &m.lens;
+    let limit = BigUint::from(1024u32);
+    if fork >= Fork::Osaka && (*b_len > limit || *e_len > limit || *m_len > limit) {
         return None;
     }
-    let [b_len, e_len, m_len] =
-        [0, 1, 2].map(|i| usize::try_from(&lens[i]).expect("bounded by 1024"));
-    let base = read(96, b_len);
-    let exp = read(96 + b_len, e_len);
-    let modulus = read(96 + b_len + e_len, m_len);
-
-    let max_len = b_len.max(m_len) as u64;
-    let complexity = if max_len > 32 {
-        2 * max_len.div_ceil(8).pow(2)
+    let big = |v: u64| BigUint::from(v);
+    let max_len = b_len.max(m_len).clone();
+    let factor = if fork >= Fork::Osaka { 16u8 } else { 8 };
+    let head = msb(&m.exp_head());
+    let iterations = if *e_len <= big(32) {
+        big(head)
     } else {
-        16
-    };
-    let head = &exp[..e_len.min(32)];
-    let head_msb = bit_len(head).saturating_sub(1);
-    let iterations = if e_len <= 32 {
-        head_msb
-    } else {
-        16 * (e_len as u64 - 32) + head_msb
+        (e_len - 32u8) * factor + head
     }
-    .max(1);
-    let cost = (complexity * iterations).max(500);
+    .max(big(1));
+    let words = (&max_len + 7u8) / 8u8;
+    Some(if fork >= Fork::Osaka {
+        let complexity = if max_len > big(32) {
+            &words * &words * 2u8
+        } else {
+            big(16)
+        };
+        (complexity * iterations).max(big(500))
+    } else if fork >= Fork::Berlin {
+        (&words * &words * iterations / 3u8).max(big(200))
+    } else {
+        let x = &max_len;
+        let complexity = if *x <= big(64) {
+            x * x
+        } else if *x <= big(1024) {
+            x * x / 4u8 + x * 96u8 - 3072u32
+        } else {
+            x * x / 16u8 + x * 480u32 - 199_680u32
+        };
+        complexity * iterations / 20u8
+    })
+}
 
-    let m = BigUint::from_bytes_be(&modulus);
+/// EIP-198's output: `base^exp mod m` left-padded to the modulus length, zeros for a zero
+/// modulus. Only called with lengths a test can afford.
+fn modexp_output(m: &ModexpInput) -> Vec<u8> {
+    let [b_len, e_len, m_len] = m.lens.clone().map(|l| usize::try_from(&l).unwrap());
+    let base = ModexpInput::read(m.input, 96, b_len);
+    let exp = ModexpInput::read(m.input, 96 + b_len, e_len);
+    let modulus = ModexpInput::read(m.input, 96 + b_len + e_len, m_len);
+    let md = BigUint::from_bytes_be(&modulus);
     let mut out = vec![0u8; m_len];
-    if m != BigUint::ZERO {
+    if md != BigUint::ZERO {
         let v = BigUint::from_bytes_be(&base)
-            .modpow(&BigUint::from_bytes_be(&exp), &m)
+            .modpow(&BigUint::from_bytes_be(&exp), &md)
             .to_bytes_be();
         if v != [0] {
             out[m_len - v.len()..].copy_from_slice(&v);
         }
     }
-    Some((cost, out))
+    out
 }
 
 /// A big-endian operand of `len` bytes: zero, all ones, a power of two, small, or random.
@@ -568,10 +720,12 @@ fn modexp_operand(r: &mut Rng, len: usize) -> Vec<u8> {
 }
 
 fn modexp_gen(r: &mut Rng, max_len: usize, heavy: bool) -> Vec<u8> {
-    let len = |r: &mut Rng| match r.below(8) {
+    let len = |r: &mut Rng| match r.below(10) {
         0 => 0,
-        1 => r.pick(&[1usize, 31, 32, 33, 64, 65]),
+        1 => r.pick(&[1usize, 31, 32, 33, 63, 64, 65]),
         2 => max_len.saturating_sub(r.below(2) as usize),
+        // Past the EIP-7823 bound: a failure from Osaka on, a priced call before it.
+        3 if r.below(4) == 0 => 1025 + r.below(80) as usize,
         _ => r.below(max_len.min(64) as u64 + 1) as usize,
     };
     let (b_len, e_len, m_len) = (len(r), len(r), len(r));
@@ -609,29 +763,62 @@ fn modexp_gen(r: &mut Rng, max_len: usize, heavy: bool) -> Vec<u8> {
     input
 }
 
-fn modexp_check(r: &mut Rng, n: usize, max_len: usize, heavy: bool) -> usize {
+/// Calls dearer than this are given less gas than they cost, so neither side computes them.
+const MODEXP_MAX_COMPUTED_COST: u64 = 1 << 30;
+
+/// The forks MODEXP's pricing is checked at: the first one ethrex supports (Paris, under the
+/// EIP-2565 pricing), the last one before Osaka, Osaka, and the latest.
+fn modexp_forks() -> [Fork; 4] {
+    [Fork::Paris, Fork::Prague, Fork::Osaka, latest_fork()]
+}
+
+/// Checks `n` inputs, each at every fork of `forks`, so every input crosses the Osaka transition.
+fn modexp_check(r: &mut Rng, n: usize, max_len: usize, heavy: bool, forks: &[Fork]) -> usize {
     let providers: [(&str, &dyn Crypto); 1] = [("NativeCrypto", &NativeCrypto)];
     let mut bad = 0;
     for _ in 0..n {
         let input = modexp_gen(r, max_len, heavy);
-        let (gas, exp) = match modexp_model(&input) {
-            Some((cost, out)) => {
-                let gas = gas_limit(r, cost);
-                (gas, expected(cost, Some(out), gas))
-            }
-            None => (1 << 40, Err(())),
-        };
-        check_case(
-            "MODEXP",
-            MODEXP.address,
-            &input,
-            gas,
-            &exp,
-            &providers,
-            &mut bad,
-        );
+        let m = ModexpInput::new(&input);
+        for &fork in forks {
+            let (gas, exp) = match modexp_cost(&m, fork) {
+                None => (1 << 40, halt(1 << 40)),
+                Some(cost) => match u64::try_from(&cost) {
+                    Ok(cost) if cost <= MODEXP_MAX_COMPUTED_COST => {
+                        let gas = gas_limit(r, cost);
+                        let out = (gas >= cost).then(|| modexp_output(&m));
+                        (gas, expected(cost, out, gas))
+                    }
+                    // Too dear to compute: short of gas, the call must fail before any work.
+                    _ => {
+                        let gas = r.below(MODEXP_MAX_COMPUTED_COST);
+                        (gas, halt(gas))
+                    }
+                },
+            };
+            check_case_at(
+                fork,
+                "MODEXP",
+                MODEXP.address,
+                &input,
+                gas,
+                &exp,
+                &providers,
+                &mut bad,
+            );
+        }
     }
     bad
+}
+
+/// EIP-198 pricing, from Byzantium to Berlin. ethrex is a post-merge client (see the LEVM crate
+/// docs, "Supported Forks"), and LEVM prices MODEXP by EIP-2565 at every fork before Osaka, so
+/// this fails by design; it documents the gap and checks the EIP-198 model for whoever adds
+/// pre-merge execution.
+#[test]
+#[ignore = "pre-merge forks are unsupported: LEVM applies EIP-2565 pricing before Berlin too"]
+fn difffuzz_modexp_eip198_byzantium() {
+    let mut r = Rng(0x0198_0198);
+    assert_eq!(modexp_check(&mut r, 200, 256, false, &[Fork::Byzantium]), 0);
 }
 
 // ------------------------------------------------------------------ BLAKE2F
@@ -780,7 +967,7 @@ fn blake2f_check(r: &mut Rng, n: usize, max_rounds: u32) -> usize {
         let (gas, exp) = if cost > u64::from(max_rounds) && input.len() == 213 {
             // Too many rounds to compute: short of gas, the call must fail before any work.
             let gas = r.below(cost);
-            (gas, Err(()))
+            (gas, halt(gas))
         } else {
             let gas = gas_limit(r, cost);
             (gas, expected(cost, blake2f_model(&input), gas))
@@ -893,7 +1080,7 @@ fn p256_gen(r: &mut Rng) -> Vec<u8> {
     input.extend_from_slice(&sig.to_bytes());
     input.extend_from_slice(&pk.as_bytes()[1..]);
     for _ in 0..=r.below(2) {
-        match r.below(15) {
+        match r.below(16) {
             0..=2 => {} // valid
             3 => {
                 // EIP-7951 accepts both s and n - s.
@@ -936,6 +1123,10 @@ fn p256_gen(r: &mut Rng) -> Vec<u8> {
             }
             12 => input[..32].copy_from_slice(&r.word()), // signed a different message
             13 => input = p256_infinity(r),
+            14 => {
+                let variant = r.below(4).min(2); // valid half the time
+                input = p256_x_above_n(r, variant);
+            }
             _ => input = r.bytes(160),
         }
     }
@@ -949,6 +1140,62 @@ fn p256_gen(r: &mut Rng) -> Vec<u8> {
         input.resize(len, r.next() as u8);
     }
     input
+}
+
+/// A signature whose `R'` has an x coordinate at or above n, so that EIP-7951's `R'.x mod n == r`
+/// holds only for `r = R'.x - n`. About one x in 2^32 is that large, so real signatures never
+/// reach it. With `R = (x, y)` for such an x, `Q = r^-1 (s R - h G)` makes
+/// `h s^-1 G + r s^-1 Q = R`. `variant` 0 is that valid signature; 1 puts the unreduced `R'.x`
+/// in `r` (at or above n: invalid); 2 uses `r + 1` (invalid).
+fn p256_x_above_n(r: &mut Rng, variant: u64) -> Vec<u8> {
+    use p256::{
+        AffinePoint, ProjectivePoint, Scalar,
+        elliptic_curve::{
+            Field, PrimeField, point::DecompressPoint, sec1::ToEncodedPoint, subtle::Choice,
+        },
+    };
+    let n = big(P256_N);
+    let p = big(P256_P);
+    loop {
+        let t = BigUint::from_bytes_be(&r.bytes(28)) % (&p - &n);
+        if t == BigUint::ZERO {
+            continue;
+        }
+        let x = be(&(&n + &t));
+        let Some(big_r) = Option::<AffinePoint>::from(AffinePoint::decompress(
+            p256::FieldBytes::from_slice(&x),
+            Choice::from(r.below(2) as u8),
+        )) else {
+            continue;
+        };
+        let r_s = Option::<Scalar>::from(Scalar::from_repr(*p256::FieldBytes::from_slice(&be(&t))))
+            .expect("p - n < n");
+        let (h, s) = (
+            Scalar::random(&mut RngCore(r)),
+            Scalar::random(&mut RngCore(r)),
+        );
+        if bool::from(s.is_zero()) {
+            continue;
+        }
+        let r_inv = Option::<Scalar>::from(r_s.invert()).expect("t is non-zero");
+        let q = ((ProjectivePoint::from(big_r) * s - ProjectivePoint::GENERATOR * h) * r_inv)
+            .to_affine();
+        let r_field = match variant {
+            0 => be(&t),
+            1 => x,
+            _ => be(&(&t + 1u8)),
+        };
+        let mut input = h.to_repr().to_vec();
+        input.extend_from_slice(&r_field);
+        input.extend_from_slice(&s.to_repr());
+        input.extend_from_slice(&q.to_encoded_point(false).as_bytes()[1..]);
+        assert_eq!(
+            p256_model(&input).is_empty(),
+            variant != 0,
+            "built so that R'.x >= n"
+        );
+        return input;
+    }
 }
 
 /// An input whose `R' = h s^-1 G + r s^-1 Q` is the point at infinity: `Q = -(h / r) G`.
@@ -1018,7 +1265,7 @@ pub(crate) fn difffuzz_precompiles_quick() {
 
     let (recovered, bad_ecrecover) = ecrecover_check(&mut r, 2000 / QUICK_DIVISOR);
     let bad_hashes = hashes_check(&mut r, 2000 / QUICK_DIVISOR, 5000);
-    let bad_modexp = modexp_check(&mut r, 1000 / QUICK_DIVISOR, 1024, false);
+    let bad_modexp = modexp_check(&mut r, 400 / QUICK_DIVISOR, 1024, false, &modexp_forks());
     let bad_blake2f = blake2f_check(&mut r, 2000 / QUICK_DIVISOR, 2000);
     let (valid, bad_p256) = p256_check(&mut r, 2000 / QUICK_DIVISOR);
     eprintln!(
@@ -1056,7 +1303,7 @@ fn difffuzz_precompiles_long() {
                 while std::time::Instant::now() < deadline {
                     bad += ecrecover_check(&mut r, 200).1;
                     bad += hashes_check(&mut r, 200, 50_000);
-                    bad += modexp_check(&mut r, 200, 1024, true);
+                    bad += modexp_check(&mut r, 50, 1024, true, &modexp_forks());
                     bad += blake2f_check(&mut r, 200, 1 << 16);
                     bad += p256_check(&mut r, 200).1;
                     cases += 1000;

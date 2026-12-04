@@ -36,11 +36,12 @@ fn reference(input: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Runs `input` through LEVM's precompile dispatch. A success must charge the EIP-2537 gas,
-/// `32600 k + 37700`; any other charge panics, which counts as a mismatch.
+/// `32600 k + 37700`; any other charge, or an internal error rather than a rejection, panics,
+/// which counts as a mismatch.
 fn levm(input: &[u8]) -> Option<Vec<u8>> {
     let limit = 1u64 << 40;
     let mut gas = limit;
-    let out = execute_precompile(
+    let result = execute_precompile(
         BLS12_PAIRING_CHECK.address,
         input,
         &mut gas,
@@ -48,9 +49,13 @@ fn levm(input: &[u8]) -> Option<Vec<u8>> {
         None,
         &NativeCrypto,
         None,
-    )
-    .ok()
-    .map(|b| b.to_vec());
+    );
+    if let Err(e) = &result
+        && e.should_propagate()
+    {
+        panic!("internal error: {e:?}");
+    }
+    let out = result.ok().map(|b| b.to_vec());
     let cost = 32_600 * (input.len() / 384) as u64 + 37_700;
     if out.is_some() && limit - gas != cost {
         panic!("charged {} gas instead of {cost}", limit - gas);
