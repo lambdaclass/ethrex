@@ -1261,6 +1261,7 @@ async fn send_all_pooled_tx_hashes(
                 txs.iter().map(|tx| tx.hash(&NativeCrypto)).collect(),
                 state.node.node_id(),
             )
+            .await
             .map_err(|e| PeerConnectionError::BroadcastError(e.to_string()))?;
         send_tx_hashes(
             txs,
@@ -1881,11 +1882,13 @@ async fn handle_incoming_message(
                     .map(|tx| tx.hash(&NativeCrypto))
                     .collect();
 
-                // Tell the broadcaster right away that the peer knows these, before
-                // any of them can reach the pool: it only tracks hashes to avoid
-                // re-broadcasting to the sender, and the actual broadcast happens on
-                // a periodic timer that queries the mempool directly. Those the pool
-                // does not keep are forgotten again once insertion is done.
+                // Tell the broadcaster that the peer knows these, and wait for it to
+                // have recorded them before any of them can reach the pool: the
+                // broadcast runs on a timer that reads the pool, and a tick queued
+                // ahead of the record would otherwise send them back to this peer.
+                // The request is sent here, in message order; the admission task
+                // below awaits its reply. Those the pool does not keep are
+                // forgotten again once insertion is done.
                 let peer_id = state.node.node_id();
                 let marked = state.tx_broadcaster.add_txs(tx_hashes.clone(), peer_id);
 
@@ -1897,6 +1900,11 @@ async fn handle_incoming_message(
                 #[cfg(feature = "l2")]
                 let is_l2_mode = state.l2_state.is_supported();
                 spawned_rt::tasks::spawn(async move {
+                    if let Err(e) = marked.await {
+                        // Only if the broadcaster is gone or too busy to answer in
+                        // time; admit them anyway, as before the wait was added.
+                        debug!(peer=%peer, error=%e, "Failed to mark transactions as known");
+                    }
                     for tx in txs.transactions {
                         #[cfg(feature = "l2")]
                         if (is_l2_mode && matches!(tx, Transaction::EIP4844Transaction(_)))
@@ -1925,8 +1933,6 @@ async fn handle_incoming_message(
                         debug!(peer=%peer, error=%e, "Failed to forget unadmitted transactions");
                     }
                 });
-
-                marked.map_err(|e| PeerConnectionError::BroadcastError(e.to_string()))?;
             }
         }
         Message::GetBlockHeaders(msg_data) if peer_supports_eth => {

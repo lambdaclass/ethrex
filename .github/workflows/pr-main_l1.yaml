@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       run_tests: ${{ steps.finish.outputs.run_tests }}
+      run_sim: ${{ steps.finish.outputs.run_sim }}
     steps:
       - uses: actions/checkout@v6.1.0
       - uses: $/.github/actions/detect-changes
@@ -36,22 +37,43 @@ jobs:
           filters: |
             run_tests:
               - '!crates/l2/**'
+            # The simulator job builds p2p with its l2 feature, so L2 crates
+            # and the lockfile count, and so do the job's own script, make
+            # targets, lint configuration and workflow.
+            run_sim:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - 'rust-toolchain*'
+              - 'Makefile'
+              - 'scripts/sim_tests.sh'
+              - '.config/clippy-sim/**'
+              - '.github/workflows/pr-main_l1.yaml'
+              - '.github/actions/setup-rust/**'
+              - '.github/actions/free-disk/**'
       - name: finish
         id: finish
         run: |
           if [[ "${{ steps.changes.outputs.inert_only }}" == "true" ]]; then
             # Documentation and repository metadata only: no job here builds it.
             echo "run_tests=false" >> "$GITHUB_OUTPUT"
+            echo "run_sim=false" >> "$GITHUB_OUTPUT"
           elif [[ "${GITHUB_EVENT_NAME}" == "merge_group" ]]; then
               # In merge queue, only run lint if code files changed
               echo "run_tests=${{ steps.changes.outputs.code_changed }}" >> "$GITHUB_OUTPUT"
+              echo "run_sim=${{ steps.filter.outputs.run_sim }}" >> "$GITHUB_OUTPUT"
           elif [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
               echo "run_tests=true" >> "$GITHUB_OUTPUT"
+              echo "run_sim=true" >> "$GITHUB_OUTPUT"
           else
               echo "run_tests=${{ steps.filter.outputs.run_tests }}" >> "$GITHUB_OUTPUT"
+              echo "run_sim=${{ steps.filter.outputs.run_sim }}" >> "$GITHUB_OUTPUT"
           fi
       - name: Print result
-        run: echo "run_tests=${{ steps.finish.outputs.run_tests }}"
+        run: |
+          echo "run_tests=${{ steps.finish.outputs.run_tests }}"
+          echo "run_sim=${{ steps.finish.outputs.run_sim }}"
 
   lint:
     # "Lint" is a required check, don't change the name
@@ -104,7 +126,7 @@ jobs:
     name: Deterministic simulation
     runs-on: ubuntu-26.04
     needs: detect-changes
-    if: ${{ needs.detect-changes.outputs.run_tests == 'true' }}
+    if: ${{ needs.detect-changes.outputs.run_sim == 'true' }}
     steps:
       - name: Checkout sources
         uses: actions/checkout@v6.1.0

@@ -955,6 +955,12 @@ impl PeerTableServer {
             .peers
             .get_mut(&peer_id)
             .expect("peer returned by do_get_best_peer must be present in self.peers");
+        // Every selector skips peers at their cap, so a grant never takes a
+        // connection past it.
+        debug_assert!(
+            Self::can_try_more_requests(&peer.score, &peer.requests),
+            "granted a request past the peer's cap"
+        );
         peer.requests += 1;
         let connection_id = peer.connection_id;
         Some((
@@ -975,6 +981,12 @@ impl PeerTableServer {
             .peers
             .get_mut(&peer_id)
             .expect("peer returned by do_get_best_peer_excluding must be present in self.peers");
+        // Every selector skips peers at their cap, so a grant never takes a
+        // connection past it.
+        debug_assert!(
+            Self::can_try_more_requests(&peer.score, &peer.requests),
+            "granted a request past the peer's cap"
+        );
         peer.requests += 1;
         let connection_id = peer.connection_id;
         Some((
@@ -997,6 +1009,12 @@ impl PeerTableServer {
                 .peers
                 .get_mut(&peer_id)
                 .expect("peer returned by do_get_best_n_peers must be present in self.peers");
+            // Every selector skips peers at their cap, so a grant never takes a
+            // connection past it.
+            debug_assert!(
+                Self::can_try_more_requests(&peer.score, &peer.requests),
+                "granted a request past the peer's cap"
+            );
             peer.requests += 1;
             let connection_id = peer.connection_id;
             out.push((
@@ -1016,7 +1034,7 @@ impl PeerTableServer {
     ) -> bool {
         self.peers.values().any(|peer_data| {
             peer_data.connection.is_some()
-                && self.can_try_more_requests(&peer_data.score, &peer_data.requests)
+                && Self::can_try_more_requests(&peer_data.score, &peer_data.requests)
                 && msg
                     .capabilities
                     .iter()
@@ -1133,6 +1151,12 @@ impl PeerTableServer {
             .peers
             .get_mut(&peer_id)
             .expect("peer returned by do_get_random_peer must be present in self.peers");
+        // Every selector skips peers at their cap, so a grant never takes a
+        // connection past it.
+        debug_assert!(
+            Self::can_try_more_requests(&peer.score, &peer.requests),
+            "granted a request past the peer's cap"
+        );
         peer.requests += 1;
         let connection_id = peer.connection_id;
         Some((
@@ -1179,7 +1203,7 @@ impl PeerTableServer {
                 peer_id: *id,
                 score: peer_data.score,
                 inflight_requests: peer_data.requests,
-                eligible: self.can_try_more_requests(&peer_data.score, &peer_data.requests),
+                eligible: Self::can_try_more_requests(&peer_data.score, &peer_data.requests),
                 capabilities: peer_data
                     .supported_capabilities
                     .iter()
@@ -1297,7 +1321,7 @@ impl PeerTableServer {
         score * SCORE_WEIGHT - requests * REQUESTS_WEIGHT
     }
 
-    fn can_try_more_requests(&self, score: &i64, requests: &i64) -> bool {
+    fn can_try_more_requests(score: &i64, requests: &i64) -> bool {
         let score_ratio = (score - MIN_SCORE) as f64 / (MAX_SCORE - MIN_SCORE) as f64;
         let max_requests = (MAX_CONCURRENT_REQUESTS_PER_PEER as f64 * score_ratio).max(1.0);
         (*requests as f64) < max_requests
@@ -1318,7 +1342,7 @@ impl PeerTableServer {
             .iter()
             .filter_map(|(id, peer_data)| {
                 if excluded.contains(id)
-                    || !self.can_try_more_requests(&peer_data.score, &peer_data.requests)
+                    || !Self::can_try_more_requests(&peer_data.score, &peer_data.requests)
                     || !capabilities
                         .iter()
                         .any(|cap| peer_data.negotiated_capabilities.contains(cap))
@@ -1347,7 +1371,7 @@ impl PeerTableServer {
             .peers
             .iter()
             .filter_map(|(id, peer_data)| {
-                if !self.can_try_more_requests(&peer_data.score, &peer_data.requests)
+                if !Self::can_try_more_requests(&peer_data.score, &peer_data.requests)
                     || !capabilities
                         .iter()
                         .any(|cap| peer_data.negotiated_capabilities.contains(cap))
@@ -1682,6 +1706,9 @@ impl PeerTableServer {
     /// score. Also returns the peer's advertised capabilities so callers can derive
     /// the negotiated protocol version (needed where the wire format differs between
     /// versions, e.g. receipts across eth/69 and eth/70).
+    ///
+    /// Peers already at their concurrent-request cap are skipped, like in the
+    /// best-peer selectors, so a grant never pushes a connection past the cap.
     fn do_get_random_peer(
         &self,
         capabilities: Vec<Capability>,
@@ -1690,9 +1717,10 @@ impl PeerTableServer {
             .peers
             .iter()
             .filter_map(|(node_id, peer_data)| {
-                if !capabilities
-                    .iter()
-                    .any(|cap| peer_data.negotiated_capabilities.contains(cap))
+                if !Self::can_try_more_requests(&peer_data.score, &peer_data.requests)
+                    || !capabilities
+                        .iter()
+                        .any(|cap| peer_data.negotiated_capabilities.contains(cap))
                 {
                     return None;
                 }
