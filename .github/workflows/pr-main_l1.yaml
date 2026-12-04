@@ -40,6 +40,8 @@ jobs:
             storage:
               - 'crates/storage/**'
               - 'crates/common/trie/**'
+              - 'cmd/ethrex/initializers.rs'
+              - 'cmd/ethrex/tests/storage_crash_matrix.rs'
               - '.github/workflows/pr-main_l1.yaml'
       - name: finish
         id: finish
@@ -125,6 +127,12 @@ jobs:
         run: |
           cargo test -p ethrex-storage --features rocksdb --lib integrity
           cargo test -p ethrex-storage --features rocksdb --test integrity
+
+      # Crash-point matrix: each row aborts a child process at one storage write,
+      # reopens the datadir as the node boots, and checks it with the checker above.
+      # About 15 s once built; the rows that hit known recovery bugs are ignored.
+      - name: Run storage crash matrix
+        run: cargo test -p ethrex --test storage_crash_matrix
 
   test:
     name: Test - ${{ matrix.runner }}
