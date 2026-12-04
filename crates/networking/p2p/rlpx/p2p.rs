@@ -399,9 +399,9 @@ impl RLPxMessage for PingMessage {
         let decompressed_data = snappy_decompress(msg_data)?;
         let (_, payload, remaining) = decode_rlp_item(&decompressed_data)?;
 
-        let empty: &[u8] = &[];
-        assert_eq!(payload, empty, "Ping payload should be &[]");
-        assert_eq!(remaining, empty, "Ping remaining should be &[]");
+        if !payload.is_empty() || !remaining.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
         Ok(Self {})
     }
 }
@@ -425,9 +425,44 @@ impl RLPxMessage for PongMessage {
         let decompressed_data = snappy_decompress(msg_data)?;
         let (_, payload, remaining) = decode_rlp_item(&decompressed_data)?;
 
-        let empty: &[u8] = &[];
-        assert_eq!(payload, empty, "Pong payload should be &[]");
-        assert_eq!(remaining, empty, "Pong remaining should be &[]");
+        if !payload.is_empty() || !remaining.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
         Ok(Self {})
+    }
+}
+
+#[cfg(test)]
+mod ping_pong_tests {
+    use super::*;
+
+    /// Snappy-compressed message data from raw RLP bytes.
+    fn msg_data(rlp: &[u8]) -> Vec<u8> {
+        snappy_compress(rlp.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn ping_and_pong_decode_empty_payload() {
+        let mut buf = vec![];
+        PingMessage {}.encode(&mut buf).unwrap();
+        assert!(PingMessage::decode(&buf).is_ok());
+        let mut buf = vec![];
+        PongMessage {}.encode(&mut buf).unwrap();
+        assert!(PongMessage::decode(&buf).is_ok());
+    }
+
+    #[test]
+    fn ping_and_pong_reject_non_empty_payload() {
+        // A non-empty list, a non-empty string, and an empty list followed by trailing bytes.
+        for rlp in [&[0xc1, 0x01][..], &[0x81, 0xff], &[0xc0, 0x01]] {
+            assert_eq!(
+                PingMessage::decode(&msg_data(rlp)).unwrap_err(),
+                RLPDecodeError::MalformedData
+            );
+            assert_eq!(
+                PongMessage::decode(&msg_data(rlp)).unwrap_err(),
+                RLPDecodeError::MalformedData
+            );
+        }
     }
 }
