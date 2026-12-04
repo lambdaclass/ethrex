@@ -1,8 +1,13 @@
 //! Single-fixture state-test execution for differential fuzzing (goevmlab).
 //!
 //! [`execute_case`] runs one `(fork, post-index)` case of a state test through
-//! LEVM the way a block runs its transaction, and returns the per-opcode
-//! trace, the execution outcome and the post-state root. Two front ends use it:
+//! LEVM's transaction entry points (`VM::new` + `execute`, as block execution
+//! calls them for each transaction), and returns the per-opcode trace, the
+//! execution outcome and the post-state root. It is a state test, not a block:
+//! BLOCKHASH answers the state-test convention instead of real ancestors, and
+//! there are no system calls, withdrawals or block-level gas and blob
+//! accounting. The fork's blob schedule comes from its chain config, as block
+//! execution derives it. Two front ends use it:
 //!
 //! - the `ef_tests-statev2 statetest` subcommand ([`run`] below), which takes
 //!   one fixture with `--json`/`--json-outcome` and prints EIP-3155 steps plus a

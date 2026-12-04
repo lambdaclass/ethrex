@@ -2,18 +2,115 @@
 # as paths under fixtures/state_tests/ in the execution-specs release named by
 # tooling/ef_tests/.fixtures_url.
 #
-# One fixture per directory under for_prague/<fork>/, for_osaka/osaka/ and
-# for_amsterdam/amsterdam/: the first .json file of each, in sorted order.
+# One fixture per test directory, the first .json file of each in sorted order:
+# for_paris, for_shanghai and for_cancun (Merge, Shanghai, Cancun) without their
+# ported_static trees, every directory of for_prague (Prague), and the new-fork
+# directories of for_osaka and for_amsterdam (Osaka, Amsterdam). Together they
+# run every fork ethrex runs. Hand-written cases for bugs found outside the
+# fixtures live in cases/ next to this file, and run too.
 #
 # Fork coverage rule: when a new fork lands, or .fixtures_url moves to a release
 # with a new for_<fork> tree, add that tree to the loop below and regenerate, so
 # every fork ethrex runs stays covered. Regenerate with:
 #
 #   cd fixtures/state_tests
-#   for d in for_prague/*/* for_osaka/osaka/* for_amsterdam/amsterdam/*; do
+#   for d in for_paris/*/* for_shanghai/*/* for_cancun/*/* for_prague/*/* \
+#            for_osaka/osaka/* for_amsterdam/amsterdam/*; do
+#     case $d in for_prague/*) ;; */ported_static/*) continue ;; esac
 #     find "$d" -name '*.json' | sort | head -1
 #   done
+#
+# The release's archive is pinned by SHA-256 in run.sh; bump it with the URL.
 
+for_cancun/berlin/eip2929_gas_cost_increases/call/call_insufficient_balance.json
+for_cancun/berlin/eip2930_access_list/acl/account_storage_warm_cold_state.json
+for_cancun/byzantium/eip196_ec_add_mul/ecadd/invalid.json
+for_cancun/byzantium/eip197_ec_pairing/ecpairing/fail.json
+for_cancun/byzantium/eip198_modexp_precompile/modexp/modexp.json
+for_cancun/byzantium/eip211_return_data/call/call_clears_return_data_on_insufficient_balance.json
+for_cancun/byzantium/eip214_staticcall/staticcall/staticcall_call_to_precompile_from_contract_init.json
+for_cancun/cancun/eip1153_tstore/basic_tload/basic_tload_after_store.json
+for_cancun/cancun/eip4844_blobs/blobhash_opcode/blobhash_gas_cost.json
+for_cancun/cancun/eip5656_mcopy/mcopy_contexts/no_memory_corruption_on_upper_call_stack_levels.json
+for_cancun/cancun/eip6780_selfdestruct/collision_selfdestruct/selfdestruct_after_create2_collision.json
+for_cancun/cancun/eip7516_blobgasfee/blobgasfee_opcode/blobbasefee_out_of_gas.json
+for_cancun/constantinople/eip1014_create2/create2_revert/create2_revert_preserves_balance.json
+for_cancun/constantinople/eip1052_extcodehash/extcodehash/codecopy_zero_in_create2.json
+for_cancun/constantinople/eip145_bitwise_shift/shift_combinations/combinations.json
+for_cancun/frontier/create/create_collision/create_opcode_balance_only_target.json
+for_cancun/frontier/eip2681_limit_account_nonce/nonce_reaching_max/tx_at_nonce_max_minus_one_call.json
+for_cancun/frontier/identity_precompile/identity/call_identity_precompile.json
+for_cancun/frontier/opcodes/all_opcodes/all_opcodes.json
+for_cancun/frontier/precompiles/ecrecover/precompiles.json
+for_cancun/frontier/validation/transaction/bad_v_r_s.json
+for_cancun/homestead/coverage/coverage/coverage.json
+for_cancun/homestead/identity_precompile/identity/identity_return_buffer_modify.json
+for_cancun/istanbul/eip1344_chainid/chainid/chainid.json
+for_cancun/istanbul/eip152_blake2/blake2/blake2b_gas.json
+for_cancun/istanbul/eip2200_net_gas_metering/sstore_combinations/sstore_combinations_initial.json
+for_cancun/london/eip1559_fee_market_change/tx_type/eip1559_tx_validity.json
+for_cancun/osaka/eip7883_modexp_gas_increase/modexp_thresholds/contract_creation_transaction.json
+for_cancun/shanghai/eip3651_warm_coinbase/warm_coinbase/warm_coinbase_call_out_of_gas.json
+for_cancun/shanghai/eip3855_push0/push0/push0_contract_during_call_contexts.json
+for_cancun/shanghai/eip3860_initcode/initcode/contract_creating_tx.json
+for_cancun/spurious_dragon/eip155_simple_replay_attack_protection/chain_id/legacy_chain_id_over_64_bits.json
+for_cancun/spurious_dragon/eip161_state_trie_clearing/touched_account_emptiness/call_new_account_charge_after_precompile_touch.json
+for_paris/berlin/eip2929_gas_cost_increases/call/call_insufficient_balance.json
+for_paris/berlin/eip2930_access_list/acl/account_storage_warm_cold_state.json
+for_paris/byzantium/eip196_ec_add_mul/ecadd/invalid.json
+for_paris/byzantium/eip197_ec_pairing/ecpairing/fail.json
+for_paris/byzantium/eip198_modexp_precompile/modexp/modexp.json
+for_paris/byzantium/eip211_return_data/call/call_clears_return_data_on_insufficient_balance.json
+for_paris/byzantium/eip214_staticcall/staticcall/staticcall_call_to_precompile_from_contract_init.json
+for_paris/cancun/eip6780_selfdestruct/dynamic_create2_selfdestruct_collision/dynamic_create2_selfdestruct_collision.json
+for_paris/constantinople/eip1014_create2/create2_revert/create2_revert_preserves_balance.json
+for_paris/constantinople/eip1052_extcodehash/extcodehash/codecopy_zero_in_create2.json
+for_paris/constantinople/eip145_bitwise_shift/shift_combinations/combinations.json
+for_paris/frontier/create/create_collision/create_opcode_balance_only_target.json
+for_paris/frontier/eip2681_limit_account_nonce/nonce_reaching_max/tx_at_nonce_max_minus_one_call.json
+for_paris/frontier/identity_precompile/identity/call_identity_precompile.json
+for_paris/frontier/opcodes/all_opcodes/all_opcodes.json
+for_paris/frontier/precompiles/ecrecover/precompiles.json
+for_paris/frontier/validation/transaction/bad_v_r_s.json
+for_paris/homestead/coverage/coverage/coverage.json
+for_paris/homestead/identity_precompile/identity/identity_return_buffer_modify.json
+for_paris/istanbul/eip1344_chainid/chainid/chainid.json
+for_paris/istanbul/eip152_blake2/blake2/blake2b_gas.json
+for_paris/istanbul/eip2200_net_gas_metering/sstore_combinations/sstore_combinations_initial.json
+for_paris/london/eip1559_fee_market_change/tx_type/eip1559_tx_validity.json
+for_paris/osaka/eip7883_modexp_gas_increase/modexp_thresholds/contract_creation_transaction.json
+for_paris/shanghai/eip3651_warm_coinbase/warm_coinbase/warm_coinbase_gas_usage.json
+for_paris/spurious_dragon/eip155_simple_replay_attack_protection/chain_id/legacy_chain_id_over_64_bits.json
+for_paris/spurious_dragon/eip161_state_trie_clearing/touched_account_emptiness/call_new_account_charge_after_precompile_touch.json
+for_shanghai/berlin/eip2929_gas_cost_increases/call/call_insufficient_balance.json
+for_shanghai/berlin/eip2930_access_list/acl/account_storage_warm_cold_state.json
+for_shanghai/byzantium/eip196_ec_add_mul/ecadd/invalid.json
+for_shanghai/byzantium/eip197_ec_pairing/ecpairing/fail.json
+for_shanghai/byzantium/eip198_modexp_precompile/modexp/modexp.json
+for_shanghai/byzantium/eip211_return_data/call/call_clears_return_data_on_insufficient_balance.json
+for_shanghai/byzantium/eip214_staticcall/staticcall/staticcall_call_to_precompile_from_contract_init.json
+for_shanghai/cancun/eip6780_selfdestruct/dynamic_create2_selfdestruct_collision/dynamic_create2_selfdestruct_collision.json
+for_shanghai/constantinople/eip1014_create2/create2_revert/create2_revert_preserves_balance.json
+for_shanghai/constantinople/eip1052_extcodehash/extcodehash/codecopy_zero_in_create2.json
+for_shanghai/constantinople/eip145_bitwise_shift/shift_combinations/combinations.json
+for_shanghai/frontier/create/create_collision/create_opcode_balance_only_target.json
+for_shanghai/frontier/eip2681_limit_account_nonce/nonce_reaching_max/tx_at_nonce_max_minus_one_call.json
+for_shanghai/frontier/identity_precompile/identity/call_identity_precompile.json
+for_shanghai/frontier/opcodes/all_opcodes/all_opcodes.json
+for_shanghai/frontier/precompiles/ecrecover/precompiles.json
+for_shanghai/frontier/validation/transaction/bad_v_r_s.json
+for_shanghai/homestead/coverage/coverage/coverage.json
+for_shanghai/homestead/identity_precompile/identity/identity_return_buffer_modify.json
+for_shanghai/istanbul/eip1344_chainid/chainid/chainid.json
+for_shanghai/istanbul/eip152_blake2/blake2/blake2b_gas.json
+for_shanghai/istanbul/eip2200_net_gas_metering/sstore_combinations/sstore_combinations_initial.json
+for_shanghai/london/eip1559_fee_market_change/tx_type/eip1559_tx_validity.json
+for_shanghai/osaka/eip7883_modexp_gas_increase/modexp_thresholds/contract_creation_transaction.json
+for_shanghai/shanghai/eip3651_warm_coinbase/warm_coinbase/warm_coinbase_call_out_of_gas.json
+for_shanghai/shanghai/eip3855_push0/push0/push0_contract_during_call_contexts.json
+for_shanghai/shanghai/eip3860_initcode/initcode/contract_creating_tx.json
+for_shanghai/spurious_dragon/eip155_simple_replay_attack_protection/chain_id/legacy_chain_id_over_64_bits.json
+for_shanghai/spurious_dragon/eip161_state_trie_clearing/touched_account_emptiness/call_new_account_charge_after_precompile_touch.json
 for_prague/berlin/eip2929_gas_cost_increases/call/call_insufficient_balance.json
 for_prague/berlin/eip2930_access_list/acl/account_storage_warm_cold_state.json
 for_prague/byzantium/eip196_ec_add_mul/ecadd/invalid.json

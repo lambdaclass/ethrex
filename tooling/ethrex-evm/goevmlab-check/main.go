@@ -5,6 +5,9 @@
 //
 // ethrex-evm is driven by goevmlab's geth drivers (one process per test, and
 // batch mode over stdin), since its command line and output follow geth's.
+// The batch driver keeps one child per mode, so traces and untraced roots
+// each get their own batch child. Every run is bounded by --timeout: a client
+// that never prints a state root would otherwise leave a batch read waiting.
 //
 // A fixture file usually holds many tests, each with several post entries.
 // geth runs tests in Go's random map order, and goevmlab's drivers stop at the
@@ -22,6 +25,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -29,6 +33,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/holiman/goevmlab/evms"
 )
@@ -41,18 +46,22 @@ func run() int {
 	gethPath := flag.String("geth", "", "path to geth's evm binary")
 	ethrexPath := flag.String("ethrex", "", "path to the ethrex-evm binary")
 	perFile := flag.Int("per-file", 0, "run only the first N subtests of each fixture (0: all)")
+	timeout := flag.Duration("timeout", time.Minute, "longest one client may take on one test")
 	flag.Parse()
 	if *gethPath == "" || *ethrexPath == "" || flag.NArg() == 0 {
 		fmt.Fprintln(os.Stderr, "usage: goevmlab-check --geth <evm> --ethrex <ethrex-evm> [--per-file N] <fixture.json>...")
 		return 2
 	}
-	vms := []evms.Evm{
+	tracers := []evms.Evm{
 		evms.NewGethEVM(*gethPath, "geth"),
 		evms.NewGethEVM(*ethrexPath, "ethrex"),
 		evms.NewGethBatchVM(*ethrexPath, "ethrex-batch"),
 	}
+	// A batch child runs in the mode of its first test, traced or not, so the
+	// untraced roots come from a batch child of their own.
+	rooters := []evms.Evm{tracers[0], tracers[1], evms.NewGethBatchVM(*ethrexPath, "ethrex-batch-roots")}
 	defer func() {
-		for _, vm := range vms {
+		for _, vm := range []evms.Evm{tracers[0], tracers[1], tracers[2], rooters[2]} {
 			vm.Close()
 		}
 	}()
@@ -72,8 +81,15 @@ func run() int {
 		}
 		for _, test := range tests {
 			total++
-			if err := check(vms, test.file); err != nil {
+			if err := check(tracers, rooters, test.file, *timeout); err != nil {
 				failed++
+				var stalled stalledError
+				if errors.As(err, &stalled) {
+					// The stalled child can't take another test, and
+					// closing it would wait on it: stop here.
+					fmt.Printf("FAIL %s %s\n%v\n", fixture, test.name, err)
+					os.Exit(1)
+				}
 				fmt.Printf("FAIL %s %s\n%v\n", fixture, test.name, err)
 				continue
 			}
@@ -165,36 +181,69 @@ func writeSubtest(dir, fixture, name string, test map[string]json.RawMessage, fo
 	return f.Name(), err
 }
 
-// check compares the traces and the untraced state roots of one test file.
-func check(vms []evms.Evm, file string) error {
+// stalledError reports a client that did not finish a test in time.
+type stalledError struct{ msg string }
+
+func (e stalledError) Error() string { return e.msg }
+
+// bounded runs f, giving up after timeout.
+func bounded(name string, timeout time.Duration, f func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+		return stalledError{fmt.Sprintf("%s did not finish within %v (no state root?)", name, timeout)}
+	}
+}
+
+// check compares the traces of one test file across tracers, and its
+// untraced state roots across rooters.
+func check(tracers, rooters []evms.Evm, file string, timeout time.Duration) error {
 	var readers []io.Reader
-	for _, vm := range vms {
+	for _, vm := range tracers {
 		out := new(bytes.Buffer)
-		res, err := vm.RunStateTest(file, out, false)
+		err := bounded(vm.Name(), timeout, func() error {
+			res, err := vm.RunStateTest(file, out, false)
+			if err != nil {
+				return fmt.Errorf("%s failed: %v (%s)", vm.Name(), err, res.Cmd)
+			}
+			return nil
+		})
 		if err != nil {
-			return fmt.Errorf("%s failed: %v (%s)", vm.Name(), err, res.Cmd)
+			return err
 		}
 		// goevmlab writes `{"stateRoot":""}` when a client printed no root.
 		if strings.Contains(out.String(), `{"stateRoot":""}`) {
-			return fmt.Errorf("%s printed no state root (%s)", vm.Name(), res.Cmd)
+			return fmt.Errorf("%s printed no state root", vm.Name())
 		}
 		readers = append(readers, out)
 	}
-	if equal, _, diff := evms.CompareFiles(vms, readers); !equal {
+	if equal, _, diff := evms.CompareFiles(tracers, readers); !equal {
 		return fmt.Errorf("traces differ:\n%s", diff)
 	}
-	var roots []string
-	for _, vm := range vms {
-		root, cmd, err := vm.GetStateRoot(file)
+	roots := make([]string, len(rooters))
+	for i, vm := range rooters {
+		err := bounded(vm.Name(), timeout, func() error {
+			root, cmd, err := vm.GetStateRoot(file)
+			if err != nil {
+				return fmt.Errorf("%s: no state root: %v (%s)", vm.Name(), err, cmd)
+			}
+			if root == "" {
+				return fmt.Errorf("%s printed no untraced state root (%s)", vm.Name(), cmd)
+			}
+			roots[i] = root
+			return nil
+		})
 		if err != nil {
-			return fmt.Errorf("%s: no state root: %v (%s)", vm.Name(), err, cmd)
+			return err
 		}
-		roots = append(roots, root)
 	}
 	for i, root := range roots {
 		if root != roots[0] {
 			return fmt.Errorf("untraced state roots differ: %s has %s, %s has %s",
-				vms[0].Name(), roots[0], vms[i].Name(), root)
+				rooters[0].Name(), roots[0], rooters[i].Name(), root)
 		}
 	}
 	return nil

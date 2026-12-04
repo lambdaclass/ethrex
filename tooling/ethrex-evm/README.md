@@ -1,7 +1,7 @@
 # ethrex-evm
 
-`ethrex-evm` is ethrex's counterpart of geth's `evm` tool. It runs transactions through LEVM, the
-same execution path the node uses, and has two subcommands:
+`ethrex-evm` is ethrex's counterpart of geth's `evm` tool. It runs transactions through LEVM,
+the EVM the node uses, and has two subcommands:
 
 - `t8n`: a geth-compatible state transition tool, used by execution-spec-tests to fill fixtures
   with ethrex (`ethrex-evm t8n --help`).
@@ -27,9 +27,14 @@ ethrex-evm statetest [--trace] [--trace.format=json] [--trace.nomemory=<bool>]
 results before reading the next (batch mode); an empty line or the end of input stops it.
 
 Each `(fork, post index)` case of a fixture is loaded by `ef_tests-statev2`, the runner behind
-ethrex's state-test suite, and its transaction runs through LEVM as a block would run it. A
-transaction that fails validation is not executed and leaves the pre-state, as in geth. Only
-forks from the Merge on run; a fixture with no case for such a fork is an error.
+ethrex's state-test suite, and its transaction runs through LEVM's transaction entry points
+(`VM::new` and `execute`), which block execution also calls for each transaction. The blob
+schedule comes from the fork's chain config, as in block execution (Amsterdam inherits BPO2's).
+It is a state test, not a block, as in geth: BLOCKHASH follows the state-test convention, and
+there are no system calls, withdrawals or block-level gas accounting. A transaction that fails
+validation is not executed and leaves the pre-state, as in geth. A transaction given by its
+`sender` alone, with neither `secretKey` nor `txbytes`, runs unsigned from that sender, as in
+geth. Only forks from the Merge on run; a fixture with no case for such a fork is an error.
 
 Output, as geth prints it:
 
@@ -100,9 +105,16 @@ geth's `evm` comes from a go-ethereum release (the alltools archive) or
 the state tests pinned in `goevmlab-check/state-tests.txt` through geth's `evm statetest` and
 `ethrex-evm statetest`, each test split into one file per `(fork, index)`, and compares them with
 goevmlab's own geth adapters (single and batch) and `CompareFiles`: the normalised traces must be
-equal line by line and the state roots must agree, traced and untraced. It fails on any
-difference, so a change to LEVM's execution or tracing that goevmlab can no longer consume fails
-the `goevmlab trace compatibility` job of the L1 workflow.
+equal line by line and the state roots must agree, traced and untraced (the untraced batch roots
+come from a batch process of their own). Each client gets a minute per test, so one that never
+prints a state root fails the check instead of stalling it. It fails on any difference, so a
+change to LEVM's execution or tracing that goevmlab can no longer consume fails the
+`goevmlab trace compatibility` job of the L1 workflow.
+
+The pinned fixtures are one per test directory of the Merge, Shanghai, Cancun, Prague, Osaka and
+Amsterdam trees of the release (see the header of `state-tests.txt`). `goevmlab-check/cases/`
+holds hand-written tests for bugs found outside the fixtures, such as `BLOBBASEFEE` under
+Amsterdam's blob schedule and a transaction given by its sender alone; they run too.
 
 ```sh
 tooling/ethrex-evm/goevmlab-check/run.sh
@@ -110,11 +122,13 @@ tooling/ethrex-evm/goevmlab-check/run.sh
 
 It needs Go and downloads what it lacks: geth's `evm` at the release fuzz-diff pins (`1.17.8`,
 checked against its sha256) and the pinned fixtures from the execution-specs release in
-`tooling/ef_tests/.fixtures_url`. `GETH_EVM`, `ETHREX_EVM` and `FIXTURES_DIR` point it at local
+`tooling/ef_tests/.fixtures_url` (its archive checked against the SHA-256 in `run.sh`, which
+refuses to run when `.fixtures_url` names another release). `GETH_EVM`, `ETHREX_EVM` and `FIXTURES_DIR` point it at local
 copies instead; `PER_FILE` sets how many subtests of each fixture run (default 2). goevmlab itself
 is pinned to a commit in `goevmlab-check/go.mod`.
 
-**Fork coverage rule.** The pinned tests cover every fork ethrex runs. When a new fork lands, or
-`.fixtures_url` moves to a release with a new `for_<fork>` tree, add the first fixture of each of
-its directories to `state-tests.txt` (the header of that file has the command), and move the
-geth pin to a release that runs the fork.
+**Fork coverage rule.** The pinned tests cover every fork ethrex runs: Merge, Shanghai, Cancun,
+Prague, Osaka and Amsterdam. When a new fork lands, or `.fixtures_url` moves to a release with a
+new `for_<fork>` tree, add the first fixture of each of its directories to `state-tests.txt` (the
+header of that file has the command), update the fixtures URL and SHA-256 in `run.sh`, and move
+the geth pin to a release that runs the fork.
