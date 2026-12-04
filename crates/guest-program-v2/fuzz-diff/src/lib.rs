@@ -6,6 +6,7 @@
 pub mod bal;
 pub mod case;
 pub mod crasher;
+pub mod diagnose;
 pub mod exclusions;
 pub mod generate;
 pub mod json;

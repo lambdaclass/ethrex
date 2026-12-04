@@ -117,23 +117,37 @@ only the guest's. It is called only through the entry points block execution use
 shortcut or a copy of their logic, so an API change in ethrex breaks this crate's build:
 
 - **import**: `validate_block_pre_execution` against a parent header built for the case, then
-  `Evm::new_for_l1`, `execute_block` and `get_state_transitions`, and on Amsterdam
-  `validate_block_access_list_size`. This gives the receipt, the block gas, the post-state and
-  the block access list.
-- **build**: `apply_system_calls`, then `Evm::execute_tx`, as the payload builder does. This gives
-  the halt kind and the return data, and is checked against import.
-- **parallel import** (Amsterdam): `execute_block_pipeline` with the block access list import
-  produced and parallel execution enabled, checked against import on the receipt, the block gas
-  and the post-state.
+  `Evm::new_for_l1`, `execute_block` and `get_state_transitions`. The receipt's own success bit,
+  cumulative gas and logs, and the import's own `block_gas_used` (what the node checks against
+  the header) are what is reported, never rebuilt from the per-transaction gas breakdown; the
+  breakdown only tells a revert from a halt and must agree with the receipt.
+- **block access list** (Amsterdam): the import must produce one, and none before Amsterdam. It
+  is taken as a peer receives it, encoded and decoded by the node's RLP, and must pass the checks
+  the node runs on a list it is handed (`validate_supplied_block_access_list`: canonical order,
+  code sizes, the commitment) and on the one it computes (`validate_block_access_list_hash`:
+  indices, size, the header's hash). It is compared in the order it arrives, so a list out of
+  EIP-7928's order is a difference (`bal:order`), not something sorting hides.
+- **build**: `apply_system_calls`, then `Evm::execute_tx`, as the payload builder does, with the
+  builder's block gas accounting. This gives the halt kind and the return data, and must agree
+  with import on every field, block gas and the receipt's success bit included.
+- **parallel import** (Amsterdam): `execute_block_pipeline` with the list as received and parallel
+  execution enabled. Its receipts must equal import's, field for field, as must its
+  `block_gas_used` and post-state.
 
 The system contracts (EIP-7002, EIP-7251, EIP-8282) are in the pre-state, as geth's t8n has them;
 their accounts are left out of the comparison. LEVM declines a case only for two header shapes
 no chain has, each counted under its reason and bounded by the quick test (at most 5% of cases):
 
-- *no parent header reaches the case's excess blob gas*: the generated excess blob gas is not one
-  EIP-7918's update gives from any parent;
-- *the system calls' block access list entries exceed EIP-7928's cap at this gas limit*: at the
-  smallest generated block gas limits, the system calls alone fill the cap.
+- *no parent header reaches the case's excess blob gas*: the parent search runs the node's own
+  `calculate_base_fee_per_gas` and `calc_excess_blob_gas` over every blob count a parent can
+  carry, under both of EIP-7918's updates, at the case's base fee and at the least and greatest
+  parent fees that lead to it (the parent's fee decides which update applies). What is left are
+  headers whose execution base fee forces the reserve-price update while their excess is below
+  what that update gives from any parent: about 0.7% of cases.
+- *the system calls' block access list entries exceed EIP-7928's cap at this gas limit*: the
+  case's own entries fit the cap, and the system accounts' entries are exactly what the system
+  calls put there in the same block without the transaction. An entry more on a system account
+  is not excused: the block is then judged rejected, against every other executor.
 
 `levm` was ethrex's LEVM pinned at tag v29.0.0. That pin and the live LEVM cannot link into one
 binary (both `ethrex-crypto`s define the same assembly symbols, `KeccakF1600` and `_blake2b_f`),
@@ -261,28 +275,40 @@ cargo test --release -p fuzz-diff
 The unit tests pin the generators' shapes, signing and encoding, each oracle adapter's
 translation of halts, each exclusion against the real oracle, the comparison rules, the
 minimizer's determinism, and the JSON round trips. `tests/crashers.rs` replays the kept
-crashers. None of them needs geth or the spec's Python.
+crashers. None of them needs geth or the spec's Python; the quick run below needs the spec
+(`FUZZ_DIFF_SPEC_PYTHON`).
 
 The generator must keep up with LEVM.
-`the_generator_covers_every_opcode_and_transaction_type_levm_runs` (`oracle/levm.rs`) reads the
-opcodes LEVM's table enables under each fuzzed fork from LEVM itself, by running each byte through
-the executor, and the transaction types from LEVM's `TxType`. It fails when the generated cases
-miss any of them. The adapter maps LEVM's `Fork`, `TxType`, halts and errors with `match`es that
-have no wildcard arm. A new opcode, transaction type, fork or error variant in LEVM therefore
-fails this crate's tests or build until the fuzzer handles it.
+`the_generator_covers_every_instruction_and_transaction_type_levm_runs` (`oracle/levm.rs`) takes
+LEVM's forks from the node's own schedule (`ChainConfig::next_fork`, through the latest), each
+fork's instructions from the table LEVM dispatches on (`ethrex_levm::opcodes::is_instruction`),
+and the transaction types from LEVM's `TxType`. On every fork the fuzzer runs, each instruction
+must be executed, as LEVM's opcode tracer (`Evm::trace_block_opcodes`) sees it, in a generated
+transaction the node accepts, and each type the fuzzer runs must be accepted. Code that is never
+reached, and rejected transactions, count for nothing. On every fork LEVM has, the latest
+included, what the table enables beyond that must be exactly `levm::NOT_FUZZED`: today the six
+EIP-8141 frame instructions of Hegota, past where the guest's EVM and the pinned spec stop. The
+frame transaction type is turned away by `fuzzed_tx_type` with the same reason. The adapter maps
+LEVM's `Fork`, `TxType`, halts and errors with `match`es that have no wildcard arm. A new
+instruction, transaction type, fork or error variant in LEVM therefore fails this crate's tests
+or build until the fuzzer covers it or says why not.
 
 ### The quick and long runs
 
 `tests/difffuzz_levm.rs` runs the fuzzer inside `cargo test`, on the guest's EVM, LEVM and revm,
-plus geth's `evm` when `FUZZ_DIFF_GETH_EVM` names it. It has no adjudicator, so an exclusion that
-no executor on the case can confirm is counted, not failed. The binary's campaigns, which run the
-spec, settle those. Any open case fails the test. So does a blocked case, an unknown LEVM
-`Unsupported` reason, or LEVM being judged on under 95% of cases. The failure prints each open
-case's id. `fuzz-diff --target all --fork all --seed S --iterations <id + 1>` replays and
-minimizes it.
+plus geth's `evm` when `FUZZ_DIFF_GETH_EVM` names it, with the spec adjudicating as in the
+binary's runs: an exclusion that no other executor vouches for stands only if the spec confirms
+it on that case. The spec is required (`FUZZ_DIFF_SPEC_PYTHON`, see Setup); CI installs it with
+`.github/scripts/setup-fuzz-diff-spec.sh`. Any open case fails the test. So does a blocked case,
+an unknown LEVM `Unsupported` reason, LEVM being judged on under 95% of cases, or a case that
+outruns its time bound (600 s, the spec's t8n 300 s of it), which also stops the run: a stuck
+case cannot hold a run past its deadline. The failure prints each open case's id, what each
+failed executor said, and for the first three where LEVM's gas differs, the first instruction
+LEVM's trace and the spec's charge differently (`diagnose.rs`).
+`fuzz-diff --target all --fork all --seed S --iterations <id + 1>` replays and minimizes a case.
 
 ```bash
-# Quick: seed 1, 50,000 cases; the PR checks run it (`difffuzz-levm` in pr-main_l1.yaml).
+# Quick: seed 1, 30,000 cases; the PR checks run it (`difffuzz-levm` in pr-main_l1.yaml).
 cargo test --release -p fuzz-diff --test difffuzz_levm difffuzz_levm_quick
 # Long: until DIFFFUZZ_SECS (default 600) runs out; the nightly job runs it for an hour.
 DIFFFUZZ_SECS=3600 DIFFFUZZ_SEED=7 cargo test --release -p fuzz-diff --test difffuzz_levm \
@@ -293,19 +319,32 @@ DIFFFUZZ_SECS=3600 DIFFFUZZ_SEED=7 cargo test --release -p fuzz-diff --test diff
 
 ### Planted bugs
 
-`planted/*.patch` each plant one small bug in LEVM (`levm-mulmod-gas-off-by-one.patch` charges
-MULMOD 9 gas instead of 8). They show the harness still catches what it is meant to:
+`planted/*.patch` each plant one small bug, and open with an `Expect:` line, the text the quick
+run must print when it catches that bug, so it is caught for its own reason and not any:
 
-- The PR checks run `git apply --check` on every patch, so a patch that stops applying fails the
-  PR that moved the code. That PR regenerates the patch (apply it by hand where it still fits,
-  then `git diff > planted/<name>.patch`).
-- The nightly workflow (`daily_difffuzz_levm.yaml`, `planted`) applies each patch, requires the
-  quick run to build and then fail, reverts it, and requires the quick run to pass.
+| Patch | The bug | What the quick run must report |
+|---|---|---|
+| `levm-mulmod-gas-off-by-one.patch` | LEVM charges MULMOD 9 gas, not 8 | `first gas divergence: MULMOD (0x09)` |
+| `levm-import-block-gas.patch` | sequential import reports one more block gas | `build and import differ on block_gas` |
+| `levm-import-receipt-success.patch` | sequential import's receipt says a halted transaction succeeded | `the receipt's success bit` |
+| `levm-import-no-bal.patch` | sequential import drops its block access list | `produced no block access list` |
+| `levm-bal-encoding-order.patch` | the list's RLP puts accounts in descending order | `block access list as received` |
+| `guest-dup-underflow-before-gas.patch` | the guest's EVM checks DUP's stack before its charge | `status halt(StackUnderflow)/halt(OutOfGas)` |
+
+The last is caught only through the spec: LEVM and revm each disagree with the guest's EVM under
+an exclusion of their own, and nothing else on the case reports a halt kind.
+
+- The PR checks run `git apply --check` on every patch and require its `Expect:` line, so a patch
+  that stops applying fails the PR that moved the code. That PR regenerates the patch (apply it
+  by hand where it still fits, then `git diff` under the same header).
+- The nightly workflow (`daily_difffuzz_levm.yaml`, `planted`) runs `planted/check.sh`: for each
+  patch it applies it, requires the quick run to build, fail and print the `Expect:` line,
+  reverts it, and last requires the quick run to pass. A patch that still applies but no longer
+  plants its bug (a handler that stopped using the constant it edits) fails there.
 
 ```bash
-git apply crates/guest-program-v2/fuzz-diff/planted/levm-mulmod-gas-off-by-one.patch
-cargo test --release -p fuzz-diff --test difffuzz_levm difffuzz_levm_quick   # must fail
-git apply -R crates/guest-program-v2/fuzz-diff/planted/levm-mulmod-gas-off-by-one.patch
+FUZZ_DIFF_SPEC_PYTHON=<execution-specs>/.venv/bin/python \
+  crates/guest-program-v2/fuzz-diff/planted/check.sh   # every patch; or name some
 ```
 
 ## References

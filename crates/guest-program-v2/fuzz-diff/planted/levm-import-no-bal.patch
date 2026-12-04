@@ -1,0 +1,17 @@
+Expect: produced no block access list
+
+The sequential import (LEVM::execute_block) drops the block access list it recorded.
+
+diff --git a/crates/vm/backends/levm/mod.rs b/crates/vm/backends/levm/mod.rs
+index a0a7fb7..3c02217 100644
+--- a/crates/vm/backends/levm/mod.rs
++++ b/crates/vm/backends/levm/mod.rs
+@@ -6034,7 +6034,7 @@ impl LEVM {
+         };
+ 
+         // Extract BAL if recording was enabled
+-        let bal = db.take_bal();
++        let bal = db.take_bal().filter(|_| false);
+ 
+         Ok((
+             BlockExecutionResult {
