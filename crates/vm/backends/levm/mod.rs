@@ -1,4 +1,6 @@
 pub mod db;
+#[cfg(feature = "rayon")]
+mod pred_overlay;
 mod tracing;
 
 use super::{
@@ -842,6 +844,7 @@ struct CoinbaseTouchCheck {
 #[cfg(feature = "rayon")]
 struct OverlayPublishBuf<'a> {
     overlay: &'a CommittedOverlay,
+    next_executed: usize,
     pending_accounts: &'a mut Vec<(Address, OverlayAccount)>,
     pending_slots: &'a mut Vec<((Address, H256), U256)>,
     pending_codes: &'a mut Vec<Code>,
@@ -1711,6 +1714,7 @@ impl WarmedTx {
                         self.slots.iter().map(|s| ((s.address, s.key), s.after)),
                         &self.codes,
                         false,
+                        Some(buf.next_executed),
                     ) {
                         buf.pending_accounts.clear();
                         *buf.acct_only_count = 0;
@@ -1732,6 +1736,7 @@ impl WarmedTx {
                         buf.pending_slots.iter().copied(),
                         buf.pending_codes,
                         force,
+                        Some(buf.next_executed),
                     ) {
                         buf.pending_accounts.clear();
                         buf.pending_slots.clear();
@@ -1754,6 +1759,7 @@ impl WarmedTx {
                         std::iter::empty(),
                         &[],
                         force,
+                        Some(buf.next_executed),
                     ) {
                         buf.pending_accounts.clear();
                         *buf.acct_only_count = 0;
@@ -1866,12 +1872,28 @@ impl OverlayLog {
     }
 }
 
+#[cfg(feature = "rayon")]
+#[inline]
+fn pack_commit_state(cid: usize, committed_txs: usize) -> u64 {
+    let hi = u32::try_from(cid).unwrap_or(u32::MAX) as u64;
+    let lo = u32::try_from(committed_txs).unwrap_or(u32::MAX) as u64;
+    (hi << 32) | lo
+}
+
+#[cfg(feature = "rayon")]
+#[inline]
+fn unpack_commit_state(state: u64) -> (usize, usize) {
+    ((state >> 32) as usize, (state & 0xffff_ffff) as usize)
+}
+
 /// Shared committed-state overlay published incrementally by `execute_block_pipeline` and read
 /// by warmer workers so conflicting transactions are re-warmed in parallel on idle cores.
 #[cfg(feature = "rayon")]
 struct CommittedOverlay {
     log: std::sync::RwLock<OverlayLog>,
-    commit_id: AtomicUsize,
+    /// Atomically packed `(commit_id << 32) | committed_txs` so readers always observe a single
+    /// consistent `(snap_id, prediction_cutoff)` pair without prefix drift.
+    commit_state: AtomicU64,
     has_codes: AtomicBool,
     has_clears: AtomicBool,
     waiters: AtomicUsize,
@@ -1885,7 +1907,7 @@ impl Default for CommittedOverlay {
     fn default() -> Self {
         Self {
             log: std::sync::RwLock::new(OverlayLog::default()),
-            commit_id: AtomicUsize::new(0),
+            commit_state: AtomicU64::new(0),
             has_codes: AtomicBool::new(false),
             has_clears: AtomicBool::new(false),
             waiters: AtomicUsize::new(0),
@@ -1898,30 +1920,68 @@ impl Default for CommittedOverlay {
 
 #[cfg(feature = "rayon")]
 impl CommittedOverlay {
+    #[inline]
+    fn state_raw(&self) -> u64 {
+        self.commit_state.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn snapshot(&self) -> (usize, usize) {
+        unpack_commit_state(self.state_raw())
+    }
+
+    #[inline]
+    fn commit_id(&self) -> usize {
+        self.snapshot().0
+    }
+
+    #[inline]
+    fn committed_txs(&self) -> usize {
+        self.snapshot().1
+    }
+
+    /// Advances the committed transaction watermark when all pending overlay buffers are empty
+    /// (e.g. after a transaction with no overlay writes). Returns `true` iff the watermark moved.
+    fn advance_committed_txs(&self, next_executed: usize) -> bool {
+        let cur = self.commit_state.load(Ordering::Relaxed);
+        let (cid, cur_ctxs) = unpack_commit_state(cur);
+        if next_executed <= cur_ctxs {
+            return false;
+        }
+        self.commit_state
+            .store(pack_commit_state(cid, next_executed), Ordering::Release);
+        true
+    }
+
     fn publish(
         &self,
         accounts: &[(Address, OverlayAccount)],
         slots: &[((Address, H256), U256)],
         codes: &[Code],
     ) {
-        let _ = self.try_publish_iter(accounts, slots.iter().copied(), codes, true);
+        let _ = self.try_publish_iter(accounts, slots.iter().copied(), codes, true, None);
     }
 
     /// Publishes committed state into the overlay. When `block_if_contended` is `false`, uses
     /// `try_write()` so Core 0 never stalls behind Wave-1/Wave-2 reader storms; returns `true`
-    /// iff the batch was committed (or was empty).
+    /// iff the batch was committed (or was empty). When `committed_txs` is `Some`, updates the
+    /// log's `commit_id` and `committed_txs` watermark in a single atomic store.
     fn try_publish_iter<I>(
         &self,
         accounts: &[(Address, OverlayAccount)],
         slots: I,
         codes: &[Code],
         block_if_contended: bool,
+        committed_txs: Option<usize>,
     ) -> bool
     where
         I: ExactSizeIterator<Item = ((Address, H256), U256)>,
     {
         let has_slots = slots.len() > 0;
         if accounts.is_empty() && !has_slots && codes.is_empty() {
+            if let Some(ctxs) = committed_txs {
+                self.advance_committed_txs(ctxs);
+            }
             return true;
         }
         let has_slot_or_code = has_slots || !codes.is_empty();
@@ -1976,7 +2036,10 @@ impl CommittedOverlay {
         if any_clear {
             self.has_clears.store(true, Ordering::Release);
         }
-        self.commit_id.store(cid, Ordering::Release);
+        let (_, prev_ctxs) = unpack_commit_state(self.commit_state.load(Ordering::Relaxed));
+        let new_ctxs = committed_txs.map_or(prev_ctxs, |c| prev_ctxs.max(c));
+        self.commit_state
+            .store(pack_commit_state(cid, new_ctxs), Ordering::Release);
         drop(log);
         // Wake sleeping Wave-2 workers only when slots/codes changed (95%+ of conflicts) and
         // at least one worker is waiting, keeping core-0 overhead near zero.
@@ -1999,10 +2062,27 @@ impl CommittedOverlay {
         self.notify_cvar.notify_all();
     }
 
-    fn wait_for_update(&self, seen_cid: usize, should_stop: &(dyn Fn() -> bool + Sync)) {
+    fn wake_waiters(&self) {
+        if self.waiters.load(Ordering::Acquire) > 0 {
+            let _guard = self
+                .notify_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.notify_cvar.notify_all();
+        }
+    }
+
+    fn wait_for_update(
+        &self,
+        seen_state: u64,
+        pred: &pred_overlay::PredictedOverlay,
+        seen_pred_epoch: u64,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) {
         if self.done.load(Ordering::Acquire)
             || should_stop()
-            || self.commit_id.load(Ordering::Acquire) > seen_cid
+            || self.commit_state.load(Ordering::Acquire) > seen_state
+            || pred.epoch.load(Ordering::Acquire) > seen_pred_epoch
         {
             return;
         }
@@ -2013,11 +2093,13 @@ impl CommittedOverlay {
             .unwrap_or_else(PoisonError::into_inner);
         if !self.done.load(Ordering::Acquire)
             && !should_stop()
-            && self.commit_id.load(Ordering::Acquire) == seen_cid
+            && self.commit_state.load(Ordering::Acquire) == seen_state
+            && pred.epoch.load(Ordering::Acquire) == seen_pred_epoch
         {
-            let _ = self
-                .notify_cvar
-                .wait_timeout(guard, std::time::Duration::from_millis(1));
+            drop(
+                self.notify_cvar
+                    .wait_timeout(guard, std::time::Duration::from_millis(1)),
+            );
         }
         self.waiters.fetch_sub(1, Ordering::AcqRel);
     }
@@ -3438,8 +3520,19 @@ impl Database for WarmingStore {
         self.inner.cached_account_state(address)
     }
 
+    fn try_cached_account_state(
+        &self,
+        address: Address,
+    ) -> Option<Option<ethrex_common::types::AccountState>> {
+        self.inner.try_cached_account_state(address)
+    }
+
     fn cached_storage_value(&self, address: Address, key: H256) -> Option<U256> {
         self.inner.cached_storage_value(address, key)
+    }
+
+    fn try_cached_storage_value(&self, address: Address, key: H256) -> Option<Option<U256>> {
+        self.inner.try_cached_storage_value(address, key)
     }
 
     fn cached_account_code(&self, code_hash: H256) -> Option<Code> {
@@ -3589,7 +3682,11 @@ struct WarmedSlot {
     #[cfg(feature = "rayon")]
     generation: u32,
     #[cfg(feature = "rayon")]
-    checked_cid: usize,
+    checked_state: u64,
+    #[cfg(feature = "rayon")]
+    checked_pred_epoch: u64,
+    #[cfg(feature = "rayon")]
+    last_attempt_state: u64,
     #[cfg(feature = "rayon")]
     rewarm_count: u8,
     /// Set for 2nd+ transactions of a split heavy-sender group that Wave 1 ran unchecked
@@ -3604,7 +3701,9 @@ struct WarmedSlotEntry {
     slot: Mutex<WarmedSlot>,
     cvar: Condvar,
     #[cfg(feature = "rayon")]
-    checked_cid: AtomicUsize,
+    checked_state: AtomicU64,
+    #[cfg(feature = "rayon")]
+    checked_pred_epoch: AtomicU64,
     #[cfg(feature = "rayon")]
     ready_for_wave2: AtomicBool,
     #[cfg(feature = "rayon")]
@@ -3629,22 +3728,67 @@ struct InFlightGuard<'a> {
 impl<'a> InFlightGuard<'a> {
     fn finish(mut self, warmed: Option<WarmedTx>) {
         self.completed = true;
+        // Extract compact predicted writes BEFORE locking `entry.slot` and publish them AFTER
+        // dropping `entry.slot` so Core 0 never waits on prediction shard locks.
+        let writes = warmed
+            .as_ref()
+            .and_then(pred_overlay::PredictedWrites::from_warmed);
+        let mut accepted = false;
+        let mut was_rewarm = false;
         if let Some(entry) = self.results.slots.get(self.position) {
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.generation != self.generation {
                 return;
             }
+            accepted = true;
+            was_rewarm = slot.rewarm_count > 0;
             slot.in_flight = false;
             slot.in_flight_started = None;
             entry.in_flight.store(false, Ordering::Release);
             if let Some(warmed) = warmed {
                 slot.tx = Some(warmed);
                 slot.needs_overlay_warm = false;
+            } else if was_rewarm && slot.tx.is_none() {
+                // Keep a slot whose speculative re-warm failed/reverted eligible for a future
+                // Wave-2 retry once the bad prediction clears or the canonical prefix catches up.
+                slot.needs_overlay_warm = true;
             }
             let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
                 && slot.rewarm_count < MAX_CONFLICT_REWARMS;
             entry.ready_for_wave2.store(ready, Ordering::Release);
             entry.cvar.notify_all();
+        }
+        if !accepted {
+            return;
+        }
+        let committed_txs = self.results.overlay.committed_txs();
+        let (wake_pred, new_ep) = if let Some(writes) = writes {
+            self.results.predicted.publish_writes(
+                self.position,
+                self.generation,
+                writes,
+                committed_txs,
+            )
+        } else {
+            self.results
+                .predicted
+                .clear_position(self.position, self.generation, committed_txs)
+        };
+        // Avoid triggering a redundant Wave-2 self-check when this re-warm was the only
+        // transaction to advance `predicted.epoch`.
+        if was_rewarm
+            && new_ep != 0
+            && let Some(entry) = self.results.slots.get(self.position)
+        {
+            let _ = entry.checked_pred_epoch.compare_exchange(
+                new_ep.wrapping_sub(1),
+                new_ep,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+        if wake_pred {
+            self.results.overlay.wake_waiters();
         }
     }
 }
@@ -3655,15 +3799,33 @@ impl Drop for InFlightGuard<'_> {
         if !self.completed
             && let Some(entry) = self.results.slots.get(self.position)
         {
-            let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            if slot.generation == self.generation {
-                slot.in_flight = false;
-                slot.in_flight_started = None;
-                entry.in_flight.store(false, Ordering::Release);
-                let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
-                    && slot.rewarm_count < MAX_CONFLICT_REWARMS;
-                entry.ready_for_wave2.store(ready, Ordering::Release);
-                entry.cvar.notify_all();
+            let mut valid = false;
+            {
+                let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.generation == self.generation {
+                    valid = true;
+                    slot.in_flight = false;
+                    slot.in_flight_started = None;
+                    entry.in_flight.store(false, Ordering::Release);
+                    if slot.rewarm_count > 0 && slot.tx.is_none() {
+                        slot.needs_overlay_warm = true;
+                    }
+                    let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
+                        && slot.rewarm_count < MAX_CONFLICT_REWARMS;
+                    entry.ready_for_wave2.store(ready, Ordering::Release);
+                    entry.cvar.notify_all();
+                }
+            }
+            if valid {
+                let committed_txs = self.results.overlay.committed_txs();
+                let (wake, _) = self.results.predicted.clear_position(
+                    self.position,
+                    self.generation,
+                    committed_txs,
+                );
+                if wake {
+                    self.results.overlay.wake_waiters();
+                }
             }
         }
     }
@@ -3678,6 +3840,10 @@ pub struct WarmedTxs {
     /// re-warm conflicting transactions ahead of execution.
     #[cfg(feature = "rayon")]
     overlay: Arc<CommittedOverlay>,
+    /// Live predicted intra-block writes from finished warmer transactions so later Wave-1,
+    /// head, and Wave-2 workers see earlier speculative writes before Core 0 commits them.
+    #[cfg(feature = "rayon")]
+    predicted: Arc<pred_overlay::PredictedOverlay>,
     /// Pointer identity of the parent `store` the warmer ran against, so `holds()` can prove
     /// `db.store` is the exact same immutable parent store before skipping store probes.
     #[cfg(feature = "rayon")]
@@ -3717,6 +3883,8 @@ impl WarmedTxs {
             pending_sampler: std::sync::Mutex::new(None),
             #[cfg(feature = "rayon")]
             overlay,
+            #[cfg(feature = "rayon")]
+            predicted: Arc::new(pred_overlay::PredictedOverlay::new(transactions)),
             #[cfg(feature = "rayon")]
             parent_store: std::sync::OnceLock::new(),
             wait_budget_ns_left: AtomicU64::new(
@@ -3804,11 +3972,19 @@ impl WarmedTxs {
                 if warmed.prewarm_env_compatible(header, base_blob_fee_per_gas, tx)
                     && let Some(entry) = self.slots.get(pos)
                 {
-                    let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
-                    if slot.tx.is_none() && !slot.in_flight {
-                        slot.tx = Some(warmed);
-                        entry.ready_for_wave2.store(true, Ordering::Release);
-                        seeded += 1;
+                    let writes = pred_overlay::PredictedWrites::from_warmed(&warmed);
+                    let mut seeded_gen = None;
+                    {
+                        let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        if slot.tx.is_none() && !slot.in_flight {
+                            seeded_gen = Some(slot.generation);
+                            slot.tx = Some(warmed);
+                            entry.ready_for_wave2.store(true, Ordering::Release);
+                            seeded += 1;
+                        }
+                    }
+                    if let (Some(slot_gen), Some(writes)) = (seeded_gen, writes) {
+                        let _ = self.predicted.publish_writes(pos, slot_gen, writes, 0);
                     }
                 }
             }
@@ -3863,57 +4039,103 @@ impl WarmedTxs {
     }
 
     /// Atomically checks whether `slots[position]` holds a `WarmedTx` that is stale relative to
-    /// `overlay` at `cid` — or is a split heavy-sender transaction waiting for its sender's
-    /// committed nonce — and, if so, claims it for Wave-2 re-warming. Performs a lock-free
-    /// pre-check on `ready_for_wave2` and `checked_cid` before touching `overlay.log`, and
-    /// acquires `overlay.log` once before `slots[position]` to keep a strict lock order.
+    /// the layered view (`predicted([committed_txs .. position))` -> `overlay(<= cid)`) — or is a
+    /// split heavy-sender transaction waiting for its sender's expected nonce — and, if so, claims
+    /// it for Wave-2 re-warming. Performs a lock-free pre-check on `ready_for_wave2`,
+    /// `checked_state`, and `checked_pred_epoch`, never holds `overlay.log` across prediction
+    /// shard locks, and uses non-blocking `overlay.log.try_read()` so Wave-2 never blocks Core 0
+    /// during a forced committed-overlay flush.
     #[cfg(feature = "rayon")]
     #[allow(clippy::too_many_arguments)]
     fn try_claim_stale(
         &self,
         position: usize,
-        cid: usize,
+        commit_state: u64,
         tx_sender: Address,
         tx_nonce: u64,
         store: &dyn Database,
         coinbase: Address,
         max_rewarms: u8,
     ) -> Option<InFlightGuard<'_>> {
+        let (cid, committed_txs) = unpack_commit_state(commit_state);
+        let pred_epoch = self.predicted.epoch.load(Ordering::Acquire);
         let entry = self.slots.get(position)?;
+        let seen_state = entry.checked_state.load(Ordering::Acquire);
+        let seen_epoch = entry.checked_pred_epoch.load(Ordering::Acquire);
         if !entry.ready_for_wave2.load(Ordering::Acquire)
-            || entry.checked_cid.load(Ordering::Acquire) >= cid
+            || commit_state < seen_state
+            || pred_epoch < seen_epoch
+            || (seen_state == commit_state && seen_epoch == pred_epoch)
         {
             return None;
         }
-        let log = self.overlay.log.read().ok()?;
-        let known_nonce = log
-            .latest_account(tx_sender, cid)
-            .map(|a| a.nonce)
-            .or_else(|| store.cached_account_state(tx_sender).map(|a| a.nonce));
+        let pred_nonce = self
+            .predicted
+            .try_latest_account(tx_sender, committed_txs, position)?
+            .map(|a| if !a.exists || a.destroyed { 0 } else { a.nonce });
+        let overlay_nonce = if pred_nonce.is_none() && cid > 0 {
+            let log = match self.overlay.log.try_read() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            };
+            log.latest_account(tx_sender, cid)
+                .map(|a| if !a.exists || a.destroyed { 0 } else { a.nonce })
+        } else {
+            None
+        };
+        let known_nonce = match pred_nonce.or(overlay_nonce) {
+            Some(nonce) => Some(nonce),
+            None => store.try_cached_account_state(tx_sender)?.map(|a| a.nonce),
+        };
         let exact_sender_nonce_committed = known_nonce == Some(tx_nonce);
         let sender_nonce_ok = known_nonce.is_none_or(|n| n == tx_nonce);
         let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.in_flight || slot.rewarm_count >= max_rewarms || slot.checked_cid >= cid {
+        slot.checked_state = slot
+            .checked_state
+            .max(entry.checked_state.load(Ordering::Acquire));
+        slot.checked_pred_epoch = slot
+            .checked_pred_epoch
+            .max(entry.checked_pred_epoch.load(Ordering::Acquire));
+        if slot.in_flight
+            || slot.rewarm_count >= max_rewarms
+            || commit_state < slot.checked_state
+            || pred_epoch < slot.checked_pred_epoch
+            || (slot.checked_state == commit_state && slot.checked_pred_epoch == pred_epoch)
+        {
             if slot.rewarm_count >= max_rewarms {
                 entry.ready_for_wave2.store(false, Ordering::Release);
             }
             return None;
         }
+        let advance_checked = |slot: &mut WarmedSlot| {
+            slot.checked_state = slot.checked_state.max(commit_state);
+            slot.checked_pred_epoch = slot.checked_pred_epoch.max(pred_epoch);
+            entry
+                .checked_state
+                .fetch_max(commit_state, Ordering::AcqRel);
+            entry
+                .checked_pred_epoch
+                .fetch_max(pred_epoch, Ordering::AcqRel);
+        };
         if !sender_nonce_ok {
-            slot.checked_cid = cid;
-            entry.checked_cid.store(cid, Ordering::Release);
+            advance_checked(&mut slot);
             return None;
         }
         if slot.tx.is_none() {
-            if !slot.needs_overlay_warm || !exact_sender_nonce_committed {
+            // After a failed speculative re-warm (`rewarm_count > 0`), require canonical
+            // `commit_state` to advance past the last claimed attempt before retrying so
+            // unrelated prediction epochs or delayed stale snapshots cannot exhaust
+            // `MAX_CONFLICT_REWARMS`.
+            let retry_allowed = slot.rewarm_count == 0 || commit_state > slot.last_attempt_state;
+            if !slot.needs_overlay_warm || !exact_sender_nonce_committed || !retry_allowed {
                 if known_nonce.is_some() {
-                    slot.checked_cid = cid;
-                    entry.checked_cid.store(cid, Ordering::Release);
+                    advance_checked(&mut slot);
                 }
                 return None;
             }
-            slot.checked_cid = cid;
-            entry.checked_cid.store(cid, Ordering::Release);
+            advance_checked(&mut slot);
+            slot.last_attempt_state = slot.last_attempt_state.max(commit_state);
             slot.generation = slot.generation.wrapping_add(1);
             slot.in_flight = true;
             slot.in_flight_started = Some(std::time::Instant::now());
@@ -3927,15 +4149,25 @@ impl WarmedTxs {
                 completed: false,
             });
         }
-        let is_stale = slot
-            .tx
-            .as_ref()
-            .is_some_and(|w| w.is_stale_with_log(&log, cid, coinbase));
-        slot.checked_cid = cid;
-        entry.checked_cid.store(cid, Ordering::Release);
+        let is_stale = match slot.tx.as_ref() {
+            // Committed overlay, prediction shard, or parent cache is write-contended: defer
+            // without advancing checked_state.
+            Some(w) => self.predicted.is_warmed_stale_layered(
+                w,
+                &self.overlay,
+                cid,
+                committed_txs,
+                position,
+                store,
+                coinbase,
+            )?,
+            None => false,
+        };
+        advance_checked(&mut slot);
         if !is_stale {
             return None;
         }
+        slot.last_attempt_state = slot.last_attempt_state.max(commit_state);
         slot.tx = None;
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
@@ -3953,6 +4185,8 @@ impl WarmedTxs {
 
     #[cfg(feature = "rayon")]
     fn put(&self, position: usize, warmed: WarmedTx) {
+        let writes = pred_overlay::PredictedWrites::from_warmed(&warmed);
+        let mut stored_gen = None;
         if let Some(entry) = self.slots.get(position) {
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             // Never overwrite a slot that Wave-2 has already claimed (`in_flight`), already
@@ -3960,11 +4194,21 @@ impl WarmedTxs {
             if slot.in_flight || slot.tx.is_some() || slot.rewarm_count > 0 {
                 return;
             }
+            stored_gen = Some(slot.generation);
             slot.tx = Some(warmed);
             entry
                 .ready_for_wave2
                 .store(slot.rewarm_count < MAX_CONFLICT_REWARMS, Ordering::Release);
             entry.cvar.notify_all();
+        }
+        if let (Some(slot_gen), Some(writes)) = (stored_gen, writes) {
+            let committed_txs = self.overlay.committed_txs();
+            let (wake, _) =
+                self.predicted
+                    .publish_writes(position, slot_gen, writes, committed_txs);
+            if wake {
+                self.overlay.wake_waiters();
+            }
         }
     }
 
@@ -6590,6 +6834,7 @@ impl LEVM {
                             .filter(|_| tx_idx + 1 < n_txs)
                             .map(|w| OverlayPublishBuf {
                                 overlay: w.overlay.as_ref(),
+                                next_executed: tx_idx + 1,
                                 pending_accounts: &mut overlay_accts_buf,
                                 pending_slots: &mut overlay_slots_buf,
                                 pending_codes: &mut overlay_codes_buf,
@@ -6670,10 +6915,12 @@ impl LEVM {
                                 || !overlay_slots_buf.is_empty()
                                 || !overlay_codes_buf.is_empty())
                         {
-                            warmed.overlay.publish(
+                            let _ = warmed.overlay.try_publish_iter(
                                 &overlay_accts_buf,
-                                &overlay_slots_buf,
+                                overlay_slots_buf.iter().copied(),
                                 &overlay_codes_buf,
+                                true,
+                                Some(tx_idx),
                             );
                             overlay_accts_buf.clear();
                             overlay_slots_buf.clear();
@@ -6733,6 +6980,7 @@ impl LEVM {
                                 overlay_slots_buf.iter().copied(),
                                 &overlay_codes_buf,
                                 force,
+                                Some(tx_idx + 1),
                             ) {
                                 overlay_accts_buf.clear();
                                 overlay_slots_buf.clear();
@@ -6755,6 +7003,7 @@ impl LEVM {
                                     std::iter::empty(),
                                     &[],
                                     force,
+                                    Some(tx_idx + 1),
                                 ) {
                                     overlay_accts_buf.clear();
                                     overlay_acct_only_count = 0;
@@ -6771,6 +7020,15 @@ impl LEVM {
 
             if let Some(warmed) = warmed {
                 let next_executed = tx_idx + 1;
+                #[cfg(feature = "rayon")]
+                if overlay_accts_buf.is_empty()
+                    && overlay_slots_buf.is_empty()
+                    && overlay_codes_buf.is_empty()
+                    && warmed.overlay.advance_committed_txs(next_executed)
+                    && warmed.predicted.has_published(tx_idx)
+                {
+                    warmed.overlay.wake_waiters();
+                }
                 warmed.executed.store(next_executed, Ordering::Release);
                 #[cfg(feature = "rayon")]
                 warmed
@@ -9303,6 +9561,26 @@ impl LEVM {
                             } else {
                                 head_store_ref.clone()
                             };
+                            let (run_store, head_pred_db): (
+                                Arc<dyn Database>,
+                                Option<Arc<pred_overlay::PredictedOverlayDb>>,
+                            ) = if !upfront
+                                && !unit.split
+                                && results.predicted.epoch.load(Ordering::Acquire) > 0
+                            {
+                                let (cur_cid, committed_txs) = results.overlay.snapshot();
+                                let pdb = pred_overlay::PredictedOverlayDb::new(
+                                    run_store,
+                                    results.overlay.clone(),
+                                    cur_cid,
+                                    committed_txs,
+                                    results.predicted.clone(),
+                                    unit.first_position(),
+                                );
+                                (pdb.clone(), Some(pdb))
+                            } else {
+                                (run_store, None)
+                            };
                             let mut db = GeneralizedDatabase::new(run_store);
                             for (tx_in_unit_idx, (tx, &position)) in
                                 unit.txs.iter().zip(&unit.positions).enumerate()
@@ -9367,7 +9645,10 @@ impl LEVM {
                                 );
                                 match result {
                                     Ok(Ok(report)) => {
-                                        let base_is_parent_store = tx_in_unit_idx == 0;
+                                        let base_is_parent_store = tx_in_unit_idx == 0
+                                            && head_pred_db
+                                                .as_ref()
+                                                .is_none_or(|pdb| !pdb.read_predicted());
                                         let captured = coinbase_before.and_then(|cb| {
                                             WarmedTx::capture(
                                                 &mut db,
@@ -9956,7 +10237,7 @@ impl LEVM {
                 && let Some(r) = results
                 && let Some(first_tx) = unit.txs.first()
             {
-                let cid = r.overlay.commit_id.load(Ordering::Acquire);
+                let cid = r.overlay.commit_id();
                 if cid > 0
                     && r.overlay
                         .log
@@ -9996,51 +10277,54 @@ impl LEVM {
                                 .is_core0_active_or_past(unit.first_position())
                         }))
             };
-            let mut run = |db: &mut GeneralizedDatabase,
-                           disable_nonce_check: bool,
-                           publish: bool,
-                           using_parent_store: bool| {
-                let mut warmed = Vec::new();
-                let mut gas_used = 0_u64;
-                let mut completed = true;
-                for (tx_in_unit_idx, (tx, &position)) in
-                    unit.txs.iter().zip(&unit.positions).enumerate()
-                {
-                    if stopped() {
-                        completed = false;
-                        break;
-                    }
-                    // Pre-populate `tx.hash`'s OnceLock on parallel warmer threads so execution
-                    // does not pay serial Keccak hashing for every transaction's breakdown.
-                    if publish {
-                        let _ = tx.hash(crypto);
-                    }
-                    if keep_results {
-                        // The balance check stays on: turning it off also skips charging the
-                        // sender, which would leave its balance wrong.
-                        let in_flight = if publish {
-                            results.and_then(|results| results.try_begin_in_flight(position))
-                        } else {
-                            None
-                        };
-                        // Whenever running against the backing store (`publish == true`, both
-                        // warm-store ordinary Wave-1 and discovery fallbacks), sample Wave-1
-                        // backing-store reads for the cold-store classifier (even when `results`
-                        // is `None`, e.g. Amsterdam `--no-bal-prefetch --no-bal-parallel-exec`),
-                        // and trigger Wave-1 read-ahead on heavy single-tx units when `passes == 0`.
-                        let trigger_position = ((passes == 0 || upfront)
-                            && publish
-                            && unit.txs.len() == 1
-                            && !unit.split
-                            && tx.gas_limit() >= HEAVY_UNIT_GAS
-                            && in_flight.is_some())
-                        .then_some(position);
-                        let _wave1_ra_watch = if publish {
-                            block_results.map(|r| ReadAheadWatch::start_wave1(r, trigger_position))
-                        } else {
-                            None
-                        };
-                        let _wave1_direct_scope = (publish && block_results.is_none()).then(|| {
+            let mut run =
+                |db: &mut GeneralizedDatabase,
+                 disable_nonce_check: bool,
+                 publish: bool,
+                 using_parent_store: bool,
+                 pred_db: Option<&pred_overlay::PredictedOverlayDb>| {
+                    let mut warmed = Vec::new();
+                    let mut gas_used = 0_u64;
+                    let mut completed = true;
+                    for (tx_in_unit_idx, (tx, &position)) in
+                        unit.txs.iter().zip(&unit.positions).enumerate()
+                    {
+                        if stopped() {
+                            completed = false;
+                            break;
+                        }
+                        // Pre-populate `tx.hash`'s OnceLock on parallel warmer threads so execution
+                        // does not pay serial Keccak hashing for every transaction's breakdown.
+                        if publish {
+                            let _ = tx.hash(crypto);
+                        }
+                        if keep_results {
+                            // The balance check stays on: turning it off also skips charging the
+                            // sender, which would leave its balance wrong.
+                            let in_flight = if publish {
+                                results.and_then(|results| results.try_begin_in_flight(position))
+                            } else {
+                                None
+                            };
+                            // Whenever running against the backing store (`publish == true`, both
+                            // warm-store ordinary Wave-1 and discovery fallbacks), sample Wave-1
+                            // backing-store reads for the cold-store classifier (even when `results`
+                            // is `None`, e.g. Amsterdam `--no-bal-prefetch --no-bal-parallel-exec`),
+                            // and trigger Wave-1 read-ahead on heavy single-tx units when `passes == 0`.
+                            let trigger_position = ((passes == 0 || upfront)
+                                && publish
+                                && unit.txs.len() == 1
+                                && !unit.split
+                                && tx.gas_limit() >= HEAVY_UNIT_GAS
+                                && in_flight.is_some())
+                            .then_some(position);
+                            let _wave1_ra_watch = if publish {
+                                block_results
+                                    .map(|r| ReadAheadWatch::start_wave1(r, trigger_position))
+                            } else {
+                                None
+                            };
+                            let _wave1_direct_scope = (publish && block_results.is_none()).then(|| {
                             struct DirectWave1Scope<'a> {
                                 scope: ethrex_common::utils::backend_read_metrics::Scope,
                                 sampler: &'a BlockReadSampler<'a>,
@@ -10056,9 +10340,101 @@ impl LEVM {
                                 sampler,
                             }
                         });
-                        let coinbase_before = coinbase_balance(db, header.coinbase).ok();
-                        db.tx_reads = Some(TxReads::default());
-                        let result = Self::run_tx_in_block_with_cancel(
+                            let coinbase_before = coinbase_balance(db, header.coinbase).ok();
+                            db.tx_reads = Some(TxReads::default());
+                            let result = Self::run_tx_in_block_with_cancel(
+                                tx,
+                                unit.sender,
+                                header,
+                                db,
+                                vm_type,
+                                base_blob_fee_per_gas,
+                                stack_pool,
+                                memory_pool,
+                                initcode_pool,
+                                substate_pool,
+                                false,
+                                disable_nonce_check,
+                                crypto,
+                                evm_config,
+                                chain_id,
+                                None,
+                                Some(&run_stopped),
+                            );
+                            match result {
+                                Ok(Ok(report)) => {
+                                    gas_used = gas_used.saturating_add(report.gas_used);
+                                    let base_is_parent_store = using_parent_store
+                                        && tx_in_unit_idx == 0
+                                        && pred_db.is_none_or(|pdb| !pdb.read_predicted());
+                                    let captured = coinbase_before.and_then(|coinbase_before| {
+                                        WarmedTx::capture(
+                                            db,
+                                            report,
+                                            unit.sender,
+                                            header.coinbase,
+                                            coinbase_before,
+                                            base_is_parent_store,
+                                            None,
+                                            crypto,
+                                        )
+                                    });
+                                    if let Some(guard) = in_flight {
+                                        guard.finish(captured);
+                                    } else if !publish && let Some(result) = captured {
+                                        warmed.push((position, result));
+                                    }
+                                    db.tx_reads = None;
+                                    continue;
+                                }
+                                // Checked before anything changed: warm it unchecked and mark it for
+                                // Wave-2 overlay re-warming in case an earlier tx funds this sender.
+                                Ok(Err(VMError::TxValidation(err)))
+                                    if matches!(
+                                        err.as_ref(),
+                                        TxValidationError::InsufficientAccountFunds
+                                    ) =>
+                                {
+                                    completed = false;
+                                    drop(in_flight);
+                                    if publish && let Some(results) = results {
+                                        results.mark_needs_overlay_warm(position);
+                                    }
+                                    db.tx_reads = None;
+                                }
+                                _ => {
+                                    completed = false;
+                                    drop(in_flight);
+                                    db.tx_reads = None;
+                                    gas_used = gas_used.saturating_add(tx.gas_limit());
+                                    continue;
+                                }
+                            }
+                        }
+                        let _wave1_unchecked_watch = if publish {
+                            block_results.map(|r| ReadAheadWatch::start_wave1(r, None))
+                        } else {
+                            None
+                        };
+                        let _wave1_unchecked_direct_scope = (publish && block_results.is_none())
+                            .then(|| {
+                                struct DirectWave1Scope<'a> {
+                                    scope: ethrex_common::utils::backend_read_metrics::Scope,
+                                    sampler: &'a BlockReadSampler<'a>,
+                                }
+                                impl Drop for DirectWave1Scope<'_> {
+                                    fn drop(&mut self) {
+                                        let (disk, total) = self.scope.take();
+                                        self.sampler.record_wave1_reads(disk, total);
+                                    }
+                                }
+                                DirectWave1Scope {
+                                    scope: ethrex_common::utils::backend_read_metrics::Scope::enter(
+                                    ),
+                                    sampler,
+                                }
+                            });
+                        let report = Self::run_tx_in_block_with_cancel(
                             tx,
                             unit.sender,
                             header,
@@ -10069,7 +10445,7 @@ impl LEVM {
                             memory_pool,
                             initcode_pool,
                             substate_pool,
-                            false,
+                            true,
                             disable_nonce_check,
                             crypto,
                             evm_config,
@@ -10077,106 +10453,16 @@ impl LEVM {
                             None,
                             Some(&run_stopped),
                         );
-                        match result {
-                            Ok(Ok(report)) => {
-                                gas_used = gas_used.saturating_add(report.gas_used);
-                                let base_is_parent_store =
-                                    using_parent_store && tx_in_unit_idx == 0;
-                                let captured = coinbase_before.and_then(|coinbase_before| {
-                                    WarmedTx::capture(
-                                        db,
-                                        report,
-                                        unit.sender,
-                                        header.coinbase,
-                                        coinbase_before,
-                                        base_is_parent_store,
-                                        None,
-                                        crypto,
-                                    )
-                                });
-                                if let Some(guard) = in_flight {
-                                    guard.finish(captured);
-                                } else if !publish && let Some(result) = captured {
-                                    warmed.push((position, result));
-                                }
-                                db.tx_reads = None;
-                                continue;
-                            }
-                            // Checked before anything changed: warm it unchecked and mark it for
-                            // Wave-2 overlay re-warming in case an earlier tx funds this sender.
-                            Ok(Err(VMError::TxValidation(err)))
-                                if matches!(
-                                    err.as_ref(),
-                                    TxValidationError::InsufficientAccountFunds
-                                ) =>
-                            {
-                                completed = false;
-                                drop(in_flight);
-                                if publish && let Some(results) = results {
-                                    results.mark_needs_overlay_warm(position);
-                                }
-                                db.tx_reads = None;
-                            }
+                        gas_used = gas_used.saturating_add(match report {
+                            Ok(Ok(r)) => r.gas_used,
                             _ => {
                                 completed = false;
-                                drop(in_flight);
-                                db.tx_reads = None;
-                                gas_used = gas_used.saturating_add(tx.gas_limit());
-                                continue;
-                            }
-                        }
-                    }
-                    let _wave1_unchecked_watch = if publish {
-                        block_results.map(|r| ReadAheadWatch::start_wave1(r, None))
-                    } else {
-                        None
-                    };
-                    let _wave1_unchecked_direct_scope =
-                        (publish && block_results.is_none()).then(|| {
-                            struct DirectWave1Scope<'a> {
-                                scope: ethrex_common::utils::backend_read_metrics::Scope,
-                                sampler: &'a BlockReadSampler<'a>,
-                            }
-                            impl Drop for DirectWave1Scope<'_> {
-                                fn drop(&mut self) {
-                                    let (disk, total) = self.scope.take();
-                                    self.sampler.record_wave1_reads(disk, total);
-                                }
-                            }
-                            DirectWave1Scope {
-                                scope: ethrex_common::utils::backend_read_metrics::Scope::enter(),
-                                sampler,
+                                tx.gas_limit()
                             }
                         });
-                    let report = Self::run_tx_in_block_with_cancel(
-                        tx,
-                        unit.sender,
-                        header,
-                        db,
-                        vm_type,
-                        base_blob_fee_per_gas,
-                        stack_pool,
-                        memory_pool,
-                        initcode_pool,
-                        substate_pool,
-                        true,
-                        disable_nonce_check,
-                        crypto,
-                        evm_config,
-                        chain_id,
-                        None,
-                        Some(&run_stopped),
-                    );
-                    gas_used = gas_used.saturating_add(match report {
-                        Ok(Ok(r)) => r.gas_used,
-                        _ => {
-                            completed = false;
-                            tx.gas_limit()
-                        }
-                    });
-                }
-                (warmed, gas_used, completed)
-            };
+                    }
+                    (warmed, gas_used, completed)
+                };
             let unit_gas = unit.gas_limit();
             if upfront && let Some(block) = block_results {
                 let outcome = Self::discover_heavy_tx_up_front(
@@ -10232,7 +10518,7 @@ impl LEVM {
                 let view = Arc::new(DiscoveryDb::new(store.clone()));
                 let mut db = GeneralizedDatabase::new(WarmingStore::wrap(view.clone(), results));
                 // Absent answers can leave the sender's nonce wrong.
-                let (warmed, pass_gas, completed) = run(&mut db, true, false, true);
+                let (warmed, pass_gas, completed) = run(&mut db, true, false, true, None);
                 let (probe_disk_reads, probe_total_reads) = probe_backend_scope.take();
                 drop(probe_backend_scope);
                 if probe_total_reads > 0 {
@@ -10264,7 +10550,7 @@ impl LEVM {
                     let stale_on_overlay = unit.txs.len() == 1
                         && !unit.split
                         && results.is_some_and(|r| {
-                            let cid = r.overlay.commit_id.load(Ordering::Acquire);
+                            let cid = r.overlay.commit_id();
                             cid > 0
                                 && warmed.first().is_some_and(|(_, w)| {
                                     r.overlay.log.read().is_ok_and(|log| {
@@ -10297,30 +10583,46 @@ impl LEVM {
             }
             // Only read through `OverlayDb` once user transactions have committed (`cid > 1`),
             // avoiding `overlay.log.read()` contention on Core 0 when only `prepare_block`
-            // system contracts (`cid == 1`) have published.
-            let (base_store, using_parent_store): (Arc<dyn Database>, bool) = if let Some(cid) =
-                prior_overlay_cid
+            // system contracts (`cid == 1`) have published. When earlier transactions have
+            // published predicted writes, layer `PredictedOverlayDb` on top.
+            let (base_store, using_parent_store, wave1_pred_db): (
+                Arc<dyn Database>,
+                bool,
+                Option<Arc<pred_overlay::PredictedOverlayDb>>,
+            ) = if let Some(cid) = prior_overlay_cid
                 && let Some(results) = results
             {
                 (
                     Arc::new(OverlayDb::new(store.clone(), results.overlay.clone(), cid)),
                     false,
+                    None,
                 )
             } else if let Some(results) = results
                 && unit.txs.len() == 1
                 && !unit.split
             {
-                let cid = results.overlay.commit_id.load(Ordering::Acquire);
-                if cid > 1 {
+                let (cid, committed_txs) = results.overlay.snapshot();
+                if results.predicted.epoch.load(Ordering::Acquire) > 0 {
+                    let pdb = pred_overlay::PredictedOverlayDb::new(
+                        store.clone(),
+                        results.overlay.clone(),
+                        cid,
+                        committed_txs,
+                        results.predicted.clone(),
+                        unit.first_position(),
+                    );
+                    (pdb.clone(), true, Some(pdb))
+                } else if cid > 1 {
                     (
                         Arc::new(OverlayDb::new(store.clone(), results.overlay.clone(), cid)),
                         true,
+                        None,
                     )
                 } else {
-                    (store.clone(), true)
+                    (store.clone(), true, None)
                 }
             } else {
-                (store.clone(), true)
+                (store.clone(), true, None)
             };
             // After an up-front discovery the run neither starts nor keeps reading once execution
             // has reached the transaction, which it may have done since the discovery ended:
@@ -10338,7 +10640,13 @@ impl LEVM {
             let mut db = GeneralizedDatabase::new(run_store);
             let disable_nonce_check =
                 prior_overlay_cid.is_none() && (unit.split || unit.prior_head_sender);
-            let _ = run(&mut db, disable_nonce_check, true, using_parent_store);
+            let _ = run(
+                &mut db,
+                disable_nonce_check,
+                true,
+                using_parent_store,
+                wave1_pred_db.as_deref(),
+            );
             if let Some(writes) = writes
                 && !stopped()
             {
@@ -10431,7 +10739,7 @@ impl LEVM {
             }
             let fetch_store = WarmingStore::until_executed(store.clone(), results, position);
             let view_base = || -> Arc<dyn Database> {
-                let committed = results.overlay.commit_id.load(Ordering::Acquire);
+                let committed = results.overlay.commit_id();
                 Arc::new(OverlayDb::new(
                     store.clone(),
                     results.overlay.clone(),
@@ -10606,9 +10914,12 @@ impl LEVM {
                             if exec_pos + 1 >= n_txs {
                                 return;
                             }
-                            let cid = results.overlay.commit_id.load(Ordering::Acquire);
-                            if cid == 0 {
-                                results.overlay.wait_for_update(0, &stopped);
+                            let commit_state = results.overlay.state_raw();
+                            let pred_epoch = results.predicted.epoch.load(Ordering::Acquire);
+                            if commit_state == 0 && pred_epoch == 0 {
+                                results
+                                    .overlay
+                                    .wait_for_update(0, &results.predicted, 0, &stopped);
                                 continue;
                             }
                             let mut did_work = false;
@@ -10627,11 +10938,12 @@ impl LEVM {
                                     pos += stride;
                                     continue;
                                 }
-                                let cur_cid = results.overlay.commit_id.load(Ordering::Acquire);
+                                let cur_state = results.overlay.state_raw();
+                                let (cur_cid, committed_txs) = unpack_commit_state(cur_state);
                                 let (tx, tx_sender) = txs_with_sender[pos];
                                 if let Some(guard) = results.try_claim_stale(
                                     pos,
-                                    cur_cid,
+                                    cur_state,
                                     tx_sender,
                                     tx.nonce(),
                                     store.as_ref(),
@@ -10639,12 +10951,15 @@ impl LEVM {
                                     MAX_CONFLICT_REWARMS,
                                 ) {
                                     did_work = true;
-                                    let overlay_db: Arc<dyn Database> = Arc::new(OverlayDb::new(
+                                    let pdb = pred_overlay::PredictedOverlayDb::new(
                                         store.clone(),
                                         results.overlay.clone(),
                                         cur_cid,
-                                    ));
-                                    let mut db = GeneralizedDatabase::new(overlay_db);
+                                        committed_txs,
+                                        results.predicted.clone(),
+                                        pos,
+                                    );
+                                    let mut db = GeneralizedDatabase::new(pdb.clone());
                                     let coinbase_before =
                                         coinbase_balance(&mut db, header.coinbase).ok();
                                     db.tx_reads = Some(TxReads::default());
@@ -10667,6 +10982,7 @@ impl LEVM {
                                         None,
                                         Some(&stopped),
                                     );
+                                    let base_is_parent_store = !pdb.read_predicted();
                                     let captured = match result {
                                         Ok(Ok(report)) => coinbase_before.and_then(|cb| {
                                             WarmedTx::capture(
@@ -10675,7 +10991,7 @@ impl LEVM {
                                                 tx_sender,
                                                 header.coinbase,
                                                 cb,
-                                                true,
+                                                base_is_parent_store,
                                                 None,
                                                 crypto,
                                             )
@@ -10688,7 +11004,12 @@ impl LEVM {
                                 pos += stride;
                             }
                             if !did_work {
-                                results.overlay.wait_for_update(cid, &stopped);
+                                results.overlay.wait_for_update(
+                                    commit_state,
+                                    &results.predicted,
+                                    pred_epoch,
+                                    &stopped,
+                                );
                             }
                         }
                     });
@@ -14630,7 +14951,7 @@ mod reuse_tests {
         slots
             .overlay
             .publish(&[], &[((pool(), key()), U256::from(42))], &[]);
-        assert_eq!(slots.overlay.commit_id.load(Ordering::Acquire), 1);
+        assert_eq!(slots.overlay.commit_id(), 1);
 
         // Commit 2 writes pool slot to 99; a snapshot pinned to cid=1 must still read 42!
         slots
@@ -14672,10 +14993,11 @@ mod reuse_tests {
 
         // `try_claim_stale` claims slot 1 once at cid=2, marks it in_flight, and returns None
         // if another worker tries concurrently.
+        let state2 = pack_commit_state(2, 0);
         let guard = slots
             .try_claim_stale(
                 1,
-                2,
+                state2,
                 sender(),
                 0,
                 base.as_ref(),
@@ -14687,7 +15009,7 @@ mod reuse_tests {
             slots
                 .try_claim_stale(
                     1,
-                    2,
+                    state2,
                     sender(),
                     0,
                     base.as_ref(),
@@ -14702,7 +15024,7 @@ mod reuse_tests {
             slots
                 .try_claim_stale(
                     1,
-                    2,
+                    state2,
                     sender(),
                     0,
                     base.as_ref(),
@@ -14710,6 +15032,557 @@ mod reuse_tests {
                     MAX_CONFLICT_REWARMS
                 )
                 .is_none()
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn predicted_overlay_versioning_staleness_and_soundness_guard() {
+        use ethrex_levm::db::Database;
+
+        struct CachedPrecompileStore {
+            cache: ethrex_levm::precompiles::PrecompileCache,
+        }
+        impl Database for CachedPrecompileStore {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                Store.get_account_state(addr)
+            }
+            fn get_storage_value(&self, addr: Address, k: H256) -> Result<U256, DatabaseError> {
+                Store.get_storage_value(addr, k)
+            }
+            fn get_block_hash(&self, n: u64) -> Result<H256, DatabaseError> {
+                Store.get_block_hash(n)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Store.get_chain_config()
+            }
+            fn get_account_code(&self, h: H256) -> Result<Code, DatabaseError> {
+                Store.get_account_code(h)
+            }
+            fn get_code_metadata(&self, h: H256) -> Result<CodeMetadata, DatabaseError> {
+                Store.get_code_metadata(h)
+            }
+            fn precompile_cache(&self) -> Option<&ethrex_levm::precompiles::PrecompileCache> {
+                Some(&self.cache)
+            }
+            fn cached_storage_value(&self, addr: Address, k: H256) -> Option<U256> {
+                Store.get_storage_value(addr, k).ok()
+            }
+        }
+
+        let base: Arc<dyn Database> = Arc::new(CachedPrecompileStore {
+            cache: ethrex_levm::precompiles::PrecompileCache::default(),
+        });
+        let slots = WarmedTxs::new(5);
+
+        // 1. Publish tx 1 writing pool[key] = 6 and sender nonce = 5.
+        let tx1 = warmed();
+        let writes1 = pred_overlay::PredictedWrites::from_warmed(&tx1).unwrap();
+        let (wake, ep1) = slots.predicted.publish_writes(1, 0, writes1, 0);
+        assert!(wake);
+        assert_eq!(ep1, 1);
+
+        // Position 1 cannot see its own writes (`max_pos = 1`); position 2 sees tx 1's writes
+        // and forwards `precompile_cache()`.
+        let view1 = pred_overlay::PredictedOverlayDb::new(
+            base.clone(),
+            slots.overlay.clone(),
+            0,
+            0,
+            slots.predicted.clone(),
+            1,
+        );
+        assert!(view1.precompile_cache().is_some());
+        assert_eq!(
+            view1.get_storage_value(pool(), key()).unwrap(),
+            U256::from(5)
+        );
+        assert!(!view1.read_predicted());
+
+        let view2 = pred_overlay::PredictedOverlayDb::new(
+            base.clone(),
+            slots.overlay.clone(),
+            0,
+            0,
+            slots.predicted.clone(),
+            2,
+        );
+        // 2. Real provenance capture path: warm tx 2 through `GeneralizedDatabase::new(view2)`,
+        //    prove `view2.read_predicted() == true` propagates `base_is_parent_store = false`
+        //    into `WarmedTx::capture`, and verify `holds()` rejects against untouched parent
+        //    store while accepting when canonical state matches the predicted write.
+        let mut warm_db = GeneralizedDatabase::new(view2.clone());
+        warm_db.tx_reads = Some(TxReads::default());
+        warm_db.get_account(sender()).unwrap();
+        warm_db.get_account(pool()).unwrap();
+        assert_eq!(warm_db.storage_value(pool(), key()).unwrap(), U256::from(6));
+        warm_db.get_account_mut(sender()).unwrap().info.nonce = 6;
+        warm_db
+            .get_account_mut(pool())
+            .unwrap()
+            .storage
+            .insert(key(), U256::from(8));
+        assert!(view2.read_predicted());
+        let tx2_captured = WarmedTx::capture(
+            &mut warm_db,
+            warmed().report,
+            sender(),
+            coinbase(),
+            U256::from(100),
+            !view2.read_predicted(),
+            None,
+            &NativeCrypto,
+        )
+        .expect("captured tx2");
+        assert!(!tx2_captured.base_is_parent_store);
+        let untouched_canonical = GeneralizedDatabase::new(base.clone());
+        assert!(!holds_check(
+            &tx2_captured,
+            &untouched_canonical,
+            &tx(5),
+            &header(),
+            true
+        ));
+        let mut matched_canonical = GeneralizedDatabase::new(base.clone());
+        matched_canonical
+            .get_account_mut(sender())
+            .unwrap()
+            .info
+            .nonce = 5;
+        matched_canonical
+            .get_account_mut(sender())
+            .unwrap()
+            .info
+            .balance = U256::from(90);
+        matched_canonical
+            .get_account_mut(pool())
+            .unwrap()
+            .storage
+            .insert(key(), U256::from(6));
+        assert!(holds_check(
+            &tx2_captured,
+            &matched_canonical,
+            &tx(5),
+            &header(),
+            true
+        ));
+
+        // 3. Layered staleness anti-thrash: if CommittedOverlay has slot = 5 (cid = 1,
+        //    committed_txs = 0) while tx 1 predicts slot = 6, a tx 3 already warmed on slot = 6
+        //    must NOT be marked stale when an unrelated commit advances cid to 1!
+        let mut tx3_on_pred = tx2_captured;
+        tx3_on_pred.sender_nonce = Some(5);
+        slots.put(3, tx3_on_pred);
+        slots
+            .overlay
+            .publish(&[], &[((pool(), key()), U256::from(5))], &[]);
+        assert!(
+            slots
+                .try_claim_stale(
+                    3,
+                    slots.overlay.state_raw(),
+                    sender(),
+                    5,
+                    base.as_ref(),
+                    coinbase(),
+                    MAX_CONFLICT_REWARMS,
+                )
+                .is_none(),
+            "layered staleness must not thrash against committed value shadowed by prediction"
+        );
+
+        // 4. Re-warm replacement & invalidation: replacing tx 1 with an empty/dropped slot
+        //    removes obsolete slot = 6, and `clear_position` clears all remaining writes.
+        let mut tx1_no_slot = warmed();
+        tx1_no_slot.slots.clear();
+        let writes1_no_slot = pred_overlay::PredictedWrites::from_warmed(&tx1_no_slot).unwrap();
+        let (wake_rm, _) = slots.predicted.publish_writes(1, 1, writes1_no_slot, 0);
+        assert!(wake_rm);
+        assert_eq!(slots.predicted.latest_slot(pool(), key(), 0, 2), None);
+        assert!(slots.predicted.latest_account(sender(), 0, 2).is_some());
+        let (_, _) = slots.predicted.clear_position(1, 2, 0);
+        assert!(slots.predicted.latest_account(sender(), 0, 2).is_none());
+
+        // 5. Atomic `(cid, committed_txs)` cutoff: once Core 0 advances `committed_txs` past pos 3
+        //    (even with no new overlay writes), `PredictedOverlayDb` ignores pos 3 and falls back
+        //    to `CommittedOverlay` without setting `read_predicted`.
+        assert!(slots.overlay.advance_committed_txs(4));
+        let (snap_cid, snap_ctxs) = slots.overlay.snapshot();
+        assert_eq!((snap_cid, snap_ctxs), (1, 4));
+        let view4_committed = pred_overlay::PredictedOverlayDb::new(
+            base.clone(),
+            slots.overlay.clone(),
+            snap_cid,
+            snap_ctxs,
+            slots.predicted.clone(),
+            4,
+        );
+        assert_eq!(
+            view4_committed.get_storage_value(pool(), key()).unwrap(),
+            U256::from(5)
+        );
+        assert!(!view4_committed.read_predicted());
+
+        // 6. Stale-worker generation safety (all 3 interleavings):
+        //    (a) delayed gen 0 publishes AFTER gen 1 replaced writes -> gen 1 survives;
+        //    (b) delayed gen 0 aborts (`clear_position`) AFTER gen 1 replaced writes -> gen 1 survives;
+        //    (c) delayed gen 0 publishes AFTER gen 1 aborted (`clear_position` with no prior writes)
+        //        -> stale gen 0 write is rejected and position stays cleared.
+        let pred_gen = pred_overlay::PredictedOverlay::new(4);
+        let mut w_gen0 = warmed();
+        w_gen0.slots[0].after = U256::from(10);
+        let mut w_gen1 = warmed();
+        w_gen1.slots[0].after = U256::from(20);
+        let _ = pred_gen.publish_writes(
+            1,
+            1,
+            pred_overlay::PredictedWrites::from_warmed(&w_gen1).unwrap(),
+            0,
+        );
+        let _ = pred_gen.publish_writes(
+            1,
+            0,
+            pred_overlay::PredictedWrites::from_warmed(&w_gen0).unwrap(),
+            0,
+        );
+        assert_eq!(
+            pred_gen.latest_slot(pool(), key(), 0, 2),
+            Some(U256::from(20))
+        );
+        let _ = pred_gen.clear_position(1, 0, 0);
+        assert_eq!(
+            pred_gen.latest_slot(pool(), key(), 0, 2),
+            Some(U256::from(20))
+        );
+        // (c) pos 2: gen 1 aborts before gen 0 ever publishes -> gen 0 must be rejected.
+        let _ = pred_gen.clear_position(2, 1, 0);
+        let _ = pred_gen.publish_writes(
+            2,
+            0,
+            pred_overlay::PredictedWrites::from_warmed(&w_gen0).unwrap(),
+            0,
+        );
+        assert_eq!(pred_gen.latest_slot(pool(), key(), 2, 3), None);
+
+        // 7. Budget reclamation across untouched committed keys: with a tight 1-slot budget,
+        //    pos 0 fills the slot budget; once committed (`committed_txs = 1`), pos 2 writing a
+        //    DIFFERENT slot reclaims pos 0's committed entry and succeeds.
+        //    `account_budget = 3` keeps 1 spare account slot after pos 1 & pos 2 populate accounts,
+        //    so proving pos 0's account is NOT reinserted directly verifies the `reclaimed` fence.
+        let pred_budget = pred_overlay::PredictedOverlay::with_budgets(4, 3, 1);
+        let _ = pred_budget.publish_writes(
+            0,
+            0,
+            pred_overlay::PredictedWrites::from_warmed(&w_gen0).unwrap(),
+            0,
+        );
+        let other_key = H256::repeat_byte(0x77);
+        let mut w_other = warmed();
+        w_other.slots[0].key = other_key;
+        w_other.slots[0].after = U256::from(99);
+        // While pos 0 is uncommitted (`committed_txs = 0`), budget rejects pos 1's new slot.
+        let _ = pred_budget.publish_writes(
+            1,
+            0,
+            pred_overlay::PredictedWrites::from_warmed(&w_other).unwrap(),
+            0,
+        );
+        assert_eq!(pred_budget.latest_slot(pool(), other_key, 0, 2), None);
+        // Once pos 0 commits (`committed_txs = 1`), pos 2 reclaims pos 0's budget and succeeds.
+        // A delayed publisher holding an older `committed_txs = 0` snapshot for reclaimed pos 0
+        // must be rejected so it cannot repopulate the reclaimed position.
+        let _ = pred_budget.publish_writes(
+            2,
+            0,
+            pred_overlay::PredictedWrites::from_warmed(&w_other).unwrap(),
+            1,
+        );
+        assert_eq!(
+            pred_budget.latest_slot(pool(), other_key, 1, 3),
+            Some(U256::from(99))
+        );
+        let _ = pred_budget.publish_writes(
+            0,
+            1,
+            pred_overlay::PredictedWrites::from_warmed(&w_gen0).unwrap(),
+            0,
+        );
+        assert_eq!(pred_budget.latest_slot(pool(), key(), 0, 1), None);
+        // `account_budget = 3` has spare capacity (pos 1 & pos 2 hold 2 accounts), so proving
+        // pos 0's account was NOT reinserted directly verifies the `reclaimed` fence.
+        assert!(pred_budget.latest_account(sender(), 0, 1).is_none());
+
+        // 8. Layered staleness anti-thrash for destroyed committed accounts: a tx warmed after
+        //    destruction reads a default account (`exists = false`), so `is_warmed_stale_layered`
+        //    must treat it as matching `OverlayAccount::to_account_state()` instead of thrashing.
+        let overlay_d = CommittedOverlay::default();
+        overlay_d.publish(
+            &[(
+                pool(),
+                OverlayAccount {
+                    nonce: 0,
+                    balance: U256::zero(),
+                    code_hash: *EMPTY_KECCAK_HASH,
+                    has_storage: false,
+                    exists: false,
+                    destroyed: true,
+                },
+            )],
+            &[],
+            &[],
+        );
+        let mut default_reads = TxReads::default();
+        default_reads.accounts.insert(
+            pool(),
+            AccountSnapshot {
+                info: ethrex_common::types::AccountInfo {
+                    balance: U256::zero(),
+                    nonce: 0,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                },
+                has_storage: false,
+                exists: false,
+                status: AccountStatus::Unmodified,
+            },
+        );
+        let tx_after_destroy = warmed_with_reads(default_reads);
+        assert_eq!(
+            pred_budget.is_warmed_stale_layered(
+                &tx_after_destroy,
+                &overlay_d,
+                1,
+                0,
+                2,
+                base.as_ref(),
+                coinbase(),
+            ),
+            Some(false),
+            "default-account read must match destroyed committed account without thrashing"
+        );
+
+        // 9. Failed speculative re-warm keeps the slot retryable once canonical `commit_state`
+        //    advances, while ignoring unrelated prediction-epoch bumps and delayed stale
+        //    `commit_state` snapshots so retries aren't exhausted.
+        let retry_slots = WarmedTxs::new(3);
+        let sender_acct = OverlayAccount {
+            nonce: 4,
+            balance: U256::from(100),
+            code_hash: *EMPTY_KECCAK_HASH,
+            has_storage: false,
+            exists: true,
+            destroyed: false,
+        };
+        // Seed matching sender nonce BEFORE `g1` so the retry gate is actually exercised.
+        retry_slots
+            .overlay
+            .publish(&[(sender(), sender_acct)], &[], &[]);
+        let stale_state_before = retry_slots.overlay.state_raw();
+        retry_slots.put(2, warmed());
+        retry_slots
+            .overlay
+            .publish(&[], &[((pool(), key()), U256::from(99))], &[]);
+        let g1 = retry_slots
+            .try_claim_stale(
+                2,
+                retry_slots.overlay.state_raw(),
+                sender(),
+                4,
+                base.as_ref(),
+                coinbase(),
+                MAX_CONFLICT_REWARMS,
+            )
+            .expect("stale slot should be claimed");
+        g1.finish(None);
+        // An unrelated prediction-epoch bump at pos 0 (disjoint sender + contract/slot) must NOT
+        // claim failed slot 2, even though `sender`'s committed nonce already matches.
+        let mut w_unrelated = warmed();
+        w_unrelated.accounts[0].address = Address::repeat_byte(0xaa);
+        w_unrelated.slots[0].address = Address::repeat_byte(0xbb);
+        w_unrelated.slots[0].key = H256::repeat_byte(0xcc);
+        let _ = retry_slots.predicted.publish_writes(
+            0,
+            0,
+            pred_overlay::PredictedWrites::from_warmed(&w_unrelated).unwrap(),
+            0,
+        );
+        assert!(
+            retry_slots
+                .try_claim_stale(
+                    2,
+                    retry_slots.overlay.state_raw(),
+                    sender(),
+                    4,
+                    base.as_ref(),
+                    coinbase(),
+                    MAX_CONFLICT_REWARMS,
+                )
+                .is_none(),
+            "unrelated prediction epoch must not exhaust failed slot's retry budget"
+        );
+        // A delayed Wave-2 worker carrying an older `commit_state` must not roll `checked_state`
+        // backwards or re-trigger a retry at the already-failed state.
+        let state_after_fail = retry_slots.overlay.state_raw();
+        assert!(
+            retry_slots
+                .try_claim_stale(
+                    2,
+                    stale_state_before,
+                    sender(),
+                    4,
+                    base.as_ref(),
+                    coinbase(),
+                    MAX_CONFLICT_REWARMS,
+                )
+                .is_none(),
+            "stale commit_state snapshot must not claim or roll back checked_state"
+        );
+        assert_eq!(
+            retry_slots.slots[2].checked_state.load(Ordering::Acquire),
+            state_after_fail,
+            "entry.checked_state must not roll back on stale snapshot probe"
+        );
+        assert_eq!(
+            retry_slots.slots[2].slot.lock().unwrap().checked_state,
+            state_after_fail,
+            "slot.checked_state must not roll back on stale snapshot probe"
+        );
+        assert!(
+            retry_slots
+                .try_claim_stale(
+                    2,
+                    state_after_fail,
+                    sender(),
+                    4,
+                    base.as_ref(),
+                    coinbase(),
+                    MAX_CONFLICT_REWARMS,
+                )
+                .is_none(),
+            "failed state must still be suppressed after a stale-snapshot probe"
+        );
+        // Advancing canonical overlay state while a worker trails `checked_pred_epoch` must defer
+        // without marking the newer `(commit_state, pred_epoch)` pair as checked.
+        retry_slots
+            .overlay
+            .publish(&[], &[((pool(), key()), U256::from(100))], &[]);
+        let state_after_advance = retry_slots.overlay.state_raw();
+        let future_epoch = retry_slots.predicted.epoch.load(Ordering::Acquire) + 1;
+        retry_slots.slots[2]
+            .checked_pred_epoch
+            .store(future_epoch, Ordering::Release);
+        assert!(
+            retry_slots
+                .try_claim_stale(
+                    2,
+                    state_after_advance,
+                    sender(),
+                    4,
+                    base.as_ref(),
+                    coinbase(),
+                    MAX_CONFLICT_REWARMS,
+                )
+                .is_none(),
+            "trailing pred_epoch probe must defer without consuming newer commit_state"
+        );
+        assert_eq!(
+            retry_slots.slots[2].checked_state.load(Ordering::Acquire),
+            state_after_fail,
+            "trailing pred_epoch deferral must not advance checked_state"
+        );
+        // Once `predicted.epoch` catches up to `future_epoch`, Wave-2 retries slot 2 cleanly.
+        retry_slots
+            .predicted
+            .epoch
+            .store(future_epoch, Ordering::Release);
+        let g2 = retry_slots.try_claim_stale(
+            2,
+            state_after_advance,
+            sender(),
+            4,
+            base.as_ref(),
+            coinbase(),
+            MAX_CONFLICT_REWARMS,
+        );
+        assert!(
+            g2.is_some(),
+            "slot must remain retryable after canonical commit_state advances"
+        );
+        drop(g2);
+
+        // 10. Withdrawn prediction staleness & non-blocking `WarmingStore` forwarding:
+        //     (a) Through the production `WarmingStore(CachingDatabase)` wrapper, a tx that read a
+        //         predicted slot (`base_is_parent_store == false`) is detected as stale once that
+        //         prediction disappears and parent cache has a different value.
+        //     (b) Through `WarmingStore` over a write-contended cache (`try_cached_* == None`),
+        //         `is_warmed_stale_layered` defers (`None`) without invoking blocking `cached_*`.
+        let tx3_captured = slots.take(3).expect("tx3 still in slot 3");
+        let pred_withdrawn = pred_overlay::PredictedOverlay::new(3);
+        let empty_overlay = CommittedOverlay::default();
+        let cached_parent = Arc::new(ethrex_levm::db::CachingDatabase::new(base.clone(), true));
+        let warming_parent = WarmingStore::wrap(cached_parent, Some(&slots));
+        assert_eq!(
+            warming_parent.get_storage_value(pool(), key()).unwrap(),
+            U256::from(5)
+        );
+        assert_eq!(
+            pred_withdrawn.is_warmed_stale_layered(
+                &tx3_captured,
+                &empty_overlay,
+                0,
+                0,
+                2,
+                warming_parent.as_ref(),
+                coinbase(),
+            ),
+            Some(true),
+            "withdrawn prediction must be detected as stale through WarmingStore(CachingDatabase)"
+        );
+        struct ContendedCacheStore;
+        impl Database for ContendedCacheStore {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                Store.get_account_state(addr)
+            }
+            fn get_storage_value(&self, addr: Address, k: H256) -> Result<U256, DatabaseError> {
+                Store.get_storage_value(addr, k)
+            }
+            fn get_block_hash(&self, n: u64) -> Result<H256, DatabaseError> {
+                Store.get_block_hash(n)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Store.get_chain_config()
+            }
+            fn get_account_code(&self, h: H256) -> Result<Code, DatabaseError> {
+                Store.get_account_code(h)
+            }
+            fn get_code_metadata(&self, h: H256) -> Result<CodeMetadata, DatabaseError> {
+                Store.get_code_metadata(h)
+            }
+            fn cached_account_state(&self, _addr: Address) -> Option<AccountState> {
+                panic!("Wave-2 must not invoke blocking cached_account_state through WarmingStore");
+            }
+            fn cached_storage_value(&self, _addr: Address, _k: H256) -> Option<U256> {
+                panic!("Wave-2 must not invoke blocking cached_storage_value through WarmingStore");
+            }
+            fn try_cached_account_state(&self, _addr: Address) -> Option<Option<AccountState>> {
+                None
+            }
+            fn try_cached_storage_value(&self, _addr: Address, _k: H256) -> Option<Option<U256>> {
+                None
+            }
+        }
+        let warming_contended = WarmingStore::wrap(Arc::new(ContendedCacheStore), Some(&slots));
+        assert_eq!(
+            pred_withdrawn.is_warmed_stale_layered(
+                &tx3_captured,
+                &empty_overlay,
+                0,
+                0,
+                2,
+                warming_contended.as_ref(),
+                coinbase(),
+            ),
+            None,
+            "contended parent cache behind WarmingStore must defer without blocking"
         );
     }
 
@@ -16839,7 +17712,7 @@ mod read_ahead_retry_tests {
         results
             .overlay
             .publish(&[], &[((GUARDED, H256::zero()), U256::from(9))], &[]);
-        let cid = results.overlay.commit_id.load(Ordering::Acquire);
+        let cid = results.overlay.commit_id();
         let started = WarmingStore::until_reached(
             Arc::new(OverlayDb::new(store, results.overlay.clone(), cid)),
             &results,
