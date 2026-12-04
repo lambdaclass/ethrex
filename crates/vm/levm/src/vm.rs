@@ -302,11 +302,21 @@ impl Substate {
         self.selfdestruct_set.contains(address)
     }
 
-    /// Build an access list from all accessed storage slots and initial access-list addresses.
-    pub fn make_access_list(&self) -> Vec<AccessListEntry> {
+    /// Build an access list from all accessed addresses and storage slots and the initial
+    /// access-list addresses.
+    ///
+    /// An address in `excluded` appears only with a storage slot it accessed: these are the
+    /// addresses that are warm from the start of the transaction anyway. Precompiles never
+    /// appear without a slot, since they are not stored in `accessed_addresses`.
+    pub fn make_access_list(&self, excluded: &[Address]) -> Vec<AccessListEntry> {
         let mut entries = BTreeMap::<Address, BTreeSet<H256>>::new();
         for &address in &self.initial_access_list_addresses {
             entries.entry(address).or_default();
+        }
+        for &address in &self.accessed_addresses {
+            if !excluded.contains(&address) {
+                entries.entry(address).or_default();
+            }
         }
         for (&(address, key), slot) in &self.accessed_storage_slots {
             if slot.warm {
