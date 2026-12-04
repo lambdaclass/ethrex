@@ -154,8 +154,8 @@ impl LevmCallTracer {
         } else {
             ctx_result.gas_used
         };
-        // geth's `processOutput`: a successful frame carries the return data; a REVERT
-        // with data exposes the data and decodes any `Error(string)` revert reason; any
+        // A successful frame carries the return data; a REVERT with data exposes the
+        // data and decodes any `Error(string)` or `Panic(uint256)` revert reason; any
         // other failure (exceptional halt / empty revert) carries neither.
         let output = ctx_result.output.clone();
         let (output, error, revert_reason) = match ctx_result.result {
@@ -278,13 +278,23 @@ fn geth_error_from_token(token: &str) -> String {
     .to_string()
 }
 
-/// Decodes an ABI-encoded `Error(string)` revert payload into its message, mirroring
-/// geth's `abi.UnpackRevert`. Returns `None` for any payload that isn't a canonical
-/// `Error(string)` (e.g. `Panic(uint256)` or custom errors), matching geth.
+/// Decodes the revert data of a reverted frame into the callTracer `revertReason`.
+///
+/// An `Error(string)` payload gives its message and a `Panic(uint256)` payload gives a
+/// short description of its code. Any other payload (e.g. custom errors) and an
+/// `Error(string)` with an empty message give `None`, so the field is omitted.
 fn decode_revert_reason(output: &[u8]) -> Option<String> {
     // selector("Error(string)") = 0x08c379a0
-    const SELECTOR: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
-    if output.get(..4)? != SELECTOR {
+    const ERROR_SELECTOR: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
+    // selector("Panic(uint256)") = 0x4e487b71
+    const PANIC_SELECTOR: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
+    let selector = output.get(..4)?;
+    if selector == PANIC_SELECTOR {
+        // The code is the single 32-byte argument after the selector.
+        let code = U256::from_big_endian(output.get(4..36)?);
+        return Some(panic_reason(code));
+    }
+    if selector != ERROR_SELECTOR {
         return None;
     }
     let word_as_usize = |start: usize| -> Option<usize> {
@@ -297,7 +307,28 @@ fn decode_revert_reason(output: &[u8]) -> Option<String> {
     let len = word_as_usize(len_start)?;
     let data_start = len_start.checked_add(32)?;
     let data = output.get(data_start..data_start.checked_add(len)?)?;
-    String::from_utf8(data.to_vec()).ok()
+    let reason = String::from_utf8(data.to_vec()).ok()?;
+    // An empty `Error(string)` message carries no reason, so it is not reported.
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// Describes a `Panic(uint256)` code, using the meanings of the codes the Solidity
+/// compiler emits. An unknown code is reported by its value.
+fn panic_reason(code: U256) -> String {
+    let description = match u64::try_from(code) {
+        Ok(0x00) => "generic compiler inserted panic",
+        Ok(0x01) => "assert(false)",
+        Ok(0x11) => "arithmetic underflow or overflow",
+        Ok(0x12) => "division or modulo by zero",
+        Ok(0x21) => "enum overflow",
+        Ok(0x22) => "invalid encoded storage byte array accessed",
+        Ok(0x31) => "out-of-bounds array access; popping on an empty array",
+        Ok(0x32) => "out-of-bounds access of an array or bytesN",
+        Ok(0x41) => "out of memory",
+        Ok(0x51) => "uninitialized function",
+        _ => return format!("unknown panic code: {code:#x}"),
+    };
+    description.to_string()
 }
 
 /// Assigns each surviving log its block-absolute `index` (geth's `log.Index`) by walking
