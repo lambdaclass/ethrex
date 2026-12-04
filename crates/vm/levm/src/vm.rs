@@ -3838,6 +3838,13 @@ impl<'a> VM<'a> {
             reason = "gas_remaining is i64; clamp to 0 before converting to u64"
         )]
         let gas_before = self.current_call_frame.gas_remaining.max(0) as u64;
+        // A frame without code runs only the padding's implicit STOP. geth never
+        // starts its interpreter for such a frame, so it traces no step; neither
+        // do we.
+        if self.current_call_frame.bytecode.is_empty() {
+            self.opcode_tracer.skip_step();
+            return gas_before;
+        }
         #[expect(
             clippy::as_conversions,
             reason = "call depth bounded by STACK_LIMIT=1024, fits in u32"

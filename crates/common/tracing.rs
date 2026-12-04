@@ -18,10 +18,10 @@
 //!       from this endpoint. Consumers: Blockscout, Foundry, Tenderly, anything reading
 //!       `debug_traceTransaction`.
 //!     - [`Eip3155Step`] — strict [EIP-3155](https://eips.ethereum.org/EIPS/eip-3155)
-//!       shape: numeric `op` byte + separate `opName`, `"0xN"` hex `gas`/`gasCost`/`refund`,
-//!       `stack:[]` (never null) when disabled. Used by streaming sinks that want
-//!       spec-conformant per-step JSONL — e.g. the `ef-tests-statev2 statetest` subcommand
-//!       feeding goevmlab.
+//!       shape: numeric `op` byte + separate `opName`, `"0xN"` hex `gas`/`gasCost`,
+//!       numeric `refund`, `stack:[]` (never null) when disabled. Used by streaming sinks
+//!       that want spec-conformant per-step JSONL — e.g. `ethrex-evm statetest` and the
+//!       `ef-tests-statev2 statetest` subcommand, both feeding goevmlab.
 //!
 //! Adding a third format (Parity-style flat call, opcode-count tracers, …) means another
 //! newtype with its own `Serialize` impl. No changes to the data types or capture layer.
@@ -683,7 +683,8 @@ impl serde::Serialize for StructLoggerResult<'_> {
 //
 //   - `op`: numeric opcode byte (e.g. `96` for PUSH1).
 //   - `opName`: separate string mnemonic, always emitted (technically optional per spec).
-//   - `gas`, `gasCost`, `refund`: `"0xN"` hex strings ("Hex-Number" per spec).
+//   - `gas`, `gasCost`: `"0xN"` hex strings ("Hex-Number" per spec).
+//   - `refund`, `memSize`: plain JSON numbers ("Number" per spec; geth agrees).
 //   - `stack`: always an array, never null (spec: "All array attributes MUST be
 //     initialized to empty arrays NOT to null").
 //
@@ -740,7 +741,7 @@ impl serde::Serialize for Eip3155Step<'_> {
             "returnData",
             &format!("0x{}", hex::encode(&step.return_data)),
         )?;
-        map.serialize_entry("refund", &format!("{:#x}", step.refund))?;
+        map.serialize_entry("refund", &step.refund)?;
 
         // Optional fields in spec order: opName, error, memory, storage.
         // opName always emitted (covers both known and unknown opcode bytes).

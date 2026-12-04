@@ -168,6 +168,15 @@ impl LevmOpcodeTracer {
         self.logs.push(log);
     }
 
+    /// Records no step for the opcode about to run, and makes the following
+    /// `finalize_step` a no-op so it cannot patch an earlier entry.
+    ///
+    /// Used for the implicit STOP of a frame whose code is empty, which geth's
+    /// tracers never see because geth does not run the interpreter for it.
+    pub fn skip_step(&mut self) {
+        self.last_step_index = None;
+    }
+
     /// Patches the entry recorded by the most recent `pre_step_capture` with the
     /// actual gas cost, the post-execution refund counter, and any step-level
     /// error string. Called immediately after the opcode handler returns.
