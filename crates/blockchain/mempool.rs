@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::error::MempoolError;
 use ethrex_common::{
@@ -226,11 +226,40 @@ pub struct Alternate {
     pub tx_size: usize,
 }
 
+/// The blob proofs a sidecar carries, which decide the requests it can serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobProofKind {
+    /// One EIP-4844 proof per blob (a version-0 sidecar).
+    Blob,
+    /// One proof per cell of the extended blob (an EIP-7594 sidecar).
+    Cell,
+}
+
+impl BlobProofKind {
+    /// Whether `bundle` carries proofs of this kind.
+    fn carried_by(self, bundle: &BlobsBundle) -> bool {
+        match self {
+            BlobProofKind::Blob => bundle.version == 0,
+            BlobProofKind::Cell => bundle.version != 0,
+        }
+    }
+}
+
+/// Copies borrowed blob tuples out of the pool.
+fn owned_blob_tuples(refs: &[Option<(&Blob, &Commitment, &[Proof])>]) -> Vec<Option<BlobTuple>> {
+    refs.iter()
+        .map(|entry| {
+            entry.map(|(blob, commitment, proofs)| (Box::new(*blob), *commitment, proofs.to_vec()))
+        })
+        .collect()
+}
+
 /// Maps keyed by values that peers and RPC callers choose (transaction hashes, including hashes
-/// a peer only announces, blob versioned hashes, and sender and paymaster addresses) use a
-/// seeded hasher. With an unseeded one, a caller can pick keys that share a bucket and turn
-/// every insert and lookup made under the mempool lock into a scan. Peer ids and cell indices
-/// are bounded and authenticated, so their maps keep the unseeded hasher.
+/// a peer only announces, blob versioned hashes, sender and paymaster addresses, and peer ids,
+/// which remote nodes pick for themselves) use a seeded hasher. With an unseeded one, a caller
+/// can pick keys that share a bucket and turn every insert and lookup made under the mempool
+/// lock into a scan. Only cell indices, bounded by a transaction's blob and column counts, keep
+/// the unseeded hasher.
 #[derive(Debug, Default)]
 struct MempoolInner {
     broadcast_pool: SeededHashSet<H256>,
@@ -273,18 +302,18 @@ struct MempoolInner {
     cells: SeededHashMap<H256, TxCells>,
     /// For each blob tx hash, the set of peer IDs that have announced it
     /// via NewPooledTransactionHashes72 (sampler role tracking).
-    provider_announcers: SeededHashMap<H256, FxHashSet<H256>>,
+    provider_announcers: SeededHashMap<H256, SeededHashSet<H256>>,
     /// How many hashes each peer holds in `in_flight_txs` (as the peer they are
     /// requested from), `alternates` and `provider_announcers` together, checked
     /// against `MAX_ANNOUNCED_HASHES_PER_PEER`. Every insertion into those maps
     /// charges the peer and every removal releases it; peers at zero are dropped.
-    announced_per_peer: FxHashMap<H256, usize>,
+    announced_per_peer: SeededHashMap<H256, usize>,
     /// Transactions of recent head blocks, each with when its block was noted; entries older
     /// than `RECENTLY_INCLUDED_TTL` are dropped as the next block is noted.
     recently_included: SeededHashMap<H256, Instant>,
     /// Last announced cell_mask per peer (peer_id -> mask).
     /// Used to check which peers can serve a given column set.
-    peer_cell_availability: FxHashMap<H256, u128>,
+    peer_cell_availability: SeededHashMap<H256, u128>,
     /// Tracks the currently pending frame transaction hash per sender (EIP-8141).
     /// At most one pending frame tx per sender is allowed to avoid ordering
     /// ambiguity and DoS. Populated on insert; cleared on removal.
@@ -309,13 +338,13 @@ struct MempoolInner {
 }
 
 /// Charges `peer` one announced hash against `MAX_ANNOUNCED_HASHES_PER_PEER`.
-fn charge_announcer(announced_per_peer: &mut FxHashMap<H256, usize>, peer: H256) {
+fn charge_announcer(announced_per_peer: &mut SeededHashMap<H256, usize>, peer: H256) {
     *announced_per_peer.entry(peer).or_default() += 1;
 }
 
 /// Releases one announced hash charged to `peer`, forgetting the peer once it
 /// holds none. Every release must match a charge; a mismatch fails debug builds.
-fn release_announcer(announced_per_peer: &mut FxHashMap<H256, usize>, peer: H256) {
+fn release_announcer(announced_per_peer: &mut SeededHashMap<H256, usize>, peer: H256) {
     let Entry::Occupied(mut entry) = announced_per_peer.entry(peer) else {
         debug_assert!(
             false,
@@ -447,6 +476,30 @@ impl MempoolInner {
                 }
             }
         }
+    }
+
+    /// The `(tx_hash, blob_index)` of a pooled transaction that holds the blob behind
+    /// `versioned_hash` and whose sidecar `serves` accepts, the lowest such pair if several do.
+    ///
+    /// Several transactions can carry the same blob, and they need not hold the same data: one
+    /// can hold the full sidecar while another holds only cells sampled from peers, or the two
+    /// can carry different proof formats. Each is checked instead of taking whichever the index
+    /// lists first.
+    fn blob_holder(
+        &self,
+        versioned_hash: &H256,
+        serves: impl Fn(&H256, &BlobsBundle, usize) -> bool,
+    ) -> Option<(H256, usize)> {
+        self.blobs_bundle_by_versioned_hash
+            .get(versioned_hash)?
+            .iter()
+            .filter(|(tx_hash, index)| {
+                self.blobs_bundle_pool
+                    .get(*tx_hash)
+                    .is_some_and(|bundle| serves(tx_hash, bundle, **index))
+            })
+            .map(|(tx_hash, index)| (*tx_hash, *index))
+            .min()
     }
 
     /// Number of blob (EIP-4844) txs currently in the pool. Each blob tx has
@@ -1843,6 +1896,10 @@ impl Mempool {
 
     /// Invokes `f` with borrowed blob tuples for `versioned_hashes` under a single read lock,
     /// avoiding copying 128 KiB blobs and proof vectors when callers serialize directly.
+    ///
+    /// Each tuple comes from a transaction that holds the full blob, with whichever proofs its
+    /// sidecar carries; see [`Self::with_blobs_data_by_versioned_hashes_and_proofs`] to ask for
+    /// one proof format.
     pub fn with_blobs_data_by_versioned_hashes<T, F>(
         &self,
         versioned_hashes: &[H256],
@@ -1851,18 +1908,45 @@ impl Mempool {
     where
         F: FnOnce(&[Option<(&Blob, &Commitment, &[Proof])>]) -> T,
     {
+        self.with_blobs_data_inner(versioned_hashes, None, f)
+    }
+
+    /// Like [`Self::with_blobs_data_by_versioned_hashes`], taking each tuple from a transaction
+    /// whose sidecar carries `proofs`. A blob no such transaction holds in full is `None`.
+    pub fn with_blobs_data_by_versioned_hashes_and_proofs<T, F>(
+        &self,
+        versioned_hashes: &[H256],
+        proofs: BlobProofKind,
+        f: F,
+    ) -> Result<T, MempoolError>
+    where
+        F: FnOnce(&[Option<(&Blob, &Commitment, &[Proof])>]) -> T,
+    {
+        self.with_blobs_data_inner(versioned_hashes, Some(proofs), f)
+    }
+
+    fn with_blobs_data_inner<T, F>(
+        &self,
+        versioned_hashes: &[H256],
+        proofs: Option<BlobProofKind>,
+        f: F,
+    ) -> Result<T, MempoolError>
+    where
+        F: FnOnce(&[Option<(&Blob, &Commitment, &[Proof])>]) -> T,
+    {
         let mempool = self.read()?;
-        let blobs_bundle_pool = &mempool.blobs_bundle_pool;
-        let blobs_bundle_by_versioned_hash = &mempool.blobs_bundle_by_versioned_hash;
         let mut refs = Vec::with_capacity(versioned_hashes.len());
         for vh in versioned_hashes {
-            let entry = blobs_bundle_by_versioned_hash
-                .get(vh)
-                .and_then(|h| h.iter().next())
-                .and_then(|(found_hash, inner_pos)| {
-                    blobs_bundle_pool
-                        .get(found_hash)
-                        .and_then(|b| b.get_blob_tuple_ref_by_index(*inner_pos))
+            let entry = mempool
+                .blob_holder(vh, |_, bundle, index| {
+                    proofs.is_none_or(|proofs| proofs.carried_by(bundle))
+                        && bundle.get_blob_tuple_ref_by_index(index).is_some()
+                })
+                .and_then(|(tx_hash, index)| {
+                    mempool
+                        .blobs_bundle_pool
+                        .get(&tx_hash)?
+                        .get_blob_tuple_ref_by_index(index)
                 });
             refs.push(entry);
         }
@@ -1874,15 +1958,21 @@ impl Mempool {
         &self,
         versioned_hashes: &[H256],
     ) -> Result<Vec<Option<BlobTuple>>, MempoolError> {
-        self.with_blobs_data_by_versioned_hashes(versioned_hashes, |refs| {
-            refs.iter()
-                .map(|entry| {
-                    entry.map(|(blob, commitment, proofs)| {
-                        (Box::new(*blob), *commitment, proofs.to_vec())
-                    })
-                })
-                .collect()
-        })
+        self.with_blobs_data_by_versioned_hashes(versioned_hashes, owned_blob_tuples)
+    }
+
+    /// Like [`Self::get_blobs_data_by_versioned_hashes`], taking each blob from a transaction
+    /// whose sidecar carries `proofs`.
+    pub fn get_blobs_data_by_versioned_hashes_and_proofs(
+        &self,
+        versioned_hashes: &[H256],
+        proofs: BlobProofKind,
+    ) -> Result<Vec<Option<BlobTuple>>, MempoolError> {
+        self.with_blobs_data_by_versioned_hashes_and_proofs(
+            versioned_hashes,
+            proofs,
+            owned_blob_tuples,
+        )
     }
 
     /// Return a cell for a specific `(tx_hash, blob_idx, column)` triple, or `None`
@@ -1913,11 +2003,25 @@ impl Mempool {
         versioned_hash: H256,
     ) -> Result<Option<(H256, usize)>, StoreError> {
         let inner = self.read()?;
-        Ok(inner
-            .blobs_bundle_by_versioned_hash
-            .get(&versioned_hash)
-            .and_then(|m| m.iter().next())
-            .map(|(tx_hash, blob_idx)| (*tx_hash, *blob_idx)))
+        // Prefer a transaction that can serve every cell of the blob: a cell-proof sidecar with
+        // the full blob, then one with cells sampled from peers, then any holder.
+        let full = inner.blob_holder(&versioned_hash, |_, bundle, index| {
+            bundle.version != 0 && bundle.blobs.get(index).is_some()
+        });
+        Ok(full
+            .or_else(|| {
+                inner.blob_holder(&versioned_hash, |tx_hash, bundle, index| {
+                    bundle.version != 0
+                        && inner.cells.get(tx_hash).is_some_and(|tx_cells| {
+                            (0..CELLS_PER_EXT_BLOB).any(|column| {
+                                tx_cells
+                                    .cells
+                                    .contains_key(&(index * CELLS_PER_EXT_BLOB + column))
+                            })
+                        })
+                })
+            })
+            .or_else(|| inner.blob_holder(&versioned_hash, |_, _, _| true)))
     }
 
     /// Returns the status of the mempool, which is the number of transactions currently in
@@ -2549,6 +2653,137 @@ mod tests {
     use ethrex_common::types::{EIP1559Transaction, EIP4844Transaction, Transaction, TxKind};
     use ethrex_common::{Address, Bytes};
 
+    /// A one-blob sidecar of `version` for the commitment every test blob shares, with the blob
+    /// itself only when `full` (a transaction announced with sampled cells holds none).
+    fn shared_blob_bundle(version: u8, full: bool) -> BlobsBundle {
+        let proofs = if version == 0 {
+            vec![[1u8; 48]]
+        } else {
+            vec![[2u8; 48]; CELLS_PER_EXT_BLOB]
+        };
+        BlobsBundle {
+            blobs: if full {
+                vec![[3u8; ethrex_common::types::BYTES_PER_BLOB]]
+            } else {
+                Vec::new()
+            },
+            commitments: vec![[7u8; 48]],
+            proofs,
+            version,
+        }
+    }
+
+    /// When two pooled transactions carry the same blob, one with the full cell-proof sidecar and
+    /// one with only sampled cells, the blob lookups SHALL serve it from the one that can, in
+    /// whichever order the transactions arrived; with no holder able to, they SHALL return
+    /// nothing, and each proof format SHALL come from a sidecar that carries it.
+    #[test]
+    fn blob_lookups_take_a_holder_that_can_serve_the_request() {
+        let versioned_hash = kzg_commitment_to_versioned_hash(&[7u8; 48]);
+        // The sampled holder sorts first, so taking the first or lowest entry would pick it.
+        let (sampled, full, blob_proof_full) = (
+            H256::repeat_byte(0x01),
+            H256::repeat_byte(0xf0),
+            H256::repeat_byte(0x80),
+        );
+        for round in 0..16 {
+            let mempool = Mempool::new(16);
+            let add_sampled = || {
+                mempool
+                    .add_blobs_bundle(sampled, shared_blob_bundle(1, false))
+                    .expect("add sampled bundle");
+                mempool
+                    .store_cells(sampled, 1, vec![(0, 5, Box::new([9u8; BYTES_PER_CELL]))])
+                    .expect("store sampled cell");
+            };
+            let add_full = || {
+                mempool
+                    .add_blobs_bundle(full, shared_blob_bundle(1, true))
+                    .expect("add full bundle");
+            };
+            if round % 2 == 0 {
+                add_sampled();
+                add_full();
+            } else {
+                add_full();
+                add_sampled();
+            }
+
+            let cell = mempool
+                .get_blobs_data_by_versioned_hashes_and_proofs(
+                    &[versioned_hash],
+                    BlobProofKind::Cell,
+                )
+                .expect("lookup");
+            let (blob, _, proofs) = cell[0].as_ref().expect("the full sidecar serves the blob");
+            assert_eq!(blob[0], 3);
+            assert_eq!(proofs.len(), CELLS_PER_EXT_BLOB);
+            assert!(
+                mempool
+                    .get_blobs_data_by_versioned_hashes(&[versioned_hash])
+                    .expect("lookup")[0]
+                    .is_some()
+            );
+            assert!(
+                mempool
+                    .get_blobs_data_by_versioned_hashes_and_proofs(
+                        &[versioned_hash],
+                        BlobProofKind::Blob
+                    )
+                    .expect("lookup")[0]
+                    .is_none(),
+                "no holder carries a blob proof"
+            );
+            assert_eq!(
+                mempool
+                    .get_tx_and_blob_idx_by_versioned_hash(versioned_hash)
+                    .expect("lookup"),
+                Some((full, 0))
+            );
+
+            mempool
+                .remove_blobs_bundle(&full)
+                .expect("remove full bundle");
+            assert!(
+                mempool
+                    .get_blobs_data_by_versioned_hashes_and_proofs(
+                        &[versioned_hash],
+                        BlobProofKind::Cell
+                    )
+                    .expect("lookup")[0]
+                    .is_none(),
+                "the sampled holder has no blob to serve"
+            );
+            assert_eq!(
+                mempool
+                    .get_tx_and_blob_idx_by_versioned_hash(versioned_hash)
+                    .expect("lookup"),
+                Some((sampled, 0)),
+                "the sampled holder still serves its cells"
+            );
+
+            mempool
+                .add_blobs_bundle(blob_proof_full, shared_blob_bundle(0, true))
+                .expect("add blob-proof bundle");
+            let blob = mempool
+                .get_blobs_data_by_versioned_hashes_and_proofs(
+                    &[versioned_hash],
+                    BlobProofKind::Blob,
+                )
+                .expect("lookup");
+            assert_eq!(blob[0].as_ref().map(|(_, _, proofs)| proofs.len()), Some(1));
+            assert!(
+                mempool
+                    .get_blobs_data_by_versioned_hashes_and_proofs(
+                        &[versioned_hash],
+                        BlobProofKind::Cell
+                    )
+                    .expect("lookup")[0]
+                    .is_none()
+            );
+        }
+    }
+
     fn dummy_mempool_tx(sender: Address, nonce: u64) -> MempoolTransaction {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
@@ -3158,7 +3393,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "released an announced hash it was not charged for")]
     fn releasing_more_than_a_peer_was_charged_is_caught() {
-        let mut announced_per_peer = FxHashMap::default();
+        let mut announced_per_peer = SeededHashMap::default();
         let peer = H256::from_low_u64_be(1);
         charge_announcer(&mut announced_per_peer, peer);
         release_announcer(&mut announced_per_peer, peer);

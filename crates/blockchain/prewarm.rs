@@ -17,8 +17,9 @@ use crate::PrewarmedEntry;
 use crate::{Blockchain, BlockchainType};
 #[cfg(feature = "rayon")]
 use ethrex_common::H256;
+use ethrex_common::seeded_hash::SeededHashMap;
 #[cfg(feature = "rayon")]
-use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
+use ethrex_common::seeded_hash::SeededHashSet;
 #[cfg(any(feature = "rayon", test))]
 use ethrex_common::types::Transaction;
 use ethrex_common::types::{BlockHeader, MempoolTransaction};

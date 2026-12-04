@@ -513,14 +513,16 @@ fn group_by_sender_offset<'a>(
     txs_with_sender: &[(&'a Transaction, Address)],
     base_position: usize,
 ) -> Vec<WarmUnit<'a>> {
-    let mut sender_groups: FxHashMap<Address, (Vec<&Transaction>, Vec<usize>)> =
-        FxHashMap::default();
+    // Seeded: the keys are the senders of mempool and block transactions, addresses their owners
+    // choose.
+    let mut sender_groups: SeededHashMap<Address, (Vec<&Transaction>, Vec<usize>)> =
+        SeededHashMap::default();
     for (idx, (tx, sender)) in txs_with_sender.iter().enumerate() {
         let (txs, positions) = sender_groups.entry(*sender).or_default();
         txs.push(*tx);
         positions.push(base_position + idx);
     }
-    sender_groups
+    let mut units: Vec<WarmUnit<'a>> = sender_groups
         .into_iter()
         .map(|(sender, (txs, positions))| WarmUnit {
             sender,
@@ -529,7 +531,11 @@ fn group_by_sender_offset<'a>(
             split: false,
             prior_head_sender: false,
         })
-        .collect()
+        .collect();
+    // A seeded map lists its senders in a different order every time; the units go out in the
+    // order of their first transaction, as the callers that split them already sort them.
+    units.sort_by_key(WarmUnit::first_position);
+    units
 }
 
 /// Recovers transaction senders in parallel; when `fine_grained` is true, uses `with_min_len(1)`

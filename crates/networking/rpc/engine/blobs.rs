@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use ethrex_blockchain::mempool::BlobProofKind;
 use ethrex_common::{
     H256,
     serde_utils::{self},
@@ -89,7 +90,10 @@ impl RpcHandler for BlobsV1Request {
         let blob_tuples = context
             .blockchain
             .mempool
-            .get_blobs_data_by_versioned_hashes(&self.blob_versioned_hashes)?;
+            .get_blobs_data_by_versioned_hashes_and_proofs(
+                &self.blob_versioned_hashes,
+                BlobProofKind::Blob,
+            )?;
 
         debug_assert_eq!(self.blob_versioned_hashes.len(), blob_tuples.len());
 
@@ -192,7 +196,10 @@ fn get_blobs_and_proof(
     let blob_tuples = context
         .blockchain
         .mempool
-        .get_blobs_data_by_versioned_hashes(blob_versioned_hashes)?;
+        .get_blobs_data_by_versioned_hashes_and_proofs(
+            blob_versioned_hashes,
+            BlobProofKind::Cell,
+        )?;
 
     debug_assert_eq!(blob_versioned_hashes.len(), blob_tuples.len());
 
@@ -383,10 +390,14 @@ fn handle_blobs_v1_raw_json(req: &RpcRequest, context: &RpcApiContext) -> Result
     Ok(context
         .blockchain
         .mempool
-        .with_blobs_data_by_versioned_hashes(&parsed.blob_versioned_hashes, |entries| {
-            let est = estimate_v1_json_bytes(entries);
-            wrap_jsonrpc_success(&id_json, est, |out| write_blobs_v1_json(out, entries))
-        })?)
+        .with_blobs_data_by_versioned_hashes_and_proofs(
+            &parsed.blob_versioned_hashes,
+            BlobProofKind::Blob,
+            |entries| {
+                let est = estimate_v1_json_bytes(entries);
+                wrap_jsonrpc_success(&id_json, est, |out| write_blobs_v1_json(out, entries))
+            },
+        )?)
 }
 
 fn handle_blobs_v2_or_v3_raw_json(
@@ -420,16 +431,20 @@ fn handle_blobs_v2_or_v3_raw_json(
     Ok(context
         .blockchain
         .mempool
-        .with_blobs_data_by_versioned_hashes(&parsed.blob_versioned_hashes, |entries| {
-            let est = if all_or_null && entries.iter().any(Option::is_none) {
-                4
-            } else {
-                estimate_v2_json_bytes(entries)
-            };
-            wrap_jsonrpc_success(&id_json, est, |out| {
-                write_blobs_v2_or_v3_json(out, entries, all_or_null)
-            })
-        })?)
+        .with_blobs_data_by_versioned_hashes_and_proofs(
+            &parsed.blob_versioned_hashes,
+            BlobProofKind::Cell,
+            |entries| {
+                let est = if all_or_null && entries.iter().any(Option::is_none) {
+                    4
+                } else {
+                    estimate_v2_json_bytes(entries)
+                };
+                wrap_jsonrpc_success(&id_json, est, |out| {
+                    write_blobs_v2_or_v3_json(out, entries, all_or_null)
+                })
+            },
+        )?)
 }
 
 // ── engine_getBlobsV4 ────────────────────────────────────────────────────────
