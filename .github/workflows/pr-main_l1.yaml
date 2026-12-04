@@ -72,6 +72,11 @@ jobs:
           cache-pool: l1
           components: rustfmt, clippy
 
+      # A member cargo places in another workspace when asked from its own
+      # manifest breaks projects that depend on this repository through git.
+      - name: Check workspace members
+        run: .github/scripts/check-workspace-members.sh
+
       # We don't run with workspace, as members of the workspace require l2. We run it with workspace
       # om the l2 lint
       - name: Run cargo check
