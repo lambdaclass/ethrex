@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0e510658.js";
+            window.path_to_searchindex_js = "searchindex-b023630d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6a3d26a.js"></script>
@@ -217,14 +217,16 @@ Long-term research directions and second-order ideas are intentionally out of sc
 <tr><td>Try out PEVM</td><td></td><td>0</td><td>Done. Simple integration caused regression.</td><td>Benchmark again against pevm</td></tr>
 <tr><td>Inline Hot Opcodes</td><td>#5752</td><td>0</td><td>Done. 0 to 20% speedup depending on the time.</td><td>Opcodes call a function in a jump table when some of the most used ones could perform better being inlined instead</td></tr>
 <tr><td>Test ECPairing libraries</td><td>#5758</td><td>0</td><td>Done (#5792). Used Arkworks. 2x speedup on those specific operations.</td><td>Benchmark arkworks pairing in levm</td></tr>
-<tr><td>PGO/BOLT</td><td>#5759</td><td>0</td><td>In progress (#5775)</td><td>Try out both <a href="https://doc.rust-lang.org/beta/rustc/profile-guided-optimization.html">PGO</a> and <a href="https://github.com/llvm/llvm-project/tree/main/bolt">BOLT</a> to see if we can improve perf</td></tr>
+<tr><td>PGO/BOLT</td><td>#5759</td><td>0</td><td>In progress (#5775, profiling <code>ethrex-wave54</code> on Mainnet replay)</td><td>Try out both <a href="https://doc.rust-lang.org/beta/rustc/profile-guided-optimization.html">PGO</a> and <a href="https://github.com/llvm/llvm-project/tree/main/bolt">BOLT</a> to see if we can improve perf</td></tr>
 <tr><td>Use an arena allocator for substate tracking</td><td>#5754</td><td>0</td><td>Discarded (#5791). Regression of 10% in mainnet.</td><td>Substates are currently a linked list allocated through boxing. Consider using an arena allocator (e.g. bumpalo) for them</td></tr>
 <tr><td>ruint</td><td>#5760</td><td>0</td><td>Discarded simple approach. Regression.</td><td>Try out <a href="https://github.com/recmo/uint">ruint</a> as the <code>U256</code> library to see if it improves performance. Part of SIMD initiative</td></tr>
+<tr><td>Speculative warmer reuse + Wave-2 overlay re-warming</td><td></td><td>0</td><td>Done (merged in #7618)</td><td>Bounded heavy discovery, in-flight wait, coinbase-tip &amp; balance-floor reuse, compiled <code>WarmedTx</code> checks, versioned <code>CommittedOverlay</code> + dedicated Wave-2 re-warming pool, read-only <code>holds()</code>, streaming receipts root: +29.4% warm exec (1.93 Ggas/s), 1.8–2.6× on heavy block <code>#26539889</code>, +7.8% cold NVMe</td></tr>
+<tr><td>Pre-slot mempool <code>WarmedTx</code> reuse + flat <code>StateJournal</code> + continued trie prefetch</td><td></td><td>0</td><td>Done (Wave 8A+8B, live on Mainnet tip; PR pending)</td><td>Byte-bounded inter-slot mempool <code>WarmedTx</code> capture/seeding with EIP-3651/block-env guards, pooled flat chronological <code>StateJournal</code> replacing per-frame <code>CallFrameBackup</code> HashMaps, immutable <code>BLOCKHASH</code> walk, payload tx-hash seeding, continued zero-alloc <code>Trie::prefetch_sorted</code>, and LEVM hot-path wins: live Mainnet tip <code>13.86 ms p50 / 16.00 ms mean / 28.72 ms p95</code> (<code>1.87 Ggas/s</code>), surpassing #1 Nethermind</td></tr>
 <tr><td>Nibbles</td><td>#5801</td><td>1</td><td>Measure #5912 and #5932</td><td>Nibbles are currently stored as a byte (<code>u8</code>), when they could be stored compactly as actual nibbles in memory and reduce by half their representation size. Also we may stack-allocate their buffers instead of heap-allocated vecs.</td></tr>
-<tr><td>RLP Duplication</td><td>#5949</td><td>1</td><td>Pending</td><td>Check whether we are encoding/decoding something twice (clearly unnecessary)</td></tr>
-<tr><td>Object pooling</td><td>#5934</td><td>2</td><td>Pending</td><td>Reuse EVM stack frames to reduce allocations and improve performance</td></tr>
+<tr><td>RLP Duplication</td><td>#5949</td><td>1</td><td>Done (merged in #7615)</td><td>Zero-alloc MPT/RLP encoding and slice cursors</td></tr>
+<tr><td>Object pooling</td><td>#5934</td><td>2</td><td>Done (merged in #7617)</td><td>Reuse EVM stack, memory, initcode, Substate, and StateJournal buffers across transactions in a block</td></tr>
 <tr><td>Avoid clones in hot path</td><td>#5753</td><td>2</td><td>Measure #5809 on mainnet</td><td>Avoid Clone on Account Load and check rest of the hot path</td></tr>
-<tr><td>SIMD Everywhere</td><td></td><td>2</td><td>Pending</td><td>There are some libraries that can be replaced by others that use SIMD instructions for better performance</td></tr>
+<tr><td>SIMD Everywhere</td><td></td><td>2</td><td>Done (merged in #7615)</td><td>AVX-512 / AVX2 batched Keccak-256 for MPT hashing and log blooms</td></tr>
 <tr><td>EXTCODESIZE without full bytecode</td><td></td><td>1</td><td>Done (#6034). Improvement of 25%.</td><td>EXTCODESIZE loads entire bytecode just to get length. Add <code>get_account_code_size()</code> or store code length alongside code (<code>crates/vm/levm/src/opcode_handlers/environment.rs:260-274</code>)</td></tr>
 <tr><td>TransactionQueue data structure</td><td></td><td>1</td><td>Discarded. It is not significant within the critical path.</td><td><code>TransactionQueue</code> uses <code>Vec</code> with <code>remove(0)</code> which is O(n). Replace with <code>BinaryHeap</code>/<code>BTreeSet</code> or <code>VecDeque</code> for O(log n) or O(1) operations (<code>crates/blockchain/payload.rs:708-820</code>)</td></tr>
 </tbody>
