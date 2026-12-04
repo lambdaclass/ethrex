@@ -172,22 +172,41 @@ fn g1msm_model(input: &[u8]) -> Option<Vec<u8>> {
     if input.is_empty() || !input.len().is_multiple_of(160) {
         return None;
     }
-    let mut acc = G1Projective::zero();
-    for pair in input.chunks(160) {
-        acc += g1(&pair[..128], true)?.mul_bigint(scalar(&pair[128..]));
-    }
-    Some(enc_g1(&acc.into_affine()))
+    g1msm_prefixes(input).pop()?
 }
 
 fn g2msm_model(input: &[u8]) -> Option<Vec<u8>> {
     if input.is_empty() || !input.len().is_multiple_of(288) {
         return None;
     }
-    let mut acc = G2Projective::zero();
-    for pair in input.chunks(288) {
-        acc += g2(&pair[..256], true)?.mul_bigint(scalar(&pair[256..]));
-    }
-    Some(enc_g2(&acc.into_affine()))
+    g2msm_prefixes(input).pop()?
+}
+
+/// The G1MSM output for the first k pairs of `input`, for every k, in one pass; `None` from the
+/// first invalid pair on.
+fn g1msm_prefixes(input: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let mut acc = Some(G1Projective::zero());
+    input
+        .chunks(160)
+        .map(|pair| {
+            acc = acc
+                .and_then(|a| Some(a + g1(&pair[..128], true)?.mul_bigint(scalar(&pair[128..]))));
+            acc.map(|a| enc_g1(&a.into_affine()))
+        })
+        .collect()
+}
+
+/// The G2MSM output for the first k pairs of `input`, for every k; see `g1msm_prefixes`.
+fn g2msm_prefixes(input: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let mut acc = Some(G2Projective::zero());
+    input
+        .chunks(288)
+        .map(|pair| {
+            acc = acc
+                .and_then(|a| Some(a + g2(&pair[..256], true)?.mul_bigint(scalar(&pair[256..]))));
+            acc.map(|a| enc_g2(&a.into_affine()))
+        })
+        .collect()
 }
 
 fn map_g1_model(input: &[u8]) -> Option<Vec<u8>> {
@@ -504,12 +523,15 @@ fn run(r: &mut Rng, pools: &Pools, per_op: usize, max_k: usize) -> (usize, usize
 
 /// Valid G1MSM and G2MSM calls of every size from 1 to 130 pairs, so that every entry of both
 /// discount tables and the cap past 128 is priced at least once, each with exactly its cost (must
-/// succeed) and one gas short (must fail). The first pair of each call has a random scalar; the
-/// others are small (0, 1 or 2), to keep the reference cheap. Returns (cases, mismatches).
+/// succeed) and one gas short (must fail). Each size is a prefix of one 130-pair input whose first
+/// scalar is random and the others small (0, 1 or 2); the reference computes every prefix's
+/// output in one pass, which keeps the sweep cheap in the dev profile. Returns (cases, mismatches).
 fn msm_sweep(r: &mut Rng, pools: &Pools) -> (usize, usize) {
+    const MAX_K: usize = 130;
+    type Prefixes = fn(&[u8]) -> Vec<Option<Vec<u8>>>;
     let providers: [(&str, &dyn Crypto); 1] = [("NativeCrypto", &NativeCrypto)];
     let (mut cases, mut bad) = (0, 0);
-    for (name, address, pool, pair_len, mul_cost, table, model) in [
+    for (name, address, pool, pair_len, mul_cost, table, prefixes) in [
         (
             "G1MSM",
             BLS12_G1MSM.address,
@@ -517,7 +539,7 @@ fn msm_sweep(r: &mut Rng, pools: &Pools) -> (usize, usize) {
             160,
             12000,
             &G1_DISCOUNT,
-            g1msm_model as Model,
+            g1msm_prefixes as Prefixes,
         ),
         (
             "G2MSM",
@@ -526,27 +548,27 @@ fn msm_sweep(r: &mut Rng, pools: &Pools) -> (usize, usize) {
             288,
             22500,
             &G2_DISCOUNT,
-            g2msm_model as Model,
+            g2msm_prefixes as Prefixes,
         ),
     ] {
-        for k in 1..=130 {
-            let mut input = Vec::with_capacity(k * pair_len);
-            for i in 0..k {
-                input.extend(&pool.subgroup[i % pool.subgroup.len()]);
-                let mut scalar = [0u8; 32];
-                if i == 0 {
-                    scalar = msm_scalar(r);
-                } else {
-                    scalar[31] = (i % 3) as u8;
-                }
-                input.extend(scalar);
+        let mut input = Vec::with_capacity(MAX_K * pair_len);
+        for i in 0..MAX_K {
+            input.extend(&pool.subgroup[i % pool.subgroup.len()]);
+            let mut scalar = [0u8; 32];
+            if i == 0 {
+                scalar = msm_scalar(r);
+            } else {
+                scalar[31] = (i % 3) as u8;
             }
-            let cost = msm_cost(input.len(), pair_len, mul_cost, table);
-            let out = model(&input);
+            input.extend(scalar);
+        }
+        for (k, out) in (1..=MAX_K).zip(prefixes(&input)) {
             assert!(out.is_some(), "{name} sweep input of {k} pairs is valid");
+            let call = &input[..k * pair_len];
+            let cost = msm_cost(call.len(), pair_len, mul_cost, table);
             for gas in [cost, cost - 1] {
                 let exp = expected(cost, out.clone(), gas);
-                check_case(name, address, &input, gas, &exp, &providers, &mut bad);
+                check_case(name, address, call, gas, &exp, &providers, &mut bad);
                 cases += 1;
             }
         }
