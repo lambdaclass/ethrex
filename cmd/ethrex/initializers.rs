@@ -362,7 +362,7 @@ pub async fn init_rpc_api(
     cancel_token: CancellationToken,
     tracker: TaskTracker,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
-) -> eyre::Result<()> {
+) -> eyre::Result<CancellationToken> {
     if !is_memory_datadir(datadir) {
         init_datadir(datadir);
     }
@@ -446,12 +446,14 @@ pub async fn init_rpc_api(
     )
     .await?;
 
+    let authrpc_done = bound.authrpc_done();
+
     // Defensive wiring: axum's serve loop retries accept errors internally and only returns
     // after graceful shutdown, so today this error arm is unreachable for the RPC server. It
     // exists so any future serve error (an axum behavior change, a refactor) aborts the node
     // instead of being silently dropped — a node without its Engine API cannot sync.
     spawn_fatal(&tracker, cancel_token, "RPC server", bound.serve());
-    Ok(())
+    Ok(authrpc_done)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -852,6 +854,7 @@ pub async fn init_l1(
 ) -> eyre::Result<(
     PathBuf,
     CancellationToken,
+    CancellationToken,
     PeerTable,
     SharedLocalNode,
     Store,
@@ -987,7 +990,10 @@ pub async fn init_l1(
 
     let peer_handler = PeerHandler::new(peer_table.clone(), initiator);
 
-    init_rpc_api(
+    // Track Auth-RPC shutdown completion independently of public HTTP/WS servers so
+    // `server_shutdown` waits for Auth-RPC connection/classifier drain without being
+    // delayed by a stalled public HTTP client before flushing the database.
+    let authrpc_done = init_rpc_api(
         &opts,
         &datadir,
         peer_handler.clone(),
@@ -1027,6 +1033,7 @@ pub async fn init_l1(
     Ok((
         datadir.clone(),
         cancel_token,
+        authrpc_done,
         peer_handler.peer_table,
         shared_local_node,
         store,

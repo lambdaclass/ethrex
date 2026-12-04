@@ -52,6 +52,24 @@ pub enum KzgError {
     Unimplemented(String),
 }
 
+impl KzgError {
+    /// Returns `true` when C-KZG failed due to a local memory allocation error rather
+    /// than malformed or invalid peer proof inputs.
+    pub fn is_local_allocation_error(&self) -> bool {
+        #[cfg(feature = "c-kzg")]
+        {
+            matches!(
+                self,
+                KzgError::CKzg(c_kzg::Error::CError(c_kzg::CkzgError::C_KZG_MALLOC))
+            )
+        }
+        #[cfg(not(feature = "c-kzg"))]
+        {
+            false
+        }
+    }
+}
+
 #[cfg(feature = "kzg-rs")]
 impl From<kzg_rs::KzgError> for KzgError {
     fn from(value: kzg_rs::KzgError) -> Self {

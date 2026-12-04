@@ -164,8 +164,12 @@ impl BlobsBundle {
 
     /// Verifies KZG cryptographic proofs against the blobs and commitments.
     /// Dispatches to cell-proof or standard verification based on bundle version.
+    ///
+    /// Callers running on an async runtime should offload this to a blocking thread pool
+    /// (`tokio::task::spawn_blocking`) because Fulu/Osaka cell-proof verification takes
+    /// tens of milliseconds of synchronous CPU work.
     #[cfg(feature = "c-kzg")]
-    fn verify_kzg_proofs(&self) -> Result<(), BlobsBundleError> {
+    pub fn verify_kzg_proofs(&self) -> Result<(), BlobsBundleError> {
         let valid = if self.version != 0 {
             ethrex_crypto::kzg::verify_cell_kzg_proof_batch(
                 &self.blobs,

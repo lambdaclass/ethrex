@@ -62,6 +62,7 @@ pub static malloc_conf: MallocConf = MallocConf(
 async fn server_shutdown(
     datadir: &Path,
     cancel_token: &CancellationToken,
+    authrpc_done: &CancellationToken,
     peer_table: PeerTable,
     shared_local_node: SharedLocalNode,
     store: &Store,
@@ -69,6 +70,19 @@ async fn server_shutdown(
     info!("Server shut down started...");
     // Stop feeding new blocks before draining, so the persist queue can't grow.
     cancel_token.cancel();
+    // Wait for Auth-RPC (bounded connection drain, handler cancellation, detached
+    // `engine_newPayload` classifier drain, and runtime teardown) to finish before
+    // flushing and closing the database, without waiting behind stalled public HTTP/WS
+    // connections.
+    if tokio::time::timeout(
+        ethrex_rpc::AUTHRPC_MAX_SHUTDOWN_TIMEOUT,
+        authrpc_done.cancelled(),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("Auth-RPC server did not finish shutting down before deadline; continuing");
+    }
     // Drain the persist worker, force-flush the block-data buffer, and fsync the
     // DB. Without this an abrupt exit (e.g. `docker restart -t 0`) loses the
     // buffered block-data tail and leaves the DB needing WAL recovery on next
@@ -291,7 +305,7 @@ async fn async_main(
     );
     tokio::spawn(periodically_check_version_update());
 
-    let (datadir, cancel_token, peer_table, shared_local_node, store) =
+    let (datadir, cancel_token, authrpc_done, peer_table, shared_local_node, store) =
         init_l1(opts, Some(log_filter_handler)).await?;
 
     let mut signal_terminate = signal(SignalKind::terminate())?;
@@ -300,14 +314,14 @@ async fn async_main(
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            server_shutdown(&datadir, &cancel_token, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
         }
         _ = signal_terminate.recv() => {
-            server_shutdown(&datadir, &cancel_token, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
         }
         // A fatal subsystem (e.g. the RPC server) cancels the token to abort the node.
         _ = cancel_token.cancelled() => {
-            server_shutdown(&datadir, &cancel_token, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
         }
     }
 

@@ -411,6 +411,18 @@ impl MempoolInner {
         Ok(())
     }
 
+    /// Insert a blobs bundle and its versioned-hash index entries with the lock already held.
+    fn insert_blob_bundle(&mut self, tx_hash: H256, blobs_bundle: BlobsBundle) {
+        for (i, c) in blobs_bundle.commitments.iter().enumerate() {
+            let versioned_hash = kzg_commitment_to_versioned_hash(c);
+            self.blobs_bundle_by_versioned_hash
+                .entry(versioned_hash)
+                .or_default()
+                .insert(tx_hash, i);
+        }
+        self.blobs_bundle_pool.insert(tx_hash, blobs_bundle);
+    }
+
     /// Remove a blobs bundle from the pool
     pub fn remove_blob_bundle(&mut self, hash: &H256) {
         let Some(h) = self.blobs_bundle_pool.remove(hash) else {
@@ -875,6 +887,7 @@ impl Mempool {
             hash,
             sender,
             transaction,
+            None,
             frame_reservation,
             sender_admission,
             true,
@@ -897,6 +910,53 @@ impl Mempool {
             hash,
             sender,
             transaction,
+            None,
+            frame_reservation,
+            sender_admission,
+            false,
+        )
+    }
+
+    /// Atomically add a blob transaction and its sidecar bundle under a single write lock.
+    ///
+    /// Re-checks `contains_key(&hash)` under the write lock before running admission or
+    /// same-nonce replacement, so concurrent submissions of the same blob tx hash cannot
+    /// overwrite or strip the existing sidecar bundle.
+    pub fn add_blob_transaction(
+        &self,
+        hash: H256,
+        sender: Address,
+        transaction: MempoolTransaction,
+        blobs_bundle: BlobsBundle,
+        frame_reservation: Option<FramePaymasterReservation>,
+        sender_admission: Option<SenderAdmission>,
+    ) -> Result<(), MempoolError> {
+        self.add_transaction_inner(
+            hash,
+            sender,
+            transaction,
+            Some(blobs_bundle),
+            frame_reservation,
+            sender_admission,
+            true,
+        )
+    }
+
+    /// Private-mempool counterpart of [`Self::add_blob_transaction`].
+    pub fn add_blob_transaction_no_broadcast(
+        &self,
+        hash: H256,
+        sender: Address,
+        transaction: MempoolTransaction,
+        blobs_bundle: BlobsBundle,
+        frame_reservation: Option<FramePaymasterReservation>,
+        sender_admission: Option<SenderAdmission>,
+    ) -> Result<(), MempoolError> {
+        self.add_transaction_inner(
+            hash,
+            sender,
+            transaction,
+            Some(blobs_bundle),
             frame_reservation,
             sender_admission,
             false,
@@ -909,6 +969,7 @@ impl Mempool {
         hash: H256,
         sender: Address,
         transaction: MempoolTransaction,
+        blobs_bundle: Option<BlobsBundle>,
         frame_reservation: Option<FramePaymasterReservation>,
         sender_admission: Option<SenderAdmission>,
         broadcast: bool,
@@ -916,6 +977,18 @@ impl Mempool {
         let mut inner = self.write()?;
         let is_frame = matches!(transaction.tx_type(), TxType::Frame);
         let is_blob = matches!(transaction.tx_type(), TxType::EIP4844);
+
+        // When inserting a blob tx + sidecar atomically, re-check for an existing
+        // identical hash under the write lock before admission/replacement. Two
+        // concurrent submissions can both pass the unlocked pre-check while KZG
+        // verification runs off-thread; without this locked guard, same-nonce
+        // replacement would delete the first submission's sidecar bundle for `hash`.
+        if blobs_bundle.is_some() && inner.transaction_pool.contains_key(&hash) {
+            if !broadcast && inner.broadcast_pool.contains(&hash) {
+                warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
+            }
+            return Ok(());
+        }
 
         // Per-sender admission gates (queued cap #6603, gapped-nonce #6609,
         // cumulative balance #6606), re-checked atomically under the same write
@@ -1032,10 +1105,23 @@ impl Mempool {
         // ordered (see `remove_worst_blob_transaction`), not FIFO, so it never
         // drops the next-includable blob tx; regular txs stay FIFO.
         if is_blob {
-            // The bundle is inserted before the tx (see add_blob_transaction_to_pool),
-            // so the incoming blob is already counted by `blob_tx_count`.
-            if inner.blob_tx_count() > inner.max_blob_mempool_size {
-                inner.remove_worst_blob_transaction()?;
+            // Insert the sidecar under this same write lock after admission and
+            // same-nonce replacement succeed, so `blob_tx_count` counts the incoming
+            // tx during cap eviction while `transaction_pool` does not yet contain
+            // `hash` (so `remove_worst_blob_transaction` cannot evict the incoming tx).
+            let inserted_bundle = if let Some(bundle) = blobs_bundle {
+                inner.insert_blob_bundle(hash, bundle);
+                true
+            } else {
+                false
+            };
+            if inner.blob_tx_count() > inner.max_blob_mempool_size
+                && let Err(e) = inner.remove_worst_blob_transaction()
+            {
+                if inserted_bundle {
+                    inner.remove_blob_bundle(&hash);
+                }
+                return Err(e.into());
             }
         } else {
             // The regular tx isn't in the pool yet (inserted below), so
@@ -1172,16 +1258,7 @@ impl Mempool {
         tx_hash: H256,
         blobs_bundle: BlobsBundle,
     ) -> Result<(), StoreError> {
-        let mut mempool = self.write()?;
-        for (i, c) in blobs_bundle.commitments.iter().enumerate() {
-            let versioned_hash = kzg_commitment_to_versioned_hash(c);
-            mempool
-                .blobs_bundle_by_versioned_hash
-                .entry(versioned_hash)
-                .or_default()
-                .insert(tx_hash, i);
-        }
-        mempool.blobs_bundle_pool.insert(tx_hash, blobs_bundle);
+        self.write()?.insert_blob_bundle(tx_hash, blobs_bundle);
         Ok(())
     }
 
@@ -1980,6 +2057,32 @@ impl Mempool {
         cells: Vec<(usize, usize, Box<[u8; BYTES_PER_CELL]>)>,
     ) -> Result<(), StoreError> {
         let mut inner = self.write()?;
+        let entry = inner.cells.entry(tx_hash).or_default();
+        entry.blob_count = entry.blob_count.max(blob_count);
+        for (blob_idx, col, cell_bytes) in cells {
+            if col < CELLS_PER_EXT_BLOB {
+                entry
+                    .cells
+                    .entry(blob_idx * CELLS_PER_EXT_BLOB + col)
+                    .or_insert(cell_bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Store verified cells only if the corresponding blobs bundle is still present in
+    /// the mempool under the same write lock, preventing an offloaded cell-verification
+    /// task from recreating orphaned cell entries after the transaction was evicted.
+    pub fn store_cells_if_bundle_present(
+        &self,
+        tx_hash: H256,
+        blob_count: usize,
+        cells: Vec<(usize, usize, Box<[u8; BYTES_PER_CELL]>)>,
+    ) -> Result<(), StoreError> {
+        let mut inner = self.write()?;
+        if !inner.blobs_bundle_pool.contains_key(&tx_hash) {
+            return Ok(());
+        }
         let entry = inner.cells.entry(tx_hash).or_default();
         entry.blob_count = entry.blob_count.max(blob_count);
         for (blob_idx, col, cell_bytes) in cells {
@@ -3543,5 +3646,68 @@ mod tests {
             .unwrap()
             .expect("legacy replacement at 10% bump should be admitted");
         assert!(!found.is_zero());
+    }
+
+    #[test]
+    fn duplicate_atomic_blob_insert_preserves_sidecar_bundle() {
+        let pool = Mempool::new(64);
+        let sender = Address::from_low_u64_be(42);
+        let commitment = [0xabu8; 48];
+        let versioned_hash = kzg_commitment_to_versioned_hash(&commitment);
+        let blob_tx = Transaction::EIP4844Transaction(ethrex_common::types::EIP4844Transaction {
+            nonce: 0,
+            max_fee_per_gas: 1_000,
+            max_priority_fee_per_gas: 100,
+            max_fee_per_blob_gas: U256::from(100u64),
+            gas: 21_000,
+            blob_versioned_hashes: vec![versioned_hash],
+            ..Default::default()
+        });
+        let hash = blob_tx.hash(&NativeCrypto);
+        let make_bundle = || BlobsBundle {
+            blobs: vec![[0u8; ethrex_common::types::BYTES_PER_BLOB]],
+            commitments: vec![commitment],
+            proofs: vec![[0u8; 48]],
+            version: 0,
+        };
+        let make_admission = || SenderAdmission {
+            account_nonce: 0,
+            queued_max: 64,
+            gap_threshold: 100,
+            balance_check: None,
+        };
+
+        // First submission inserts both tx and blobs bundle atomically.
+        pool.add_blob_transaction(
+            hash,
+            sender,
+            MempoolTransaction::new(blob_tx.clone(), sender),
+            make_bundle(),
+            None,
+            Some(make_admission()),
+        )
+        .unwrap();
+        assert!(pool.contains_tx(hash).unwrap());
+        assert!(pool.get_blobs_bundle(hash).unwrap().is_some());
+
+        // Second submission of the same hash (simulating a concurrent race after
+        // the unlocked `contains_tx` check) must short-circuit under the write
+        // lock and preserve the stored blobs bundle rather than deleting it via
+        // same-nonce replacement.
+        pool.add_blob_transaction(
+            hash,
+            sender,
+            MempoolTransaction::new(blob_tx, sender),
+            make_bundle(),
+            None,
+            Some(make_admission()),
+        )
+        .unwrap();
+        assert!(pool.contains_tx(hash).unwrap());
+        let stored_bundle = pool
+            .get_blobs_bundle(hash)
+            .unwrap()
+            .expect("blobs bundle must remain attached after duplicate submission");
+        assert_eq!(stored_bundle.commitments, vec![commitment]);
     }
 }
