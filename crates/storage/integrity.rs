@@ -25,12 +25,32 @@
 //! ethrex stores a single version of the state, keyed by trie path. The state on
 //! disk is normally a few blocks behind the head (the newest layers live in memory
 //! and are re-executed on start), so the checker locates the block that state
-//! belongs to instead of assuming it is the head.
+//! belongs to instead of assuming it is the head. The in-memory layers themselves
+//! are out of scope: only what is on disk is read, so call it on a closed database.
+//!
+//! The checker judges the database by what the node does with it on start, not by
+//! the raw pointers. Startup clamps the head to the flushed-blocks marker and walks
+//! it down to a header that is on disk (`anchor_to_durable_head`), adopts the state
+//! of an interrupted full-sync batch from the journal when its headers chain back to
+//! that head (`adopt_committed_head_above`), and otherwise re-executes from the
+//! highest canonical block whose state root is on disk (`regenerate_head_state`).
+//! Canonical entries, headers and indexes above that durable head are discarded or
+//! re-sent by the consensus client, so gaps there are reported as notes, not
+//! problems. Several canonical blocks can share a state root (empty blocks); the
+//! state is then the same whichever of them it was committed at, so taking the
+//! highest, as startup does, is exact.
+//!
+//! Some leftovers are by design and are counted, not reported: deleting an account,
+//! or clearing its storage, leaves its storage trie nodes and flat storage rows on
+//! disk, and the reads skip them because the account is absent or its storage root
+//! is empty. Flat storage rows under a live storage trie that the trie does not hold
+//! are reported ([`ProblemKind::StaleFlatStorage`]): reads serve them.
 //!
 //! Everything streams: the trie walk holds one path of nodes per worker, the flat
 //! pass holds one root-to-leaf stack per trie, and only the first
-//! [`IntegrityOptions::max_problems`] problems are kept. Run it on a stopped node or
-//! on a checkpoint copy of its datadir.
+//! [`IntegrityOptions::max_problems`] problems are kept. Open the database
+//! read-only ([`check_rocksdb_read_only`]); a running node's later writes are not
+//! seen, so check a stopped node or a checkpoint copy of its datadir.
 
 use std::{
     fmt,
@@ -45,10 +65,10 @@ use std::{
 use ethrex_common::{
     H256,
     constants::EMPTY_KECCAK_HASH,
-    types::{AccountState, BlockHeader},
+    types::{AccountState, BlockBody, BlockHeader, Code},
 };
 use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
-use ethrex_rlp::decode::{RLPDecode, decode_bytes};
+use ethrex_rlp::decode::RLPDecode;
 use ethrex_trie::{
     EMPTY_TRIE_HASH, Nibbles, Node, NodeHash, NodeRef,
     node::{BranchNode, ExtensionNode, LeafNode},
@@ -68,7 +88,11 @@ use crate::{
     error::StoreError,
     journal::JournalEntry,
     layering::apply_prefix,
-    store::{FLUSHED_UPTO_KEY, Store, chain_data_key, decode_block_number, root_of_row},
+    layering::{account_leaf_key, prefixed_storage_leaf_key},
+    store::{
+        FLUSHED_UPTO_KEY, Store, chain_data_key, decode_block_number, decode_code_slice,
+        root_of_row, state_history_key_number,
+    },
     trie::classify_trie_key,
     utils::ChainDataIndex,
 };
@@ -251,6 +275,14 @@ pub enum ProblemKind {
     FlatExtraEntry,
     /// A flat key-value entry differs from its trie leaf.
     FlatValueMismatch,
+    /// A flat storage entry under an account with a live storage trie that the trie does
+    /// not hold. Reads serve it. Deleting an account, or clearing its storage, leaves its
+    /// flat storage rows behind, and recreating the account with storage brings them back.
+    StaleFlatStorage,
+    /// A stored trie node that no path from its root reaches, inside a live trie.
+    UnreachableNode,
+    /// A key in a trie or flat table that is not a valid key of that table.
+    MalformedKey,
     /// The storage root rebuilt from the flat storage entries differs from the account's.
     FlatStorageRootMismatch,
     /// The state root rebuilt from the flat account entries differs from the state root.
@@ -267,6 +299,11 @@ pub enum ProblemKind {
     BrokenParentLink,
     /// A block that must be re-executed to rebuild the head state has no stored body.
     MissingBody,
+    /// A body of a block that must be re-executed does not decode.
+    CorruptBody,
+    /// A state-history journal entry does not decode, or names a block that disagrees
+    /// with its key.
+    CorruptJournal,
     /// The latest/safe/finalized/earliest pointers are missing, unordered or dangling.
     HeadPointer,
     /// The state on disk belongs to no canonical block the node can start from.
@@ -335,6 +372,11 @@ pub struct IntegrityStats {
     pub flat_accounts: u64,
     pub flat_storage_slots: u64,
     pub blocks_checked: u64,
+    /// Flat storage rows of deleted accounts or cleared storage (left by design).
+    pub leftover_flat_storage: u64,
+    /// Storage trie nodes of deleted accounts or cleared storage (left by design).
+    pub leftover_storage_nodes: u64,
+    pub journal_entries: u64,
 }
 
 /// The outcome of [`Store::check_integrity`].
@@ -377,6 +419,20 @@ impl Store {
     }
 }
 
+/// Checks a RocksDB datadir without writing to it: opens it read-only (see
+/// [`crate::backend::rocksdb::RocksDBBackend::open_read_only`]), with no WAL flush,
+/// column-family change or migration, and checks one snapshot of it.
+#[cfg(feature = "rocksdb")]
+pub fn check_rocksdb_read_only(
+    path: &std::path::Path,
+    opts: &IntegrityOptions,
+) -> Result<IntegrityReport, StoreError> {
+    use crate::api::StorageBackend;
+    let backend = crate::backend::rocksdb::RocksDBBackend::open_read_only(path)?;
+    let view = backend.begin_snapshot_read()?;
+    check_view(view.as_ref(), opts)
+}
+
 /// Runs the checks against one read view. See [`Store::check_integrity`].
 pub fn check_view(
     view: &dyn StorageReadView,
@@ -387,14 +443,14 @@ pub fn check_view(
     let counters = Counters::default();
 
     let started = Instant::now();
-    let head = check_head(view, opts, &sink, &mut report.notes)?;
+    let head = check_head(view, opts, &sink, &counters, &mut report.notes)?;
     if opts.chain {
         check_chain(view, opts, &head, &sink, &counters, &mut report.notes)?;
     }
     report.timings.push(("chain", started.elapsed()));
 
     let frontier = view.get(MISC_VALUES, b"last_written")?.unwrap_or_default();
-    let flat_complete = frontier == [0xff];
+    let flat_complete = Store::flatkeyvalue_generation_complete(Some(&frontier));
     if opts.flat {
         if frontier.is_empty() {
             report
@@ -426,8 +482,16 @@ pub fn check_view(
             flat_frontier,
             &sink,
             &counters,
-        );
+        )?;
         report.timings.push(("trie", started.elapsed()));
+        if opts.account_range.is_none() {
+            let started = Instant::now();
+            scan_codes(view, opts, &sink, &counters)?;
+            report.timings.push(("codes", started.elapsed()));
+        }
+    }
+    if opts.account_range.is_none() {
+        check_keys_beyond(view, opts, &sink);
     }
 
     if opts.flat && flat_complete {
@@ -437,13 +501,21 @@ pub fn check_view(
                 .push("an account range is set; flat root rebuild skipped".into());
         } else {
             let started = Instant::now();
-            rebuild_flat_roots(view, opts, head.expected_state_root, &sink, &counters);
+            rebuild_flat_roots(view, opts, head.expected_state_root, &sink, &counters)?;
             report.timings.push(("flat", started.elapsed()));
         }
     }
 
     report.head = head;
     report.stats = counters.snapshot();
+    let s = &report.stats;
+    if s.leftover_flat_storage > 0 || s.leftover_storage_nodes > 0 {
+        report.notes.push(format!(
+            "{} flat storage rows and {} storage trie nodes belong to deleted accounts or \
+             cleared storage; the store leaves them by design and reads skip them",
+            s.leftover_flat_storage, s.leftover_storage_nodes
+        ));
+    }
     let (problems, total) = sink.finish();
     report.problems = problems;
     report.total_problems = total;
@@ -517,6 +589,9 @@ struct Counters {
     flat_accounts: AtomicU64,
     flat_storage_slots: AtomicU64,
     blocks_checked: AtomicU64,
+    leftover_flat_storage: AtomicU64,
+    leftover_storage_nodes: AtomicU64,
+    journal_entries: AtomicU64,
 }
 
 impl Counters {
@@ -531,6 +606,9 @@ impl Counters {
             flat_accounts: get(&self.flat_accounts),
             flat_storage_slots: get(&self.flat_storage_slots),
             blocks_checked: get(&self.blocks_checked),
+            leftover_flat_storage: get(&self.leftover_flat_storage),
+            leftover_storage_nodes: get(&self.leftover_storage_nodes),
+            journal_entries: get(&self.journal_entries),
         }
     }
 }
@@ -540,6 +618,8 @@ fn bump(counter: &AtomicU64) {
 }
 
 /// Runs `jobs` work items on `workers` threads, logging progress while they run.
+/// A worker that panics fails the whole check: the items it did not finish were
+/// never verified.
 fn run_parallel<F>(
     label: &str,
     jobs: usize,
@@ -547,7 +627,8 @@ fn run_parallel<F>(
     opts: &IntegrityOptions,
     counters: &Counters,
     job: F,
-) where
+) -> Result<(), StoreError>
+where
     F: Fn(usize) + Sync,
 {
     let next = AtomicUsize::new(0);
@@ -555,7 +636,7 @@ fn run_parallel<F>(
     let finished = AtomicBool::new(false);
     let started = Instant::now();
     let (next, done, finished, job) = (&next, &done, &finished, &job);
-    std::thread::scope(|scope| {
+    let panicked = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for _ in 0..workers.clamp(1, jobs.max(1)) {
             handles.push(scope.spawn(move || {
@@ -594,11 +675,21 @@ fn run_parallel<F>(
                 }
             });
         }
+        let mut panicked = 0usize;
         for handle in handles {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                panicked += 1;
+            }
         }
         finished.store(true, Ordering::Relaxed);
+        panicked
     });
+    if panicked > 0 {
+        return Err(StoreError::Custom(format!(
+            "integrity check {label}: {panicked} worker thread(s) panicked; the check is incomplete"
+        )));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -626,8 +717,25 @@ fn chain_number(
     Ok(number)
 }
 
+/// Key of a block number in `canonical_block_hashes`, as the store writes it. Pinned
+/// against the store by the `block_keys_match_the_store` test.
+fn canonical_key(number: u64) -> [u8; 8] {
+    number.to_le_bytes()
+}
+
+/// Key of a block hash in `headers`, `bodies` and `block_numbers`, as the store writes
+/// it. Pinned against the store by the `block_keys_match_the_store` test.
+fn block_hash_key(hash: H256) -> Vec<u8> {
+    ethrex_rlp::encode::RLPEncode::encode_to_vec(&hash)
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    let digits: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("0x{digits}")
+}
+
 fn canonical_hash(view: &dyn StorageReadView, number: u64) -> Result<Option<H256>, StoreError> {
-    view.get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
+    view.get(CANONICAL_BLOCK_HASHES, &canonical_key(number))?
         .map(|bytes| H256::decode(&bytes).map_err(StoreError::from))
         .transpose()
 }
@@ -637,8 +745,7 @@ fn stored_header(
     view: &dyn StorageReadView,
     hash: H256,
 ) -> Result<Option<Result<BlockHeader, String>>, StoreError> {
-    let key = ethrex_rlp::encode::RLPEncode::encode_to_vec(&hash);
-    let Some(raw) = view.get(HEADERS, &key)? else {
+    let Some(raw) = view.get(HEADERS, &block_hash_key(hash))? else {
         return Ok(None);
     };
     let actual = H256(keccak_hash(&raw));
@@ -665,6 +772,7 @@ fn check_head(
     view: &dyn StorageReadView,
     opts: &IntegrityOptions,
     sink: &Sink,
+    counters: &Counters,
     notes: &mut Vec<String>,
 ) -> Result<HeadSummary, StoreError> {
     let latest = chain_number(view, ChainDataIndex::LatestBlockNumber, sink)?;
@@ -713,38 +821,6 @@ fn check_head(
         return Ok(summary);
     };
 
-    for (name, pointer) in [("safe", safe), ("finalized", finalized)] {
-        if let Some(n) = pointer {
-            if n > latest {
-                sink.report(
-                    ProblemKind::HeadPointer,
-                    Location::Block { number: n },
-                    None,
-                    None,
-                    format!("{name} block {n} is above the latest block {latest}"),
-                );
-            } else if canonical_header(view, n)?.is_none() {
-                sink.report(
-                    ProblemKind::HeadPointer,
-                    Location::Block { number: n },
-                    None,
-                    None,
-                    format!("{name} block {n} has no canonical header"),
-                );
-            }
-        }
-    }
-    if let (Some(s), Some(f)) = (safe, finalized)
-        && f > s
-    {
-        sink.report(
-            ProblemKind::HeadPointer,
-            Location::Block { number: f },
-            None,
-            None,
-            format!("finalized block {f} is above the safe block {s}"),
-        );
-    }
     if let Some(e) = earliest
         && e > latest
     {
@@ -758,14 +834,9 @@ fn check_head(
     }
 
     // The node starts from `min(latest, flushed_upto)` and walks down to the highest
-    // height whose canonical header is on disk (see `anchor_to_durable_head`).
+    // height whose canonical header is on disk (see `anchor_to_durable_head`); a
+    // database without the marker predates deferred persistence and is not walked.
     let mut durable = flushed.map_or(latest, |f| f.min(latest));
-    if durable < latest {
-        notes.push(format!(
-            "latest block {latest} is above the flushed marker {durable}; the node restarts \
-             from {durable} and the consensus client re-sends the rest"
-        ));
-    }
     let floor = earliest.unwrap_or(0);
     let mut head_header = canonical_header(view, durable)?;
     while head_header.is_none() && flushed.is_some() && durable > floor {
@@ -783,30 +854,72 @@ fn check_head(
         return Ok(summary);
     };
     summary.durable_head = Some(durable);
-
-    // A full-sync batch interrupted before its forkchoice update leaves the state of a
-    // journaled block above the head on disk; the node adopts it on start.
-    if let Some(key) = view.last_key(STATE_HISTORY)?
-        && let Ok(bytes) = <[u8; 8]>::try_from(key.as_slice())
-    {
-        let journaled = u64::from_be_bytes(bytes);
-        if journaled > durable
-            && let Some(entry) = view.get(STATE_HISTORY, &key)?
-            && let Ok(hash) = JournalEntry::decode_block_hash(&entry)
-            && let Some(Ok(header)) = stored_header(view, hash)?
-            && header.state_root == disk_state_root
-        {
-            notes.push(format!(
-                "the state on disk belongs to journaled block {journaled}, above head {durable} \
-                 (interrupted full-sync batch); the node adopts it on start"
-            ));
-            summary.state_block = Some(journaled);
-            summary.expected_state_root = disk_state_root;
-            return Ok(summary);
-        }
+    if durable < latest {
+        notes.push(format!(
+            "latest block {latest} is above the durable head {durable} (blocks buffered but \
+             not flushed); the node restarts from {durable} and the consensus client \
+             re-sends the rest"
+        ));
     }
 
+    // Forkchoice records safe and finalized with the head, before the buffered blocks
+    // flush, so after a crash they can sit above the durable head; that is not damage.
+    for (name, pointer) in [("safe", safe), ("finalized", finalized)] {
+        let Some(n) = pointer else { continue };
+        if n > latest {
+            sink.report(
+                ProblemKind::HeadPointer,
+                Location::Block { number: n },
+                None,
+                None,
+                format!("{name} block {n} is above the latest block {latest}"),
+            );
+        } else if n > durable {
+            notes.push(format!(
+                "{name} block {n} is above the durable head {durable}; it is restored when \
+                 the consensus client re-sends the blocks"
+            ));
+        } else if canonical_header(view, n)?.is_none() {
+            sink.report(
+                ProblemKind::HeadPointer,
+                Location::Block { number: n },
+                None,
+                None,
+                format!("{name} block {n} has no canonical header"),
+            );
+        }
+    }
+    if let (Some(s), Some(f)) = (safe, finalized)
+        && f > s
+    {
+        sink.report(
+            ProblemKind::HeadPointer,
+            Location::Block { number: f },
+            None,
+            None,
+            format!("finalized block {f} is above the safe block {s}"),
+        );
+    }
+
+    // A full-sync batch interrupted before its forkchoice update leaves the state of a
+    // journaled block above the head on disk; the node adopts it on start when its
+    // headers chain back to the head. Otherwise it falls back to the walk below.
+    let journal = check_journal(view, durable, &head_header, disk_state_root, sink, counters)?;
+    if let Some(adopted) = journal.adopted {
+        notes.push(format!(
+            "the state on disk belongs to journaled block {adopted}, above head {durable} \
+             (interrupted full-sync batch); its headers chain back to the head, so the node \
+             adopts it on start"
+        ));
+        summary.state_block = Some(adopted);
+        summary.expected_state_root = disk_state_root;
+        return Ok(summary);
+    }
+    notes.extend(journal.notes);
+
     // Otherwise the state belongs to the head or to an ancestor the node re-executes from.
+    // Several blocks can share a state root (empty blocks): the state is then the same,
+    // so the highest one, which startup also picks, is the right replay start.
     let mut number = durable;
     let mut header = head_header.clone();
     let found = loop {
@@ -832,24 +945,14 @@ fn check_head(
                     "the state on disk belongs to block {n}; the node re-executes blocks {}..={durable} on start",
                     n + 1
                 ));
-                for m in n + 1..=durable {
-                    let Some(hash) = canonical_hash(view, m)? else {
-                        continue; // reported by the chain scan
-                    };
-                    let key = ethrex_rlp::encode::RLPEncode::encode_to_vec(&hash);
-                    if view.get(BODIES, &key)?.is_none() {
-                        sink.report(
-                            ProblemKind::MissingBody,
-                            Location::Block { number: m },
-                            Some(hash),
-                            None,
-                            "block must be re-executed to rebuild the head state but has no body",
-                        );
-                    }
-                }
+                check_replay_range(view, opts, n, durable, sink)?;
             }
         }
         None => {
+            let why = journal
+                .rejected
+                .map(|why| format!("; the journal above the head was not adoptable: {why}"))
+                .unwrap_or_default();
             sink.report(
                 ProblemKind::HeadStateUnavailable,
                 Location::Database,
@@ -857,7 +960,7 @@ fn check_head(
                 Some(disk_state_root),
                 format!(
                     "the state on disk matches no canonical block between {floor} and head \
-                     {durable}; the node cannot rebuild the head state"
+                     {durable}; the node cannot rebuild the head state{why}"
                 ),
             );
             summary.expected_state_root = head_header.state_root;
@@ -869,7 +972,197 @@ fn check_head(
     Ok(summary)
 }
 
-/// Scans the canonical chain from `chain_from` (or the earliest block) to the latest.
+/// Checks the blocks the node re-executes on start, `from + 1..=to`: each has a body
+/// that decodes and a header that extends the block below.
+fn check_replay_range(
+    view: &dyn StorageReadView,
+    opts: &IntegrityOptions,
+    from: u64,
+    to: u64,
+    sink: &Sink,
+) -> Result<(), StoreError> {
+    let mut parent = canonical_hash(view, from)?;
+    for m in from + 1..=to {
+        let location = Location::Block { number: m };
+        // The walk that found `from` read every canonical header up to `to`.
+        let Some(hash) = canonical_hash(view, m)? else {
+            parent = None;
+            continue;
+        };
+        match view.get(BODIES, &block_hash_key(hash))? {
+            None => sink.report(
+                ProblemKind::MissingBody,
+                location.clone(),
+                Some(hash),
+                None,
+                "block must be re-executed to rebuild the head state but has no body",
+            ),
+            Some(raw) => {
+                if let Err(e) = BlockBody::decode(&raw) {
+                    sink.report(
+                        ProblemKind::CorruptBody,
+                        location.clone(),
+                        Some(hash),
+                        None,
+                        format!("block must be re-executed but its body does not decode: {e}"),
+                    );
+                }
+            }
+        }
+        // With the chain scan on, it reports broken links once for the whole range.
+        if !opts.chain
+            && let (Some(parent), Some(Ok(header))) = (parent, stored_header(view, hash)?)
+            && header.parent_hash != parent
+        {
+            sink.report(
+                ProblemKind::BrokenParentLink,
+                location,
+                Some(parent),
+                Some(header.parent_hash),
+                "block must be re-executed but does not extend the block below",
+            );
+        }
+        parent = Some(hash);
+    }
+    Ok(())
+}
+
+/// What the state-history journal says about the head.
+#[derive(Default)]
+struct JournalVerdict {
+    /// The journaled block above the head whose state is on disk and whose headers
+    /// chain back to the head: the node adopts it on start.
+    adopted: Option<u64>,
+    /// Why a journaled block above the head was not adoptable.
+    rejected: Option<String>,
+    notes: Vec<String>,
+}
+
+/// Decodes every journal entry (block hash and reverse diffs) and checks its block
+/// agrees with its key, then replays `adopt_committed_head_above` on the newest one.
+fn check_journal(
+    view: &dyn StorageReadView,
+    durable: u64,
+    head_header: &BlockHeader,
+    disk_state_root: H256,
+    sink: &Sink,
+    counters: &Counters,
+) -> Result<JournalVerdict, StoreError> {
+    let mut verdict = JournalVerdict::default();
+    let mut newest: Option<(u64, H256)> = None;
+    let mut headerless = 0u64;
+    for item in view.prefix_iterator(STATE_HISTORY, &[])? {
+        let (key, value) = item?;
+        bump(&counters.journal_entries);
+        let Ok(number) = state_history_key_number(&key) else {
+            sink.report(
+                ProblemKind::CorruptJournal,
+                Location::Database,
+                None,
+                None,
+                format!(
+                    "state-history key {} is not a block number",
+                    hex_string(&key)
+                ),
+            );
+            continue;
+        };
+        let location = Location::Block { number };
+        let entry = match JournalEntry::decode(&value) {
+            Ok(entry) => entry,
+            Err(e) => {
+                sink.report(
+                    ProblemKind::CorruptJournal,
+                    location,
+                    None,
+                    None,
+                    format!("state-history entry does not decode: {e:?}"),
+                );
+                continue;
+            }
+        };
+        match stored_header(view, entry.block_hash)? {
+            Some(Ok(header)) if header.number != number => sink.report(
+                ProblemKind::CorruptJournal,
+                location,
+                Some(entry.block_hash),
+                None,
+                format!(
+                    "state-history entry names a block whose header says block {}",
+                    header.number
+                ),
+            ),
+            Some(_) => {}
+            None => headerless += 1,
+        }
+        newest = Some((number, entry.block_hash));
+    }
+    if headerless > 0 {
+        verdict.notes.push(format!(
+            "{headerless} state-history entries name blocks with no stored header; a reorg \
+             cannot use them"
+        ));
+    }
+    let Some((committed, committed_hash)) = newest else {
+        return Ok(verdict);
+    };
+    if committed <= durable {
+        return Ok(verdict);
+    }
+    // The steps of `adopt_committed_head_above`, which runs on start when the newest
+    // entry is above the head.
+    let notes = std::mem::take(&mut verdict.notes);
+    let reject = |why: String| JournalVerdict {
+        rejected: Some(why),
+        notes: notes.clone(),
+        ..Default::default()
+    };
+    let Some(Ok(committed_header)) = stored_header(view, committed_hash)? else {
+        return Ok(reject(format!("block {committed} has no stored header")));
+    };
+    if committed_header.state_root != disk_state_root {
+        return Ok(reject(format!(
+            "the state on disk is not that of journaled block {committed}"
+        )));
+    }
+    let head_hash = head_header.hash();
+    let mut header = committed_header;
+    let mut hash = committed_hash;
+    for number in ((durable + 1)..=committed).rev() {
+        if header.number != number {
+            return Ok(reject(format!(
+                "header {hash:#x} says block {} where {number} was expected",
+                header.number
+            )));
+        }
+        if number == durable + 1 {
+            if header.parent_hash != head_hash {
+                return Ok(reject(format!(
+                    "block {number} does not extend head {durable}"
+                )));
+            }
+            break;
+        }
+        let parent_hash = header.parent_hash;
+        let Some(Ok(parent)) = stored_header(view, parent_hash)? else {
+            return Ok(reject(format!(
+                "header {parent_hash:#x} of block {} is not stored",
+                number - 1
+            )));
+        };
+        header = parent;
+        hash = parent_hash;
+    }
+    Ok(JournalVerdict {
+        adopted: Some(committed),
+        rejected: None,
+        notes,
+    })
+}
+
+/// Scans the canonical chain from `chain_from` (or the earliest block) up to the
+/// durable head. Above it the node rewinds on start, so what is found there is
+/// summarised in a note instead of being reported.
 fn check_chain(
     view: &dyn StorageReadView,
     opts: &IntegrityOptions,
@@ -882,20 +1175,47 @@ fn check_chain(
         return Ok(());
     };
     let from = opts.chain_from.or(head.earliest).unwrap_or(0);
+    let top = head.durable_head.unwrap_or(latest).min(latest);
     notes.push(format!(
-        "canonical chain scanned over blocks {from}..={latest}"
+        "canonical chain scanned over blocks {from}..={top}"
     ));
+    let parent = scan_chain(view, opts, from, top, None, sink, counters)?;
+    if top < latest {
+        let above = Sink::new(3);
+        scan_chain(view, opts, top + 1, latest, parent, &above, counters)?;
+        let (shown, total) = above.finish();
+        if total > 0 {
+            let shown: Vec<String> = shown.iter().map(ToString::to_string).collect();
+            notes.push(format!(
+                "{total} gap(s) in the canonical chain above durable head {top}, which the \
+                 node discards on start (first: {})",
+                shown.join("; ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Scans canonical blocks `from..=to`, returning the hash of the last one.
+fn scan_chain(
+    view: &dyn StorageReadView,
+    opts: &IntegrityOptions,
+    from: u64,
+    to: u64,
+    mut parent: Option<H256>,
+    sink: &Sink,
+    counters: &Counters,
+) -> Result<Option<H256>, StoreError> {
     let started = Instant::now();
     let mut last_log = Instant::now();
-    let mut parent: Option<H256> = None;
-    for number in from..=latest {
+    for number in from..=to {
         bump(&counters.blocks_checked);
         if let Some(interval) = opts.progress_interval
             && last_log.elapsed() >= interval
         {
             last_log = Instant::now();
             info!(
-                "chain: block {number}/{latest}, {:.0}s",
+                "chain: block {number}/{to}, {:.0}s",
                 started.elapsed().as_secs_f64()
             );
         }
@@ -957,9 +1277,8 @@ fn check_chain(
                 }
             }
         }
-        let key = ethrex_rlp::encode::RLPEncode::encode_to_vec(&hash);
         match view
-            .get(BLOCK_NUMBERS, &key)?
+            .get(BLOCK_NUMBERS, &block_hash_key(hash))?
             .map(|b| decode_block_number(b).ok())
         {
             Some(Some(n)) if n == number => {}
@@ -977,26 +1296,40 @@ fn check_chain(
         }
         parent = Some(hash);
     }
-    Ok(())
+    Ok(parent)
 }
 
 // ---------------------------------------------------------------------------
 // Flat key-value cursors
 // ---------------------------------------------------------------------------
 
-/// A flat key-value entry: nibble-path key and value.
+/// A table entry: nibble-path key and value.
 type FlatEntry = (Box<[u8]>, Box<[u8]>);
 
-/// A forward cursor over one flat key-value table, restricted to account keys
-/// (first 64 nibbles) at or below `end`, that compares itself with the trie leaves
-/// visited in the same order.
+/// A forward cursor over one trie-node or flat key-value table, restricted to keys
+/// whose account part (first 64 nibbles) is at or below `end`, that compares itself
+/// with the nodes and leaves the trie walk visits in the same (key) order.
+///
+/// Entries the walk never reaches are reported as extra, except the rows the store
+/// leaves behind by design: the storage of an account that was deleted or whose
+/// storage was cleared. Those are only counted. An account's storage counts as live
+/// while the walk is inside it ([`Self::live`]).
 struct FlatCursor<'v> {
     iter: Box<dyn Iterator<Item = PrefixResult> + 'v>,
     current: Option<FlatEntry>,
     table: &'static str,
-    /// Raw `last_written` marker: keys at or below it are generated (`[0xff]` = all).
+    /// Raw `last_written` marker: flat keys at or below it are generated (`[0xff]` =
+    /// all). Trie-node cursors use `[0xff]`.
     frontier: &'v [u8],
     end: [u8; 64],
+    /// Storage prefix of the account whose non-empty storage trie is being walked.
+    live: Option<Vec<u8>>,
+    /// Storage rows outside any live storage trie, left by design.
+    leftovers: u64,
+    /// Whether to report keys that are not valid keys of the table.
+    report_malformed: bool,
+    /// The nibbles every key of the range starts with.
+    group: Vec<u8>,
 }
 
 impl<'v> FlatCursor<'v> {
@@ -1021,22 +1354,52 @@ impl<'v> FlatCursor<'v> {
             table,
             frontier,
             end,
+            live: None,
+            leftovers: 0,
+            report_malformed: true,
+            group: start
+                .iter()
+                .zip(end.iter())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| *a)
+                .collect(),
         };
         cursor.advance(sink);
         Some(cursor)
     }
 
+    fn is_node_table(&self) -> bool {
+        self.table == ACCOUNT_TRIE_NODES || self.table == STORAGE_TRIE_NODES
+    }
+
+    fn is_storage(&self) -> bool {
+        self.table == STORAGE_FLATKEYVALUE || self.table == STORAGE_TRIE_NODES
+    }
+
     fn advance(&mut self, sink: &Sink) {
         self.current = None;
-        for item in self.iter.by_ref() {
+        while let Some(item) = self.iter.next() {
             match item {
                 Ok((key, value)) => {
-                    let account = key.get(..64).unwrap_or(&key);
-                    if account > self.end.as_slice() {
-                        return;
-                    }
                     if value.is_empty() {
                         continue; // tombstone
+                    }
+                    if !valid_key(self.table, &key) {
+                        // Report it once: in the range whose prefix it carries, which
+                        // a key sorting after every valid one has none of.
+                        if self.report_malformed && key.starts_with(&self.group) {
+                            report_malformed_key(self.table, &key, sink);
+                        }
+                        if key.get(..64).unwrap_or(&key) > self.end.as_slice() {
+                            return;
+                        }
+                        continue;
+                    }
+                    if key.get(..64).unwrap_or(&key) > self.end.as_slice() {
+                        return;
+                    }
+                    if self.is_node_table() && classify_trie_key(key.len()).0 {
+                        continue; // a leaf value in a node table: never read
                     }
                     self.current = Some((key, value));
                     return;
@@ -1053,28 +1416,53 @@ impl<'v> FlatCursor<'v> {
         key <= self.frontier
     }
 
-    fn report_extra(&self, key: &[u8], sink: &Sink) {
+    fn report_extra(&mut self, key: &[u8], sink: &Sink) {
         if !self.covered(key) {
             return;
         }
-        let location = flat_location(key);
-        let detail = if self.table == STORAGE_FLATKEYVALUE {
-            "flat storage entry has no storage trie leaf"
-        } else {
-            "flat account entry has no account trie leaf"
+        let live = self.live.as_ref().is_some_and(|p| key.starts_with(p));
+        if self.is_storage() && !live {
+            self.leftovers += 1;
+            return;
+        }
+        let (kind, location, detail) = match self.table {
+            STORAGE_FLATKEYVALUE => (
+                ProblemKind::StaleFlatStorage,
+                flat_location(key),
+                "flat storage entry has no leaf in the account's storage trie; reads serve it",
+            ),
+            ACCOUNT_FLATKEYVALUE => (
+                ProblemKind::FlatExtraEntry,
+                flat_location(key),
+                "flat account entry has no account trie leaf",
+            ),
+            STORAGE_TRIE_NODES => (
+                ProblemKind::UnreachableNode,
+                node_location(key),
+                "stored storage trie node is not reachable from the account's storage root",
+            ),
+            _ => (
+                ProblemKind::UnreachableNode,
+                node_location(key),
+                "stored account trie node is not reachable from the state root",
+            ),
         };
-        sink.report(ProblemKind::FlatExtraEntry, location, None, None, detail);
+        sink.report(kind, location, None, None, detail);
     }
 
     /// Reports and drops entries below `key`.
     fn skip_below(&mut self, key: &[u8], sink: &Sink) {
-        while let Some((k, _)) = &self.current {
+        while let Some(k) = self.current_key() {
             if k.as_ref() >= key {
                 return;
             }
-            self.report_extra(&k.clone(), sink);
+            self.report_extra(&k, sink);
             self.advance(sink);
         }
+    }
+
+    fn current_key(&self) -> Option<Box<[u8]>> {
+        self.current.as_ref().map(|(k, _)| k.clone())
     }
 
     /// Matches the trie leaf at `key` with value `value`.
@@ -1106,6 +1494,18 @@ impl<'v> FlatCursor<'v> {
         }
     }
 
+    /// Steps over the node the walk just read at `key`.
+    fn pass(&mut self, key: &[u8], sink: &Sink) {
+        self.skip_below(key, sink);
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|(k, _)| k.as_ref() == key)
+        {
+            self.advance(sink);
+        }
+    }
+
     /// Drops, without reporting, the entries under a subtree that could not be walked.
     fn skip_prefix(&mut self, prefix: &[u8], sink: &Sink) {
         self.skip_below(prefix, sink);
@@ -1117,12 +1517,110 @@ impl<'v> FlatCursor<'v> {
         }
     }
 
-    /// Reports every remaining entry.
-    fn drain(&mut self, sink: &Sink) {
-        while let Some((k, _)) = &self.current {
-            self.report_extra(&k.clone(), sink);
+    /// Reports the entries left under `prefix` once the walk is past it.
+    fn close_prefix(&mut self, prefix: &[u8], sink: &Sink) {
+        while let Some(k) = self.current_key() {
+            if !k.starts_with(prefix) {
+                return;
+            }
+            self.report_extra(&k, sink);
             self.advance(sink);
         }
+    }
+
+    /// Reports every remaining entry.
+    fn drain(&mut self, sink: &Sink) {
+        while let Some(k) = self.current_key() {
+            self.report_extra(&k, sink);
+            self.advance(sink);
+        }
+    }
+}
+
+/// Whether `key` is a valid key of `table`, judged by the store's own key builders.
+fn valid_key(table: &'static str, key: &[u8]) -> bool {
+    let nibbles = |k: &[u8]| k.iter().all(|&n| n < 16);
+    let account = || hash_from_nibbles(key.get(..64).unwrap_or_default());
+    match table {
+        ACCOUNT_FLATKEYVALUE => key.len() == 65 && account_leaf_key(&account()) == key,
+        STORAGE_FLATKEYVALUE => {
+            key.len() == 131
+                && prefixed_storage_leaf_key(
+                    &account(),
+                    &hash_from_nibbles(key.get(66..130).unwrap_or_default()).0,
+                ) == key
+        }
+        // Node tables also hold leaf values at full leaf keys (genesis and snap sync
+        // write a trie's whole change set there); reads never look them up.
+        ACCOUNT_TRIE_NODES => {
+            (key.len() <= 64 && nibbles(key))
+                || (key.len() == 65 && account_leaf_key(&account()) == key)
+        }
+        STORAGE_TRIE_NODES => {
+            let prefix = storage_prefix(account());
+            let path = key.get(prefix.len()..).unwrap_or_default();
+            key.starts_with(&prefix)
+                && ((path.len() <= 64 && nibbles(path))
+                    || (path.len() == 65
+                        && prefixed_storage_leaf_key(
+                            &account(),
+                            &hash_from_nibbles(path.get(..64).unwrap_or_default()).0,
+                        ) == key))
+        }
+        _ => true,
+    }
+}
+
+fn report_malformed_key(table: &'static str, key: &[u8], sink: &Sink) {
+    sink.report(
+        ProblemKind::MalformedKey,
+        Location::Database,
+        None,
+        None,
+        format!(
+            "{table} holds a key that is not a valid key of the table: {}",
+            hex_string(key)
+        ),
+    );
+}
+
+/// Reports every key of the trie and flat tables that sorts after all valid keys
+/// (first nibble above 15): no range walk reaches them.
+fn check_keys_beyond(view: &dyn StorageReadView, opts: &IntegrityOptions, sink: &Sink) {
+    let mut tables = Vec::new();
+    if opts.trie {
+        tables.extend([ACCOUNT_TRIE_NODES, STORAGE_TRIE_NODES]);
+    }
+    if opts.flat {
+        tables.extend([ACCOUNT_FLATKEYVALUE, STORAGE_FLATKEYVALUE]);
+    }
+    for table in tables {
+        let iter = match view.prefix_iterator(table, &[16]) {
+            Ok(iter) => iter,
+            Err(e) => {
+                sink.read_error(Location::Database, &e);
+                continue;
+            }
+        };
+        for item in iter.take(opts.max_problems.max(1)) {
+            match item {
+                Ok((key, value)) if !value.is_empty() => report_malformed_key(table, &key, sink),
+                Ok(_) => {}
+                Err(e) => sink.read_error(Location::Database, &e),
+            }
+        }
+    }
+}
+
+fn node_location(key: &[u8]) -> Location {
+    let account = hash_from_nibbles(key.get(..64).unwrap_or(key));
+    let prefix = storage_prefix(account);
+    match key.strip_prefix(prefix.as_slice()) {
+        Some(path) => Location::StorageTrie {
+            account,
+            path: path.to_vec(),
+        },
+        None => Location::AccountTrie { path: key.to_vec() },
     }
 }
 
@@ -1216,6 +1714,9 @@ struct TrieWalker<'v, 's> {
     end: [u8; 64],
     accounts_flat: Option<FlatCursor<'v>>,
     storage_flat: Option<FlatCursor<'v>>,
+    /// Cursors over the stored trie nodes, to find the ones the walk never reaches.
+    account_nodes: Option<FlatCursor<'v>>,
+    storage_nodes: Option<FlatCursor<'v>>,
     code_cache: &'s Mutex<LruCache<H256, ()>>,
     buf: Vec<u8>,
 }
@@ -1228,21 +1729,32 @@ impl TrieWalker<'_, '_> {
         p >= &self.start[..n] && p <= &self.end[..n]
     }
 
+    /// Drops the entries under a subtree that could not be walked, without reporting
+    /// them: the reason is already reported.
     fn skip_subtree(&mut self, kind: &TrieKind, path: &[u8]) {
+        let sink = self.sink;
         match kind {
             TrieKind::Account => {
-                if let Some(c) = self.accounts_flat.as_mut() {
-                    c.skip_prefix(path, self.sink);
-                }
-                if let Some(c) = self.storage_flat.as_mut() {
-                    c.skip_prefix(path, self.sink);
+                for c in [
+                    &mut self.accounts_flat,
+                    &mut self.storage_flat,
+                    &mut self.account_nodes,
+                    &mut self.storage_nodes,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    c.skip_prefix(path, sink);
                 }
             }
             TrieKind::Storage { prefix, .. } => {
-                if let Some(c) = self.storage_flat.as_mut() {
-                    let mut full = prefix.clone();
-                    full.extend_from_slice(path);
-                    c.skip_prefix(&full, self.sink);
+                let mut full = prefix.clone();
+                full.extend_from_slice(path);
+                for c in [&mut self.storage_flat, &mut self.storage_nodes]
+                    .into_iter()
+                    .flatten()
+                {
+                    c.skip_prefix(&full, sink);
                 }
             }
         }
@@ -1292,6 +1804,13 @@ impl TrieWalker<'_, '_> {
         };
         if owned {
             bump(counter);
+        }
+        let nodes = match kind {
+            TrieKind::Account => self.account_nodes.as_mut(),
+            TrieKind::Storage { .. } => self.storage_nodes.as_mut(),
+        };
+        if let Some(c) = nodes {
+            c.pass(&self.buf, self.sink);
         }
         let expected_hash = expected.finalize(&NativeCrypto);
         let raw = match self.view.get(table, &self.buf) {
@@ -1447,13 +1966,31 @@ impl TrieWalker<'_, '_> {
             self.check_code(account, state.code_hash);
         }
         if !self.opts.accounts_only {
+            // Rows under this account belong to its storage trie only while it has one;
+            // otherwise they are what deleting the account or clearing its storage left.
+            let prefix = storage_prefix(account);
+            let live = state.storage_root != EMPTY_TRIE_HASH;
+            for c in [&mut self.storage_flat, &mut self.storage_nodes]
+                .into_iter()
+                .flatten()
+            {
+                c.live = live.then(|| prefix.clone());
+            }
             self.walk(
                 TrieKind::Storage {
                     account,
-                    prefix: storage_prefix(account),
+                    prefix: prefix.clone(),
                 },
                 state.storage_root,
             );
+            let sink = self.sink;
+            for c in [&mut self.storage_flat, &mut self.storage_nodes]
+                .into_iter()
+                .flatten()
+            {
+                c.close_prefix(&prefix, sink);
+                c.live = None;
+            }
         }
     }
 
@@ -1472,33 +2009,106 @@ impl TrieWalker<'_, '_> {
                 None,
                 "account's code hash has no stored bytecode",
             ),
-            Ok(Some(raw)) => match decode_bytes(&raw) {
-                Ok((code, _)) => {
-                    bump(&self.counters.codes_verified);
-                    let actual = H256(keccak_hash(code));
-                    if actual != code_hash {
-                        self.sink.report(
-                            ProblemKind::CorruptCode,
-                            Location::Code { code_hash },
-                            Some(code_hash),
-                            Some(actual),
-                            "stored bytecode does not hash to its key",
-                        );
-                    }
+            // Without an account range, `scan_codes` verifies every stored bytecode.
+            Ok(Some(raw)) => {
+                if self.opts.account_range.is_some() {
+                    verify_code_row(code_hash.as_bytes(), &raw, self.sink, self.counters);
                 }
-                Err(e) => self.sink.report(
-                    ProblemKind::CorruptCode,
-                    Location::Code { code_hash },
-                    Some(code_hash),
-                    None,
-                    format!("stored bytecode does not decode: {e}"),
-                ),
-            },
+            }
             Err(e) => self.sink.read_error(Location::Code { code_hash }, &e),
         }
     }
 }
 
+/// Checks one `account_codes` row: the key is a hash, the value decodes as the store
+/// decodes it, the bytecode hashes to the key, and the stored JUMPDEST bitmap is the
+/// one the bytecode yields.
+fn verify_code_row(key: &[u8], raw: &[u8], sink: &Sink, counters: &Counters) {
+    bump(&counters.codes_verified);
+    let Ok(bytes) = <[u8; 32]>::try_from(key) else {
+        sink.report(
+            ProblemKind::MalformedKey,
+            Location::Database,
+            None,
+            None,
+            format!(
+                "account_codes key {} is not a 32-byte hash",
+                hex_string(key)
+            ),
+        );
+        return;
+    };
+    let code_hash = H256(bytes);
+    let location = Location::Code { code_hash };
+    let code = match decode_code_slice(&code_hash, raw) {
+        Ok(code) => code,
+        Err(e) => {
+            sink.report(
+                ProblemKind::CorruptCode,
+                location,
+                Some(code_hash),
+                None,
+                format!("stored bytecode does not decode: {e}"),
+            );
+            return;
+        }
+    };
+    let actual = H256(keccak_hash(code.code()));
+    if actual != code_hash {
+        sink.report(
+            ProblemKind::CorruptCode,
+            location,
+            Some(code_hash),
+            Some(actual),
+            "stored bytecode does not hash to its key",
+        );
+        return;
+    }
+    // A bitmap reads a missing byte as "no jump destination", so trailing zero bytes
+    // do not change it.
+    let trim = |b: &[u8]| -> usize { b.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1) };
+    let stored = code.jumpdests();
+    let computed = Code::compute_jumpdests(code.code());
+    if stored.get(..trim(stored)) != computed.get(..trim(&computed)) {
+        sink.report(
+            ProblemKind::CorruptCode,
+            location,
+            Some(code_hash),
+            None,
+            "stored JUMPDEST bitmap differs from the one the bytecode yields",
+        );
+    }
+}
+
+/// Verifies every stored bytecode, referenced or not, in 16 key ranges.
+fn scan_codes(
+    view: &dyn StorageReadView,
+    opts: &IntegrityOptions,
+    sink: &Sink,
+    counters: &Counters,
+) -> Result<(), StoreError> {
+    run_parallel("codes", 16, opts.workers, opts, counters, |group| {
+        let first = (group as u8) << 4;
+        let iter = match view.prefix_iterator(ACCOUNT_CODES, &[first]) {
+            Ok(iter) => iter,
+            Err(e) => return sink.read_error(Location::Database, &e),
+        };
+        for item in iter {
+            match item {
+                Ok((key, value)) => {
+                    if key.first().is_none_or(|b| b >> 4 != first >> 4) {
+                        break;
+                    }
+                    verify_code_row(&key, &value, sink, counters);
+                }
+                Err(e) => return sink.read_error(Location::Database, &e),
+            }
+        }
+    })
+}
+
+/// Walks the account trie and every storage trie in 256 key ranges, matching the
+/// stored nodes and flat entries against what the walk reaches.
 fn walk_tries(
     view: &dyn StorageReadView,
     opts: &IntegrityOptions,
@@ -1506,7 +2116,7 @@ fn walk_tries(
     flat_frontier: Option<&[u8]>,
     sink: &Sink,
     counters: &Counters,
-) {
+) -> Result<(), StoreError> {
     let (range_start, range_end) = opts
         .account_range
         .map(|(s, e)| (nibbles_of(s), nibbles_of(e)))
@@ -1526,10 +2136,11 @@ fn walk_tries(
         if start > end {
             return;
         }
-        let cursor = |table| {
+        let flat = |table| {
             flat_frontier
                 .and_then(|frontier| FlatCursor::new(view, table, &start, end, frontier, sink))
         };
+        let nodes = |table| FlatCursor::new(view, table, &start, end, &[0xff], sink);
         let mut walker = TrieWalker {
             view,
             opts,
@@ -1537,23 +2148,40 @@ fn walk_tries(
             counters,
             start,
             end,
-            accounts_flat: cursor(ACCOUNT_FLATKEYVALUE),
-            storage_flat: if opts.accounts_only {
-                None
-            } else {
-                cursor(STORAGE_FLATKEYVALUE)
-            },
+            accounts_flat: flat(ACCOUNT_FLATKEYVALUE),
+            storage_flat: (!opts.accounts_only)
+                .then(|| flat(STORAGE_FLATKEYVALUE))
+                .flatten(),
+            account_nodes: nodes(ACCOUNT_TRIE_NODES),
+            storage_nodes: (!opts.accounts_only)
+                .then(|| nodes(STORAGE_TRIE_NODES))
+                .flatten(),
             code_cache: &code_cache,
             buf: Vec::with_capacity(160),
         };
         walker.walk(TrieKind::Account, root);
-        if let Some(c) = walker.accounts_flat.as_mut() {
+        for c in [
+            &mut walker.accounts_flat,
+            &mut walker.storage_flat,
+            &mut walker.account_nodes,
+            &mut walker.storage_nodes,
+        ]
+        .into_iter()
+        .flatten()
+        {
             c.drain(sink);
         }
-        if let Some(c) = walker.storage_flat.as_mut() {
-            c.drain(sink);
+        if let Some(c) = &walker.storage_flat {
+            counters
+                .leftover_flat_storage
+                .fetch_add(c.leftovers, Ordering::Relaxed);
         }
-    });
+        if let Some(c) = &walker.storage_nodes {
+            counters
+                .leftover_storage_nodes
+                .fetch_add(c.leftovers, Ordering::Relaxed);
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1703,64 +2331,87 @@ fn rebuild_flat_group(
     } else {
         None
     };
+    // The trie walk, or the first pass when it is off, already reports malformed keys.
+    let first_report = !opts.trie && with_storage;
+    for c in [Some(&mut accounts), storage.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        c.report_malformed = first_report;
+    }
     let mut trie = StackTrie::new();
     while let Some((key, value)) = accounts.current.take() {
         accounts.advance(sink);
         let key = key.into_vec();
         let account = hash_from_nibbles(&key);
-        if !is_leaf_key(&TrieKind::Account, key.len()) {
-            sink.report(
-                ProblemKind::FlatExtraEntry,
-                Location::Account { account },
-                None,
-                None,
-                format!("flat account key has {} nibbles", key.len()),
-            );
-            continue;
-        }
         if with_storage {
             bump(&counters.flat_accounts);
         }
         if let Some(storage) = storage.as_mut() {
             let prefix = storage_prefix(account);
             storage.skip_below(&prefix, sink);
-            let mut storage_trie = StackTrie::new();
-            while let Some((slot_key, slot_value)) = &storage.current {
-                if !slot_key.starts_with(&prefix) {
-                    break;
-                }
-                bump(&counters.flat_storage_slots);
-                let slot = slot_key.get(prefix.len()..).unwrap_or_default().to_vec();
-                if !storage_trie.push(slot, slot_value.to_vec()) {
+            let state = match AccountState::decode(&value) {
+                Ok(state) => Some(state),
+                Err(e) => {
                     sink.report(
-                        ProblemKind::FlatExtraEntry,
-                        flat_location(slot_key),
+                        ProblemKind::UndecodableAccount,
+                        Location::Account { account },
                         None,
                         None,
-                        "flat storage key has the wrong length",
+                        format!("flat account entry does not decode: {e}"),
                     );
+                    None
                 }
-                storage.advance(sink);
-            }
-            let computed = storage_trie
-                .finish()
-                .map_or(EMPTY_TRIE_HASH, |h| h.finalize(&NativeCrypto));
-            match AccountState::decode(&value) {
-                Ok(state) if state.storage_root != computed => sink.report(
-                    ProblemKind::FlatStorageRootMismatch,
-                    Location::Account { account },
-                    Some(state.storage_root),
-                    Some(computed),
-                    "storage root rebuilt from the flat storage entries differs from the account's",
-                ),
-                Ok(_) => {}
-                Err(e) => sink.report(
-                    ProblemKind::UndecodableAccount,
-                    Location::Account { account },
-                    None,
-                    None,
-                    format!("flat account entry does not decode: {e}"),
-                ),
+            };
+            match state {
+                // No storage trie: rows under the account are leftovers the reads skip.
+                Some(state) if state.storage_root == EMPTY_TRIE_HASH => {
+                    while let Some(k) = storage.current_key() {
+                        if !k.starts_with(&prefix) {
+                            break;
+                        }
+                        storage.leftovers += 1;
+                        storage.advance(sink);
+                    }
+                }
+                Some(state) => {
+                    let mut storage_trie = StackTrie::new();
+                    let mut slots = 0u64;
+                    while let Some((slot_key, slot_value)) = &storage.current {
+                        if !slot_key.starts_with(&prefix) {
+                            break;
+                        }
+                        slots += 1;
+                        let slot = slot_key.get(prefix.len()..).unwrap_or_default().to_vec();
+                        if !storage_trie.push(slot, slot_value.to_vec()) {
+                            sink.report(
+                                ProblemKind::MalformedKey,
+                                flat_location(slot_key),
+                                None,
+                                None,
+                                "flat storage key out of order",
+                            );
+                        }
+                        storage.advance(sink);
+                    }
+                    counters
+                        .flat_storage_slots
+                        .fetch_add(slots, Ordering::Relaxed);
+                    let computed = storage_trie
+                        .finish()
+                        .map_or(EMPTY_TRIE_HASH, |h| h.finalize(&NativeCrypto));
+                    if state.storage_root != computed {
+                        sink.report(
+                            ProblemKind::FlatStorageRootMismatch,
+                            Location::Account { account },
+                            Some(state.storage_root),
+                            Some(computed),
+                            "storage root rebuilt from the flat storage entries differs from \
+                             the account's (a missing, altered or stale slot)",
+                        );
+                    }
+                }
+                None => storage.skip_prefix(&prefix, sink),
             }
         }
         trie.push(
@@ -1770,6 +2421,11 @@ fn rebuild_flat_group(
     }
     if let Some(storage) = storage.as_mut() {
         storage.drain(sink);
+        if first_report {
+            counters
+                .leftover_flat_storage
+                .fetch_add(storage.leftovers, Ordering::Relaxed);
+        }
     }
     trie.finish()
 }
@@ -1780,7 +2436,7 @@ fn rebuild_flat_roots(
     expected_root: H256,
     sink: &Sink,
     counters: &Counters,
-) {
+) -> Result<(), StoreError> {
     let children: Mutex<[Option<NodeHash>; 16]> = Mutex::new([None; 16]);
     run_parallel("flat", 16, opts.workers, opts, counters, |group| {
         let child = rebuild_flat_group(view, opts, group as u8, 1, true, sink, counters);
@@ -1788,7 +2444,7 @@ fn rebuild_flat_roots(
         if let Some(slot) = children.get_mut(group) {
             *slot = child;
         }
-    });
+    })?;
     let children = children.into_inner().unwrap_or_else(|p| p.into_inner());
     let non_empty: Vec<usize> = (0..16).filter(|&i| children[i].is_some()).collect();
     let computed = match non_empty.as_slice() {
@@ -1807,6 +2463,7 @@ fn rebuild_flat_roots(
             "state root rebuilt from the flat account entries differs from the state root",
         );
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,6 +2631,68 @@ mod tests {
         entries.insert(k, vec![0x03]);
         entries.insert([0xff; 32], vec![0x80 + 1, 0x42]);
         assert_eq!(stack_root(&entries), reference_root(&entries));
+    }
+
+    /// A panicking worker leaves its ranges unchecked, so the check must fail rather
+    /// than report a clean database.
+    #[test]
+    fn a_worker_panic_fails_the_check() {
+        let opts = IntegrityOptions {
+            progress_interval: None,
+            ..Default::default()
+        };
+        let done = AtomicUsize::new(0);
+        let result = run_parallel("test", 8, 3, &opts, &Counters::default(), |i| {
+            assert_ne!(i, 5, "planted worker panic");
+            done.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(result.is_err());
+        assert_eq!(done.load(Ordering::Relaxed), 7);
+        assert!(run_parallel("test", 8, 3, &opts, &Counters::default(), |_| {}).is_ok());
+    }
+
+    /// Pins the block keys the checker reads by against the ones the store writes.
+    #[tokio::test]
+    async fn block_keys_match_the_store() {
+        use crate::{EngineType, api::tables::BODIES};
+        use ethrex_common::types::{Block, BlockBody, Genesis};
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store
+            .add_initial_state(Genesis {
+                gas_limit: 30_000_000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let header = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: 1,
+            gas_limit: genesis.gas_limit,
+            timestamp: genesis.timestamp + 12,
+            state_root: genesis.state_root,
+            ..Default::default()
+        };
+        let hash = header.hash();
+        store
+            .add_block(Block::new(header, BlockBody::default()))
+            .await
+            .unwrap();
+        store
+            .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+            .await
+            .unwrap();
+        let view = store.backend_for_integrity().begin_snapshot_read().unwrap();
+        assert_eq!(canonical_hash(view.as_ref(), 1).unwrap(), Some(hash));
+        let key = block_hash_key(hash);
+        assert!(view.get(HEADERS, &key).unwrap().is_some());
+        assert!(view.get(BODIES, &key).unwrap().is_some());
+        assert_eq!(
+            view.get(BLOCK_NUMBERS, &key)
+                .unwrap()
+                .map(|b| decode_block_number(b).unwrap()),
+            Some(1)
+        );
     }
 
     #[test]

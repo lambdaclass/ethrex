@@ -20,11 +20,12 @@ use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{
     EngineType, Store,
     api::tables::{
-        ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BODIES, HEADERS,
-        STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
+        ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BLOCK_NUMBERS, BODIES, CHAIN_DATA,
+        HEADERS, MISC_VALUES, STATE_HISTORY, STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
     },
     apply_prefix, hash_address, hash_key,
     integrity::{IntegrityOptions, IntegrityReport, Location, ProblemKind},
+    journal::JournalEntry,
 };
 use ethrex_trie::Nibbles;
 
@@ -185,6 +186,21 @@ fn flip_last_byte(store: &Store, table: &'static str, key: Vec<u8>) {
     store.write(table, key, value).unwrap();
 }
 
+/// An `account_codes` value: the bytecode, then its JUMPDEST bitmap.
+fn code_row(code: &Bytes, bitmap: &[u8]) -> Vec<u8> {
+    let mut value = Vec::new();
+    code.encode(&mut value);
+    Bytes::copy_from_slice(bitmap).encode(&mut value);
+    value
+}
+
+/// `CHAIN_DATA` keys, as the RLP encoding of `ChainDataIndex as u8`.
+struct ChainDataIndexByte;
+impl ChainDataIndexByte {
+    const EARLIEST: u8 = 1;
+    const SAFE: u8 = 3;
+}
+
 fn account_state(store: &Store, i: u64) -> AccountState {
     let raw = store
         .read(ACCOUNT_FLATKEYVALUE, account_flat_key(i))
@@ -202,7 +218,8 @@ async fn clean_database_passes() {
     assert_eq!(report.stats.flat_accounts, ACCOUNTS);
     assert_eq!(report.stats.storage_slots, 20 * ACCOUNTS.div_ceil(3));
     assert_eq!(report.stats.flat_storage_slots, report.stats.storage_slots);
-    assert_eq!(report.stats.codes_verified, 4);
+    // Four contracts, and the empty bytecode every account without code shares.
+    assert_eq!(report.stats.codes_verified, 5);
     assert_eq!(report.stats.blocks_checked, 4);
     assert_eq!(report.head.state_block, Some(3));
     assert_eq!(report.head.durable_head, Some(3));
@@ -343,8 +360,7 @@ async fn corrupt_bytecode_is_caught() {
     let store = build_store(0).await;
     let code_hash = account_state(&store, 10).code_hash;
     let other = Bytes::from_static(&[0x60, 0x2a, 0x00]);
-    let mut value = Vec::new();
-    other.encode(&mut value);
+    let value = code_row(&other, &[]);
     store
         .write(ACCOUNT_CODES, code_hash.as_bytes().to_vec(), value)
         .unwrap();
@@ -443,21 +459,349 @@ async fn flat_storage_disagreeing_with_trie_is_caught() {
     );
 }
 
+/// Deleting an account or clearing its storage leaves its flat storage rows and
+/// storage trie nodes on disk, and reads skip them: that is not damage.
 #[tokio::test]
-async fn orphan_flat_storage_is_caught() {
+async fn storage_left_by_deleted_accounts_is_tolerated() {
     let store = build_store(0).await;
-    // Account 1 has no storage.
+    // Account 1 has no storage; an account that never existed has none either.
+    let gone = H256::repeat_byte(0x77);
+    for (key, value) in [
+        (storage_flat_key(1, 0), U256::one().encode_to_vec()),
+        (
+            apply_prefix(Some(gone), Nibbles::from_bytes(&[0x11; 32])).into_vec(),
+            U256::one().encode_to_vec(),
+        ),
+    ] {
+        store.write(STORAGE_FLATKEYVALUE, key, value).unwrap();
+    }
+    store
+        .write(STORAGE_TRIE_NODES, storage_node_key(1, &[]), vec![0xc0])
+        .unwrap();
+    store
+        .write(
+            STORAGE_TRIE_NODES,
+            apply_prefix(Some(gone), Nibbles::from_hex(vec![3])).into_vec(),
+            vec![0xc0],
+        )
+        .unwrap();
+    let report = check(&store);
+    assert_clean(&report);
+    assert_eq!(report.stats.leftover_flat_storage, 2);
+    assert_eq!(report.stats.leftover_storage_nodes, 2);
+    // The flat root rebuild skips them as well when it runs alone.
+    let report = store
+        .check_integrity(&IntegrityOptions {
+            trie: false,
+            ..opts()
+        })
+        .unwrap();
+    assert_clean(&report);
+    assert_eq!(report.stats.leftover_flat_storage, 2);
+}
+
+/// A flat storage row the live storage trie does not hold is served by reads: what
+/// recreating a deleted account with storage brings back.
+#[tokio::test]
+async fn stale_flat_storage_under_a_live_trie_is_caught() {
+    let store = build_store(0).await;
+    // Account 0 has slots 0..20; slot 500 is not one of them.
     store
         .write(
             STORAGE_FLATKEYVALUE,
-            storage_flat_key(1, 0),
+            storage_flat_key(0, 500),
             U256::one().encode_to_vec(),
         )
         .unwrap();
     let report = check(&store);
-    assert!(report.problems.iter().any(|p| p.kind == ProblemKind::FlatExtraEntry
-        && matches!(p.location, Location::StorageSlot { account, .. } if account == hashed(1))));
-    assert_caught(&report, ProblemKind::FlatStorageRootMismatch);
+    assert!(report.problems.iter().any(|p| p.kind == ProblemKind::StaleFlatStorage
+        && matches!(p.location, Location::StorageSlot { account, .. } if account == hashed(0))));
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.kind == ProblemKind::FlatStorageRootMismatch
+                && p.location == Location::Account { account: hashed(0) })
+    );
+    assert_eq!(report.stats.leftover_flat_storage, 0);
+}
+
+#[tokio::test]
+async fn unreachable_trie_nodes_are_caught() {
+    let store = build_store(0).await;
+    // 300 accounts make an account trie three or four levels deep, and 20 slots a
+    // storage trie two deep: nothing hangs ten nibbles down.
+    let deep = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    store
+        .write(ACCOUNT_TRIE_NODES, deep.clone(), vec![0xc0])
+        .unwrap();
+    store
+        .write(STORAGE_TRIE_NODES, storage_node_key(0, &deep), vec![0xc0])
+        .unwrap();
+    let report = check(&store);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.kind == ProblemKind::UnreachableNode
+                && p.location == Location::AccountTrie { path: deep.clone() })
+    );
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.kind == ProblemKind::UnreachableNode
+                && p.location
+                    == Location::StorageTrie {
+                        account: hashed(0),
+                        path: deep.clone()
+                    })
+    );
+}
+
+#[tokio::test]
+async fn malformed_keys_are_caught() {
+    let store = build_store(0).await;
+    // Sorts after every valid key: no range walk reaches it.
+    store
+        .write(ACCOUNT_FLATKEYVALUE, vec![0x20; 65], vec![0x01])
+        .unwrap();
+    // Inside the key range, but an impossible nibble.
+    let mut bad = account_flat_key(4);
+    bad[10] = 0x1f;
+    store.write(ACCOUNT_FLATKEYVALUE, bad, vec![0x01]).unwrap();
+    // A storage node key without the separator.
+    let mut bad = storage_node_key(0, &[1]);
+    bad[65] = 0x03;
+    store.write(STORAGE_TRIE_NODES, bad, vec![0xc0]).unwrap();
+    let report = check(&store);
+    let malformed = report
+        .problems
+        .iter()
+        .filter(|p| p.kind == ProblemKind::MalformedKey)
+        .count();
+    assert_eq!(malformed, 3, "{report}");
+    // The flat rebuild alone reports them too, without walking off the valid nibbles.
+    let report = store
+        .check_integrity(&IntegrityOptions {
+            trie: false,
+            ..opts()
+        })
+        .unwrap();
+    assert_caught(&report, ProblemKind::MalformedKey);
+}
+
+#[tokio::test]
+async fn wrong_jumpdest_bitmap_is_caught() {
+    let store = build_store(0).await;
+    let code_hash = account_state(&store, 10).code_hash;
+    // The fixture's bytecode has no JUMPDEST; claim offset 0 is one.
+    store
+        .write(
+            ACCOUNT_CODES,
+            code_hash.as_bytes().to_vec(),
+            code_row(&code_of(10), &[0x01]),
+        )
+        .unwrap();
+    let report = check(&store);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.kind == ProblemKind::CorruptCode
+                && p.location == Location::Code { code_hash }
+                && p.detail.contains("JUMPDEST"))
+    );
+}
+
+#[tokio::test]
+async fn unreferenced_corrupt_bytecode_is_caught() {
+    let store = build_store(0).await;
+    let key = H256::repeat_byte(0x42);
+    store
+        .write(
+            ACCOUNT_CODES,
+            key.as_bytes().to_vec(),
+            code_row(&Bytes::from_static(&[0x00]), &[]),
+        )
+        .unwrap();
+    store
+        .write(ACCOUNT_CODES, vec![0x42; 5], code_row(&Bytes::new(), &[]))
+        .unwrap();
+    let report = check(&store);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.kind == ProblemKind::CorruptCode
+                && p.location == Location::Code { code_hash: key })
+    );
+    assert_caught(&report, ProblemKind::MalformedKey);
+}
+
+/// Forkchoice records the head before the buffered blocks flush. After a crash the
+/// canonical entries above the flushed marker can point at headers that never reached
+/// disk; startup rewinds below them, so the checker must not call them damage.
+#[tokio::test]
+async fn gaps_above_the_durable_head_are_notes() {
+    let store = build_store(4).await;
+    let header = |n: u64| store.get_block_header(n).unwrap().unwrap();
+    let (h3, h4) = (header(3).hash(), header(4).hash());
+    store
+        .write(
+            MISC_VALUES,
+            b"bodies_flushed_upto".to_vec(),
+            2u64.to_le_bytes().to_vec(),
+        )
+        .unwrap();
+    store.delete(HEADERS, h4.encode_to_vec()).unwrap();
+    store.delete(BLOCK_NUMBERS, h3.encode_to_vec()).unwrap();
+    store
+        .write(
+            CHAIN_DATA,
+            vec![ChainDataIndexByte::SAFE],
+            4u64.to_le_bytes().to_vec(),
+        )
+        .unwrap();
+    let report = check(&store);
+    assert_clean(&report);
+    assert_eq!(report.head.durable_head, Some(2));
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("above durable head 2"))
+    );
+    assert!(report.notes.iter().any(|n| n.contains("safe block 4")));
+
+    // At or below the durable head the same damage is reported.
+    store
+        .delete(BLOCK_NUMBERS, header(2).hash().encode_to_vec())
+        .unwrap();
+    let report = check(&store);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.kind == ProblemKind::BlockNumberMismatch
+                && p.location == Location::Block { number: 2 })
+    );
+}
+
+/// Blocks 1..=3 have state roots that are not on disk; block 4, journaled above the
+/// head, has the one that is. `earliest = 1` keeps the walk from reaching genesis,
+/// so only adopting block 4 explains the state on disk.
+async fn store_with_journal_tip(link_to_head: bool) -> Store {
+    let store = build_store_with(EngineType::InMemory, "", 3, true).await;
+    let genesis_root = store.get_block_header(0).unwrap().unwrap().state_root;
+    let head = store.get_block_header(3).unwrap().unwrap();
+    let tip = BlockHeader {
+        parent_hash: if link_to_head {
+            head.hash()
+        } else {
+            H256::repeat_byte(0x99)
+        },
+        number: 4,
+        timestamp: head.timestamp + 12,
+        gas_limit: head.gas_limit,
+        state_root: genesis_root,
+        ..Default::default()
+    };
+    store
+        .add_block_header(tip.hash(), tip.clone())
+        .await
+        .unwrap();
+    store
+        .write(
+            STATE_HISTORY,
+            4u64.to_be_bytes().to_vec(),
+            journal_entry(tip.hash()),
+        )
+        .unwrap();
+    store
+        .write(
+            CHAIN_DATA,
+            vec![ChainDataIndexByte::EARLIEST],
+            1u64.to_le_bytes().to_vec(),
+        )
+        .unwrap();
+    store
+}
+
+fn journal_entry(block_hash: H256) -> Vec<u8> {
+    JournalEntry {
+        block_hash,
+        parent_state_root: H256::zero(),
+        account_trie_diff: vec![],
+        storage_trie_diff: vec![],
+        account_flat_diff: vec![],
+        storage_flat_diff: vec![],
+    }
+    .encode()
+}
+
+#[tokio::test]
+async fn journal_tip_is_adopted_only_when_it_chains_to_the_head() {
+    let store = store_with_journal_tip(true).await;
+    let report = check(&store);
+    assert_clean(&report);
+    assert_eq!(report.head.state_block, Some(4));
+    assert_eq!(report.stats.journal_entries, 1);
+
+    let store = store_with_journal_tip(false).await;
+    let report = check(&store);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.kind == ProblemKind::HeadStateUnavailable
+                && p.detail.contains("does not extend head 3"))
+    );
+}
+
+#[tokio::test]
+async fn corrupt_journal_entries_are_caught() {
+    let store = build_store(3).await;
+    let h1 = store.get_block_header(1).unwrap().unwrap().hash();
+    // An entry that does not decode, and one whose block is not the one its key says.
+    store
+        .write(STATE_HISTORY, 2u64.to_be_bytes().to_vec(), vec![0x01, 0x02])
+        .unwrap();
+    store
+        .write(
+            STATE_HISTORY,
+            3u64.to_be_bytes().to_vec(),
+            journal_entry(h1),
+        )
+        .unwrap();
+    let report = check(&store);
+    for number in [2, 3] {
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.kind == ProblemKind::CorruptJournal
+                    && p.location == Location::Block { number }),
+            "{report}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn corrupt_replay_body_is_caught() {
+    let store = build_store_with(EngineType::InMemory, "", 3, true).await;
+    let hash = store.get_block_header(2).unwrap().unwrap().hash();
+    store
+        .write(BODIES, hash.encode_to_vec(), vec![0xc1, 0x05])
+        .unwrap();
+    let report = check(&store);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.kind == ProblemKind::CorruptBody
+                && p.location == Location::Block { number: 2 })
+    );
 }
 
 #[tokio::test]
@@ -542,6 +886,27 @@ async fn rocksdb_database_passes_and_catches_a_deleted_node() {
         let store = build_store_with(EngineType::RocksDB, path, 2, false).await;
         store.shutdown().await.unwrap();
     }
+    // `ethrex check-db` opens it read-only and leaves every file as it was.
+    let files = || {
+        let mut files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let meta = e.metadata().unwrap();
+                (e.file_name(), meta.len(), meta.modified().unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files();
+    let report = ethrex_storage::integrity::check_rocksdb_read_only(dir.path(), &opts()).unwrap();
+    assert_clean(&report);
+    assert_eq!(files(), before, "the read-only check wrote to the database");
+    let missing = dir.path().join("missing");
+    assert!(ethrex_storage::integrity::check_rocksdb_read_only(&missing, &opts()).is_err());
+    assert!(!missing.exists(), "the read-only check created a database");
+
     // Reopen, as the crash-matrix tests do after a simulated crash.
     let store = Store::new(path, EngineType::RocksDB).unwrap();
     let report = check(&store);

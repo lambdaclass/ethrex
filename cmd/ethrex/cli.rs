@@ -831,8 +831,11 @@ pub enum Subcommand {
         about = "Check the database for consistency (run it on a stopped node)",
         long_about = "Check the database for consistency: walk the state tries from the state \
                       root, rebuild the roots from the flat tables and check the canonical chain. \
-                      Run it on a stopped node or on a checkpoint copy of its datadir. Exits \
-                      non-zero when a problem is found."
+                      The database is opened read-only and never written to. Run it on a stopped \
+                      node or on a checkpoint copy of its datadir: on a running node it sees the \
+                      database as of the moment it opened it, without the state the node holds \
+                      in memory, and may report problems that are not there. Exits non-zero \
+                      when a problem is found."
     )]
     CheckDb {
         #[arg(
@@ -1145,8 +1148,9 @@ pub fn remove_db(datadir: &Path, force: bool) {
 /// Runs the offline integrity checker on the database at `datadir`, prints the
 /// report and fails when it found a problem.
 ///
-/// Opening the store never migrates here: a database of another schema version is
-/// refused, so the check does not write to the database it inspects.
+/// The database is opened read-only, so nothing is written to it: no WAL flush, no
+/// column family created or dropped, no migration. A database of another schema
+/// version is refused, since this binary may not read it correctly.
 pub async fn check_db(
     datadir: &Path,
     opts: ethrex_storage::integrity::IntegrityOptions,
@@ -1159,22 +1163,32 @@ pub async fn check_db(
         other => {
             return Err(eyre::eyre!(
                 "database schema version {other:?} differs from this binary's {}; run the \
-                 matching ethrex version (opening it here would migrate it)",
+                 matching ethrex version",
                 ethrex_storage::STORE_SCHEMA_VERSION
             ));
         }
     }
-    let store = crate::initializers::open_store(datadir)?;
-    info!("Checking database at {datadir:?}");
-    let report = tokio::task::spawn_blocking(move || store.check_integrity(&opts)).await??;
-    println!("{report}");
-    if report.is_consistent() {
-        Ok(())
-    } else {
-        Err(eyre::eyre!(
-            "database integrity check failed: {} problem(s)",
-            report.total_problems
-        ))
+    #[cfg(not(feature = "rocksdb"))]
+    return Err(eyre::eyre!(
+        "check-db needs a binary built with the rocksdb feature ({opts:?})"
+    ));
+    #[cfg(feature = "rocksdb")]
+    {
+        info!("Checking database at {datadir:?} (read-only)");
+        let path = datadir.to_path_buf();
+        let report = tokio::task::spawn_blocking(move || {
+            ethrex_storage::integrity::check_rocksdb_read_only(&path, &opts)
+        })
+        .await??;
+        println!("{report}");
+        if report.is_consistent() {
+            Ok(())
+        } else {
+            Err(eyre::eyre!(
+                "database integrity check failed: {} problem(s)",
+                report.total_problems
+            ))
+        }
     }
 }
 
