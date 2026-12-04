@@ -1,0 +1,16 @@
+Planted bug 02 (ecrecover-v-low-byte): ECRECOVER reads only the low byte of v, accepting v = 27 + 256.
+Caught-by: levm::difffuzz_precompiles::difffuzz_precompiles_quick
+
+diff --git a/crates/vm/levm/src/precompiles.rs b/crates/vm/levm/src/precompiles.rs
+index 84d895c..a68c948 100644
+--- a/crates/vm/levm/src/precompiles.rs
++++ b/crates/vm/levm/src/precompiles.rs
+@@ -756,7 +756,7 @@ pub fn ecrecover(
+     let raw_sig: &[u8] = &input[WORD * 2..WORD * 2 + 64];
+ 
+     // EVM expects v ∈ {27, 28}. Anything else is invalid → empty return.
+-    let recid_byte: u8 = match u8::try_from(u256_from_big_endian(raw_v)) {
++    let recid_byte: u8 = match Ok::<u8, ()>(raw_v[31]) {
+         Ok(27) => 0,
+         Ok(28) => 1,
+         _ => return Ok(Bytes::new()),

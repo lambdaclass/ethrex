@@ -115,6 +115,8 @@ store-test-db-*/
 # Patch files
 *.patch
 *.diff
+# The planted-bug patches for the differential fuzzers are versioned (test/difffuzz/planted).
+!test/difffuzz/planted/*.patch
 
 # Editor/merge temporary files
 *.swp
