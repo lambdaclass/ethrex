@@ -127,7 +127,16 @@ impl RocksDBBackend {
         opts.set_allow_concurrent_memtable_write(true);
         opts.set_enable_write_thread_adaptive_yield(true);
         opts.set_compaction_readahead_size(4 * 1024 * 1024); // 4MB
-        opts.set_advise_random_on_open(false);
+        // Hint the kernel that SST files are read at random (`FADV_RANDOM`, RocksDB's
+        // default), so a point lookup's block read (4-32 KB here) does not pull in the
+        // kernel's sequential readahead window along with it. Compaction reads remain buffered
+        // like foreground reads (`use_direct_reads = false` below) and get the same hint, but
+        // they do not rely on the kernel's own readahead: when a compaction read falls outside
+        // the current window, RocksDB explicitly requests `compaction_readahead_size` (4 MiB,
+        // above), subject to the OS's caps. The hint does not apply to flush and compaction
+        // writes, which use direct I/O when `use_direct_io_for_flush_and_compaction` is
+        // enabled below.
+        opts.set_advise_random_on_open(true);
         opts.set_compression_type(rocksdb::DBCompressionType::None);
 
         // Keep foreground reads in the OS page cache (`use_direct_reads = false`) while
@@ -1332,6 +1341,34 @@ mod tests {
             got,
             vec![(200, bh, 7)],
             "later write for same block_hash wins"
+        );
+    }
+
+    /// The database SHALL tell the kernel that its SST files are read at random.
+    #[test]
+    fn sst_files_are_opened_for_random_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(
+            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap(),
+        );
+        // RocksDB writes an OPTIONS file on every open from the options it applied.
+        let options_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("OPTIONS-"))
+            })
+            .max()
+            .expect("an OPTIONS file");
+        let options = std::fs::read_to_string(options_file).unwrap();
+        assert!(
+            options
+                .lines()
+                .any(|line| line.trim() == "advise_random_on_open=true"),
+            "{options}"
         );
     }
 }
