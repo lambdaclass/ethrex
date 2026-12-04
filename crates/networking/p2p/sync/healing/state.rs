@@ -570,7 +570,10 @@ mod tests {
             100.0,
         )
         .expect("p2p context");
-        PeerHandler::new(peer_table, RLPxInitiator::spawn_on_thread(context))
+        PeerHandler::new(
+            peer_table,
+            RLPxInitiator::spawn_on_thread(context).expect("spawn the RLPx initiator thread"),
+        )
     }
 
     /// With no peer to heal from, a pass past its deadline must still end, so the sync can

@@ -14,7 +14,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response, send_after},
+    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Init, Response, send_after},
 };
 use std::{collections::BTreeMap, time::Duration};
 use tracing::{debug, error};
@@ -66,14 +66,13 @@ impl MetricsGatherer {
         l2_url: Url,
     ) -> Result<ActorRef<MetricsGatherer>, MetricsGathererError> {
         let metrics = Self::new(rollup_store, &cfg.l1_committer, &cfg.eth, l2_url)?;
-        Ok(metrics.start())
+        Ok(metrics.start().await?)
     }
 
     #[started]
-    async fn started(&mut self, ctx: &Context<Self>) {
-        let _ = ctx
-            .send(metrics_gatherer_protocol::Gather)
-            .inspect_err(|e| error!("Failed to send initial Gather: {e}"));
+    async fn started(&mut self, _ctx: &Context<Self>) -> Init<Self> {
+        // The first round runs before any other message.
+        Init::continue_with(metrics_gatherer_protocol::Gather)
     }
 
     #[send_handler]

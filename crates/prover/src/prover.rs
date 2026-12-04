@@ -8,7 +8,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use spawned_concurrency::{
     error::ActorError,
     protocol, send_handler,
-    tasks::{Actor, ActorStart as _, Backend, Context, Handler, send_after},
+    tasks::{Actor, ActorStart as _, Backend, Context, Handler, Init, send_after},
 };
 use std::time::Duration;
 use tokio::{
@@ -204,6 +204,12 @@ where
     B: ProverBackend + Send + Sync + 'static,
     I: Into<ProgramInput> + Serialize + DeserializeOwned + Send + Sync + 'static,
 {
+    // Returns an `Init`, which refines the trait's `impl Into<Init<Self>>`.
+    #[allow(refining_impl_trait)]
+    async fn started(&mut self, _ctx: &Context<Self>) -> Init<Self> {
+        // Poll the coordinators at once; the handler schedules the next poll.
+        Init::continue_with(prover_protocol::Poll)
+    }
 }
 
 #[send_handler]
@@ -248,35 +254,39 @@ where
     match backend_type {
         BackendType::Exec => {
             let prover: Prover<ExecBackend, I> = Prover::new(ExecBackend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
         #[cfg(feature = "sp1")]
         BackendType::SP1 => {
             use crate::backend::sp1::{PROVER_SETUP, Sp1Backend, init_prover_setup};
             PROVER_SETUP.get_or_init(|| init_prover_setup(None));
             let prover: Prover<Sp1Backend, I> = Prover::new(Sp1Backend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
         #[cfg(feature = "risc0")]
         BackendType::RISC0 => {
             use crate::backend::Risc0Backend;
             let prover: Prover<Risc0Backend, I> = Prover::new(Risc0Backend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
         #[cfg(feature = "zisk")]
         BackendType::ZisK => {
             use crate::backend::ZiskBackend;
             let prover: Prover<ZiskBackend, I> = Prover::new(ZiskBackend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
+    }
+}
+
+/// Runs `prover` on a blocking thread until it stops.
+async fn run_prover<B, I>(prover: Prover<B, I>)
+where
+    B: ProverBackend + Send + Sync + 'static,
+    I: Into<ProgramInput> + Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    match prover.with_options(Backend::Blocking).start().await {
+        Ok(actor_ref) => actor_ref.join().await,
+        Err(err) => error!("Failed to start the prover: {err}"),
     }
 }
 

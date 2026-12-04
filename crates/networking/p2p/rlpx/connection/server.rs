@@ -72,7 +72,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_interval, spawn_listener},
+    tasks::{ActorRef, ActorStart as _, Context, send_interval, spawn_listener},
 };
 use spawned_rt::tasks::BroadcastStream;
 use std::{
@@ -213,7 +213,7 @@ impl PeerConnection {
             _admission_permit: Some(admission_permit),
         };
         Self {
-            handle: connection.start(),
+            handle: connection.spawn(),
         }
     }
 
@@ -228,7 +228,7 @@ impl PeerConnection {
             _admission_permit: None,
         };
         Self {
-            handle: connection.start(),
+            handle: connection.spawn(),
         }
     }
 
@@ -291,7 +291,7 @@ impl PeerConnection {
             _admission_permit: None,
         };
         Self {
-            handle: connection.start(),
+            handle: connection.spawn(),
         }
     }
 }

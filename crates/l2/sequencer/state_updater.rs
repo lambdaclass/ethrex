@@ -10,7 +10,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response, send_after},
+    tasks::{ActorRef, ActorStart as _, Context, Init, Response, send_after},
 };
 use tracing::{debug, error, info, warn};
 
@@ -35,6 +35,8 @@ pub enum StateUpdaterError {
     InternalError(#[from] ActorError),
     #[error("Missing data: {0}")]
     MissingData(String),
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 #[protocol]
@@ -107,15 +109,13 @@ impl StateUpdater {
             store,
             rollup_store,
         )?;
-        let actor_ref = state_updater.start();
-        Ok(actor_ref)
+        Ok(state_updater.start().await?)
     }
 
     #[started]
-    async fn started(&mut self, ctx: &Context<Self>) {
-        let _ = ctx
-            .send(state_updater_protocol::UpdateState)
-            .inspect_err(|e| error!("Failed to send initial UpdateState: {e}"));
+    async fn started(&mut self, _ctx: &Context<Self>) -> Init<Self> {
+        // The first round runs before any other message.
+        Init::continue_with(state_updater_protocol::UpdateState)
     }
 
     #[send_handler]

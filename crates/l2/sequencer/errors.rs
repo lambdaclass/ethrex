@@ -120,6 +120,8 @@ pub enum ProofCoordinatorError {
     Metrics(#[from] MetricsError),
     #[error("Missing prover input for batch {0} (version {1})")]
     MissingBatchProverInput(u64, String),
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -152,6 +154,8 @@ pub enum ProofSenderError {
     Metrics(#[from] MetricsError),
     #[error("Failed to convert integer")]
     TryIntoError(#[from] std::num::TryFromIntError),
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 impl From<GatewayError> for ProofSenderError {
@@ -232,6 +236,8 @@ pub enum BlockProducerError {
     EthClientError(#[from] EthClientError),
     #[error("Failed to encode calldata: {0}")]
     CalldataEncodeError(#[from] CalldataEncodeError),
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 impl From<InvalidBlockError> for BlockProducerError {
@@ -304,6 +310,8 @@ pub enum CommitterError {
     InvalidForkChoice(#[from] InvalidForkChoice),
     #[error("Privileged transaction hash could not be computed")]
     InvalidPrivilegedTransaction,
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -330,6 +338,8 @@ pub enum MetricsGathererError {
     TryInto(String),
     #[error("Internal Error: {0}")]
     InternalError(#[from] ActorError),
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 #[derive(Debug, thiserror::Error)]
