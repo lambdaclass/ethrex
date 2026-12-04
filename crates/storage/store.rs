@@ -60,10 +60,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TryRecvError, sync_channel},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 use tracing::{debug, error, info, warn};
 
@@ -936,6 +937,62 @@ impl TrieCommitMarker {
     }
 }
 
+/// Live counters of the persist worker. Block import reads them to tell whether a block
+/// started while earlier blocks were still being persisted in the background, which the
+/// block's own timing does not show.
+#[derive(Debug, Default)]
+pub struct PersistStats {
+    /// `Block` messages handed to the persist worker and not yet finished by it.
+    backlog: AtomicUsize,
+    /// How long the worker spent on its most recent `Block` message, in microseconds.
+    last_block_persist_us: AtomicU64,
+}
+
+impl PersistStats {
+    /// Blocks queued for or being persisted by the worker right now.
+    pub fn backlog(&self) -> usize {
+        self.backlog.load(Ordering::Relaxed)
+    }
+
+    /// How long the worker spent on the most recently finished block.
+    pub fn last_block_persist(&self) -> Duration {
+        Duration::from_micros(self.last_block_persist_us.load(Ordering::Relaxed))
+    }
+
+    fn enqueued(&self) {
+        self.backlog.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Undoes [`Self::enqueued`] for a message that never reached the worker.
+    fn not_sent(&self) {
+        self.backlog.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Marks one `Block` message as finished when the returned guard drops, on every exit
+    /// path of the worker's handling, and records how long it took.
+    fn start_block(&self) -> PersistBlockGuard<'_> {
+        PersistBlockGuard {
+            stats: self,
+            started: Instant::now(),
+        }
+    }
+}
+
+struct PersistBlockGuard<'a> {
+    stats: &'a PersistStats,
+    started: Instant,
+}
+
+impl Drop for PersistBlockGuard<'_> {
+    fn drop(&mut self) {
+        let us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.stats
+            .last_block_persist_us
+            .store(us, Ordering::Relaxed);
+        self.stats.backlog.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Main storage interface for the ethrex client.
 ///
 /// `Store` is `Clone` and thread-safe; all clones share the same backend and
@@ -966,6 +1023,8 @@ pub struct Store {
     /// worker; drained on the next `apply_updates`, `Ping`, or `Shutdown` so live-path
     /// disk failures are never silently dropped.
     last_flush_error: Arc<Mutex<Option<StoreError>>>,
+    /// Backlog and timing of the persist worker, for metrics.
+    persist_stats: Arc<PersistStats>,
     /// Roots whose trie diff-layer is being built but not yet installed in
     /// `trie_cache`. Trie opens block on these so a just-added block's state is
     /// never read as stale before its layer lands.
@@ -3135,6 +3194,11 @@ impl Store {
         ))
     }
 
+    /// Backlog and timing of the background persist worker.
+    pub fn persist_stats(&self) -> &PersistStats {
+        &self.persist_stats
+    }
+
     /// Single path for all updates: stage block data and hand the trie diff + disk flush to
     /// the SINGLE persist worker. `commit_depth` selects the commit gate; `wait_for_flush`
     /// selects whether the caller blocks for the flush ack (`true`) or stages inline and
@@ -3214,6 +3278,7 @@ impl Store {
                 return Err(e);
             }
 
+            self.persist_stats.enqueued();
             if let Err(e) = tx.send(PersistMessage::Block(Box::new(BlockPersist {
                 blocks: Vec::new(),
                 codes: Vec::new(),
@@ -3228,6 +3293,7 @@ impl Store {
                 block_hash: last_block_hash,
                 ack: None,
             }))) {
+                self.persist_stats.not_sent();
                 let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
                     b.rollback_staged(&staged_entries);
                 });
@@ -3247,6 +3313,7 @@ impl Store {
                 StoreError::Custom("store persist worker is shutting down".to_string())
             })?;
             self.pending_trie_roots.register(last_state_root)?;
+            self.persist_stats.enqueued();
             if let Err(e) = tx.send(PersistMessage::Block(Box::new(BlockPersist {
                 blocks: blocks_with_receipts,
                 codes: code_updates,
@@ -3261,6 +3328,7 @@ impl Store {
                 block_hash: last_block_hash,
                 ack: Some(ack_tx),
             }))) {
+                self.persist_stats.not_sent();
                 self.pending_trie_roots.clear(last_state_root);
                 return Err(StoreError::Custom(format!(
                     "failed to send block persist: {e}"
@@ -3445,6 +3513,7 @@ impl Store {
             block_data_buffer: Arc::new(RwLock::new(initial_buffer)),
             persist_tx: Arc::new(Mutex::new(Some(persist_tx))),
             last_flush_error: Arc::new(Mutex::new(None)),
+            persist_stats: Arc::default(),
             pending_trie_roots: Arc::new(PendingTrieRoots::default()),
             last_computed_flatkeyvalue: Arc::new(RwLock::new(last_written)),
             fkv_complete: Arc::new(std::sync::atomic::AtomicBool::new(fkv_is_complete)),
@@ -3496,11 +3565,13 @@ impl Store {
         let persist_pending_roots = store.pending_trie_roots.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
+        let persist_stats = store.persist_stats.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = persist_rx;
             loop {
                 match rx.recv() {
                     Ok(PersistMessage::Block(bp)) => {
+                        let _finished = persist_stats.start_block();
                         let bp = *bp;
                         if !bp.blocks_already_staged {
                             let staged = mutate_block_buffer(&persist_buffer, move |b| {
@@ -3593,6 +3664,7 @@ impl Store {
                         while let Ok(msg) = rx.try_recv() {
                             match msg {
                                 PersistMessage::Block(bp) => {
+                                    let _finished = persist_stats.start_block();
                                     let bp = *bp;
                                     if !bp.blocks_already_staged {
                                         let staged =

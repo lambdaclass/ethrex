@@ -288,6 +288,8 @@ type BlockWorkerMessage = (
     bool,
     // The block's parent header when the caller already has it.
     Option<BlockHeader>,
+    // When the block was queued, to measure how long it waited for the executor.
+    std::time::Instant,
 );
 
 /// Hands blocks to the block executor thread, and tracks the ones being executed so a
@@ -610,9 +612,11 @@ pub fn start_block_executor(
     let executor = std::thread::Builder::new()
         .name("block_executor".to_string())
         .spawn(move || {
-            while let Some((notify, block, bal, make_witness, parent_header)) =
+            while let Some((notify, block, bal, make_witness, parent_header, enqueued_at)) =
                 block_receiver.blocking_recv()
             {
+                ethrex_metrics::blocks::METRICS_BLOCKS
+                    .observe_newpayload_queue_wait_ms(enqueued_at.elapsed().as_secs_f64() * 1000.0);
                 // Kill any in-flight warming before touching the executor's
                 // resources.
                 if let Some(handle) = &prewarmer {

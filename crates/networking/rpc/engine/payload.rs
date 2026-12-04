@@ -1742,7 +1742,14 @@ fn enqueue_block(
 ) -> Result<oneshot::Receiver<Result<Option<ExecutionWitness>, ChainError>>, ChainError> {
     let (notify_send, notify_recv) = oneshot::channel();
     ctx.block_worker_channel
-        .send((notify_send, block, bal, make_witness, parent_header))
+        .send((
+            notify_send,
+            block,
+            bal,
+            make_witness,
+            parent_header,
+            std::time::Instant::now(),
+        ))
         .map_err(|e| {
             ChainError::Custom(format!(
                 "failed to send block execution request to worker: {e}"
