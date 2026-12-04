@@ -52,8 +52,31 @@ ignore = [
   { id = "RUSTSEC-2026-0429", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never extracts to disk; fix is zip 9 and needs a risc0 release" },
   { id = "RUSTSEC-2026-0545", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled, unencrypted archives; fix is zip 9 and needs a risc0 release" },
   { id = "RUSTSEC-2026-0548", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never streams untrusted input; fix is zip 9 and needs a risc0 release" },
-  # crypto-bigint 0.5 via elliptic-curve 0.13 <- k256 / alloy-signer.
-  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via k256/elliptic-curve 0.13; fix is 0.7, which needs the RustCrypto 0.14 stack upstream (k256, alloy)" },
+  # crypto-bigint 0.5 via elliptic-curve 0.13 <- k256 / alloy-signer. k256
+  # on public data (ecrecover in ethrex-crypto) is not affected; these host
+  # paths put a long-lived secret key through it
+  # (get_address_from_secret_key derives the public key with k256):
+  #  - Sponsored txs: ethrex_sendTransaction (crates/l2/networking/rpc/l2/
+  #    transaction.rs) derives the sponsor address from the sponsor key, but
+  #    only for requests that pass the checks before it: the ethrex namespace
+  #    is enabled, the tx is not a create, and either every authorization
+  #    targets a sponsored delegation address or `to` is an account delegated
+  #    to one. Rejected requests never reach the derivation. Requests that pass
+  #    need no signature first, so a client that knows a sponsored address can
+  #    still trigger it repeatedly (a remote, noisy timing channel).
+  #  - TDX key registration: the proof coordinator derives the address of its
+  #    TDX key in register_tdx_key (crates/l2/sequencer/setup.rs) when a TDX
+  #    prover sends ProverSetup, and quote-gen derives its enclave key's
+  #    address in get_quote. Once per setup.
+  #  - Contract deployment: the deployer derives the deployer and native-rollup
+  #    relayer addresses (cmd/ethrex/l2/deployer.rs). One-shot, on the
+  #    operator's machine.
+  #  - Aligned mode: L1ProofSender (crates/l2/sequencer/l1_proof_sender.rs)
+  #    signs gateway submissions with an alloy PrivateKeySigner (k256). The
+  #    sequencer triggers it.
+  # Fix is crypto-bigint 0.7.9 via RustCrypto 0.14 upstream. Tracked in
+  # https://github.com/lambdaclass/ethrex/issues/7730.
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing in k256 on secret keys: sponsor-key derivation for ethrex_sendTransaction requests that pass the delegation checks, TDX key registration, deployer, Aligned signer; no compatible fix, tracked in https://github.com/lambdaclass/ethrex/issues/7730" },
   # curve25519-dalek 4.1 via sp1-curves. The AVX-512 backend is compiled only
   # on a nightly compiler (cfg(nightly) in its build script); ethrex builds on
   # the stable toolchain in rust-toolchain.toml.

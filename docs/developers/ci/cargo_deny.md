@@ -47,7 +47,7 @@ If you add a lockfile that ships in a binary, add it to the matrix in `.github/w
 
 ## When an advisory fires
 
-1. **Update the crate if you can.** cargo-deny prints the fixed version. If it is semver-compatible, `cargo update -p <crate>@<version>` (with `--manifest-path` for the other lockfiles) is usually the whole fix. For the guest lockfiles, that update changes the verification keys; coordinate it with the people who own the VKs.
+1. **Update the crate if you can.** cargo-deny prints the fixed version. If it is semver-compatible, `cargo update -p <crate>@<version>` (with `--manifest-path` for the other lockfiles) is usually the whole fix. For the guest lockfiles, that update changes the verification keys; coordinate it with the people who own the VKs. An `rkyv` update in the root lockfile changes how the rollup store reads prover inputs it has already persisted. The "Rollup store tests" job in the L2 workflow decodes a store written by an older rkyv (`fixtures/rollup_store/`) to catch that, and `test/tests/l2/storage/prover_input_compat_tests.rs` explains how to add an archive for a newer version.
 2. **Otherwise, ignore it with a reason.** Add an entry to the `ignore` list of the config that covers the lockfile:
 
    ```toml

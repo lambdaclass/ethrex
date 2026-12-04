@@ -17,6 +17,10 @@ on:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
       - "**/deny.toml"
+      # Cargo config and toolchain files can change what cargo resolves.
+      - "**/.cargo/**"
+      - "**/rust-toolchain.toml"
+      - "**/rust-toolchain"
       - ".github/workflows/pr-daily_cargo_deny.yaml"
   schedule:
     # Every day at 07:00 UTC.
@@ -26,8 +30,11 @@ on:
 permissions:
   contents: read
 
+# Keyed by PR number: branch names collide across forks (two `patch-1` PRs
+# would cancel each other). Scheduled and manual runs fall back to the run id,
+# so they never cancel anything.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
