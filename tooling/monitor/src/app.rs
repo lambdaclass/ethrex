@@ -22,7 +22,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorStart as _, Context, Handler, send_after, spawn_listener},
+    tasks::{ActorStart as _, Context, send_after, spawn_listener},
 };
 use std::io;
 use std::sync::Arc;
@@ -100,7 +100,7 @@ impl EthrexMonitor {
             terminal: Arc::new(Mutex::new(setup_terminal()?)),
             cancellation_token,
         };
-        monitor.start();
+        monitor.start().await?;
         Ok(())
     }
 

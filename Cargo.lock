@@ -2300,7 +2300,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
 dependencies = [
  "lazy_static",
- "windows-sys 0.59.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -5469,7 +5469,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.3",
+ "socket2 0.5.10",
  "system-configuration",
  "tokio",
  "tower-service",
@@ -8993,7 +8993,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.2",
  "rustls 0.23.38",
- "socket2 0.6.3",
+ "socket2 0.5.10",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -9031,7 +9031,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.3",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.60.2",
 ]
@@ -12322,8 +12322,7 @@ dependencies = [
 [[package]]
 name = "spawned-concurrency"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da02834ca272603e01ffa99e4a62b66e39498ae066d8e21062d92e4622e28616"
+source = "git+https://github.com/lambdaclass/spawned?rev=8a9ace9d7bc5ed6098ab38a1d912f454193286ef#8a9ace9d7bc5ed6098ab38a1d912f454193286ef"
 dependencies = [
  "futures",
  "parking_lot",
@@ -12337,8 +12336,7 @@ dependencies = [
 [[package]]
 name = "spawned-macros"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e368e431187a02bb18bd41fa9b4e0dd890c74efd0caf2308d4fa33a1bb4c6216"
+source = "git+https://github.com/lambdaclass/spawned?rev=8a9ace9d7bc5ed6098ab38a1d912f454193286ef#8a9ace9d7bc5ed6098ab38a1d912f454193286ef"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12348,8 +12346,7 @@ dependencies = [
 [[package]]
 name = "spawned-rt"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf5a762cf874c37bb6b357a4ea82880da982ab59a38a108ace3264637b493c97"
+source = "git+https://github.com/lambdaclass/spawned?rev=8a9ace9d7bc5ed6098ab38a1d912f454193286ef#8a9ace9d7bc5ed6098ab38a1d912f454193286ef"
 dependencies = [
  "ctrlc",
  "loom",
@@ -12359,14 +12356,12 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
 name = "spawned-sim-libc"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1797c45ec3d62c6e25e25c5c8b6f82d3e0ae1c28ecde4ee3a5da2fb9469d3186"
+source = "git+https://github.com/lambdaclass/spawned?rev=8a9ace9d7bc5ed6098ab38a1d912f454193286ef#8a9ace9d7bc5ed6098ab38a1d912f454193286ef"
 dependencies = [
  "libc",
 ]
@@ -14012,7 +14007,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
