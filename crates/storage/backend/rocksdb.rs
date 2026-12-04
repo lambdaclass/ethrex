@@ -746,6 +746,41 @@ impl StorageReadView for RocksDBReadTx {
             .collect()
     }
 
+    fn multi_get_pinned_with(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        f: &mut dyn FnMut(usize, crate::api::PinnedSliceResult<'_>),
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        let Some(cf) = self.db.cf_handle(table) else {
+            let err_msg = format!("Table {} not found", table);
+            for idx in 0..keys.len() {
+                f(idx, Err(StoreError::Custom(err_msg.clone())));
+            }
+            return;
+        };
+        let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
+        let read_opts = ReadOptions::default();
+        for (idx, res) in self
+            .db
+            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+            .into_iter()
+            .enumerate()
+        {
+            match res {
+                Ok(Some(slice)) => f(idx, Ok(Some(slice.as_ref()))),
+                Ok(None) => f(idx, Ok(None)),
+                Err(e) => f(
+                    idx,
+                    Err(StoreError::Custom(format!("multi_get {}: {}", table, e))),
+                ),
+            }
+        }
+    }
+
     fn prefix_iterator(
         &self,
         table: &'static str,
@@ -959,6 +994,28 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             .map_err(|e| StoreError::Custom(format!("Failed to get from {table}: {e}")))
     }
 
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self.cf(table)?;
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_snapshot(&self.snapshot);
+        match self
+            .db_ref()
+            .get_pinned_cf_opt(&cf, key, &read_opts)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {table}: {e}")))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     fn multi_get(
         &self,
         table: &'static str,
@@ -987,6 +1044,45 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                     .map_err(|e| StoreError::Custom(format!("multi_get {table}: {e}")))
             })
             .collect()
+    }
+
+    fn multi_get_pinned_with(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        f: &mut dyn FnMut(usize, crate::api::PinnedSliceResult<'_>),
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        let cf = match self.cf(table) {
+            Ok(cf) => cf,
+            Err(e) => {
+                let err_msg = e.to_string();
+                for idx in 0..keys.len() {
+                    f(idx, Err(StoreError::Custom(err_msg.clone())));
+                }
+                return;
+            }
+        };
+        let sorted_input = keys.windows(2).all(|w| w[0] <= w[1]);
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_snapshot(&self.snapshot);
+        for (idx, res) in self
+            .db_ref()
+            .batched_multi_get_cf_opt(&cf, keys.iter().copied(), sorted_input, &read_opts)
+            .into_iter()
+            .enumerate()
+        {
+            match res {
+                Ok(Some(slice)) => f(idx, Ok(Some(slice.as_ref()))),
+                Ok(None) => f(idx, Ok(None)),
+                Err(e) => f(
+                    idx,
+                    Err(StoreError::Custom(format!("multi_get {table}: {e}"))),
+                ),
+            }
+        }
     }
 
     fn prefix_iterator(

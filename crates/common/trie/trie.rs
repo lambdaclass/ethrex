@@ -471,7 +471,15 @@ impl Trie {
                 break;
             }
 
-            let mut results = self.db.multi_get(&to_fetch).into_iter();
+            let fetched = self.db.multi_get_decoded(&to_fetch);
+            if fetched.len() != to_fetch.len() {
+                return Err(TrieError::DbError(anyhow::anyhow!(
+                    "TrieDB::multi_get_decoded returned {} results for {} keys",
+                    fetched.len(),
+                    to_fetch.len()
+                )));
+            }
+            let mut results = fetched.into_iter();
 
             let NodeRef::Node(root_arc, _) = &mut self.root else {
                 break;
@@ -1315,7 +1323,7 @@ fn install_prefetch_targets(
     node: &mut Node,
     depth: usize,
     sorted_paths: &[Nibbles],
-    results: &mut alloc::vec::IntoIter<Result<Option<Vec<u8>>, TrieError>>,
+    results: &mut alloc::vec::IntoIter<Result<Option<Node>, TrieError>>,
 ) -> Result<(), TrieError> {
     match node {
         Node::Branch(branch) => {
@@ -1331,13 +1339,12 @@ fn install_prefetch_targets(
                     match slot {
                         NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
                             let hash = *hash;
-                            let bytes = results.next().ok_or_else(|| {
+                            let decoded = results.next().ok_or_else(|| {
                                 TrieError::DbError(anyhow::anyhow!(
                                     "prefetch_sorted: multi_get returned fewer results than requested"
                                 ))
                             })??;
-                            if let Some(bytes) = bytes.filter(|b| !b.is_empty()) {
-                                let decoded = Node::decode(&bytes).map_err(TrieError::RLPDecode)?;
+                            if let Some(decoded) = decoded {
                                 *slot = NodeRef::Node(Arc::new(decoded), OnceLock::from(hash));
                             }
                         }
@@ -1366,13 +1373,12 @@ fn install_prefetch_targets(
             match slot {
                 NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
                     let hash = *hash;
-                    let bytes = results.next().ok_or_else(|| {
+                    let decoded = results.next().ok_or_else(|| {
                         TrieError::DbError(anyhow::anyhow!(
                             "prefetch_sorted: multi_get returned fewer results than requested"
                         ))
                     })??;
-                    if let Some(bytes) = bytes.filter(|b| !b.is_empty()) {
-                        let decoded = Node::decode(&bytes).map_err(TrieError::RLPDecode)?;
+                    if let Some(decoded) = decoded {
                         *slot = NodeRef::Node(Arc::new(decoded), OnceLock::from(hash));
                     }
                 }

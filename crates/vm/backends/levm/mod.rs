@@ -1647,21 +1647,26 @@ impl WarmedTx {
             while end < self.slots.len() && self.slots[end].address == address {
                 end += 1;
             }
+            let group = &self.slots[i..end];
             {
                 let account = db.get_account_mut(address)?;
-                for slot in &self.slots[i..end] {
+                if group.len() > 1 {
+                    account.storage.reserve(group.len());
+                }
+                for slot in group {
                     account.storage.insert(slot.key, slot.after);
                 }
             }
-            for slot in &self.slots[i..end] {
-                db.mark_storage_dirty(address, slot.key);
-            }
+            db.mark_storage_dirty_keys(address, group.iter().map(|slot| slot.key));
             // Maintain the `get_state_transitions_tx` diff invariant: every key in
             // `current.storage` must exist in `initial.storage` with its pre-batch baseline.
             // `holds()` verified `slot.before` matches the pre-tx value, so inserting only when
             // absent preserves any earlier pre-batch baseline in `initial`.
             if let Some(init) = db.initial_accounts_state.get_mut(&address) {
-                for slot in &self.slots[i..end] {
+                if group.len() > 1 {
+                    init.storage.reserve(group.len());
+                }
+                for slot in group {
                     init.storage.entry(slot.key).or_insert(slot.before);
                 }
             }
