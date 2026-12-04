@@ -1,8 +1,9 @@
 # fuzz-diff
 
 The differential fuzzer. It generates transactions with pre-states around them, runs each on the
-guest's EVM and on three independent EVMs, and reports every case where an oracle disagrees with
-the guest. When the oracles disagree among themselves, the execution specs' own t8n decides.
+guest's EVM, on ethrex's own LEVM (the node's, built from this tree) and on two independent EVMs,
+and reports every case where one of them disagrees with the guest. When they disagree among
+themselves, the execution specs' own t8n decides.
 
 It is a host-only crate: nothing in `bin/zisk` depends on it, and its oracle crates are declared
 for non-zkVM targets only, so no guest build can link them.
@@ -15,7 +16,7 @@ on:
 | Executor | What runs | How |
 |---|---|---|
 | `ours` | the guest's EVM: `evm::execution::process_transaction` | in process (`oracle/ours.rs`) |
-| `levm` | ethrex's LEVM at tag v29.0.0 | in process (`oracle/levm.rs`) |
+| `levm` | the node's LEVM (`crates/vm/levm`, this tree) through block execution | in process (`oracle/levm.rs`) |
 | `revm` | revm `43.0.1` (`REVM_VERSION`) | in process (`oracle/revm.rs`) |
 | `geth` | geth's `evm t8n` at `v1.17.8` (`GETH_VERSION`) | subprocess (`oracle/geth.rs`) |
 | `spec` | the execution specs' t8n at `tests-zkevm@v21.0.7` | subprocess, adjudicator only (`oracle/spec.rs`) |
@@ -109,6 +110,38 @@ fuzz-diff --replay <crasher.json> [--spec] [--geth-evm PATH] [--spec-python PATH
 | `arithmetic` | arithmetic, bitwise and stack opcodes over 256-bit edge operands |
 | `evm` | a mix of every opcode, the bytes the fork leaves undefined, and runnable random bytes |
 
+### ethrex's LEVM
+
+`levm` is the node's LEVM as built from this tree, so the fuzzer tests the EVM ethrex ships, not
+only the guest's. It is called only through the entry points block execution uses, never a test
+shortcut or a copy of their logic, so an API change in ethrex breaks this crate's build:
+
+- **import**: `validate_block_pre_execution` against a parent header built for the case, then
+  `Evm::new_for_l1`, `execute_block` and `get_state_transitions`, and on Amsterdam
+  `validate_block_access_list_size`. This gives the receipt, the block gas, the post-state and
+  the block access list.
+- **build**: `apply_system_calls`, then `Evm::execute_tx`, as the payload builder does. This gives
+  the halt kind and the return data, and is checked against import.
+- **parallel import** (Amsterdam): `execute_block_pipeline` with the block access list import
+  produced and parallel execution enabled, checked against import on the receipt, the block gas
+  and the post-state.
+
+The system contracts (EIP-7002, EIP-7251, EIP-8282) are in the pre-state, as geth's t8n has them;
+their accounts are left out of the comparison. LEVM declines a case only for two header shapes
+no chain has, each counted under its reason and bounded by the quick test (at most 5% of cases):
+
+- *no parent header reaches the case's excess blob gas*: the generated excess blob gas is not one
+  EIP-7918's update gives from any parent;
+- *the system calls' block access list entries exceed EIP-7928's cap at this gas limit*: at the
+  smallest generated block gas limits, the system calls alone fill the cap.
+
+`levm` was ethrex's LEVM pinned at tag v29.0.0. That pin and the live LEVM cannot link into one
+binary (both `ethrex-crypto`s define the same assembly symbols, `KeccakF1600` and `_blake2b_f`),
+so the live LEVM took its place. Comparing every executor against the guest's EVM on the same
+case still checks LEVM against revm, geth and the spec on every field. The one v29 exclusion
+today's LEVM no longer needs (`zero-price-coinbase-bal`) is gone, and its test now checks that
+LEVM lists the coinbase.
+
 Every target also varies the transaction: all five types, chain ids, signatures broken on
 purpose, access lists, blobs, authorizations, and gas limits around the intrinsic cost, the
 calldata floor and the charges the code meets.
@@ -120,8 +153,9 @@ calldata floor and the charges the code meets.
 - **Agrees**: every field it reports equals the guest's.
 - **Excluded**: it differs only on shapes an exclusion of that oracle covers.
 - **Disagrees**: any other difference.
-- **Unsupported**: it cannot run the case (revm takes the sender as given, so it does not run a
-  case whose signature is broken on purpose).
+- **Unsupported**: it cannot run the case, with the reason counted in the summary (revm takes
+  the sender as given, so it does not run a case whose signature is broken on purpose; LEVM's
+  two header shapes are above).
 - **Failed**: it crashed, timed out, or wrote output that could not be read.
 
 A case is **open** when an oracle disagrees or fails, or when the guest's EVM fails. The run
@@ -152,7 +186,6 @@ construction:
 | `returndatacopy-bound-before-gas-kind` | revm | checks RETURNDATACOPY's bound before its charge |
 | `precompile-length-before-gas-kind` | revm | charges a precompile before it checks the input length |
 | `not-activated-opcode-kind` | revm | names an Amsterdam opcode under BPO2 NotActivated, or charges for it first |
-| `zero-price-coinbase-bal` | levm | leaves the coinbase out of the block access list of a transaction priced at zero |
 
 ### Crashers
 
@@ -189,7 +222,7 @@ evm             400      64      6    192      138       308      0       0
 executed/rejected by transaction type: type 0 188/58, type 1 180/58, type 2 620/231, type 3 128/95, type 4 295/147
 excluded: dup-underflow-kind (revm): 18 cases
 ...
-not run by revm: 31 cases (a broken transaction signature on purpose)
+not run by revm: 31 cases (revm takes the sender as given and cannot judge a transaction signature)
 ...
 2000 cases in ... s (... cases/s evaluating, ... s in total); open crashers: 0, blocked: 0, oracle failures: 0
 fuzz-diff: PASS
@@ -230,12 +263,57 @@ translation of halts, each exclusion against the real oracle, the comparison rul
 minimizer's determinism, and the JSON round trips. `tests/crashers.rs` replays the kept
 crashers. None of them needs geth or the spec's Python.
 
+The generator must keep up with LEVM.
+`the_generator_covers_every_opcode_and_transaction_type_levm_runs` (`oracle/levm.rs`) reads the
+opcodes LEVM's table enables under each fuzzed fork from LEVM itself, by running each byte through
+the executor, and the transaction types from LEVM's `TxType`. It fails when the generated cases
+miss any of them. The adapter maps LEVM's `Fork`, `TxType`, halts and errors with `match`es that
+have no wildcard arm. A new opcode, transaction type, fork or error variant in LEVM therefore
+fails this crate's tests or build until the fuzzer handles it.
+
+### The quick and long runs
+
+`tests/difffuzz_levm.rs` runs the fuzzer inside `cargo test`, on the guest's EVM, LEVM and revm,
+plus geth's `evm` when `FUZZ_DIFF_GETH_EVM` names it. It has no adjudicator, so an exclusion that
+no executor on the case can confirm is counted, not failed. The binary's campaigns, which run the
+spec, settle those. Any open case fails the test. So does a blocked case, an unknown LEVM
+`Unsupported` reason, or LEVM being judged on under 95% of cases. The failure prints each open
+case's id. `fuzz-diff --target all --fork all --seed S --iterations <id + 1>` replays and
+minimizes it.
+
+```bash
+# Quick: seed 1, 50,000 cases; the PR checks run it (`difffuzz-levm` in pr-main_l1.yaml).
+cargo test --release -p fuzz-diff --test difffuzz_levm difffuzz_levm_quick
+# Long: until DIFFFUZZ_SECS (default 600) runs out; the nightly job runs it for an hour.
+DIFFFUZZ_SECS=3600 DIFFFUZZ_SEED=7 cargo test --release -p fuzz-diff --test difffuzz_levm \
+  difffuzz_levm_long -- --ignored --nocapture
+```
+
+`DIFFFUZZ_THREADS` sets the thread count (default: every core).
+
+### Planted bugs
+
+`planted/*.patch` each plant one small bug in LEVM (`levm-mulmod-gas-off-by-one.patch` charges
+MULMOD 9 gas instead of 8). They show the harness still catches what it is meant to:
+
+- The PR checks run `git apply --check` on every patch, so a patch that stops applying fails the
+  PR that moved the code. That PR regenerates the patch (apply it by hand where it still fits,
+  then `git diff > planted/<name>.patch`).
+- The nightly workflow (`daily_difffuzz_levm.yaml`, `planted`) applies each patch, requires the
+  quick run to build and then fail, reverts it, and requires the quick run to pass.
+
+```bash
+git apply crates/guest-program-v2/fuzz-diff/planted/levm-mulmod-gas-off-by-one.patch
+cargo test --release -p fuzz-diff --test difffuzz_levm difffuzz_levm_quick   # must fail
+git apply -R crates/guest-program-v2/fuzz-diff/planted/levm-mulmod-gas-off-by-one.patch
+```
+
 ## References
 
 - [ethereum/execution-specs](https://github.com/ethereum/execution-specs) at `tests-zkevm@v21.0.7`:
   `src/ethereum/forks/amsterdam/` (the rules every executor is judged by) and
   `packages/testing` (`execution_testing`, the t8n the adjudicator runs).
-- [lambdaclass/ethrex](https://github.com/lambdaclass/ethrex) `v29.0.0`: LEVM.
+- [lambdaclass/ethrex](https://github.com/lambdaclass/ethrex): LEVM, from this tree.
 - [bluealloy/revm](https://github.com/bluealloy/revm) `43.0.1`.
 - [ethereum/go-ethereum](https://github.com/ethereum/go-ethereum) `v1.17.8`: `evm t8n`.
 - EIP-3155 (the trace summary line the adjudicator reads), EIP-7928 (block access lists).
