@@ -249,14 +249,18 @@ fn main() -> eyre::Result<()> {
         default_tokio_threads(fast_cpus),
     )?;
 
+    ethrex_common::utils::init_hybrid_core_partition();
+
     rayon::ThreadPoolBuilder::new()
         .num_threads(rayon_threads)
         .thread_name(|i| format!("rayon-worker-{i}"))
+        .start_handler(|_| ethrex_common::utils::pin_current_thread_to_hybrid_workers())
         .build_global()
         .expect("failed to build rayon threadpool");
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(tokio_threads)
+        .on_thread_start(ethrex_common::utils::pin_current_thread_to_hybrid_workers)
         .enable_all()
         .build()?;
 

@@ -410,7 +410,10 @@ pub(crate) mod batched_reads {
             for i in 0..self.threads {
                 let spawned = std::thread::Builder::new()
                     .name(format!("{}-{i}", self.name))
-                    .spawn(move || self.serve());
+                    .spawn(move || {
+                        ethrex_common::utils::pin_current_thread_to_hybrid_workers();
+                        self.serve();
+                    });
                 if spawned.is_err() {
                     break;
                 }
