@@ -504,6 +504,7 @@ pub async fn dummy_peer_handler(store: Store) -> PeerHandler {
 /// This should only be used in tests
 pub async fn dummy_actor(peer_table: PeerTable) -> ActorRef<RLPxInitiator> {
     RLPxInitiator::spawn_on_thread(dummy_p2p_context(peer_table).await)
+        .expect("spawn the RLPx initiator thread")
 }
 
 /// Creates a dummy P2PContext for tests

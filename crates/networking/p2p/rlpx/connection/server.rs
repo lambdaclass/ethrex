@@ -70,12 +70,12 @@ use rustc_hash::FxHashMap;
 use secp256k1::{PublicKey, SecretKey};
 use spawned_concurrency::{
     actor,
-    error::ActorError,
+    error::{ActorError, ExitReason},
     protocol,
     response::Response,
     tasks::{
-        Actor, ActorRef, ActorStart as _, Context, Handler, InsertErrorKind, PendingReplies,
-        PendingReply, send_interval, spawn_listener,
+        ActorRef, ActorStart as _, Context, Init, InsertErrorKind, PendingReplies, PendingReply,
+        send_interval, spawn_listener,
     },
 };
 use spawned_rt::tasks::BroadcastStream;
@@ -210,7 +210,7 @@ impl PeerConnection {
             _admission_permit: Some(admission_permit),
         };
         Self {
-            handle: connection.start(),
+            handle: connection.spawn(),
         }
     }
 
@@ -225,7 +225,7 @@ impl PeerConnection {
             _admission_permit: None,
         };
         Self {
-            handle: connection.start(),
+            handle: connection.spawn(),
         }
     }
 
@@ -289,7 +289,7 @@ impl PeerConnection {
             _admission_permit: None,
         };
         Self {
-            handle: connection.start(),
+            handle: connection.spawn(),
         }
     }
 }
@@ -550,12 +550,15 @@ pub struct PeerConnectionServer {
 // negotiation.
 #[actor(protocol = PeerConnectionServerProtocol, allow_shared_state)]
 impl PeerConnectionServer {
+    /// A failed handshake or initialisation stops the connection
+    /// (`Init::stop`). A failed start never runs `stopped()`, so a connection
+    /// that got as far as registering with the peer table releases it here.
     #[started]
-    async fn started(&mut self, ctx: &Context<Self>) {
+    async fn started(&mut self, ctx: &Context<Self>) -> Init<Self> {
         // Tests start a connection already established (`tx_announcement_tests::session`).
         #[cfg(test)]
         if matches!(self.state, ConnectionState::Established(_)) {
-            return;
+            return Init::ready();
         }
         // Set a default eth version that we can update after we negotiate peer capabilities.
         // This eth version will only be used to encode & decode the initial `Hello` messages.
@@ -577,8 +580,7 @@ impl PeerConnectionServer {
             Err(_elapsed) => {
                 debug!("Handshake timed out on RLPx connection");
                 self.state = ConnectionState::HandshakeFailed;
-                ctx.stop();
-                return;
+                return Init::stop(ExitReason::Normal);
             }
         };
         match handshake_result {
@@ -615,7 +617,8 @@ impl PeerConnectionServer {
                     METRICS.record_new_rlpx_conn_failure(reason).await;
 
                     self.state = ConnectionState::Established(Box::new(established_state));
-                    ctx.stop();
+                    self.close().await;
+                    Init::stop(ExitReason::Normal)
                 } else {
                     METRICS
                         .record_new_rlpx_conn_established(
@@ -629,6 +632,7 @@ impl PeerConnectionServer {
                     established_state.is_validated = true;
                     // New state
                     self.state = ConnectionState::Established(Box::new(established_state));
+                    Init::ready()
                 }
             }
             Err(err) => {
@@ -636,13 +640,20 @@ impl PeerConnectionServer {
                 // No connection was established so no need to perform any other action
                 debug!("Failed Handshake on RLPx connection {err}");
                 self.state = ConnectionState::HandshakeFailed;
-                ctx.stop();
+                Init::stop(ExitReason::Normal)
             }
         }
     }
 
     #[stopped]
     async fn stopped(&mut self, _ctx: &Context<Self>) {
+        self.close().await;
+    }
+
+    /// Releases an established connection: records the disconnection and
+    /// removes the peer from the peer table and the tx broadcaster. Runs from
+    /// `stopped()`, and from `started()` when initialisation fails.
+    async fn close(&mut self) {
         match std::mem::replace(&mut self.state, ConnectionState::HandshakeFailed) {
             ConnectionState::Established(mut established_state) => {
                 trace!(peer=%established_state.node, "Closing connection with established peer");
@@ -4027,7 +4038,7 @@ mod outgoing_request_tests {
         };
         (
             PeerConnection {
-                handle: server.start(),
+                handle: server.spawn(),
             },
             outbound,
         )

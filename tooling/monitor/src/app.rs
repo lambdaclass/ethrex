@@ -22,7 +22,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorStart as _, Context, Handler, send_after, spawn_listener},
+    tasks::{ActorStart as _, Context, send_after, spawn_listener},
 };
 use std::io;
 use std::time::{Duration, Instant};
@@ -99,7 +99,7 @@ impl EthrexMonitor {
             terminal: setup_terminal()?,
             cancellation_token,
         };
-        monitor.start();
+        monitor.start().await?;
         Ok(())
     }
 

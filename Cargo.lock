@@ -831,7 +831,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -842,7 +842,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3201,7 +3201,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3535,7 +3535,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7006,7 +7006,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10069,7 +10069,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10164,7 +10164,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11306,7 +11306,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -12326,8 +12326,7 @@ dependencies = [
 [[package]]
 name = "spawned-concurrency"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da02834ca272603e01ffa99e4a62b66e39498ae066d8e21062d92e4622e28616"
+source = "git+https://github.com/lambdaclass/spawned?rev=8a9ace9d7bc5ed6098ab38a1d912f454193286ef#8a9ace9d7bc5ed6098ab38a1d912f454193286ef"
 dependencies = [
  "futures",
  "parking_lot",
@@ -12341,8 +12340,7 @@ dependencies = [
 [[package]]
 name = "spawned-macros"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e368e431187a02bb18bd41fa9b4e0dd890c74efd0caf2308d4fa33a1bb4c6216"
+source = "git+https://github.com/lambdaclass/spawned?rev=8a9ace9d7bc5ed6098ab38a1d912f454193286ef#8a9ace9d7bc5ed6098ab38a1d912f454193286ef"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12352,8 +12350,7 @@ dependencies = [
 [[package]]
 name = "spawned-rt"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf5a762cf874c37bb6b357a4ea82880da982ab59a38a108ace3264637b493c97"
+source = "git+https://github.com/lambdaclass/spawned?rev=8a9ace9d7bc5ed6098ab38a1d912f454193286ef#8a9ace9d7bc5ed6098ab38a1d912f454193286ef"
 dependencies = [
  "ctrlc",
  "loom",
@@ -12363,14 +12360,12 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
 name = "spawned-sim-libc"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1797c45ec3d62c6e25e25c5c8b6f82d3e0ae1c28ecde4ee3a5da2fb9469d3186"
+source = "git+https://github.com/lambdaclass/spawned?rev=8a9ace9d7bc5ed6098ab38a1d912f454193286ef#8a9ace9d7bc5ed6098ab38a1d912f454193286ef"
 dependencies = [
  "libc",
 ]
@@ -12378,8 +12373,7 @@ dependencies = [
 [[package]]
 name = "spawned-test"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f32ce1a2c27f0b648220a893d9f573f250d36d1c08f6d2b0dc55585f3e49ab04"
+source = "git+https://github.com/lambdaclass/spawned?rev=8a9ace9d7bc5ed6098ab38a1d912f454193286ef#8a9ace9d7bc5ed6098ab38a1d912f454193286ef"
 dependencies = [
  "spawned-concurrency",
  "spawned-rt",
@@ -12720,7 +12714,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

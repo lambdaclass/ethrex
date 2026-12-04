@@ -14,8 +14,8 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    system::{ExecutionGroup, SystemError},
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_interval},
+    system::ExecutionGroup,
+    tasks::{ActorRef, ActorStart as _, Context, StartError, send_interval},
 };
 use tracing::{debug, error, trace};
 
@@ -203,8 +203,8 @@ impl TxBroadcaster {
         };
 
         match group {
-            Some(group) => Ok(state.start_on(group)?),
-            None => Ok(state.start()),
+            Some(group) => Ok(state.with_options(group).spawn()?),
+            None => Ok(state.spawn()),
         }
     }
 
@@ -493,7 +493,7 @@ pub enum TxBroadcasterError {
     #[error(transparent)]
     PeerTableError(#[from] ActorError),
     #[error("Failed to admit the transaction broadcaster to its execution group: {0}")]
-    ActorSystem(#[from] SystemError),
+    Start(#[from] StartError),
 }
 
 #[cfg(test)]

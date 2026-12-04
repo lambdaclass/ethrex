@@ -138,7 +138,7 @@ async fn shutdown_saves_the_connected_peers() {
     let replied = peers.clone();
     let table = Mock::new()
         .on::<peer_table_server_protocol::GetConnectedNodes>(move |_| replied.clone())
-        .start();
+        .spawn();
 
     let config = NodeConfigFile::new(
         table.to_peer_table_server_ref(),
@@ -166,7 +166,7 @@ async fn a_slow_peer_table_keeps_the_previously_saved_peers() {
     let table = Mock::new()
         .on::<peer_table_server_protocol::GetConnectedNodes>(|_| Vec::new())
         .delay::<peer_table_server_protocol::GetConnectedNodes>(Duration::from_secs(30))
-        .start();
+        .spawn();
 
     let config = NodeConfigFile::new(
         table
@@ -193,7 +193,7 @@ async fn a_stopped_peer_table_keeps_the_previously_saved_peers() {
         },
         datadir.path().join("node_config.json"),
     );
-    let table = Mock::new().start();
+    let table = Mock::new().spawn();
     table.actor_ref().context().stop();
     table.actor_ref().join().await;
 

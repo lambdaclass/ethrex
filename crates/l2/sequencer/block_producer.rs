@@ -29,7 +29,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Backend, Context, Handler, Response, send_after},
+    tasks::{ActorRef, ActorStart as _, Backend, Context, Init, Response, send_after},
 };
 use tracing::{debug, error, info, warn};
 
@@ -347,15 +347,16 @@ impl BlockProducer {
             l2_gas_limit,
             subscription_manager,
         )?;
-        let actor_ref = block_producer.start_with_backend(Backend::Blocking);
-        Ok(actor_ref)
+        Ok(block_producer
+            .with_options(Backend::Blocking)
+            .start()
+            .await?)
     }
 
     #[started]
-    async fn started(&mut self, ctx: &Context<Self>) {
-        let _ = ctx
-            .send(block_producer_protocol::Produce)
-            .inspect_err(|e| error!("Failed to send initial Produce: {e}"));
+    async fn started(&mut self, _ctx: &Context<Self>) -> Init<Self> {
+        // The first round runs before any other message.
+        Init::continue_with(block_producer_protocol::Produce)
     }
 
     #[send_handler]

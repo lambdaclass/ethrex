@@ -37,8 +37,8 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    system::{ExecutionGroup, SystemError},
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response},
+    system::ExecutionGroup,
+    tasks::{ActorRef, ActorStart as _, Context, Response, StartError},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -170,7 +170,7 @@ pub trait SubscriptionManagerProtocol: Send + Sync {
 impl SubscriptionManager {
     /// Spawn the actor and return a handle.
     pub fn spawn(store: Store) -> ActorRef<SubscriptionManager> {
-        Self::new(store).start()
+        Self::new(store).spawn()
     }
 
     fn new(store: Store) -> Self {
@@ -189,8 +189,8 @@ impl SubscriptionManager {
     pub fn spawn_on(
         store: Store,
         group: &ExecutionGroup,
-    ) -> Result<ActorRef<SubscriptionManager>, SystemError> {
-        Self::new(store).start_on(group)
+    ) -> Result<ActorRef<SubscriptionManager>, StartError> {
+        Self::new(store).with_options(group).spawn()
     }
 
     #[send_handler]

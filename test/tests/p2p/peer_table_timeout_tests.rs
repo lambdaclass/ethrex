@@ -30,7 +30,7 @@ async fn peer_selection_outlasts_the_default_timeout() {
     let table = Mock::new()
         .on::<peer_table_server_protocol::GetBestPeer>(|_| None)
         .delay::<peer_table_server_protocol::GetBestPeer>(SLOW_REPLY)
-        .start()
+        .spawn()
         .to_peer_table_server_ref();
 
     let picked = table.get_best_peer(vec![Capability::eth(68)]).await;
@@ -44,7 +44,7 @@ async fn peer_listing_outlasts_the_default_timeout() {
     let table = Mock::new()
         .on::<peer_table_server_protocol::GetPeersData>(|_| Vec::new())
         .delay::<peer_table_server_protocol::GetPeersData>(SLOW_REPLY)
-        .start()
+        .spawn()
         .to_peer_table_server_ref();
 
     assert!(table.get_peers_data().await.is_ok());
@@ -56,7 +56,7 @@ async fn other_requests_keep_the_default_timeout() {
     let table = Mock::new()
         .on::<peer_table_server_protocol::PeerCount>(|_| 0)
         .delay::<peer_table_server_protocol::PeerCount>(SLOW_REPLY)
-        .start()
+        .spawn()
         .to_peer_table_server_ref();
 
     let count = table.peer_count().await;
@@ -98,7 +98,7 @@ fn a_dropped_or_refused_peer_table_request_retries_the_sync_cycle() {
 
 #[test]
 fn a_stopped_peer_table_exits_only_while_the_node_runs() {
-    for error in peer_table_errors(|| ActorError::ActorStopped(ExitReason::Shutdown))
+    for error in peer_table_errors(|| ActorError::ActorStopped(ExitReason::Shutdown(None)))
         .into_iter()
         .chain(peer_table_errors(|| ActorError::NoProc))
     {

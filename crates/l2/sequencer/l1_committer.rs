@@ -68,7 +68,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Backend, Context, Handler, Response, send_after},
+    tasks::{ActorRef, ActorStart as _, Backend, Context, Response, send_after},
 };
 
 const COMMIT_FUNCTION_SIGNATURE_BASED: &str =
@@ -250,8 +250,7 @@ impl L1Committer {
             checkpoints_dir,
         )
         .await?;
-        let actor_ref = state.start_with_backend(Backend::Blocking);
-        Ok(actor_ref)
+        Ok(state.with_options(Backend::Blocking).start().await?)
     }
 
     #[started]

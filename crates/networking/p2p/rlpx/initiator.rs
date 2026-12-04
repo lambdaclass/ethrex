@@ -6,8 +6,8 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    system::{ExecutionGroup, SystemError},
-    tasks::{Actor, ActorRef, ActorStart as _, Backend, Context, Handler, send_after},
+    system::ExecutionGroup,
+    tasks::{ActorRef, ActorStart as _, Backend, Context, Init, StartError, send_after},
 };
 use std::time::Duration;
 use tracing::{debug, error};
@@ -37,7 +37,8 @@ impl RLPxInitiator {
     }
 
     pub fn spawn(context: P2PContext) -> ActorRef<RLPxInitiator> {
-        Self::spawn_with_backend(context, None)
+        debug!("Starting RLPx initiator");
+        RLPxInitiator::new(context).spawn()
     }
 
     /// [`Self::spawn`], admitted to `group`, whose actor system stops it on
@@ -45,29 +46,24 @@ impl RLPxInitiator {
     pub fn spawn_on(
         context: P2PContext,
         group: &ExecutionGroup,
-    ) -> Result<ActorRef<RLPxInitiator>, SystemError> {
+    ) -> Result<ActorRef<RLPxInitiator>, StartError> {
         debug!("Starting RLPx initiator");
-        let actor_ref = RLPxInitiator::new(context).start_on(group)?;
-        let _ = actor_ref.send(rlpx_initiator_protocol::LookForPeer);
-        Ok(actor_ref)
+        RLPxInitiator::new(context).with_options(group).spawn()
     }
 
-    pub fn spawn_on_thread(context: P2PContext) -> ActorRef<RLPxInitiator> {
-        Self::spawn_with_backend(context, Some(Backend::Thread))
+    /// Like [`Self::spawn`], on a dedicated OS thread. Fails if the thread
+    /// cannot be created.
+    pub fn spawn_on_thread(context: P2PContext) -> Result<ActorRef<RLPxInitiator>, StartError> {
+        debug!("Starting RLPx initiator on a dedicated thread");
+        RLPxInitiator::new(context)
+            .with_options(Backend::Thread)
+            .spawn()
     }
 
-    fn spawn_with_backend(
-        context: P2PContext,
-        backend: Option<Backend>,
-    ) -> ActorRef<RLPxInitiator> {
-        debug!("Starting RLPx initiator");
-        let state = RLPxInitiator::new(context);
-        let actor_ref = match backend {
-            Some(b) => state.start_with_backend(b),
-            None => state.start(),
-        };
-        let _ = actor_ref.send(rlpx_initiator_protocol::LookForPeer);
-        actor_ref
+    #[started]
+    async fn started(&mut self, _ctx: &Context<Self>) -> Init<Self> {
+        // The first lookup runs before any other message.
+        Init::continue_with(rlpx_initiator_protocol::LookForPeer)
     }
 
     #[send_handler]

@@ -31,8 +31,8 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    system::{ExecutionGroup, SystemError},
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, PendingReply, ReplyTo, Response},
+    system::ExecutionGroup,
+    tasks::{ActorRef, ActorStart as _, Context, PendingReply, ReplyTo, Response, StartError},
 };
 use std::{
     collections::VecDeque,
@@ -613,7 +613,7 @@ impl PeerTableServer {
         target_peers: usize,
         filter: impl PeerFilter + 'static,
     ) -> PeerTable {
-        PeerTableServer::new(local_node_id, target_peers, Box::new(filter)).start()
+        PeerTableServer::new(local_node_id, target_peers, Box::new(filter)).spawn()
     }
 
     /// [`Self::spawn`], admitted to `group`: the group's actor system owns the
@@ -626,13 +626,14 @@ impl PeerTableServer {
         target_peers: usize,
         store: Store,
         group: &ExecutionGroup,
-    ) -> Result<PeerTable, SystemError> {
+    ) -> Result<PeerTable, StartError> {
         PeerTableServer::new(
             local_node_id,
             target_peers,
             Box::new(EthForkIdFilter::new(store)),
         )
-        .start_on(group)
+        .with_options(group)
+        .spawn()
     }
 
     pub(crate) fn new(
