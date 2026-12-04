@@ -118,8 +118,8 @@ impl Blockchain {
         txs: &[(Transaction, Address)],
     ) -> Result<CallBundleResult, CallBundleError> {
         let chain_id = self.storage.get_chain_config().chain_id;
-        let store_db =
-            StoreVmDatabase::new(self.storage.clone(), parent.clone()).map_err(internal)?;
+        let store_db = StoreVmDatabase::new_with_state_view(self.storage.clone(), parent.clone())
+            .map_err(internal)?;
         // The bundle block sits right after the state block whatever `number` says, so
         // BLOCKHASH resolves up to and including the state block and is zero past it,
         // as it is for `eth_call` and `eth_simulateV1`. A bare `StoreVmDatabase` would

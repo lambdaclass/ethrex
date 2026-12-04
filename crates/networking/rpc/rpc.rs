@@ -365,6 +365,8 @@ pub struct RpcApiContext {
     pub allowed_namespaces: Arc<HashSet<RpcNamespace>>,
     /// What `eth_getLogs` and log-filter polls may cost, and the work budget they share.
     pub log_query_limits: LogQueryLimits,
+    /// Block and receipt results kept serialized for the requests that ask for them again.
+    pub result_cache: Arc<crate::RpcResultCache>,
 }
 
 /// Configuration for the WebSocket RPC server.
@@ -585,6 +587,24 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
         record_rpc_call(req, async move {
             RpcOutput::serialize(&request.handle_typed(context).await?)
         })
+        .await
+    }
+}
+
+/// An [`RpcHandler`] that produces its result already serialized, for methods whose results
+/// are kept serialized in [`crate::RpcResultCache`]. Its [`RpcHandler::handle`] must answer
+/// with the same result.
+pub(crate) trait RawRpcHandler: RpcHandler {
+    /// Computes the method's result, serialized.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr>;
+
+    /// [`RpcHandler::call`] with the serialized result. Boxed like [`TypedRpcHandler::call_direct`].
+    async fn call_raw(req: &RpcRequest, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        record_rpc_call(
+            req,
+            Box::pin(async move { request.handle_raw(context).await }),
+        )
         .await
     }
 }
@@ -844,6 +864,7 @@ pub async fn bind_api(
         ws: subscriptions,
         allowed_namespaces: Arc::new(allowed_namespaces),
         log_query_limits,
+        result_cache: Default::default(),
     };
 
     // Periodically clean up the active filters for the filters endpoints.
@@ -2385,12 +2406,10 @@ pub(crate) async fn dispatch_public_request(
         "eth_call" => CallRequest::call_direct(req, context).await,
         "eth_callBundle" => CallBundleRequest::call_direct(req, context).await,
         "eth_simulateV1" => EthSimulateRequest::call_direct(req, context).await,
-        "eth_getBlockByNumber" => GetBlockByNumberRequest::call_direct(req, context).await,
-        "eth_getBlockByHash" => GetBlockByHashRequest::call_direct(req, context).await,
-        "eth_getBlockReceipts" => GetBlockReceiptsRequest::call_direct(req, context).await,
-        "eth_getTransactionReceipt" => {
-            GetTransactionReceiptRequest::call_direct(req, context).await
-        }
+        "eth_getBlockByNumber" => GetBlockByNumberRequest::call_raw(req, context).await,
+        "eth_getBlockByHash" => GetBlockByHashRequest::call_raw(req, context).await,
+        "eth_getBlockReceipts" => GetBlockReceiptsRequest::call_raw(req, context).await,
+        "eth_getTransactionReceipt" => GetTransactionReceiptRequest::call_raw(req, context).await,
         "debug_traceBlockByNumber" => TraceBlockByNumberRequest::call_direct(req, context).await,
         "debug_traceBlockByHash" => TraceBlockByHashRequest::call_direct(req, context).await,
         _ => map_public_namespace(namespace, req, context)

@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use crate::{
     eth::block,
-    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
+    response::RpcOutput,
+    rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
         receipt::RpcReceipt,
@@ -403,11 +404,35 @@ impl TypedRpcHandler for GetTransactionReceiptRequest {
             Some(location) => location,
             _ => return Ok(None),
         };
-        let block = match storage.get_block_by_hash(block_hash).await? {
-            Some(block) => block,
-            None => return Ok(None),
+        block::transaction_rpc_receipt(storage, block_hash, index, self.transaction_hash).await
+    }
+}
+
+impl RawRpcHandler for GetTransactionReceiptRequest {
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        let storage = &context.storage;
+        debug!(
+            "Requested receipt for transaction {:#x}",
+            self.transaction_hash,
+        );
+        let Some((_block_number, block_hash, index)) = storage
+            .get_transaction_location(self.transaction_hash)
+            .await?
+        else {
+            return RpcOutput::serialize(&None::<RpcReceipt>);
         };
-        block::get_block_rpc_receipt(block.header, block.body, storage, index).await
+        // A block whose receipts are kept serialized answers with its slice of them.
+        if let Some(receipts) = context.result_cache.cached_receipts(&block_hash)
+            && let Some(receipt) = usize::try_from(index)
+                .ok()
+                .and_then(|index| receipts.receipt(index))
+        {
+            return Ok(RpcOutput::Raw(receipt));
+        }
+        let receipt =
+            block::transaction_rpc_receipt(storage, block_hash, index, self.transaction_hash)
+                .await?;
+        RpcOutput::serialize(&receipt)
     }
 }
 
@@ -999,7 +1024,7 @@ pub(crate) fn simulate_tx_with_overrides(
     // Build the inner DB from the REAL header so state_root and block-hash
     // ancestor walks resolve against actual chain state. The EVM env is built
     // from the SYNTHETIC header so number/timestamp/etc. reflect the override.
-    let inner = StoreVmDatabase::new(storage, real_header.clone())?;
+    let inner = StoreVmDatabase::new_with_state_view(storage, real_header.clone())?;
     // The overlay is built for *either* override set, not just the state one. Its
     // `BLOCKHASH` clamp — zero from the base block's own number upwards — is a property of
     // running against a synthetic block, which a Block Override Set creates on its own;

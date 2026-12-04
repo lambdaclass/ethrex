@@ -29,7 +29,7 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use ethrex_common::{
     Address, H256, U256,
-    seeded_hash::{SeededHashSet, SeededState},
+    seeded_hash::{SeededHashMap, SeededHashSet, SeededState},
     types::{
         AccountInfo, AccountState, AccountUpdate, Block, BlockBody, BlockHash, BlockHeader,
         BlockNumber, ChainConfig, Code, CodeMetadata, ForkId, Genesis, GenesisAccount, Index,
@@ -59,7 +59,7 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, RwLock,
+        Arc, Condvar, Mutex, MutexGuard, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TryRecvError, sync_channel},
     },
@@ -431,6 +431,114 @@ impl CodeCache {
     }
 }
 
+/// Most shards a [`ShardedCodeCache`] or [`ShardedCodeMetadataCache`] is split into.
+const CODE_CACHE_MAX_SHARDS: usize = 64;
+
+/// Smallest budget a [`ShardedCodeCache`] shard gets. A shard holds whole contracts only, so
+/// splitting a small budget finely would leave shards too small for the largest contracts
+/// (~72 KiB accounted each); below twice this budget the cache stays a single shard.
+const CODE_CACHE_MIN_SHARD_SIZE: u64 = 8 * 1024 * 1024;
+
+/// [`CodeCache`] split into shards, each with its own lock and an equal part of the budget, so
+/// block execution, the warmers and RPC readers looking up different codes do not wait on one
+/// another.
+///
+/// A code's shard comes from a seeded hash of its code hash: with a fixed rule (such as the
+/// hash's first byte) a deployer could grind its code into one shard and crowd out every other
+/// contract cached there.
+struct ShardedCodeCache {
+    shards: Box<[Mutex<CodeCache>]>,
+    shard_hasher: SeededState,
+    /// The budget the shards share.
+    max_size: u64,
+}
+
+impl std::fmt::Debug for ShardedCodeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardedCodeCache")
+            .field("shards", &self.shards.len())
+            .field("max_size", &self.max_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShardedCodeCache {
+    fn new(max_size: u64) -> Self {
+        let wanted = usize::try_from(max_size / CODE_CACHE_MIN_SHARD_SIZE).unwrap_or(usize::MAX);
+        let shard_count = if wanted < 2 {
+            1
+        } else {
+            (1usize << wanted.ilog2()).min(CODE_CACHE_MAX_SHARDS)
+        };
+        let shard_size = max_size / shard_count as u64;
+        let shards = (0..shard_count)
+            .map(|_| {
+                Mutex::new(CodeCache {
+                    max_size: shard_size,
+                    ..CodeCache::default()
+                })
+            })
+            .collect();
+        Self {
+            shards,
+            shard_hasher: SeededState::default(),
+            max_size,
+        }
+    }
+
+    fn shard_index(&self, code_hash: &H256) -> usize {
+        shard_of(self.shard_hasher.hash_one(code_hash), self.shards.len())
+    }
+
+    fn shard(&self, code_hash: &H256) -> Result<MutexGuard<'_, CodeCache>, StoreError> {
+        self.shards[self.shard_index(code_hash)]
+            .lock()
+            .map_err(|_| StoreError::LockError)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.shards.iter().any(|shard| shard.is_poisoned())
+    }
+}
+
+/// The code-metadata LRU split into [`CODE_CACHE_MAX_SHARDS`] shards that share
+/// [`CODE_METADATA_CACHE_MAX_ENTRIES`] evenly, picked like [`ShardedCodeCache`]'s.
+struct ShardedCodeMetadataCache {
+    shards: Box<[Mutex<LruCache<H256, CodeMetadata, SeededState>>]>,
+    shard_hasher: SeededState,
+}
+
+impl std::fmt::Debug for ShardedCodeMetadataCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardedCodeMetadataCache")
+            .field("shards", &self.shards.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for ShardedCodeMetadataCache {
+    fn default() -> Self {
+        let per_shard = NonZeroUsize::new(CODE_METADATA_CACHE_MAX_ENTRIES / CODE_CACHE_MAX_SHARDS)
+            .unwrap_or(NonZeroUsize::MIN);
+        Self {
+            shards: (0..CODE_CACHE_MAX_SHARDS)
+                .map(|_| Mutex::new(LruCache::with_hasher(per_shard, SeededState::default())))
+                .collect(),
+            shard_hasher: SeededState::default(),
+        }
+    }
+}
+
+impl ShardedCodeMetadataCache {
+    fn shard(
+        &self,
+        code_hash: &H256,
+    ) -> Result<MutexGuard<'_, LruCache<H256, CodeMetadata, SeededState>>, StoreError> {
+        let index = shard_of(self.shard_hasher.hash_one(code_hash), self.shards.len());
+        self.shards[index].lock().map_err(|_| StoreError::LockError)
+    }
+}
+
 /// Main storage interface for the ethrex client.
 ///
 /// `Store` is `Clone` and thread-safe; all clones share the same backend and
@@ -480,7 +588,7 @@ pub struct Store {
     /// Note that we don't remove entries on account code changes, since
     /// those changes already affect the code hash stored in the account, and only
     /// may result in this cache having useless data.
-    account_code_cache: Arc<Mutex<CodeCache>>,
+    account_code_cache: Arc<ShardedCodeCache>,
 
     /// Cache for code metadata (code length), keyed by the bytecode hash.
     ///
@@ -488,7 +596,7 @@ pub struct Store {
     /// would grow by one entry per distinct contract ever asked for a length and never
     /// give the memory back. See [`CODE_METADATA_CACHE_MAX_ENTRIES`]. Seeded, like
     /// [`CodeCache`].
-    code_metadata_cache: Arc<Mutex<LruCache<H256, CodeMetadata, SeededState>>>,
+    code_metadata_cache: Arc<ShardedCodeMetadataCache>,
 
     /// Serializes concurrent `forkchoice_update` callers so that the cache
     /// update and the DB write transaction remain mutually ordered.
@@ -754,6 +862,8 @@ impl Store {
     /// used for further writes. Idempotent only in the sense that a second call
     /// errors on the closed channel — call it exactly once, on shutdown.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
+        // A pinned head state holds a database snapshot.
+        self.latest_block_header.release_head_state(|_| true);
         let persist_tx = self.persist_tx.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
@@ -1276,6 +1386,9 @@ impl Store {
         transaction_hash: H256,
     ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
         let buffered = self.buffer()?.get_tx_locations(&transaction_hash);
+        if let Some(location) = self.location_on_buffered_head_chain(&buffered)? {
+            return Ok(Some(location));
+        }
         let db = self.backend.clone();
         tokio::task::spawn_blocking(move || {
             let tx = db.begin_read()?;
@@ -1299,6 +1412,37 @@ impl Store {
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    /// The one of `locations` in the head block or in an ancestor of it still buffered,
+    /// found by following parent hashes from the head through the buffer. Such a block is
+    /// canonical, so its location needs no read of the canonical table. A buffered sibling
+    /// of a canonical block is not on that chain and is left to the table.
+    fn location_on_buffered_head_chain(
+        &self,
+        locations: &[(BlockNumber, BlockHash, Index)],
+    ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
+        let Some(lowest) = locations.iter().map(|(number, _, _)| *number).min() else {
+            return Ok(None);
+        };
+        let head = self.latest_block_header.get();
+        let (mut number, mut hash, mut parent) = (head.number, head.hash(), head.parent_hash);
+        let buffer = self.buffer()?;
+        loop {
+            if let Some(location) = locations
+                .iter()
+                .find(|(at, block, _)| *at == number && *block == hash)
+            {
+                return Ok(Some(*location));
+            }
+            if number <= lowest {
+                return Ok(None);
+            }
+            let Some(block) = buffer.get_buffered_block(&parent) else {
+                return Ok(None);
+            };
+            (number, hash, parent) = (number - 1, parent, block.header.parent_hash);
+        }
     }
 
     /// Add receipt
@@ -1371,10 +1515,10 @@ impl Store {
     /// A poisoned cache reports zero, which stops warming rather than warming into a
     /// cache no reader can reach.
     pub fn code_cache_budget_bytes(&self) -> u64 {
-        self.account_code_cache
-            .lock()
-            .map(|cache| cache.max_size)
-            .unwrap_or(0)
+        if self.account_code_cache.is_poisoned() {
+            return 0;
+        }
+        self.account_code_cache.max_size
     }
 
     /// Get account code by its hash.
@@ -1388,12 +1532,7 @@ impl Store {
             return Ok(Some(code));
         }
         // check cache first
-        if let Some(code) = self
-            .account_code_cache
-            .lock()
-            .map_err(|_| StoreError::LockError)?
-            .get(&code_hash)?
-        {
+        if let Some(code) = self.account_code_cache.shard(&code_hash)?.get(&code_hash)? {
             return Ok(Some(code));
         }
 
@@ -1438,10 +1577,7 @@ impl Store {
         }
 
         // insert into cache and evict if needed
-        self.account_code_cache
-            .lock()
-            .map_err(|_| StoreError::LockError)?
-            .insert(&code)?;
+        self.account_code_cache.shard(&code_hash)?.insert(&code)?;
 
         Ok(Some(code))
     }
@@ -1468,16 +1604,30 @@ impl Store {
         // Positions to fill per distinct hash, so a repeated hash costs one read.
         let mut pending: HashMap<H256, Vec<usize>> = HashMap::new();
 
+        // Positions the buffer does not hold, by cache shard, so each shard is locked once
+        // for the whole batch.
+        let cache = &self.account_code_cache;
+        let mut by_shard: Vec<Vec<usize>> = vec![Vec::new(); cache.shards.len()];
         {
             let buffer = self.buffer()?;
-            let cache = self
-                .account_code_cache
-                .lock()
-                .map_err(|_| StoreError::LockError)?;
             for (i, hash) in code_hashes.iter().enumerate() {
                 if let Some(code) = buffer.get_code(hash) {
                     out[i] = Some(code);
-                } else if let Some(code) = cache.get(hash)? {
+                } else {
+                    by_shard[cache.shard_index(hash)].push(i);
+                }
+            }
+        }
+        for (shard, positions) in by_shard.iter().enumerate() {
+            if positions.is_empty() {
+                continue;
+            }
+            let shard = cache.shards[shard]
+                .lock()
+                .map_err(|_| StoreError::LockError)?;
+            for &i in positions {
+                let hash = &code_hashes[i];
+                if let Some(code) = shard.get(hash)? {
                     out[i] = Some(code);
                 } else {
                     pending.entry(*hash).or_default().push(i);
@@ -1607,14 +1757,8 @@ impl Store {
             fetched.push(code);
         }
 
-        if !fetched.is_empty() {
-            let mut cache = self
-                .account_code_cache
-                .lock()
-                .map_err(|_| StoreError::LockError)?;
-            for code in &fetched {
-                cache.insert(code)?;
-            }
+        for code in &fetched {
+            self.account_code_cache.shard(&code.hash)?.insert(code)?;
         }
 
         Ok(out)
@@ -1634,8 +1778,7 @@ impl Store {
         // Check cache first
         if self
             .account_code_cache
-            .lock()
-            .map_err(|_| StoreError::LockError)?
+            .shard(&code_hash)?
             .contains(&code_hash)
         {
             return Ok(true);
@@ -1663,8 +1806,7 @@ impl Store {
         // Check cache first
         if let Some(metadata) = self
             .code_metadata_cache
-            .lock()
-            .map_err(|_| StoreError::LockError)?
+            .shard(&code_hash)?
             .get(&code_hash)
             .copied()
         {
@@ -1720,8 +1862,7 @@ impl Store {
 
         // Update cache
         self.code_metadata_cache
-            .lock()
-            .map_err(|_| StoreError::LockError)?
+            .shard(&code_hash)?
             .put(code_hash, metadata);
 
         Ok(Some(metadata))
@@ -2743,10 +2884,9 @@ impl Store {
         config: StoreConfig,
     ) -> Result<Self, StoreError> {
         let code_cache_size = config.code_cache_size.unwrap_or(CODE_CACHE_MAX_SIZE);
-        let store = Self::open_with_config(path, engine_type, config)?;
-        if let Ok(mut cache) = store.account_code_cache.lock() {
-            cache.max_size = code_cache_size;
-        }
+        let mut store = Self::open_with_config(path, engine_type, config)?;
+        // Nothing has read through the store yet, so the cache is still empty.
+        store.account_code_cache = Arc::new(ShardedCodeCache::new(code_cache_size));
         info!(cache_bytes = code_cache_size, "sized bytecode cache");
         Ok(store)
     }
@@ -2904,11 +3044,8 @@ impl Store {
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
                 initial_has_invalid_chains,
             )),
-            account_code_cache: Arc::new(Mutex::new(CodeCache::default())),
-            code_metadata_cache: Arc::new(Mutex::new(LruCache::with_hasher(
-                NonZeroUsize::new(CODE_METADATA_CACHE_MAX_ENTRIES).unwrap_or(NonZeroUsize::MIN),
-                SeededState::default(),
-            ))),
+            account_code_cache: Arc::new(ShardedCodeCache::new(CODE_CACHE_MAX_SIZE)),
+            code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
             fcu_lock: Arc::new(tokio::sync::Mutex::new(())),
             safe_commit_root,
             journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -5216,7 +5353,56 @@ impl Store {
 
     /// Opens a [`StateView`] of `state_root`, or `None` when the node does not
     /// hold that state.
+    ///
+    /// The head's state is pinned once and shared: a view of the canonical head's state
+    /// root reuses the database snapshot taken for it, and the accounts and slots read
+    /// through it, until the head changes or [`HEAD_STATE_MAX_AGE`] passes. A view of any
+    /// other root is opened for the caller alone.
     pub fn state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
+        let head = &self.latest_block_header;
+        if let Some(pinned) = head.pinned_state(state_root) {
+            return Ok(Some(StateView {
+                store: self.clone(),
+                pinned,
+            }));
+        }
+        // One caller at a time pins the head's state, and only where a runtime can expire
+        // the pin; the others meanwhile read through a view of their own, as every caller
+        // did before.
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let refresh = match &runtime {
+            Some(_) if head.state_root() == state_root => head.try_begin_refresh(),
+            _ => None,
+        };
+        if refresh.is_some()
+            && let Some(pinned) = head.pinned_state(state_root)
+        {
+            return Ok(Some(StateView {
+                store: self.clone(),
+                pinned,
+            }));
+        }
+        let Some(mut pinned) = self.pin_state(state_root)? else {
+            return Ok(None);
+        };
+        let pinned = match (refresh, runtime) {
+            (Some(_refresh), Some(runtime)) => {
+                pinned.reads = Some(HeadStateReads::default());
+                let pinned = Arc::new(pinned);
+                head.install_pinned_state(&pinned, &runtime);
+                pinned
+            }
+            _ => Arc::new(pinned),
+        };
+        Ok(Some(StateView {
+            store: self.clone(),
+            pinned,
+        }))
+    }
+
+    /// The database snapshot and trie layers that read `state_root`, or `None` when the
+    /// node does not hold that state.
+    fn pin_state(&self, state_root: H256) -> Result<Option<PinnedState>, StoreError> {
         // The order matters. The flat-key-value frontier only moves forward while
         // it is generated, so reading it before the snapshot never has reads skip
         // the trie for keys the snapshot has no flat value for yet. A commit
@@ -5236,13 +5422,14 @@ impl Store {
         if state_root != EMPTY_TRIE_HASH && !trie_holds_root(&state_trie, state_root)? {
             return Ok(None);
         }
-        Ok(Some(StateView {
-            store: self.clone(),
+        Ok(Some(PinnedState {
+            id: NEXT_PINNED_STATE_ID.fetch_add(1, Ordering::Relaxed),
             state_root,
             read_view,
             cache,
             last_written,
             state_trie,
+            reads: None,
         }))
     }
 
@@ -6047,23 +6234,51 @@ fn trie_holds_root(trie: &Trie, state_root: H256) -> Result<bool, StoreError> {
 /// read can neither prune it nor show newer state through it.
 pub struct StateView {
     store: Store,
+    pinned: Arc<PinnedState>,
+}
+
+/// What a [`StateView`] reads through. Holds no [`Store`], so the store can keep the
+/// head's own (see [`LatestBlockHeader::head_state`]) without holding itself.
+struct PinnedState {
+    /// Unique to this pin for the life of the process, unlike its address, which a later
+    /// pin may reuse once this one is freed.
+    id: u64,
     state_root: H256,
     read_view: Arc<dyn StorageReadView>,
     cache: Arc<TrieLayerCache>,
     last_written: Vec<u8>,
     state_trie: Trie,
+    /// The reads made through the head's pinned state, kept for the views that share it.
+    /// `None` on a view opened for one caller.
+    reads: Option<HeadStateReads>,
 }
 
 impl StateView {
     /// The state root this view reads.
     pub fn state_root(&self) -> H256 {
-        self.state_root
+        self.pinned.state_root
+    }
+
+    /// Identifies the head state this view shares: views with the same id read through one
+    /// database snapshot and one set of cached reads. `None` for a view opened for its
+    /// caller alone.
+    pub fn shared_state_id(&self) -> Option<u64> {
+        self.pinned.reads.as_ref().map(|_| self.pinned.id)
     }
 
     /// The account at `address`, or `None` if it does not exist in this state.
     pub fn account_state(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
-        self.store
-            .get_account_state_from_trie(&self.state_trie, address)
+        let reads = self.pinned.reads.as_ref();
+        if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
+            return Ok(account);
+        }
+        let account = self
+            .store
+            .get_account_state_from_trie(&self.pinned.state_trie, address)?;
+        if let Some(reads) = reads {
+            reads.remember_account(address, account);
+        }
+        Ok(account)
     }
 
     /// The value of `address`'s storage slot `storage_key`, or `None` if unset.
@@ -6072,14 +6287,135 @@ impl StateView {
         address: Address,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
-        self.store.storage_at_with(
-            self.state_root,
+        let reads = self.pinned.reads.as_ref();
+        if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
+            return Ok(value);
+        }
+        let pinned = &self.pinned;
+        let value = self.store.storage_at_with(
+            pinned.state_root,
             address,
             storage_key,
-            self.read_view.clone(),
-            self.cache.clone(),
-            self.last_written.clone(),
-        )
+            pinned.read_view.clone(),
+            pinned.cache.clone(),
+            pinned.last_written.clone(),
+        )?;
+        if let Some(reads) = reads {
+            reads.remember_slot((address, storage_key), value);
+        }
+        Ok(value)
+    }
+}
+
+/// How many shards [`HeadStateReads`] splits each of its maps into.
+const HEAD_STATE_SHARDS: usize = 64;
+/// Most accounts [`HeadStateReads`] keeps, absent ones included.
+const HEAD_STATE_MAX_ACCOUNTS: usize = 65_536;
+/// Most storage slots [`HeadStateReads`] keeps, unset ones included.
+const HEAD_STATE_MAX_SLOTS: usize = 131_072;
+
+/// Longest a pinned head state is kept: a head that stops changing must not hold its
+/// database snapshot, and with it every value written over since, for longer than this.
+const HEAD_STATE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The id the next [`PinnedState`] gets.
+static NEXT_PINNED_STATE_ID: AtomicU64 = AtomicU64::new(0);
+
+type HeadStateShard<K, V> = RwLock<SeededHashMap<K, V>>;
+type HeadStateShards<K, V> = Box<[HeadStateShard<K, V>]>;
+
+/// Accounts and storage slots read through the head's pinned state, absent ones included.
+///
+/// The state they come from never changes, so an entry is never stale and nothing is
+/// evicted: each shard takes entries until it is full and the whole cache goes when the
+/// head changes. Shards and maps are seeded, since requests choose the keys.
+struct HeadStateReads {
+    accounts: HeadStateShards<Address, Option<AccountState>>,
+    slots: HeadStateShards<(Address, H256), Option<U256>>,
+    shard_hasher: SeededState,
+}
+
+impl Default for HeadStateReads {
+    fn default() -> Self {
+        fn shards<K, V>() -> HeadStateShards<K, V> {
+            (0..HEAD_STATE_SHARDS)
+                .map(|_| RwLock::new(SeededHashMap::default()))
+                .collect()
+        }
+        Self {
+            accounts: shards(),
+            slots: shards(),
+            shard_hasher: SeededState::default(),
+        }
+    }
+}
+
+impl HeadStateReads {
+    fn shard<'a, K: std::hash::Hash, V>(
+        &self,
+        shards: &'a [HeadStateShard<K, V>],
+        key: &K,
+    ) -> &'a HeadStateShard<K, V> {
+        &shards[shard_of(self.shard_hasher.hash_one(key), shards.len())]
+    }
+
+    fn account(&self, address: &Address) -> Option<Option<AccountState>> {
+        read_shard(self.shard(&self.accounts, address), address)
+    }
+
+    fn remember_account(&self, address: Address, account: Option<AccountState>) {
+        let cap = HEAD_STATE_MAX_ACCOUNTS / HEAD_STATE_SHARDS;
+        fill_shard(self.shard(&self.accounts, &address), address, account, cap);
+    }
+
+    fn slot(&self, key: &(Address, H256)) -> Option<Option<U256>> {
+        read_shard(self.shard(&self.slots, key), key)
+    }
+
+    fn remember_slot(&self, key: (Address, H256), value: Option<U256>) {
+        let cap = HEAD_STATE_MAX_SLOTS / HEAD_STATE_SHARDS;
+        fill_shard(self.shard(&self.slots, &key), key, value, cap);
+    }
+}
+
+/// A poisoned shard is skipped rather than failing the read: it only caches.
+fn read_shard<K: std::hash::Hash + Eq, V: Copy>(
+    shard: &HeadStateShard<K, V>,
+    key: &K,
+) -> Option<V> {
+    shard.read().ok()?.get(key).copied()
+}
+
+fn fill_shard<K: std::hash::Hash + Eq, V>(
+    shard: &HeadStateShard<K, V>,
+    key: K,
+    value: V,
+    cap: usize,
+) {
+    if let Ok(mut shard) = shard.write()
+        && shard.len() < cap
+    {
+        shard.insert(key, value);
+    }
+}
+
+/// Picks one of `shards` from the high bits of `hash`, which a map in the shard does not
+/// index its buckets by.
+fn shard_of(hash: u64, shards: usize) -> usize {
+    ((u128::from(hash) * shards as u128) >> 64) as usize
+}
+
+/// Drops a pinned state off the calling thread when it was the last holder. Its trie
+/// layers may be all that keeps layers committed since alive, and freeing those can take
+/// milliseconds, which a forkchoice update must not wait on.
+fn release_off_thread(pinned: Option<Arc<PinnedState>>) {
+    let Some(pinned) = pinned else {
+        return;
+    };
+    if Arc::strong_count(&pinned) == 1
+        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+        runtime.spawn_blocking(move || drop(pinned));
     }
 }
 
@@ -6927,7 +7263,7 @@ struct LatestBlockHeaderCache {
     current: Arc<LatestBlockHeader>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct LatestBlockHeader {
     header: ArcSwap<BlockHeader>,
     number: AtomicU64,
@@ -6935,6 +7271,25 @@ struct LatestBlockHeader {
     /// it never outlives the head it was checked for: a head's state is not pruned while
     /// it is the head.
     state_root_on_disk: ArcSwapOption<H256>,
+    /// The head's state, pinned for the views that read it (see [`Store::state_view`]).
+    /// Taken out on every update, and set only under `head_state_lock` while it is still
+    /// the head's, so it never outlives the head it was pinned for.
+    head_state: ArcSwapOption<PinnedState>,
+    /// Held to set or take out `head_state`, never while pinning a state.
+    head_state_lock: Mutex<()>,
+    /// Held by the one caller pinning the head's state.
+    head_state_refresh: Mutex<()>,
+}
+
+impl std::fmt::Debug for LatestBlockHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LatestBlockHeader")
+            .field("header", &self.header)
+            .field("number", &self.number)
+            .field("state_root_on_disk", &self.state_root_on_disk)
+            .field("head_state_pinned", &self.head_state.load().is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl LatestBlockHeaderCache {
@@ -6951,6 +7306,74 @@ impl LatestBlockHeaderCache {
         self.current.header.store(Arc::new(header));
         self.current.number.store(number, Ordering::Release);
         self.current.state_root_on_disk.store(None);
+        self.release_head_state(|_| true);
+    }
+
+    /// The head's state root.
+    fn state_root(&self) -> H256 {
+        self.current.header.load().state_root
+    }
+
+    /// The pinned head state, if it reads `state_root`.
+    fn pinned_state(&self, state_root: H256) -> Option<Arc<PinnedState>> {
+        self.current
+            .head_state
+            .load()
+            .as_ref()
+            .filter(|pinned| pinned.state_root == state_root)
+            .cloned()
+    }
+
+    /// The right to pin the head's state, unless another caller is pinning it.
+    fn try_begin_refresh(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.current.head_state_refresh.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Keeps `pinned` for the views that follow while it reads the head's state, and
+    /// lets it go after [`HEAD_STATE_MAX_AGE`] at the latest.
+    fn install_pinned_state(&self, pinned: &Arc<PinnedState>, runtime: &tokio::runtime::Handle) {
+        let replaced = {
+            let _guard = self
+                .current
+                .head_state_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A head that changed since the caller looked must not get the old one's state.
+            if self.state_root() != pinned.state_root {
+                return;
+            }
+            self.current.head_state.swap(Some(pinned.clone()))
+        };
+        release_off_thread(replaced);
+        let current = Arc::downgrade(&self.current);
+        let expiring = pinned.id;
+        runtime.spawn(async move {
+            tokio::time::sleep(HEAD_STATE_MAX_AGE).await;
+            if let Some(current) = current.upgrade() {
+                LatestBlockHeaderCache { current }
+                    .release_head_state(|pinned| pinned.id == expiring);
+            }
+        });
+    }
+
+    /// Takes out the pinned head state if `release` picks it.
+    fn release_head_state(&self, release: impl FnOnce(&Arc<PinnedState>) -> bool) {
+        let released = {
+            let _guard = self
+                .current
+                .head_state_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*self.current.head_state.load() {
+                Some(pinned) if release(pinned) => self.current.head_state.swap(None),
+                _ => None,
+            }
+        };
+        release_off_thread(released);
     }
 
     fn state_root_known_on_disk(&self, state_root: H256) -> bool {
@@ -7587,6 +8010,110 @@ mod account_code_tests {
         let config = StoreConfig::with_rocksdb_block_cache_size(MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES);
         let store = Store::new_with_config("", EngineType::InMemory, config).unwrap();
         assert_eq!(store.code_cache_budget_bytes(), CODE_CACHE_MAX_SIZE);
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// The default budget SHALL be split into the most shards, a budget too small to give
+    /// each shard room for the largest contracts SHALL stay one shard, and the shards SHALL
+    /// share the whole budget, which the cache still reports.
+    #[test]
+    fn sharded_code_cache_splits_its_budget_by_size() {
+        for (budget, shards) in [
+            (CODE_CACHE_MAX_SIZE, CODE_CACHE_MAX_SHARDS),
+            (300 * MIB, 32),
+            (16 * MIB, 2),
+            (16 * MIB - 1, 1),
+            (MIB, 1),
+            (0, 1),
+        ] {
+            let cache = ShardedCodeCache::new(budget);
+            assert_eq!(cache.shards.len(), shards, "budget {budget}");
+            let shared: u64 = cache
+                .shards
+                .iter()
+                .map(|shard| shard.lock().unwrap().max_size)
+                .sum();
+            assert!(shared <= budget, "budget {budget}");
+            assert!(budget - shared < shards as u64, "budget {budget}");
+            assert_eq!(cache.max_size, budget);
+        }
+    }
+
+    /// Codes inserted from many threads at once SHALL all be found until evicted, and the
+    /// shards SHALL never hold more than the budget between them.
+    #[test]
+    fn sharded_code_cache_holds_its_budget_under_concurrent_use() {
+        let cache = Arc::new(ShardedCodeCache::new(16 * MIB));
+        let threads: Vec<_> = (0..8u64)
+            .map(|thread| {
+                let cache = cache.clone();
+                std::thread::spawn(move || {
+                    for i in 0..64 {
+                        let code = numbered_code(thread * 1000 + i, 32 * 1024);
+                        cache.shard(&code.hash).unwrap().insert(&code).unwrap();
+                        let cached = cache.shard(&code.hash).unwrap().get(&code.hash).unwrap();
+                        assert_eq!(cached.map(|cached| cached.hash), Some(code.hash));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let held: u64 = cache
+            .shards
+            .iter()
+            .map(|shard| shard.lock().unwrap().cache_size)
+            .sum();
+        // 512 codes of 32 KiB do not fit in 16 MiB, so eviction ran.
+        assert!(held <= 16 * MIB, "{held}");
+        assert!(held > 8 * MIB, "{held}");
+    }
+
+    /// The store SHALL find a code through its shard after reading it once, and its
+    /// metadata likewise.
+    #[test]
+    fn store_reads_codes_and_lengths_through_the_shards() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let code = numbered_code(7, 100);
+        store
+            .account_code_cache
+            .shard(&code.hash)
+            .unwrap()
+            .insert(&code)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_account_code(code.hash)
+                .unwrap()
+                .map(|code| code.hash),
+            Some(code.hash)
+        );
+        assert!(store.code_exists(code.hash).unwrap());
+        assert_eq!(
+            store
+                .get_account_codes_batch(&[code.hash, H256::repeat_byte(9), code.hash])
+                .unwrap()
+                .iter()
+                .map(|code| code.as_ref().map(|code| code.hash))
+                .collect::<Vec<_>>(),
+            vec![Some(code.hash), None, Some(code.hash)]
+        );
+        assert_eq!(
+            store
+                .get_code_metadata(code.hash)
+                .unwrap()
+                .map(|meta| meta.length),
+            Some(100)
+        );
+        assert!(
+            store
+                .code_metadata_cache
+                .shard(&code.hash)
+                .unwrap()
+                .contains(&code.hash)
+        );
     }
 }
 
@@ -10107,5 +10634,313 @@ mod latest_block_header_cache_tests {
 
         cache.remember_state_root_on_disk(new_root);
         assert!(cache.state_root_known_on_disk(new_root));
+    }
+}
+
+#[cfg(test)]
+mod head_state_tests {
+    use super::*;
+
+    /// Writes `address` with `nonce` into the on-disk state trie at `root` and returns the
+    /// new root, rewriting the path-keyed disk in place as a commit does.
+    fn write_account_nonce(store: &Store, root: H256, address: Address, nonce: u64) -> H256 {
+        let mut trie = store.open_direct_state_trie(root).unwrap();
+        let account = AccountState {
+            nonce,
+            ..Default::default()
+        };
+        trie.insert(
+            hash_address_fixed(&address).as_bytes().to_vec(),
+            account.encode_to_vec(),
+        )
+        .unwrap();
+        trie.commit(&NativeCrypto).unwrap();
+        trie.hash_no_commit(&NativeCrypto)
+    }
+
+    fn set_head(store: &Store, number: BlockNumber, state_root: H256) {
+        store.latest_block_header.update(BlockHeader {
+            number,
+            state_root,
+            ..Default::default()
+        });
+    }
+
+    fn pinned(store: &Store) -> Option<Arc<PinnedState>> {
+        store.latest_block_header.current.head_state.load_full()
+    }
+
+    /// Waits for a state let go off the calling thread to be freed.
+    async fn assert_freed(state: std::sync::Weak<PinnedState>) {
+        for _ in 0..1000 {
+            if state.upgrade().is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!("the head state was not freed");
+    }
+
+    /// Views of the head's state SHALL share one pinned state, with the accounts and
+    /// slots read through it, absent ones included. A new head SHALL take it out at once
+    /// and free it once no view holds it, and its own state SHALL be pinned afresh.
+    #[tokio::test]
+    async fn head_state_is_shared_until_the_head_changes() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let absent = Address::from_low_u64_be(0xdead);
+        let slot = H256::from_low_u64_be(3);
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
+        set_head(&store, 1, root);
+
+        let first = store.state_view(root).unwrap().unwrap();
+        let second = store.state_view(root).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first.pinned, &second.pinned));
+        assert_eq!(first.account_state(address).unwrap().unwrap().nonce, 1);
+        assert_eq!(first.account_state(absent).unwrap(), None);
+        assert_eq!(first.storage_at(address, slot).unwrap(), None);
+        let reads = second.pinned.reads.as_ref().unwrap();
+        assert_eq!(reads.account(&address).unwrap().unwrap().nonce, 1);
+        assert_eq!(reads.account(&absent), Some(None));
+        assert_eq!(reads.slot(&(address, slot)), Some(None));
+        assert_eq!(second.account_state(absent).unwrap(), None);
+
+        // A request still reading the old head keeps its state while it runs.
+        let old = Arc::downgrade(&first.pinned);
+        drop(second);
+        let newer_root = write_account_nonce(&store, root, address, 2);
+        set_head(&store, 2, newer_root);
+        assert!(pinned(&store).is_none());
+        assert_eq!(first.account_state(address).unwrap().unwrap().nonce, 1);
+        drop(first);
+        assert_freed(old).await;
+
+        let newer = store.state_view(newer_root).unwrap().unwrap();
+        assert_eq!(newer.account_state(address).unwrap().unwrap().nonce, 2);
+        assert!(Arc::ptr_eq(&newer.pinned, &pinned(&store).unwrap()));
+    }
+
+    /// A reorg to a sibling head SHALL replace the pinned state with the sibling's, and the
+    /// replaced head's state SHALL then be read through a view of its own, unshared.
+    #[tokio::test]
+    async fn reorg_replaces_the_pinned_state() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let parent = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
+        let fork_a = write_account_nonce(&store, parent, address, 2);
+        set_head(&store, 2, fork_a);
+        let a = store.state_view(fork_a).unwrap().unwrap();
+        assert!(a.pinned.reads.is_some());
+        let a_state = Arc::downgrade(&a.pinned);
+        drop(a);
+
+        // The sibling's state is also held, so both can be opened.
+        let fork_b = write_account_nonce(&store, parent, Address::from_low_u64_be(7), 1);
+        set_head(&store, 2, fork_b);
+        assert!(pinned(&store).is_none());
+        assert_freed(a_state).await;
+        let b = store.state_view(fork_b).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&b.pinned, &pinned(&store).unwrap()));
+        assert_eq!(
+            b.account_state(Address::from_low_u64_be(7))
+                .unwrap()
+                .unwrap()
+                .nonce,
+            1
+        );
+        // A root that is not the head's is never pinned.
+        if let Some(other) = store.state_view(parent).unwrap() {
+            assert!(other.pinned.reads.is_none());
+            assert!(Arc::ptr_eq(&b.pinned, &pinned(&store).unwrap()));
+        }
+    }
+
+    /// A state pinned for a head that changed before it could be installed SHALL be
+    /// dropped, not installed; and the expiry SHALL take out only the state it was set for,
+    /// told apart by id, never by address.
+    #[tokio::test]
+    async fn only_the_current_heads_state_is_installed_or_expired() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
+        set_head(&store, 1, root);
+        let late = Arc::new(store.pin_state(root).unwrap().unwrap());
+        let late_id = late.id;
+        set_head(&store, 2, H256::repeat_byte(2));
+        let runtime = tokio::runtime::Handle::current();
+        store
+            .latest_block_header
+            .install_pinned_state(&late, &runtime);
+        assert!(pinned(&store).is_none());
+        // Freed before the next pin, whose allocation may then take its address.
+        drop(late);
+
+        set_head(&store, 1, root);
+        let view = store.state_view(root).unwrap().unwrap();
+        let current = pinned(&store).unwrap();
+        assert!(Arc::ptr_eq(&view.pinned, &current));
+        assert_ne!(current.id, late_id);
+        assert_eq!(view.shared_state_id(), Some(current.id));
+        store
+            .latest_block_header
+            .release_head_state(|pinned| pinned.id == late_id);
+        assert!(Arc::ptr_eq(&pinned(&store).unwrap(), &current));
+        let current_id = current.id;
+        drop(current);
+        store
+            .latest_block_header
+            .release_head_state(|pinned| pinned.id == current_id);
+        assert!(pinned(&store).is_none());
+    }
+
+    /// Every pin SHALL get an id of its own, even of the same root, and only views of the
+    /// head's shared state SHALL report one.
+    #[tokio::test]
+    async fn pins_are_told_apart_by_id() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, Address::from_low_u64_be(1), 1);
+        set_head(&store, 1, root);
+        let ids: Vec<u64> = (0..4)
+            .map(|_| store.pin_state(root).unwrap().unwrap().id)
+            .collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+        let shared = store.state_view(root).unwrap().unwrap();
+        assert!(shared.shared_state_id().is_some_and(|id| id > ids[3]));
+        let other = write_account_nonce(&store, root, Address::from_low_u64_be(2), 1);
+        assert_eq!(
+            store.state_view(other).unwrap().unwrap().shared_state_id(),
+            None
+        );
+    }
+
+    /// Without a runtime to expire it, nothing SHALL be pinned.
+    #[test]
+    fn nothing_is_pinned_without_a_runtime() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, Address::from_low_u64_be(1), 1);
+        set_head(&store, 1, root);
+        let view = store.state_view(root).unwrap().unwrap();
+        assert!(view.pinned.reads.is_none());
+        assert!(pinned(&store).is_none());
+    }
+
+    /// Shutting the store down SHALL let the pinned state, and its snapshot, go.
+    #[tokio::test]
+    async fn shutdown_releases_the_pinned_state() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, Address::from_low_u64_be(1), 1);
+        set_head(&store, 1, root);
+        let state = Arc::downgrade(&store.state_view(root).unwrap().unwrap().pinned);
+        assert!(pinned(&store).is_some());
+        store.shutdown().await.unwrap();
+        assert!(pinned(&store).is_none());
+        assert_freed(state).await;
+    }
+
+    /// Each shard SHALL stop taking entries once full, and keep answering for those it has.
+    #[test]
+    fn head_state_reads_stop_at_their_cap() {
+        let reads = HeadStateReads::default();
+        let per_shard = HEAD_STATE_MAX_ACCOUNTS / HEAD_STATE_SHARDS;
+        let total = HEAD_STATE_MAX_ACCOUNTS + HEAD_STATE_MAX_ACCOUNTS / 2;
+        for i in 0..total as u64 {
+            reads.remember_account(Address::from_low_u64_be(i), None);
+        }
+        let mut held = 0;
+        for shard in reads.accounts.iter() {
+            let len = shard.read().unwrap().len();
+            assert!(len <= per_shard);
+            held += len;
+        }
+        assert!(held <= HEAD_STATE_MAX_ACCOUNTS);
+        assert!(held > HEAD_STATE_MAX_ACCOUNTS / 2);
+        let slots_per_shard = HEAD_STATE_MAX_SLOTS / HEAD_STATE_SHARDS;
+        for i in 0..(HEAD_STATE_MAX_SLOTS + 1000) as u64 {
+            reads.remember_slot(
+                (Address::zero(), H256::from_low_u64_be(i)),
+                Some(U256::one()),
+            );
+        }
+        assert!(
+            reads
+                .slots
+                .iter()
+                .all(|shard| shard.read().unwrap().len() <= slots_per_shard)
+        );
+    }
+}
+
+#[cfg(test)]
+mod buffered_location_tests {
+    use super::*;
+    use ethrex_common::types::{BlockBody, LegacyTransaction, Transaction};
+
+    fn block(
+        number: BlockNumber,
+        parent_hash: H256,
+        timestamp: u64,
+        txs: Vec<Transaction>,
+    ) -> Block {
+        let header = BlockHeader {
+            number,
+            parent_hash,
+            timestamp,
+            ..Default::default()
+        };
+        Block::new(
+            header,
+            BlockBody {
+                transactions: txs,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn buffer(store: &Store, block: &Block) {
+        store
+            .block_data_buffer
+            .write()
+            .unwrap()
+            .insert(block.clone(), vec![], vec![]);
+    }
+
+    /// A transaction in a buffered block on the head's chain SHALL be found there without the
+    /// canonical table, and one in a buffered sibling SHALL NOT: the table, empty here,
+    /// decides it.
+    #[tokio::test]
+    async fn buffered_locations_on_the_head_chain_are_canonical() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let tx = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 7,
+            ..Default::default()
+        });
+        let other = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 8,
+            ..Default::default()
+        });
+        let tx_hash = tx.hash(&NativeCrypto);
+        let parent = H256::repeat_byte(1);
+        let a = block(2, parent, 10, vec![tx.clone()]);
+        let sibling = block(2, parent, 11, vec![other, tx]);
+        let b = block(3, a.hash(), 12, vec![]);
+        for block in [&a, &sibling, &b] {
+            buffer(&store, block);
+        }
+
+        store.latest_block_header.update(b.header.clone());
+        assert_eq!(
+            store.get_transaction_location(tx_hash).await.unwrap(),
+            Some((2, a.hash(), 0))
+        );
+        store.latest_block_header.update(sibling.header.clone());
+        assert_eq!(
+            store.get_transaction_location(tx_hash).await.unwrap(),
+            Some((2, sibling.hash(), 1))
+        );
+        // A head off both chains finds neither.
+        store
+            .latest_block_header
+            .update(block(3, H256::repeat_byte(9), 13, vec![]).header);
+        assert_eq!(store.get_transaction_location(tx_hash).await.unwrap(), None);
     }
 }

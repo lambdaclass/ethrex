@@ -60,25 +60,34 @@ impl RpcReceipt {
         init_log_index: u64,
         block_timestamp: u64,
     ) -> Self {
-        let mut logs = vec![];
+        let Receipt {
+            tx_type,
+            succeeded,
+            cumulative_gas_used,
+            logs,
+            payer,
+            frame_receipts,
+        } = receipt;
+        // As `RpcReceiptInfo::from`, which would need the logs the receipt hands over below.
+        let receipt = RpcReceiptInfo {
+            tx_type,
+            status: succeeded,
+            cumulative_gas_used,
+            logs_bloom: bloom_from_logs(&logs, &ethrex_crypto::NativeCrypto),
+        };
         let mut log_index = init_log_index;
-        for log in receipt.logs.clone() {
-            logs.push(RpcLog::new(
-                log,
-                log_index,
-                &tx_info,
-                &block_info,
-                block_timestamp,
-            ));
-            log_index += 1;
-        }
-        let payer = receipt.payer;
-        let frame_receipts = receipt
-            .frame_receipts
-            .clone()
-            .map(|frs| frs.into_iter().map(RpcFrameReceipt::from).collect());
+        let logs = logs
+            .into_iter()
+            .map(|log| {
+                let log = RpcLog::new(log, log_index, &tx_info, &block_info, block_timestamp);
+                log_index += 1;
+                log
+            })
+            .collect();
+        let frame_receipts =
+            frame_receipts.map(|frs| frs.into_iter().map(RpcFrameReceipt::from).collect());
         Self {
-            receipt: receipt.into(),
+            receipt,
             logs,
             tx_info,
             block_info,
@@ -230,9 +239,29 @@ impl RpcReceiptTxInfo {
         block_blob_gas_price: u64,
         base_fee_per_gas: Option<u64>,
     ) -> Result<Self, RpcErr> {
+        let transaction_hash = transaction.hash(&NativeCrypto);
+        Self::from_transaction_with_hash(
+            transaction,
+            transaction_hash,
+            index,
+            gas_used,
+            block_blob_gas_price,
+            base_fee_per_gas,
+        )
+    }
+
+    /// [`Self::from_transaction`] for a caller that already knows the transaction's hash,
+    /// which must be `transaction`'s.
+    pub fn from_transaction_with_hash(
+        transaction: Transaction,
+        transaction_hash: H256,
+        index: u64,
+        gas_used: u64,
+        block_blob_gas_price: u64,
+        base_fee_per_gas: Option<u64>,
+    ) -> Result<Self, RpcErr> {
         let nonce = transaction.nonce();
         let from = transaction.sender(&NativeCrypto)?;
-        let transaction_hash = transaction.hash(&NativeCrypto);
         let effective_gas_price =
             u64::try_from(transaction.effective_gas_price(base_fee_per_gas).ok_or(
                 RpcErr::Internal("Could not get effective gas price from tx".into()),

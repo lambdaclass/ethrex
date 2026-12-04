@@ -4184,6 +4184,7 @@ dependencies = [
  "hyper-util",
  "jemalloc_pprof",
  "jsonwebtoken",
+ "lru 0.16.4",
  "rand 0.8.5",
  "rayon",
  "reqwest 0.12.28",

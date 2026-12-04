@@ -26,8 +26,8 @@ use crate::utils::{RpcErr, RpcErrorMetadata, RpcRequestId};
 pub enum RpcOutput {
     /// A result built as a JSON tree.
     Value(Value),
-    /// The result already serialized as JSON text.
-    Raw(Vec<u8>),
+    /// The result already serialized as JSON text, possibly shared with a cache.
+    Raw(bytes::Bytes),
 }
 
 impl From<Value> for RpcOutput {
@@ -40,7 +40,7 @@ impl RpcOutput {
     /// Serializes `result` as the output, without building a JSON tree.
     pub(crate) fn serialize<T: Serialize + ?Sized>(result: &T) -> Result<Self, RpcErr> {
         serde_json::to_vec(result)
-            .map(RpcOutput::Raw)
+            .map(|raw| RpcOutput::Raw(raw.into()))
             .map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -198,7 +198,7 @@ mod tests {
     fn raw_results_are_spliced_verbatim() {
         let response = written(
             RpcRequestId::Number(1),
-            Ok(RpcOutput::Raw(b"[1,2]".to_vec())),
+            Ok(RpcOutput::Raw(b"[1,2]".to_vec().into())),
         );
         assert_eq!(response, br#"{"id":1,"jsonrpc":"2.0","result":[1,2]}"#);
     }

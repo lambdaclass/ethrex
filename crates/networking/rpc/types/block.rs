@@ -6,7 +6,7 @@ use ethrex_common::{
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::RLPEncode;
 
-use crate::utils::RpcErr;
+use crate::{cache::map_in_order, utils::RpcErr};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -81,12 +81,48 @@ impl RpcBlock {
         hash: H256,
         full_transactions: bool,
     ) -> Result<RpcBlock, RpcErr> {
+        Self::assemble(header, body, hash, full_transactions, false)
+    }
+
+    /// [`Self::build`], recovering a large block's senders and hashes in parallel. Call
+    /// from a blocking context.
+    pub(crate) fn build_in_parallel(
+        header: BlockHeader,
+        body: BlockBody,
+        hash: H256,
+        full_transactions: bool,
+    ) -> Result<RpcBlock, RpcErr> {
+        Self::assemble(header, body, hash, full_transactions, true)
+    }
+
+    fn assemble(
+        header: BlockHeader,
+        body: BlockBody,
+        hash: H256,
+        full_transactions: bool,
+        in_parallel: bool,
+    ) -> Result<RpcBlock, RpcErr> {
         // The block's RLP length, measured without copying it.
         let block = Block::new(header, body);
         let size = block.length();
         let Block { header, body } = block;
-        let body_wrapper = if full_transactions {
+        let body_wrapper = if full_transactions && in_parallel {
+            let number = header.number;
+            BlockBodyWrapper::Full(FullBlockBody {
+                uncles: body.ommers.iter().map(|ommer| ommer.hash()).collect(),
+                withdrawals: body.withdrawals.unwrap_or_default(),
+                transactions: map_in_order(body.transactions, |index, tx| {
+                    RpcTransaction::build(tx, Some(number), Some(hash), Some(index))
+                })?,
+            })
+        } else if full_transactions {
             BlockBodyWrapper::Full(FullBlockBody::from_body(body, header.number, hash)?)
+        } else if in_parallel {
+            BlockBodyWrapper::OnlyHashes(OnlyHashesBlockBody {
+                uncles: body.ommers.iter().map(|ommer| ommer.hash()).collect(),
+                withdrawals: body.withdrawals.unwrap_or_default(),
+                transactions: map_in_order(body.transactions, |_, tx| Ok(tx.hash(&NativeCrypto)))?,
+            })
         } else {
             BlockBodyWrapper::OnlyHashes(OnlyHashesBlockBody {
                 transactions: body

@@ -573,8 +573,8 @@ impl Blockchain {
         };
 
         let blocks = sanitize_blocks(&base, request.blocks)?;
-        let store_db =
-            StoreVmDatabase::new(self.storage.clone(), base.clone()).map_err(internal)?;
+        let store_db = StoreVmDatabase::new_with_state_view(self.storage.clone(), base.clone())
+            .map_err(internal)?;
         // Shared with each block's `SimulationVmDatabase` instead of deep-copied into it:
         // `Arc::make_mut` then pays for at most one copy per block, and only while a
         // database built from the previous contents is still alive.

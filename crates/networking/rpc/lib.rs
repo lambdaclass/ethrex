@@ -62,6 +62,7 @@
 
 mod admin;
 mod authentication;
+mod cache;
 mod connection;
 pub mod debug;
 pub mod engine;
@@ -83,6 +84,7 @@ pub mod tracing;
 pub mod clients;
 pub mod types;
 pub mod utils;
+pub use cache::RpcResultCache;
 pub use clients::{EngineClient, EthClient};
 
 pub use ipc::{IpcBindError, IpcListener};

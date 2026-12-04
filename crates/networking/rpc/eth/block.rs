@@ -1,10 +1,14 @@
+use std::sync::Arc;
+
+use bytes::Bytes;
 use ethrex_rlp::encode::RLPEncode;
 use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
 use crate::{
-    response::HexQuantity,
-    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
+    cache::{BlockReceiptsJson, map_in_order},
+    response::{HexQuantity, RpcOutput},
+    rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block::{RpcBlock, RpcHeader},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag},
@@ -12,9 +16,14 @@ use crate::{
     },
     utils::RpcErr,
 };
-use ethrex_common::types::{
-    Block, BlockBody, BlockHash, BlockHeader, BlockNumber, Receipt, calculate_base_fee_per_blob_gas,
+use ethrex_common::{
+    H256,
+    types::{
+        Block, BlockBody, BlockHash, BlockHeader, BlockNumber, Receipt, Transaction,
+        calculate_base_fee_per_blob_gas,
+    },
 };
+use ethrex_crypto::NativeCrypto;
 use ethrex_storage::Store;
 
 pub struct GetBlockByNumberRequest {
@@ -89,19 +98,25 @@ impl TypedRpcHandler for GetBlockByNumberRequest {
     async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcBlock>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested block with number: {}", self.block);
-        let block_number = match self.block.resolve_block_number(storage).await? {
-            Some(block_number) => block_number,
-            _ => return Ok(None),
+        let number = self.block.resolve_block_number(storage).await?;
+        let Some(hash) = canonical_hash_at(storage, number).await? else {
+            return Ok(None);
         };
-        let header = storage.get_block_header(block_number)?;
-        let body = get_block_body(storage, block_number).await?;
-        let (header, body) = match (header, body) {
-            (Some(header), Some(body)) => (header, body),
-            // Block not found
-            _ => return Ok(None),
+        let Some((header, body)) = block_parts(storage, hash).await? else {
+            return Ok(None);
         };
-        let hash = header.hash();
         RpcBlock::build(header, body, hash, self.hydrated).map(Some)
+    }
+}
+
+impl RawRpcHandler for GetBlockByNumberRequest {
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        debug!("Requested block with number: {}", self.block);
+        let number = self.block.resolve_block_number(&context.storage).await?;
+        let Some(hash) = canonical_hash_at(&context.storage, number).await? else {
+            return Ok(null_output());
+        };
+        serialized_block(&context, hash, self.hydrated).await
     }
 }
 
@@ -130,21 +145,17 @@ impl TypedRpcHandler for GetBlockByHashRequest {
     async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcBlock>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested block with hash: {:#x}", self.block);
-        let Some(header) = storage.get_block_header_by_hash(self.block)? else {
-            return Ok(None);
-        };
-        let body = match storage.get_block_body_by_hash(self.block).await? {
-            Some(body) => Some(body),
-            None => {
-                ensure_history_retained(storage, header.number).await?;
-                // As in `get_block_body`.
-                storage.get_block_body_by_hash(self.block).await?
-            }
-        };
-        let Some(body) = body else {
+        let Some((header, body)) = block_parts(storage, self.block).await? else {
             return Ok(None);
         };
         RpcBlock::build(header, body, self.block, self.hydrated).map(Some)
+    }
+}
+
+impl RawRpcHandler for GetBlockByHashRequest {
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        debug!("Requested block with hash: {:#x}", self.block);
+        serialized_block(&context, self.block, self.hydrated).await
     }
 }
 
@@ -303,21 +314,31 @@ impl TypedRpcHandler for GetBlockReceiptsRequest {
         context: RpcApiContext,
     ) -> Result<Option<Vec<RpcReceipt>>, RpcErr> {
         let storage = &context.storage;
-        debug!("Requested receipts for block with number: {}", self.block);
-        let block_number = match self.block.resolve_block_number(storage).await? {
-            Some(block_number) => block_number,
-            _ => return Ok(None),
+        debug!("Requested receipts for block: {}", self.block);
+        let Some(hash) = block_hash_of(storage, &self.block).await? else {
+            return Ok(None);
         };
-        let header = storage.get_block_header(block_number)?;
-        let body = get_block_body(storage, block_number).await?;
-        let (header, body) = match (header, body) {
-            (Some(header), Some(body)) => (header, body),
-            // Block not found
-            _ => return Ok(None),
+        let Some((header, body)) = block_parts(storage, hash).await? else {
+            return Ok(None);
         };
         get_all_block_rpc_receipts(header, body, storage)
             .await
             .map(Some)
+    }
+}
+
+impl RawRpcHandler for GetBlockReceiptsRequest {
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        let storage = &context.storage;
+        debug!("Requested receipts for block: {}", self.block);
+        let Some(hash) = block_hash_of(storage, &self.block).await? else {
+            return Ok(null_output());
+        };
+        let receipts = context
+            .result_cache
+            .block_receipts(hash, serialize_block_receipts(&context, hash))
+            .await?;
+        Ok(receipts.map_or_else(null_output, |receipts| RpcOutput::Raw(receipts.all())))
     }
 }
 
@@ -526,6 +547,129 @@ pub(crate) async fn get_block_body(
     Ok(storage.get_block_body(number).await?)
 }
 
+/// `null`, the result for a block or receipts not found.
+fn null_output() -> RpcOutput {
+    RpcOutput::Raw(Bytes::from_static(b"null"))
+}
+
+/// The canonical hash of block `number`. A number without one below the earliest block with
+/// history is pruned history, as reading its body would report.
+async fn canonical_hash_at(
+    storage: &Store,
+    number: Option<BlockNumber>,
+) -> Result<Option<BlockHash>, RpcErr> {
+    let Some(number) = number else {
+        return Ok(None);
+    };
+    if let Some(hash) = storage.get_canonical_block_hash_sync(number)? {
+        return Ok(Some(hash));
+    }
+    ensure_history_retained(storage, number).await?;
+    Ok(None)
+}
+
+/// The hash of the block `block` names: a hash names its own block, canonical or not, and a
+/// number or tag the canonical block at that height (see [`canonical_hash_at`]).
+async fn block_hash_of(
+    storage: &Store,
+    block: &BlockIdentifierOrHash,
+) -> Result<Option<BlockHash>, RpcErr> {
+    match block {
+        BlockIdentifierOrHash::Hash(hash) => Ok(Some(*hash)),
+        BlockIdentifierOrHash::Identifier(id) => {
+            canonical_hash_at(storage, id.resolve_block_number(storage).await?).await
+        }
+    }
+}
+
+/// The header and body of block `hash`, or `None` if either is missing. A body missing below
+/// the earliest block with history is pruned history.
+async fn block_parts(
+    storage: &Store,
+    hash: BlockHash,
+) -> Result<Option<(BlockHeader, BlockBody)>, RpcErr> {
+    let Some(header) = storage.get_block_header_by_hash(hash)? else {
+        return Ok(None);
+    };
+    let body = match storage.get_block_body_by_hash(hash).await? {
+        Some(body) => Some(body),
+        None => {
+            ensure_history_retained(storage, header.number).await?;
+            // As in `get_block_body`.
+            storage.get_block_body_by_hash(hash).await?
+        }
+    };
+    Ok(body.map(|body| (header, body)))
+}
+
+/// The block `hash` serialized, from the result cache or read and built.
+async fn serialized_block(
+    context: &RpcApiContext,
+    hash: BlockHash,
+    hydrated: bool,
+) -> Result<RpcOutput, RpcErr> {
+    let build = async {
+        let Some((header, body)) = block_parts(&context.storage, hash).await? else {
+            return Ok(None);
+        };
+        let inline = body.transactions.is_empty();
+        run_build(context, inline, move || {
+            serialize_result(&RpcBlock::build_in_parallel(header, body, hash, hydrated)?)
+        })
+        .await
+        .map(Some)
+    };
+    let block = context.result_cache.block(hash, hydrated, build).await?;
+    Ok(block.map_or_else(null_output, RpcOutput::Raw))
+}
+
+/// The receipts of block `hash`, read and built serialized.
+async fn serialize_block_receipts(
+    context: &RpcApiContext,
+    hash: BlockHash,
+) -> Result<Option<Arc<BlockReceiptsJson>>, RpcErr> {
+    let storage = &context.storage;
+    let Some((header, body)) = block_parts(storage, hash).await? else {
+        return Ok(None);
+    };
+    let Some((receipts, blob_base_fee)) =
+        block_receipts_of(&header, body.transactions.len(), storage).await?
+    else {
+        return BlockReceiptsJson::serialize::<RpcReceipt>(&[]).map(|json| Some(Arc::new(json)));
+    };
+    let inline = body.transactions.is_empty();
+    run_build(context, inline, move || {
+        let receipts =
+            build_block_rpc_receipts(header, body.transactions, receipts, blob_base_fee, true)?;
+        BlockReceiptsJson::serialize(&receipts).map(|json| Some(Arc::new(json)))
+    })
+    .await
+}
+
+/// Runs a result build on a blocking thread once a build permit is free, or right here when
+/// `inline`, for a block without transactions, whose build is cheap.
+async fn run_build<T: Send + 'static>(
+    context: &RpcApiContext,
+    inline: bool,
+    build: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
+) -> Result<T, RpcErr> {
+    if inline {
+        return build();
+    }
+    let _permit = context.result_cache.build_permit().await?;
+    tokio::task::spawn_blocking(build)
+        .await
+        .map_err(|error| RpcErr::Internal(error.to_string()))?
+}
+
+/// `value` serialized, without spare capacity: a cache charges results by their length.
+fn serialize_result<T: serde::Serialize>(value: &T) -> Result<Bytes, RpcErr> {
+    let mut json =
+        serde_json::to_vec(value).map_err(|error| RpcErr::Internal(error.to_string()))?;
+    json.shrink_to_fit();
+    Ok(Bytes::from(json))
+}
+
 /// The blob base fee of `header`'s block, as its receipts report it.
 fn receipt_blob_base_fee(header: &BlockHeader, storage: &Store) -> Result<u64, RpcErr> {
     let config = storage.get_chain_config();
@@ -547,74 +691,146 @@ pub async fn get_all_block_rpc_receipts(
     body: BlockBody,
     storage: &Store,
 ) -> Result<Vec<RpcReceipt>, RpcErr> {
-    let mut receipts = Vec::new();
+    let Some((receipts, blob_base_fee)) =
+        block_receipts_of(&header, body.transactions.len(), storage).await?
+    else {
+        return Ok(Vec::new());
+    };
+    build_block_rpc_receipts(header, body.transactions, receipts, blob_base_fee, false)
+}
+
+/// The receipts of `header`'s block, checked against its `tx_count` transactions, and the
+/// blob base fee they report. `None` for the genesis block, which has no receipts.
+async fn block_receipts_of(
+    header: &BlockHeader,
+    tx_count: usize,
+    storage: &Store,
+) -> Result<Option<(Vec<Receipt>, u64)>, RpcErr> {
     // Check if this is the genesis block
     if header.parent_hash.is_zero() {
-        return Ok(receipts);
+        return Ok(None);
     }
-    let blob_base_fee_u64 = receipt_blob_base_fee(&header, storage)?;
-    let base_fee_per_gas = header.base_fee_per_gas;
-    // Fetch receipt info from block
-    let block_number = header.number;
-    let block_hash = header.hash();
-    let block_timestamp = header.timestamp;
-    let block_info = RpcReceiptBlockInfo::from_block_header(header);
-    let fetch_count = body.transactions.len();
-    let all_receipts = storage
-        .get_receipts_for_block_from_index(&block_hash, 0, Some(fetch_count))
+    let blob_base_fee = receipt_blob_base_fee(header, storage)?;
+    let receipts = storage
+        .get_receipts_for_block_from_index(&header.hash(), 0, Some(tx_count))
         .await?;
     // Return 500 on receipt count mismatch — this indicates data corruption
     // (missing receipts for a block that exists).
-    if all_receipts.len() != fetch_count {
-        ensure_receipts_retained(storage, block_number).await?;
+    if receipts.len() != tx_count {
+        ensure_receipts_retained(storage, header.number).await?;
         return Err(RpcErr::Internal(format!(
             "Expected {} receipts, got {}",
-            fetch_count,
-            all_receipts.len()
+            tx_count,
+            receipts.len()
         )));
     }
-    let mut last_cumulative_gas_used = 0;
-    let mut current_log_index = 0;
-    for (index, (tx, receipt)) in body
-        .transactions
-        .iter()
-        .zip(all_receipts.iter())
-        .enumerate()
-    {
-        let index = index as u64;
-        let gas_used = receipt.cumulative_gas_used - last_cumulative_gas_used;
-        let tx_info = RpcReceiptTxInfo::from_transaction(
-            tx.clone(),
-            index,
-            gas_used,
-            blob_base_fee_u64,
-            base_fee_per_gas,
-        )?;
-        let receipt = RpcReceipt::new(
-            receipt.clone(),
-            tx_info,
-            block_info.clone(),
-            current_log_index,
-            block_timestamp,
-        );
-        last_cumulative_gas_used += gas_used;
-        current_log_index += receipt.logs.len() as u64;
-        receipts.push(receipt);
-    }
-    Ok(receipts)
+    Ok(Some((receipts, blob_base_fee)))
 }
 
-/// Fetches the RPC receipt of the transaction at `index` in a block (for
-/// `eth_getTransactionReceipt`), or `None` if the block has no such transaction.
+/// Builds the RPC receipts of a block from its transactions and their receipts, consuming
+/// both. `in_parallel` recovers a large block's senders in parallel, and must only be set
+/// in a blocking context.
+fn build_block_rpc_receipts(
+    header: BlockHeader,
+    transactions: Vec<Transaction>,
+    receipts: Vec<Receipt>,
+    blob_base_fee: u64,
+    in_parallel: bool,
+) -> Result<Vec<RpcReceipt>, RpcErr> {
+    let base_fee_per_gas = header.base_fee_per_gas;
+    let block_timestamp = header.timestamp;
+    let block_info = RpcReceiptBlockInfo::from_block_header(header);
+    // A receipt's own gas and first log index follow from the receipts before it.
+    let mut last_cumulative_gas_used = 0;
+    let mut current_log_index = 0;
+    let parts: Vec<_> = transactions
+        .into_iter()
+        .zip(receipts)
+        .map(|(tx, receipt)| {
+            let gas_used = receipt.cumulative_gas_used - last_cumulative_gas_used;
+            last_cumulative_gas_used += gas_used;
+            let first_log_index = current_log_index;
+            current_log_index += receipt.logs.len() as u64;
+            (tx, receipt, gas_used, first_log_index)
+        })
+        .collect();
+    let build = |index: usize, (tx, receipt, gas_used, first_log_index)| {
+        let tx_info = RpcReceiptTxInfo::from_transaction(
+            tx,
+            index as u64,
+            gas_used,
+            blob_base_fee,
+            base_fee_per_gas,
+        )?;
+        Ok(RpcReceipt::new(
+            receipt,
+            tx_info,
+            block_info.clone(),
+            first_log_index,
+            block_timestamp,
+        ))
+    };
+    if in_parallel {
+        map_in_order(parts, build)
+    } else {
+        parts
+            .into_iter()
+            .enumerate()
+            .map(|(index, part)| build(index, part))
+            .collect()
+    }
+}
+
+/// Fetches the RPC receipt of the transaction at `index` in a block whose body is at hand,
+/// or `None` if the block has no such transaction. `eth_getTransactionReceipt` reads only
+/// that transaction instead (see [`transaction_rpc_receipt`]) and shares the rest.
 ///
 /// The receipt's gas used and first log index depend on the receipts before it,
 /// so receipts `0..=index` are read, but only the target transaction's sender and
 /// hash are computed: the transactions before it contribute nothing else to the
 /// result, and recovering each of their senders made the cost of the call grow
 /// with the transaction's position in the block.
+#[cfg(test)]
 pub async fn get_block_rpc_receipt(
     header: BlockHeader,
     mut body: BlockBody,
+    storage: &Store,
+    index: u64,
+) -> Result<Option<RpcReceipt>, RpcErr> {
+    let tx_position = index as usize;
+    let tx =
+        (tx_position < body.transactions.len()).then(|| body.transactions.swap_remove(tx_position));
+    rpc_receipt_of(header, tx, None, storage, index).await
+}
+
+/// The RPC receipt of transaction `transaction_hash`, at `index` in block `block_hash` (for
+/// `eth_getTransactionReceipt`), reading the block's header and that one transaction
+/// rather than the whole body, or `None` if either is missing. The hash is the one the
+/// transaction was found by, so it is not computed again.
+pub(crate) async fn transaction_rpc_receipt(
+    storage: &Store,
+    block_hash: BlockHash,
+    index: u64,
+    transaction_hash: H256,
+) -> Result<Option<RpcReceipt>, RpcErr> {
+    let Some(header) = storage.get_block_header_by_hash(block_hash)? else {
+        return Ok(None);
+    };
+    let Some(tx) = storage
+        .get_transaction_by_location(block_hash, index)
+        .await?
+    else {
+        return Ok(None);
+    };
+    rpc_receipt_of(header, Some(tx), Some(transaction_hash), storage, index).await
+}
+
+/// [`get_block_rpc_receipt`] given the block's transaction at `index`, and its hash if
+/// known, or `None` if it has no such transaction.
+async fn rpc_receipt_of(
+    header: BlockHeader,
+    tx: Option<Transaction>,
+    tx_hash: Option<H256>,
     storage: &Store,
     index: u64,
 ) -> Result<Option<RpcReceipt>, RpcErr> {
@@ -642,11 +858,9 @@ pub async fn get_block_rpc_receipt(
             receipts.len()
         )));
     }
-    let tx_position = index as usize;
-    if tx_position >= body.transactions.len() {
+    let Some(tx) = tx else {
         return Ok(None);
-    }
-    let tx = body.transactions.swap_remove(tx_position);
+    };
     let Some(receipt) = receipts.pop() else {
         return Ok(None);
     };
@@ -658,8 +872,10 @@ pub async fn get_block_rpc_receipt(
         .map(|previous| previous.logs.len() as u64)
         .sum();
     let gas_used = receipt.cumulative_gas_used - previous_cumulative_gas_used;
-    let tx_info = RpcReceiptTxInfo::from_transaction(
+    let tx_hash = tx_hash.unwrap_or_else(|| tx.hash(&NativeCrypto));
+    let tx_info = RpcReceiptTxInfo::from_transaction_with_hash(
         tx,
+        tx_hash,
         index,
         gas_used,
         blob_base_fee_u64,
@@ -1103,5 +1319,248 @@ mod tests {
                 "{method} {params} gave {result:?}"
             );
         }
+    }
+
+    /// The result a public endpoint sends for `method`, serialized.
+    async fn raw(
+        context: &RpcApiContext,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<Bytes, RpcErr> {
+        let request: crate::utils::RpcRequest = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap();
+        match crate::rpc::dispatch_public_request(&request, context.clone()).await? {
+            RpcOutput::Raw(raw) => Ok(raw),
+            RpcOutput::Value(value) => panic!("{method} answered with a tree: {value}"),
+        }
+    }
+
+    /// Stores a block of `tx_count` transactions, makes it the head and returns it.
+    async fn canonical_block(store: &Store, tx_count: u64) -> Block {
+        let (header, body) = store_block(store, tx_count).await;
+        let block = Block::new(header, body);
+        store
+            .forkchoice_update(vec![], 1, block.hash(), None, None)
+            .await
+            .unwrap();
+        block
+    }
+
+    /// Blocks and receipts served from the result cache SHALL be byte for byte what
+    /// serializing them uncached gives, and each transaction receipt cut out of a block's
+    /// cached receipts SHALL be byte for byte the one built for that transaction alone.
+    #[tokio::test]
+    async fn cached_results_match_uncached_byte_for_byte() {
+        use serde_json::json;
+        let store = setup_store().await;
+        let block = canonical_block(&store, 12).await;
+        let hash = block.hash();
+        let hash_param = format!("{hash:#x}");
+        let context = crate::test_utils::context_without_p2p(store.clone());
+
+        for hydrated in [false, true] {
+            let expected = serde_json::to_vec(
+                &RpcBlock::build(block.header.clone(), block.body.clone(), hash, hydrated).unwrap(),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                let by_number = raw(&context, "eth_getBlockByNumber", json!(["0x1", hydrated]));
+                assert_eq!(by_number.await.unwrap(), expected, "by number, {hydrated}");
+                let by_hash = raw(
+                    &context,
+                    "eth_getBlockByHash",
+                    json!([hash_param, hydrated]),
+                );
+                assert_eq!(by_hash.await.unwrap(), expected, "by hash, {hydrated}");
+            }
+        }
+
+        // Each receipt built alone, before the block's receipts are cached.
+        let singles: Vec<Bytes> = {
+            let mut singles = Vec::new();
+            for tx in &block.body.transactions {
+                let tx_hash = format!("{:#x}", tx.hash(&NativeCrypto));
+                let single = raw(&context, "eth_getTransactionReceipt", json!([tx_hash]));
+                singles.push(single.await.unwrap());
+            }
+            singles
+        };
+        assert!(context.result_cache.cached_receipts(&hash).is_none());
+
+        let all = get_all_block_rpc_receipts(block.header.clone(), block.body.clone(), &store)
+            .await
+            .unwrap();
+        let expected = serde_json::to_vec(&all).unwrap();
+        for _ in 0..2 {
+            let receipts = raw(&context, "eth_getBlockReceipts", json!(["0x1"]));
+            assert_eq!(receipts.await.unwrap(), expected);
+        }
+        let cached = context.result_cache.cached_receipts(&hash).unwrap();
+        for (index, (tx, single)) in block.body.transactions.iter().zip(&singles).enumerate() {
+            assert_eq!(*single, serde_json::to_vec(&all[index]).unwrap(), "{index}");
+            assert_eq!(cached.receipt(index).unwrap(), *single, "{index}");
+            let tx_hash = format!("{:#x}", tx.hash(&NativeCrypto));
+            let sliced = raw(&context, "eth_getTransactionReceipt", json!([tx_hash]));
+            assert_eq!(sliced.await.unwrap(), *single, "{index}");
+        }
+        // Unknown blocks and transactions are null, and not kept.
+        let unknown = format!("{:#x}", H256::repeat_byte(0xee));
+        for (method, params) in [
+            ("eth_getBlockByNumber", json!(["0x7", true])),
+            ("eth_getBlockByHash", json!([unknown, false])),
+            ("eth_getBlockReceipts", json!(["0x7"])),
+            ("eth_getTransactionReceipt", json!([unknown])),
+        ] {
+            assert_eq!(
+                raw(&context, method, params).await.unwrap(),
+                "null",
+                "{method}"
+            );
+        }
+    }
+
+    /// After a reorg a block number SHALL resolve to the new canonical block, while each
+    /// block hash keeps answering with its own block and receipts, cached or not.
+    #[tokio::test]
+    async fn a_reorg_never_serves_the_replaced_block() {
+        use serde_json::json;
+        let store = setup_store().await;
+        let first = canonical_block(&store, 3).await;
+        let context = crate::test_utils::context_without_p2p(store.clone());
+        let first_block = raw(&context, "eth_getBlockByNumber", json!(["0x1", false]));
+        let first_block = first_block.await.unwrap();
+        let first_receipts = raw(&context, "eth_getBlockReceipts", json!(["0x1"]))
+            .await
+            .unwrap();
+
+        // A fresh hash cell: the header it copies has its hash cached.
+        let sibling = BlockHeader {
+            timestamp: first.header.timestamp + 1,
+            hash: Default::default(),
+            ..first.header.clone()
+        };
+        let sibling = Block::new(sibling, first.body.clone());
+        let sibling_hash = sibling.hash();
+        assert_ne!(sibling_hash, first.hash());
+        let receipts = store.get_receipts_for_block(&first.hash()).await.unwrap();
+        store.add_block(sibling.clone()).await.unwrap();
+        store.add_receipts(sibling_hash, receipts).await.unwrap();
+        store
+            .forkchoice_update(vec![], 1, sibling_hash, None, None)
+            .await
+            .unwrap();
+
+        let expected = serde_json::to_vec(
+            &RpcBlock::build(
+                sibling.header.clone(),
+                sibling.body.clone(),
+                sibling_hash,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let by_number = raw(&context, "eth_getBlockByNumber", json!(["0x1", false]));
+        assert_eq!(by_number.await.unwrap(), expected);
+        let receipts = raw(&context, "eth_getBlockReceipts", json!(["0x1"]))
+            .await
+            .unwrap();
+        assert_ne!(receipts, first_receipts);
+        assert!(
+            serde_json::from_slice::<Value>(&receipts).unwrap()[0]["blockHash"]
+                == json!(format!("{sibling_hash:#x}"))
+        );
+        let replaced = raw(
+            &context,
+            "eth_getBlockByHash",
+            json!([format!("{:#x}", first.hash()), false]),
+        );
+        assert_eq!(replaced.await.unwrap(), first_block);
+
+        // Receipts by hash: the replaced block's are its own, never the canonical block's at
+        // its height, from the cache, built afresh, or through the tree-building path.
+        let by_hash = |hash: BlockHash| json!([format!("{hash:#x}")]);
+        let replaced_receipts = raw(&context, "eth_getBlockReceipts", by_hash(first.hash()));
+        assert_eq!(replaced_receipts.await.unwrap(), first_receipts);
+        let fresh = crate::test_utils::context_without_p2p(store.clone());
+        let replaced_receipts = raw(&fresh, "eth_getBlockReceipts", by_hash(first.hash()));
+        assert_eq!(replaced_receipts.await.unwrap(), first_receipts);
+        let canonical_receipts = raw(&fresh, "eth_getBlockReceipts", by_hash(sibling_hash));
+        assert_eq!(canonical_receipts.await.unwrap(), receipts);
+        for (hash, expected) in [(first.hash(), &first_receipts), (sibling_hash, &receipts)] {
+            let request: crate::utils::RpcRequest = serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "eth_getBlockReceipts",
+                "params": by_hash(hash),
+            }))
+            .unwrap();
+            let typed = crate::rpc::map_eth_requests(&request, fresh.clone()).await;
+            assert_eq!(
+                typed.unwrap(),
+                serde_json::from_slice::<Value>(expected).unwrap()
+            );
+        }
+    }
+
+    /// The public endpoints SHALL report pruned history and missing receipts as the other
+    /// paths do, and keep nothing for them.
+    #[tokio::test]
+    async fn raw_reads_report_pruned_history() {
+        use serde_json::json;
+        let store = setup_store().await;
+        let (block_one, _, _) = store_with_history_from_block_two(&store, false).await;
+        let context = crate::test_utils::context_without_p2p(store);
+        for (method, params) in [
+            ("eth_getBlockByNumber", json!(["0x1", false])),
+            ("eth_getBlockByNumber", json!(["0x1", true])),
+            (
+                "eth_getBlockByHash",
+                json!([format!("{block_one:#x}"), true]),
+            ),
+            ("eth_getBlockReceipts", json!(["0x1"])),
+            ("eth_getBlockReceipts", json!([format!("{block_one:#x}")])),
+        ] {
+            let result = raw(&context, method, params.clone()).await;
+            assert!(
+                matches!(result, Err(RpcErr::PrunedHistoryUnavailable(_))),
+                "{method} {params} gave {result:?}"
+            );
+        }
+        assert!(context.result_cache.cached_receipts(&block_one).is_none());
+
+        let store = setup_store().await;
+        let (block_one, _, _) = store_with_history_from_block_two(&store, true).await;
+        let tx_hash =
+            store.get_block_body(1).await.unwrap().unwrap().transactions[0].hash(&NativeCrypto);
+        let context = crate::test_utils::context_without_p2p(store.clone());
+        for earliest in [2, 1, 0] {
+            store.update_earliest_block_number(earliest).await.unwrap();
+            for (method, params) in [
+                ("eth_getBlockReceipts", json!(["0x1"])),
+                ("eth_getBlockReceipts", json!([format!("{block_one:#x}")])),
+                (
+                    "eth_getTransactionReceipt",
+                    json!([format!("{tx_hash:#x}")]),
+                ),
+            ] {
+                let result = raw(&context, method, params.clone()).await;
+                let expected = if earliest == 0 {
+                    matches!(result, Err(RpcErr::Internal(_)))
+                } else {
+                    matches!(result, Err(RpcErr::PrunedHistoryUnavailable(_)))
+                };
+                assert!(
+                    expected,
+                    "earliest {earliest}: {method} {params} gave {result:?}"
+                );
+            }
+        }
+        assert!(context.result_cache.cached_receipts(&block_one).is_none());
     }
 }

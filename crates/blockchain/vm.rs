@@ -9,7 +9,7 @@ use ethrex_common::{
     },
 };
 use ethrex_crypto::keccak::keccak_hash;
-use ethrex_storage::Store;
+use ethrex_storage::{StateView, Store};
 use ethrex_vm::{EvmError, PrecompileMoves, VmDatabase};
 use std::{
     cmp::Ordering,
@@ -686,6 +686,10 @@ pub struct StoreVmDatabase {
     /// from the same account during execution.
     account_state_cache: Arc<RwLock<AccountStateCache>>,
     pub state_root: H256,
+    /// The committed state that single account and slot reads go through, when built by
+    /// [`Self::new_with_state_view`]. A view of the head's state shares its snapshot and
+    /// its cached reads with every other view of it.
+    state_view: Option<Arc<StateView>>,
 }
 
 impl StoreVmDatabase {
@@ -715,6 +719,7 @@ impl StoreVmDatabase {
             block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: block_header.state_root,
+            state_view: None,
         })
     }
 
@@ -748,6 +753,7 @@ impl StoreVmDatabase {
             block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: block_header.state_root,
+            state_view: None,
         })
     }
 
@@ -762,7 +768,38 @@ impl StoreVmDatabase {
             block_hash_cache: Arc::new(Mutex::new(BTreeMap::new())),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: H256::zero(),
+            state_view: None,
         }
+    }
+
+    /// [`Self::new`] for a read-only simulation, such as an RPC call, whose single account
+    /// and slot reads go through [`Store::state_view`]: against the head's state they reuse
+    /// the snapshot and the reads every other view of the head shares. Only committed
+    /// state is read through it, since the EVM keeps the state it changes to itself.
+    ///
+    /// Falls back to [`Self::new`] when no view opens, which is also where a missing state
+    /// is reported.
+    pub fn new_with_state_view(store: Store, block_header: BlockHeader) -> Result<Self, EvmError> {
+        let Some(view) = store
+            .state_view(block_header.state_root)
+            .map_err(|e| EvmError::DB(e.to_string()))?
+        else {
+            return Self::new(store, block_header);
+        };
+        let block_hash = block_header.hash();
+        let mut block_hash_cache = BTreeMap::new();
+        block_hash_cache.insert(block_header.number, block_hash);
+        if block_header.number > 0 {
+            block_hash_cache.insert(block_header.number - 1, block_header.parent_hash);
+        }
+        Ok(StoreVmDatabase {
+            store,
+            block_hash,
+            block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
+            account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
+            state_root: block_header.state_root,
+            state_view: Some(Arc::new(view)),
+        })
     }
 
     fn get_cached_account_state_entry(
@@ -807,6 +844,11 @@ impl VmDatabase for StoreVmDatabase {
         fields(namespace = "block_execution")
     )]
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
+        if let Some(view) = &self.state_view {
+            return view
+                .account_state(address)
+                .map_err(|e| EvmError::DB(e.to_string()));
+        }
         Ok(self
             .get_cached_account_state_entry(address)?
             .map(|entry| entry.state))
@@ -885,6 +927,11 @@ impl VmDatabase for StoreVmDatabase {
         fields(namespace = "block_execution")
     )]
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
+        if let Some(view) = &self.state_view {
+            return view
+                .storage_at(address, key)
+                .map_err(|e| EvmError::DB(e.to_string()));
+        }
         let Some(entry) = self.get_cached_account_state_entry(address)? else {
             return Ok(None);
         };
@@ -2112,5 +2159,185 @@ mod seeded_cache_tests {
         let store = Store::new("", EngineType::InMemory).unwrap();
         let db = StoreVmDatabase::new_for_test(store);
         assert_seeded(db.account_state_cache.read().unwrap().hasher());
+    }
+}
+
+#[cfg(test)]
+mod state_view_tests {
+    use super::*;
+    use ethrex_common::types::{AccountInfo, Block, BlockBody, Genesis, GenesisAccount};
+    use ethrex_storage::{EngineType, UpdateBatch};
+
+    const SLOT: u64 = 7;
+
+    fn account() -> Address {
+        Address::from_low_u64_be(0xabc)
+    }
+
+    /// A store at its genesis, where `account()` holds balance 1 and slot `SLOT` holds 5.
+    async fn store_at_genesis() -> (Store, BlockHeader) {
+        let mut genesis = Genesis::default();
+        genesis.alloc.insert(
+            account(),
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: BTreeMap::from([(U256::from(SLOT), U256::from(5))]),
+                balance: U256::one(),
+                nonce: 0,
+            },
+        );
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let header = store.get_block_header(0).unwrap().unwrap();
+        (store, header)
+    }
+
+    /// Commits a child of `parent` where `account()` holds balance 2 and slot `SLOT` holds 6,
+    /// and makes it the head.
+    async fn commit_child(store: &Store, parent: &BlockHeader) -> BlockHeader {
+        let mut update = AccountUpdate::new(account());
+        update.info = Some(AccountInfo {
+            code_hash: *EMPTY_KECCAK_HASH,
+            balance: U256::from(2),
+            nonce: 0,
+        });
+        update
+            .added_storage
+            .insert(H256::from_low_u64_be(SLOT), U256::from(6));
+        let updates = store
+            .apply_account_updates_batch(parent.hash(), &[update])
+            .unwrap()
+            .unwrap();
+        let header = BlockHeader {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            state_root: updates.state_trie_hash,
+            ..Default::default()
+        };
+        store
+            .store_block_updates(UpdateBatch {
+                account_updates: updates.state_updates,
+                storage_updates: updates.storage_updates,
+                blocks: vec![Block::new(header.clone(), BlockBody::default())],
+                receipts: vec![],
+                code_updates: updates.code_updates,
+                commit_depth: None,
+                wait_for_flush: true,
+            })
+            .unwrap();
+        store
+            .forkchoice_update(vec![], header.number, header.hash(), None, None)
+            .await
+            .unwrap();
+        header
+    }
+
+    fn shared_state(db: &StoreVmDatabase) -> Option<u64> {
+        db.state_view
+            .as_ref()
+            .and_then(|view| view.shared_state_id())
+    }
+
+    /// Databases built for simulations on the head's state SHALL share one pinned state and
+    /// read what [`StoreVmDatabase::new`] reads, and a state override SHALL never reach the
+    /// reads they share. Once the head changes, a new database SHALL read the new head's
+    /// state through a pinned state of its own, while one built before keeps reading the
+    /// state it was built on, and the old head's state is no longer shared.
+    #[tokio::test]
+    async fn simulations_share_the_head_state_until_the_head_changes() {
+        let (store, genesis) = store_at_genesis().await;
+        let slot = H256::from_low_u64_be(SLOT);
+        let absent = Address::repeat_byte(0xee);
+        let first = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        let second = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        let head_state = shared_state(&first);
+        assert!(head_state.is_some());
+        assert_eq!(shared_state(&second), head_state);
+
+        let plain = StoreVmDatabase::new(store.clone(), genesis.clone()).unwrap();
+        for db in [&first, &second] {
+            assert_eq!(
+                db.get_account_state(account()).unwrap(),
+                plain.get_account_state(account()).unwrap()
+            );
+            assert_eq!(db.get_account_state(absent).unwrap(), None);
+            assert_eq!(
+                db.get_storage_slot(account(), slot).unwrap(),
+                plain.get_storage_slot(account(), slot).unwrap()
+            );
+            assert_eq!(
+                db.get_storage_slot(account(), H256::repeat_byte(9))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(db.get_storage_slot(absent, slot).unwrap(), None);
+        }
+        let balance =
+            |db: &dyn VmDatabase| db.get_account_state(account()).unwrap().unwrap().balance;
+        assert_eq!(balance(&first), U256::one());
+        assert_eq!(
+            first.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(5))
+        );
+
+        let overrides = BTreeMap::from([(
+            account(),
+            StateOverride {
+                balance: Some(U256::from(99)),
+                storage_mode: StorageMode::Diff(BTreeMap::from([(slot, U256::from(98))])),
+                ..Default::default()
+            },
+        )]);
+        let overlaid = OverlaidVmDatabase::new(second.clone(), Arc::new(overrides), genesis.number);
+        assert_eq!(balance(&overlaid), U256::from(99));
+        assert_eq!(
+            overlaid.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(98))
+        );
+        let third = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        assert_eq!(shared_state(&third), head_state);
+        assert_eq!(balance(&third), U256::one());
+        assert_eq!(
+            third.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(5))
+        );
+
+        let child = commit_child(&store, &genesis).await;
+        let after = StoreVmDatabase::new_with_state_view(store.clone(), child).unwrap();
+        assert!(shared_state(&after).is_some());
+        assert_ne!(shared_state(&after), head_state);
+        assert_eq!(balance(&after), U256::from(2));
+        assert_eq!(
+            after.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(6))
+        );
+        assert_eq!(balance(&first), U256::one());
+        assert_eq!(
+            first.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(5))
+        );
+        let parent = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        assert_eq!(shared_state(&parent), None);
+        assert_eq!(balance(&parent), U256::one());
+    }
+
+    /// A state the node does not hold SHALL be reported as [`StoreVmDatabase::new`] reports
+    /// it.
+    #[tokio::test]
+    async fn a_missing_state_is_reported_as_without_a_view() {
+        let (store, genesis) = store_at_genesis().await;
+        let missing = BlockHeader {
+            state_root: H256::repeat_byte(0x42),
+            ..genesis
+        };
+        let Err(EvmError::DB(message)) =
+            StoreVmDatabase::new_with_state_view(store.clone(), missing.clone())
+        else {
+            panic!("a missing state opened");
+        };
+        let Err(EvmError::DB(expected)) = StoreVmDatabase::new(store, missing) else {
+            panic!("a missing state opened");
+        };
+        assert_eq!(message, expected);
     }
 }
