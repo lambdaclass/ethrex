@@ -76,8 +76,8 @@ mermaid.min.js
 
 bench-results/
 
-# AI tools. Eventually we might agree on a standard, but lets keep them personal for now
-Claude.md
+# AI tools. Shared CLAUDE.md files are committed; personal notes go in CLAUDE.local.md
+CLAUDE.local.md
 GEMINI.md
 openspec/
 .github/prompts/opsx-*
