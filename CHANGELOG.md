@@ -12,6 +12,10 @@
 
 ## Perf
 
+### 2026-12-04
+
+- Heavy-transaction discovery: an eligible single-transaction warming unit with a gas limit above 10M is discovered as warming starts, on a warm store as on a cold one (up to 6 rounds, 10 reruns per block, its reruns, small fetch batches and warming run stopping once execution reaches it), and read-ahead discovery answers the storage the cache lacks along a `1` → every byte set → `0` ladder, so batch claims, mints and payouts over many cold items fetch their state together instead of one key at a time.
+
 ### 2026-12-03
 
 - Wave 17 — cold-store classifier hardening, hybrid P-core affinity guard, priority-lane carry + coalesced trie warming, thread-pool consolidation, NUC mid-exec pre-collect deferral, and LEVM `SSTORE`/`CALL` optimizations (pure safe Rust except a Linux-only `!Send` `sched_setaffinity` RAII guard, zero DB schema changes):
