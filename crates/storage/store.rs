@@ -4861,7 +4861,19 @@ impl Store {
         // Every forkchoice update holds the forkchoice lock, and a deep reorg holds it from
         // before it installs its overlay until its own update, so the overlay seen here is
         // either that reorg's (already held) or one whose chain is canonical.
-        let (overlay, held_here) = {
+        //
+        // Without an overlay (the normal case) the gate is not taken, so a forkchoice update
+        // never waits for the worker. One cannot be installed meanwhile: installing takes
+        // the forkchoice lock this update holds.
+        let has_overlay = self
+            .trie_cache
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .overlay()
+            .is_some();
+        let (overlay, held_here) = if !has_overlay {
+            (None, false)
+        } else {
             let _gate = self.lock_persist_gate();
             let overlay = self
                 .trie_cache
@@ -6485,6 +6497,15 @@ impl Store {
     /// Removes the deep-reorg overlay and every layer built on it, after the canonical
     /// chain went back to the chain whose state is on disk.
     pub fn drop_reorg_overlay(&self) -> Result<(), StoreError> {
+        if self
+            .trie_cache
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .overlay()
+            .is_none()
+        {
+            return Ok(());
+        }
         let _gate = self.lock_persist_gate();
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         if guard.overlay().is_none() {
