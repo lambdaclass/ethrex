@@ -1,23 +1,37 @@
 //! Async file system utilities for snap sync
 //!
 //! Provides async wrappers around file system operations to avoid blocking the
-//! tokio runtime during disk I/O. `tokio::fs` is used for simple operations
-//! (internally delegates to `spawn_blocking`), while explicit `spawn_blocking`
-//! is used for `read_dir` to avoid async stream complexity.
+//! tokio runtime during disk I/O. Each runs the `std::fs` call on the blocking
+//! pool through `spawned_rt::tasks::spawn_blocking`, as `tokio::fs` does
+//! internally; unlike `tokio::fs`, that also works under Spawned's simulator,
+//! where it runs inline as one step.
 
 use std::path::{Path, PathBuf};
 
 use super::error::SnapError;
 
-/// Ensures a directory exists, creating it if necessary.
-pub async fn ensure_dir_exists(path: &Path) -> Result<(), SnapError> {
-    tokio::fs::create_dir_all(path)
+/// Runs `op` on `path` on the blocking pool and maps its error like the other
+/// helpers here. A panicking `op` reports the error `tokio::fs` reports for
+/// it ("background task failed").
+async fn blocking_fs<T, F>(operation: &'static str, path: &Path, op: F) -> Result<T, SnapError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Path) -> std::io::Result<T> + Send + 'static,
+{
+    let owned = path.to_path_buf();
+    spawned_rt::tasks::spawn_blocking(move || op(&owned))
         .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("background task failed")))
         .map_err(|e| SnapError::FileSystem {
-            operation: "create directory",
+            operation,
             path: path.to_path_buf(),
             kind: e.kind(),
         })
+}
+
+/// Ensures a directory exists, creating it if necessary.
+pub async fn ensure_dir_exists(path: &Path) -> Result<(), SnapError> {
+    blocking_fs("create directory", path, |p| std::fs::create_dir_all(p)).await
 }
 
 /// Reads all file paths from a directory, sorted alphabetically.
@@ -49,35 +63,17 @@ pub async fn read_dir_paths(dir: &Path) -> Result<Vec<PathBuf>, SnapError> {
 
 /// Reads the contents of a file asynchronously.
 pub async fn read_file(path: &Path) -> Result<Vec<u8>, SnapError> {
-    tokio::fs::read(path)
-        .await
-        .map_err(|e| SnapError::FileSystem {
-            operation: "read file",
-            path: path.to_path_buf(),
-            kind: e.kind(),
-        })
+    blocking_fs("read file", path, |p| std::fs::read(p)).await
 }
 
 /// Removes a single file asynchronously.
 pub async fn remove_file(path: &Path) -> Result<(), SnapError> {
-    tokio::fs::remove_file(path)
-        .await
-        .map_err(|e| SnapError::FileSystem {
-            operation: "remove file",
-            path: path.to_path_buf(),
-            kind: e.kind(),
-        })
+    blocking_fs("remove file", path, |p| std::fs::remove_file(p)).await
 }
 
 /// Removes a directory and all its contents asynchronously.
 pub async fn remove_dir_all(path: &Path) -> Result<(), SnapError> {
-    tokio::fs::remove_dir_all(path)
-        .await
-        .map_err(|e| SnapError::FileSystem {
-            operation: "remove directory",
-            path: path.to_path_buf(),
-            kind: e.kind(),
-        })
+    blocking_fs("remove directory", path, |p| std::fs::remove_dir_all(p)).await
 }
 
 #[cfg(test)]

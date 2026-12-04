@@ -10,7 +10,6 @@ use ethrex_p2p::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use spawned_rt::time::Instant;
 use std::time::Duration;
 
 /// Serializable peer data returned by the node's rpc
@@ -127,23 +126,30 @@ pub async fn add_peer(context: &mut RpcApiContext, request: &RpcRequest) -> Resu
     let server = peer_handler.initiator.clone();
     let node = parse(request)?;
 
-    let start = Instant::now();
     let runtime = Duration::from_secs(10);
 
     let cast_result = server.initiate(node.clone());
     // This loop is necessary because connections are asynchronous, so to check if the connection with the peer was actually
-    // established we need to wait.
-    loop {
-        if peer_is_connected(peer_handler, &node.enode_url()).await {
-            return serde_json::to_value(true).map_err(|error| RpcErr::Internal(error.to_string()));
+    // established we need to wait. The deadline and the polling sleeps share one timer.
+    let enode_url = node.enode_url();
+    let connected = match spawned_rt::tasks::timeout(runtime, async {
+        loop {
+            if peer_is_connected(peer_handler, &enode_url).await {
+                return true;
+            }
+            if cast_result.is_err() {
+                return false;
+            }
+            spawned_rt::tasks::sleep(Duration::from_millis(100)).await;
         }
-
-        if cast_result.is_err() || start.elapsed() >= runtime {
-            return serde_json::to_value(false)
-                .map_err(|error| RpcErr::Internal(error.to_string()));
-        }
-        let _ = spawned_rt::tasks::sleep(Duration::from_millis(100)).await;
-    }
+    })
+    .await
+    {
+        Ok(connected) => connected,
+        // One last look once the time is up, as the loop always took.
+        Err(_elapsed) => peer_is_connected(peer_handler, &enode_url).await,
+    };
+    serde_json::to_value(connected).map_err(|error| RpcErr::Internal(error.to_string()))
 }
 
 async fn peer_is_connected(peer_handler: &mut PeerHandler, enode_url: &str) -> bool {

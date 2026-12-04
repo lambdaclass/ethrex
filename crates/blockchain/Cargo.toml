@@ -48,6 +48,10 @@ c-kzg = ["ethrex-common/c-kzg", "ethrex-vm/c-kzg"]
 metrics = ["ethrex-metrics/transactions", "ethrex-metrics/metrics"]
 testing = []
 
+[lints.rust]
+# Set by Spawned's deterministic simulator builds (`make lint-sim`).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(spawned_sim)'] }
+
 [lints.clippy]
 unwrap_used = "deny"
 redundant_clone = "warn"

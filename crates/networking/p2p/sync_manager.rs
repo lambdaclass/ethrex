@@ -364,8 +364,18 @@ async fn was_recently_at_tip(store: &Store) -> bool {
 /// sync cycle would be wasted work. Re-reads the head on every poll so newer FCUs arriving
 /// during the wait are accounted for.
 async fn wait_for_newpayload_heal(store: &Store, last_fcu_head: &Arc<Mutex<H256>>) -> bool {
-    let deadline = spawned_rt::time::Instant::now() + NEWPAYLOAD_HEAL_WAIT;
-    while spawned_rt::time::Instant::now() < deadline {
+    // The deadline and the polling sleeps share one timer, so they agree under
+    // a paused Tokio clock and under the simulator's virtual one.
+    spawned_rt::tasks::timeout(
+        NEWPAYLOAD_HEAL_WAIT,
+        poll_newpayload_heal(store, last_fcu_head),
+    )
+    .await
+    .unwrap_or(false)
+}
+
+async fn poll_newpayload_heal(store: &Store, last_fcu_head: &Arc<Mutex<H256>>) -> bool {
+    loop {
         let head = match last_fcu_head.try_lock() {
             Ok(head) => *head,
             Err(_) => H256::zero(),
@@ -391,7 +401,6 @@ async fn wait_for_newpayload_heal(store: &Store, last_fcu_head: &Arc<Mutex<H256>
         }
         sleep(NEWPAYLOAD_HEAL_POLL).await;
     }
-    false
 }
 
 /// Whether a snap sync starting at `now` depends on `GetTrieNodes`, which decides whether

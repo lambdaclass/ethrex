@@ -74,6 +74,10 @@ l2 = ["dep:ethrex-storage-rollup", "dep:ethrex-l2-common"]
 test-utils = []
 metrics = ["dep:ethrex-metrics"]
 
+[lints.rust]
+# Set by Spawned's deterministic simulator builds (`make lint-sim`).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(spawned_sim)'] }
+
 [lints.clippy]
 unwrap_used = "deny"
 redundant_clone = "warn"

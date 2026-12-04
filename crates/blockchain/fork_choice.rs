@@ -640,6 +640,19 @@ async fn reorg_apply_deep(
     // (marginal and layout-dependent in debug builds). The thread is scoped, so
     // borrows stay local; the FCU task blocks on it exactly as it did on the
     // inline loop.
+    //
+    // Known simulator limitation (Spawned determinism item D8, native threads
+    // as simulator tasks): the replay thread fetches each block through
+    // `Handle::block_on`, which Spawned's simulator only allows on the thread
+    // that owns the simulation. Fail with that reason rather than the
+    // simulator's generic `block_on` panic. Tokio builds are unaffected.
+    #[cfg(spawned_sim)]
+    assert!(
+        replay_iter.is_empty(),
+        "deep-reorg replay of {} blocks cannot run under Spawned's simulator: \
+         it runs on an OS thread that fetches through Handle::block_on (determinism D8)",
+        replay_iter.len()
+    );
     let handle = spawned_rt::tasks::Handle::current();
     std::thread::scope(|scope| {
         std::thread::Builder::new()

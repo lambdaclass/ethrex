@@ -254,7 +254,7 @@ impl DiscoveryServer {
         // Shutdown handler
         send_message_on(
             ctx.clone(),
-            spawned_rt::tasks::ctrl_c(),
+            crate::utils::shutdown_signal(),
             discovery_server_protocol::Shutdown,
         );
     }

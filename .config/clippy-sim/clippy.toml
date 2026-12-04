@@ -11,7 +11,11 @@
 # direct one. Under `--cfg spawned_sim` they are distinct items.
 #
 # Not listed: `tokio::task::id` / `tokio::task::Id` (spawned_rt has no
-# portable task id type yet) and `tokio::net` (sockets, a later step).
+# portable task id type yet), `tokio::net` (sockets, a later step) and
+# `tokio::task::unconstrained` (under the simulator `spawned_rt`'s is Tokio's
+# own, so it is not an escape), and building or blocking on a Tokio
+# `Runtime`: every `#[tokio::test]` expands to that, and these crates build no
+# runtime of their own.
 #
 # Clippy reads one config per crate, so this file also repeats the settings of
 # the repository's clippy.toml files that the lint run would otherwise lose.
@@ -59,8 +63,48 @@ reason = "spawns a direct Tokio task; track the future and spawn it through spaw
 replacement = "spawned_rt::tasks::spawn(tracker.track_future(..))"
 
 [[disallowed-methods]]
+path = "tokio_util::task::TaskTracker::spawn_on"
+reason = "spawns a direct Tokio task; track the future and spawn it through spawned_rt"
+replacement = "spawned_rt::tasks::spawn(tracker.track_future(..))"
+
+[[disallowed-methods]]
 path = "tokio_util::task::TaskTracker::spawn_blocking"
-reason = "spawns a direct Tokio blocking task"
+reason = "spawns a direct Tokio blocking task; keep a tracker token in the closure so shutdown still waits for it"
+replacement = "let token = tracker.token(); spawned_rt::tasks::spawn_blocking(move || { let _token = token; .. })"
+
+[[disallowed-methods]]
+path = "tokio_util::task::TaskTracker::spawn_blocking_on"
+reason = "spawns a direct Tokio blocking task; keep a tracker token in the closure so shutdown still waits for it"
+replacement = "let token = tracker.token(); spawned_rt::tasks::spawn_blocking(move || { let _token = token; .. })"
+
+[[disallowed-methods]]
+path = "tokio::task::spawn_local"
+reason = "a local Tokio task escapes the simulator, which has no local task set"
+replacement = "spawned_rt::tasks::spawn"
+
+[[disallowed-methods]]
+path = "tokio::runtime::Handle::spawn"
+reason = "a direct Tokio task escapes the simulator"
+replacement = "spawned_rt::tasks::Handle::spawn"
+
+[[disallowed-methods]]
+path = "tokio::runtime::Handle::spawn_blocking"
+reason = "a direct Tokio blocking task escapes the simulator"
+replacement = "spawned_rt::tasks::Handle::spawn_blocking"
+
+[[disallowed-methods]]
+path = "tokio::runtime::Handle::block_on"
+reason = "blocks on a Tokio runtime outside the simulator"
+replacement = "spawned_rt::tasks::Handle::block_on"
+
+[[disallowed-methods]]
+path = "tokio::runtime::Runtime::spawn"
+reason = "a direct Tokio task escapes the simulator"
+replacement = "spawned_rt::tasks::Runtime::spawn"
+
+[[disallowed-methods]]
+path = "tokio::runtime::Runtime::spawn_blocking"
+reason = "a direct Tokio blocking task escapes the simulator"
 replacement = "spawned_rt::tasks::spawn_blocking"
 
 [[disallowed-methods]]
@@ -77,6 +121,11 @@ replacement = "spawned_rt::tasks::sleep_until"
 path = "tokio::time::timeout"
 reason = "Tokio timers do not run on virtual time"
 replacement = "spawned_rt::tasks::timeout"
+
+[[disallowed-methods]]
+path = "tokio::time::timeout_at"
+reason = "Tokio timers do not run on virtual time; spawned_rt has no timeout_at"
+replacement = "spawned_rt::tasks::timeout(deadline.saturating_duration_since(spawned_rt::time::Instant::now()), ..)"
 
 [[disallowed-methods]]
 path = "tokio::time::interval"
@@ -108,6 +157,104 @@ path = "tokio::signal::ctrl_c"
 reason = "signals do not exist in a simulation (spawned_rt's never completes there)"
 replacement = "spawned_rt::tasks::ctrl_c"
 
+# `tokio::fs` runs each call on Tokio's blocking pool, which the simulator
+# rejects. Run the `std::fs` call through spawned_rt's blocking path instead.
+
+[[disallowed-methods]]
+path = "tokio::fs::canonicalize"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::canonicalize(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::copy"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::copy(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::create_dir"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::create_dir(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::create_dir_all"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::create_dir_all(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::hard_link"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::hard_link(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::metadata"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::metadata(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::read"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::read(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::read_dir"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::read_dir(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::read_link"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::read_link(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::read_to_string"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::read_to_string(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::remove_dir"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::remove_dir(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::remove_dir_all"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::remove_dir_all(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::remove_file"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::remove_file(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::rename"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::rename(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::set_permissions"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::set_permissions(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::symlink"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::symlink(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::symlink_metadata"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::symlink_metadata(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::try_exists"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::try_exists(..))"
+
+[[disallowed-methods]]
+path = "tokio::fs::write"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking(move || std::fs::write(..))"
+
 [[disallowed-types]]
 path = "tokio::task::JoinSet"
 reason = "a Tokio JoinSet spawns direct Tokio tasks"
@@ -127,3 +274,18 @@ replacement = "spawned_rt::time::Instant"
 path = "tokio::time::Interval"
 reason = "Tokio timers do not run on virtual time"
 replacement = "spawned_rt::tasks::Interval"
+
+[[disallowed-types]]
+path = "tokio::fs::File"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "std::fs::File inside spawned_rt::tasks::spawn_blocking"
+
+[[disallowed-types]]
+path = "tokio::fs::OpenOptions"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "std::fs::OpenOptions inside spawned_rt::tasks::spawn_blocking"
+
+[[disallowed-types]]
+path = "tokio::fs::ReadDir"
+reason = "tokio::fs uses Tokio's blocking pool, outside the simulator"
+replacement = "std::fs::read_dir inside spawned_rt::tasks::spawn_blocking"
