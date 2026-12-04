@@ -79,7 +79,7 @@ fuzzing = []
 metrics = ["dep:ethrex-metrics"]
 
 [lints.rust]
-# Set by Spawned's deterministic simulator builds (`make lint-sim`).
+# Set by Spawned's deterministic simulator builds (`make lint-sim`, `make test-sim`).
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(spawned_sim)'] }
 
 [lints.clippy]
