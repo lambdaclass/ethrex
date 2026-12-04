@@ -31,6 +31,37 @@ fn verify_range_proof_of_absence() {
 }
 
 #[test]
+fn verify_range_rejects_keys_missing_before_first_key() {
+    let mut key_a = [0x10; 32];
+    key_a[31] = 0x01;
+    let mut key_b = [0x10; 32];
+    key_b[31] = 0x05;
+    let key_c = [0x20; 32];
+    let mut trie = Trie::new_temp();
+    for key in [key_a, key_b, key_c] {
+        trie.insert(key.to_vec(), vec![0x42; 40]).unwrap();
+    }
+    let root = trie.hash_no_commit(&NativeCrypto);
+
+    // The range starts below both keys of the 0x10.. subtree.
+    let mut start = [0x00; 32];
+    start[0] = 0x10;
+    let mut proof = trie.get_proof(&start.to_vec()).unwrap();
+    proof.extend(trie.get_proof(&key_c.to_vec()).unwrap());
+
+    // A range without the two keys between the start and 0x20.. is rejected.
+    let keys = &[H256(key_c)];
+    let values = &[vec![0x42; 40]];
+    assert!(verify_range(root, &H256(start), keys, values, &proof).is_err());
+
+    // The range with all three keys is accepted.
+    let keys = &[H256(key_a), H256(key_b), H256(key_c)];
+    let values = &[vec![0x42; 40], vec![0x42; 40], vec![0x42; 40]];
+    let fetch_more = verify_range(root, &H256(start), keys, values, &proof).unwrap();
+    assert!(!fetch_more);
+}
+
+#[test]
 fn verify_range_regular_case_only_branch_nodes() {
     // The trie will have keys and values ranging from 25-100
     // We will prove the range from 50-75
