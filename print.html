@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-d8fbd259.js";
+            window.path_to_searchindex_js = "searchindex-969f6e9c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6a3d26a.js"></script>
@@ -11022,7 +11022,7 @@ This eliminates code duplication and makes adding new database backends trivial.
 <li><a href="#ethereum-foundation-tests">Ethereum Foundation Tests</a></li>
 <li><a href="#hive-tests">Hive Tests</a></li>
 <li><a href="#assertoor-tests">Assertoor</a></li>
-<li><a href="#rust-tests">Rust Unit Tests</a></li>
+<li><a href="#rust-tests">Rust Unit Tests and Fuzzing</a></li>
 <li><a href="#load-tests">Load Tests</a></li>
 <li><a href="#rpc-load-tests">RPC Load Tests</a></li>
 </ul>
@@ -11371,6 +11371,81 @@ For more information about the different cli arguments check out the next sectio
 <p>For example:</p>
 <pre><code class="language-bash">make test CRATE="ethrex-blockchain"
 </code></pre>
+<h2 id="fuzzing"><a class="header" href="#fuzzing">Fuzzing</a></h2>
+<p>Every byte a peer sends goes through the RLP decoder (<code>crates/common/rlp</code>) and the RLPx
+code (<code>crates/networking/p2p/rlpx</code>): the handshake, the frame codec and the eth/snap/p2p
+message decoders. A panic, a hang or an unbounded allocation there can be triggered by
+any peer, so these decoders have coverage-guided fuzz targets (<a href="https://github.com/rust-fuzz/cargo-fuzz">cargo-fuzz</a> and
+libFuzzer, with AddressSanitizer) in <code>fuzz/</code> at the repository root.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Target</th><th>What it feeds</th><th>Into</th></tr>
+</thead>
+<tbody>
+<tr><td><code>rlp_decode</code></td><td>a selector byte, then RLP bytes</td><td>the decoder of the type the selector picks: integers of every width, <code>U256</code>, hashes, addresses, bytes, strings, lists, nested lists, tuples, every typed transaction envelope, headers, bodies, blocks, receipts (including an eth/68 <code>Receipts</code> body, decoded as the node decodes a peer’s), logs, withdrawals, block access lists, trie nodes</td></tr>
+<tr><td><code>rlp_roundtrip</code></td><td>the same</td><td>whatever decodes must re-encode to the same bytes, and decode back to the same value: RLP has exactly one encoding per value</td></tr>
+<tr><td><code>rlpx_frame</code></td><td>frames sealed by a peer with fixed session keys</td><td><code>RLPxCodec</code>’s frame decoder: header, frame-size bound, body, message id and message dispatch, delivered in arbitrary read sizes</td></tr>
+<tr><td><code>rlpx_handshake</code></td><td>auth and ack messages, EIP-8 and pre-EIP-8, ECIES-sealed to a fixed node key or raw</td><td>the node’s handshake reader, then session key derivation</td></tr>
+<tr><td><code>p2p_message</code></td><td>an eth and snap version, a message id and a payload</td><td><code>Message::decode</code>, the dispatch every connection runs</td></tr>
+<tr><td><code>block_headers</code></td><td>a <code>GetBlockHeaders</code> request</td><td><code>GetBlockHeaders::fetch_headers</code>, serving it from an in-memory chain; the response must stay within the limit and follow the requested start, step and direction</td></tr>
+</tbody>
+</table>
+</div>
+<p>The RLPx targets reach code behind the MAC and ECIES checks through the <code>fuzzing</code>
+feature of <code>ethrex-p2p</code>, which exposes a session and a handshake with fixed keys
+(<code>rlpx::connection::fuzzing</code>). Never enable it in a node build.</p>
+<h3 id="running-2"><a class="header" href="#running-2">Running</a></h3>
+<p>The fuzz crate is its own workspace, outside the root one, and builds with the nightly
+pinned in <code>fuzz/rust-toolchain.toml</code> (cargo-fuzz needs <code>-Zsanitizer</code>), so normal builds
+never need nightly. With <a href="https://rustup.rs">rustup</a>:</p>
+<pre><code class="language-bash">cargo install cargo-fuzz --version 0.13.2 --locked
+cd fuzz
+cargo fuzz list
+# Fuzz one target for 10 minutes. Out-of-memory (2 GiB) and 10 s hangs count as crashes.
+cargo fuzz run p2p_message corpus/p2p_message seeds/p2p_message -- \
+  -max_total_time=600 -rss_limit_mb=2048 -timeout=10 -dict=rlp.dict
+</code></pre>
+<p><code>rlp_roundtrip</code> shares the <code>rlp_decode</code> seeds (<code>seeds/rlp_decode</code>). Add <code>-jobs=4 -workers=4</code> to fuzz with four processes. libFuzzer writes the corpus it grows to
+<code>corpus/&lt;target&gt;</code> and any crashing input to <code>artifacts/&lt;target&gt;/</code>; both are ignored by
+git. Reproduce and minimize a crash with:</p>
+<pre><code class="language-bash">cargo fuzz run &lt;target&gt; artifacts/&lt;target&gt;/crash-&lt;hash&gt;
+cargo fuzz tmin &lt;target&gt; artifacts/&lt;target&gt;/crash-&lt;hash&gt;
+</code></pre>
+<p>A real bug gets a regression test in the crate that owns the decoder, decoding the
+minimized input, next to the fix.</p>
+<h3 id="seeds-coverage-and-planted-bugs"><a class="header" href="#seeds-coverage-and-planted-bugs">Seeds, coverage and planted bugs</a></h3>
+<ul>
+<li><code>fuzz/seeds/</code> holds starting inputs built from the repository’s fixtures (the
+<code>fixtures/blockchain</code> chains, real Hoodi headers, the test transactions in
+<code>crates/common/types</code>) and from one message of every eth/snap/p2p variant encoded by the
+node itself. Regenerate them with <code>cargo run --example gen_seeds</code> in <code>fuzz/</code>.
+<code>fuzz/rlp.dict</code> is a dictionary of RLP prefixes and wire constants.</li>
+<li><code>cargo test</code> in <code>fuzz/</code> checks that the targets keep up with the code: every <code>Message</code>
+variant must be reached by a <code>p2p_message</code> seed under every eth/snap version that
+carries it, and every RLP type by a seed. The variant list comes from a <code>match</code> with no
+wildcard arm in <code>rlpx::connection::fuzzing</code>, and the message ids from <code>Message::code</code>
+and <code>Message::decode</code>, so a new message type fails to compile until it is listed, and
+then fails the test until it has a sample and a seed.</li>
+<li><code>fuzz/planted/</code> holds patches that each reintroduce a bug a target must find. Pull
+requests check they still apply (<code>git apply --check</code>); if your change moves the code a
+patch touches, regenerate the patch. The nightly job applies each one and requires the
+target named before <code>--</code> in its file name to crash within 5 minutes, on that bug: every
+<code>Expect:</code> line in the patch header (a source path in the panic’s backtrace, a piece of
+its message) must appear in the fuzzer’s output.</li>
+</ul>
+<h3 id="ci"><a class="header" href="#ci">CI</a></h3>
+<p><code>.github/workflows/pr-daily_fuzz.yaml</code>
+builds the targets, runs the checks above and fuzzes each target for 60 s on pull
+requests that touch <code>crates/common/rlp</code>, <code>crates/common/types</code>,
+<code>crates/networking/p2p/rlpx</code> or <code>fuzz/</code>. Every night it fuzzes each target for 10
+minutes from the previous night’s corpus, uploads crashing inputs as workflow artifacts,
+and runs the planted bugs.</p>
+<p>The layout is what <a href="https://google.github.io/oss-fuzz/">OSS-Fuzz</a> expects from a Rust project (a cargo-fuzz crate, seed
+corpora and a dictionary), so enrolling would only need a <code>projects/ethrex</code> entry
+upstream with a <code>build.sh</code> that runs <code>cargo fuzz build -O</code> and copies the binaries,
+<code>seeds/&lt;target&gt;</code> zipped as <code>&lt;target&gt;_seed_corpus.zip</code>, and <code>rlp.dict</code> as
+<code>&lt;target&gt;.dict</code>.</p>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="load-tests"><a class="header" href="#load-tests">Load tests</a></h1>
 <p>Before starting, consider increasing the maximum amount of open files for the current shell with the following command:</p>
