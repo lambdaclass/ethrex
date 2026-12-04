@@ -13,22 +13,21 @@ use lru::LruCache;
 pub use mempool::MempoolTransaction;
 
 const MAX_SIGNER_CACHE_ENTRIES: usize = 100_000;
+const SIGNER_CACHE_SHARDS: usize = 64;
+const SIGNER_CACHE_ENTRIES_PER_SHARD: usize = MAX_SIGNER_CACHE_ENTRIES / SIGNER_CACHE_SHARDS;
 
-/// Global cache mapping transaction hash → recovered sender address.
-/// Keyed by tx hash (unique per transaction), so each entry is safe to reuse.
-/// Not suitable for EIP-7702 authorization tuples where the same message hash
-/// can correspond to different signers (the message excludes the signature).
-/// Uses LRU eviction to avoid periodic cold-start spikes from clearing all entries.
-///
-/// Lock with `.unwrap_or_else(|e| e.into_inner())` — a poisoned mutex just means
-/// a thread panicked mid-update; the LruCache invariants are maintained by the
-/// std Mutex (data is still accessible), and a missing entry only costs one
-/// redundant recovery, so it's safe to keep using.
-pub static GLOBAL_SIGNER_CACHE: LazyLock<Mutex<LruCache<H256, Address>>> = LazyLock::new(|| {
-    Mutex::new(LruCache::new(
-        NonZeroUsize::new(MAX_SIGNER_CACHE_ENTRIES).expect("MAX_SIGNER_CACHE_ENTRIES is non-zero"),
-    ))
-});
+/// Global sharded cache mapping transaction hash → recovered sender address.
+/// Sharded across 64 independent mutexes so parallel rayon sender recovery
+/// scales linearly without mutex contention.
+pub static GLOBAL_SIGNER_CACHE: LazyLock<[Mutex<LruCache<H256, Address>>; SIGNER_CACHE_SHARDS]> =
+    LazyLock::new(|| {
+        core::array::from_fn(|_| {
+            Mutex::new(LruCache::new(
+                NonZeroUsize::new(SIGNER_CACHE_ENTRIES_PER_SHARD)
+                    .expect("SIGNER_CACHE_ENTRIES_PER_SHARD is non-zero"),
+            ))
+        })
+    });
 use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
 use serde::{Serialize, ser::SerializeStruct};
 pub use serde_impl::{
@@ -213,7 +212,7 @@ impl RLPDecode for WrappedEIP4844Transaction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct LegacyTransaction {
     pub nonce: u64,
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
@@ -238,7 +237,21 @@ pub struct LegacyTransaction {
     pub sender_cache: OnceCell<Address>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for LegacyTransaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.nonce == other.nonce
+            && self.gas_price == other.gas_price
+            && self.gas == other.gas
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.v == other.v
+            && self.r == other.r
+            && self.s == other.s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP2930Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -266,7 +279,23 @@ pub struct EIP2930Transaction {
     pub cached_canonical: OnceCell<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for EIP2930Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.gas_price == other.gas_price
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP1559Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -294,7 +323,24 @@ pub struct EIP1559Transaction {
     pub cached_canonical: OnceCell<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for EIP1559Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP4844Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -327,7 +373,26 @@ pub struct EIP4844Transaction {
     pub cached_canonical: OnceCell<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for EIP4844Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas == other.gas
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.max_fee_per_blob_gas == other.max_fee_per_blob_gas
+            && self.blob_versioned_hashes == other.blob_versioned_hashes
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP7702Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -356,7 +421,26 @@ pub struct EIP7702Transaction {
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+
+impl PartialEq for EIP7702Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.authorization_list == other.authorization_list
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct PrivilegedL2Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -378,6 +462,21 @@ pub struct PrivilegedL2Transaction {
     pub sender_cache: OnceCell<Address>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+}
+
+impl PartialEq for PrivilegedL2Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.from == other.from
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -558,10 +657,26 @@ impl RLPEncode for Transaction {
         match self {
             Transaction::LegacyTransaction(t) => t.encode(buf),
             _ => {
-                let canonical = self.encode_canonical_to_vec();
-                <[u8] as RLPEncode>::encode(canonical.as_slice(), buf)
+                self.with_canonical_bytes(|canonical| {
+                    <[u8] as RLPEncode>::encode(canonical, buf);
+                });
             }
-        };
+        }
+    }
+
+    fn length(&self) -> usize {
+        match self {
+            Transaction::LegacyTransaction(t) => t.length(),
+            _ => {
+                let canonical_len = self
+                    .cached_canonical_cell()
+                    .and_then(|cell| cell.get().map(Vec::len))
+                    .unwrap_or_else(|| self.encode_canonical_len());
+                // Non-legacy EIP-2718 canonical bytes always have length >= 2 (1-byte type prefix
+                // + RLP list), so `bytes_length` never takes the single-byte <= 0x7f shortcut.
+                ethrex_rlp::encode::bytes_length(canonical_len, 0x80)
+            }
+        }
     }
 }
 
@@ -1245,10 +1360,10 @@ impl Transaction {
         sender_cache
             .get_or_try_init(|| {
                 let tx_hash = self.hash(crypto);
-                // Fast path: check process-level signer cache
-                let mut cache = GLOBAL_SIGNER_CACHE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let shard =
+                    &GLOBAL_SIGNER_CACHE[(tx_hash.0[0] as usize) & (SIGNER_CACHE_SHARDS - 1)];
+                // Fast path: check process-level sharded signer cache
+                let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(&addr) = cache.get(&tx_hash) {
                     return Ok(addr);
                 }
@@ -1256,7 +1371,7 @@ impl Transaction {
                 // Slow path: actual secp256k1 recovery
                 let sender = self.compute_sender(crypto)?;
                 // Store in global cache for future lookups (LRU evicts oldest on overflow)
-                GLOBAL_SIGNER_CACHE
+                shard
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .put(tx_hash, sender);
@@ -1667,6 +1782,52 @@ impl Transaction {
         *inner_hash.get_or_init(|| self.compute_hash(crypto))
     }
 
+    /// Pre-populates the cached transaction hash from already-computed canonical bytes
+    /// (identical to `self.encode_canonical_to_vec()`), avoiding a second canonical RLP
+    /// re-encoding when the caller already serialized the transaction (e.g. for the
+    /// transactions trie root). No-op for `PrivilegedL2Transaction`, which uses its own hash.
+    pub fn seed_hash_from_canonical(&self, canonical: &[u8], crypto: &dyn Crypto) -> Option<H256> {
+        let inner_hash = match self {
+            Transaction::LegacyTransaction(tx) => &tx.inner_hash,
+            Transaction::EIP2930Transaction(tx) => &tx.inner_hash,
+            Transaction::EIP1559Transaction(tx) => &tx.inner_hash,
+            Transaction::EIP4844Transaction(tx) => &tx.inner_hash,
+            Transaction::EIP7702Transaction(tx) => &tx.inner_hash,
+            Transaction::PrivilegedL2Transaction(_) => return None,
+            Transaction::FeeTokenTransaction(tx) => &tx.inner_hash,
+            Transaction::FrameTransaction(tx) => &tx.inner_hash,
+        };
+        Some(*inner_hash.get_or_init(|| H256(crypto.keccak256(canonical))))
+    }
+
+    /// Probes the process-level `GLOBAL_SIGNER_CACHE` for `tx_hash` and, on a hit, populates
+    /// this transaction's `sender_cache` without performing ECDSA recovery. Safe to call during
+    /// parallel payload decoding: misses are left uninitialized so consensus error ordering is
+    /// unchanged.
+    pub fn seed_sender_from_global_cache(&self, tx_hash: H256) {
+        let sender_cache = match self {
+            Transaction::LegacyTransaction(tx) => &tx.sender_cache,
+            Transaction::EIP2930Transaction(tx) => &tx.sender_cache,
+            Transaction::EIP1559Transaction(tx) => &tx.sender_cache,
+            Transaction::EIP4844Transaction(tx) => &tx.sender_cache,
+            Transaction::EIP7702Transaction(tx) => &tx.sender_cache,
+            Transaction::PrivilegedL2Transaction(tx) => &tx.sender_cache,
+            Transaction::FeeTokenTransaction(tx) => &tx.sender_cache,
+            Transaction::FrameTransaction(_) => return,
+        };
+        if sender_cache.get().is_some() {
+            return;
+        }
+        let shard = &GLOBAL_SIGNER_CACHE[(tx_hash.0[0] as usize) & (SIGNER_CACHE_SHARDS - 1)];
+        let hit = {
+            let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&tx_hash).copied()
+        };
+        if let Some(addr) = hit {
+            let _ = sender_cache.set(addr);
+        }
+    }
+
     pub fn gas_tip_cap(&self) -> U256 {
         self.max_priority_fee()
             .map(U256::from)
@@ -1803,7 +1964,7 @@ impl PrivilegedL2Transaction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct FeeTokenTransaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -1831,6 +1992,24 @@ pub struct FeeTokenTransaction {
     pub sender_cache: OnceCell<Address>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+}
+
+impl PartialEq for FeeTokenTransaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.fee_token == other.fee_token
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
 }
 
 /// EIP-8141 Frame Transaction mode
@@ -2019,7 +2198,7 @@ impl RLPDecode for FrameSignature {
 /// EIP-8141 Frame Transaction
 /// A transaction whose validity and gas payment are defined abstractly via frames.
 /// No ECDSA signature — sender is explicit. Authentication happens via APPROVE opcode.
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct FrameTransaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -2039,6 +2218,20 @@ pub struct FrameTransaction {
     pub inner_hash: OnceCell<H256>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+}
+
+impl PartialEq for FrameTransaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.sender == other.sender
+            && self.frames == other.frames
+            && self.signatures == other.signatures
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.max_fee_per_blob_gas == other.max_fee_per_blob_gas
+            && self.blob_versioned_hashes == other.blob_versioned_hashes
+    }
 }
 
 /// Intrinsic gas cost for frame transactions (EIP-8141)
@@ -2772,6 +2965,22 @@ mod canonic_encoding {
                 Transaction::PrivilegedL2Transaction(t) => t.encode(buf),
                 Transaction::FrameTransaction(t) => t.encode(buf),
             };
+        }
+
+        /// Invokes `f` with the canonical (EIP-2718) encoded bytes of this transaction,
+        /// borrowing the cached buffer without cloning for typed transactions.
+        pub fn with_canonical_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+            if let Some(cell) = self.cached_canonical_cell() {
+                let bytes = cell.get_or_init(|| {
+                    let mut buf = Vec::new();
+                    self.encode_canonical(&mut buf);
+                    buf
+                });
+                return f(bytes.as_slice());
+            }
+            let mut buf = Vec::new();
+            self.encode_canonical(&mut buf);
+            f(buf.as_slice())
         }
 
         /// Encodes a transaction in canonical format into a newly created buffer

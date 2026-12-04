@@ -230,12 +230,6 @@ impl RpcHandler for CallBundleRequest {
             return Err(RpcErr::ServerError("intrinsic gas too high".to_string()));
         }
 
-        let txs = self
-            .txs
-            .iter()
-            .map(|raw| decode_bundle_tx(raw))
-            .collect::<Result<Vec<_>, _>>()?;
-
         let Some(parent) = self
             .state_block_number
             .resolve_block_header(&context.storage)
@@ -260,18 +254,28 @@ impl RpcHandler for CallBundleRequest {
         };
         let header = call_bundle_header(&parent, &env);
         let chain_config = context.storage.get_chain_config();
-        validate_blobs(&txs, &header, &chain_config)?;
-
-        let txs: Vec<(Transaction, Address)> = txs
-            .into_iter()
-            .map(|bundle_tx| (bundle_tx.tx, bundle_tx.sender))
-            .collect();
+        // Acquire bounded queue + execution permit BEFORE cloning raw bundle transactions.
+        let permit =
+            crate::eth::acquire_rpc_evm_permit(None, "eth_callBundle queue timeout").await?;
+        let raw_txs = self.txs.clone();
         let blockchain = context.blockchain.clone();
-        let result =
-            tokio::task::spawn_blocking(move || blockchain.call_bundle(&parent, &header, &txs))
-                .await
-                .map_err(|error| RpcErr::Internal(error.to_string()))?
-                .map_err(call_bundle_error_to_rpc)?;
+        // Offload transaction RLP decoding, secp256k1 sender recovery, KZG blob validation,
+        // and bundle EVM execution together so up to 256 signed txs never block Tokio workers.
+        let result = crate::eth::spawn_rpc_evm_blocking(permit, move || {
+            let decoded = raw_txs
+                .iter()
+                .map(|raw| decode_bundle_tx(raw))
+                .collect::<Result<Vec<_>, _>>()?;
+            validate_blobs(&decoded, &header, &chain_config)?;
+            let txs: Vec<(Transaction, Address)> = decoded
+                .into_iter()
+                .map(|bundle_tx| (bundle_tx.tx, bundle_tx.sender))
+                .collect();
+            blockchain
+                .call_bundle(&parent, &header, &txs)
+                .map_err(call_bundle_error_to_rpc)
+        })
+        .await?;
         Ok(serde_json::to_value(CallBundleResponse::from(result))?)
     }
 }

@@ -78,20 +78,15 @@ impl Hook for DefaultHook {
                 && vm.env.config.fork >= Fork::Osaka
                 && vm.tx.gas_limit() > total_gas_cap
             {
-                return Err(VMError::TxValidation(
-                    TxValidationError::TxMaxGasLimitExceeded {
-                        tx_hash: vm.tx.hash(vm.crypto),
-                        tx_gas_limit: vm.tx.gas_limit(),
-                    },
-                ));
+                return Err(VMError::from(TxValidationError::TxMaxGasLimitExceeded {
+                    tx_hash: vm.tx.hash(vm.crypto),
+                    tx_gas_limit: vm.tx.gas_limit(),
+                }));
             }
         }
 
         // (1) GASLIMIT_PRICE_PRODUCT_OVERFLOW
-        let gaslimit_price_product = vm
-            .env
-            .gas_price
-            .checked_mul(vm.env.gas_limit.into())
+        let gaslimit_price_product = checked_mul_small(vm.env.gas_price, vm.env.gas_limit.into())
             .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
 
         validate_sender_balance(vm, sender_info.balance)?;
@@ -142,7 +137,7 @@ impl Hook for DefaultHook {
         }
 
         // (9) SENDER_NOT_EOA
-        if !vm.env.disable_sender_eoa_check {
+        if !vm.env.disable_sender_eoa_check && sender_info.code_hash != *EMPTY_KECCAK_HASH {
             let code = vm.db.get_code(sender_info.code_hash)?;
             validate_sender(sender_address, code.code())?;
         }
@@ -159,8 +154,10 @@ impl Hook for DefaultHook {
         // `try` around `set_delegation` + `prepare_dispatch`). Taken after the sender
         // nonce bump (7) and fee deduction (3) above so both survive a region
         // rollback, and before the type-4 auth handling below (the first region
-        // charge). See `VM::enter_prepare_region` / `VM::fail_prepare_region`.
-        vm.enter_prepare_region();
+        // charge). Pre-Amsterdam forks never call `fail_prepare_region()`.
+        if vm.env.config.fork >= Fork::Amsterdam {
+            vm.enter_prepare_region();
+        }
 
         // [EIP-7702]: https://eips.ethereum.org/EIPS/eip-7702
         // Transaction is type 4 if authorization_list is Some
@@ -362,10 +359,7 @@ impl Hook for DefaultHook {
             let gas_to_return = gas_limit
                 .checked_sub(effective_regular)
                 .ok_or(InternalError::Underflow)?;
-            let wei_return_amount = vm
-                .env
-                .gas_price
-                .checked_mul(U256::from(gas_to_return))
+            let wei_return_amount = checked_mul_small(vm.env.gas_price, U256::from(gas_to_return))
                 .ok_or(InternalError::Overflow)?;
             vm.increase_account_balance(vm.env.origin, wei_return_amount)?;
             return Ok(());
@@ -474,10 +468,7 @@ pub fn refund_sender(
         .checked_sub(gas_spent)
         .ok_or(InternalError::Underflow)?;
 
-    let wei_return_amount = vm
-        .env
-        .gas_price
-        .checked_mul(U256::from(gas_to_return))
+    let wei_return_amount = checked_mul_small(vm.env.gas_price, U256::from(gas_to_return))
         .ok_or(InternalError::Overflow)?;
 
     vm.increase_account_balance(vm.env.origin, wei_return_amount)?;
@@ -520,8 +511,7 @@ pub fn pay_coinbase(vm: &mut VM<'_>, gas_to_pay: u64) -> Result<(), VMError> {
         vm.env.gas_price.saturating_sub(vm.env.base_fee_per_gas)
     };
 
-    let coinbase_fee = U256::from(gas_to_pay)
-        .checked_mul(priority_fee_per_gas)
+    let coinbase_fee = checked_mul_small(U256::from(gas_to_pay), priority_fee_per_gas)
         .ok_or(InternalError::Overflow)?;
 
     // Per EIP-7928: Coinbase must appear in BAL when there's a user transaction,
@@ -534,6 +524,15 @@ pub fn pay_coinbase(vm: &mut VM<'_>, gas_to_pay: u64) -> Result<(), VMError> {
         recorder.record_touched_address(vm.env.coinbase);
     }
 
+    // The fee is a credit whatever the coinbase holds, so it is not a read of the transaction
+    // (see `GeneralizedDatabase::tx_reads`).
+    let paused = std::mem::replace(&mut vm.db.reads_paused, true);
+    let result = pay_coinbase_fee(vm, coinbase_fee);
+    vm.db.reads_paused = paused;
+    result
+}
+
+fn pay_coinbase_fee(vm: &mut VM<'_>, coinbase_fee: U256) -> Result<(), VMError> {
     // Only pay coinbase if there's actually a fee to pay.
     if !coinbase_fee.is_zero() {
         vm.increase_account_balance(vm.env.coinbase, coinbase_fee)?;
@@ -567,9 +566,7 @@ pub fn delete_self_destruct_accounts(vm: &mut VM<'_>) -> Result<(), VMError> {
     for address in &addresses {
         // Backup must be taken before mark_modified flips `exists` to true.
         let account_snapshot = vm.db.get_account(*address)?;
-        vm.current_call_frame
-            .call_frame_backup
-            .backup_account_info(*address, account_snapshot)?;
+        vm.state_journal.record_account(*address, account_snapshot);
 
         if vm.env.config.fork >= Fork::Amsterdam {
             // EIP-8246: preserve balance; clear nonce, code, and storage.
@@ -670,6 +667,7 @@ pub fn validate_min_gas_limit(vm: &mut VM<'_>, intrinsic: &IntrinsicGas) -> Resu
         .ok_or(InternalError::Overflow)?
         .checked_add(floor_base)
         .ok_or(InternalError::Overflow)?;
+    vm.cached_min_gas_used = Some(floor_cost_by_tokens);
 
     // EIP-8037 (Amsterdam+): Regular gas is capped at TX_MAX_GAS_LIMIT — reject if
     // intrinsic regular gas or calldata floor exceeds the cap (no amount of gas_limit
@@ -867,12 +865,11 @@ pub fn validate_sender_balance(vm: &mut VM<'_>, sender_balance: U256) -> Result<
 
     // For the transaction to be valid the sender account has to have a balance >= gas_price * gas_limit + value if tx is type 0 and 1
     // balance >= max_fee_per_gas * gas_limit + value + blob_gas_cost if tx is type 2 or 3
-    let gas_fee_for_valid_tx = vm
-        .env
-        .tx_max_fee_per_gas
-        .unwrap_or(vm.env.gas_price)
-        .checked_mul(vm.env.gas_limit.into())
-        .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
+    let gas_fee_for_valid_tx = checked_mul_small(
+        vm.env.tx_max_fee_per_gas.unwrap_or(vm.env.gas_price),
+        vm.env.gas_limit.into(),
+    )
+    .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
 
     let balance_for_valid_tx = gas_fee_for_valid_tx
         .checked_add(value)
@@ -883,6 +880,8 @@ pub fn validate_sender_balance(vm: &mut VM<'_>, sender_balance: U256) -> Result<
     if sender_balance < balance_for_valid_tx {
         return Err(TxValidationError::InsufficientAccountFunds.into());
     }
+    vm.db
+        .observe_balance_at_least(vm.env.origin, sender_balance, balance_for_valid_tx);
 
     Ok(())
 }

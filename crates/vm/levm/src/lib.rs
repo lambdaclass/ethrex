@@ -64,6 +64,7 @@
 //! }
 //! ```
 
+pub mod basic_block;
 pub mod call_frame;
 pub mod constants;
 pub mod db;
@@ -85,6 +86,7 @@ pub mod vm;
 pub use environment::*;
 pub mod account;
 pub mod execute_precompile;
+pub(crate) mod hash_memo;
 #[cfg(feature = "perf_opcode_timings")]
 pub mod timings;
 

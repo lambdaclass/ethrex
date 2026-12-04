@@ -12,9 +12,9 @@ use crate::error::MempoolError;
 use ethrex_common::{
     Address, H160, H256, U256,
     types::{
-        BYTES_PER_CELL, BlobTuple, BlobsBundle, BlockHeader, CELLS_PER_EXT_BLOB, ChainConfig,
-        FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, Fork, MempoolTransaction, Transaction, TxType,
-        kzg_commitment_to_versioned_hash,
+        BYTES_PER_CELL, Blob, BlobTuple, BlobsBundle, BlockHeader, CELLS_PER_EXT_BLOB, ChainConfig,
+        Commitment, FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, Fork, MempoolTransaction, Proof,
+        Transaction, TxType, kzg_commitment_to_versioned_hash,
     },
     utils::keccak,
 };
@@ -119,9 +119,9 @@ pub const RECENTLY_INCLUDED_TTL: Duration = Duration::from_secs(60);
 /// blobpool `datacap`) so memory is bounded regardless of blobs-per-tx.
 pub const MAX_BLOB_MEMPOOL_SIZE: usize = 512;
 
-/// Hashes [`Mempool::subscribe_new_transactions`] buffers for a subscriber that
-/// has not read them yet, the same as geth's `txChanSize`. A subscriber further
-/// behind skips the oldest ones.
+/// Transactions [`Mempool::subscribe_new_transactions`] buffers for a subscriber
+/// that has not read them yet, the same as geth's `txChanSize`. A subscriber
+/// further behind skips the oldest ones.
 pub const NEW_TRANSACTIONS_CAPACITY: usize = 4096;
 
 /// Keccak-256 hash of the canonical paymaster bytecode (EIP-8141).
@@ -724,9 +724,9 @@ pub struct Mempool {
     /// snapshotted the mempool, so it can decide whether a stale build is safe
     /// to return.
     tx_seq: AtomicU64,
-    /// The hash of every transaction added to the pool for broadcast. Private
+    /// Every transaction added to the pool for broadcast, with its hash. Private
     /// transactions are left out, as they are from P2P.
-    new_transactions: tokio::sync::broadcast::Sender<H256>,
+    new_transactions: tokio::sync::broadcast::Sender<(H256, MempoolTransaction)>,
     /// When true, the EIP-8070 sampler/provider state machine is active.
     /// When false (default), the node always acts as provider (p=1.0).
     pub blob_sampling_enabled: bool,
@@ -820,10 +820,12 @@ impl Mempool {
         }
     }
 
-    /// Receives the hash of every transaction added to the pool from now on,
+    /// Receives every transaction added to the pool from now on, with its hash,
     /// except private ones. Backs `eth_newPendingTransactionFilter` and
     /// `eth_subscribe("newPendingTransactions")`.
-    pub fn subscribe_new_transactions(&self) -> tokio::sync::broadcast::Receiver<H256> {
+    pub fn subscribe_new_transactions(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(H256, MempoolTransaction)> {
         self.new_transactions.subscribe()
     }
 
@@ -1047,6 +1049,7 @@ impl Mempool {
             inner.txs_order.push_back(hash);
         }
         let tx_nonce = transaction.nonce();
+        let announced = broadcast.then(|| transaction.clone());
         inner.txs_by_sender_nonce.insert((sender, tx_nonce), hash);
         inner.transaction_pool.insert(hash, transaction);
         // Private txs are held for local block building only: they never enter
@@ -1097,9 +1100,9 @@ impl Mempool {
         // already incorporated as "new since last build".
         self.tx_seq.fetch_add(1, Ordering::Release);
         self.tx_added.notify_waiters();
-        if broadcast {
+        if let Some(transaction) = announced {
             // An error only means nobody is subscribed.
-            let _ = self.new_transactions.send(hash);
+            let _ = self.new_transactions.send((hash, transaction));
         }
 
         Ok(())
@@ -1315,6 +1318,23 @@ impl Mempool {
         Ok(())
     }
 
+    /// Removes all included block transactions and records them in `recently_included` under a
+    /// single mempool write lock instead of acquiring the lock once per transaction.
+    pub fn remove_included_transactions(&self, hashes: Vec<H256>) -> Result<(), StoreError> {
+        let mut inner = self.write()?;
+        for hash in &hashes {
+            inner.remove_transaction_with_lock(hash)?;
+        }
+        let now = Instant::now();
+        inner
+            .recently_included
+            .retain(|_, noted| now.saturating_duration_since(*noted) < RECENTLY_INCLUDED_TTL);
+        inner
+            .recently_included
+            .extend(hashes.into_iter().map(|hash| (hash, now)));
+        Ok(())
+    }
+
     /// Applies the filter and returns a set of suitable transactions from the mempool.
     /// These transactions will be grouped by sender and sorted by nonce
     pub fn filter_transactions(
@@ -1368,7 +1388,7 @@ impl Mempool {
         for (_, tx) in tx_pool.iter() {
             txs_by_sender
                 .entry(tx.sender())
-                .or_insert_with(|| Vec::with_capacity(128))
+                .or_insert_with(|| Vec::with_capacity(1))
                 .push(tx.clone())
         }
 
@@ -1390,7 +1410,7 @@ impl Mempool {
             if filter(tx) {
                 txs_by_sender
                     .entry(tx.sender())
-                    .or_insert_with(|| Vec::with_capacity(128))
+                    .or_insert_with(|| Vec::with_capacity(1))
                     .push(tx.clone())
             }
         }
@@ -1738,26 +1758,48 @@ impl Mempool {
         Ok(blobs_bundle_pool.values().cloned().collect())
     }
 
+    /// Invokes `f` with borrowed blob tuples for `versioned_hashes` under a single read lock,
+    /// avoiding copying 128 KiB blobs and proof vectors when callers serialize directly.
+    pub fn with_blobs_data_by_versioned_hashes<T, F>(
+        &self,
+        versioned_hashes: &[H256],
+        f: F,
+    ) -> Result<T, MempoolError>
+    where
+        F: FnOnce(&[Option<(&Blob, &Commitment, &[Proof])>]) -> T,
+    {
+        let mempool = self.read()?;
+        let blobs_bundle_pool = &mempool.blobs_bundle_pool;
+        let blobs_bundle_by_versioned_hash = &mempool.blobs_bundle_by_versioned_hash;
+        let mut refs = Vec::with_capacity(versioned_hashes.len());
+        for vh in versioned_hashes {
+            let entry = blobs_bundle_by_versioned_hash
+                .get(vh)
+                .and_then(|h| h.iter().next())
+                .and_then(|(found_hash, inner_pos)| {
+                    blobs_bundle_pool
+                        .get(found_hash)
+                        .and_then(|b| b.get_blob_tuple_ref_by_index(*inner_pos))
+                });
+            refs.push(entry);
+        }
+        Ok(f(&refs))
+    }
+
     /// Returns blobs data (blob, commitment, proof) associated with the versioned hashes
     pub fn get_blobs_data_by_versioned_hashes(
         &self,
         versioned_hashes: &[H256],
     ) -> Result<Vec<Option<BlobTuple>>, MempoolError> {
-        let mempool = self.read()?;
-        let blobs_bundle_pool = &mempool.blobs_bundle_pool;
-        let blobs_bundle_by_versioned_hash = &mempool.blobs_bundle_by_versioned_hash;
-        let mut res = vec![None; versioned_hashes.len()];
-        for (idx, vh) in versioned_hashes.iter().enumerate() {
-            if let Some((found_hash, inner_pos)) = blobs_bundle_by_versioned_hash
-                .get(vh)
-                .and_then(|h| h.iter().next())
-            {
-                res[idx] = blobs_bundle_pool
-                    .get(found_hash)
-                    .and_then(|b| b.get_blob_tuple_by_index(*inner_pos))
-            }
-        }
-        Ok(res)
+        self.with_blobs_data_by_versioned_hashes(versioned_hashes, |refs| {
+            refs.iter()
+                .map(|entry| {
+                    entry.map(|(blob, commitment, proofs)| {
+                        (Box::new(*blob), *commitment, proofs.to_vec())
+                    })
+                })
+                .collect()
+        })
     }
 
     /// Return a cell for a specific `(tx_hash, blob_idx, column)` triple, or `None`
@@ -2432,10 +2474,11 @@ mod tests {
         mempool
             .add_transaction_no_broadcast(private, sender, dummy_mempool_tx(sender, 0), None, None)
             .unwrap();
+        let public_tx = dummy_mempool_tx(sender, 1);
         mempool
-            .add_transaction(public, sender, dummy_mempool_tx(sender, 1), None, None)
+            .add_transaction(public, sender, public_tx.clone(), None, None)
             .unwrap();
-        assert_eq!(new_transactions.try_recv(), Ok(public));
+        assert_eq!(new_transactions.try_recv(), Ok((public, public_tx)));
         assert!(new_transactions.try_recv().is_err());
     }
 

@@ -93,9 +93,10 @@ use ethrex_common::validate_block_access_list_size;
 use ethrex_common::{Address, H256, U256};
 pub use ethrex_common::{
     get_total_blob_gas, validate_block_access_list_hash, validate_block_pre_execution,
-    validate_gas_used, validate_receipts_root_and_logs_bloom, validate_requests_hash,
+    validate_burned_fees, validate_gas_used, validate_receipts_root_and_logs_bloom,
+    validate_requests_hash, validate_supplied_block_access_list,
 };
-use ethrex_crypto::NativeCrypto;
+use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_metrics::metrics;
 use ethrex_rlp::constants::RLP_NULL;
 use ethrex_rlp::decode::RLPDecode;
@@ -124,7 +125,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::sync::OnceLock;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, SyncSender, sync_channel};
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -166,7 +167,8 @@ const STATE_SHARD_PREFETCH_THRESHOLD: usize = 4;
 const STREAM_STORAGE_PREFETCH_THRESHOLD: usize = 4;
 // Cap on the per-worker, per-trie slot buffer before an opportunistic mid-routing
 // flush (one sorted `prefetch_sorted` + the inserts). Bounds transient memory for
-// very heavy single-account blocks; smaller buffers just flush once at RoutingDone.
+// very heavy single-account blocks; smaller buffers flush when the worker is idle after
+// the block warmer is done, and what is left at RoutingDone.
 const STREAM_STORAGE_FLUSH_BATCH: usize = 1024;
 /// Default mempool occupancy percentage (0-100) at which gapped-nonce
 /// transaction admission is denied. Set to 100 to disable the check.
@@ -176,17 +178,28 @@ pub const DEFAULT_GAP_ADMIT_OCCUPANCY_THRESHOLD: u8 = 90;
 #[cfg(feature = "rayon")]
 type TriePrefetchInput = (Vec<(Address, H256)>, Vec<Address>);
 
+/// Maximum pending values queued for off-thread drop before falling back to synchronous drop,
+/// preventing unbounded memory growth under sustained burst load.
+const DROP_QUEUE_CAP: usize = 64;
+
 /// Background thread for dropping large tree structures off the critical path.
 /// Accepts any `Send` value and drops it on a dedicated thread, avoiding
 /// recursive deallocation costs (~500us for state trie roots) on hot paths.
-static DROP_SENDER: LazyLock<Sender<Box<dyn Send>>> = LazyLock::new(|| {
-    let (tx, rx) = channel::<Box<dyn Send>>();
+static DROP_SENDER: LazyLock<SyncSender<Box<dyn Send>>> = LazyLock::new(|| {
+    let (tx, rx) = sync_channel::<Box<dyn Send>>(DROP_QUEUE_CAP);
     std::thread::Builder::new()
         .name("drop_thread".to_string())
         .spawn(move || for _ in rx {})
         .expect("failed to spawn drop thread");
     tx
 });
+
+/// Offloads dropping `val` to [`DROP_SENDER`] when queue capacity is available, falling back
+/// to synchronous drop on the calling thread when the drop queue is full.
+#[inline]
+fn defer_drop<T: Send + 'static>(val: T) {
+    let _ = DROP_SENDER.try_send(Box::new(val));
+}
 
 // Result type for execute_block_pipeline
 type BlockExecutionPipelineResult = (
@@ -291,6 +304,375 @@ pub struct Blockchain {
     /// Cache handoff slot from the mempool prewarmer to
     /// `execute_block_pipeline`; see `PrewarmedCache` and `crate::prewarm`.
     prewarmed: PrewarmedCache,
+    /// State cache entries left by the last executed block, brought up to its post-state,
+    /// for its child to start from; see `CarriedCache`.
+    carried: CarriedCache,
+    /// Single bounded latest-head coalesced worker for post-FCU mempool housekeeping
+    /// (`remove_stale_txs` + EIP-8141 frame-tx revalidation), keeping full-pool scans off
+    /// the synchronous `engine_forkchoiceUpdated` response path.
+    fcu_maintenance: FcuPoolMaintenance,
+}
+
+#[derive(Default)]
+struct FcuMaintenanceState {
+    generation: u64,
+    pending: Option<(u64, Block)>,
+    running: bool,
+}
+
+#[derive(Default)]
+struct FcuPoolMaintenance {
+    eviction_lock: std::sync::Mutex<()>,
+    state: std::sync::Mutex<FcuMaintenanceState>,
+}
+
+impl std::fmt::Debug for FcuPoolMaintenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (generation, running) = match self.state.lock() {
+            Ok(state) => (state.generation, state.running),
+            Err(_) => (0, false),
+        };
+        f.debug_struct("FcuPoolMaintenance")
+            .field("generation", &generation)
+            .field("running", &running)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct CarriedSlot {
+    state: Option<CarriedState>,
+    #[cfg(feature = "rayon")]
+    pending: Option<(u64, H256, Fork, ethrex_vm::backends::levm::CarriedEntries)>,
+    #[cfg(feature = "rayon")]
+    worker_running: bool,
+    #[cfg(feature = "rayon")]
+    generation: u64,
+}
+
+/// A block's state cache entries carried to its child. Keyed like [`PrewarmedEntry`] by
+/// the block the entries describe the state after, and by fork for the same reason.
+///
+/// Updates run asynchronously off the `engine_newPayload` critical path (so `carry_block_writes`
+/// and any `SELFDESTRUCT` `retain` / cap-reset drop never stall `VALID`), and `take_matching`
+/// never blocks the executor: if a child arrives before an earlier carry finishes, it simply
+/// treats the optional cache as a miss rather than waiting behind background I/O.
+#[derive(Default)]
+pub(crate) struct CarriedCache(Arc<std::sync::Mutex<CarriedSlot>>);
+
+pub(crate) struct CarriedState {
+    block_hash: H256,
+    fork: Fork,
+    entries: ethrex_vm::backends::levm::CarriedEntries,
+}
+
+impl CarriedCache {
+    fn take_matching(&self, parent_hash: H256, fork: Fork) -> Option<CarriedState> {
+        let mut slot = self.0.lock().ok()?;
+        if slot
+            .state
+            .as_ref()
+            .is_some_and(|s| s.block_hash == parent_hash && s.fork == fork)
+        {
+            slot.state.take()
+        } else {
+            None
+        }
+    }
+
+    fn store_async(
+        &self,
+        block_hash: H256,
+        fork: Fork,
+        entries: ethrex_vm::backends::levm::CarriedEntries,
+    ) {
+        #[cfg(feature = "rayon")]
+        {
+            // Coalesce into a single latest-pending slot so bursts of candidate/catch-up blocks
+            // never accumulate unbounded `CarriedEntries` in background queues or run
+            // `carry_block_writes` on already-superseded blocks.
+            let (spawn_worker, old_state, old_pending) = {
+                let Ok(mut slot) = self.0.lock() else {
+                    defer_drop(entries);
+                    return;
+                };
+                let old_state = slot.state.take();
+                slot.generation = slot.generation.wrapping_add(1);
+                let my_gen = slot.generation;
+                let old_pending = slot.pending.replace((my_gen, block_hash, fork, entries));
+                let spawn_worker = if !slot.worker_running {
+                    slot.worker_running = true;
+                    true
+                } else {
+                    false
+                };
+                (spawn_worker, old_state, old_pending)
+            };
+            if let Some(old) = old_state {
+                defer_drop(old);
+            }
+            if let Some(old) = old_pending {
+                defer_drop(old);
+            }
+            if !spawn_worker {
+                return;
+            }
+            let shared = self.0.clone();
+            let shared_fallback = self.0.clone();
+            let enqueued = ethrex_vm::backends::levm::spawn_warm_priority(move || {
+                struct ResetWorkerGuard {
+                    shared: Arc<std::sync::Mutex<CarriedSlot>>,
+                    active: bool,
+                }
+                impl Drop for ResetWorkerGuard {
+                    fn drop(&mut self) {
+                        if self.active
+                            && let Ok(mut slot) = self.shared.lock()
+                        {
+                            slot.worker_running = false;
+                        }
+                    }
+                }
+                let mut guard = ResetWorkerGuard {
+                    shared: shared.clone(),
+                    active: true,
+                };
+                loop {
+                    let next = {
+                        let Ok(mut slot) = shared.lock() else {
+                            return;
+                        };
+                        let Some(pending) = slot.pending.take() else {
+                            slot.worker_running = false;
+                            guard.active = false;
+                            return;
+                        };
+                        if pending.0 != slot.generation {
+                            // Already superseded before work began; drop without running.
+                            drop(slot);
+                            defer_drop(pending);
+                            continue;
+                        }
+                        pending
+                    };
+                    let (my_gen, hash, fork, entries) = next;
+                    let carried_entries = ethrex_vm::backends::levm::carry_block_writes(entries);
+                    let mut stale_entries = None;
+                    {
+                        let Ok(mut slot) = shared.lock() else {
+                            defer_drop(carried_entries);
+                            return;
+                        };
+                        if slot.generation == my_gen {
+                            slot.state = Some(CarriedState {
+                                block_hash: hash,
+                                fork,
+                                entries: carried_entries,
+                            });
+                        } else {
+                            stale_entries = Some(carried_entries);
+                        }
+                        if slot.pending.is_none() {
+                            slot.worker_running = false;
+                            guard.active = false;
+                            drop(slot);
+                            if let Some(stale) = stale_entries {
+                                defer_drop(stale);
+                            }
+                            return;
+                        }
+                    }
+                    if let Some(stale) = stale_entries {
+                        defer_drop(stale);
+                    }
+                }
+            });
+            if !enqueued {
+                // Background I/O queue is saturated: clear the pending carry job so
+                // `worker_running` never wedges and memory is freed immediately.
+                let dropped_pending = shared_fallback.lock().ok().and_then(|mut slot| {
+                    slot.worker_running = false;
+                    slot.pending.take()
+                });
+                if let Some(pending) = dropped_pending {
+                    defer_drop(pending);
+                }
+            }
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            let carried_entries = ethrex_vm::backends::levm::carry_block_writes(entries);
+            if let Ok(mut slot) = self.0.lock() {
+                if let Some(old) = slot.state.take() {
+                    defer_drop(old);
+                }
+                slot.state = Some(CarriedState {
+                    block_hash,
+                    fork,
+                    entries: carried_entries,
+                });
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for CarriedCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match self.0.lock() {
+            Ok(slot) => slot
+                .state
+                .as_ref()
+                .map(|state| (state.block_hash, state.fork)),
+            Err(_) => None,
+        };
+        f.debug_tuple("CarriedCache").field(&state).finish()
+    }
+}
+
+/// Shallowest trie level read when prefetching the paths of a block's speculative writes. The
+/// top levels are shared by every path and stay cached, so probing them only spends lookups.
+#[cfg(feature = "rayon")]
+const SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH: usize = 3;
+
+/// Maximum deduplicated storage slots queued for speculative trie-path prefetch per block.
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_SLOTS: usize = 2048;
+
+/// Maximum deduplicated accounts queued for speculative trie-path prefetch per block.
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_ACCOUNTS: usize = 1024;
+
+/// Flush threshold for coalesced speculative trie-path prefetch chunks so many small units
+/// do not fan out separate `TRIE_WARM_POOL` sweeps.
+#[cfg(feature = "rayon")]
+const SPECULATIVE_TRIE_CHUNK_SLOTS: usize = 64;
+
+#[cfg(feature = "rayon")]
+const SPECULATIVE_TRIE_CHUNK_ACCOUNTS: usize = 32;
+
+#[cfg(feature = "rayon")]
+fn dispatch_trie_warm_job(
+    storage: Store,
+    slots: Vec<(Address, H256)>,
+    accounts: Vec<Address>,
+    min_depth: usize,
+    trie_warm_done: Arc<AtomicBool>,
+) {
+    if slots.is_empty() && accounts.is_empty() {
+        return;
+    }
+    let expired = trie_warm_done.clone();
+    ethrex_vm::backends::levm::spawn_warm_io_expiring(expired, move || {
+        if trie_warm_done.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = storage.prefetch_trie_nodes(&slots, &accounts, min_depth);
+    });
+}
+
+#[cfg(feature = "rayon")]
+#[derive(Default)]
+struct SpeculativeTrieBatchState {
+    /// Seeded: contracts control raw storage slot keys.
+    seen_slots: SeededHashSet<(Address, H256)>,
+    seen_accounts: SeededHashSet<Address>,
+    pending_slots: Vec<(Address, H256)>,
+    pending_accounts: Vec<Address>,
+}
+
+/// Per-block deduplicating and coalescing buffer for speculative trie-path prefetching.
+/// Caps total keys per block and flushes in bounded chunks so small units cannot flood
+/// `warm-bg` or `TRIE_WARM_POOL`.
+#[cfg(feature = "rayon")]
+struct SpeculativeTrieBatch {
+    state: std::sync::Mutex<SpeculativeTrieBatchState>,
+    storage: Store,
+    trie_warm_done: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "rayon")]
+impl SpeculativeTrieBatch {
+    fn new(storage: Store, trie_warm_done: Arc<AtomicBool>) -> Self {
+        Self {
+            state: std::sync::Mutex::new(SpeculativeTrieBatchState::default()),
+            storage,
+            trie_warm_done,
+        }
+    }
+
+    fn record(&self, slots: Vec<(Address, H256)>, accounts: Vec<Address>) {
+        if self.trie_warm_done.load(Ordering::Acquire) {
+            return;
+        }
+        let to_flush = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            for slot in slots {
+                if state.seen_slots.len() >= MAX_SPECULATIVE_TRIE_SLOTS {
+                    break;
+                }
+                if state.seen_slots.insert(slot) {
+                    state.pending_slots.push(slot);
+                }
+            }
+            for account in accounts {
+                if state.seen_accounts.len() >= MAX_SPECULATIVE_TRIE_ACCOUNTS {
+                    break;
+                }
+                if state.seen_accounts.insert(account) {
+                    state.pending_accounts.push(account);
+                }
+            }
+            if state.pending_slots.len() >= SPECULATIVE_TRIE_CHUNK_SLOTS
+                || state.pending_accounts.len() >= SPECULATIVE_TRIE_CHUNK_ACCOUNTS
+            {
+                Some((
+                    std::mem::take(&mut state.pending_slots),
+                    std::mem::take(&mut state.pending_accounts),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((flush_slots, flush_accounts)) = to_flush {
+            dispatch_trie_warm_job(
+                self.storage.clone(),
+                flush_slots,
+                flush_accounts,
+                SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH,
+                self.trie_warm_done.clone(),
+            );
+        }
+    }
+
+    fn flush_remaining(&self) {
+        if self.trie_warm_done.load(Ordering::Acquire) {
+            return;
+        }
+        let to_flush = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.pending_slots.is_empty() && state.pending_accounts.is_empty() {
+                None
+            } else {
+                Some((
+                    std::mem::take(&mut state.pending_slots),
+                    std::mem::take(&mut state.pending_accounts),
+                ))
+            }
+        };
+        if let Some((flush_slots, flush_accounts)) = to_flush {
+            dispatch_trie_warm_job(
+                self.storage.clone(),
+                flush_slots,
+                flush_accounts,
+                SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH,
+                self.trie_warm_done.clone(),
+            );
+        }
+    }
 }
 
 /// Newtype around the prewarmer's cache-handoff slot so `Blockchain` can keep
@@ -311,6 +693,8 @@ pub(crate) struct PrewarmedEntry {
     /// Fork the cache was warmed under.
     pub(crate) fork: Fork,
     pub(crate) cache: Arc<dyn ethrex_vm::backends::LevmDatabase>,
+    #[cfg(feature = "rayon")]
+    pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
 }
 
 impl std::fmt::Debug for PrewarmedCache {
@@ -623,6 +1007,8 @@ impl Blockchain {
             options: blockchain_opts,
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
+            carried: CarriedCache::default(),
+            fcu_maintenance: FcuPoolMaintenance::default(),
         }
     }
 
@@ -651,6 +1037,8 @@ impl Blockchain {
             },
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
+            carried: CarriedCache::default(),
+            fcu_maintenance: FcuPoolMaintenance::default(),
         }
     }
 
@@ -701,6 +1089,8 @@ impl Blockchain {
             options,
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
+            carried: CarriedCache::default(),
+            fcu_maintenance: FcuPoolMaintenance::default(),
         }
     }
 
@@ -799,6 +1189,7 @@ impl Blockchain {
             &NativeCrypto,
         )?;
         validate_requests_hash(&block.header, &chain_config, &execution_result.requests)?;
+        validate_burned_fees(&block.header, &chain_config, execution_result.burned_fees)?;
         if let Some(bal) = &bal {
             validate_block_access_list_hash(
                 &block.header,
@@ -913,20 +1304,94 @@ impl Blockchain {
             .and_then(|entry| {
                 let block_fork = self.storage.get_chain_config().fork(block.header.timestamp);
                 (entry.parent_hash == block.header.parent_hash && entry.fork == block_fork)
-                    .then_some(entry.cache)
+                    .then_some(entry)
             });
+        // Keep discovery enabled even when a mempool prewarmer cache is present:
+        // `warm_units_discovering` already skips every unit seeded from `prewarmed`, so only
+        // unseeded private/MEV/late-arriving transactions ever run discovery passes, and they
+        // need batched `io_uring` `multi_get` prefetch when touching cold NVMe slots.
+        #[cfg(feature = "rayon")]
+        let discovery = true;
+        #[cfg(feature = "rayon")]
+        let prewarmed_txs = prewarmed.as_ref().map(|e| e.prewarmed_txs.clone());
         let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> = match prewarmed {
-            Some(cache) => cache,
+            Some(entry) => entry.cache,
             None => Arc::new(CachingDatabase::new(
-                original_store,
+                original_store.clone(),
                 self.options.precompile_cache_enabled,
             )),
         };
+
+        // Start from the state the parent block's execution left cached, brought up to the
+        // parent's post-state. Only the sequential path records its state changes on the
+        // cache, and witness collection must start cold, as above.
+        let carry = bal.is_none() && !collect_witness;
+        // Execution recovers senders one at a time as it reaches them, relying on the warmer
+        // to recover them all in parallel first. Witness collection runs no warmer, so recover
+        // them in parallel here instead; a failure is reported by execution.
+        if collect_witness {
+            let _ = block.body.get_transactions_with_sender(&NativeCrypto);
+        }
+        let carried = &self.carried;
+        let block_fork = chain_config.fork(block.header.timestamp);
+        // Without a BAL, execution takes the warmer's result for each transaction that read
+        // nothing an earlier transaction changed. Witness collection runs no warmer.
+        let warmed_owned = (bal.is_none() && !collect_witness)
+            .then(|| ethrex_vm::backends::levm::WarmedTxs::new(block.body.transactions.len()));
+        let warmed = warmed_owned.as_ref();
+        // Register parent store identity synchronously BEFORE spawning the warmer or starting
+        // execution so `same_parent_store` is guaranteed true from TX 0 even without prewarm.
+        #[cfg(feature = "rayon")]
+        if let Some(warmed) = warmed {
+            warmed.set_parent_store(&caching_store);
+        }
+        #[cfg(feature = "rayon")]
+        if let (Some(warmed), Some(prewarmed_txs)) = (warmed, prewarmed_txs.as_deref())
+            && block_fork < Fork::Amsterdam
+        {
+            let seeded = warmed.seed_from_prewarmed(
+                &block.body.transactions,
+                &block.header,
+                &chain_config,
+                prewarmed_txs,
+                &NativeCrypto,
+            );
+            if seeded > 0 {
+                debug!(
+                    block = block.header.number,
+                    seeded,
+                    total = block.body.transactions.len(),
+                    "Seeded WarmedTxs from mempool prewarmer"
+                );
+            }
+        }
+        if carry
+            && let Some(state) = self
+                .carried
+                .take_matching(block.header.parent_hash, block_fork)
+        {
+            caching_store.seed_entries(state.entries);
+        }
 
         // Replace the VM's store with the caching version
         vm.db.store = caching_store.clone();
 
         let cancelled = AtomicBool::new(false);
+        #[cfg(feature = "rayon")]
+        let trie_warm_done = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "rayon")]
+        struct TrieWarmDoneGuard(Arc<AtomicBool>);
+        #[cfg(feature = "rayon")]
+        impl Drop for TrieWarmDoneGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        #[cfg(feature = "rayon")]
+        let _trie_warm_done_guard = TrieWarmDoneGuard(trie_warm_done.clone());
+        // Set once the block warmer is done; until then merkle workers leave storage slots
+        // buffered, so their trie reads don't compete with warming for the disk and cores.
+        let warming_done = AtomicBool::new(!cfg!(feature = "rayon"));
         // Witness collection also forces sequential execution: parallel lanes
         // re-read in-block-created state (e.g. a code deployed by an earlier
         // tx) from the logged store, while sequential execution serves it from
@@ -1036,12 +1501,27 @@ impl Blockchain {
         // Each thread that captures `bal` needs its own Arc clone (cheap pointer bump).
         #[cfg(feature = "rayon")]
         let bal_warmer = bal.clone();
+        // When a BAL block runs sequential warming without `WarmedTxs` reuse (`--no-bal-prefetch`
+        // + `--no-bal-parallel-exec`), share a block classifier sampler across the warmer and
+        // sequential executor and commit it only after both threads finish.
+        #[cfg(feature = "rayon")]
+        let bal_cold_sampler = (!collect_witness
+            && warmed.is_none()
+            && bal_warmer.is_some()
+            && !self.options.bal_prefetch_enabled
+            && !bal_parallel_exec_enabled)
+            .then(|| ethrex_vm::backends::levm::ColdBlockSampler::new(block.header.number));
+        #[cfg(feature = "rayon")]
+        let bal_cold_sampler_ref = bal_cold_sampler.as_ref();
 
         let (execution_result, merkleization_result, warmer_duration) = std::thread::scope(
             |s| -> Result<_, ChainError> {
                 #[cfg(feature = "rayon")]
                 let vm_type = vm.vm_type;
                 let cancelled_ref = &cancelled;
+                #[cfg(feature = "rayon")]
+                let trie_warm_done_for_warmer = trie_warm_done.clone();
+                let warming_done_ref = &warming_done;
                 #[cfg(feature = "rayon")]
                 let bal_prefetch_enabled = self.options.bal_prefetch_enabled;
                 #[cfg(feature = "rayon")]
@@ -1078,22 +1558,53 @@ impl Blockchain {
                                             vm_type,
                                             &NativeCrypto,
                                             cancelled_ref,
+                                            None,
+                                            None,
+                                            false,
+                                            None,
+                                            bal_cold_sampler_ref,
                                         ) {
                                             debug!("Block warming failed (non-fatal): {e}");
                                         }
                                     }
                                 } else {
-                                    // Pre-Amsterdam / P2P sync: speculative tx re-execution
+                                    // Pre-Amsterdam / P2P sync: speculative tx re-execution.
+                                    // Without a BAL the merkleizer's write set is unknown up
+                                    // front, so the warmer reports what each unit wrote and its
+                                    // deduplicated, coalesced trie paths are read on `warm-bg`
+                                    // (expiring automatically once this block finishes).
+                                    let trie_batch = SpeculativeTrieBatch::new(
+                                        self.storage.clone(),
+                                        trie_warm_done_for_warmer,
+                                    );
+                                    let warm_trie_paths =
+                                        |event: ethrex_vm::backends::levm::WarmWritesEvent| {
+                                            match event {
+                                            ethrex_vm::backends::levm::WarmWritesEvent::Batch {
+                                                slots,
+                                                accounts,
+                                            } => trie_batch.record(slots, accounts),
+                                            ethrex_vm::backends::levm::WarmWritesEvent::Flush => {
+                                                trie_batch.flush_remaining()
+                                            }
+                                        }
+                                        };
                                     if let Err(e) = LEVM::warm_block(
                                         block,
                                         caching_store,
                                         vm_type,
                                         &NativeCrypto,
                                         cancelled_ref,
+                                        Some(&warm_trie_paths),
+                                        warmed,
+                                        discovery,
+                                        Some(warming_done_ref),
+                                        None,
                                     ) {
                                         debug!("Block warming failed (non-fatal): {e}");
                                     }
                                 }
+                                warming_done_ref.store(true, Ordering::Relaxed);
                                 start.elapsed()
                             })
                             .map_err(|e| {
@@ -1101,34 +1612,41 @@ impl Blockchain {
                             })
                     })
                     .transpose()?;
-
-                // Warm the merkleizer's trie-node reads concurrently with execution
-                // instead of up front. Touches different CFs than execution, so no
-                // exec contention; as a high-queue-depth batch it races ahead of the
-                // merkleizer's per-account walk so those reads land warm. Best-effort:
-                // any node it misses is just cold-read by the walk. The scope joins it
-                // before the block returns, but it shares the trie-node cold reads with
-                // the merkleizer at higher aggregate queue depth, so it completes
-                // within the exec/merkle window rather than extending it.
                 #[cfg(feature = "rayon")]
-                let trie_prefetch_handle = match trie_prefetch_input {
-                    Some((slots, accounts)) => {
-                        let storage = &self.storage;
-                        std::thread::Builder::new()
-                            .name("block_executor_trie_prefetch".to_string())
-                            .spawn_scoped(s, move || {
-                                // Result deliberately discarded: this is best-effort
-                                // cache warming. A read error (or any node it fails to
-                                // warm) just means the merkleizer cold-reads that node;
-                                // it never affects block output, so a failure must not
-                                // propagate into block processing.
-                                let _ = storage.prefetch_trie_nodes(&slots, &accounts);
-                            })
-                            .inspect_err(|e| debug!("trie-node prefetch spawn failed: {e}"))
-                            .ok()
+                if warm_handle.is_none() {
+                    warming_done_ref.store(true, Ordering::Relaxed);
+                }
+                // Guarantee the warmer (including Wave-2 conflict re-warming) is cancelled and
+                // woken if spawning subsequent scoped threads fails, returns early, or panics.
+                struct WarmCancelGuard<'a> {
+                    cancelled: &'a AtomicBool,
+                    warmed: Option<&'a ethrex_vm::backends::levm::WarmedTxs>,
+                }
+                impl Drop for WarmCancelGuard<'_> {
+                    fn drop(&mut self) {
+                        self.cancelled.store(true, Ordering::Release);
+                        if let Some(warmed) = self.warmed {
+                            warmed.finish();
+                        }
                     }
-                    None => None,
+                }
+                let _warm_cancel_guard = WarmCancelGuard {
+                    cancelled: cancelled_ref,
+                    warmed,
                 };
+
+                // Warm the merkleizer's trie-node reads concurrently on the existing background
+                // I/O pool (no per-block OS thread spawn or `.join()` on the critical path).
+                #[cfg(feature = "rayon")]
+                if let Some((slots, accounts)) = trie_prefetch_input {
+                    dispatch_trie_warm_job(
+                        self.storage.clone(),
+                        slots,
+                        accounts,
+                        0,
+                        trie_warm_done.clone(),
+                    );
+                }
 
                 let max_queue_length_ref = &mut max_queue_length;
                 // Channel is needed whenever the merkleizer takes the streaming
@@ -1152,89 +1670,6 @@ impl Blockchain {
                         (Some(tx), Some(rx))
                     };
 
-                let execution_handle = std::thread::Builder::new()
-                    .name("block_executor_execution".to_string())
-                    .spawn_scoped(s, move || -> Result<_, ChainError> {
-                        // Cheap Arc pointer bump: `execute_block_pipeline` takes
-                        // ownership, but the header-commitment check below still needs
-                        // the input BAL on the parallel path (produced_bal == None).
-                        let header_bal = bal.clone();
-                        let result = vm.execute_block_pipeline(
-                            block,
-                            tx,
-                            queue_length_ref,
-                            bal,
-                            bal_parallel_exec_enabled,
-                        );
-                        cancelled_ref.store(true, Ordering::Relaxed);
-                        let (execution_result, produced_bal) = result?;
-
-                        // Validate execution went alright
-                        if let Err(e) =
-                            validate_gas_used(execution_result.block_gas_used, &block.header)
-                        {
-                            ethrex_vm::log_gas_used_mismatch(
-                                &execution_result.tx_gas_breakdowns,
-                                block.header.number,
-                                execution_result.block_gas_used,
-                                block.header.gas_used,
-                            );
-                            return Err(e.into());
-                        }
-                        validate_receipts_root_and_logs_bloom(
-                            &block.header,
-                            &execution_result.receipts,
-                            &NativeCrypto,
-                        )?;
-                        validate_requests_hash(
-                            &block.header,
-                            &chain_config,
-                            &execution_result.requests,
-                        )?;
-                        // EIP-7928 block_access_list_hash commitment check.
-                        //
-                        // Sequential Amsterdam path: rebuilds a BAL and returns
-                        // Some(produced_bal), so the full hash+index+size check runs here.
-                        //
-                        // Parallel Amsterdam path: uses the header BAL directly to drive
-                        // execution and returns produced_bal = None. The header BAL's
-                        // index/size are already validated inside execute_block_pipeline,
-                        // and content-equivalence (unread_storage_reads /
-                        // unaccessed_pure_accounts) plus the state_root comparison prove the
-                        // header BAL is the canonical one. The one thing those checks do NOT
-                        // bind is the header commitment itself, so we must compare
-                        // keccak(rlp(header_bal)) against header.block_access_list_hash here;
-                        // otherwise a block with a content-valid BAL but a forged commitment
-                        // is accepted on this path while every spec-conformant client (and
-                        // our own sequential/batch paths) rejects it. This is a pure hash
-                        // compare on a BAL already in memory; the parallel exec optimization
-                        // (no BAL rebuild) is preserved.
-                        //
-                        // Pre-Amsterdam blocks never record a BAL, so both arms are skipped.
-                        if let Some(bal) = &produced_bal {
-                            validate_block_access_list_hash(
-                                &block.header,
-                                &chain_config,
-                                bal,
-                                block.body.transactions.len(),
-                                &NativeCrypto,
-                            )?;
-                        } else if let Some(header_bal) = header_bal.as_deref()
-                            && chain_config.is_amsterdam_activated(block.header.timestamp)
-                            && !header_bal.matches_commitment(
-                                block.header.block_access_list_hash,
-                                &NativeCrypto,
-                            )
-                        {
-                            return Err(InvalidBlockError::BlockAccessListHashMismatch.into());
-                        }
-
-                        let exec_end_instant = Instant::now();
-                        Ok((execution_result, produced_bal, exec_end_instant))
-                    })
-                    .map_err(|e| {
-                        ChainError::Custom(format!("Failed to spawn execution thread: {e}"))
-                    })?;
                 let parent_header_ref = &parent_header; // Avoid moving to thread
                 // Merkleizer returns (list, streaming witness or None on BAL path, merkle_start, merkle_end).
                 type MerkleResult = Result<
@@ -1246,9 +1681,13 @@ impl Blockchain {
                     ),
                     StoreError,
                 >;
+                #[cfg(feature = "rayon")]
+                let merkle_trie_warm_done = Arc::clone(&trie_warm_done);
                 let merkleize_handle = std::thread::Builder::new()
                     .name("block_executor_merkleizer".to_string())
                     .spawn_scoped(s, move || -> MerkleResult {
+                        #[cfg(feature = "rayon")]
+                        let _merkle_trie_warm_guard = TrieWarmDoneGuard(merkle_trie_warm_done);
                         let merkle_start_instant = Instant::now();
                         // Merkleizer behavior MUST match the channel-creation decision above:
                         // a channel is created (and execution streams per-tx updates into it via
@@ -1286,6 +1725,7 @@ impl Blockchain {
                                 queue_length_ref,
                                 max_queue_length_ref,
                                 collect_witness,
+                                warming_done_ref,
                             )?,
                         };
                         let merkle_end_instant = Instant::now();
@@ -1299,14 +1739,132 @@ impl Blockchain {
                     .map_err(|e| {
                         ChainError::Custom(format!("Failed to spawn merkleizer thread: {e}"))
                     })?;
-                let execution_result = execution_handle.join().unwrap_or_else(|_| {
-                    Err(ChainError::Custom("execution thread panicked".to_string()))
-                });
+
+                // Run canonical block execution directly inline on the `block_executor` thread
+                // instead of spawning a fresh OS thread and immediately blocking on `.join()`.
+                // Keeps L1/L2 CPU caches and jemalloc thread caches warm across blocks and
+                // eliminates one `clone(2)` + stack mmap + scheduler wakeup per block, while
+                // preserving the per-block panic boundary so a panic cannot kill the worker.
+                let execution_result: Result<_, ChainError> =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _exec_cancel_guard = WarmCancelGuard {
+                            cancelled: cancelled_ref,
+                            warmed,
+                        };
+                        // Cheap Arc pointer bump: `execute_block_pipeline` takes
+                        // ownership, but the header-commitment check below still needs
+                        // the input BAL on the parallel path (produced_bal == None).
+                        let header_bal = bal.clone();
+                        // Pin sequential Core-0 block execution to allowed Intel hybrid P-cores
+                        // (after warmer & merkleizer threads are already spawned so they do not
+                        // inherit the narrower affinity mask). Reuse LEVM's exact executor-selection
+                        // predicate (`rayon` feature, BAL presence, Amsterdam fork, and config flag)
+                        // so pinning matches the path that actually runs. Restored on drop.
+                        let runs_sequential = ethrex_vm::backends::levm::will_run_sequential(
+                            bal.is_some(),
+                            chain_config.is_amsterdam_activated(block.header.timestamp),
+                            bal_parallel_exec_enabled,
+                        );
+                        // Ensure the process-wide `receipts-hasher` thread is initialized with
+                        // the default affinity mask before narrowing this thread to P-cores,
+                        // only when sequential execution will actually use it (>= 16 txs).
+                        #[cfg(feature = "rayon")]
+                        if runs_sequential && block.body.transactions.len() >= 16 {
+                            ethrex_vm::backends::levm::init_receipts_hasher();
+                        }
+                        let _pcore_pin =
+                            runs_sequential.then(ethrex_common::utils::HybridPCorePinGuard::enter);
+                        #[cfg(feature = "rayon")]
+                        let bal_exec_scope = bal_cold_sampler_ref
+                            .map(|_| ethrex_common::utils::backend_read_metrics::Scope::enter());
+                        let result = vm.execute_block_pipeline(
+                            block,
+                            tx,
+                            queue_length_ref,
+                            bal,
+                            bal_parallel_exec_enabled,
+                            warmed,
+                        );
+                        #[cfg(feature = "rayon")]
+                        if let (Some(sampler), Some(scope)) = (bal_cold_sampler_ref, bal_exec_scope)
+                        {
+                            let (disk, total) = scope.take();
+                            sampler.record_execution_reads(disk, total);
+                        }
+                        drop(_pcore_pin);
+                        drop(_exec_cancel_guard);
+                        let (execution_result, produced_bal) = result?;
+
+                        // Validate execution went alright
+                        if let Err(e) =
+                            validate_gas_used(execution_result.block_gas_used, &block.header)
+                        {
+                            ethrex_vm::log_gas_used_mismatch(
+                                &execution_result.tx_gas_breakdowns,
+                                block.header.number,
+                                execution_result.block_gas_used,
+                                block.header.gas_used,
+                            );
+                            return Err(e.into());
+                        }
+                        if let Some((receipts_root, logs_bloom)) =
+                            execution_result.precomputed_receipts_root_and_bloom
+                        {
+                            if receipts_root != block.header.receipts_root {
+                                return Err(InvalidBlockError::ReceiptsRootMismatch.into());
+                            }
+                            if logs_bloom != block.header.logs_bloom {
+                                return Err(InvalidBlockError::LogsBloomMismatch.into());
+                            }
+                        } else {
+                            validate_receipts_root_and_logs_bloom(
+                                &block.header,
+                                &execution_result.receipts,
+                                &NativeCrypto,
+                            )?;
+                        }
+                        validate_requests_hash(
+                            &block.header,
+                            &chain_config,
+                            &execution_result.requests,
+                        )?;
+                        validate_burned_fees(
+                            &block.header,
+                            &chain_config,
+                            execution_result.burned_fees,
+                        )?;
+                        // EIP-7928 block_access_list_hash commitment check (see comment in parallel path).
+                        if let Some(bal) = &produced_bal {
+                            validate_block_access_list_hash(
+                                &block.header,
+                                &chain_config,
+                                bal,
+                                block.body.transactions.len(),
+                                &NativeCrypto,
+                            )?;
+                        } else if let Some(header_bal) = header_bal.as_deref()
+                            && chain_config.is_amsterdam_activated(block.header.timestamp)
+                            && !header_bal.matches_commitment(
+                                block.header.block_access_list_hash,
+                                &NativeCrypto,
+                            )
+                        {
+                            return Err(InvalidBlockError::BlockAccessListHashMismatch.into());
+                        }
+
+                        let exec_end_instant = Instant::now();
+                        Ok((execution_result, produced_bal, exec_end_instant))
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(ChainError::Custom("execution thread panicked".to_string()))
+                    });
                 let merkleization_result = merkleize_handle.join().unwrap_or_else(|_| {
                     Err(StoreError::Custom(
                         "merkleization thread panicked".to_string(),
                     ))
                 });
+                #[cfg(feature = "rayon")]
+                trie_warm_done.store(true, Ordering::Release);
                 #[cfg(feature = "rayon")]
                 let warmer_duration = warm_handle
                     .map(|handle| {
@@ -1317,23 +1875,43 @@ impl Blockchain {
                             .unwrap_or(Duration::ZERO)
                     })
                     .unwrap_or(Duration::ZERO);
+                #[cfg(feature = "rayon")]
+                if let Some(warmed) = warmed {
+                    warmed.finish_cold_classifier();
+                } else if let Some(sampler) = bal_cold_sampler_ref {
+                    sampler.finish();
+                }
                 #[cfg(not(feature = "rayon"))]
                 let warmer_duration = Duration::ZERO;
-                // Best-effort prefetch: join so the scope's borrows end cleanly.
-                // The warming result is discarded, but surface a panic so a failing
-                // prefetch (e.g. a RocksDB error) is observable rather than silent.
-                #[cfg(feature = "rayon")]
-                if let Some(h) = trie_prefetch_handle
-                    && let Err(e) = h.join()
-                {
-                    warn!("trie-node prefetch thread panicked (best-effort, ignored): {e:?}");
-                }
                 Ok((execution_result, merkleization_result, warmer_duration))
             },
         )?;
+        // Offload dropping `WarmedTxs` (hundreds of tx read/write sets + overlay maps) off the
+        // `engine_newPayload` critical path.
+        if let Some(warmed_owned) = warmed_owned {
+            defer_drop(warmed_owned);
+        }
         let (account_updates_list, streaming_witness, merkle_start_instant, merkle_end_instant) =
             merkleization_result?;
         let (execution_result, produced_bal, exec_end_instant) = execution_result?;
+
+        // Extract carried entries AFTER `warm_handle.join()` and drop `vm.db.store`'s
+        // `CachingDatabase` ref BEFORE handing off to `carried.store_async`, so the
+        // background carry worker owns `prev_carried`'s `Arc` uniquely (`Arc::try_unwrap`)
+        // and merges deltas in place with zero clone.
+        let taken_entries = if carry {
+            vm.db.store.take_entries()
+        } else {
+            None
+        };
+        vm.db.store = original_store;
+        // Without `rayon`, `caching_store` was never moved into `warm_handle`; drop the local
+        // handle before `store_async` so `Arc::try_unwrap(prev_carried)` succeeds synchronously.
+        #[cfg(not(feature = "rayon"))]
+        drop(caching_store);
+        if let Some(entries) = taken_entries {
+            carried.store_async(block.hash(), block_fork, entries);
+        }
 
         // Witness collection forces the streaming merkleizer (synthesized
         // updates are disabled above), so the streaming witness is the only
@@ -1374,6 +1952,7 @@ impl Blockchain {
         queue_length: &AtomicUsize,
         max_queue_length: &mut usize,
         collect_witness: bool,
+        warming_done: &AtomicBool,
     ) -> Result<(AccountUpdatesList, Option<Vec<AccountUpdate>>), StoreError> {
         let parent_state_root = parent_header.state_root;
 
@@ -1390,6 +1969,17 @@ impl Blockchain {
         let (shutdown_tx, shutdown_rx) = cb::bounded::<()>(0);
         // Done channel: workers report completion status.
         let (done_tx, done_rx) = cb::unbounded::<Result<(), StoreError>>();
+
+        // On hybrid/low-core hosts (`<= 12` fast CPUs, e.g. 6P+8E NUCs), cap the number of
+        // merkle shards actively crunching trie I/O & Keccak *while execution is still streaming*
+        // (`!routing_complete`) so Core 0 never gets preempted or pushed onto an E-core.
+        // Once `FinishRouting` arrives (`merkle_drain`), all 16 shards run completely ungated.
+        // Permits are only ever held around non-blocking local trie work (never across `recv`),
+        // so deadlock between the 16 cross-communicating shards is impossible.
+        let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+        let merkle_exec_gate =
+            (fast_cpus <= 12).then(|| MerkleExecGate::new((fast_cpus / 2).clamp(2, 6)));
+        let merkle_exec_gate_ref = merkle_exec_gate.as_ref();
 
         // Run workers + coordination on the persistent pool.
         // Workers and watcher are spawned as pool tasks; the coordination logic
@@ -1412,6 +2002,8 @@ impl Blockchain {
                             i as u8,
                             all_senders,
                             shutdown_rx,
+                            warming_done,
+                            merkle_exec_gate_ref,
                         )
                     }));
                     let result = match result {
@@ -1500,6 +2092,13 @@ impl Blockchain {
                 }
             }
 
+            // Execution has finished streaming updates: lift the NUC merkle concurrency gate
+            // immediately and wake any waiting shard workers so queued drain work runs at full
+            // 16-shard parallelism without waiting for the `RoutingDone` barrier.
+            if let Some(gate) = merkle_exec_gate_ref {
+                gate.release_all();
+            }
+
             // Send FinishRouting — workers self-synchronize via RoutingDone exchange.
             for tx in &workers_tx {
                 tx.send(WorkerRequest::FinishRouting)
@@ -1535,13 +2134,22 @@ impl Blockchain {
             drop(workers_tx);
 
             let mut root = BranchNode::default();
-            let mut state_updates = Vec::new();
+            let mut collected: Vec<CollectedStateMsg> = Vec::with_capacity(16);
+            let mut total_state_nodes = 0usize;
+            let mut total_storage_nodes = 0usize;
+            for msg in gatherer_rx {
+                total_state_nodes += msg.state_nodes.len();
+                total_storage_nodes += msg.storage_nodes.len();
+                collected.push(msg);
+            }
+            let mut state_updates = Vec::with_capacity(total_state_nodes + 1);
+            storage_updates.reserve(total_storage_nodes);
             for CollectedStateMsg {
                 index,
                 subroot,
                 state_nodes,
                 storage_nodes,
-            } in gatherer_rx
+            } in collected
             {
                 storage_updates.extend(storage_nodes);
                 state_updates.extend(state_nodes);
@@ -1551,8 +2159,9 @@ impl Blockchain {
             let collapsed = self.collapse_root_node(parent_header, None, root)?;
             let state_trie_hash = if let Some(root) = collapsed {
                 let mut root = NodeRef::from(root);
-                let hash = root.commit(Nibbles::default(), &mut state_updates, &NativeCrypto);
-                let _ = DROP_SENDER.send(Box::new(root));
+                let hash =
+                    root.commit_sequential(Nibbles::default(), &mut state_updates, &NativeCrypto);
+                defer_drop(root);
                 hash.finalize(&NativeCrypto)
             } else {
                 state_updates.push((Nibbles::default(), vec![RLP_NULL]));
@@ -1608,20 +2217,21 @@ impl Blockchain {
         const STORAGE_SHARD_THRESHOLD: usize = 2048;
         let parent_state_root = parent_header.state_root;
 
-        // Build code updates and work items with pre-hashed addresses from the
-        // pre-synthesized map. No Stage A drain needed: the synthesis happened
-        // pre-scope at the call site.
+        // Build code updates and batch-hash addresses via SIMD Keccak-256.
         let mut code_updates: Vec<(H256, Code)> = Vec::new();
-        let mut accounts: Vec<(H256, BalSynthesisItem)> = Vec::with_capacity(prepared.len());
+        let mut raw_entries: Vec<(Address, BalSynthesisItem)> = Vec::with_capacity(prepared.len());
         for (addr, item) in prepared {
-            let hashed = keccak(addr);
             if let Some(ch) = item.code_hash
                 && let Some(ref code) = item.code
             {
                 code_updates.push((ch, code.clone()));
             }
-            accounts.push((hashed, item));
+            raw_entries.push((addr, item));
         }
+        let accounts: Vec<(H256, BalSynthesisItem)> = raw_entries
+            .into_iter()
+            .map(|(addr, item)| (keccak(addr), item))
+            .collect();
 
         // === Stage B: Parallel per-account storage root computation ===
 
@@ -1674,103 +2284,86 @@ impl Blockchain {
             bin_weights[min_bin] += weight;
         }
 
-        // Compute storage roots in parallel
+        // Compute storage roots in parallel on the persistent `merkle_pool` (avoiding per-block OS
+        // thread spawns) with SIMD batched storage-key Keccak-256.
         let mut storage_roots: Vec<Option<H256>> = vec![None; accounts.len()];
         let mut storage_updates: Vec<(H256, Vec<TrieNode>)> = Vec::new();
 
-        std::thread::scope(|s| -> Result<(), StoreError> {
+        let active_bins: Vec<Vec<usize>> = bins.into_iter().filter(|b| !b.is_empty()).collect();
+        if !active_bins.is_empty() {
+            use rayon::prelude::*;
             let accounts_ref = &accounts;
-            let handles: Vec<_> = bins
-                .into_iter()
-                .enumerate()
-                .filter_map(|(worker_id, bin)| {
-                    if bin.is_empty() {
-                        return None;
-                    }
-                    Some(
-                        std::thread::Builder::new()
-                            .name(format!("bal_storage_worker_{worker_id}"))
-                            .spawn_scoped(
-                                s,
-                                move || -> Result<Vec<(usize, H256, Vec<TrieNode>)>, StoreError> {
-                                    let mut results: Vec<(usize, H256, Vec<TrieNode>)> = Vec::new();
-                                    // Open one state trie per worker for storage root lookups
-                                    let state_trie =
-                                        self.storage.open_state_trie(parent_state_root)?;
-                                    for idx in bin {
-                                        let (hashed_address, item) = &accounts_ref[idx];
-                                        if item.added_storage.is_empty() {
-                                            continue;
-                                        }
+            let bin_results: Vec<Vec<(usize, H256, Vec<TrieNode>)>> =
+                self.merkle_pool().install(|| {
+                    active_bins
+                        .into_par_iter()
+                        .map(
+                            |bin| -> Result<Vec<(usize, H256, Vec<TrieNode>)>, StoreError> {
+                                let mut results: Vec<(usize, H256, Vec<TrieNode>)> = Vec::new();
+                                // Open one state trie per worker for storage root lookups
+                                let state_trie = self.storage.open_state_trie(parent_state_root)?;
+                                for idx in bin {
+                                    let (hashed_address, item) = &accounts_ref[idx];
+                                    if item.added_storage.is_empty() {
+                                        continue;
+                                    }
 
-                                        let storage_root = match state_trie
-                                            .get(hashed_address.as_bytes())?
-                                        {
+                                    let storage_root =
+                                        match state_trie.get(hashed_address.as_bytes())? {
                                             Some(rlp) => AccountState::decode(&rlp)?.storage_root,
                                             None => *EMPTY_TRIE_HASH,
                                         };
-                                        let mut trie = self.storage.open_storage_trie(
-                                            *hashed_address,
-                                            parent_state_root,
-                                            storage_root,
-                                        )?;
+                                    let mut trie = self.storage.open_storage_trie(
+                                        *hashed_address,
+                                        parent_state_root,
+                                        storage_root,
+                                    )?;
 
-                                        // Pre-hash and sort by trie path so per-slot inserts
-                                        // walk the node arena in order, improving cache locality.
-                                        let mut hashed_storage: Vec<(H256, U256)> = item
-                                            .added_storage
+                                    // Pre-hash (SIMD batched when >= 2 slots) and sort by trie path
+                                    // so per-slot inserts walk the node arena in order.
+                                    let mut hashed_storage: Vec<(H256, U256)> = item
+                                        .added_storage
+                                        .iter()
+                                        .map(|(k, v)| (keccak(k), *v))
+                                        .collect();
+                                    hashed_storage.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+                                    if hashed_storage.len() >= STORAGE_PREFETCH_THRESHOLD {
+                                        let paths: Vec<Nibbles> = hashed_storage
                                             .iter()
-                                            .map(|(k, v)| (keccak(k), *v))
+                                            .map(|(k, _)| Nibbles::from_bytes(k.as_bytes()))
                                             .collect();
-                                        hashed_storage.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-                                        // Warm the touched subtrie breadth-first before the
-                                        // serial insert/remove loop below, using the same
-                                        // sorted key set/order the loop iterates. Hash-preserving
-                                        // (see `Trie::prefetch_sorted`); does not affect the
-                                        // resulting root or persisted node set.
-                                        if hashed_storage.len() >= STORAGE_PREFETCH_THRESHOLD {
-                                            let paths: Vec<Nibbles> = hashed_storage
-                                                .iter()
-                                                .map(|(k, _)| Nibbles::from_bytes(k.as_bytes()))
-                                                .collect();
-                                            trie.prefetch_sorted(&paths)?;
-                                        }
-
-                                        for (hashed_key, value) in &hashed_storage {
-                                            if value.is_zero() {
-                                                trie.remove(hashed_key.as_bytes())?;
-                                            } else {
-                                                trie.insert(
-                                                    hashed_key.as_bytes().to_vec(),
-                                                    value.encode_to_vec(),
-                                                )?;
-                                            }
-                                        }
-
-                                        let (root_hash, nodes) =
-                                            trie.collect_changes_since_last_hash(&NativeCrypto);
-                                        results.push((idx, root_hash, nodes));
+                                        trie.prefetch_sorted(&paths)?;
                                     }
-                                    Ok(results)
-                                },
-                            )
-                            .map_err(|e| StoreError::Custom(format!("spawn failed: {e}"))),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
 
-            for handle in handles {
-                let results = handle
-                    .join()
-                    .map_err(|_| StoreError::Custom("storage worker panicked".to_string()))??;
+                                    for (hashed_key, value) in &hashed_storage {
+                                        if value.is_zero() {
+                                            trie.remove(hashed_key.as_bytes())?;
+                                        } else {
+                                            trie.insert(
+                                                hashed_key.as_bytes().to_vec(),
+                                                value.encode_to_vec(),
+                                            )?;
+                                        }
+                                    }
+
+                                    let (root_hash, nodes) =
+                                        trie.collect_changes_since_last_hash(&NativeCrypto);
+                                    results.push((idx, root_hash, nodes));
+                                }
+                                Ok(results)
+                            },
+                        )
+                        .collect::<Result<Vec<_>, _>>()
+                })?;
+
+            for results in bin_results {
                 for (idx, root_hash, nodes) in results {
                     storage_roots[idx] = Some(root_hash);
-                    storage_updates.push((accounts_ref[idx].0, nodes));
+                    storage_updates.push((accounts[idx].0, nodes));
                 }
             }
-            Ok(())
-        })?;
+        }
 
         // === Stage B.5: Sharded storage root for hot accounts ===
         // Each call to compute_sharded_storage_root already saturates 16 cores,
@@ -1823,103 +2416,91 @@ impl Blockchain {
         let mut root = BranchNode::default();
         let mut state_updates = Vec::new();
 
-        // All 16 shard threads must run, even for empty shards: each worker
-        // opens the parent state trie and returns its existing subtree so the
-        // root can be correctly assembled via `collect_trie`. Skipping unchanged
-        // shards (unlike Stage B's filter_map) would leave holes in the root.
-        std::thread::scope(|s| -> Result<(), StoreError> {
-            let handles: Vec<_> = shards
-                .into_iter()
-                .enumerate()
-                .map(|(index, shard_items)| {
-                    std::thread::Builder::new()
-                        .name(format!("bal_state_shard_{index}"))
-                        .spawn_scoped(
-                            s,
-                            move || -> Result<(Box<BranchNode>, Vec<TrieNode>), StoreError> {
-                                let mut state_trie =
-                                    self.storage.open_state_trie(parent_state_root)?;
+        // All 16 shard tasks must run on the persistent `merkle_pool`, even for empty shards:
+        // each worker opens the parent state trie and returns its existing subtree so the root
+        // can be correctly assembled via `collect_trie`.
+        let shard_results: Vec<(Box<BranchNode>, Vec<TrieNode>)> = {
+            use rayon::prelude::*;
+            self.merkle_pool().install(|| {
+                shards
+                    .into_par_iter()
+                    .enumerate()
+                    .map(
+                        |(index, shard_items)| -> Result<(Box<BranchNode>, Vec<TrieNode>), StoreError> {
+                            let mut state_trie = self.storage.open_state_trie(parent_state_root)?;
 
-                                // Breadth-first batch-prefetch the account-trie nodes for
-                                // this shard's accounts before the serial get/insert loop,
-                                // so cold state-trie reads are issued per level instead of
-                                // one dependent read at a time. Sorted so adjacent paths
-                                // share fetched nodes; warming only, root is unchanged.
-                                if shard_items.len() >= STATE_SHARD_PREFETCH_THRESHOLD {
-                                    let mut addrs: Vec<H256> =
-                                        shard_items.iter().map(|i| i.hashed_address).collect();
-                                    addrs.sort_unstable();
-                                    let paths: Vec<Nibbles> = addrs
-                                        .iter()
-                                        .map(|a| Nibbles::from_bytes(a.as_bytes()))
-                                        .collect();
-                                    state_trie.prefetch_sorted(&paths)?;
-                                }
+                            if shard_items.len() >= STATE_SHARD_PREFETCH_THRESHOLD {
+                                let mut addrs: Vec<H256> =
+                                    shard_items.iter().map(|i| i.hashed_address).collect();
+                                addrs.sort_unstable();
+                                let paths: Vec<Nibbles> = addrs
+                                    .iter()
+                                    .map(|a| Nibbles::from_bytes(a.as_bytes()))
+                                    .collect();
+                                state_trie.prefetch_sorted(&paths)?;
+                            }
 
-                                for item in &shard_items {
-                                    let path = item.hashed_address.as_bytes();
+                            for item in &shard_items {
+                                let path = item.hashed_address.as_bytes();
 
-                                    // Load existing account state
-                                    let mut account_state = match state_trie.get(path)? {
+                                // Load existing account state
+                                let (mut account_state, existing_rlp) =
+                                    match state_trie.get(path)? {
                                         Some(rlp) => {
                                             let state = AccountState::decode(&rlp)?;
-                                            // Re-insert to materialize the trie path so
-                                            // collect_changes_since_last_hash includes this
-                                            // node in the diff (needed for both updates and
-                                            // removals via collect_trie).
-                                            state_trie.insert(path.to_vec(), rlp)?;
-                                            state
+                                            (state, Some(rlp))
                                         }
-                                        None => AccountState::default(),
+                                        None => (AccountState::default(), None),
                                     };
 
-                                    if let Some(n) = item.nonce {
-                                        account_state.nonce = n;
-                                    }
-                                    if let Some(b) = item.balance {
-                                        account_state.balance = b;
-                                    }
-                                    if let Some(ch) = item.code_hash {
-                                        account_state.code_hash = ch;
-                                    }
-                                    if let Some(storage_root) = item.storage_root {
-                                        account_state.storage_root = storage_root;
-                                    }
-
-                                    // EIP-161: remove empty accounts (zero nonce, zero balance,
-                                    // empty code, empty storage) from the state trie.
-                                    if account_state != AccountState::default() {
-                                        state_trie
-                                            .insert(path.to_vec(), account_state.encode_to_vec())?;
-                                    } else {
-                                        state_trie.remove(path)?;
-                                    }
+                                if let Some(n) = item.nonce {
+                                    account_state.nonce = n;
+                                }
+                                if let Some(b) = item.balance {
+                                    account_state.balance = b;
+                                }
+                                if let Some(ch) = item.code_hash {
+                                    account_state.code_hash = ch;
+                                }
+                                if let Some(storage_root) = item.storage_root {
+                                    account_state.storage_root = storage_root;
                                 }
 
-                                collect_trie(index as u8, state_trie)
-                                    .map_err(|e| StoreError::Custom(format!("{e}")))
-                            },
-                        )
-                        .map_err(|e| StoreError::Custom(format!("spawn failed: {e}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                                // EIP-161: remove empty accounts (zero nonce, zero balance,
+                                // empty code, empty storage) from the state trie.
+                                if account_state != AccountState::default() {
+                                    state_trie
+                                        .insert(path.to_vec(), account_state.encode_to_vec())?;
+                                } else {
+                                    if let Some(rlp) = existing_rlp {
+                                        // Materialize the trie path before removal so
+                                        // collect_changes_since_last_hash records the diff.
+                                        state_trie.insert(path.to_vec(), rlp)?;
+                                    }
+                                    state_trie.remove(path)?;
+                                }
+                            }
 
-            for (i, handle) in handles.into_iter().enumerate() {
-                let (subroot, state_nodes) = handle
-                    .join()
-                    .map_err(|_| StoreError::Custom("state shard worker panicked".to_string()))??;
-                state_updates.extend(state_nodes);
-                root.choices[i] = subroot.choices[i].clone();
-            }
-            Ok(())
-        })?;
+                            collect_trie(index as u8, state_trie)
+                                .map_err(|e| StoreError::Custom(format!("{e}")))
+                        },
+                    )
+                    .collect::<Result<Vec<_>, _>>()
+            })?
+        };
+
+        for (i, (subroot, state_nodes)) in shard_results.into_iter().enumerate() {
+            state_updates.extend(state_nodes);
+            root.choices[i] = subroot.choices[i].clone();
+        }
 
         // === Stage D: Finalize root ===
         let state_trie_hash =
             if let Some(root) = self.collapse_root_node(parent_header, None, root)? {
                 let mut root = NodeRef::from(root);
-                let hash = root.commit(Nibbles::default(), &mut state_updates, &NativeCrypto);
-                let _ = DROP_SENDER.send(Box::new(root));
+                let hash =
+                    root.commit_sequential(Nibbles::default(), &mut state_updates, &NativeCrypto);
+                defer_drop(root);
                 hash.finalize(&NativeCrypto)
             } else {
                 state_updates.push((Nibbles::default(), vec![RLP_NULL]));
@@ -2558,6 +3139,23 @@ impl Blockchain {
         execution_result: BlockExecutionResult,
         commit_depth: Option<usize>,
     ) -> Result<(), ChainError> {
+        self.store_block_with_depth_and_parent_root(
+            block,
+            account_updates_list,
+            execution_result,
+            commit_depth,
+            None,
+        )
+    }
+
+    fn store_block_with_depth_and_parent_root(
+        &self,
+        block: Block,
+        account_updates_list: AccountUpdatesList,
+        execution_result: BlockExecutionResult,
+        commit_depth: Option<usize>,
+        parent_state_root: Option<H256>,
+    ) -> Result<(), ChainError> {
         // Check state root matches the one in block header
         validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
 
@@ -2568,14 +3166,18 @@ impl Blockchain {
             blocks: vec![block],
             code_updates: account_updates_list.code_updates,
             commit_depth,
-            // Per-block path: ack after staging so the next block's execution overlaps this
-            // block's flush. Memory is bounded by `commit_depth` and the persist channel.
+            // Per-block path: stage inline and flush asynchronously so the next block's
+            // execution overlaps this block's flush without waiting on in-flight commits.
             wait_for_flush: false,
         };
 
-        self.storage
-            .store_block_updates(update_batch)
-            .map_err(|e| e.into())
+        match parent_state_root {
+            Some(root) => self
+                .storage
+                .store_block_updates_with_parent_state_root(update_batch, root),
+            None => self.storage.store_block_updates(update_batch),
+        }
+        .map_err(|e| e.into())
     }
 
     pub fn add_block(&self, block: Block) -> Result<(), ChainError> {
@@ -2639,6 +3241,34 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
         commit_depth: usize,
     ) -> Result<Option<BlockAccessList>, ChainError> {
+        self.add_block_pipeline_bounded_with_body_check(block, bal, commit_depth, BodyCheck::Verify)
+    }
+
+    /// Same as [`add_block_pipeline_bounded`] for callers that have already verified
+    /// `validate_block_body(&block.header, &block.body, &NativeCrypto)` (such as
+    /// `ethrex import` / `import-bench`), avoiding a second full transaction/withdrawal
+    /// trie rebuild.
+    pub fn add_block_pipeline_bounded_verified(
+        &self,
+        block: Block,
+        bal: Option<Arc<BlockAccessList>>,
+        commit_depth: usize,
+    ) -> Result<Option<BlockAccessList>, ChainError> {
+        self.add_block_pipeline_bounded_with_body_check(
+            block,
+            bal,
+            commit_depth,
+            BodyCheck::DerivedFromBody,
+        )
+    }
+
+    fn add_block_pipeline_bounded_with_body_check(
+        &self,
+        block: Block,
+        bal: Option<Arc<BlockAccessList>>,
+        commit_depth: usize,
+        body_check: BodyCheck,
+    ) -> Result<Option<BlockAccessList>, ChainError> {
         let fallback_block = bal.as_ref().map(|_| block.clone());
         let (produced_bal, _, result) = match self.add_block_pipeline_inner(
             block,
@@ -2646,7 +3276,7 @@ impl Blockchain {
             false,
             Some(commit_depth),
             None,
-            BodyCheck::Verify,
+            body_check,
         ) {
             Ok(outcome) => outcome,
             Err(ChainError::EvmError(EvmError::Custom(_))) if fallback_block.is_some() => {
@@ -2656,7 +3286,7 @@ impl Blockchain {
                     false,
                     Some(commit_depth),
                     None,
-                    BodyCheck::Verify,
+                    body_check,
                 )?;
                 result?;
                 return Ok(produced_bal);
@@ -2775,6 +3405,7 @@ impl Blockchain {
 
         // Decided before execution because `parent_header` is moved below; the banner
         // itself is only logged once the block is stored.
+        let parent_state_root = parent_header.state_root;
         let is_first_amsterdam_block = matches!(self.options.r#type, BlockchainType::L1)
             && !glamsterdam::shown()
             && glamsterdam::is_first_amsterdam_block(
@@ -2894,7 +3525,13 @@ impl Blockchain {
             }
         }
 
-        let result = self.store_block_with_depth(block, account_updates_list, res, commit_depth);
+        let result = self.store_block_with_depth_and_parent_root(
+            block,
+            account_updates_list,
+            res,
+            commit_depth,
+            Some(parent_state_root),
+        );
 
         let stored = Instant::now();
 
@@ -3203,6 +3840,29 @@ impl Blockchain {
         bals: &[Option<BlockAccessList>],
         cancellation_token: CancellationToken,
     ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
+        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::Verify)
+            .await
+    }
+
+    /// Same as [`add_blocks_in_batch`] for callers that already ran `validate_block_body`
+    /// on every block in `blocks`.
+    pub async fn add_blocks_in_batch_verified(
+        &self,
+        blocks: Vec<Block>,
+        bals: &[Option<BlockAccessList>],
+        cancellation_token: CancellationToken,
+    ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
+        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::DerivedFromBody)
+            .await
+    }
+
+    async fn add_blocks_in_batch_inner(
+        &self,
+        blocks: Vec<Block>,
+        bals: &[Option<BlockAccessList>],
+        cancellation_token: CancellationToken,
+        body_check: BodyCheck,
+    ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
         debug_assert!(
             bals.is_empty() || bals.len() == blocks.len(),
             "bals must be empty or aligned with blocks (bals={}, blocks={})",
@@ -3233,14 +3893,20 @@ impl Blockchain {
             let block_gas_used = block.header.gas_used;
             let block_tx_count = block.body.transactions.len();
 
-            // Pass the peer-provided BAL only if it matches the header commitment: on the pipeline
-            // path a matching BAL drives parallel execution and is persisted for eth/71 serving.
-            // A missing/mismatched BAL yields `None`, and the pipeline rebuilds it.
+            // Pass the peer-provided BAL only if it is the one the header commits to, in
+            // canonical order: on the pipeline path it drives parallel execution and is
+            // persisted for eth/71 serving. A missing or invalid BAL yields `None`, and the
+            // pipeline rebuilds it.
             let bal = bals
                 .get(i)
                 .and_then(|bal| bal.as_ref())
                 .filter(|bal| {
-                    bal.matches_commitment(block.header.block_access_list_hash, &NativeCrypto)
+                    validate_supplied_block_access_list(
+                        bal,
+                        block.header.block_access_list_hash,
+                        &NativeCrypto,
+                    )
+                    .is_ok()
                 })
                 .cloned()
                 .map(Arc::new);
@@ -3249,7 +3915,12 @@ impl Blockchain {
             // stays bounded (~DB_COMMIT_THRESHOLD) instead of growing with the sync range.
             // The now per-block granularity is why this uses DB_COMMIT_THRESHOLD (128), not
             // the batch-layer threshold.
-            if let Err(err) = self.add_block_pipeline_bounded(block, bal, DB_COMMIT_THRESHOLD) {
+            if let Err(err) = self.add_block_pipeline_bounded_with_body_check(
+                block,
+                bal,
+                DB_COMMIT_THRESHOLD,
+                body_check,
+            ) {
                 return Err((
                     err,
                     Some(BatchBlockProcessingFailure {
@@ -3519,10 +4190,140 @@ impl Blockchain {
             .iter()
             .map(|tx| tx.hash(&NativeCrypto))
             .collect();
-        for hash in &hashes {
-            self.mempool.remove_transaction(hash)?;
+        self.mempool.remove_included_transactions(hashes)
+    }
+
+    /// Advances the FCU mempool-maintenance generation immediately upon a canonical head
+    /// transition (holding `eviction_lock` so any in-flight sweep from an older head cannot
+    /// evict transactions after a reorg) and drops any stale queued maintenance work.
+    pub fn invalidate_fcu_pool_maintenance(&self) -> u64 {
+        let (generation, _) = self.invalidate_fcu_pool_maintenance_returning_pending();
+        generation
+    }
+
+    pub(crate) fn invalidate_fcu_pool_maintenance_returning_pending(&self) -> (u64, Option<Block>) {
+        let _evict = self
+            .fcu_maintenance
+            .eviction_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .fcu_maintenance
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        let prev_pending = state.pending.take().map(|(_, block)| block);
+        (state.generation, prev_pending)
+    }
+
+    pub(crate) fn restore_fcu_pool_maintenance_if_unchanged(
+        &self,
+        expected_generation: u64,
+        block: Block,
+    ) {
+        let mut state = self
+            .fcu_maintenance
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation == expected_generation && state.pending.is_none() && state.running {
+            state.pending = Some((expected_generation, block));
         }
-        self.mempool.note_included_txs(hashes)
+    }
+
+    /// Schedules best-effort post-FCU mempool housekeeping (`remove_stale_txs` and EIP-8141
+    /// frame-tx revalidation) on a single coalesced background blocking worker for the head
+    /// transition identified by `generation` (obtained from [`Self::invalidate_fcu_pool_maintenance`]).
+    ///
+    /// Ignores stale generations so an older enqueue can never overwrite a newer head, and
+    /// guarantees at most one worker is ever running concurrently.
+    pub fn enqueue_fcu_pool_maintenance(self: &Arc<Self>, generation: u64, block: Block) {
+        let should_spawn = {
+            let mut state = self
+                .fcu_maintenance
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation != generation {
+                return;
+            }
+            state.pending = Some((generation, block));
+            if state.running {
+                false
+            } else {
+                state.running = true;
+                true
+            }
+        };
+        if should_spawn {
+            let blockchain = Arc::clone(self);
+            tokio::task::spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
+        }
+    }
+
+    fn current_fcu_generation(&self) -> u64 {
+        self.fcu_maintenance
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
+    fn run_fcu_pool_maintenance_loop(self: Arc<Self>) {
+        struct RunningPanicGuard<'a> {
+            state: &'a std::sync::Mutex<FcuMaintenanceState>,
+            disarmed: bool,
+        }
+        impl Drop for RunningPanicGuard<'_> {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.running = false;
+                }
+            }
+        }
+        let mut guard = RunningPanicGuard {
+            state: &self.fcu_maintenance.state,
+            disarmed: false,
+        };
+
+        loop {
+            let next = {
+                let mut state = self
+                    .fcu_maintenance
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match state.pending.take() {
+                    Some(item) => Some(item),
+                    None => {
+                        state.running = false;
+                        guard.disarmed = true;
+                        None
+                    }
+                }
+            };
+            let Some((generation, block)) = next else {
+                return;
+            };
+
+            if let Err(err) = self.remove_stale_txs_for_generation(&block.header, Some(generation))
+            {
+                warn!("Failed to prune stale txs from mempool after fork choice: {err}");
+            }
+            if self.current_fcu_generation() != generation {
+                continue;
+            }
+            if let Err(err) = self.revalidate_frame_txs_for_generation(&block, Some(generation)) {
+                warn!(
+                    "Failed to revalidate pending frame txs from mempool after fork choice: {err}"
+                );
+            }
+        }
     }
 
     /// Drop pool txs with nonce below the sender's on-chain nonce at `head`.
@@ -3536,6 +4337,19 @@ impl Blockchain {
     /// L1 only: L2 privileged txs don't use the account nonce, so their nonce
     /// says nothing about whether they are stale.
     pub fn remove_stale_txs(&self, head: &BlockHeader) -> Result<(), StoreError> {
+        self.remove_stale_txs_for_generation(head, None)
+    }
+
+    fn remove_stale_txs_for_generation(
+        &self,
+        head: &BlockHeader,
+        expected_generation: Option<u64>,
+    ) -> Result<(), StoreError> {
+        if let Some(expected_gen) = expected_generation
+            && self.current_fcu_generation() != expected_gen
+        {
+            return Ok(());
+        }
         let lowest_nonces = self.mempool.lowest_nonce_by_sender()?;
         if lowest_nonces.is_empty() {
             return Ok(());
@@ -3556,6 +4370,17 @@ impl Blockchain {
             .collect();
         if stale.is_empty() {
             return Ok(());
+        }
+        if let Some(expected_gen) = expected_generation {
+            let _evict = self
+                .fcu_maintenance
+                .eviction_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.current_fcu_generation() != expected_gen {
+                return Ok(());
+            }
+            return self.mempool.remove_txs_below_nonce(&stale);
         }
         self.mempool.remove_txs_below_nonce(&stale)
     }
@@ -3582,6 +4407,14 @@ impl Blockchain {
     /// reconstructed (ties to existing TODO #797). A subsequent re-submission
     /// re-runs full admission and re-reserves.
     pub fn revalidate_frame_txs_after_block(&self, block: &Block) -> Result<(), StoreError> {
+        self.revalidate_frame_txs_for_generation(block, None)
+    }
+
+    fn revalidate_frame_txs_for_generation(
+        &self,
+        block: &Block,
+        expected_generation: Option<u64>,
+    ) -> Result<(), StoreError> {
         let pending = self.mempool.pending_frame_txs()?;
         // No-op when no frame tx is pending.
         if pending.is_empty() {
@@ -3620,7 +4453,30 @@ impl Blockchain {
             }
         };
 
+        let remove_if_current = |hash: &H256| -> Result<bool, StoreError> {
+            if let Some(expected_gen) = expected_generation {
+                let _evict = self
+                    .fcu_maintenance
+                    .eviction_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.current_fcu_generation() != expected_gen {
+                    return Ok(false);
+                }
+                self.mempool.remove_transaction(hash)?;
+                Ok(true)
+            } else {
+                self.mempool.remove_transaction(hash)?;
+                Ok(true)
+            }
+        };
+
         for (hash, _sender, paymaster) in pending {
+            if let Some(expected_gen) = expected_generation
+                && self.current_fcu_generation() != expected_gen
+            {
+                return Ok(());
+            }
             let Some(mempool_tx) = self.mempool.get_mempool_transaction_by_hash(hash)? else {
                 continue;
             };
@@ -3634,7 +4490,9 @@ impl Blockchain {
                 .expiry_deadline()
                 .is_some_and(|deadline| deadline < block.header.timestamp)
             {
-                self.mempool.remove_transaction(&hash)?;
+                if !remove_if_current(&hash)? {
+                    return Ok(());
+                }
                 continue;
             }
 
@@ -3643,7 +4501,9 @@ impl Blockchain {
                 Ok(prefix) => prefix,
                 Err(_) => {
                     // Structurally invalid against the current rules: evict.
-                    self.mempool.remove_transaction(&hash)?;
+                    if !remove_if_current(&hash)? {
+                        return Ok(());
+                    }
                     continue;
                 }
             };
@@ -3703,8 +4563,8 @@ impl Blockchain {
                 Err(_) => true,
             };
 
-            if evict {
-                self.mempool.remove_transaction(&hash)?;
+            if evict && !remove_if_current(&hash)? {
+                return Ok(());
             }
         }
 
@@ -4563,8 +5423,19 @@ fn flush_storage_buffer(
     // does in the per-slot insert path. A stable sort keeps equal keys in arrival
     // (tx) order so the final insert below applies the latest value last. Use
     // `sort_by` (stable), NOT `sort_unstable_by`, or duplicate slots regress.
+    if slots.len() > 1 {
+        slots.sort_by_key(|a| a.0);
+        let mut write = 0usize;
+        for read in 0..slots.len() {
+            if read + 1 < slots.len() && slots[read].0 == slots[read + 1].0 {
+                continue;
+            }
+            slots[write] = slots[read];
+            write += 1;
+        }
+        slots.truncate(write);
+    }
     if slots.len() >= STREAM_STORAGE_PREFETCH_THRESHOLD {
-        slots.sort_by(|a, b| a.0.cmp(&b.0));
         let paths: Vec<Nibbles> = slots
             .iter()
             .map(|(k, _)| Nibbles::from_bytes(k.as_bytes()))
@@ -4581,6 +5452,73 @@ fn flush_storage_buffer(
     Ok(())
 }
 
+/// Lightweight counting semaphore used on hybrid/low-core hosts (`<= 12` fast CPUs) to cap
+/// how many of the 16 merkle shard workers actively crunch trie I/O & Keccak *while block
+/// execution is still streaming*. Released immediately via [`Self::release_all`] once execution
+/// closes the update channel, and never held across channel `recv`, so deadlock is impossible.
+struct MerkleExecGate {
+    state: std::sync::Mutex<usize>,
+    cvar: std::sync::Condvar,
+    limit: usize,
+    released: AtomicBool,
+}
+
+struct MerkleExecPermit<'a>(&'a MerkleExecGate);
+
+impl MerkleExecGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(0),
+            cvar: std::sync::Condvar::new(),
+            limit: limit.max(1),
+            released: AtomicBool::new(false),
+        }
+    }
+
+    fn acquire(&self) -> Option<MerkleExecPermit<'_>> {
+        if self.released.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut active = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active >= self.limit && !self.released.load(Ordering::Acquire) {
+            active = self
+                .cvar
+                .wait(active)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if self.released.load(Ordering::Acquire) {
+            return None;
+        }
+        *active += 1;
+        Some(MerkleExecPermit(self))
+    }
+
+    fn release_all(&self) {
+        self.released.store(true, Ordering::Release);
+        let _guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cvar.notify_all();
+    }
+}
+
+impl Drop for MerkleExecPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        self.0.cvar.notify_one();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_subtrie(
     storage: Store,
     rx: cb::Receiver<WorkerRequest>,
@@ -4588,6 +5526,8 @@ fn handle_subtrie(
     index: u8,
     worker_senders: Vec<cb::Sender<WorkerRequest>>,
     shutdown_rx: cb::Receiver<()>,
+    warming_done: &AtomicBool,
+    exec_gate: Option<&MerkleExecGate>,
 ) -> Result<(), StoreError> {
     let mut state_trie = storage.open_state_trie(parent_state_root)?;
     let mut storage_nodes: Vec<(H256, Vec<TrieNode>)> = vec![];
@@ -4600,6 +5540,8 @@ fn handle_subtrie(
     let mut pre_collected_state: Vec<TrieNode> = vec![];
     let mut storage_tries: FxHashMap<H256, Trie> = Default::default();
     let mut pre_collected_storage: FxHashMap<H256, Vec<TrieNode>> = Default::default();
+    let mut dirty_storage_tries: FxHashSet<H256> = Default::default();
+    let mut state_dirty = false;
     // Per storage trie, slots buffered until they can be flushed as a prefetched
     // batch (see `flush_storage_buffer`). Value is (storage_root, pending slots).
     // Cleared on delete; fully drained before storage collection begins.
@@ -4669,22 +5611,54 @@ fn handle_subtrie(
                         return Err(StoreError::Custom("shard worker shutdown".into()));
                     }
                     if dirty {
-                        // Pre-collect state trie — safe during storage
-                        // collection too, since StorageShard resolution only
-                        // dirties specific paths that get re-committed later.
-                        let mut nodes = state_trie.commit_without_storing(&NativeCrypto);
-                        nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
-                        pre_collected_state.extend(nodes);
-                        if !collecting_storages {
-                            // Pre-collect storage tries (only when not draining)
-                            for (prefix, trie) in storage_tries.iter_mut() {
-                                let mut nodes = trie.commit_without_storing(&NativeCrypto);
-                                nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
-                                if !nodes.is_empty() {
-                                    pre_collected_storage
-                                        .entry(*prefix)
-                                        .or_default()
-                                        .extend(nodes);
+                        let _permit = exec_gate.and_then(|g| g.acquire());
+                        // Once warming is done, apply the buffered slots while execution
+                        // still runs, so the drain after its last update only has what
+                        // arrived since. Batches of one trie apply in arrival order, so the
+                        // last write still wins.
+                        if !collecting_storages && warming_done.load(Ordering::Relaxed) {
+                            for (prefix, (root, slots)) in storage_buffer.drain() {
+                                flush_storage_buffer(
+                                    &mut storage_tries,
+                                    &storage,
+                                    parent_state_root,
+                                    prefix,
+                                    root,
+                                    slots,
+                                )?;
+                                dirty_storage_tries.insert(prefix);
+                            }
+                        }
+                        // Pre-collect state & storage tries ONLY on high-core hosts where spare
+                        // cores are idle during execution (`exec_gate.is_none()`). On low-core /
+                        // hybrid NUCs (`exec_gate.is_some()`), keep overlapping `flush_storage_buffer`
+                        // leaf I/O above, but skip repeated mid-execution Keccak hashing so P-cores
+                        // stay free for Core-0 + Wave-1 and final `collect_trie` / `collect_and_send`
+                        // hashes each modified node once with 4/8-way SIMD batching.
+                        let defer_precollect = exec_gate.is_some();
+                        if !defer_precollect && state_dirty && !routing_complete {
+                            let mut nodes =
+                                state_trie.commit_without_storing_sequential(&NativeCrypto);
+                            nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
+                            pre_collected_state.extend(nodes);
+                            state_dirty = false;
+                        }
+                        if !defer_precollect
+                            && !collecting_storages
+                            && !dirty_storage_tries.is_empty()
+                        {
+                            // Pre-collect only storage tries modified since the last idle flush.
+                            for prefix in dirty_storage_tries.drain() {
+                                if let Some(trie) = storage_tries.get_mut(&prefix) {
+                                    let mut nodes =
+                                        trie.commit_without_storing_sequential(&NativeCrypto);
+                                    nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
+                                    if !nodes.is_empty() {
+                                        pre_collected_storage
+                                            .entry(prefix)
+                                            .or_default()
+                                            .extend(nodes);
+                                    }
                                 }
                             }
                         }
@@ -4713,20 +5687,24 @@ fn handle_subtrie(
                 removed,
                 removed_storage,
             } => {
+                let _permit = exec_gate.and_then(|g| g.acquire());
                 let senders = worker_senders
                     .as_ref()
                     .expect("ProcessAccount after collection started");
 
-                // Always load account to warm state trie during execution overlap
+                // Always load account to warm state trie during execution overlap.
+                // `state_trie.get()` does not populate resolved trie nodes (and FlatKeyValue
+                // bypasses trie nodes altogether), so for storage-only account updates prefetch
+                // the state-trie path now without marking the trie dirty.
                 match accounts.entry(prefix) {
                     Entry::Occupied(_) => {}
                     Entry::Vacant(vacant_entry) => {
+                        if info.is_none() && !account_storage.is_empty() {
+                            let _ = state_trie
+                                .prefetch_sorted(&[Nibbles::from_bytes(prefix.as_bytes())]);
+                        }
                         let account_state = match state_trie.get(prefix.as_bytes())? {
-                            Some(rlp) => {
-                                let state = AccountState::decode(&rlp)?;
-                                state_trie.insert(prefix.as_bytes().to_vec(), rlp)?;
-                                state
-                            }
+                            Some(rlp) => AccountState::decode(&rlp)?,
                             None => AccountState::default(),
                         };
                         vacant_entry.insert(account_state);
@@ -4745,6 +5723,7 @@ fn handle_subtrie(
                     } else {
                         state_trie.remove(path)?;
                     }
+                    state_dirty = true;
                 }
 
                 if removed || removed_storage {
@@ -4754,6 +5733,7 @@ fn handle_subtrie(
                     pre_collected_storage.remove(&prefix);
                     storage_buffer.remove(&prefix);
                     storage_tries.insert(prefix, Trie::new_temp());
+                    dirty_storage_tries.insert(prefix);
                     for (i, tx) in senders.iter().enumerate() {
                         if i as u8 != index {
                             tx.send(WorkerRequest::DeleteStorage(prefix))
@@ -4777,38 +5757,61 @@ fn handle_subtrie(
                         .unwrap_or(*EMPTY_TRIE_HASH);
 
                     let is_new = !expected_shards.contains_key(&prefix);
-                    for (key, value) in account_storage {
-                        let hashed_key = keccak(key);
-                        let bucket = hashed_key.as_fixed_bytes()[0] >> 4;
-                        *expected_shards.entry(prefix).or_insert(0u16) |= 1 << bucket;
-                        if bucket == index {
-                            // Local storage: buffer for a prefetched batch flush.
-                            let buf = storage_buffer
-                                .entry(prefix)
-                                .or_insert_with(|| (storage_root, Vec::new()));
-                            buf.1.push((hashed_key, value));
-                            if buf.1.len() >= STREAM_STORAGE_FLUSH_BATCH {
-                                let (root, slots) = storage_buffer
-                                    .remove(&prefix)
-                                    .expect("buffer just inserted");
-                                flush_storage_buffer(
-                                    &mut storage_tries,
-                                    &storage,
-                                    parent_state_root,
-                                    prefix,
-                                    root,
-                                    slots,
-                                )?;
+                    let mut route_slot =
+                        |hashed_key: H256, value: U256| -> Result<(), StoreError> {
+                            let bucket = hashed_key.as_fixed_bytes()[0] >> 4;
+                            *expected_shards.entry(prefix).or_insert(0u16) |= 1 << bucket;
+                            if bucket == index {
+                                // Local storage: buffer for a prefetched batch flush.
+                                let buf = storage_buffer
+                                    .entry(prefix)
+                                    .or_insert_with(|| (storage_root, Vec::new()));
+                                buf.1.push((hashed_key, value));
+                                if buf.1.len() >= STREAM_STORAGE_FLUSH_BATCH {
+                                    let (root, slots) = storage_buffer
+                                        .remove(&prefix)
+                                        .expect("buffer just inserted");
+                                    flush_storage_buffer(
+                                        &mut storage_tries,
+                                        &storage,
+                                        parent_state_root,
+                                        prefix,
+                                        root,
+                                        slots,
+                                    )?;
+                                    dirty_storage_tries.insert(prefix);
+                                }
+                            } else {
+                                senders[bucket as usize]
+                                    .send(WorkerRequest::MerklizeStorage {
+                                        prefix,
+                                        key: hashed_key,
+                                        value,
+                                        storage_root,
+                                    })
+                                    .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
                             }
-                        } else {
-                            senders[bucket as usize]
-                                .send(WorkerRequest::MerklizeStorage {
-                                    prefix,
-                                    key: hashed_key,
-                                    value,
-                                    storage_root,
-                                })
-                                .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
+                            Ok(())
+                        };
+                    if account_storage.len() >= 4 {
+                        // Use 4/8-way SIMD Keccak batching for multi-slot account updates.
+                        let items: Vec<(H256, U256)> = account_storage.into_iter().collect();
+                        let mut out_hashes = [[0u8; 32]; 8];
+                        for chunk in items.chunks(8) {
+                            let inputs: [&[u8]; 8] = std::array::from_fn(|j| {
+                                chunk.get(j).map_or(&[][..], |(k, _)| k.as_bytes())
+                            });
+                            NativeCrypto.keccak256_batch(
+                                &inputs[..chunk.len()],
+                                &mut out_hashes[..chunk.len()],
+                            );
+                            for (j, &(_, value)) in chunk.iter().enumerate() {
+                                route_slot(H256(out_hashes[j]), value)?;
+                            }
+                        }
+                    } else {
+                        for (key, value) in account_storage {
+                            route_slot(keccak(key), value)?;
                         }
                     }
                     if is_new {
@@ -4829,6 +5832,7 @@ fn handle_subtrie(
                     .or_insert_with(|| (storage_root, Vec::new()));
                 buf.1.push((key, value));
                 if buf.1.len() >= STREAM_STORAGE_FLUSH_BATCH {
+                    let _permit = exec_gate.and_then(|g| g.acquire());
                     let (root, slots) = storage_buffer
                         .remove(&prefix)
                         .expect("buffer just inserted");
@@ -4840,6 +5844,7 @@ fn handle_subtrie(
                         root,
                         slots,
                     )?;
+                    dirty_storage_tries.insert(prefix);
                 }
                 dirty = true;
             }
@@ -4848,6 +5853,7 @@ fn handle_subtrie(
                 pre_collected_storage.remove(&prefix);
                 storage_buffer.remove(&prefix);
                 storage_tries.insert(prefix, Trie::new_temp());
+                dirty_storage_tries.insert(prefix);
                 dirty = true;
             }
             WorkerRequest::FinishRouting => {
@@ -4912,15 +5918,25 @@ fn handle_subtrie(
                     // All shards received — resolve storage root
                     let mut state = storage_state.remove(&prefix).expect("shard without state");
                     let new_storage_root = if let Some(mut root) = state.storage_root {
-                        // Children from other shards need clear_hash to be re-committed.
-                        root.choices.iter_mut().for_each(NodeRef::clear_hash);
+                        // Only unreceived shards (which may hold a `branchify`-created child
+                        // whose emitted bytes were filtered out by `collect_trie`) need
+                        // `clear_hash()`. Received shards already emitted and memoized their
+                        // subroots into `state.nodes`.
+                        for (i, choice) in root.choices.iter_mut().enumerate() {
+                            if (*received & (1u16 << i)) == 0 {
+                                choice.clear_hash();
+                            }
+                        }
                         let collapsed =
                             collapse_root_node(&storage, parent_state_root, Some(prefix), *root)?;
                         if let Some(root) = collapsed {
                             let mut root = NodeRef::from(root);
-                            let hash =
-                                root.commit(Nibbles::default(), &mut state.nodes, &NativeCrypto);
-                            let _ = DROP_SENDER.send(Box::new(root));
+                            let hash = root.commit_sequential(
+                                Nibbles::default(),
+                                &mut state.nodes,
+                                &NativeCrypto,
+                            );
+                            defer_drop(root);
                             hash.finalize(&NativeCrypto)
                         } else {
                             state.nodes.push((Nibbles::default(), vec![RLP_NULL]));
@@ -4941,6 +5957,7 @@ fn handle_subtrie(
                         state_trie.remove(path)?;
                     }
 
+                    state_dirty = true;
                     dirty = true;
                     pending_storage_accounts -= 1;
                     if pending_storage_accounts == 0
@@ -5116,18 +6133,27 @@ fn branchify(node: Node) -> Box<BranchNode> {
 }
 
 fn collect_trie(index: u8, mut trie: Trie) -> Result<(Box<BranchNode>, Vec<TrieNode>), TrieError> {
-    let root = branchify(
-        trie.root_node()?
+    let root_node = trie.root_node()?;
+    // Detach `trie.root` BEFORE committing so `Arc::unwrap_or_clone` and `ensure_unique_dirty`
+    // see strong_count == 1 and never copy dirty branch/extension nodes.
+    trie.root = NodeRef::default();
+    let mut root = branchify(
+        root_node
             .map(Arc::unwrap_or_clone)
             .unwrap_or_else(|| Node::Branch(Box::default())),
     );
-    trie.root = Node::Branch(root).into();
-    let (_, mut nodes) = trie.collect_changes_since_last_hash(&NativeCrypto);
-    nodes.retain(|(nib, _)| nib.as_ref().first() == Some(&index));
-
-    let Some(Node::Branch(root)) = trie.root_node()?.map(Arc::unwrap_or_clone) else {
-        return Err(TrieError::InvalidInput);
-    };
+    // Commit ONLY shard `index`'s child (skipping root BranchNode RLP+Keccak, the 15 other
+    // shard siblings, redundant `hash_no_commit`, and `nodes.retain`), then keep any
+    // `pending_removal` tombstones belonging to shard `index`.
+    let mut nodes = Vec::new();
+    root.choices[index as usize].commit_sequential(
+        Nibbles::from_hex(vec![index]),
+        &mut nodes,
+        &NativeCrypto,
+    );
+    trie.drain_pending_removals_for_shard(index, &mut nodes);
+    // Offload dropping the `Trie` (dirty set, DB wrapper) off `merkle_drain`.
+    defer_drop(trie);
     Ok((root, nodes))
 }
 
@@ -5328,7 +6354,7 @@ pub fn compute_sharded_storage_root(
 
     let mut root_ref = NodeRef::from(root_node);
     let root_hash = root_ref.commit(Nibbles::default(), &mut nodes, &NativeCrypto);
-    let _ = DROP_SENDER.send(Box::new(root_ref));
+    defer_drop(root_ref);
 
     Ok((root_hash.finalize(&NativeCrypto), nodes))
 }

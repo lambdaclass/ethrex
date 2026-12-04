@@ -1,0 +1,27 @@
+[package]
+name = "evm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+crypto = { path = "../crypto" }
+primitives = { path = "../primitives" }
+trie = { path = "../trie" }
+
+[dev-dependencies]
+crypto = { path = "../crypto", features = ["host"] }
+primitives = { path = "../primitives", features = ["test-support"] }
+
+[features]
+# ADD and SUB through ZisK 1.4.0's inline zkvmcalls (bodies on add256), over the result's stack
+# slot, instead of plain limbs.
+add256-inplace = []
+# ZisK profile tags per component and per precompile (crypto's `profile`).
+profiling = ["crypto/profiling"]
+
+[lints.rust]
+# ZisK's target vendor is unknown to the host compiler's cfg list.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("zisk"))'] }

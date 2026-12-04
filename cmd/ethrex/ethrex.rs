@@ -26,6 +26,17 @@ fn log_global_allocator() {
     }
 }
 
+// jemalloc reads the exported `malloc_conf` symbol as a C `const char *` (a single
+// pointer), not a Rust `&[u8]` fat pointer. Wrap `*const c_char` in a `Sync`
+// transparent newtype so the exported symbol has the exact ABI jemalloc expects.
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[repr(transparent)]
+pub struct MallocConf(*const core::ffi::c_char);
+
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+// SAFETY: points to a `'static` NUL-terminated byte string read immutably by jemalloc.
+unsafe impl Sync for MallocConf {}
+
 // Tune jemalloc for throughput: use a background thread for memory purging instead
 // of doing it inline during malloc/free (which adds ~12% of total block execution CPU time
 // to jemalloc purge calls, measured via perf profiling on mainnet blocks).
@@ -36,15 +47,17 @@ fn log_global_allocator() {
 ))]
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "malloc_conf")]
-pub static malloc_conf: &[u8] =
-    b"background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000\0";
+pub static malloc_conf: MallocConf =
+    MallocConf(c"background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000".as_ptr());
 
 // This could be also enabled via `MALLOC_CONF` env var, but for consistency with the previous jemalloc feature
 // usage, we keep it in the code and enable the profiling feature only with the `jemalloc_profiling` feature flag.
 #[cfg(all(feature = "jemalloc_profiling", not(target_env = "msvc")))]
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "malloc_conf")]
-pub static malloc_conf: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19,background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000\0";
+pub static malloc_conf: MallocConf = MallocConf(
+    c"prof:true,prof_active:true,lg_prof_sample:19,background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000".as_ptr(),
+);
 
 async fn server_shutdown(
     datadir: &Path,
@@ -170,15 +183,92 @@ async fn periodically_check_version_update() {
     }
 }
 
-#[tokio::main]
-async fn main() -> eyre::Result<()> {
+/// Resolves `TOKIO_WORKER_THREADS`: uses `default` when absent, and returns an error on zero or
+/// unparseable values to match Tokio's own startup validation.
+fn resolve_tokio_thread_count_override(
+    raw: Result<String, std::env::VarError>,
+    default: usize,
+) -> eyre::Result<usize> {
+    match raw {
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => Err(eyre::eyre!(
+            "TOKIO_WORKER_THREADS must be valid UTF-8 and a positive integer"
+        )),
+        Ok(value) => match value.parse::<usize>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(eyre::eyre!(
+                "invalid TOKIO_WORKER_THREADS={value:?}; expected a positive integer"
+            )),
+        },
+    }
+}
+
+/// Resolves Rayon's thread-count override matching `rayon`'s own precedence:
+/// `RAYON_NUM_THREADS` first (with `0` explicitly requesting automatic `default` sizing without
+/// consulting `RAYON_RS_NUM_CPUS`), then legacy `RAYON_RS_NUM_CPUS`, otherwise `default`.
+fn resolve_rayon_thread_count_override(
+    primary: Option<&str>,
+    legacy: Option<&str>,
+    default: usize,
+) -> usize {
+    let parse = |raw: Option<&str>| raw.and_then(|v| v.parse::<usize>().ok());
+    if let Some(n) = parse(primary) {
+        return if n == 0 { default } else { n };
+    }
+    if let Some(n) = parse(legacy) {
+        return if n == 0 { default } else { n };
+    }
+    default
+}
+
+/// Default global Rayon worker count: bounded by the fast/P-core CPU budget (`1..=16`) so hybrid
+/// NUCs avoid spawning extra Rayon workers beyond their P-core capacity and high-core servers do
+/// not oversubscribe SMT threads alongside dedicated merkle, warming, and Tokio pools.
+fn default_rayon_threads(fast_cpus: usize) -> usize {
+    fast_cpus.clamp(1, 16)
+}
+
+/// Default Tokio multi-thread worker count: bounded to `2..=8` (`fast_cpus / 2`) since Engine API
+/// executes on its dedicated `block_executor` thread and CPU-heavy RPC runs on `spawn_blocking`,
+/// avoiding excess idle async worker threads alongside execution, merkle, and warming pools.
+fn default_tokio_threads(fast_cpus: usize) -> usize {
+    (fast_cpus / 2).clamp(2, 8)
+}
+
+fn main() -> eyre::Result<()> {
     let CLI { opts, command } = CLI::parse();
 
-    rayon::ThreadPoolBuilder::default()
+    let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+    let rayon_threads = resolve_rayon_thread_count_override(
+        std::env::var("RAYON_NUM_THREADS").ok().as_deref(),
+        std::env::var("RAYON_RS_NUM_CPUS").ok().as_deref(),
+        default_rayon_threads(fast_cpus),
+    );
+    let tokio_threads = resolve_tokio_thread_count_override(
+        std::env::var("TOKIO_WORKER_THREADS"),
+        default_tokio_threads(fast_cpus),
+    )?;
+
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(rayon_threads)
         .thread_name(|i| format!("rayon-worker-{i}"))
         .build_global()
         .expect("failed to build rayon threadpool");
 
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(tokio_threads)
+        .enable_all()
+        .build()?;
+
+    runtime.block_on(async_main(opts, command, rayon_threads, tokio_threads))
+}
+
+async fn async_main(
+    opts: ethrex::cli::Options,
+    command: Option<ethrex::cli::Subcommand>,
+    rayon_threads: usize,
+    tokio_threads: usize,
+) -> eyre::Result<()> {
     if let Some(subcommand) = command {
         return subcommand.run(&opts).await;
     }
@@ -195,7 +285,10 @@ async fn main() -> eyre::Result<()> {
         guard
     };
 
-    info!("ethrex version: {}", get_client_version());
+    info!(
+        "ethrex version: {} (rayon_threads={rayon_threads}, tokio_threads={tokio_threads})",
+        get_client_version()
+    );
     tokio::spawn(periodically_check_version_update());
 
     let (datadir, cancel_token, peer_table, shared_local_node, store) =
@@ -233,4 +326,52 @@ async fn main() -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_count_defaults_and_overrides_are_bounded() {
+        assert_eq!(default_rayon_threads(1), 1);
+        assert_eq!(default_rayon_threads(12), 12);
+        assert_eq!(default_rayon_threads(32), 16);
+
+        assert_eq!(default_tokio_threads(1), 2);
+        assert_eq!(default_tokio_threads(12), 6);
+        assert_eq!(default_tokio_threads(32), 8);
+
+        assert_eq!(
+            resolve_tokio_thread_count_override(Err(std::env::VarError::NotPresent), 12).unwrap(),
+            12
+        );
+        assert_eq!(
+            resolve_tokio_thread_count_override(Ok("24".to_string()), 12).unwrap(),
+            24
+        );
+        assert!(resolve_tokio_thread_count_override(Ok(" 24 ".to_string()), 12).is_err());
+        assert!(resolve_tokio_thread_count_override(Ok(String::new()), 12).is_err());
+        assert!(resolve_tokio_thread_count_override(Ok("0".to_string()), 12).is_err());
+        assert!(resolve_tokio_thread_count_override(Ok("invalid".to_string()), 12).is_err());
+
+        assert_eq!(resolve_rayon_thread_count_override(None, None, 12), 12);
+        assert_eq!(resolve_rayon_thread_count_override(None, Some("1"), 12), 1);
+        assert_eq!(
+            resolve_rayon_thread_count_override(Some("0"), Some("3"), 12),
+            12
+        );
+        assert_eq!(
+            resolve_rayon_thread_count_override(Some(" 32 "), Some("4"), 12),
+            4
+        );
+        assert_eq!(
+            resolve_rayon_thread_count_override(Some("invalid"), Some("3"), 12),
+            3
+        );
+        assert_eq!(
+            resolve_rayon_thread_count_override(Some("8"), Some("3"), 12),
+            8
+        );
+    }
 }

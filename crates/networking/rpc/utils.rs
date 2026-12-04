@@ -14,7 +14,7 @@ use serde::{
     de::{self, IgnoredAny, SeqAccess, Visitor},
 };
 use serde_json::{Value, value::RawValue};
-use std::{fmt, marker::PhantomData};
+use std::{borrow::Cow, fmt, marker::PhantomData};
 
 use crate::{authentication::AuthenticationError, clients::EthClientError};
 use ethrex_blockchain::error::MempoolError;
@@ -493,6 +493,72 @@ fn deserialize_params<'de, D: Deserializer<'de>>(
     }
 
     deserializer.deserialize_option(ParamsVisitor)
+}
+
+/// Borrowing counterpart of [`deserialize_params`] for Auth-RPC requests whose body is
+/// still in scope, avoiding copying large parameter payloads (such as `engine_newPayload`)
+/// into intermediate `Box<RawValue>` buffers.
+fn deserialize_borrowed_params<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<&'de RawValue>>, D::Error> {
+    struct BorrowedParamsVisitor;
+
+    impl<'de> Visitor<'de> for BorrowedParamsVisitor {
+        type Value = Option<Vec<&'de RawValue>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("null or an array of params")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer
+                .deserialize_seq(CappedSeqVisitor {
+                    max: MAX_PARAMS,
+                    marker: PhantomData,
+                })
+                .map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(BorrowedParamsVisitor)
+}
+
+/// Borrowing counterpart of [`RpcRequest`] that keeps `params` pointing directly into the
+/// incoming HTTP body buffer until a handler either consumes them zero-copy or converts
+/// the request to an owned [`RpcRequest`].
+#[derive(Deserialize, Debug)]
+pub(crate) struct BorrowedRpcRequest<'a> {
+    pub id: RpcRequestId,
+    #[serde(borrow)]
+    pub jsonrpc: Cow<'a, str>,
+    #[serde(borrow)]
+    pub method: Cow<'a, str>,
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_params")]
+    pub params: Option<Vec<&'a RawValue>>,
+}
+
+impl BorrowedRpcRequest<'_> {
+    pub(crate) fn into_owned(self) -> RpcRequest {
+        RpcRequest {
+            id: self.id,
+            jsonrpc: self.jsonrpc.into_owned(),
+            method: self.method.into_owned(),
+            params: self
+                .params
+                .map(|params| params.into_iter().map(ToOwned::to_owned).collect()),
+        }
+    }
 }
 
 /// A parsed JSON-RPC 2.0 request.

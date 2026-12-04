@@ -1,5 +1,9 @@
+use std::borrow::Cow;
+
 use bytes::Bytes;
 use ethrex_rlp::error::RLPDecodeError;
+use ethrex_trie::{NodeHash, OrderedTrie};
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 use ethrex_common::{
@@ -8,8 +12,7 @@ use ethrex_common::{
     serde_utils,
     types::{
         BlobsBundle, Block, BlockBody, BlockHash, BlockHeader, Transaction, Withdrawal,
-        block_access_list::BlockAccessList, compute_transactions_root, compute_withdrawals_root,
-        requests::EncodedRequests,
+        block_access_list::BlockAccessList, compute_withdrawals_root, requests::EncodedRequests,
     },
 };
 
@@ -114,6 +117,425 @@ impl EncodedTransaction {
     }
 }
 
+/// Payloads with fewer transactions are decoded, and their transactions root hashed,
+/// on the calling thread: below this, handing the work to the pool costs more than
+/// spreading it saves.
+pub(crate) const MIN_TRANSACTIONS_FOR_PAYLOAD_POOL: usize = 32;
+
+/// Maximum threads in the payload pool. Block execution and the block warmer start as
+/// soon as a payload is decoded, and idle rayon workers keep spinning briefly before
+/// sleeping, so capping by `effective_fast_cpus().clamp(1, 8)` scales decoding and
+/// transactions-root hashing across P-cores without oversubscribing hybrid CPUs.
+const PAYLOAD_POOL_MAX_THREADS: usize = 8;
+
+/// The pool that decodes engine payloads' transactions and hashes their transactions
+/// tries, built on first use.
+///
+/// Not rayon's global pool: [`ExecutionPayload::into_block`] runs on a tokio worker
+/// (the engine API handler), and a caller outside a pool blocks until one of its
+/// workers takes the job. The global pool can stay busy for tens of minutes (the
+/// post-snap-sync storage trie validation keeps every worker busy), and tokio workers
+/// blocked behind it stopped the node's RPC. On its own pool a payload waits only for
+/// itself.
+///
+/// `None` if the pool cannot be built; payloads are then decoded and hashed on the
+/// calling thread.
+fn payload_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads =
+            ethrex_common::utils::effective_fast_cpus().clamp(1, PAYLOAD_POOL_MAX_THREADS);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("engine-payload-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+fn hash_decoded_transaction_leaf(
+    index: usize,
+    raw: &[u8],
+    tx: &Transaction,
+    trie: &OrderedTrie,
+    leaf_buf: &mut Vec<u8>,
+    crypto: &ethrex_crypto::NativeCrypto,
+) -> NodeHash {
+    // Standard L1 transaction decoders strictly reject non-canonical RLP, so `raw` is already
+    // byte-identical to `tx.encode_canonical_to_vec()`. Avoid re-encoding every transaction on
+    // the `engine_newPayload` hot path, while keeping `with_canonical_bytes` for newer/L2 types.
+    let use_raw_canonical = matches!(
+        tx,
+        Transaction::LegacyTransaction(_)
+            | Transaction::EIP2930Transaction(_)
+            | Transaction::EIP1559Transaction(_)
+            | Transaction::EIP4844Transaction(_)
+            | Transaction::EIP7702Transaction(_)
+    );
+    if use_raw_canonical {
+        debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
+        if let Some(tx_hash) = tx.seed_hash_from_canonical(raw, crypto) {
+            tx.seed_sender_from_global_cache(tx_hash);
+        }
+        trie.leaf_hash_into(index, raw, leaf_buf, crypto)
+    } else {
+        tx.with_canonical_bytes(|canonical| {
+            if let Some(tx_hash) = tx.seed_hash_from_canonical(canonical, crypto) {
+                tx.seed_sender_from_global_cache(tx_hash);
+            }
+            trie.leaf_hash_into(index, canonical, leaf_buf, crypto)
+        })
+    }
+}
+
+/// Decodes a payload's transactions and computes their transactions root.
+///
+/// Both run before the block can be executed. On the payload pool, each task decodes a
+/// transaction, hashes its canonical bytes directly into a worker-local scratch buffer to
+/// compute its ordered-trie leaf hash, seeds the transaction's cached hash, and probes the
+/// process-level signer cache (zero ECDSA work). A payload that fails to decode reports its
+/// first undecodable transaction, as decoding them in order does.
+fn decode_transactions_with_root(
+    encoded_transactions: &[EncodedTransaction],
+) -> Result<(Vec<Transaction>, H256), RLPDecodeError> {
+    let crypto = &ethrex_crypto::NativeCrypto;
+    let pool = match payload_pool() {
+        Some(pool) if encoded_transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL => pool,
+        _ => {
+            let trie = OrderedTrie::new(encoded_transactions.len());
+            let mut transactions = Vec::with_capacity(encoded_transactions.len());
+            let mut leaf_hashes = Vec::with_capacity(encoded_transactions.len());
+            let mut leaf_buf = Vec::with_capacity(1024);
+            for (index, encoded_tx) in encoded_transactions.iter().enumerate() {
+                let tx = encoded_tx.decode()?;
+                let leaf_hash = hash_decoded_transaction_leaf(
+                    index,
+                    encoded_tx.0.as_ref(),
+                    &tx,
+                    &trie,
+                    &mut leaf_buf,
+                    crypto,
+                );
+                leaf_hashes.push(leaf_hash);
+                transactions.push(tx);
+            }
+            let transactions_root = trie.root(&leaf_hashes, crypto);
+            return Ok((transactions, transactions_root));
+        }
+    };
+    let trie = OrderedTrie::new(encoded_transactions.len());
+    let decoded: Vec<Result<(Transaction, NodeHash), RLPDecodeError>> = pool.install(|| {
+        encoded_transactions
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || Vec::with_capacity(2048),
+                |leaf_buf, (index, encoded_tx)| {
+                    let tx = encoded_tx.decode()?;
+                    let leaf_hash = hash_decoded_transaction_leaf(
+                        index,
+                        encoded_tx.0.as_ref(),
+                        &tx,
+                        &trie,
+                        leaf_buf,
+                        crypto,
+                    );
+                    Ok((tx, leaf_hash))
+                },
+            )
+            .collect()
+    });
+    let mut transactions = Vec::with_capacity(decoded.len());
+    let mut leaf_hashes = Vec::with_capacity(decoded.len());
+    for decoded_tx in decoded {
+        let (tx, leaf_hash) = decoded_tx?;
+        transactions.push(tx);
+        leaf_hashes.push(leaf_hash);
+    }
+    Ok((transactions, trie.root(&leaf_hashes, crypto)))
+}
+
+/// Error produced when hex-decoding and RLP-decoding borrowed transaction strings in a
+/// single parallel pass.
+///
+/// Matches the two-stage serde + RLP error mapping of [`ExecutionPayload`]: any hex
+/// decode failure maps to JSON-RPC `-32602` (`WrongParam("payload")`) and takes
+/// precedence over RLP decode failures (which map to `PayloadStatus::INVALID`).
+#[derive(Debug)]
+pub(crate) enum TxDecodeError {
+    BadHex,
+    BadRlp(RLPDecodeError),
+}
+
+/// Deserializes a JSON array of strings, borrowing each unescaped element directly from
+/// the input buffer (`Cow::Borrowed`) and only allocating (`Cow::Owned`) when an element
+/// contains JSON escapes.
+///
+/// A bare `#[serde(borrow)] Vec<Cow<'a, str>>` does NOT borrow elements because serde's
+/// default `Deserialize` impl for `Cow<'de, str>` uses `deserialize_string`, which copies
+/// into an owned `String`. Using a per-element `visit_borrowed_str` visitor avoids every
+/// per-transaction heap allocation on the `engine_newPayloadV3/V4` hot path.
+fn deserialize_borrowed_str_vec<'de, D>(deserializer: D) -> Result<Vec<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BorrowedCowStr<'a>(Cow<'a, str>);
+
+    impl<'de> Deserialize<'de> for BorrowedCowStr<'de> {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct CowStrVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for CowStrVisitor {
+                type Value = BorrowedCowStr<'de>;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("a string")
+                }
+
+                fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    Ok(BorrowedCowStr(Cow::Borrowed(v)))
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    Ok(BorrowedCowStr(Cow::Owned(v.to_owned())))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    Ok(BorrowedCowStr(Cow::Owned(v)))
+                }
+            }
+
+            deserializer.deserialize_str(CowStrVisitor)
+        }
+    }
+
+    struct BorrowedStrVecVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BorrowedStrVecVisitor {
+        type Value = Vec<Cow<'de, str>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a sequence of hex strings")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(BorrowedCowStr(s)) = seq.next_element()? {
+                out.push(s);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(BorrowedStrVecVisitor)
+}
+
+/// Borrowing counterpart of [`ExecutionPayload`] for the Auth-RPC `engine_newPayloadV3/V4`
+/// fast path.
+///
+/// Transaction strings are borrowed directly from the raw JSON request body without
+/// per-transaction heap allocations or upfront single-threaded hex decoding; hex decode,
+/// RLP decode, tx-hash seeding, signer-cache lookup, and ordered-trie leaf hashing all
+/// execute together in parallel on [`payload_pool`].
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BorrowedExecutionPayload<'a> {
+    pub(crate) parent_hash: H256,
+    pub(crate) fee_recipient: Address,
+    pub(crate) state_root: H256,
+    pub(crate) receipts_root: H256,
+    pub(crate) logs_bloom: Bloom,
+    pub(crate) prev_randao: H256,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) block_number: u64,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) gas_limit: u64,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) gas_used: u64,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) timestamp: u64,
+    #[serde(with = "serde_utils::bytes")]
+    pub(crate) extra_data: Bytes,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) base_fee_per_gas: u64,
+    pub(crate) block_hash: H256,
+    #[serde(borrow, deserialize_with = "deserialize_borrowed_str_vec")]
+    pub(crate) transactions: Vec<Cow<'a, str>>,
+    #[serde(default)]
+    pub(crate) withdrawals: Option<Vec<Withdrawal>>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) blob_gas_used: Option<u64>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) excess_blob_gas: Option<u64>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) slot_number: Option<u64>,
+    #[serde(with = "serde_utils::block_access_list::rlp_str_opt", default)]
+    pub(crate) block_access_list: Option<BlockAccessList>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) burned_fees: Option<u64>,
+}
+
+/// Decodes borrowed hex transaction strings and computes their transactions root in one
+/// pass, reusing per-worker scratch buffers for both hex decode and trie leaf encoding.
+pub(crate) fn decode_hex_transactions_with_root(
+    hex_transactions: &[Cow<'_, str>],
+) -> Result<(Vec<Transaction>, H256), TxDecodeError> {
+    let crypto = &ethrex_crypto::NativeCrypto;
+    let pool = match payload_pool() {
+        Some(pool) if hex_transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL => pool,
+        _ => {
+            let trie = OrderedTrie::new(hex_transactions.len());
+            let mut transactions = Vec::with_capacity(hex_transactions.len());
+            let mut leaf_hashes = Vec::with_capacity(hex_transactions.len());
+            let mut hex_buf = Vec::with_capacity(1024);
+            let mut leaf_buf = Vec::with_capacity(1024);
+            let mut first_rlp_err: Option<RLPDecodeError> = None;
+            for (index, tx_hex) in hex_transactions.iter().enumerate() {
+                if serde_utils::decode_hex_into(tx_hex.as_ref(), &mut hex_buf).is_err() {
+                    return Err(TxDecodeError::BadHex);
+                }
+                if first_rlp_err.is_some() {
+                    // Keep validating remaining hex strings so any BadHex error still
+                    // takes precedence over BadRlp (matching serde-before-RLP order).
+                    continue;
+                }
+                match Transaction::decode_canonical(hex_buf.as_slice()) {
+                    Ok(tx) => {
+                        let leaf_hash = hash_decoded_transaction_leaf(
+                            index,
+                            hex_buf.as_slice(),
+                            &tx,
+                            &trie,
+                            &mut leaf_buf,
+                            crypto,
+                        );
+                        leaf_hashes.push(leaf_hash);
+                        transactions.push(tx);
+                    }
+                    Err(err) => {
+                        first_rlp_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = first_rlp_err {
+                return Err(TxDecodeError::BadRlp(err));
+            }
+            return Ok((transactions, trie.root(&leaf_hashes, crypto)));
+        }
+    };
+
+    let trie = OrderedTrie::new(hex_transactions.len());
+    let decoded: Vec<Result<(Transaction, NodeHash), TxDecodeError>> = pool.install(|| {
+        hex_transactions
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || (Vec::with_capacity(2048), Vec::with_capacity(2048)),
+                |(hex_buf, leaf_buf), (index, tx_hex)| {
+                    serde_utils::decode_hex_into(tx_hex.as_ref(), hex_buf)
+                        .map_err(|_| TxDecodeError::BadHex)?;
+                    let tx = Transaction::decode_canonical(hex_buf.as_slice())
+                        .map_err(TxDecodeError::BadRlp)?;
+                    let leaf_hash = hash_decoded_transaction_leaf(
+                        index,
+                        hex_buf.as_slice(),
+                        &tx,
+                        &trie,
+                        leaf_buf,
+                        crypto,
+                    );
+                    Ok((tx, leaf_hash))
+                },
+            )
+            .collect()
+    });
+
+    // Preserve exact error precedence: any BadHex across the entire payload fails with
+    // -32602 (WrongParam("payload")) before any BadRlp reports PayloadStatus::INVALID.
+    if decoded
+        .iter()
+        .any(|res| matches!(res, Err(TxDecodeError::BadHex)))
+    {
+        return Err(TxDecodeError::BadHex);
+    }
+
+    let mut transactions = Vec::with_capacity(decoded.len());
+    let mut leaf_hashes = Vec::with_capacity(decoded.len());
+    for decoded_tx in decoded {
+        let (tx, leaf_hash) = decoded_tx?;
+        transactions.push(tx);
+        leaf_hashes.push(leaf_hash);
+    }
+    Ok((transactions, trie.root(&leaf_hashes, crypto)))
+}
+
+impl BorrowedExecutionPayload<'_> {
+    /// Builds a [`Block`] from already-decoded transactions and root, moving header/body
+    /// fields out without cloning.
+    pub(crate) fn into_block_with_transactions(
+        self,
+        transactions: Vec<Transaction>,
+        transactions_root: H256,
+        parent_beacon_block_root: Option<H256>,
+        requests_hash: Option<H256>,
+        block_access_list_hash: Option<H256>,
+    ) -> Block {
+        let body = BlockBody {
+            transactions,
+            ommers: vec![],
+            withdrawals: self.withdrawals,
+        };
+        let header = BlockHeader {
+            parent_hash: self.parent_hash,
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            coinbase: self.fee_recipient,
+            state_root: self.state_root,
+            transactions_root,
+            receipts_root: self.receipts_root,
+            logs_bloom: self.logs_bloom,
+            difficulty: 0.into(),
+            number: self.block_number,
+            gas_limit: self.gas_limit,
+            gas_used: self.gas_used,
+            timestamp: self.timestamp,
+            extra_data: self.extra_data,
+            prev_randao: self.prev_randao,
+            nonce: 0,
+            base_fee_per_gas: Some(self.base_fee_per_gas),
+            withdrawals_root: body
+                .withdrawals
+                .as_ref()
+                .map(|w| compute_withdrawals_root(w, &ethrex_crypto::NativeCrypto)),
+            blob_gas_used: self.blob_gas_used,
+            excess_blob_gas: self.excess_blob_gas,
+            parent_beacon_block_root,
+            requests_hash,
+            slot_number: self.slot_number,
+            block_access_list_hash,
+            burned_fees: self.burned_fees,
+            ..Default::default()
+        };
+
+        Block::new(header, body)
+    }
+}
+
 impl ExecutionPayload {
     /// Converts an `ExecutionPayload` into a block (aka a BlockHeader and BlockBody)
     /// using the parentBeaconBlockRoot received along with the payload in the rpc call `engine_newPayloadV2/V3`
@@ -123,12 +545,9 @@ impl ExecutionPayload {
         requests_hash: Option<H256>,
         block_access_list_hash: Option<H256>,
     ) -> Result<Block, RLPDecodeError> {
+        let (transactions, transactions_root) = decode_transactions_with_root(&self.transactions)?;
         let body = BlockBody {
-            transactions: self
-                .transactions
-                .iter()
-                .map(|encoded_tx| encoded_tx.decode())
-                .collect::<Result<Vec<_>, RLPDecodeError>>()?,
+            transactions,
             ommers: vec![],
             withdrawals: self.withdrawals,
         };
@@ -137,10 +556,7 @@ impl ExecutionPayload {
             ommers_hash: *DEFAULT_OMMERS_HASH,
             coinbase: self.fee_recipient,
             state_root: self.state_root,
-            transactions_root: compute_transactions_root(
-                &body.transactions,
-                &ethrex_crypto::NativeCrypto,
-            ),
+            transactions_root,
             receipts_root: self.receipts_root,
             logs_bloom: self.logs_bloom,
             difficulty: 0.into(),
@@ -160,6 +576,54 @@ impl ExecutionPayload {
             excess_blob_gas: self.excess_blob_gas,
             parent_beacon_block_root,
             // TODO: set the value properly
+            requests_hash,
+            slot_number: self.slot_number,
+            block_access_list_hash,
+            burned_fees: self.burned_fees,
+            ..Default::default()
+        };
+
+        Ok(Block::new(header, body))
+    }
+
+    /// Borrowing variant of [`Self::into_block`] that avoids cloning `transactions` and
+    /// `block_access_list` when the caller retains the payload.
+    pub fn to_block(
+        &self,
+        parent_beacon_block_root: Option<H256>,
+        requests_hash: Option<H256>,
+        block_access_list_hash: Option<H256>,
+    ) -> Result<Block, RLPDecodeError> {
+        let (transactions, transactions_root) = decode_transactions_with_root(&self.transactions)?;
+        let body = BlockBody {
+            transactions,
+            ommers: vec![],
+            withdrawals: self.withdrawals.clone(),
+        };
+        let header = BlockHeader {
+            parent_hash: self.parent_hash,
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            coinbase: self.fee_recipient,
+            state_root: self.state_root,
+            transactions_root,
+            receipts_root: self.receipts_root,
+            logs_bloom: self.logs_bloom,
+            difficulty: 0.into(),
+            number: self.block_number,
+            gas_limit: self.gas_limit,
+            gas_used: self.gas_used,
+            timestamp: self.timestamp,
+            extra_data: self.extra_data.clone(),
+            prev_randao: self.prev_randao,
+            nonce: 0,
+            base_fee_per_gas: Some(self.base_fee_per_gas),
+            withdrawals_root: body
+                .withdrawals
+                .as_ref()
+                .map(|w| compute_withdrawals_root(w, &ethrex_crypto::NativeCrypto)),
+            blob_gas_used: self.blob_gas_used,
+            excess_blob_gas: self.excess_blob_gas,
+            parent_beacon_block_root,
             requests_hash,
             slot_number: self.slot_number,
             block_access_list_hash,
@@ -435,6 +899,204 @@ mod test {
         assert!(payload.into_block(Some(H256::zero()), None, None).is_ok());
     }
 
+    /// Transactions of every type a payload carries on L1, with data sizes that vary
+    /// with `index` so the trie's leaves differ in size like a real block's.
+    fn sample_transaction(index: usize) -> Transaction {
+        use ethrex_common::types::{
+            AuthorizationTuple, EIP1559Transaction, EIP2930Transaction, EIP4844Transaction,
+            EIP7702Transaction, LegacyTransaction, TxKind,
+        };
+        let to = Address::repeat_byte(0x11);
+        let nonce = index as u64;
+        let data = Bytes::from(vec![(index % 251) as u8; (index * 53) % 900]);
+        let access_list = vec![(to, vec![H256::repeat_byte(3), H256::zero()])];
+        let r = U256::from_big_endian(&[0x7f; 32]);
+        let s = U256::from(0x1234_5678u64 + nonce);
+        match index % 5 {
+            0 => Transaction::LegacyTransaction(LegacyTransaction {
+                nonce,
+                gas_price: U256::from(1_000_000_000u64),
+                gas: 21_000,
+                to: TxKind::Call(to),
+                value: U256::from(nonce),
+                data,
+                v: U256::from(37u64),
+                r,
+                s,
+                ..Default::default()
+            }),
+            1 => Transaction::EIP2930Transaction(EIP2930Transaction {
+                chain_id: 1,
+                nonce,
+                gas_price: U256::from(7u64),
+                gas_limit: 50_000,
+                to: TxKind::Create,
+                data,
+                access_list,
+                signature_y_parity: U256::one(),
+                signature_r: r,
+                signature_s: s,
+                ..Default::default()
+            }),
+            2 => Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce,
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 200,
+                gas_limit: 100_000,
+                to: TxKind::Call(to),
+                value: U256::MAX,
+                data,
+                access_list,
+                signature_r: r,
+                signature_s: s,
+                ..Default::default()
+            }),
+            3 => Transaction::EIP4844Transaction(EIP4844Transaction {
+                chain_id: 1,
+                nonce,
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 200,
+                gas: 100_000,
+                to,
+                data,
+                access_list,
+                max_fee_per_blob_gas: U256::from(3u64),
+                blob_versioned_hashes: vec![H256::repeat_byte(1)],
+                signature_y_parity: U256::one(),
+                signature_r: r,
+                signature_s: s,
+                ..Default::default()
+            }),
+            _ => Transaction::EIP7702Transaction(EIP7702Transaction {
+                chain_id: 1,
+                nonce,
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 200,
+                gas_limit: 100_000,
+                to,
+                data,
+                access_list,
+                authorization_list: vec![AuthorizationTuple {
+                    chain_id: U256::one(),
+                    address: to,
+                    nonce,
+                    y_parity: U256::one(),
+                    r_signature: r,
+                    s_signature: s,
+                }],
+                signature_y_parity: U256::one(),
+                signature_r: r,
+                signature_s: s,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn payload_with_transactions(count: usize) -> ExecutionPayload {
+        let body = BlockBody {
+            transactions: (0..count).map(sample_transaction).collect(),
+            ommers: vec![],
+            withdrawals: Some(vec![]),
+        };
+        ExecutionPayload::from_block(Block::new(BlockHeader::default(), body), None)
+    }
+
+    /// Decoding a payload's transactions and hashing their trie on the payload pool must
+    /// build the same block as decoding them in order and computing the root with
+    /// `compute_transactions_root`, on both sides of the pool threshold and past the 128
+    /// and 256 index boundaries where the trie keys change length.
+    #[test]
+    fn into_block_matches_sequential_decoding_and_root() {
+        for count in [
+            0,
+            1,
+            MIN_TRANSACTIONS_FOR_PAYLOAD_POOL - 1,
+            MIN_TRANSACTIONS_FOR_PAYLOAD_POOL,
+            127,
+            128,
+            129,
+            257,
+            700,
+        ] {
+            let payload = payload_with_transactions(count);
+            let sequential: Vec<Transaction> = payload
+                .transactions
+                .iter()
+                .map(|encoded_tx| encoded_tx.decode().unwrap())
+                .collect();
+            let expected_root = ethrex_common::types::compute_transactions_root(
+                &sequential,
+                &ethrex_crypto::NativeCrypto,
+            );
+            let block = payload.into_block(None, None, None).unwrap();
+            assert_eq!(block.body.transactions, sequential, "{count} transactions");
+            assert_eq!(
+                block.header.transactions_root, expected_root,
+                "{count} transactions"
+            );
+        }
+    }
+
+    /// A payload with undecodable transactions is answered with the error of the first
+    /// one, as when they are decoded in order, even though they are decoded in parallel.
+    #[test]
+    fn into_block_reports_the_first_undecodable_transaction() {
+        let mut payload = payload_with_transactions(4 * MIN_TRANSACTIONS_FOR_PAYLOAD_POOL);
+        // An unassigned type byte, then a typed transaction with a truncated body.
+        payload.transactions[5] = EncodedTransaction(Bytes::from_static(&[0x05, 0xc0]));
+        payload.transactions[40] = EncodedTransaction(Bytes::from_static(&[0x02, 0xc1]));
+        let first_error = payload.transactions[5].decode().unwrap_err().to_string();
+        assert_ne!(
+            first_error,
+            payload.transactions[40].decode().unwrap_err().to_string()
+        );
+        let error = payload.into_block(None, None, None).unwrap_err();
+        assert_eq!(error.to_string(), first_error);
+    }
+
+    /// `into_block` runs on a tokio worker (the engine API handler builds the block
+    /// there), so its parallel work must not wait behind other work on rayon's global
+    /// pool, which can stay busy for tens of minutes (the post-snap-sync storage trie
+    /// validation keeps every worker busy). A caller outside the pool blocks until a
+    /// worker frees up, and once every tokio worker blocked like that the node stopped
+    /// answering RPC.
+    #[test]
+    fn into_block_does_not_wait_on_a_busy_global_pool() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        let payload = payload_with_transactions(300);
+        let workers = rayon::current_num_threads();
+        let all_busy = Arc::new(Barrier::new(workers + 1));
+        let release = Arc::new(AtomicBool::new(false));
+        for _ in 0..workers {
+            let (all_busy, release) = (all_busy.clone(), release.clone());
+            rayon::spawn(move || {
+                all_busy.wait();
+                while !release.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+        all_busy.wait();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(payload.into_block(None, None, None).is_ok());
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(5));
+        release.store(true, Ordering::Relaxed);
+        assert_eq!(
+            outcome,
+            Ok(true),
+            "into_block waited on the busy global rayon pool"
+        );
+    }
+
     #[test]
     fn payload_status_omits_absent_witness() {
         let status = PayloadStatus::valid_with_hash(H256::zero());
@@ -451,5 +1113,37 @@ mod test {
         let json = serde_json::to_value(status).unwrap();
 
         assert_eq!(json["witness"], "0x1234");
+    }
+
+    #[test]
+    fn borrowed_execution_payload_borrows_unescaped_and_handles_escaped_txs() {
+        let payload = payload_with_transactions(2);
+        let raw = serde_json::to_string(&payload).unwrap();
+        let borrowed: BorrowedExecutionPayload<'_> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(borrowed.transactions.len(), 2);
+        assert!(
+            borrowed
+                .transactions
+                .iter()
+                .all(|tx| matches!(tx, Cow::Borrowed(_))),
+            "unescaped transaction hex strings must borrow directly from the request body"
+        );
+        let (decoded_txs, decoded_root) =
+            decode_hex_transactions_with_root(&borrowed.transactions).unwrap();
+        let expected_block = payload.to_block(None, None, None).unwrap();
+        assert_eq!(decoded_txs.len(), expected_block.body.transactions.len());
+        assert_eq!(decoded_root, expected_block.header.transactions_root);
+
+        // Escaped JSON string (`\u0030x...`) inside `transactions[0]` still deserializes via
+        // Cow::Owned and decodes identically.
+        let escaped = raw.replacen("\"transactions\":[\"0x", "\"transactions\":[\"\\u0030x", 1);
+        assert_ne!(escaped, raw, "test must mutate transactions[0]");
+        let borrowed_escaped: BorrowedExecutionPayload<'_> =
+            serde_json::from_str(&escaped).unwrap();
+        assert!(matches!(borrowed_escaped.transactions[0], Cow::Owned(_)));
+        assert!(matches!(borrowed_escaped.transactions[1], Cow::Borrowed(_)));
+        let (_, escaped_root) =
+            decode_hex_transactions_with_root(&borrowed_escaped.transactions).unwrap();
+        assert_eq!(escaped_root, expected_block.header.transactions_root);
     }
 }

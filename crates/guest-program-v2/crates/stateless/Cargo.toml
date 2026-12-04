@@ -1,0 +1,23 @@
+[package]
+name = "stateless"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+crypto = { path = "../crypto" }
+evm = { path = "../evm" }
+primitives = { path = "../primitives" }
+ssz = { path = "../ssz" }
+trie = { path = "../trie" }
+
+[dev-dependencies]
+crypto = { path = "../crypto", features = ["host"] }
+# The decode tests compare the guest's tries against the trie crate's frame decoder.
+trie = { path = "../trie", features = ["test-hooks"] }
+
+[features]
+# 8-byte slots in the witness node table (trie, same feature).
+node-index-8 = ["trie/node-index-8"]

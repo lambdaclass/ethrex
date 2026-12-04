@@ -1311,7 +1311,7 @@ async fn add_chain_blocks(
             // We need to have the state of the latest 128 blocks
             add_queued_blocks(blockchain, &mut block_batch).await?;
             blockchain
-                .add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD)
+                .add_block_pipeline_bounded_verified(block, None, DB_COMMIT_THRESHOLD)
                 .inspect_err(|_| warn!("Failed to add block {number} with hash {hash:#x}"))?;
         }
     }
@@ -1362,7 +1362,7 @@ async fn add_queued_blocks(
         return Ok(());
     }
     blockchain
-        .add_blocks_in_batch(mem::take(queued), &[], CancellationToken::new())
+        .add_blocks_in_batch_verified(mem::take(queued), &[], CancellationToken::new())
         .await
         .map_err(|(err, _)| err)
 }
@@ -1503,7 +1503,7 @@ pub async fn import_blocks_bench(
             if export_bal_path.is_some() {
                 // Sequential path: execute and capture the produced BAL
                 let produced_bal = blockchain
-                    .add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD)
+                    .add_block_pipeline_bounded_verified(block, None, DB_COMMIT_THRESHOLD)
                     .inspect_err(|err| match err {
                         ChainError::ParentNotFound if number == 1 => warn!("The chain file is not compatible with the genesis file. Are you sure you selected the correct network?"),
                         _ => warn!("Failed to add block {number} with hash {hash:#x}"),
@@ -1515,7 +1515,7 @@ pub async fn import_blocks_bench(
             } else {
                 // Normal path (or parallel if BAL was loaded)
                 blockchain
-                    .add_block_pipeline_bounded(block, bal, DB_COMMIT_THRESHOLD)
+                    .add_block_pipeline_bounded_verified(block, bal, DB_COMMIT_THRESHOLD)
                     .inspect_err(|err| match err {
                         ChainError::ParentNotFound if number == 1 => warn!("The chain file is not compatible with the genesis file. Are you sure you selected the correct network?"),
                         _ => warn!("Failed to add block {number} with hash {hash:#x}"),

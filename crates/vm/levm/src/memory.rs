@@ -65,7 +65,7 @@ impl CallData {
     /// Passes the input to `f` as a slice. For a range of caller memory the buffer stays
     /// borrowed while `f` runs, so `f` must not write memory.
     #[inline]
-    pub fn with_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, VMError> {
+    pub(crate) fn with_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, VMError> {
         match self {
             Self::Owned(bytes) => Ok(f(bytes)),
             Self::CallerMemory(range) => {
@@ -94,13 +94,17 @@ impl CallData {
     #[inline]
     pub fn load_word(&self, offset: usize) -> Result<U256, VMError> {
         self.with_slice(|data| {
-            let mut word = [0u8; WORD_SIZE_IN_BYTES_USIZE];
             if let Some(tail) = data.get(offset..) {
-                let available = tail.len().min(WORD_SIZE_IN_BYTES_USIZE);
-                #[expect(clippy::indexing_slicing, reason = "available is within both slices")]
-                word[..available].copy_from_slice(&tail[..available]);
+                if let Some(chunk) = tail.first_chunk::<WORD_SIZE_IN_BYTES_USIZE>() {
+                    return u256_from_big_endian_const(*chunk);
+                }
+                let mut word = [0u8; WORD_SIZE_IN_BYTES_USIZE];
+                #[expect(clippy::indexing_slicing, reason = "tail.len() < 32")]
+                word[..tail.len()].copy_from_slice(tail);
+                u256_from_big_endian_const(word)
+            } else {
+                U256::zero()
             }
-            u256_from_big_endian_const(word)
         })
     }
 }
@@ -110,12 +114,19 @@ impl CallData {
 /// When a new callframe is created a RC clone of this memory is made, with the current base offset at the length of the buffer at that time.
 #[derive(Debug, Clone)]
 pub struct Memory {
-    pub buffer: Rc<RefCell<Vec<u8>>>,
-    pub len: usize,
+    pub(crate) buffer: Rc<RefCell<Vec<u8>>>,
+    pub(crate) len: usize,
     current_base: usize,
 }
 
 impl Memory {
+    /// Returns a copy of the active frame's memory slice `[0..self.len]`.
+    pub fn copy_contents(&self) -> Vec<u8> {
+        let buf = self.buffer.borrow();
+        let end = self.current_base.saturating_add(self.len).min(buf.len());
+        let start = self.current_base.min(end);
+        buf.get(start..end).unwrap_or_default().to_vec()
+    }
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -143,7 +154,7 @@ impl Memory {
     #[inline]
     pub fn next_memory(&self) -> Memory {
         let mut mem = self.clone();
-        mem.current_base = mem.buffer.borrow().len();
+        mem.current_base = self.buf().len();
         mem.len = 0;
         mem
     }
@@ -162,12 +173,11 @@ impl Memory {
         }
     }
 
-    /// Truncates the memory back to base. This is crucial for constrained
-    /// memory in zkVMs. The memory is not freed, but rather shrunk in `len`,
-    /// so that the already allocated `capacity` is reused.
-    #[cfg(target_arch = "riscv64")]
+    /// Truncates the memory back to base. The memory is not freed, only shrunk in `len`,
+    /// so that the already allocated `capacity` is reused by subsequent sibling calls
+    /// without unbounded monotonic growth or eager zeroing.
     #[inline]
-    pub fn truncate_to_base(&self) {
+    pub(crate) fn truncate_to_base(&self) {
         self.buf_mut().truncate(self.current_base);
     }
 
@@ -213,6 +223,13 @@ impl Memory {
         buf.get(self.current_base..end)
             .map(<[u8]>::to_vec)
             .unwrap_or_default()
+    }
+
+    /// Returns the base address of the underlying shared backing allocation.
+    /// Useful in tests asserting that buffer reallocation preserves caller views.
+    #[inline]
+    pub fn buffer_addr(&self) -> usize {
+        self.buffer.borrow().as_ptr().addr()
     }
 
     /// Resizes the from the current base to fit the memory specified at new_memory_size.
@@ -352,7 +369,7 @@ impl Memory {
     /// instead. Semantics match `load_range` exactly, including zero-padding reads
     /// past the current length (handled by `resize`).
     #[inline]
-    pub fn with_range<R>(
+    pub(crate) fn with_range<R>(
         &mut self,
         offset: usize,
         size: usize,
@@ -521,39 +538,79 @@ impl Memory {
         Ok(())
     }
 
+    /// Fast in-bounds 32-byte word load.
+    ///
+    /// # Safety
+    /// The caller must guarantee `offset.checked_add(32).is_some_and(|end| end <= self.len())`
+    /// so `current_base + offset .. current_base + offset + 32` lies within the backing buffer.
+    #[inline(always)]
+    #[expect(unsafe_code, reason = "caller verifies offset + 32 <= self.len()")]
+    pub(crate) unsafe fn load_word_in_bounds(&self, offset: usize) -> U256 {
+        let true_offset = self.current_base.wrapping_add(offset);
+        let buf = self.buf();
+        let value: [u8; WORD_SIZE_IN_BYTES_USIZE] = unsafe {
+            *buf.get_unchecked(true_offset..(true_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE)))
+                .as_ptr()
+                .cast::<[u8; WORD_SIZE_IN_BYTES_USIZE]>()
+        };
+        u256_from_big_endian_const(value)
+    }
+
+    /// Fast in-bounds 32-byte word store.
+    ///
+    /// # Safety
+    /// The caller must guarantee `offset.checked_add(32).is_some_and(|end| end <= self.len())`
+    /// so `current_base + offset .. current_base + offset + 32` lies within the backing buffer.
+    #[inline(always)]
+    #[expect(unsafe_code, reason = "caller verifies offset + 32 <= self.len()")]
+    pub(crate) unsafe fn store_word_in_bounds(&mut self, offset: usize, word: U256) {
+        let true_offset = self.current_base.wrapping_add(offset);
+        let bytes = u256_to_big_endian(word);
+        let buf = self.buf_mut();
+        unsafe {
+            buf.get_unchecked_mut(
+                true_offset..(true_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE)),
+            )
+            .copy_from_slice(&bytes);
+        }
+    }
+
     /// [`store_word`] variant taking the pre-rounded memory size (see
     /// [`resize_prerounded`]) so the word-rounding is computed once by the
     /// caller instead of twice per MSTORE.
+    #[inline(always)]
     pub fn store_word_prerounded(
         &mut self,
         offset: usize,
         word: U256,
         new_memory_size: usize,
     ) -> Result<(), VMError> {
-        self.resize_prerounded(new_memory_size)?;
-        self.store(&u256_to_big_endian(word), offset, WORD_SIZE_IN_BYTES_USIZE)?;
+        let end = offset
+            .checked_add(WORD_SIZE_IN_BYTES_USIZE)
+            .ok_or(ExceptionalHalt::OutOfBounds)?;
+        self.resize_prerounded(new_memory_size.max(end))?;
+        #[expect(unsafe_code, reason = "memory resized to at least offset + 32")]
+        unsafe {
+            self.store_word_in_bounds(offset, word);
+        }
         Ok(())
     }
 
     /// [`load_word`] variant taking the pre-rounded memory size (see
     /// [`resize_prerounded`]) so MLOAD computes the word-rounding once (for its
     /// gas charge) instead of twice.
+    #[inline(always)]
     pub fn load_word_prerounded(
         &mut self,
         offset: usize,
         new_memory_size: usize,
     ) -> Result<U256, VMError> {
-        self.resize_prerounded(new_memory_size)?;
-        let true_offset = offset.checked_add(self.current_base).ok_or(OutOfBounds)?;
-        let buf = self.buf();
-        // SAFETY: resize_prerounded above guarantees `true_offset + 32` is in bounds.
-        #[allow(unsafe_code)]
-        let value: [u8; WORD_SIZE_IN_BYTES_USIZE] = unsafe {
-            *buf.get_unchecked(true_offset..(true_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE)))
-                .as_ptr()
-                .cast::<[u8; WORD_SIZE_IN_BYTES_USIZE]>()
-        };
-        Ok(u256_from_big_endian_const(value))
+        let end = offset
+            .checked_add(WORD_SIZE_IN_BYTES_USIZE)
+            .ok_or(ExceptionalHalt::OutOfBounds)?;
+        self.resize_prerounded(new_memory_size.max(end))?;
+        #[expect(unsafe_code, reason = "memory resized to at least offset + 32")]
+        Ok(unsafe { self.load_word_in_bounds(offset) })
     }
 
     /// Copies memory within 2 offsets. Like a memmove.

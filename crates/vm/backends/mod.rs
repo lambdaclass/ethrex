@@ -160,6 +160,7 @@ impl Evm {
         queue_length: &AtomicUsize,
         bal: Option<Arc<BlockAccessList>>,
         bal_parallel_exec_enabled: bool,
+        warmed: Option<&levm::WarmedTxs>,
     ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
         LEVM::execute_block_pipeline(
             block,
@@ -171,6 +172,7 @@ impl Evm {
             bal,
             bal_parallel_exec_enabled,
             self.stateless_validator.as_deref(),
+            warmed,
         )
     }
 
@@ -495,6 +497,10 @@ pub struct BlockExecutionResult {
     /// re-derived data. Used by `validate_gas_used` mismatch logging to localize
     /// which tx and which dimension caused the divergence.
     pub tx_gas_breakdowns: Vec<TxGasBreakdown>,
+    /// Optional `(receipts_root, logs_bloom)` streamed concurrently during block execution.
+    /// When `Some`, callers may validate directly against the block header instead of
+    /// rehashing all receipts serially after execution completes.
+    pub precomputed_receipts_root_and_bloom: Option<(ethrex_common::H256, ethrex_common::Bloom)>,
 }
 
 /// Per-tx gas-dimension snapshot captured at the block-execution boundary.

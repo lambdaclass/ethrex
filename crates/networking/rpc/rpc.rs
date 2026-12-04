@@ -65,8 +65,8 @@ use crate::tracing::{
 };
 use crate::types::transaction::SendRawTransactionRequest;
 use crate::utils::{
-    CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace, RpcRequest,
-    RpcRequestId, RpcSuccessResponse,
+    BorrowedRpcRequest, CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace,
+    RpcRequest, RpcRequestId, RpcSuccessResponse,
 };
 use crate::{admin, net};
 use crate::{eth, mempool};
@@ -232,6 +232,52 @@ impl<'de> Deserialize<'de> for RpcRequestWrapper {
 
         deserializer.deserialize_any(WrapperVisitor)
     }
+}
+
+/// Borrowing counterpart of [`RpcRequestWrapper`] for Auth-RPC so single requests can
+/// avoid copying large parameter payloads (such as `engine_newPayloadV3/V4`) into
+/// intermediate `Box<RawValue>` buffers.
+enum BorrowedRpcRequestWrapper<'a> {
+    Single(BorrowedRpcRequest<'a>),
+    Multiple(Vec<RpcRequest>),
+}
+
+impl<'de> Deserialize<'de> for BorrowedRpcRequestWrapper<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BorrowedWrapperVisitor;
+
+        impl<'de> Visitor<'de> for BorrowedWrapperVisitor {
+            type Value = BorrowedRpcRequestWrapper<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON-RPC request object or an array of them")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                BorrowedRpcRequest::deserialize(MapAccessDeserializer::new(map))
+                    .map(BorrowedRpcRequestWrapper::Single)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                CappedSeqVisitor {
+                    max: MAX_BATCH_SIZE,
+                    marker: PhantomData,
+                }
+                .visit_seq(seq)
+                .map(BorrowedRpcRequestWrapper::Multiple)
+            }
+        }
+
+        deserializer.deserialize_any(BorrowedWrapperVisitor)
+    }
+}
+
+fn slice_range_in_body(body: &str, slice: &str) -> Option<std::ops::Range<usize>> {
+    let base = body.as_ptr() as usize;
+    let start = (slice.as_ptr() as usize).checked_sub(base)?;
+    let end = start.checked_add(slice.len())?;
+    (end <= body.len() && body.is_char_boundary(start) && body.is_char_boundary(end))
+        .then_some(start..end)
 }
 
 /// Channel message type for the block executor worker thread.
@@ -582,18 +628,20 @@ pub fn start_block_executor(
                     parent_header,
                     make_witness,
                 );
+                // Deliver `VALID`/`INVALID` to the Auth-RPC handler FIRST so waking the
+                // background mempool prewarmer never delays the `engine_newPayload` response.
+                let is_ok = result.is_ok();
+                let _ = notify
+                    .send(result)
+                    .inspect_err(|_| tracing::error!("failed to notify caller"));
                 // One pass per cleanly imported block, only when synced and
                 // idle (no queued blocks): warm the child of the new head.
-                if let (Some(handle), Some(header), true) =
-                    (&prewarmer, imported_header, result.is_ok())
+                if let (Some(handle), Some(header), true) = (&prewarmer, imported_header, is_ok)
                     && blockchain.is_synced()
                     && block_receiver.is_empty()
                 {
                     handle.trigger(header);
                 }
-                let _ = notify
-                    .send(result)
-                    .inspect_err(|_| tracing::error!("failed to notify caller"));
             }
         })
         .expect("Falied to spawn block_executor thread");
@@ -849,10 +897,12 @@ pub(crate) fn authrpc_router(
     budget_wait_timeout: Duration,
     body_read_timeout: Duration,
 ) -> Router {
-    let jwt_secret = service_context.node_data.jwt_secret.clone();
+    let jwt_verifier =
+        crate::authentication::JwtVerifier::new(&service_context.node_data.jwt_secret);
     let budget = BodyBudget::new(max_inflight_body_size, budget_wait_timeout);
     let max_body_size = budget.max_body_size;
-    let handler = move |ctx, request: Request| async move {
+    let handler = move |ctx, mut request: Request| async move {
+        let body_permit = request.extensions_mut().remove::<BodyBudgetPermit>();
         let body = match timeout(body_read_timeout, String::from_request(request, &())).await {
             Ok(Ok(body)) => body,
             Ok(Err(rejection)) => {
@@ -869,7 +919,9 @@ pub(crate) fn authrpc_router(
             }
         };
         let _ = consensus_liveness.send(());
-        handle_authrpc_request(ctx, body).await.into_response()
+        handle_authrpc_request(ctx, body, body_permit)
+            .await
+            .into_response()
     };
     Router::new()
         .route("/", post(handler))
@@ -878,7 +930,21 @@ pub(crate) fn authrpc_router(
         // by the budget layer before any byte is read.
         .layer(DefaultBodyLimit::max(max_body_size))
         .layer(middleware::from_fn_with_state(budget, reserve_body_budget))
-        .layer(middleware::from_fn_with_state(jwt_secret, require_jwt))
+        .layer(middleware::from_fn_with_state(jwt_verifier, require_jwt))
+}
+
+/// Shared slot carrying the body-budget semaphore permit from [`reserve_body_budget`] into
+/// [`handle_authrpc_request`]. If a detached `engine_newPayload` task keeps ownership of the
+/// raw HTTP `body: String` as its cold-path backup, it takes the permit out of this slot so
+/// the body remains charged against `--authrpc.max-inflight-body-size` even if the client
+/// disconnects before execution finishes.
+#[derive(Clone)]
+pub(crate) struct BodyBudgetPermit(Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+
+impl BodyBudgetPermit {
+    fn take(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
 }
 
 /// Request body bytes the Auth-RPC listener may hold at once, across all connections.
@@ -989,22 +1055,32 @@ async fn reserve_body_budget(
             return (StatusCode::PAYLOAD_TOO_LARGE, Json(null_id_error(error))).into_response();
         }
     };
-    // A request that does not fit yet waits for others to finish instead of failing at
-    // once. Waiting holds no body bytes, since the body is read only after the reservation.
-    // The semaphore is never closed, so an acquire error is handled like a timeout.
-    let reservation = timeout(
-        budget.wait_timeout,
-        budget.available.clone().acquire_many_owned(permits),
-    )
-    .await;
-    let Ok(Ok(_reservation)) = reservation else {
-        warn!(
-            "Rejected Auth-RPC request: no room for {permits} body bytes in the in-flight budget after waiting {} seconds. Raise --authrpc.max-inflight-body-size if this repeats",
-            budget.wait_timeout.as_secs_f64()
-        );
-        return no_room_in_budget();
+    let mut request = request;
+    // Fast path: acquire immediately without registering a Tokio timer-wheel entry when
+    // permits are already available (99.99% of Auth-RPC calls).
+    let reservation = match budget.available.clone().try_acquire_many_owned(permits) {
+        Ok(permit) => permit,
+        Err(_) => {
+            let reservation = timeout(
+                budget.wait_timeout,
+                budget.available.clone().acquire_many_owned(permits),
+            )
+            .await;
+            let Ok(Ok(permit)) = reservation else {
+                warn!(
+                    "Rejected Auth-RPC request: no room for {permits} body bytes in the in-flight budget after waiting {} seconds. Raise --authrpc.max-inflight-body-size if this repeats",
+                    budget.wait_timeout.as_secs_f64()
+                );
+                return no_room_in_budget();
+            };
+            permit
+        }
     };
-    next.run(request).await
+    let permit_slot = BodyBudgetPermit(Arc::new(Mutex::new(Some(reservation))));
+    request.extensions_mut().insert(permit_slot.clone());
+    let response = next.run(request).await;
+    drop(permit_slot);
+    response
 }
 
 /// Runs a request whose body has no declared length (chunked). Reserving the per-request
@@ -1363,26 +1439,153 @@ pub(crate) async fn handle_http_request(
 pub(crate) async fn handle_authrpc_request(
     State(service_context): State<RpcApiContext>,
     body: String,
-) -> Result<Json<Value>, StatusCode> {
-    let wrapper: RpcRequestWrapper = match serde_json::from_str(&body) {
-        Ok(w) => w,
-        Err(_) => {
-            return Ok(Json(null_id_error(RpcErr::InvalidRequest(
-                "could not parse JSON-RPC request body".to_string(),
-            ))));
+    body_permit: Option<BodyBudgetPermit>,
+) -> Result<Response, StatusCode> {
+    enum AuthDispatch {
+        NewPayload {
+            id: RpcRequestId,
+            method: &'static str,
+            is_v4: bool,
+            param_ranges: Option<Vec<std::ops::Range<usize>>>,
+            detached_permit: tokio::sync::OwnedSemaphorePermit,
+        },
+        Single(RpcRequest),
+        Multiple(Vec<RpcRequest>),
+    }
+
+    let dispatch = {
+        let wrapper: BorrowedRpcRequestWrapper<'_> = match serde_json::from_str(&body) {
+            Ok(w) => w,
+            Err(_) => {
+                return Ok(Json(null_id_error(RpcErr::InvalidRequest(
+                    "could not parse JSON-RPC request body".to_string(),
+                )))
+                .into_response());
+            }
+        };
+        match wrapper {
+            BorrowedRpcRequestWrapper::Single(req) => {
+                if let Some((method, is_v4)) = match req.method.as_ref() {
+                    "engine_newPayloadV3" => Some(("engine_newPayloadV3", false)),
+                    "engine_newPayloadV4" => Some(("engine_newPayloadV4", true)),
+                    _ => None,
+                } {
+                    let param_ranges = match &req.params {
+                        None => Some(None),
+                        Some(params) => params
+                            .iter()
+                            .map(|raw| slice_range_in_body(&body, raw.get()))
+                            .collect::<Option<Vec<_>>>()
+                            .map(Some),
+                    };
+                    if let (Some(param_ranges), Some(detached_permit)) = (
+                        param_ranges,
+                        body_permit.as_ref().and_then(BodyBudgetPermit::take),
+                    ) {
+                        AuthDispatch::NewPayload {
+                            id: req.id,
+                            method,
+                            is_v4,
+                            param_ranges,
+                            detached_permit,
+                        }
+                    } else {
+                        AuthDispatch::Single(req.into_owned())
+                    }
+                } else {
+                    AuthDispatch::Single(req.into_owned())
+                }
+            }
+            BorrowedRpcRequestWrapper::Multiple(requests) => AuthDispatch::Multiple(requests),
         }
     };
-    // The parsed request owns copies of its params, so the body text is not needed while
-    // they are decoded and handled.
+
+    if let AuthDispatch::NewPayload {
+        id,
+        method,
+        is_v4,
+        param_ranges,
+        detached_permit,
+    } = dispatch
+    {
+        let raw_res = record_async_duration(
+            "engine",
+            method,
+            Box::pin(crate::engine::payload::handle_new_payload_v3_v4_raw_json(
+                id.clone(),
+                is_v4,
+                body,
+                param_ranges,
+                detached_permit,
+                service_context,
+            )),
+        )
+        .await;
+        let outcome = match &raw_res {
+            Ok(_) => RpcOutcome::Success,
+            Err(err) => RpcOutcome::Error(get_error_kind(err)),
+        };
+        record_rpc_outcome("engine", method, outcome);
+        return match raw_res {
+            Ok(json_bytes) => Ok((
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                json_bytes,
+            )
+                .into_response()),
+            Err(err) => Ok(
+                Json(rpc_response(id, Err(err)).map_err(|_| StatusCode::BAD_REQUEST)?)
+                    .into_response(),
+            ),
+        };
+    }
+
+    // All non-newPayload paths own their parsed params, so release the raw HTTP body now.
     drop(body);
+
+    let wrapper = match dispatch {
+        AuthDispatch::Single(req) => RpcRequestWrapper::Single(req),
+        AuthDispatch::Multiple(requests) => RpcRequestWrapper::Multiple(requests),
+        AuthDispatch::NewPayload { .. } => unreachable!(),
+    };
 
     // Reject empty / oversize batches before any dispatch work.
     if let Some(err) = validate_batch(&wrapper) {
-        return Ok(Json(err));
+        return Ok(Json(err).into_response());
     }
 
     let res = match wrapper {
         RpcRequestWrapper::Single(req) => {
+            if matches!(
+                req.method.as_str(),
+                "engine_getBlobsV1" | "engine_getBlobsV2" | "engine_getBlobsV3"
+            ) && let Some(raw_res) = record_async_duration(
+                "engine",
+                req.method.as_str(),
+                Box::pin(async {
+                    crate::engine::blobs::try_handle_get_blobs_raw_json(&req, &service_context)
+                }),
+            )
+            .await
+            {
+                let outcome = match &raw_res {
+                    Ok(_) => RpcOutcome::Success,
+                    Err(err) => RpcOutcome::Error(get_error_kind(err)),
+                };
+                record_rpc_outcome("engine", req.method.as_str(), outcome);
+                return match raw_res {
+                    Ok(json_bytes) => Ok((
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        json_bytes,
+                    )
+                        .into_response()),
+                    Err(err) => Ok(Json(
+                        rpc_response(req.id, Err(err)).map_err(|_| StatusCode::BAD_REQUEST)?,
+                    )
+                    .into_response()),
+                };
+            }
             let res = map_authrpc_requests(&req, service_context).await;
             rpc_response(req.id, res).map_err(|_| StatusCode::BAD_REQUEST)?
         }
@@ -1395,7 +1598,7 @@ pub(crate) async fn handle_authrpc_request(
             serde_json::to_value(responses).map_err(|_| StatusCode::BAD_REQUEST)?
         }
     };
-    Ok(Json(res))
+    Ok(Json(res).into_response())
 }
 
 /// Handle a WebSocket connection.
@@ -1622,12 +1825,9 @@ pub async fn handle_eth_subscribe(
         }
         "newPendingTransactions" => {
             // geth's optional second param asks for full transaction objects.
-            crate::eth::filter::parse_pending_full_txs(
-                params.get(1).map(|v| &**v),
-                "newPendingTransactions",
-            )?;
+            let full_txs = crate::eth::filter::parse_pending_full_txs(params.get(1).map(|v| &**v))?;
             ws.subscription_manager
-                .subscribe_pending_transactions(out_tx.clone())
+                .subscribe_pending_transactions(out_tx.clone(), full_txs)
                 .await
         }
         "logs" => {
@@ -2627,11 +2827,15 @@ mod tests {
         cancel_token.cancel();
     }
 
-    /// `newPendingTransactions` delivers the hash of each transaction the mempool
-    /// admits, and refuses the full-transaction form it does not support.
+    /// `newPendingTransactions` delivers each transaction the mempool admits: its
+    /// hash, or with `true` the object `eth_getTransactionByHash` returns for it.
     #[tokio::test]
-    async fn ws_subscribe_new_pending_transactions_delivers_hashes() {
-        use ethrex_common::types::{MempoolTransaction, Transaction};
+    async fn ws_subscribe_new_pending_transactions_delivers_hashes_or_full_txs() {
+        use ethrex_common::{
+            U256,
+            types::{EIP1559Transaction, EIP4844Transaction, MempoolTransaction, Transaction},
+        };
+        use ethrex_crypto::{Crypto, NativeCrypto};
         let storage = Store::new("temp.db", EngineType::InMemory).expect("in-memory store");
         let mut context = default_context_with_storage(storage).await;
         let subscription_manager = SubscriptionManager::spawn(context.storage.clone());
@@ -2645,61 +2849,147 @@ mod tests {
             subscription_manager,
             cancel_token.clone(),
         );
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(16);
         let mut subscription_ids: Vec<String> = Vec::new();
         let route_request = |_req: RpcRequest| async move {
             panic!("eth_subscribe must not be routed");
             #[allow(unreachable_code)]
             Ok::<Value, RpcErr>(Value::Null)
         };
-        let subscribe = |params: &str| -> RpcRequest {
-            serde_json::from_str(&format!(
+        let mut subscribe = async |params: &str, out_tx: &tokio::sync::mpsc::Sender<String>| {
+            let request = serde_json::from_str(&format!(
                 r#"{{"jsonrpc":"2.0","method":"eth_subscribe","params":{params},"id":1}}"#
             ))
+            .unwrap();
+            process_ws_request(
+                request,
+                &context,
+                out_tx,
+                &mut subscription_ids,
+                &route_request,
+            )
+            .await
             .unwrap()
         };
 
-        let full_txs = process_ws_request(
-            subscribe(r#"["newPendingTransactions",true]"#),
-            &context,
-            &out_tx,
-            &mut subscription_ids,
-            &route_request,
-        )
-        .await
-        .unwrap();
-        assert!(full_txs.get("error").is_some(), "{full_txs}");
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(16);
+        let malformed = subscribe(r#"["newPendingTransactions","x"]"#, &out_tx).await;
+        assert_eq!(malformed["error"]["code"], -32602, "{malformed}");
+        let mut hash_ids = Vec::new();
+        for params in [
+            r#"["newPendingTransactions"]"#,
+            r#"["newPendingTransactions",false]"#,
+            r#"["newPendingTransactions",null]"#,
+        ] {
+            let response = subscribe(params, &out_tx).await;
+            assert!(response["result"].is_string(), "{response}");
+            hash_ids.push(response["result"].clone());
+        }
+        let (full_out_tx, mut full_out_rx) = tokio::sync::mpsc::channel::<String>(16);
+        let response = subscribe(r#"["newPendingTransactions",true]"#, &full_out_tx).await;
+        let full_id = response["result"].clone();
+        assert!(full_id.is_string(), "{response}");
 
-        let response = process_ws_request(
-            subscribe(r#"["newPendingTransactions"]"#),
-            &context,
-            &out_tx,
-            &mut subscription_ids,
-            &route_request,
-        )
-        .await
-        .unwrap();
-        let id = response["result"].clone();
-        assert!(id.is_string(), "{response}");
+        let secret = secp256k1::SecretKey::from_byte_array(&[0x11; 32]).unwrap();
+        let sign = |mut tx: Transaction| {
+            let (payload, _) = tx.signing_payload().unwrap().unwrap();
+            let message = secp256k1::Message::from_digest(NativeCrypto.keccak256(&payload));
+            let (recovery_id, signature) = secp256k1::SECP256K1
+                .sign_ecdsa_recoverable(&message, &secret)
+                .serialize_compact();
+            let (r, s) = (
+                U256::from_big_endian(&signature[..32]),
+                U256::from_big_endian(&signature[32..]),
+            );
+            let y_parity = U256::from(u8::from(i32::from(recovery_id) != 0));
+            match &mut tx {
+                Transaction::EIP1559Transaction(tx) => {
+                    (tx.signature_r, tx.signature_s, tx.signature_y_parity) = (r, s, y_parity);
+                }
+                Transaction::EIP4844Transaction(tx) => {
+                    (tx.signature_r, tx.signature_s, tx.signature_y_parity) = (r, s, y_parity);
+                }
+                _ => unreachable!("only EIP-1559 and EIP-4844 test transactions"),
+            }
+            tx
+        };
+        let transactions = [
+            sign(Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 2,
+                gas_limit: 21_000,
+                value: U256::from(3),
+                ..Default::default()
+            })),
+            sign(Transaction::EIP4844Transaction(EIP4844Transaction {
+                chain_id: 1,
+                nonce: 1,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 2,
+                gas: 21_000,
+                max_fee_per_blob_gas: U256::from(4),
+                blob_versioned_hashes: vec![H256::repeat_byte(1)],
+                ..Default::default()
+            })),
+        ];
 
-        let sender = H160::from_low_u64_be(1);
-        let hash = ethrex_common::H256::from_low_u64_be(0xabc);
-        let tx =
-            MempoolTransaction::new(Transaction::EIP1559Transaction(Default::default()), sender);
-        context
-            .blockchain
-            .mempool
-            .add_transaction(hash, sender, tx, None, None)
-            .unwrap();
+        for tx in transactions {
+            let hash = tx.hash(&NativeCrypto);
+            let sender = tx.sender(&NativeCrypto).unwrap();
+            context
+                .blockchain
+                .mempool
+                .add_transaction(
+                    hash,
+                    sender,
+                    MempoolTransaction::new(tx, sender),
+                    None,
+                    None,
+                )
+                .unwrap();
 
-        let notification = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            let mut notified = Vec::new();
+            for _ in &hash_ids {
+                let notification = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                    .await
+                    .expect("timed out waiting for the notification")
+                    .unwrap();
+                let notification: Value = serde_json::from_str(&notification).unwrap();
+                assert_eq!(notification["method"], "eth_subscription");
+                assert_eq!(notification["params"]["result"], format!("{hash:#x}"));
+                notified.push(notification["params"]["subscription"].clone());
+            }
+            for id in &hash_ids {
+                assert!(notified.contains(id), "{id} not notified");
+            }
+
+            let notification = tokio::time::timeout(Duration::from_secs(2), full_out_rx.recv())
+                .await
+                .expect("timed out waiting for the notification")
+                .unwrap();
+            let notification: Value = serde_json::from_str(&notification).unwrap();
+            assert_eq!(notification["params"]["subscription"], full_id);
+            let by_hash = map_http_requests(
+                &serde_json::from_value(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "eth_getTransactionByHash",
+                    "params": [hash],
+                }))
+                .unwrap(),
+                context.clone(),
+            )
             .await
-            .expect("timed out waiting for the notification")
             .unwrap();
-        let notification: Value = serde_json::from_str(&notification).unwrap();
-        assert_eq!(notification["method"], "eth_subscription");
-        assert_eq!(notification["params"]["subscription"], id);
-        assert_eq!(notification["params"]["result"], format!("{hash:#x}"));
+            assert_eq!(notification["params"]["result"], by_hash);
+            assert_eq!(by_hash["hash"], format!("{hash:#x}"));
+            for field in ["blockHash", "blockNumber", "transactionIndex"] {
+                assert!(by_hash[field].is_null(), "{field} in {by_hash}");
+            }
+        }
+        assert!(out_rx.try_recv().is_err());
+        assert!(full_out_rx.try_recv().is_err());
         cancel_token.cancel();
     }
 
@@ -3255,14 +3545,14 @@ mod tests {
                     }
                 },
                 "last": {
-                    "activationTime": 1762955544,
+                    "activationTime": 1797361944,
                     "blobSchedule": {
                         "baseFeeUpdateFraction": 11684671,
                         "max": 21,
                         "target": 14,
                     },
                     "chainId": "0x88bb0",
-                    "forkId": "0x23aa1351",
+                    "forkId": "0x3ae0b2e6",
                     "precompiles": {
                         "BLAKE2F": "0x0000000000000000000000000000000000000009",
                         "BLS12_G1ADD": "0x000000000000000000000000000000000000000b",
@@ -3285,6 +3575,8 @@ mod tests {
                     },
                     "systemContracts": {
                         "BEACON_ROOTS_ADDRESS": "0x000f3df6d732807ef1319fb7b8bb8522d0beac02",
+                        "BUILDER_DEPOSIT_CONTRACT_ADDRESS": "0x0000bff46984e3725691fa540a8c7589300d8282",
+                        "BUILDER_EXIT_CONTRACT_ADDRESS": "0x000064d678505ad48f8ccb093bc65613800e8282",
                         "CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS": "0x0000bbddc7ce488642fb579f8b00f3a590007251",
                         "DEPOSIT_CONTRACT_ADDRESS": "0x00000000219ab540356cbb839cbe05303d7705fa",
                         "HISTORY_STORAGE_ADDRESS": "0x0000f90827f1c53a10cb7a02335b175320002935",

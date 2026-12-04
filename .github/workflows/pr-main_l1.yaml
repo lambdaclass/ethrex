@@ -542,24 +542,36 @@ jobs:
     name: Integration Test
     runs-on: ubuntu-26.04
     needs: [detect-changes, run-assertoor, run-hive, check-cargo-locks, engine-ef-tests]
-    # Make sure this job runs even if the previous jobs failed or were skipped
-    if: ${{ needs.detect-changes.outputs.run_tests == 'true' && always() && needs.run-assertoor.result != 'skipped' && needs.run-hive.result != 'skipped' }}
+    if: ${{ always() && (needs.detect-changes.result != 'success' || needs.detect-changes.outputs.run_tests == 'true') }}
     steps:
-      - name: Check if any job failed
+      - name: Check change detection and dependency pins
+        run: |
+          if [ "${{ needs.detect-changes.result }}" != "success" ]; then
+            echo "Change detection did not succeed"
+            exit 1
+          fi
+
+          if [ "${{ needs.check-cargo-locks.result }}" != "success" ]; then
+            echo "Cargo lockfile and pin checks did not succeed"
+            exit 1
+          fi
+
+      - name: Check integration suites
+        # These suites are intentionally skipped in the merge queue.
+        if: ${{ github.event_name != 'merge_group' }}
         run: |
           if [ "${{ needs.run-assertoor.result }}" != "success" ]; then
-            echo "Job Assertoor Tx Check failed"
+            echo "Assertoor did not succeed"
             exit 1
           fi
 
           if [ "${{ needs.run-hive.result }}" != "success" ]; then
-            echo "Job Hive failed"
+            echo "Hive did not succeed"
             exit 1
           fi
 
-          # engine-ef-tests is skipped in the merge queue (merge_group), which is OK.
-          if [ "${{ needs.engine-ef-tests.result }}" != "success" ] && [ "${{ needs.engine-ef-tests.result }}" != "skipped" ]; then
-            echo "Job Engine EF tests failed"
+          if [ "${{ needs.engine-ef-tests.result }}" != "success" ]; then
+            echo "Engine EF tests did not succeed"
             exit 1
           fi
 

@@ -35,8 +35,8 @@
 //!
 //! ## `TrieLayerCache` — the forward cache
 //!
-//! [`TrieLayerCache`] is a `HashMap<state_root, Arc<TrieLayer>>` with a
-//! bloom filter for fast miss detection. When the chain reaches
+//! [`TrieLayerCache`] is a `HashMap<state_root, Arc<TrieLayer>>` with an
+//! index of which layers hold each key. When the chain reaches
 //! `commit_threshold` layers the oldest eligible layer is flushed to
 //! RocksDB and removed from the map. Two thresholds are used:
 //! - **128** — regular block-by-block execution.
@@ -82,14 +82,19 @@ use ethrex_common::{
     types::BlockNumber,
 };
 use fastbloom::AtomicBloomFilter;
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::{
+    collections::{HashMap, hash_map::Entry},
     fmt,
-    sync::{Arc, RwLock},
+    hash::{BuildHasher, BuildHasherDefault, Hasher},
+    sync::{
+        Arc, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
-use ethrex_trie::{Nibbles, TrieDB, TrieError};
+use ethrex_rlp::decode::RLPDecode;
+use ethrex_trie::{Nibbles, Node, TrieDB, TrieError};
 
 use crate::{
     api::{StorageBackend, tables::STATE_HISTORY},
@@ -98,7 +103,6 @@ use crate::{
     trie::classify_trie_key,
 };
 
-const BLOOM_SIZE: usize = 1_000_000;
 const FALSE_POSITIVE_RATE: f64 = 0.02;
 
 #[derive(Debug, Clone)]
@@ -115,27 +119,459 @@ struct TrieLayer {
     block_hash: H256,
 }
 
+/// The layers a lookup from one state root visits, newest to oldest: the layer at that root,
+/// then each parent that is still a layer in the same cache.
+type LayerChain = Arc<[Arc<TrieLayer>]>;
+
+/// A [`LayerChain`] together with whether the parent walk it came from loops, and what a
+/// lookup through the [`FlatIndex`] needs to know about its layer ids.
+struct ResolvedChain {
+    layers: LayerChain,
+    /// The parent links loop back onto a layer already in `layers`, so a lookup that misses
+    /// every layer would never reach the on-disk state.
+    cyclic: bool,
+    /// Layer ids strictly decrease along `layers`, so a higher id means a layer nearer the
+    /// start of the chain and the layers with ids below any bound form a suffix of it.
+    /// Layers inserted before their parent break this.
+    monotonic: bool,
+    /// Lowest layer id in `layers`.
+    min_id: usize,
+    /// For a monotonic chain, entry `id - min_id` is the position in `layers` of the layer
+    /// with that id, or [`NOT_IN_CHAIN`]. Empty when the chain is not monotonic, or when its
+    /// ids are too spread out for a table; ids are then found by binary search.
+    positions: Box<[u32]>,
+}
+
+/// Marks an id of [`ResolvedChain::positions`] that belongs to no layer of the chain.
+const NOT_IN_CHAIN: u32 = u32::MAX;
+
+impl ResolvedChain {
+    fn new(layers: Vec<Arc<TrieLayer>>, cyclic: bool) -> Self {
+        let monotonic = layers.windows(2).all(|pair| pair[0].id > pair[1].id);
+        let min_id = layers
+            .iter()
+            .map(|layer| layer.id)
+            .min()
+            .unwrap_or(usize::MAX);
+        let max_id = layers.iter().map(|layer| layer.id).max().unwrap_or(0);
+        // The ids of a monotonic chain are usually consecutive, or nearly so (other forks'
+        // layers take the ids in between); a table far larger than the chain is not worth it.
+        let span = max_id.saturating_sub(min_id).saturating_add(1);
+        let table_fits = span <= layers.len().saturating_mul(4).saturating_add(64);
+        let positions = if monotonic && table_fits {
+            let mut positions = vec![NOT_IN_CHAIN; span];
+            for (position, layer) in layers.iter().enumerate() {
+                if let (Some(slot), Ok(position)) = (
+                    positions.get_mut(layer.id - min_id),
+                    u32::try_from(position),
+                ) {
+                    *slot = position;
+                }
+            }
+            positions.into_boxed_slice()
+        } else {
+            Box::default()
+        };
+        Self {
+            layers: layers.into(),
+            cyclic,
+            monotonic,
+            min_id,
+            positions,
+        }
+    }
+
+    /// Whether lookups on this chain may go through the [`FlatIndex`]. They need the ids
+    /// ordered along the chain, and a chain that loops has to be walked so that a miss
+    /// still panics as the parent walk does.
+    fn indexed(&self) -> bool {
+        self.monotonic && !self.cyclic
+    }
+
+    /// The layer of this (monotonic) chain with id `id`, if any.
+    fn layer_with_id(&self, id: usize) -> Option<&TrieLayer> {
+        let offset = id.checked_sub(self.min_id)?;
+        if self.positions.is_empty() {
+            // Ids decrease along the chain.
+            let position = self
+                .layers
+                .binary_search_by(|layer| id.cmp(&layer.id))
+                .ok()?;
+            return self.layers.get(position).map(Arc::as_ref);
+        }
+        let position = *self.positions.get(offset)?;
+        if position == NOT_IN_CHAIN {
+            return None;
+        }
+        self.layers
+            .get(usize::try_from(position).ok()?)
+            .map(Arc::as_ref)
+    }
+
+    /// The layers of this (monotonic) chain with ids below `bound`: a suffix of the chain.
+    fn layers_below(&self, bound: usize) -> &[Arc<TrieLayer>] {
+        if self.min_id >= bound {
+            return &[];
+        }
+        let start = self.layers.partition_point(|layer| layer.id >= bound);
+        self.layers.get(start..).unwrap_or_default()
+    }
+
+    /// The lookup without the index: the first layer along the chain that holds `key`.
+    fn walk(&self, key: &[u8]) -> Option<&Vec<u8>> {
+        for layer in self.layers.iter() {
+            if let Some(value) = layer.nodes.get(key) {
+                return Some(value);
+            }
+        }
+        if self.cyclic {
+            // TODO: check if this is possible in practice
+            // This can't happen in L1, due to system contracts irreversibly modifying state
+            // at each block.
+            // On L2, if no transactions are included in a block, the state root remains the same,
+            // but we handle that case in put_batch. It may happen, however, if someone modifies
+            // state with a privileged tx and later reverts it (since it doesn't update nonce).
+            panic!("State cycle found");
+        }
+        None
+    }
+}
+
+/// Number of shards of a [`FlatIndex`]. Each has its own lock, so a lookup contends only
+/// with the lookups and the writer that use the same shard.
+const INDEX_SHARDS: usize = 256;
+
+/// Hasher of the [`FlatIndex`] shard maps. Their keys are already seeded hashes, so they are
+/// used as they are instead of being hashed again.
+#[derive(Default)]
+struct NoHashHasher(u64);
+
+impl Hasher for NoHashHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        // Shard maps only hash `u64` keys, which take `write_u64`. Anything else is folded in
+        // so that it still hashes deterministically.
+        for byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type BuildNoHash = BuildHasherDefault<NoHashHasher>;
+
+/// Ids of the layers that hold a key with a given index hash, ascending and without repeats.
+/// Most keys are written by a single layer of the window, so a single id is kept inline.
+#[derive(Debug)]
+enum Versions {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Versions {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Versions::One(id) => std::slice::from_ref(id),
+            Versions::Many(ids) => ids,
+        }
+    }
+
+    fn insert(&mut self, id: usize) {
+        match self {
+            Versions::One(existing) => {
+                let existing = *existing;
+                if existing != id {
+                    *self = Versions::Many(vec![existing.min(id), existing.max(id)]);
+                }
+            }
+            // Layers are indexed in id order, so this is nearly always a push.
+            Versions::Many(ids) => match ids.last() {
+                Some(last) if *last >= id => {
+                    if let Err(position) = ids.binary_search(&id) {
+                        ids.insert(position, id);
+                    }
+                }
+                _ => ids.push(id),
+            },
+        }
+    }
+
+    /// Removes `id`, returning whether no id is left.
+    fn remove(&mut self, id: usize) -> bool {
+        match self {
+            Versions::One(existing) => *existing == id,
+            Versions::Many(ids) => {
+                if let Ok(position) = ids.binary_search(&id) {
+                    ids.remove(position);
+                }
+                match ids.as_slice() {
+                    [] => true,
+                    [single] => {
+                        *self = Versions::One(*single);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+/// One shard of a [`FlatIndex`], on a cache line of its own so that taking its lock does not
+/// slow down the threads using the neighbouring shards.
+#[repr(align(64))]
+struct IndexShard(RwLock<HashMap<u64, Versions, BuildNoHash>>);
+
+/// Maps the hash of every key held by a layer to the ids of the layers that hold it, so that a
+/// lookup probes the layers that may hold the key instead of every layer of its chain.
+///
+/// One index is shared by a [`TrieLayerCache`] and all its clones, and so by every snapshot
+/// readers hold while a writer changes a clone. An entry `(hash, id)` exists from before the
+/// layer `id` can be seen (`put_batch` indexes a layer before inserting it, and other threads
+/// see it only once the clone is published) until `commit` removes the layer from a clone,
+/// while older snapshots may still hold it. Before removing any entry, `commit` raises
+/// [`retired_below`](Self::retired_below) above the removed ids, so a lookup always knows which
+/// layers of its snapshot it can no longer find through the index:
+/// - a layer with an id at or above the watermark has every entry in the index;
+/// - a layer with an id below it may have lost some or all of them, and is probed directly.
+///
+/// A hash names candidate layers only: two keys can share a 64-bit hash, so every candidate is
+/// probed with the key itself, and lookups stay exact whatever the hashes are.
+///
+/// A shard whose lock was poisoned is still used: a panic during an insertion leaves entries
+/// of a layer that is never published (the clone is dropped while unwinding), and one during a
+/// removal leaves entries of layers already below the watermark. Lookups are exact either way.
+struct FlatIndex {
+    shards: Box<[IndexShard]>,
+    /// Seeded like the layer maps: the keys are the paths a block's writes touch, which
+    /// contracts choose.
+    hasher: SeededState,
+    /// The last layer id handed out, starting at 1. Shared by every clone, so an id is never
+    /// given twice, not even after a clone that indexed a layer is dropped unpublished: an
+    /// entry can never name a different layer than the one it was made for.
+    last_id: AtomicUsize,
+    /// Every layer whose entries `commit` has removed, or is removing, has an id below this.
+    /// It only grows.
+    retired_below: AtomicUsize,
+    /// Mask applied to every hash, so tests can force collisions.
+    #[cfg(test)]
+    hash_mask: u64,
+}
+
+impl fmt::Debug for FlatIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlatIndex")
+            .field("last_id", &self.last_id.load(Ordering::Relaxed))
+            .field("retired_below", &self.retired_below.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl FlatIndex {
+    fn new() -> Self {
+        Self {
+            shards: (0..INDEX_SHARDS)
+                .map(|_| IndexShard(RwLock::default()))
+                .collect(),
+            hasher: SeededState::default(),
+            last_id: AtomicUsize::new(0),
+            retired_below: AtomicUsize::new(0),
+            #[cfg(test)]
+            hash_mask: u64::MAX,
+        }
+    }
+
+    fn hash(&self, key: &[u8]) -> u64 {
+        let hash = self.hasher.hash_one(key);
+        #[cfg(test)]
+        let hash = hash & self.hash_mask;
+        hash
+    }
+
+    /// The shard of `hash`, picked from bits the shard maps do not use: they place an entry by
+    /// the low bits of its hash and tag it with the top seven.
+    fn shard_index(hash: u64) -> usize {
+        (hash >> 32) as usize % INDEX_SHARDS
+    }
+
+    fn shard(&self, hash: u64) -> &RwLock<HashMap<u64, Versions, BuildNoHash>> {
+        &self.shards[Self::shard_index(hash)].0
+    }
+
+    fn next_layer_id(&self) -> usize {
+        self.last_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The current watermark: layers with lower ids may be missing from the index.
+    fn retired_below(&self) -> usize {
+        self.retired_below.load(Ordering::Acquire)
+    }
+
+    /// Hashes `keys` and groups the hashes by shard: shard `s` gets
+    /// `hashes[bounds[s]..bounds[s + 1]]`. Runs inline on the caller (persist worker) so
+    /// trie-layer publication never depends on the global Rayon pool.
+    fn hashes_by_shard(&self, keys: &[&[u8]]) -> (Vec<u64>, Vec<usize>) {
+        let hashes: Vec<u64> = keys.iter().map(|key| self.hash(key)).collect();
+        let mut bounds = vec![0usize; INDEX_SHARDS + 1];
+        for hash in &hashes {
+            bounds[Self::shard_index(*hash) + 1] += 1;
+        }
+        for shard in 0..INDEX_SHARDS {
+            bounds[shard + 1] += bounds[shard];
+        }
+        let mut next = bounds.clone();
+        let mut grouped = vec![0u64; hashes.len()];
+        for hash in hashes {
+            let slot = &mut next[Self::shard_index(hash)];
+            grouped[*slot] = hash;
+            *slot += 1;
+        }
+        (grouped, bounds)
+    }
+
+    /// Runs `apply` on every shard that has hashes, holding that shard's write lock once for
+    /// all of them. Runs inline on the caller (persist worker) so trie-layer publication never
+    /// blocks on the global Rayon pool. When `shrink_excess` is true (retirement), shards whose
+    /// capacity greatly exceeds their live entry count are compacted so post-sync memory is
+    /// reclaimed.
+    fn update_shards(
+        &self,
+        keys: &[&[u8]],
+        shrink_excess: bool,
+        apply: impl Fn(&mut HashMap<u64, Versions, BuildNoHash>, u64),
+    ) {
+        let (hashes, bounds) = self.hashes_by_shard(keys);
+        for shard in 0..INDEX_SHARDS {
+            let shard_hashes = &hashes[bounds[shard]..bounds[shard + 1]];
+            if shard_hashes.is_empty() {
+                continue;
+            }
+            let mut map = self.shards[shard]
+                .0
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for hash in shard_hashes {
+                apply(&mut map, *hash);
+            }
+            if shrink_excess && map.capacity() > 64 && map.capacity() > map.len().saturating_mul(4)
+            {
+                let target = map.len().saturating_mul(2);
+                map.shrink_to(target);
+            }
+        }
+    }
+
+    /// Indexes the keys of the layer `id`. Must run before the layer can be seen.
+    fn insert_layer(&self, id: usize, keys: &[&[u8]]) {
+        self.update_shards(keys, false, |map, hash| {
+            map.entry(hash)
+                .and_modify(|versions| versions.insert(id))
+                .or_insert(Versions::One(id));
+        });
+    }
+
+    /// Stops lookups from trusting the index for the layers `commit` removed: raises the
+    /// watermark above every removed id first, then drops their entries.
+    fn retire<'a>(&self, layers: impl Iterator<Item = &'a TrieLayer> + Clone) {
+        let Some(highest) = layers.clone().map(|layer| layer.id).max() else {
+            return;
+        };
+        self.raise_watermark(highest);
+        for layer in layers {
+            self.remove_layer(layer);
+        }
+    }
+
+    /// Makes every layer with an id up to `highest_retired` count as retired. Must happen
+    /// before any of their entries is removed.
+    fn raise_watermark(&self, highest_retired: usize) {
+        self.retired_below
+            .fetch_max(highest_retired.saturating_add(1), Ordering::AcqRel);
+    }
+
+    /// Drops the entries of `layer`, which must already be below the watermark.
+    fn remove_layer(&self, layer: &TrieLayer) {
+        let keys: Vec<&[u8]> = layer.nodes.keys().map(Vec::as_slice).collect();
+        self.update_shards(&keys, true, |map, hash| {
+            if let Entry::Occupied(mut versions) = map.entry(hash)
+                && versions.get_mut().remove(layer.id)
+            {
+                versions.remove();
+            }
+        });
+    }
+
+    /// An index that keeps only the hash bits in `mask`, so tests can make keys collide.
+    #[cfg(test)]
+    fn with_hash_mask(mask: u64) -> Self {
+        Self {
+            hash_mask: mask,
+            ..Self::new()
+        }
+    }
+
+    /// Every `(hash, id)` entry of the index.
+    #[cfg(test)]
+    fn entries(&self) -> std::collections::BTreeSet<(u64, usize)> {
+        let mut entries = std::collections::BTreeSet::new();
+        for shard in self.shards.iter() {
+            let map = shard.0.read().unwrap_or_else(PoisonError::into_inner);
+            for (hash, versions) in map.iter() {
+                for id in versions.as_slice() {
+                    entries.insert((*hash, *id));
+                }
+            }
+        }
+        entries
+    }
+}
+
+/// One layer as held by a [`TrieLayerCache`], plus the chain lookups from its root walk.
+struct LayerEntry {
+    layer: Arc<TrieLayer>,
+    /// Resolved on the first lookup from this root, against the `layers` map that holds this
+    /// entry, and valid only while that map is unchanged. `Clone` leaves it empty and every
+    /// in-place change to the map clears it (see [`TrieLayerCache::clear_chains`]), so a chain
+    /// always matches the map it is read from and never keeps alive a layer that map dropped.
+    chain: OnceLock<ResolvedChain>,
+}
+
+impl Clone for LayerEntry {
+    fn clone(&self) -> Self {
+        Self {
+            layer: Arc::clone(&self.layer),
+            chain: OnceLock::new(),
+        }
+    }
+}
+
+impl fmt::Debug for LayerEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.layer.fmt(f)
+    }
+}
+
 /// In-memory cache of trie diff-layers, one per block (or batch in full sync), forming a
 /// newest->oldest chain via `parent` down to the on-disk state.
 ///
 /// Disk commits are gated on a canonical safe-commit root (`safe_commit_root`): a layer is
 /// flushed only when that root is canonical and deep enough that it lands on the ancestor
 /// walk. `H256::zero()` means "no safe commit point yet", so nothing is flushed and the
-/// on-disk genesis state is never pruned. A global bloom filter short-circuits lookups for
-/// keys absent from every layer.
+/// on-disk genesis state is never pruned. A [`FlatIndex`] shared by all clones tells lookups
+/// which layers hold a key, and short-circuits those for keys absent from every layer.
 #[derive(Clone)]
 pub struct TrieLayerCache {
-    /// Monotonically increasing ID for layers, starting at 1.
-    /// TODO: this implementation panics on overflow
-    last_id: usize,
+    /// Where every key of every layer is, shared with all clones. Also hands out layer ids.
+    index: Arc<FlatIndex>,
     /// Number of layers after which we should commit to the database.
     pub(crate) commit_threshold: usize,
-    layers: FxHashMap<H256, Arc<TrieLayer>>,
-    /// Global bloom filter that tracks all keys across all layers.
-    ///
-    /// Used to avoid looking up all layers when the given path doesn't exist in any
-    /// layer, thus going directly to the database.
-    bloom: AtomicBloomFilter<SeededState>,
+    layers: FxHashMap<H256, LayerEntry>,
     /// Optional in-memory overlay bridging on-disk state at the cache edge `D` to the
     /// virtual state at a deep-reorg pivot. When installed, reads that miss the layer
     /// chain consult the overlay before falling through to disk. `None` in steady state.
@@ -154,10 +590,9 @@ impl fmt::Debug for TrieLayerCache {
             Err(_) => "<poisoned>".to_string(),
         };
         f.debug_struct("TrieLayerCache")
-            .field("last_id", &self.last_id)
+            .field("index", &self.index)
             .field("commit_threshold", &self.commit_threshold)
             .field("layers", &self.layers)
-            .field("bloom", &"AtomicBloomFilter")
             .field("overlay", &self.overlay)
             .field("safe_commit_root", &safe_commit)
             .finish()
@@ -175,8 +610,7 @@ impl TrieLayerCache {
         safe_commit_root: Arc<RwLock<H256>>,
     ) -> Self {
         Self {
-            bloom: Self::create_filter(BLOOM_SIZE),
-            last_id: 0,
+            index: Arc::new(FlatIndex::new()),
             layers: Default::default(),
             commit_threshold,
             overlay: None,
@@ -245,44 +679,123 @@ impl TrieLayerCache {
         self.commit_threshold
     }
 
-    fn create_filter(expected_items: usize) -> AtomicBloomFilter<SeededState> {
-        AtomicBloomFilter::with_false_pos(FALSE_POSITIVE_RATE)
-            .hasher(SeededState::default())
-            .expected_items(expected_items.max(BLOOM_SIZE))
-    }
-
     /// Looks up a trie node `key` starting from the layer identified by `state_root`,
     /// walking the parent chain toward older layers.
     ///
     /// Returns `Some(value)` from the first (newest) layer that contains the key, or `None`
-    /// if no layer has it. A bloom filter is checked first to skip the walk entirely when the
-    /// key is guaranteed absent from all layers (callers then fall through to the on-disk trie).
+    /// if no layer has it (callers then fall through to the on-disk trie).
+    ///
+    /// The parent chain is resolved once per root and cache value (see [`LayerEntry::chain`]),
+    /// and the [`FlatIndex`] names the layers of the chain that may hold the key, so a lookup
+    /// usually probes one layer instead of every layer down to the one that holds it.
     pub fn get(&self, state_root: H256, key: &[u8]) -> Option<Vec<u8>> {
-        // Fast check to know if any layer may contain the given key.
-        // We can only be certain it doesn't exist, but if it returns true it may or may not exist (false positive).
-        if !self.bloom.contains(key) {
-            // TrieWrapper goes to db when returning None.
+        self.get_with(state_root, key, |v| v.to_vec())
+    }
+
+    /// Zero-copy variant of [`get`](Self::get): passes the cached slice directly to `f`
+    /// without cloning the underlying `Vec<u8>`.
+    #[inline]
+    pub fn get_with<R>(
+        &self,
+        state_root: H256,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        self.find(state_root, key).map(|value| f(value))
+    }
+
+    /// The value of `key` in the newest layer of the chain from `state_root` that holds it.
+    ///
+    /// Returns what walking the chain newest to oldest returns, panicking where that walk
+    /// panics, except that a key no layer can hold is reported missing without a walk: the
+    /// index has no entry for its hash and no layer of the chain is below the watermark.
+    fn find(&self, state_root: H256, key: &[u8]) -> Option<&Vec<u8>> {
+        let entry = self.layers.get(&state_root)?;
+        // The layer at the root holds every node on the paths its block rewrote, which the
+        // lookups from that root traverse first, so it answers a large share of them, and every
+        // lookup from the root probes it, so its map is likely in cache. Answering those from it
+        // skips the index's reads (the shard, its entry, the ids of a key many layers wrote).
+        // The walk starts at this layer too, so answering from it first returns what the walk
+        // returns.
+        if let Some(value) = entry.layer.nodes.get(key) {
+            return Some(value);
+        }
+        let chain = entry.chain.get_or_init(|| self.resolve_chain(state_root));
+        let hash = self.index.hash(key);
+        let shard = self
+            .index
+            .shard(hash)
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let versions = shard.get(&hash);
+        // Read after the shard: if `commit` removed an entry of a layer this chain still
+        // holds before the shard was read, it raised the watermark above that layer before
+        // removing the entry, so this value already counts the layer as retired.
+        let retired_below = self.index.retired_below();
+        // Every layer at or above the watermark has all its entries, so with no entry for the
+        // hash and no layer below the watermark, no layer of the chain holds the key.
+        if versions.is_none() && chain.min_id >= retired_below {
             return None;
         }
-
-        let mut current_state_root = state_root;
-
-        while let Some(layer) = self.layers.get(&current_state_root) {
-            if let Some(value) = layer.nodes.get(key) {
-                return Some(value.clone());
-            }
-            current_state_root = layer.parent;
-            if current_state_root == state_root {
-                // TODO: check if this is possible in practice
-                // This can't happen in L1, due to system contracts irreversibly modifying state
-                // at each block.
-                // On L2, if no transactions are included in a block, the state root remains the same,
-                // but we handle that case in put_batch. It may happen, however, if someone modifies
-                // state with a privileged tx and later reverts it (since it doesn't update nonce).
-                panic!("State cycle found");
+        if !chain.indexed() {
+            drop(shard);
+            return chain.walk(key);
+        }
+        // Candidates newest first, starting strictly below `entry.layer.id` (which was already
+        // probed above), skipping any layers newer than the requested historical root in O(log k).
+        if let Some(versions) = versions {
+            let slice = versions.as_slice();
+            let cut = slice.partition_point(|&id| id < entry.layer.id);
+            for &id in slice[..cut].iter().rev() {
+                if id < retired_below {
+                    break;
+                }
+                if let Some(layer) = chain.layer_with_id(id)
+                    && let Some(value) = layer.nodes.get(key)
+                {
+                    return Some(value);
+                }
             }
         }
-        None
+        drop(shard);
+        // No layer at or above the watermark holds the key. The ones below it, which the
+        // index may no longer name, are the oldest of the chain: probe them in chain order.
+        chain
+            .layers_below(retired_below)
+            .iter()
+            .find_map(|layer| layer.nodes.get(key))
+    }
+
+    /// Collects the layers a lookup from `state_root` visits: the layer at `state_root`, then
+    /// each parent while it is still a layer in this cache, newest to oldest.
+    ///
+    /// A walk that returns to `state_root`, or that would visit more layers than the cache
+    /// holds (a loop further down the chain), stops there and is marked cyclic.
+    fn resolve_chain(&self, state_root: H256) -> ResolvedChain {
+        let mut layers = Vec::new();
+        let mut cyclic = false;
+        let mut current = state_root;
+        while let Some(entry) = self.layers.get(&current) {
+            if layers.len() == self.layers.len() {
+                cyclic = true;
+                break;
+            }
+            layers.push(Arc::clone(&entry.layer));
+            current = entry.layer.parent;
+            if current == state_root {
+                cyclic = true;
+                break;
+            }
+        }
+        ResolvedChain::new(layers, cyclic)
+    }
+
+    /// Drops every resolved [`LayerChain`]. Each in-place change to `layers` calls this before
+    /// any lookup can run again, since it may shorten or extend the chain of any root.
+    fn clear_chains(&mut self) {
+        for entry in self.layers.values_mut() {
+            entry.chain.take();
+        }
     }
 
     /// Determines whether a disk commit should happen by checking whether the safe-commit root
@@ -309,11 +822,11 @@ impl TrieLayerCache {
         let mut current = parent_state_root;
         let mut steps = 0usize;
         let max_steps = self.layers.len();
-        while let Some(layer) = self.layers.get(&current) {
+        while let Some(entry) = self.layers.get(&current) {
             if current == safe_root {
                 return Some(safe_root);
             }
-            let next = layer.parent;
+            let next = entry.layer.parent;
             // Cycle guard: if walking would return to the walk start, stop.
             if next == parent_state_root {
                 return None;
@@ -349,12 +862,12 @@ impl TrieLayerCache {
         threshold: usize,
     ) -> Option<H256> {
         let mut counter = 0;
-        while let Some(layer) = self.layers.get(&state_root) {
+        while let Some(entry) = self.layers.get(&state_root) {
             counter += 1;
             if counter >= threshold {
                 return Some(state_root);
             }
-            state_root = layer.parent;
+            state_root = entry.layer.parent;
         }
         None
     }
@@ -388,45 +901,49 @@ impl TrieLayerCache {
             return;
         }
 
-        // Add keys to the global bloom filter
-        for (p, _) in &key_values {
-            self.bloom.insert(p.as_ref());
-        }
+        // The index has to name the layer before any lookup can reach it. Other threads reach
+        // it once this clone is published, this clone once it is in `layers` below.
+        let id = self.index.next_layer_id();
+        let keys: Vec<&[u8]> = key_values.iter().map(|(path, _)| path.as_ref()).collect();
+        self.index.insert_layer(id, &keys);
+        drop(keys);
 
         let nodes: SeededHashMap<Vec<u8>, Vec<u8>> = key_values
             .into_iter()
             .map(|(path, value)| (path.into_vec(), value))
             .collect();
 
-        self.last_id += 1;
         let entry = TrieLayer {
             nodes,
             parent,
-            id: self.last_id,
+            id,
             block_number,
             block_hash,
         };
-        self.layers.insert(state_root, Arc::new(entry));
+        // The new layer can be the missing parent of a layer inserted before it.
+        self.clear_chains();
+        self.layers.insert(
+            state_root,
+            LayerEntry {
+                layer: Arc::new(entry),
+                chain: OnceLock::new(),
+            },
+        );
     }
 
-    /// Rebuilds the global bloom filter from scratch using all keys across all remaining layers.
-    ///
-    /// Called after [`commit`](Self::commit) removes layers, since the old filter may contain
-    /// keys from the removed layers (producing unnecessary false positives).
-    pub fn rebuild_bloom(&mut self) {
-        // Pre-compute total keys for optimal filter sizing
-        let total_keys: usize = self.layers.values().map(|layer| layer.nodes.len()).sum();
-
-        let filter = Self::create_filter(total_keys.max(BLOOM_SIZE));
-
-        // Parallel insertion - AtomicBloomFilter allows concurrent insert via &self
-        self.layers.par_iter().for_each(|(_, layer)| {
-            for path in layer.nodes.keys() {
-                filter.insert(path);
+    /// Whether `ancestor` is `state_root` or one of the layers below it in this cache.
+    pub(crate) fn chain_passes_through(&self, state_root: H256, ancestor: H256) -> bool {
+        let mut current = state_root;
+        for _ in 0..=self.layers.len() {
+            if current == ancestor {
+                return true;
             }
-        });
-
-        self.bloom = filter;
+            match self.layers.get(&current) {
+                Some(entry) => current = entry.layer.parent,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// Whether `state_root` has a diff layer. Not every canonical root does: [`Self::put_batch`]
@@ -452,11 +969,11 @@ impl TrieLayerCache {
     /// against the old-chain disk state instead of the new-chain/bridge state.
     pub(crate) fn bottom_layer_root(&self, root: H256) -> H256 {
         let mut current = root;
-        while let Some(layer) = self.layers.get(&current) {
-            if !self.layers.contains_key(&layer.parent) {
+        while let Some(entry) = self.layers.get(&current) {
+            if !self.layers.contains_key(&entry.layer.parent) {
                 break;
             }
-            current = layer.parent;
+            current = entry.layer.parent;
         }
         current
     }
@@ -470,8 +987,8 @@ impl TrieLayerCache {
     /// [`get_commitable_with_threshold`](Self::get_commitable_with_threshold)).
     /// If it isn't, the walk exits immediately and returns `None`.
     ///
-    /// After removal, any orphaned layers (older than the committed ones) are pruned, and
-    /// the bloom filter is rebuilt to remove stale entries.
+    /// After removal, any orphaned layers (older than the committed ones) are pruned, and the
+    /// [`FlatIndex`] retires every removed layer.
     ///
     /// Normal block-by-block sync commits exactly one layer per call. Multi-layer commits
     /// are legitimate for the forkchoice-driven flush of an accumulated backlog (e.g. block
@@ -479,10 +996,13 @@ impl TrieLayerCache {
     /// committed layer keeps its own block identity and `parent_state_root`, so the caller can
     /// write one journal entry per block rather than merging diffs across blocks.
     pub fn commit(&mut self, state_root: H256) -> Option<Vec<CommittedLayer>> {
+        // Resolved chains hold the layers about to be removed: drop them first, so they do not
+        // outlive the removal or make `Arc::unwrap_or_clone` below copy a layer.
+        self.clear_chains();
         let mut layers_to_commit = vec![];
         let mut current_state_root = state_root;
-        while let Some(layer) = self.layers.remove(&current_state_root) {
-            let layer = Arc::unwrap_or_clone(layer);
+        while let Some(entry) = self.layers.remove(&current_state_root) {
+            let layer = Arc::unwrap_or_clone(entry.layer);
             current_state_root = layer.parent;
             layers_to_commit.push(layer);
         }
@@ -490,8 +1010,23 @@ impl TrieLayerCache {
         // so `.first()` is the newest layer (the one at `state_root` itself).
         let top_layer_id = layers_to_commit.first()?.id;
         // older layers are useless
-        self.layers.retain(|_, item| item.id > top_layer_id);
-        self.rebuild_bloom(); // layers removed, rebuild global bloom filter.
+        let mut orphans = Vec::new();
+        self.layers.retain(|_, entry| {
+            let keep = entry.layer.id > top_layer_id;
+            if !keep {
+                orphans.push(Arc::clone(&entry.layer));
+            }
+            keep
+        });
+        // Snapshots taken before this commit, including the one still published while this
+        // clone writes to disk, keep the removed layers: retiring them makes their lookups
+        // probe those layers directly once the index no longer names them.
+        self.index.retire(
+            layers_to_commit
+                .iter()
+                .chain(orphans.iter().map(Arc::as_ref)),
+        );
+        drop(orphans);
         // Oldest-first: apply/journal in block order so per-block reverse diffs are
         // correct and newer writes overwrite older ones on disk.
         let committed = layers_to_commit
@@ -563,19 +1098,91 @@ impl TrieWrapper {
     }
 }
 
+/// Encodes a 32-byte hashed address as its 65-byte flat-KV / trie leaf nibble key
+/// (64 nibbles + leaf terminator `16`) on the stack with zero heap allocations.
+#[inline]
+pub fn account_leaf_key(hashed_address: &H256) -> [u8; 65] {
+    expand_32_to_leaf_nibbles(hashed_address.as_fixed_bytes())
+}
+
+#[inline]
+fn expand_32_to_leaf_nibbles(bytes: &[u8; 32]) -> [u8; 65] {
+    let mut out = [0u8; 65];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = b >> 4;
+        out[i * 2 + 1] = b & 0x0F;
+    }
+    out[64] = 16;
+    out
+}
+
+/// Encodes a `(hashed_address, hashed_slot)` pair as its 131-byte prefixed flat-KV
+/// storage leaf key (64 address nibbles + leaf flag `16` + separator `17` + 64 slot
+/// nibbles + leaf flag `16`) on the stack with zero heap allocations.
+/// Byte-identical to `apply_prefix(Some(*hashed_address), Nibbles::from_bytes(hashed_slot)).into_vec()`.
+#[inline]
+pub fn prefixed_storage_leaf_key(hashed_address: &H256, hashed_slot: &[u8; 32]) -> [u8; 131] {
+    let mut out = [0u8; 131];
+    let head = expand_32_to_leaf_nibbles(hashed_address.as_fixed_bytes());
+    let tail = expand_32_to_leaf_nibbles(hashed_slot);
+    out[..65].copy_from_slice(&head);
+    out[65] = 17;
+    out[66..131].copy_from_slice(&tail);
+    out
+}
+
 /// Prepends an account address prefix (with an invalid nibble `17` as separator) to a
 /// trie path, distinguishing storage trie entries from state trie entries in the flat
 /// key-value namespace. Returns the path unchanged if `prefix` is `None` (state trie).
 pub fn apply_prefix(prefix: Option<H256>, path: Nibbles) -> Nibbles {
     match prefix {
-        Some(prefix) => Nibbles::from_bytes(prefix.as_bytes())
-            .append_new(17)
-            .concat(&path),
+        Some(prefix) => {
+            let head = account_leaf_key(&prefix);
+            let mut buf = Vec::with_capacity(66 + path.len());
+            buf.extend_from_slice(&head);
+            buf.push(17);
+            buf.extend_from_slice(path.as_ref());
+            Nibbles::from_hex(buf)
+        }
         None => path,
     }
 }
 
+/// Assembles `prefix + key` into a stack buffer (up to 131 bytes, covering every valid
+/// 66-byte storage prefix + 65-byte nibble path) without heap allocation.
+#[inline]
+fn with_prefixed_key<R>(prefix: Option<&Nibbles>, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    let Some(prefix) = prefix else {
+        return f(key);
+    };
+    let prefix_bytes = prefix.as_ref();
+    let total = prefix_bytes.len().saturating_add(key.len());
+    if total <= 131 {
+        let mut buf = [0u8; 131];
+        buf[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+        buf[prefix_bytes.len()..total].copy_from_slice(key);
+        f(&buf[..total])
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(prefix_bytes);
+        buf.extend_from_slice(key);
+        f(&buf)
+    }
+}
+
+#[inline]
+fn decode_node_rlp(rlp: &[u8]) -> Result<Option<Node>, TrieError> {
+    if rlp.is_empty() {
+        return Ok(None);
+    }
+    Node::decode(rlp).map(Some).map_err(TrieError::RLPDecode)
+}
+
 impl TrieDB for TrieWrapper {
+    fn supports_flatkeyvalue(&self) -> bool {
+        self.db.supports_flatkeyvalue()
+    }
+
     fn flatkeyvalue_computed(&self, key: Nibbles) -> bool {
         // While a deep-reorg overlay serves this root, flat-KV leaf reads must not
         // trust disk: journal entries written while the FKV generator was running
@@ -596,30 +1203,126 @@ impl TrieDB for TrieWrapper {
     }
 
     fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+        let overlay_serves = self.inner.overlay_serves(self.state_root);
+        let in_mem = with_prefixed_key(self.prefix_nibbles.as_ref(), key.as_ref(), |prefixed| {
+            // Read cascade: forward layer cache (new-chain layers above the pivot) ->
+            // overlay (reverse-diff bridge to disk during deep reorgs, if installed) ->
+            // on-disk state. A layer-cache hit pre-empts the overlay because a
+            // side-chain write at this key supersedes the pivot value the overlay holds.
+            // An overlay hit pre-empts disk because disk still reflects the OLD chain's
+            // edge `D`, not the pivot.
+            if let Some(value) = self.inner.get(self.state_root, prefixed) {
+                return Some(Some(value));
+            }
+            // Overlay gate: the overlay reconstructs the pivot's state and the new-chain
+            // layers built on top of it. Only a reader at a consuming root (the pivot or one
+            // of those layer roots) may see it; an eth_call/getProof at the old cache-edge
+            // `D` or an unrelated historical root must fall through to disk, which is
+            // unchanged during the overlay window. See [`TrieLayerCache::overlay_serves`].
+            if overlay_serves && let Some(overlay_result) = self.inner.lookup_overlay(prefixed) {
+                return Some(overlay_result);
+            }
+            None
+        });
+        if let Some(result) = in_mem {
+            return Ok(result);
+        }
         let key = match &self.prefix_nibbles {
             Some(prefix) => prefix.concat(&key),
             None => key,
         };
-        // Read cascade: forward layer cache (new-chain layers above the pivot) ->
-        // overlay (reverse-diff bridge to disk during deep reorgs, if installed) ->
-        // on-disk state. A layer-cache hit pre-empts the overlay because a
-        // side-chain write at this key supersedes the pivot value the overlay holds.
-        // An overlay hit pre-empts disk because disk still reflects the OLD chain's
-        // edge `D`, not the pivot.
-        if let Some(value) = self.inner.get(self.state_root, key.as_ref()) {
-            return Ok(Some(value));
-        }
-        // Overlay gate: the overlay reconstructs the pivot's state and the new-chain
-        // layers built on top of it. Only a reader at a consuming root (the pivot or one
-        // of those layer roots) may see it; an eth_call/getProof at the old cache-edge
-        // `D` or an unrelated historical root must fall through to disk, which is
-        // unchanged during the overlay window. See [`TrieLayerCache::overlay_serves`].
-        if self.inner.overlay_serves(self.state_root)
-            && let Some(overlay_result) = self.inner.lookup_overlay(key.as_ref())
-        {
-            return Ok(overlay_result);
-        }
         self.db.get(key)
+    }
+
+    fn get_decoded(&self, key: &[u8]) -> Result<Option<Node>, TrieError> {
+        let overlay_serves = self.inner.overlay_serves(self.state_root);
+        with_prefixed_key(self.prefix_nibbles.as_ref(), key, |prefixed| {
+            if let Some(decoded) = self
+                .inner
+                .get_with(self.state_root, prefixed, decode_node_rlp)
+            {
+                return decoded;
+            }
+            if overlay_serves && let Some(overlay_result) = self.inner.lookup_overlay(prefixed) {
+                return match overlay_result {
+                    Some(rlp) => decode_node_rlp(&rlp),
+                    None => Ok(None),
+                };
+            }
+            self.db.get_decoded(prefixed)
+        })
+    }
+
+    fn multi_get_decoded(&self, keys: &[Nibbles]) -> Vec<Result<Option<Node>, TrieError>> {
+        let mut results: Vec<Option<Result<Option<Node>, TrieError>>> =
+            (0..keys.len()).map(|_| None).collect();
+        let mut miss_indices = Vec::new();
+        let mut miss_keys = Vec::new();
+        let overlay_serves = self.inner.overlay_serves(self.state_root);
+
+        for (idx, key) in keys.iter().enumerate() {
+            let hit = with_prefixed_key(
+                self.prefix_nibbles.as_ref(),
+                key.as_ref(),
+                |prefixed| -> Option<Result<Option<Node>, TrieError>> {
+                    if let Some(decoded) =
+                        self.inner
+                            .get_with(self.state_root, prefixed, decode_node_rlp)
+                    {
+                        return Some(decoded);
+                    }
+                    if overlay_serves
+                        && let Some(overlay_result) = self.inner.lookup_overlay(prefixed)
+                    {
+                        return Some(match overlay_result {
+                            Some(rlp) => decode_node_rlp(&rlp),
+                            None => Ok(None),
+                        });
+                    }
+                    None
+                },
+            );
+            if let Some(res) = hit {
+                results[idx] = Some(res);
+            } else {
+                let prefixed = match &self.prefix_nibbles {
+                    Some(prefix) => prefix.concat(key),
+                    None => key.clone(),
+                };
+                miss_indices.push(idx);
+                miss_keys.push(prefixed);
+            }
+        }
+
+        if !miss_keys.is_empty() {
+            let miss_count = miss_keys.len();
+            let db_results = self.db.multi_get_decoded(&miss_keys);
+            if db_results.len() != miss_count {
+                let got = db_results.len();
+                for idx in miss_indices {
+                    results[idx] = Some(Err(TrieError::DbError(anyhow::anyhow!(
+                        "Underlying TrieDB::multi_get_decoded returned {got} results for \
+                         {miss_count} keys"
+                    ))));
+                }
+            } else {
+                for (idx, decoded) in miss_indices.into_iter().zip(db_results) {
+                    results[idx] = Some(decoded);
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                r.unwrap_or_else(|| {
+                    Err(TrieError::DbError(anyhow::anyhow!(
+                        "TrieWrapper::multi_get_decoded missing result for index {idx}"
+                    )))
+                })
+            })
+            .collect()
     }
 
     fn multi_get(&self, keys: &[Nibbles]) -> Vec<Result<Option<Vec<u8>>, TrieError>> {
@@ -1183,7 +1886,6 @@ mod overlay_tests {
         let pivot = h(0xaa);
         let new_chain = h(0xbb);
         let unrelated = h(0xcc);
-        let parent = h(0xa9);
 
         let mut cache =
             TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
@@ -1191,9 +1893,9 @@ mod overlay_tests {
         // No overlay installed -> never serves.
         assert!(!cache.overlay_serves(pivot));
 
-        // Register a new-chain layer at `new_chain` (a replay commit).
+        // Register a new-chain layer (simulating a replay commit).
         cache.put_batch(
-            parent,
+            pivot,
             new_chain,
             1,
             h(0xb1),
@@ -1236,6 +1938,9 @@ mod overlay_tests {
     fn flatkeyvalue_computed_is_disabled_while_overlay_serves() {
         struct AlwaysComputedDb;
         impl TrieDB for AlwaysComputedDb {
+            fn supports_flatkeyvalue(&self) -> bool {
+                true
+            }
             fn flatkeyvalue_computed(&self, _key: Nibbles) -> bool {
                 true
             }
@@ -1545,13 +2250,16 @@ mod overlay_tests {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock};
 
     use ethrex_common::H256;
-    use ethrex_trie::Nibbles;
+    use ethrex_trie::{Nibbles, TrieDB, TrieError};
 
-    use super::TrieLayerCache;
+    use super::{FlatIndex, Overlay, TrieLayer, TrieLayerCache, TrieWrapper};
+    use crate::journal::JournalEntry;
 
     /// Build an `H256` from a single byte, all other bytes zero.
     fn h256(b: u8) -> H256 {
@@ -1563,6 +2271,28 @@ mod tests {
     /// A dummy trie key, distinct per layer so `put_batch`'s empty-block guard does not skip it.
     fn key(b: u8) -> Nibbles {
         Nibbles::from_bytes(&[b; 32])
+    }
+
+    /// `chain_passes_through` SHALL hold exactly for a root itself and the roots its layers
+    /// descend from, including a parent that is no longer a layer once it was committed.
+    #[test]
+    fn chain_passes_through_a_root_and_its_ancestors() {
+        let mut cache =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let roots = build_chain(&mut cache, 3);
+        let (first, middle, top) = (roots[0], roots[1], roots[2]);
+        assert!(cache.chain_passes_through(top, top));
+        assert!(cache.chain_passes_through(top, middle));
+        assert!(cache.chain_passes_through(top, first));
+        assert!(cache.chain_passes_through(top, H256::zero()));
+        assert!(!cache.chain_passes_through(first, middle));
+        assert!(!cache.chain_passes_through(top, h256(0xee)));
+        assert!(!cache.chain_passes_through(h256(0xee), top));
+
+        cache.commit(middle).expect("middle is a layer");
+        assert!(!cache.has_layer(middle));
+        assert!(cache.chain_passes_through(top, middle));
+        assert!(!cache.chain_passes_through(top, first));
     }
 
     /// Build a linear chain of N layers on top of an on-disk floor (`H256::zero()`),
@@ -1583,6 +2313,335 @@ mod tests {
         let cell = Arc::new(RwLock::new(root));
         let cache = TrieLayerCache::new_with_safe_commit(threshold, Arc::clone(&cell));
         (cache, cell)
+    }
+
+    /// Reference lookup: the parent walk through the `layers` map, one map lookup per layer.
+    /// [`TrieLayerCache::get`] must return what this returns for every root and key.
+    fn walk_get(cache: &TrieLayerCache, state_root: H256, key: &[u8]) -> Option<Vec<u8>> {
+        let mut current = state_root;
+        while let Some(entry) = cache.layers.get(&current) {
+            if let Some(value) = entry.layer.nodes.get(key) {
+                return Some(value.clone());
+            }
+            current = entry.layer.parent;
+            if current == state_root {
+                panic!("State cycle found");
+            }
+        }
+        None
+    }
+
+    /// Asserts `get` agrees with [`walk_get`] for every pair of `roots` and `keys`.
+    #[track_caller]
+    fn assert_matches_walk(cache: &TrieLayerCache, roots: &[H256], keys: &[Nibbles]) {
+        for root in roots {
+            for key in keys {
+                assert_eq!(
+                    cache.get(*root, key.as_ref()),
+                    walk_get(cache, *root, key.as_ref()),
+                    "root {root:?}, key {key:?}"
+                );
+            }
+        }
+    }
+
+    /// Random forests of layers, inserted in random order (so children can arrive before their
+    /// parents) with commits in between. As in the store, every change is made to a clone; all
+    /// of the clone's chains are resolved first, so the change has to invalidate them. After
+    /// each change `get` must agree with the parent walk for every root, including committed
+    /// roots and roots that never had a layer, and the value the clone was taken from must
+    /// still agree with its own walk.
+    #[test]
+    fn chain_lookup_matches_parent_walk_on_random_layer_sets() {
+        use proptest::collection::vec;
+        use proptest::option::weighted;
+        use proptest::prelude::*;
+        use proptest::sample::Index;
+
+        // Per layer: whether its parent is a root on disk, otherwise which lower layer it
+        // builds on; the keys it writes, from a small set so layers overwrite each other; and
+        // an optional layer to commit right after inserting it.
+        let case = vec(
+            (
+                any::<bool>(),
+                any::<Index>(),
+                vec(0u8..10, 0..4),
+                weighted(0.2, any::<Index>()),
+            ),
+            1..16,
+        )
+        .prop_flat_map(|layers| {
+            let order: Vec<usize> = (0..layers.len()).collect();
+            (Just(layers), Just(order).prop_shuffle())
+        });
+
+        proptest!(|((layers, order) in case)| {
+            let n = layers.len();
+            let root = |i: usize| h256(i as u8 + 1);
+            let disk_root = |i: usize| h256(i as u8 + 100);
+            let parent = |i: usize| {
+                let (on_disk, lower, _, _) = &layers[i];
+                if i == 0 || *on_disk {
+                    disk_root(i)
+                } else {
+                    root(lower.index(i))
+                }
+            };
+            let mut roots: Vec<H256> = (0..n).map(root).collect();
+            roots.extend((0..n).map(disk_root));
+            roots.push(H256::zero());
+            // Keys 10 and 11 are never written, so the index rules them out before any walk.
+            let keys: Vec<Nibbles> = (0..12).map(key).collect();
+
+            let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+            for i in order {
+                let (_, _, layer_keys, commit) = &layers[i];
+                let mut next = cache.clone();
+                assert_matches_walk(&next, &roots, &keys);
+
+                let key_values = layer_keys
+                    .iter()
+                    .map(|k| (key(*k), vec![i as u8, *k]))
+                    .collect();
+                next.put_batch(parent(i), root(i), i as u64, root(i), key_values);
+                assert_matches_walk(&next, &roots, &keys);
+
+                if let Some(target) = commit {
+                    next.commit(root(target.index(n)));
+                    assert_matches_walk(&next, &roots, &keys);
+                }
+
+                assert_matches_walk(&cache, &roots, &keys);
+                cache = next;
+            }
+        });
+    }
+
+    /// A layer inserted after its child must join the child's already-resolved chain, and a
+    /// layer inserted on top must see the chain below it.
+    #[test]
+    fn insert_extends_resolved_chains() {
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let (parent, child, top) = (h256(1), h256(2), h256(3));
+
+        // The child arrives first, while its parent is not a layer yet.
+        cache.put_batch(parent, child, 2, child, vec![(key(2), vec![2])]);
+        assert_eq!(cache.get(child, key(2).as_ref()), Some(vec![2]));
+
+        cache.put_batch(H256::zero(), parent, 1, parent, vec![(key(1), vec![1])]);
+        assert_eq!(
+            cache.get(child, key(1).as_ref()),
+            Some(vec![1]),
+            "the late parent must join the child's chain"
+        );
+
+        cache.put_batch(child, top, 3, top, vec![(key(3), vec![3])]);
+        assert_eq!(cache.get(top, key(1).as_ref()), Some(vec![1]));
+        assert_matches_walk(&cache, &[parent, child, top], &[key(1), key(2), key(3)]);
+    }
+
+    /// Committing the oldest layer must take it out of every resolved chain and out of the
+    /// index, and must free it: no chain keeps it alive.
+    #[test]
+    fn commit_removes_layers_from_resolved_chains() {
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let roots = build_chain(&mut cache, 10);
+        let tip = roots[9];
+        let keys: Vec<Nibbles> = (1..=10).map(key).collect();
+        assert_eq!(cache.get(tip, key(1).as_ref()), Some(vec![1]));
+        let oldest = Arc::downgrade(&cache.layers[&roots[0]].layer);
+
+        cache
+            .commit(roots[0])
+            .expect("the oldest layer is committed");
+        assert!(
+            cache.index.entries().iter().all(|(_, id)| *id != 1),
+            "the committed layer has no entry left"
+        );
+        assert_eq!(cache.index.retired_below(), 2);
+        assert_eq!(cache.get(tip, key(1).as_ref()), None);
+        assert_eq!(cache.get(tip, key(2).as_ref()), Some(vec![2]));
+        assert!(
+            oldest.upgrade().is_none(),
+            "a resolved chain must not keep a committed layer alive"
+        );
+        assert_matches_walk(&cache, &roots, &keys);
+    }
+
+    /// The store changes a clone of the cache while readers keep using the value it was cloned
+    /// from: that value must keep answering from its own layers, and a layer the clone
+    /// committed must live exactly as long as that value does.
+    #[test]
+    fn mutating_a_clone_leaves_the_original_unaffected() {
+        let (mut original, _cell) = cache_with_cell(128, H256::zero());
+        let roots = build_chain(&mut original, 4);
+        let tip = roots[3];
+        let new_tip = h256(5);
+        let mut all_roots = roots.clone();
+        all_roots.push(new_tip);
+        let keys: Vec<Nibbles> = (1..=5).map(key).collect();
+        assert_eq!(original.get(tip, key(1).as_ref()), Some(vec![1]));
+        let oldest = Arc::downgrade(&original.layers[&roots[0]].layer);
+
+        let mut clone = original.clone();
+        assert_eq!(clone.get(tip, key(1).as_ref()), Some(vec![1]));
+        clone
+            .commit(roots[0])
+            .expect("the oldest layer is committed");
+        clone.put_batch(tip, new_tip, 5, new_tip, vec![(key(5), vec![5])]);
+
+        assert_eq!(original.get(tip, key(1).as_ref()), Some(vec![1]));
+        assert_eq!(original.get(new_tip, key(5).as_ref()), None);
+        assert_eq!(clone.get(tip, key(1).as_ref()), None);
+        assert_eq!(clone.get(new_tip, key(2).as_ref()), Some(vec![2]));
+        assert_matches_walk(&original, &all_roots, &keys);
+        assert_matches_walk(&clone, &all_roots, &keys);
+
+        assert!(
+            oldest.upgrade().is_some(),
+            "the original still holds the layer its clone committed"
+        );
+        drop(original);
+        assert!(
+            oldest.upgrade().is_none(),
+            "the clone's chains must not hold the layer it committed"
+        );
+    }
+
+    /// With a deep-reorg overlay installed, layer lookups are unchanged: a layer hit wins over
+    /// the overlay, a layer miss falls through to the overlay, and an overlay miss to disk.
+    #[test]
+    fn overlay_does_not_change_layer_lookups() {
+        struct DiskDb;
+        impl TrieDB for DiskDb {
+            fn get(&self, _key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                Ok(Some(b"disk".to_vec()))
+            }
+            fn put_batch(&self, _key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                unimplemented!()
+            }
+        }
+
+        let pivot = h256(50);
+        let (first, tip) = (h256(51), h256(52));
+        let roots = [pivot, first, tip];
+        let keys: Vec<Nibbles> = (1..=4).map(key).collect();
+        let mut overlay = Overlay {
+            serves_root: pivot,
+            ..Default::default()
+        };
+        overlay.absorb(JournalEntry {
+            block_hash: h256(60),
+            parent_state_root: pivot,
+            account_trie_diff: vec![],
+            storage_trie_diff: vec![],
+            account_flat_diff: vec![
+                (key(1).as_ref().to_vec(), Some(b"pivot-1".to_vec())),
+                (key(2).as_ref().to_vec(), Some(b"pivot-2".to_vec())),
+            ],
+            storage_flat_diff: vec![],
+        });
+
+        // As after a deep reorg: a fresh cache with the overlay, then new-chain layers on top
+        // of the pivot, which has no layer of its own.
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        cache.set_overlay(Arc::new(overlay));
+        cache.put_batch(pivot, first, 51, first, vec![(key(1), vec![51])]);
+        assert_matches_walk(&cache, &roots, &keys);
+        cache.put_batch(first, tip, 52, tip, vec![(key(3), vec![52])]);
+        assert_matches_walk(&cache, &roots, &keys);
+
+        let reader = TrieWrapper::new(tip, Arc::new(cache), Box::new(DiskDb), None);
+        assert_eq!(
+            reader.get(key(1)).unwrap(),
+            Some(vec![51]),
+            "a layer hit wins over the overlay"
+        );
+        assert_eq!(
+            reader.get(key(2)).unwrap(),
+            Some(b"pivot-2".to_vec()),
+            "a layer miss reads the overlay"
+        );
+        assert_eq!(reader.get(key(3)).unwrap(), Some(vec![52]));
+        assert_eq!(
+            reader.get(key(4)).unwrap(),
+            Some(b"disk".to_vec()),
+            "an overlay miss reads disk"
+        );
+    }
+
+    /// A root with no layer has no chain: `get` returns `None` even for keys a live layer
+    /// holds, so the caller falls through to the overlay or disk. That includes a root whose
+    /// layer was committed after its chain had been resolved.
+    #[test]
+    fn root_without_layer_returns_none() {
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let roots = build_chain(&mut cache, 10);
+        let missing = h256(99);
+        assert_eq!(cache.get(missing, key(1).as_ref()), None);
+        assert_eq!(cache.get(roots[0], key(1).as_ref()), Some(vec![1]));
+
+        cache
+            .commit(roots[0])
+            .expect("the oldest layer is committed");
+        assert_eq!(cache.get(roots[0], key(1).as_ref()), None);
+        assert_eq!(cache.get(roots[1], key(2).as_ref()), Some(vec![2]));
+        assert_eq!(
+            cache.get(roots[0], key(2).as_ref()),
+            None,
+            "a key a live layer holds"
+        );
+
+        let mut all_roots = roots;
+        all_roots.push(missing);
+        let keys: Vec<Nibbles> = (1..=10).map(key).collect();
+        assert_matches_walk(&cache, &all_roots, &keys);
+    }
+
+    /// Two layers whose parents point at each other: B <-> C.
+    fn cycle_cache() -> (TrieLayerCache, H256, H256) {
+        let (b, c) = (h256(20), h256(21));
+        let (mut cache, _cell) = cache_with_cell(4, H256::zero());
+        cache.put_batch(b, c, 21, c, vec![(key(21), vec![21])]);
+        cache.put_batch(c, b, 20, b, vec![(key(20), vec![20])]);
+        // A layer off the cycle puts key 30 in the index, so a lookup of it walks the cycle.
+        cache.put_batch(
+            H256::zero(),
+            h256(30),
+            30,
+            h256(30),
+            vec![(key(30), vec![30])],
+        );
+        (cache, b, c)
+    }
+
+    /// On a parent cycle through the start, a key held by a layer on the cycle is found.
+    #[test]
+    fn cycle_lookup_finds_keys_on_the_cycle() {
+        let (cache, b, c) = cycle_cache();
+        assert_eq!(cache.get(c, key(20).as_ref()), Some(vec![20]));
+        assert_eq!(cache.get(b, key(21).as_ref()), Some(vec![21]));
+        assert_matches_walk(&cache, &[b, c], &[key(20), key(21)]);
+    }
+
+    /// On a parent cycle through the start, a key no layer on the cycle holds panics.
+    #[test]
+    #[should_panic(expected = "State cycle found")]
+    fn cycle_lookup_miss_panics() {
+        let (cache, _, c) = cycle_cache();
+        cache.get(c, key(30).as_ref());
+    }
+
+    /// A loop below the start (Z -> B <-> C) never comes back to Z: keys on the loop are still
+    /// found, and a miss panics once the walk has visited as many layers as the cache holds.
+    #[test]
+    #[should_panic(expected = "State cycle found")]
+    fn loop_below_the_start_panics_on_miss() {
+        let (mut cache, b, _) = cycle_cache();
+        let z = h256(22);
+        cache.put_batch(b, z, 22, z, vec![(key(22), vec![22])]);
+        assert_eq!(cache.get(z, key(21).as_ref()), Some(vec![21]));
+        cache.get(z, key(30).as_ref());
     }
 
     /// (a) Zero cell means "no safe commit point yet" -> get_commitable returns None.
@@ -1693,6 +2752,32 @@ mod tests {
         );
     }
 
+    /// Each commit takes its layers' keys out of the index at once: lookups never find a key in
+    /// a removed layer, and the index holds exactly the entries of the layers left.
+    #[test]
+    fn committed_keys_leave_the_index_at_once() {
+        let (mut cache, _cell) = cache_with_cell(16, H256::zero());
+        let roots = build_chain(&mut cache, 10);
+        let tip = roots[9];
+        let assert_index_holds_the_live_layers = |cache: &TrieLayerCache| {
+            let layers = cache.layers.values().map(|entry| entry.layer.as_ref());
+            assert_eq!(cache.index.entries(), index_entries_of(cache, layers));
+        };
+
+        cache.commit(roots[1]);
+        assert_eq!(cache.index.retired_below(), 3);
+        assert_index_holds_the_live_layers(&cache);
+        assert_eq!(cache.get(tip, key(1).as_ref()), None);
+        assert_eq!(cache.get(tip, key(2).as_ref()), None);
+        assert_eq!(cache.get(tip, key(5).as_ref()), Some(vec![5]));
+
+        cache.commit(roots[3]);
+        assert_eq!(cache.index.retired_below(), 5);
+        assert_index_holds_the_live_layers(&cache);
+        assert_eq!(cache.get(tip, key(4).as_ref()), None);
+        assert_eq!(cache.get(tip, key(10).as_ref()), Some(vec![10]));
+    }
+
     /// (g) Memory bound: after building > threshold layers and committing at a safe root that
     /// keeps the chain bounded, the retained layer count stays <= commit_threshold + 1.
     #[test]
@@ -1772,6 +2857,522 @@ mod tests {
             "batch depth gate must flush the layer 4 deep, bounding memory"
         );
     }
+
+    /// What the parent walk through the `layers` map finds, the semantics `get` keeps.
+    #[derive(Debug, PartialEq)]
+    enum Walk {
+        Found(Vec<u8>),
+        Missing,
+        /// The walk loops without finding the key: it would never reach the on-disk state.
+        Cycle,
+    }
+
+    /// The parent walk, one map lookup per layer, without the index. A walk that visits as
+    /// many layers as the cache holds and can still go on is looping.
+    fn reference_walk(cache: &TrieLayerCache, state_root: H256, key: &[u8]) -> Walk {
+        let mut current = state_root;
+        for _ in 0..cache.layers.len() {
+            let Some(entry) = cache.layers.get(&current) else {
+                return Walk::Missing;
+            };
+            if let Some(value) = entry.layer.nodes.get(key) {
+                return Walk::Found(value.clone());
+            }
+            current = entry.layer.parent;
+        }
+        if cache.layers.contains_key(&current) {
+            Walk::Cycle
+        } else {
+            Walk::Missing
+        }
+    }
+
+    /// Asserts `get` returns what the parent walk finds on the same cache value. Where the
+    /// walk loops, `get` panics as it always has, or returns `None` when the key is ruled out
+    /// before the walk.
+    #[track_caller]
+    fn assert_lookup_matches_walk(cache: &TrieLayerCache, state_root: H256, key: &[u8]) {
+        let found = catch_unwind(AssertUnwindSafe(|| cache.get(state_root, key)));
+        match reference_walk(cache, state_root, key) {
+            Walk::Found(value) => assert_eq!(
+                found.ok(),
+                Some(Some(value)),
+                "root {state_root:?}, key {key:?}"
+            ),
+            Walk::Missing => assert_eq!(found.ok(), Some(None), "root {state_root:?}, key {key:?}"),
+            Walk::Cycle => match found {
+                Ok(value) => assert_eq!(value, None, "root {state_root:?}, key {key:?}"),
+                Err(payload) => assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"State cycle found"),
+                    "root {state_root:?}, key {key:?}"
+                ),
+            },
+        }
+    }
+
+    /// The `(hash, id)` entries the index must hold for `layers`.
+    fn index_entries_of<'a>(
+        cache: &TrieLayerCache,
+        layers: impl Iterator<Item = &'a TrieLayer>,
+    ) -> BTreeSet<(u64, usize)> {
+        layers
+            .flat_map(|layer| {
+                layer
+                    .nodes
+                    .keys()
+                    .map(move |key| (cache.index.hash(key), layer.id))
+            })
+            .collect()
+    }
+
+    fn layer_ids(cache: &TrieLayerCache) -> BTreeSet<usize> {
+        cache.layers.values().map(|entry| entry.layer.id).collect()
+    }
+
+    fn masked_cache(mask: u64) -> TrieLayerCache {
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        cache.index = Arc::new(FlatIndex::with_hash_mask(mask));
+        cache
+    }
+
+    /// One step of [`lookups_match_the_walk_on_every_snapshot`].
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// Insert a layer at root `root` on top of `parent` (a layer root, or past the layer
+        /// roots an on-disk root) writing `keys`, and publish it.
+        Put { root: u8, parent: u8, keys: Vec<u8> },
+        /// Commit at `root`; publish the result, or drop it as after a failed disk write.
+        Commit { root: u8, publish: bool },
+        /// A reader starts holding the published snapshot.
+        Hold,
+        /// A reader drops its snapshot.
+        Release(proptest::sample::Index),
+    }
+
+    /// Random layer sets built as the store builds them: each change is made to a clone of
+    /// the published value, which readers may keep using. Layers arrive before their
+    /// parents, fork, reuse committed roots and form parent cycles; commits land at any root
+    /// and some are never published. After every step, every snapshot still held answers
+    /// every root and key as its own parent walk does, with full and with 2-bit index hashes
+    /// (which collide constantly). The index holds exactly the entries of the layers indexed
+    /// and not yet retired, and every one of them is a layer of the published value: nothing
+    /// leaks.
+    #[test]
+    fn lookups_match_the_walk_on_every_snapshot() {
+        use proptest::bool::weighted;
+        use proptest::collection::vec;
+        use proptest::prelude::*;
+        use proptest::sample::Index;
+
+        const ROOTS: u8 = 10;
+        let step = prop_oneof![
+            4 => (0..ROOTS, 0..ROOTS + 3, vec(0u8..8, 0..4))
+                .prop_map(|(root, parent, keys)| Step::Put { root, parent, keys }),
+            2 => (0..ROOTS, weighted(0.75)).prop_map(|(root, publish)| Step::Commit { root, publish }),
+            1 => Just(Step::Hold),
+            1 => any::<Index>().prop_map(Step::Release),
+        ];
+        let case = (vec(step, 1..40), prop_oneof![Just(u64::MAX), Just(0b11)]);
+
+        proptest!(|((steps, mask) in case)| {
+            let root = |i: u8| h256(i + 1);
+            let parent_root = |i: u8| if i < ROOTS { root(i) } else { h256(i + 100) };
+            let mut lookup_roots: Vec<H256> = (0..ROOTS + 3).map(parent_root).collect();
+            lookup_roots.push(H256::zero());
+            // Keys 8 and 9 are never written.
+            let keys: Vec<Nibbles> = (0..10).map(key).collect();
+            let check = |cache: &TrieLayerCache| {
+                for state_root in &lookup_roots {
+                    for key in &keys {
+                        assert_lookup_matches_walk(cache, *state_root, key.as_ref());
+                    }
+                }
+            };
+
+            let mut published = Arc::new(masked_cache(mask));
+            let mut held: Vec<Arc<TrieLayerCache>> = Vec::new();
+            // Keys of every layer indexed and not yet retired, by id.
+            let mut indexed: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
+            let mut failed_commits = false;
+            for (n, step) in steps.into_iter().enumerate() {
+                match step {
+                    Step::Put { root: at, parent, keys } => {
+                        let mut next = (*published).clone();
+                        let key_values: Vec<(Nibbles, Vec<u8>)> = keys
+                            .iter()
+                            .map(|k| (key(*k), vec![at, *k, n as u8]))
+                            .collect();
+                        let before = layer_ids(&next);
+                        next.put_batch(parent_root(parent), root(at), n as u64, root(at), key_values);
+                        for id in layer_ids(&next).difference(&before) {
+                            indexed.insert(*id, keys.iter().map(|k| key(*k).as_ref().to_vec()).collect());
+                        }
+                        published = Arc::new(next);
+                    }
+                    Step::Commit { root: at, publish } => {
+                        let mut next = (*published).clone();
+                        let before = layer_ids(&next);
+                        next.commit(root(at));
+                        for id in before.difference(&layer_ids(&next)) {
+                            indexed.remove(id);
+                        }
+                        if publish {
+                            published = Arc::new(next);
+                        } else {
+                            check(&next);
+                            failed_commits |= before != layer_ids(&next);
+                        }
+                    }
+                    Step::Hold => held.push(Arc::clone(&published)),
+                    Step::Release(index) => {
+                        if !held.is_empty() {
+                            held.remove(index.index(held.len()));
+                        }
+                    }
+                }
+
+                check(&published);
+                for snapshot in &held {
+                    check(snapshot);
+                }
+
+                let expected: BTreeSet<(u64, usize)> = indexed
+                    .iter()
+                    .flat_map(|(id, keys)| keys.iter().map(|k| (published.index.hash(k), *id)))
+                    .collect();
+                prop_assert_eq!(published.index.entries(), expected);
+                let live = layer_ids(&published);
+                let indexed_ids: BTreeSet<usize> = indexed.keys().copied().collect();
+                prop_assert!(indexed_ids.is_subset(&live), "the index names a layer no snapshot will publish");
+                let retired_below = published.index.retired_below();
+                prop_assert!(live.difference(&indexed_ids).all(|id| *id < retired_below));
+                if !failed_commits {
+                    prop_assert_eq!(&indexed_ids, &live);
+                    let layers = published.layers.values().map(|entry| entry.layer.as_ref());
+                    prop_assert_eq!(
+                        published.index.entries().len(),
+                        index_entries_of(&published, layers).len()
+                    );
+                }
+            }
+        });
+    }
+
+    /// Out-of-order layers: 3 is inserted before its parent 7, so the chain from 3 reads
+    /// 3 <- 7 <- 2 and 9 (on 7) reads 9 <- 7 <- 2. Committing at 3 removes 3, 7 and 2 plus
+    /// the older orphan 1, so the watermark has to clear 7, not just 3. A snapshot from before
+    /// the commit must keep reading every key from those layers, through chains resolved before
+    /// and after the commit, also once later layers go in on top.
+    #[test]
+    fn retired_layers_stay_readable_from_older_snapshots() {
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let disk = h256(100);
+        let r = h256;
+        let kv = |pairs: &[(u8, &str)]| -> Vec<(Nibbles, Vec<u8>)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (key(*k), v.as_bytes().to_vec()))
+                .collect()
+        };
+        // Ids follow insertion order: layer `i` below gets id `i`.
+        cache.put_batch(disk, r(1), 1, r(1), kv(&[(1, "1a")]));
+        cache.put_batch(disk, r(2), 2, r(2), kv(&[(1, "2a"), (2, "2b"), (5, "2e")]));
+        cache.put_batch(r(7), r(3), 3, r(3), kv(&[(4, "3d")]));
+        cache.put_batch(disk, r(4), 4, r(4), kv(&[(20, "4")]));
+        cache.put_batch(r(2), r(5), 5, r(5), kv(&[(5, "5e")]));
+        cache.put_batch(disk, r(6), 6, r(6), kv(&[(21, "6")]));
+        cache.put_batch(r(2), r(7), 7, r(7), kv(&[(2, "7b"), (3, "7c"), (6, "7f")]));
+        cache.put_batch(r(7), r(8), 8, r(8), kv(&[(22, "8")]));
+        cache.put_batch(r(7), r(9), 9, r(9), kv(&[(3, "9c")]));
+        for (root, id) in (1..=9).map(|i| (r(i), usize::from(i))) {
+            assert_eq!(cache.layers[&root].layer.id, id);
+        }
+        let roots: Vec<H256> = (1..=10).map(r).chain([disk]).collect();
+        let keys: Vec<Nibbles> = [1, 2, 3, 4, 5, 6, 20, 21, 22, 23].map(key).to_vec();
+        let check = |cache: &TrieLayerCache| {
+            for root in &roots {
+                for key in &keys {
+                    assert_lookup_matches_walk(cache, *root, key.as_ref());
+                }
+            }
+        };
+
+        // One reader resolves its chains before the commit, the other only after it.
+        let resolved = Arc::new(cache);
+        check(&resolved);
+        let unresolved = Arc::new((*resolved).clone());
+
+        let mut committed = (*resolved).clone();
+        let removed = committed.commit(r(3)).expect("3 is a layer");
+        assert_eq!(removed.len(), 3, "3, 7 and 2 are committed");
+        assert_eq!(
+            layer_ids(&committed),
+            BTreeSet::from([4, 5, 6, 8, 9]),
+            "the orphan 1 is pruned"
+        );
+        assert_eq!(committed.index.retired_below(), 8);
+
+        for old in [&resolved, &unresolved] {
+            check(old);
+            assert_eq!(old.get(r(9), key(6).as_ref()), Some(b"7f".to_vec()));
+            assert_eq!(old.get(r(9), key(3).as_ref()), Some(b"9c".to_vec()));
+            assert_eq!(old.get(r(9), key(2).as_ref()), Some(b"7b".to_vec()));
+            assert_eq!(old.get(r(9), key(1).as_ref()), Some(b"2a".to_vec()));
+            assert_eq!(old.get(r(3), key(4).as_ref()), Some(b"3d".to_vec()));
+            assert_eq!(old.get(r(5), key(5).as_ref()), Some(b"5e".to_vec()));
+            assert_eq!(old.get(r(1), key(1).as_ref()), Some(b"1a".to_vec()));
+        }
+        check(&committed);
+        assert_eq!(committed.get(r(9), key(6).as_ref()), None);
+        assert_eq!(committed.get(r(9), key(3).as_ref()), Some(b"9c".to_vec()));
+        assert_eq!(committed.get(r(5), key(1).as_ref()), None);
+
+        let mut next = committed.clone();
+        next.put_batch(r(9), r(10), 10, r(10), kv(&[(6, "10f"), (23, "10")]));
+        check(&next);
+        assert_eq!(next.get(r(10), key(6).as_ref()), Some(b"10f".to_vec()));
+        assert_eq!(next.get(r(10), key(3).as_ref()), Some(b"9c".to_vec()));
+        for old in [&resolved, &unresolved] {
+            check(old);
+            assert_eq!(old.get(r(9), key(6).as_ref()), Some(b"7f".to_vec()));
+        }
+        let layers = next.layers.values().map(|entry| entry.layer.as_ref());
+        assert_eq!(next.index.entries(), index_entries_of(&next, layers));
+    }
+
+    /// A commit raises the watermark and then removes the removed layers' entries one layer
+    /// at a time, while readers keep looking keys up. With a key in both removed layers, a
+    /// reader on the snapshot from before must get the newer value at every step, whichever
+    /// layer's entries go first: an entry left by the older layer must not be trusted.
+    #[test]
+    fn partially_retired_layers_stay_readable() {
+        for newer_first in [true, false] {
+            let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+            let (r1, r2, r3) = (h256(1), h256(2), h256(3));
+            cache.put_batch(H256::zero(), r1, 1, r1, vec![(key(1), b"old".to_vec())]);
+            cache.put_batch(r1, r2, 2, r2, vec![(key(1), b"new".to_vec())]);
+            cache.put_batch(r2, r3, 3, r3, vec![(key(3), b"top".to_vec())]);
+            let reader = Arc::new(cache);
+            let assert_reads = |step: &str| {
+                assert_eq!(
+                    reader.get(r3, key(1).as_ref()),
+                    Some(b"new".to_vec()),
+                    "{step}, newer layer's entries removed first: {newer_first}"
+                );
+                assert_eq!(reader.get(r1, key(1).as_ref()), Some(b"old".to_vec()));
+                assert_eq!(reader.get(r3, key(3).as_ref()), Some(b"top".to_vec()));
+                assert_eq!(reader.get(r3, key(9).as_ref()), None);
+            };
+            assert_reads("before the commit");
+
+            // What committing at r2 does to the shared index, one step at a time.
+            let older = Arc::clone(&reader.layers[&r1].layer);
+            let newer = Arc::clone(&reader.layers[&r2].layer);
+            reader.index.raise_watermark(newer.id);
+            assert_reads("watermark raised");
+            let (first, second) = if newer_first {
+                (&newer, &older)
+            } else {
+                (&older, &newer)
+            };
+            reader.index.remove_layer(first);
+            assert_reads("one layer's entries removed");
+            reader.index.remove_layer(second);
+            assert_reads("both layers' entries removed");
+        }
+    }
+
+    /// With every key hashing alike, each layer of a chain is a candidate for every key: a
+    /// lookup must go past candidates that lack the key down to the one that holds it.
+    #[test]
+    fn colliding_hashes_fall_through_to_older_candidates() {
+        let mut cache = masked_cache(0);
+        let roots = build_chain(&mut cache, 6);
+        let tip = roots[5];
+        for i in 1..=6 {
+            assert_eq!(cache.get(tip, key(i).as_ref()), Some(vec![i]));
+        }
+        assert_eq!(cache.get(tip, key(7).as_ref()), None);
+        assert_eq!(cache.get(roots[2], key(5).as_ref()), None);
+        let keys: Vec<Nibbles> = (1..=7).map(key).collect();
+        for root in &roots {
+            for key in &keys {
+                assert_lookup_matches_walk(&cache, *root, key.as_ref());
+            }
+        }
+        assert_eq!(cache.index.entries().len(), 6, "one hash, six layer ids");
+    }
+
+    /// A chain whose ids are far apart (other layers took the ids in between) has no position
+    /// table and finds its layers by id with a binary search.
+    #[test]
+    fn chains_with_wide_id_gaps_find_layers_by_id() {
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let (bottom, top) = (h256(1), h256(2));
+        cache.put_batch(H256::zero(), bottom, 1, bottom, vec![(key(1), vec![1])]);
+        for i in 0..200u64 {
+            let root = H256::from_low_u64_be(1000 + i);
+            cache.put_batch(H256::zero(), root, 0, root, vec![(key(3), vec![3])]);
+        }
+        cache.put_batch(bottom, top, 2, top, vec![(key(2), vec![2])]);
+        assert_eq!(cache.get(top, key(1).as_ref()), Some(vec![1]));
+        let chain = cache.layers[&top].chain.get().expect("resolved");
+        assert!(chain.indexed() && chain.positions.is_empty());
+
+        assert_eq!(cache.get(top, key(2).as_ref()), Some(vec![2]));
+        assert_eq!(cache.get(top, key(3).as_ref()), None);
+        for k in 1..=4 {
+            assert_lookup_matches_walk(&cache, top, key(k).as_ref());
+        }
+    }
+
+    /// Committed layers and pruned orphans leave the index; nothing else does.
+    #[test]
+    fn commit_removes_exactly_the_removed_layers_from_the_index() {
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let put = |cache: &mut TrieLayerCache, parent: H256, root: H256, k: u8| {
+            cache.put_batch(
+                parent,
+                root,
+                0,
+                root,
+                vec![(key(k), vec![k]), (key(99), vec![k])],
+            );
+        };
+        // Chain 1..=10 (ids 1, 2, 3, 5, ..., 11), a fork off 2 with id 4 that a commit at 5
+        // prunes, and a fork off 3 with id 12 that outlives it.
+        put(&mut cache, H256::zero(), h256(1), 1);
+        put(&mut cache, h256(1), h256(2), 2);
+        put(&mut cache, h256(2), h256(3), 3);
+        put(&mut cache, h256(2), h256(60), 60);
+        for i in 4..=10 {
+            put(&mut cache, h256(i - 1), h256(i), i);
+        }
+        put(&mut cache, h256(3), h256(50), 50);
+        assert_eq!(cache.layers[&h256(50)].layer.id, 12);
+
+        let mut next = cache.clone();
+        next.commit(h256(5)).expect("layer 5 is committed");
+        assert!(!next.has_layer(h256(60)), "the old fork is pruned");
+        assert!(next.has_layer(h256(50)), "the late fork has a higher id");
+        assert_eq!(next.index.retired_below(), 7, "layer 5 has id 6");
+        let layers = next.layers.values().map(|entry| entry.layer.as_ref());
+        assert_eq!(next.index.entries(), index_entries_of(&next, layers));
+        assert_eq!(next.get(h256(50), key(50).as_ref()), Some(vec![50]));
+        assert_eq!(next.get(h256(50), key(3).as_ref()), None);
+        assert_eq!(next.get(h256(10), key(99).as_ref()), Some(vec![10]));
+
+        next.commit(h256(10)).expect("the tip is committed");
+        assert_eq!(layer_ids(&next), BTreeSet::from([12]));
+        next.commit(h256(50)).expect("the late fork is committed");
+        assert!(
+            next.index.entries().is_empty(),
+            "every layer left the index"
+        );
+        // The value it was cloned from still reads its own layers.
+        assert_eq!(cache.get(h256(10), key(1).as_ref()), Some(vec![1]));
+        assert_eq!(cache.get(h256(60), key(1).as_ref()), Some(vec![1]));
+    }
+
+    /// Small deterministic generator for the concurrency test.
+    struct SplitMix(u64);
+    impl SplitMix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Sixteen readers look keys up on the snapshots they hold while a writer publishes
+    /// clones that add layers (some forked), commit the bottom layer, or fail a commit and
+    /// drop it. Every read must match the parent walk on the reader's own snapshot, with full
+    /// and with 3-bit index hashes. Afterwards the index holds every entry of each published
+    /// layer above the watermark and nothing that is not an entry of a published layer.
+    #[test]
+    fn concurrent_lookups_match_the_walk_of_their_snapshot() {
+        for mask in [u64::MAX, 0b111] {
+            let published = RwLock::new(Arc::new(masked_cache(mask)));
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for reader in 0..16u64 {
+                    let (published, done) = (&published, &done);
+                    scope.spawn(move || {
+                        let mut rng = SplitMix(reader);
+                        while !done.load(Ordering::Relaxed) {
+                            let snapshot = Arc::clone(&published.read().unwrap());
+                            let mut roots: Vec<H256> = snapshot.layers.keys().copied().collect();
+                            roots.push(h256(255));
+                            for _ in 0..64 {
+                                let root = roots[rng.below(roots.len())];
+                                let key = key(rng.below(64) as u8);
+                                assert_lookup_matches_walk(&snapshot, root, key.as_ref());
+                            }
+                        }
+                    });
+                }
+
+                let mut rng = SplitMix(1000);
+                let mut tip = H256::zero();
+                let mut parent_of_tip = H256::zero();
+                for step in 1..=3000u64 {
+                    let mut next = (**published.read().unwrap()).clone();
+                    let root = H256::from_low_u64_be(step + 1000);
+                    // One layer in ten forks off the tip's parent.
+                    let (parent, forked) = if rng.below(10) == 0 {
+                        (parent_of_tip, true)
+                    } else {
+                        (tip, false)
+                    };
+                    let key_values = (0..4 + rng.below(12))
+                        .map(|_| {
+                            let k = rng.below(64) as u8;
+                            (key(k), step.to_be_bytes().to_vec())
+                        })
+                        .collect();
+                    next.put_batch(parent, root, step, root, key_values);
+                    if !forked {
+                        parent_of_tip = tip;
+                        tip = root;
+                    }
+                    *published.write().unwrap() = Arc::new(next);
+
+                    let current = Arc::clone(&published.read().unwrap());
+                    if current.layer_count() > 8 {
+                        let bottom = current.bottom_layer_root(tip);
+                        let mut next = (*current).clone();
+                        next.commit(bottom);
+                        // One commit in ten fails to reach the disk and is dropped.
+                        if rng.below(10) != 0 {
+                            *published.write().unwrap() = Arc::new(next);
+                        }
+                    }
+                }
+                done.store(true, Ordering::Relaxed);
+            });
+
+            let cache = published.into_inner().unwrap();
+            let retired_below = cache.index.retired_below();
+            let all = index_entries_of(&cache, cache.layers.values().map(|e| e.layer.as_ref()));
+            let above = index_entries_of(
+                &cache,
+                cache
+                    .layers
+                    .values()
+                    .map(|e| e.layer.as_ref())
+                    .filter(|layer| layer.id >= retired_below),
+            );
+            let entries = cache.index.entries();
+            assert!(entries.is_subset(&all), "an entry outlived its layer");
+            assert!(above.is_subset(&entries), "a live layer lost an entry");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1805,5 +3406,162 @@ mod seeded_map_tests {
         assert_seeded(overlay.storage_trie.hasher());
         assert_seeded(overlay.account_flat.hasher());
         assert_seeded(overlay.storage_flat.hasher());
+    }
+
+    #[test]
+    fn stack_leaf_keys_match_apply_prefix() {
+        let addr_hash = H256::from_slice(&[0xAB; 32]);
+        let slot_hash = [0xCD; 32];
+        assert_eq!(
+            account_leaf_key(&addr_hash).as_slice(),
+            Nibbles::from_bytes(addr_hash.as_bytes()).as_ref()
+        );
+        let expected_storage =
+            apply_prefix(Some(addr_hash), Nibbles::from_bytes(&slot_hash)).into_vec();
+        assert_eq!(
+            prefixed_storage_leaf_key(&addr_hash, &slot_hash).as_slice(),
+            expected_storage.as_slice()
+        );
+        // Verify apply_prefix single-alloc matches manual concat
+        let manual = Nibbles::from_bytes(addr_hash.as_bytes())
+            .append_new(17)
+            .concat(&Nibbles::from_bytes(&slot_hash))
+            .into_vec();
+        assert_eq!(expected_storage, manual);
+    }
+
+    #[test]
+    fn get_decoded_and_multi_get_decoded_follow_layer_overlay_db_cascade() {
+        use ethrex_trie::{Node, Trie};
+
+        struct MapDb(HashMap<Vec<u8>, Vec<u8>>);
+        impl TrieDB for MapDb {
+            fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                Ok(self.0.get(key.as_ref()).cloned())
+            }
+            fn get_decoded(&self, key: &[u8]) -> Result<Option<Node>, TrieError> {
+                match self.0.get(key) {
+                    Some(rlp) if !rlp.is_empty() => {
+                        Node::decode(rlp).map(Some).map_err(TrieError::RLPDecode)
+                    }
+                    _ => Ok(None),
+                }
+            }
+            fn put_batch(&self, _kv: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                Ok(())
+            }
+        }
+
+        let make_leaf_rlp = |val_byte: u8| {
+            let mut t = Trie::new_temp();
+            t.insert(vec![0x11; 32], vec![val_byte; 40])
+                .expect("insert");
+            t.commit_without_storing_sequential(&ethrex_crypto::NativeCrypto)
+                .into_iter()
+                .find(|(nib, _)| nib.as_ref().is_empty())
+                .expect("root node")
+                .1
+        };
+
+        let rlp_layer = make_leaf_rlp(0xAA);
+        let rlp_overlay = make_leaf_rlp(0xBB);
+        let rlp_disk = make_leaf_rlp(0xCC);
+        let pivot = H256::from_low_u64_be(10);
+        let head = H256::from_low_u64_be(11);
+
+        let mut cache =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let mut overlay = Overlay {
+            serves_root: pivot,
+            ..Overlay::default()
+        };
+        overlay.bloom.insert(&[2u8]);
+        overlay
+            .account_trie
+            .insert(vec![2], Some(rlp_overlay.clone()));
+        overlay.bloom.insert(&[3u8]);
+        overlay.account_trie.insert(vec![3], None);
+        cache.set_overlay(Arc::new(overlay));
+        cache.put_batch(
+            pivot,
+            head,
+            1,
+            H256::from_low_u64_be(1),
+            vec![(Nibbles::from_hex(vec![1]), rlp_layer.clone())],
+        );
+
+        let mut disk = HashMap::new();
+        disk.insert(vec![1], rlp_disk.clone());
+        disk.insert(vec![2], rlp_disk.clone());
+        disk.insert(vec![3], rlp_disk.clone());
+        disk.insert(vec![4], rlp_disk.clone());
+
+        let wrapper = TrieWrapper::new(head, Arc::new(cache), Box::new(MapDb(disk)), None);
+        let expected_layer = Node::decode(&rlp_layer).expect("decode");
+        let expected_overlay = Node::decode(&rlp_overlay).expect("decode");
+        let expected_disk = Node::decode(&rlp_disk).expect("decode");
+
+        assert_eq!(
+            wrapper.get_decoded(&[1]).expect("k1"),
+            Some(expected_layer.clone())
+        );
+        assert_eq!(
+            wrapper.get_decoded(&[2]).expect("k2"),
+            Some(expected_overlay.clone())
+        );
+        assert_eq!(wrapper.get_decoded(&[3]).expect("k3"), None);
+        assert_eq!(
+            wrapper.get_decoded(&[4]).expect("k4"),
+            Some(expected_disk.clone())
+        );
+        assert_eq!(wrapper.get_decoded(&[5]).expect("k5"), None);
+
+        let batch = wrapper.multi_get_decoded(&[
+            Nibbles::from_hex(vec![1]),
+            Nibbles::from_hex(vec![2]),
+            Nibbles::from_hex(vec![3]),
+            Nibbles::from_hex(vec![4]),
+            Nibbles::from_hex(vec![5]),
+        ]);
+        let batch_nodes: Vec<Option<Node>> = batch.into_iter().map(|r| r.expect("ok")).collect();
+        assert_eq!(
+            batch_nodes,
+            vec![
+                Some(expected_layer),
+                Some(expected_overlay),
+                None,
+                Some(expected_disk),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn trie_wrapper_multi_get_decoded_reports_short_backend_as_db_error() {
+        struct ShortBatchDb;
+        impl TrieDB for ShortBatchDb {
+            fn get(&self, _key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                Ok(None)
+            }
+            fn multi_get_decoded(&self, keys: &[Nibbles]) -> Vec<Result<Option<Node>, TrieError>> {
+                // Deliberately omit the last result.
+                (0..keys.len().saturating_sub(1))
+                    .map(|_| Ok(None))
+                    .collect()
+            }
+            fn put_batch(&self, _key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                Ok(())
+            }
+        }
+
+        let cache = TrieLayerCache::new_with_safe_commit(1, Arc::new(RwLock::new(H256::zero())));
+        let wrapper = TrieWrapper::new(H256::zero(), Arc::new(cache), Box::new(ShortBatchDb), None);
+        let res =
+            wrapper.multi_get_decoded(&[Nibbles::from_hex(vec![1]), Nibbles::from_hex(vec![2])]);
+        assert_eq!(res.len(), 2);
+        assert!(
+            res.iter().all(|r| matches!(r, Err(TrieError::DbError(_)))),
+            "short backend response must fail with DbError instead of silent Ok(None)"
+        );
     }
 }

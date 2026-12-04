@@ -242,9 +242,20 @@ pub mod u64 {
         where
             D: Deserializer<'de>,
         {
-            let value = String::deserialize(d)?;
-            u64::from_str_radix(value.trim_start_matches("0x"), 16)
-                .map_err(|_| D::Error::custom("Failed to deserialize u64 value"))
+            struct U64HexVisitor;
+            impl serde::de::Visitor<'_> for U64HexVisitor {
+                type Value = u64;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("a 0x-prefixed hex u64 string")
+                }
+
+                fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    u64::from_str_radix(value.trim_start_matches("0x"), 16)
+                        .map_err(|_| E::custom("Failed to deserialize u64 value"))
+                }
+            }
+            d.deserialize_str(U64HexVisitor)
         }
 
         pub fn deser_vec<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
@@ -367,19 +378,75 @@ pub mod u64 {
         where
             D: Deserializer<'de>,
         {
-            let value: Option<serde_json::Value> = Option::deserialize(d)?;
-            match value {
-                Some(serde_json::Value::String(s)) if !s.is_empty() => {
+            use serde::de::{self, Visitor};
+            struct OptHexU64Visitor;
+
+            impl<'de> Visitor<'de> for OptHexU64Visitor {
+                type Value = Option<u64>;
+
+                fn expecting(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    formatter.write_str("an optional hex string or integer")
+                }
+
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_some<D2: Deserializer<'de>>(
+                    self,
+                    deserializer: D2,
+                ) -> Result<Self::Value, D2::Error> {
+                    deserializer.deserialize_any(self)
+                }
+
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    if s.is_empty() {
+                        return Ok(None);
+                    }
                     u64::from_str_radix(s.trim_start_matches("0x"), 16)
-                        .map_err(|_| D::Error::custom("Failed to deserialize u64 value"))
+                        .map_err(|_| E::custom("Failed to deserialize u64 value"))
                         .map(Some)
                 }
-                Some(serde_json::Value::Number(n)) => n
-                    .as_u64()
-                    .ok_or_else(|| D::Error::custom("Failed to deserialize u64 value"))
-                    .map(Some),
-                _ => Ok(None),
+
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(Some(v))
+                }
+
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    u64::try_from(v)
+                        .map_err(|_| E::custom("Failed to deserialize u64 value"))
+                        .map(Some)
+                }
+
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_seq<A: de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+
+                fn visit_map<A: de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while map
+                        .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(None)
+                }
             }
+
+            d.deserialize_option(OptHexU64Visitor)
         }
     }
 
@@ -515,10 +582,20 @@ pub mod vec_u8 {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(d)?;
-        let bytes = hex_simd::decode_to_vec(value.trim_start_matches("0x"))
-            .map_err(|e| D::Error::custom(e.to_string()))?;
-        Ok(bytes)
+        struct HexVecVisitor;
+        impl serde::de::Visitor<'_> for HexVecVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a 0x-prefixed hex string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                hex_simd::decode_to_vec(value.trim_start_matches("0x"))
+                    .map_err(|e| E::custom(e.to_string()))
+            }
+        }
+        d.deserialize_str(HexVecVisitor)
     }
 
     pub fn serialize<S>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error>
@@ -539,10 +616,7 @@ pub mod bytes {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(d)?;
-        let bytes = hex_simd::decode_to_vec(value.trim_start_matches("0x"))
-            .map_err(|e| D::Error::custom(e.to_string()))?;
-        Ok(Bytes::from(bytes))
+        vec_u8::deserialize(d).map(Bytes::from)
     }
 
     pub fn serialize<S>(value: &Bytes, serializer: S) -> Result<S::Ok, S::Error>
@@ -601,6 +675,38 @@ pub mod bool {
     }
 }
 
+/// Appends `"0x"` followed by lowercase SIMD-encoded hex for `bytes` into `out`.
+pub fn push_hex_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(b"0x");
+    let start = out.len();
+    out.resize(start + bytes.len() * 2, 0);
+    let _ = hex_simd::encode(
+        bytes,
+        hex_simd::Out::from_slice(&mut out[start..]),
+        hex_simd::AsciiCase::Lower,
+    );
+}
+
+/// Decodes a hex string (stripping any leading `"0x"` prefixes, matching
+/// [`vec_u8::deserialize`]) into `out` using SIMD, reusing `out`'s allocation.
+pub fn decode_hex_into(hex_str: &str, out: &mut Vec<u8>) -> Result<(), hex_simd::Error> {
+    let stripped = hex_str.trim_start_matches("0x").as_bytes();
+    out.clear();
+    if stripped.len() & 1 != 0 {
+        return hex_simd::decode_to_vec(stripped).map(|_| ());
+    }
+    out.resize(stripped.len() / 2, 0);
+    hex_simd::decode(stripped, hex_simd::Out::from_slice(out.as_mut_slice())).map(|_| ())
+}
+
+/// Encodes `bytes` into a `"0x"`-prefixed lowercase hex `String` in a single allocation using SIMD.
+pub fn encode_hex_prefixed(bytes: &[u8]) -> String {
+    let mut buf = Vec::with_capacity(2 + bytes.len() * 2);
+    push_hex_prefixed(&mut buf, bytes);
+    // `b"0x"` and lowercase ASCII hex digits emitted by `hex_simd::encode` are always valid UTF-8.
+    String::from_utf8(buf).expect("hex_simd emits valid ASCII")
+}
+
 pub mod bytes48 {
     use super::*;
 
@@ -608,7 +714,16 @@ pub mod bytes48 {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&format!("0x{}", hex::encode(value)))
+        let mut buf = [0u8; 2 + 48 * 2];
+        buf[0] = b'0';
+        buf[1] = b'x';
+        let _ = hex_simd::encode(
+            value,
+            hex_simd::Out::from_slice(&mut buf[2..]),
+            hex_simd::AsciiCase::Lower,
+        );
+        let hex = std::str::from_utf8(&buf).expect("hex_simd emits valid ASCII");
+        serializer.serialize_str(hex)
     }
 
     pub mod vec {
@@ -653,7 +768,7 @@ pub mod blob {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&format!("0x{}", hex::encode(value)))
+        serializer.serialize_str(&encode_hex_prefixed(value))
     }
 
     pub mod vec {
@@ -700,8 +815,13 @@ fn serialize_vec_of_hex_encodables<S: Serializer, T: std::convert::AsRef<[u8]>>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     let mut seq_serializer = serializer.serialize_seq(Some(value.len()))?;
+    let mut buf = Vec::new();
     for encoded in value {
-        seq_serializer.serialize_element(&format!("0x{}", hex::encode(encoded)))?;
+        let bytes = encoded.as_ref();
+        buf.clear();
+        push_hex_prefixed(&mut buf, bytes);
+        let hex = std::str::from_utf8(&buf).expect("hex_simd emits valid ASCII");
+        seq_serializer.serialize_element(hex)?;
     }
     seq_serializer.end()
 }
@@ -882,5 +1002,27 @@ pub mod block_access_list {
                 .map(|bytes| format!("0x{}", hex::encode(bytes)));
             Option::<String>::serialize(&bal, serializer)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_hex_into_reuses_buffer_and_rejects_invalid_inputs() {
+        let mut buf = Vec::new();
+        decode_hex_into("0xdeadbeef", &mut buf).unwrap();
+        assert_eq!(buf, vec![0xde, 0xad, 0xbe, 0xef]);
+
+        decode_hex_into("0x0102", &mut buf).unwrap();
+        assert_eq!(buf, vec![0x01, 0x02]);
+
+        decode_hex_into("0x", &mut buf).unwrap();
+        assert!(buf.is_empty());
+
+        // Odd-length and non-hex strings must fail cleanly.
+        assert!(decode_hex_into("0xabc", &mut buf).is_err());
+        assert!(decode_hex_into("0xzzzz", &mut buf).is_err());
     }
 }

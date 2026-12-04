@@ -183,7 +183,13 @@ impl RpcHandler for EthSimulateRequest {
         };
         let chain_config = context.storage.get_chain_config();
         let vm_type = context.blockchain.vm_type()?;
-        let request = SimulationRequest {
+        // Acquire bounded queue + execution permit BEFORE materializing up to 256 block specs
+        // and state overrides, sharing `SIMULATE_TIMEOUT` across queue wait + execution.
+        let started = std::time::Instant::now();
+        let permit =
+            crate::eth::acquire_rpc_evm_permit(Some(SIMULATE_TIMEOUT), "eth_simulateV1 timeout")
+                .await?;
+        let mut request = SimulationRequest {
             blocks: block_state_calls_to_specs(
                 &self.payload.block_state_calls,
                 &base_header,
@@ -194,29 +200,40 @@ impl RpcHandler for EthSimulateRequest {
             validation: self.payload.validation,
             trace_transfers: self.payload.trace_transfers,
             gas_cap: context.rpc_gas_cap,
+            cancelled: None,
         };
+        let remaining = SIMULATE_TIMEOUT
+            .checked_sub(started.elapsed())
+            .ok_or_else(|| RpcErr::Internal("eth_simulateV1 timeout".to_string()))?;
         let blockchain: Arc<Blockchain> = context.blockchain.clone();
         let return_full_transactions = self.payload.return_full_transactions;
 
-        let operation = move || -> Result<Value, RpcErr> {
-            let simulated = blockchain
-                .simulate_v1(request)
-                .map_err(simulation_error_to_rpc)?;
-            let blocks = simulated
-                .into_iter()
-                .map(|block| build_simulated_block(block, return_full_transactions))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(serde_json::to_value(blocks)?)
-        };
-        // Up to 256 blocks of EVM execution, so run it off the async runtime. The
-        // timeout bounds the response, not the work: a `spawn_blocking` task has no
-        // cancellation point, so an expired request leaves the simulation running until
-        // it exhausts the request's gas budget (`--rpc.gascap`), which is what actually
-        // bounds the CPU.
-        tokio::time::timeout(SIMULATE_TIMEOUT, tokio::task::spawn_blocking(operation))
-            .await
-            .map_err(|_| RpcErr::Internal("eth_simulateV1 timeout".to_string()))?
-            .map_err(|_| RpcErr::Internal("Unexpected runtime error".to_string()))?
+        // Up to 256 blocks of EVM execution, so run it on the bounded RPC EVM blocking pool
+        // with cooperative cancellation so a timed-out simulation stops promptly instead of
+        // burning CPU in the background.
+        crate::eth::spawn_rpc_evm_blocking_with_timeout(
+            permit,
+            remaining,
+            "eth_simulateV1 timeout",
+            move |cancelled| {
+                request.cancelled = Some(Arc::clone(&cancelled));
+                let simulated = blockchain
+                    .simulate_v1(request)
+                    .map_err(simulation_error_to_rpc)?;
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
+                }
+                let blocks = simulated
+                    .into_iter()
+                    .map(|block| build_simulated_block(block, return_full_transactions))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
+                }
+                Ok(serde_json::to_value(blocks)?)
+            },
+        )
+        .await
     }
 }
 

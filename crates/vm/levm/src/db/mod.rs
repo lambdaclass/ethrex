@@ -2,7 +2,8 @@ use crate::{errors::DatabaseError, precompiles::PrecompileCache};
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
 use ethrex_common::{
     Address, H256, U256,
-    types::{AccountState, ChainConfig, Code, CodeMetadata},
+    constants::EMPTY_KECCAK_HASH,
+    types::{AccountState, AccountUpdate, ChainConfig, Code, CodeMetadata},
 };
 use std::sync::{
     Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -25,6 +26,66 @@ pub const BLOATED_BATCH_THRESHOLD: usize = 16_384;
 type AccountCache = SeededHashMap<Address, AccountState>;
 type StorageCache = SeededHashMap<(Address, H256), U256>;
 type CodeCache = SeededHashMap<H256, Code>;
+/// Number of independent RwLock shards for `CachingDatabase` accounts and storage delta maps.
+/// Power of two; eliminates cross-thread RwLock contention between Core 0, Wave-1, Wave-2,
+/// and prefetch workers.
+const CACHE_SHARDS: usize = 16;
+const CACHE_SHARD_MASK: u64 = 15;
+
+fn shard_hash_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(0x9e37_79b9_7f4a_7c15);
+        h.finish()
+    })
+}
+
+#[inline]
+fn account_shard_idx(addr: &Address) -> usize {
+    let b = addr.as_fixed_bytes();
+    let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let w1 = u64::from_le_bytes([b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19]]);
+    let mixed = (w0 ^ shard_hash_seed()).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ w1;
+    usize::try_from((mixed ^ (mixed >> 32)) & CACHE_SHARD_MASK).unwrap_or(0)
+}
+
+#[inline]
+fn storage_shard_idx(addr: &Address, key: &H256) -> usize {
+    let a = addr.as_fixed_bytes();
+    let k = key.as_fixed_bytes();
+    let w0 = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+    let w1 = u64::from_le_bytes([k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]]);
+    // Mix the trailing key word (where small sequential Solidity slot indices live)
+    // BEFORE multiplying so consecutive slots spread uniformly across all shards.
+    let w2 = u64::from_be_bytes([k[24], k[25], k[26], k[27], k[28], k[29], k[30], k[31]]);
+    let mixed =
+        (w0 ^ w1 ^ w2.rotate_left(17) ^ shard_hash_seed()).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    usize::try_from((mixed ^ (mixed >> 32)) & CACHE_SHARD_MASK).unwrap_or(0)
+}
+
+/// State a [`CachingDatabase`] held at the end of a block, moved out so the next block's
+/// cache can start from it instead of empty.
+#[derive(Default)]
+pub struct CarriedEntries {
+    pub accounts: AccountCache,
+    pub storage: StorageCache,
+    /// Additional non-empty sharded delta maps moved out of `CachingDatabase::take_entries`
+    /// without flattening/rehashing on Core 0; merged off-thread in `carry_block_writes`.
+    pub account_shards: Vec<AccountCache>,
+    pub storage_shards: Vec<StorageCache>,
+    pub code: CodeCache,
+    /// Sum of [`Code::size`] over `code`.
+    pub code_bytes: u64,
+    /// The block's state changes, in execution order: what the entries above need
+    /// applied to describe the state after the block instead of before it.
+    pub writes: Vec<AccountUpdate>,
+    /// Optional read-only carried base attached via `seed_entries`; merged in place off the
+    /// critical path inside `carry_block_writes` when uniquely owned (`Arc::try_unwrap`).
+    pub prev_carried: Option<Arc<CarriedEntries>>,
+}
+
 /// Touched-key snapshot returned by [`CachingDatabase::touched_keys_where`].
 pub struct TouchedKeys {
     /// Touched accounts with their storage roots.
@@ -44,6 +105,37 @@ pub trait Database: Send + Sync {
     fn precompile_cache(&self) -> Option<&PrecompileCache> {
         None
     }
+    /// The account state this layer already holds in memory, without reading the backing
+    /// store. Default: `None`, for layers that keep nothing.
+    fn cached_account_state(&self, _address: Address) -> Option<AccountState> {
+        None
+    }
+    /// The storage value this layer already holds in memory, without reading the backing
+    /// store. Default: `None`.
+    fn cached_storage_value(&self, _address: Address, _key: H256) -> Option<U256> {
+        None
+    }
+    /// The bytecode this layer already holds in memory, without reading the backing store.
+    /// Default: `None`.
+    fn cached_account_code(&self, _code_hash: H256) -> Option<Code> {
+        None
+    }
+    /// The code metadata (length) this layer already holds in memory, without reading the
+    /// backing store. Default: `None`.
+    fn cached_code_metadata(&self, _code_hash: H256) -> Option<CodeMetadata> {
+        None
+    }
+    /// Records state changes the block's execution made, as it sends them to the
+    /// merkleizer. Default: dropped.
+    fn record_block_writes(&self, _updates: &[AccountUpdate]) {}
+    /// Moves out everything this layer holds in memory, leaving it empty. Default: `None`,
+    /// for layers that keep nothing.
+    fn take_entries(&self) -> Option<CarriedEntries> {
+        None
+    }
+    /// Adds `entries` this layer does not hold yet. They must describe the same state as
+    /// this layer's backing store. Default: dropped.
+    fn seed_entries(&self, _entries: CarriedEntries) {}
     /// Batch lookup. Default: loop. Backends with a batched read path (e.g. rocksdb
     /// `multi_get_cf` on the flat key-value table) should override this and the
     /// caching layer above will dispatch to it.
@@ -55,6 +147,28 @@ pub trait Database: Send + Sync {
             .iter()
             .map(|a| self.get_account_state(*a))
             .collect()
+    }
+    /// Like [`Self::get_account_states_batch`], also returning classified backing-store read
+    /// counts (excluding per-backend and trie-cache hits).
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<AccountState>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let start = std::time::Instant::now();
+        let states = self.get_account_states_batch(addresses)?;
+        Ok((
+            states,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                start.elapsed(),
+                addresses.len(),
+            ),
+        ))
     }
     /// Batch bytecode lookup, aligned to `code_hashes`. `None` means the hash is absent
     /// from the database. Default: loop. Backends with a batched read path (e.g. rocksdb
@@ -69,6 +183,28 @@ pub trait Database: Send + Sync {
             .map(|h| self.get_account_code(*h).map(Some))
             .collect()
     }
+    /// Like [`Self::get_account_codes_batch`], also returning classified backing-store read
+    /// counts timed before bytecode/jumpdest decoding (excluding in-memory cache hits).
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let scope = ethrex_common::utils::backend_read_metrics::Scope::enter();
+        let codes = self.get_account_codes_batch(code_hashes)?;
+        let (disk, total) = scope.take();
+        Ok((
+            codes,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_point_reads(
+                disk, total,
+            ),
+        ))
+    }
     /// Batch storage-slot lookup. Default: loop. Backends with a batched read
     /// path (e.g. rocksdb `multi_get_cf` on the storage flat key-value table)
     /// should override this and the caching layer above will dispatch to it.
@@ -79,6 +215,28 @@ pub trait Database: Send + Sync {
         keys.iter()
             .map(|&(addr, key)| self.get_storage_value(addr, key))
             .collect()
+    }
+    /// Like [`Self::get_storage_values_batch`], also returning classified backing-store read
+    /// counts (excluding skipped non-existent accounts, per-backend cache hits, and trie-cache hits).
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let start = std::time::Instant::now();
+        let values = self.get_storage_values_batch(keys)?;
+        Ok((
+            values,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                start.elapsed(),
+                keys.len(),
+            ),
+        ))
     }
 
     /// Byte budget for warming bytecode ahead of execution, as measured by [`Code::size`].
@@ -105,6 +263,32 @@ pub trait Database: Send + Sync {
         }
         Ok(warmed)
     }
+    /// Like [`Self::prefetch_codes`], optionally measuring pure backing-store bytecode read
+    /// counts (timed before jumpdest decoding, excluding cache hits).
+    fn prefetch_codes_batched(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            u64,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let scope = measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
+        let warmed = self.prefetch_codes(code_hashes)?;
+        let counts = scope.map_or(
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            |s| {
+                let (disk, total) = s.take();
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_point_reads(
+                    disk, total,
+                )
+            },
+        );
+        Ok((warmed, counts))
+    }
     /// Prefetch a batch of accounts into the cache. Default: sequential fallback.
     fn prefetch_accounts(&self, addresses: &[Address]) -> Result<(), DatabaseError> {
         for &addr in addresses {
@@ -118,6 +302,79 @@ pub trait Database: Send + Sync {
             self.get_storage_value(addr, key)?;
         }
         Ok(())
+    }
+    /// Returns `true` only if `address` was already resident in the pre-block carried cache
+    /// before this block's warming and execution began.
+    fn has_carried_account(&self, _address: Address) -> bool {
+        false
+    }
+    /// Returns `true` only if `(address, key)` was already resident in the pre-block carried
+    /// cache before this block's warming and execution began.
+    fn has_carried_storage(&self, _address: Address, _key: H256) -> bool {
+        false
+    }
+    /// Returns `true` only if `code_hash` was already resident in the pre-block carried cache
+    /// before this block's warming and execution began.
+    fn has_carried_code(&self, _code_hash: H256) -> bool {
+        false
+    }
+    /// Prefetch a batch of accounts directly through the backend's batched `multi_get`
+    /// path (e.g. RocksDB sorted `batched_multi_get_cf_opt` + `io_uring`) regardless of
+    /// [`BLOATED_BATCH_THRESHOLD`], returning `(code_hashes, read_counts)` where
+    /// `read_counts` holds classified per-shard backing-store disk/warm counts (excluding cache hits).
+    /// Default: falls back to [`Self::prefetch_accounts`].
+    fn prefetch_accounts_batched(
+        &self,
+        addresses: &[Address],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let start = measure_io.then(std::time::Instant::now);
+        self.prefetch_accounts(addresses)?;
+        let counts = start.map_or(
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            |t| {
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                    t.elapsed(),
+                    addresses.len(),
+                )
+            },
+        );
+        let mut hashes = Vec::new();
+        for &addr in addresses {
+            if let Ok(state) = self.get_account_state(addr)
+                && state.code_hash != *EMPTY_KECCAK_HASH
+            {
+                hashes.push(state.code_hash);
+            }
+        }
+        Ok((hashes, counts))
+    }
+    /// Prefetch a batch of storage slots directly through the backend's batched `multi_get`
+    /// path (e.g. RocksDB sorted `batched_multi_get_cf_opt` + `io_uring`) regardless of
+    /// [`BLOATED_BATCH_THRESHOLD`], returning classified per-shard backing-store disk/warm counts
+    /// (excluding cache hits). Default: falls back to [`Self::prefetch_storage`].
+    fn prefetch_storage_batched(
+        &self,
+        keys: &[(Address, H256)],
+        measure_io: bool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
+        let start = measure_io.then(std::time::Instant::now);
+        self.prefetch_storage(keys)?;
+        Ok(start.map_or(
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            |t| {
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                    t.elapsed(),
+                    keys.len(),
+                )
+            },
+        ))
     }
 }
 
@@ -148,12 +405,17 @@ pub trait Database: Send + Sync {
 /// entries are covered by the fork-equality check there.
 pub struct CachingDatabase {
     inner: Arc<dyn Database>,
-    /// Cached account states (balance, nonce, code_hash, storage_root)
-    accounts: RwLock<AccountCache>,
-    /// Cached storage values
-    storage: RwLock<StorageCache>,
-    /// Cached contract code
+    /// Immutable carried parent-state snapshot attached via `seed_entries` in O(1) without
+    /// rehashing or locking on Core 0. Checked lock-free before the mutable delta shards.
+    carried: OnceLock<Arc<CarriedEntries>>,
+    /// Sharded delta cache for account states read during this slot/block.
+    accounts: [RwLock<AccountCache>; CACHE_SHARDS],
+    /// Sharded delta cache for storage slots read during this slot/block.
+    storage: [RwLock<StorageCache>; CACHE_SHARDS],
+    /// Cached contract code (delta over `carried`).
     code: RwLock<CodeCache>,
+    /// Cached code lengths for accounts whose bytecode has not been loaded into `code`.
+    code_metadata: RwLock<SeededHashMap<H256, CodeMetadata>>,
     /// Sum of [`Code::size`] over `code`. Nothing is evicted from the map, so a long-lived
     /// instance (the mempool prewarmer keeps one for a whole slot) uses this to bound
     /// how much bytecode it keeps.
@@ -163,40 +425,107 @@ pub struct CachingDatabase {
     precompile_cache: Option<PrecompileCache>,
     /// Cached chain config (constant for the lifetime of this database)
     chain_config: OnceLock<ChainConfig>,
+    /// State changes the block's execution made, kept so the cache can be carried to the
+    /// next block.
+    block_writes: std::sync::Mutex<Vec<AccountUpdate>>,
 }
 
 impl CachingDatabase {
     pub fn new(inner: Arc<dyn Database>, precompile_cache_enabled: bool) -> Self {
         Self {
             inner,
-            accounts: RwLock::new(AccountCache::default()),
-            storage: RwLock::new(StorageCache::default()),
+            carried: OnceLock::new(),
+            accounts: std::array::from_fn(|_| RwLock::new(AccountCache::default())),
+            storage: std::array::from_fn(|_| RwLock::new(StorageCache::default())),
             code: RwLock::new(CodeCache::default()),
+            code_metadata: RwLock::new(SeededHashMap::default()),
             code_bytes: AtomicU64::new(0),
             precompile_cache: precompile_cache_enabled.then(PrecompileCache::new),
             chain_config: OnceLock::new(),
+            block_writes: std::sync::Mutex::new(Vec::new()),
         }
     }
 
-    fn read_accounts(&self) -> Result<RwLockReadGuard<'_, AccountCache>, DatabaseError> {
-        self.accounts.read().map_err(poison_error_to_db_error)
+    #[inline]
+    fn read_account_shard(
+        &self,
+        addr: &Address,
+    ) -> Result<RwLockReadGuard<'_, AccountCache>, DatabaseError> {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "account_shard_idx masked to CACHE_SHARDS"
+        )]
+        self.accounts[account_shard_idx(addr)]
+            .read()
+            .map_err(poison_error_to_db_error)
     }
 
-    fn write_accounts(&self) -> Result<RwLockWriteGuard<'_, AccountCache>, DatabaseError> {
-        self.accounts.write().map_err(poison_error_to_db_error)
+    #[inline]
+    fn write_account_shard(
+        &self,
+        addr: &Address,
+    ) -> Result<RwLockWriteGuard<'_, AccountCache>, DatabaseError> {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "account_shard_idx masked to CACHE_SHARDS"
+        )]
+        self.accounts[account_shard_idx(addr)]
+            .write()
+            .map_err(poison_error_to_db_error)
     }
 
-    fn read_storage(&self) -> Result<RwLockReadGuard<'_, StorageCache>, DatabaseError> {
-        self.storage.read().map_err(poison_error_to_db_error)
+    #[inline]
+    fn read_storage_shard(
+        &self,
+        addr: &Address,
+        key: &H256,
+    ) -> Result<RwLockReadGuard<'_, StorageCache>, DatabaseError> {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "storage_shard_idx masked to CACHE_SHARDS"
+        )]
+        self.storage[storage_shard_idx(addr, key)]
+            .read()
+            .map_err(poison_error_to_db_error)
     }
 
-    fn write_storage(&self) -> Result<RwLockWriteGuard<'_, StorageCache>, DatabaseError> {
-        self.storage.write().map_err(poison_error_to_db_error)
+    #[inline]
+    fn write_storage_shard(
+        &self,
+        addr: &Address,
+        key: &H256,
+    ) -> Result<RwLockWriteGuard<'_, StorageCache>, DatabaseError> {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "storage_shard_idx masked to CACHE_SHARDS"
+        )]
+        self.storage[storage_shard_idx(addr, key)]
+            .write()
+            .map_err(poison_error_to_db_error)
     }
 
-    /// Total [`Code::size`] of the bytecode this cache holds.
+    /// Total [`Code::size`] of the bytecode this cache holds in its mutable delta map
+    /// (plus any carried snapshot, deduplicated when both exist).
     pub fn code_bytes(&self) -> u64 {
-        self.code_bytes.load(Ordering::Relaxed)
+        let delta = self.code_bytes.load(Ordering::Relaxed);
+        let Some(carried) = self.carried.get() else {
+            return delta;
+        };
+        if delta == 0 {
+            return carried.code_bytes;
+        }
+        // Only called in tests or prewarm budget checks; deduplicate exact overlap when both
+        // layers contain code.
+        let Ok(guard) = self.read_code() else {
+            return carried.code_bytes.saturating_add(delta);
+        };
+        let mut total = carried.code_bytes;
+        for (hash, code) in guard.iter() {
+            if !carried.code.contains_key(hash) {
+                total = total.saturating_add(u64::try_from(code.size()).unwrap_or(u64::MAX));
+            }
+        }
+        total
     }
 
     /// Inserts `code` if absent and counts its size once.
@@ -252,21 +581,22 @@ impl CachingDatabase {
         account_filter: &dyn Fn(&Address) -> bool,
         slot_filter: &dyn Fn(&(Address, H256)) -> bool,
     ) -> TouchedKeys {
-        let accounts = self
-            .accounts
-            .read()
-            .map(|a| {
-                a.iter()
-                    .filter(|(addr, _)| account_filter(addr))
-                    .map(|(addr, st)| (*addr, st.storage_root))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let storage = self
-            .storage
-            .read()
-            .map(|s| s.keys().filter(|k| slot_filter(k)).copied().collect())
-            .unwrap_or_default();
+        let mut accounts = Vec::new();
+        for shard in &self.accounts {
+            if let Ok(a) = shard.read() {
+                accounts.extend(
+                    a.iter()
+                        .filter(|(addr, _)| account_filter(addr))
+                        .map(|(addr, st)| (*addr, st.storage_root)),
+                );
+            }
+        }
+        let mut storage = Vec::new();
+        for shard in &self.storage {
+            if let Ok(s) = shard.read() {
+                storage.extend(s.keys().filter(|k| slot_filter(k)).copied());
+            }
+        }
         TouchedKeys {
             accounts,
             slots: storage,
@@ -304,33 +634,65 @@ fn poison_error_to_db_error<T>(err: PoisonError<T>) -> DatabaseError {
     DatabaseError::Custom(format!("Cache lock poisoned: {err}"))
 }
 
+/// Adds the entries of `other` that `map` lacks. Walks whichever of the two is smaller, so
+/// that a large carried set added to a small cache, or the reverse, costs the small one's
+/// size. Both describe the same state, so which copy of a key is kept does not matter.
+fn add_missing<K: Eq + std::hash::Hash, V>(
+    map: &mut SeededHashMap<K, V>,
+    mut other: SeededHashMap<K, V>,
+) {
+    if other.len() > map.len() {
+        std::mem::swap(map, &mut other);
+    }
+    for (key, value) in other {
+        map.entry(key).or_insert(value);
+    }
+}
+
 impl Database for CachingDatabase {
     fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
-        // Check cache first
-        if let Some(state) = self.read_accounts()?.get(&address).copied() {
+        // Lock-free carried snapshot check first (hits 80-90% of hot state with zero locking).
+        if let Some(carried) = self.carried.get()
+            && let Some(&state) = carried.accounts.get(&address)
+        {
+            return Ok(state);
+        }
+        // Check sharded delta cache.
+        if let Some(state) = self.read_account_shard(&address)?.get(&address).copied() {
             return Ok(state);
         }
 
         // Cache miss: query underlying database
         let state = self.inner.get_account_state(address)?;
 
-        // Populate cache (AccountState is Copy, no clone needed)
-        self.write_accounts()?.insert(address, state);
+        // Populate delta shard (AccountState is Copy, no clone needed)
+        self.write_account_shard(&address)?.insert(address, state);
 
         Ok(state)
     }
 
     fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
-        // Check cache first
-        if let Some(value) = self.read_storage()?.get(&(address, key)).copied() {
+        // Lock-free carried snapshot check first.
+        if let Some(carried) = self.carried.get()
+            && let Some(&value) = carried.storage.get(&(address, key))
+        {
+            return Ok(value);
+        }
+        // Check sharded delta cache.
+        if let Some(value) = self
+            .read_storage_shard(&address, &key)?
+            .get(&(address, key))
+            .copied()
+        {
             return Ok(value);
         }
 
         // Cache miss: query underlying database
         let value = self.inner.get_storage_value(address, key)?;
 
-        // Populate cache (U256 is Copy, no clone needed)
-        self.write_storage()?.insert((address, key), value);
+        // Populate delta shard (U256 is Copy, no clone needed)
+        self.write_storage_shard(&address, &key)?
+            .insert((address, key), value);
 
         Ok(value)
     }
@@ -352,7 +714,13 @@ impl Database for CachingDatabase {
     }
 
     fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
-        // Check cache first
+        // Lock-free carried snapshot check first.
+        if let Some(carried) = self.carried.get()
+            && let Some(code) = carried.code.get(&code_hash)
+        {
+            return Ok(code.clone());
+        }
+        // Check delta cache.
         if let Some(code) = self.read_code()?.get(&code_hash).cloned() {
             return Ok(code);
         }
@@ -367,40 +735,192 @@ impl Database for CachingDatabase {
     }
 
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
-        // Answer from resident code when there is any. The BAL warmer loads the block's
-        // bytecode into this cache, so a length read usually has the answer here under a
-        // shared read lock. Falling straight through would instead take the store's
-        // single mutex-guarded metadata cache, serializing every `EXTCODESIZE` across
-        // the parallel executor's threads.
+        if let Some(carried) = self.carried.get()
+            && let Some(code) = carried.code.get(&code_hash)
+        {
+            return Ok(CodeMetadata {
+                length: u64::try_from(code.len()).unwrap_or(u64::MAX),
+            });
+        }
         if let Some(code) = self.read_code()?.get(&code_hash) {
             return Ok(CodeMetadata {
                 length: u64::try_from(code.len()).unwrap_or(u64::MAX),
             });
         }
-        self.inner.get_code_metadata(code_hash)
+        if let Some(meta) = self
+            .code_metadata
+            .read()
+            .map_err(poison_error_to_db_error)?
+            .get(&code_hash)
+            .copied()
+        {
+            return Ok(meta);
+        }
+        let meta = self.inner.get_code_metadata(code_hash)?;
+        if let Ok(mut guard) = self.code_metadata.write() {
+            guard.insert(code_hash, meta);
+        }
+        Ok(meta)
     }
 
     fn precompile_cache(&self) -> Option<&PrecompileCache> {
         self.precompile_cache.as_ref()
     }
 
-    /// Warms every address through [`Self::prefetch_accounts`], then answers from the
-    /// cache under one read lock. Repeated addresses cost a single database read, and a
-    /// caller that wants the states pays one map lookup each rather than a full
-    /// `get_account_state` round trip per address.
-    ///
-    /// The read lock spans the whole assembly, so callers should keep `addresses` to a
-    /// bounded slice: a writer (an executor filling the same cache) waits on it.
+    fn has_carried_account(&self, address: Address) -> bool {
+        self.carried
+            .get()
+            .is_some_and(|c| c.accounts.contains_key(&address))
+    }
+
+    fn has_carried_storage(&self, address: Address, key: H256) -> bool {
+        self.carried
+            .get()
+            .is_some_and(|c| c.storage.contains_key(&(address, key)))
+    }
+
+    fn has_carried_code(&self, code_hash: H256) -> bool {
+        self.carried
+            .get()
+            .is_some_and(|c| c.code.contains_key(&code_hash))
+    }
+
+    fn cached_account_state(&self, address: Address) -> Option<AccountState> {
+        if let Some(carried) = self.carried.get()
+            && let Some(&state) = carried.accounts.get(&address)
+        {
+            return Some(state);
+        }
+        self.read_account_shard(&address)
+            .ok()?
+            .get(&address)
+            .copied()
+    }
+
+    fn cached_storage_value(&self, address: Address, key: H256) -> Option<U256> {
+        if let Some(carried) = self.carried.get()
+            && let Some(&value) = carried.storage.get(&(address, key))
+        {
+            return Some(value);
+        }
+        self.read_storage_shard(&address, &key)
+            .ok()?
+            .get(&(address, key))
+            .copied()
+    }
+
+    fn cached_account_code(&self, code_hash: H256) -> Option<Code> {
+        if let Some(carried) = self.carried.get()
+            && let Some(code) = carried.code.get(&code_hash)
+        {
+            return Some(code.clone());
+        }
+        self.read_code().ok()?.get(&code_hash).cloned()
+    }
+
+    fn cached_code_metadata(&self, code_hash: H256) -> Option<CodeMetadata> {
+        if let Some(carried) = self.carried.get()
+            && let Some(code) = carried.code.get(&code_hash)
+        {
+            return Some(CodeMetadata {
+                length: u64::try_from(code.len()).unwrap_or(u64::MAX),
+            });
+        }
+        if let Some(code) = self.read_code().ok()?.get(&code_hash) {
+            return Some(CodeMetadata {
+                length: u64::try_from(code.len()).unwrap_or(u64::MAX),
+            });
+        }
+        self.code_metadata.read().ok()?.get(&code_hash).copied()
+    }
+
+    fn record_block_writes(&self, updates: &[AccountUpdate]) {
+        if let Ok(mut writes) = self.block_writes.lock() {
+            writes.extend_from_slice(updates);
+        }
+    }
+
+    fn take_entries(&self) -> Option<CarriedEntries> {
+        let writes = std::mem::take(&mut *self.block_writes.lock().ok()?);
+        let mut account_shards = Vec::new();
+        for shard in &self.accounts {
+            let taken = std::mem::take(&mut *shard.write().ok()?);
+            if !taken.is_empty() {
+                account_shards.push(taken);
+            }
+        }
+        let accounts = account_shards.pop().unwrap_or_default();
+        let mut storage_shards = Vec::new();
+        for shard in &self.storage {
+            let taken = std::mem::take(&mut *shard.write().ok()?);
+            if !taken.is_empty() {
+                storage_shards.push(taken);
+            }
+        }
+        let storage = storage_shards.pop().unwrap_or_default();
+        let (code, code_bytes) = {
+            let mut code = self.write_code().ok()?;
+            (
+                std::mem::take(&mut *code),
+                self.code_bytes.swap(0, Ordering::Relaxed),
+            )
+        };
+        let prev_carried = self.carried.get().cloned();
+        Some(CarriedEntries {
+            accounts,
+            storage,
+            account_shards,
+            storage_shards,
+            code,
+            code_bytes,
+            writes,
+            prev_carried,
+        })
+    }
+
+    fn seed_entries(&self, mut entries: CarriedEntries) {
+        // If a caller directly seeds raw `take_entries()` output without running
+        // `carry_block_writes` (e.g. unit tests), flatten any extra shards first so
+        // `carried.{accounts,storage}` holds the complete set.
+        for shard in entries.account_shards.drain(..) {
+            add_missing(&mut entries.accounts, shard);
+        }
+        for shard in entries.storage_shards.drain(..) {
+            add_missing(&mut entries.storage, shard);
+        }
+        // Fast O(1) lock-free install on the standard single-seed path (zero Core-0 rehashing,
+        // zero RwLock contention, zero synchronous map drops).
+        if let Err(arc_entries) = self.carried.set(Arc::new(entries))
+            && let Ok(entries) = Arc::try_unwrap(arc_entries)
+        {
+            // Fallback if `seed_entries` is ever called a second time on the same instance.
+            for (addr, state) in entries.accounts {
+                if let Ok(mut shard) = self.write_account_shard(&addr) {
+                    shard.entry(addr).or_insert(state);
+                }
+            }
+            for ((addr, key), value) in entries.storage {
+                if let Ok(mut shard) = self.write_storage_shard(&addr, &key) {
+                    shard.entry((addr, key)).or_insert(value);
+                }
+            }
+            if let Ok(mut code) = self.write_code() {
+                for (hash, bytecode) in entries.code {
+                    self.keep_code(&mut code, hash, bytecode);
+                }
+            }
+        }
+    }
+
     fn get_account_states_batch(
         &self,
         addresses: &[Address],
     ) -> Result<Vec<AccountState>, DatabaseError> {
         self.prefetch_accounts(addresses)?;
-        let cache = self.read_accounts()?;
         addresses
             .iter()
-            .map(|addr| {
-                cache.get(addr).copied().ok_or_else(|| {
+            .map(|&addr| {
+                self.cached_account_state(addr).ok_or_else(|| {
                     DatabaseError::Custom(format!("account {addr:?} missing after prefetch"))
                 })
             })
@@ -411,116 +931,258 @@ impl Database for CachingDatabase {
         self.inner.code_cache_budget_bytes()
     }
 
-    /// Fetches the uncached bytecodes in one batch and inserts them, reading each
-    /// distinct hash once however many entries share it.
-    ///
-    /// Returns only the warmed byte count, not the bytecodes: the executor reads code
-    /// through [`Self::get_account_code`], which this turns into a cache hit. Assembling
-    /// a result vector here would hold the write lock that guards every executor code
-    /// read for the length of the batch, to build something a warming caller discards.
     fn prefetch_codes(&self, code_hashes: &[H256]) -> Result<u64, DatabaseError> {
+        self.prefetch_codes_batched(code_hashes, false)
+            .map(|(warmed, _)| warmed)
+    }
+
+    fn prefetch_codes_batched(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            u64,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        let carried = self.carried.get();
         let missing: Vec<H256> = {
             let cache = self.read_code()?;
             let mut seen: SeededHashSet<H256> = Default::default();
             code_hashes
                 .iter()
                 .copied()
-                .filter(|h| !cache.contains_key(h) && seen.insert(*h))
+                .filter(|h| {
+                    seen.insert(*h)
+                        && !carried.is_some_and(|c| c.code.contains_key(h))
+                        && !cache.contains_key(h)
+                })
                 .collect()
         };
 
         if missing.is_empty() {
-            return Ok(0);
+            return Ok((0, BatchReadCounts::ZERO));
         }
 
-        let codes = self.inner.get_account_codes_batch(&missing)?;
+        let (codes, counts) = if measure_io {
+            self.inner.get_account_codes_batch_counted(&missing)?
+        } else {
+            (
+                self.inner.get_account_codes_batch(&missing)?,
+                BatchReadCounts::ZERO,
+            )
+        };
         let mut warmed = 0u64;
         let mut cache = self.write_code()?;
-        for (hash, code) in missing.into_iter().zip(codes.into_iter()) {
+        for (hash, code) in missing.into_iter().zip(codes) {
             // An absent hash has nothing to warm; the executor reports it if reached.
             if let Some(code) = code {
                 warmed = warmed.saturating_add(u64::try_from(code.size()).unwrap_or(u64::MAX));
                 self.keep_code(&mut cache, hash, code);
             }
         }
-        Ok(warmed)
+        Ok((warmed, counts))
     }
 
     fn prefetch_accounts(&self, addresses: &[Address]) -> Result<(), DatabaseError> {
-        // Filter out already-cached addresses before issuing the batch read.
-        let missing: Vec<Address> = {
-            let cache = self.read_accounts()?;
-            addresses
-                .iter()
-                .copied()
-                .filter(|a| !cache.contains_key(a))
-                .collect()
-        };
+        let missing: Vec<Address> = addresses
+            .iter()
+            .copied()
+            .filter(|&a| self.cached_account_state(a).is_none())
+            .collect();
         if missing.is_empty() {
             return Ok(());
         }
-        // Same gate as `prefetch_storage`: a large set of distinct COLD accounts is
-        // queue-depth bound. The inner batch path on the rocksdb-backed
-        // StoreVmDatabase used a single multi_get (queue depth 1, async_io off),
-        // which collapses on cold account-heavy blocks (coldbench: ~13x slower than
-        // the sharded batch). Route large/cold sets to the (now sharded) batch and
-        // small/warm sets to parallel point-gets. The gate counts MISSING (cold)
-        // accounts, so warm blocks stay on the point-get path however many accounts
-        // they touch. See `BLOATED_BATCH_THRESHOLD`.
         let states = if missing.len() >= BLOATED_BATCH_THRESHOLD {
             self.inner.get_account_states_batch(&missing)?
         } else {
             self.point_get_accounts_many(&missing)?
         };
-        let mut cache = self.write_accounts()?;
-        for (addr, state) in missing.into_iter().zip(states.into_iter()) {
-            cache.entry(addr).or_insert(state);
+        let mut by_shard: [Vec<(Address, AccountState)>; CACHE_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for (addr, state) in missing.into_iter().zip(states) {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "account_shard_idx masked to CACHE_SHARDS"
+            )]
+            by_shard[account_shard_idx(&addr)].push((addr, state));
+        }
+        for (idx, entries) in by_shard.into_iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            #[expect(clippy::indexing_slicing, reason = "idx in 0..CACHE_SHARDS")]
+            let mut shard = self.accounts[idx]
+                .write()
+                .map_err(poison_error_to_db_error)?;
+            for (addr, state) in entries {
+                shard.entry(addr).or_insert(state);
+            }
         }
         Ok(())
     }
 
     fn prefetch_storage(&self, keys: &[(Address, H256)]) -> Result<(), DatabaseError> {
-        // Filter out already-cached slots before issuing the batch read.
-        let missing: Vec<(Address, H256)> = {
-            let cache = self.read_storage()?;
-            keys.iter()
-                .copied()
-                .filter(|k| !cache.contains_key(k))
-                .collect()
-        };
+        let missing: Vec<(Address, H256)> = keys
+            .iter()
+            .copied()
+            .filter(|&(addr, key)| self.cached_storage_value(addr, key).is_none())
+            .collect();
         if missing.is_empty() {
             return Ok(());
         }
-        // Warm is the common case: a normal block touches relatively few storage
-        // slots and they are usually cache-resident, where per-slot point-gets
-        // (parallel fan-out) are warm-optimal. A block that instead reads a large
-        // number of distinct COLD slots is queue-depth bound: a per-slot fan-out
-        // is capped at ncpu reads in flight, and a single serial multi_get runs
-        // at queue depth 1 (async_io is off in our build), so cold throughput
-        // collapses (a sorted serial multi_get regressed bloated SLOAD ~4.5x).
-        // The sharded batch path restores it (sorted shards share RocksDB data
-        // blocks and run at high queue depth) and hardens validation against
-        // storage-bloat DoS. The gate counts MISSING (uncached, i.e. cold) slots,
-        // not total accesses, so a warm block never reaches it however many slots
-        // it touches; that is what keeps the path off normal traffic. The sharded
-        // win is already present once a block has this many cold slots (a cold
-        // benchmark shows ~1.4x at 16k and growing with size), while the warm cost
-        // it trades against is a few ms and effectively cannot fire, since warm
-        // slots are not counted here. See `BLOATED_BATCH_THRESHOLD`.
         let values = if missing.len() >= BLOATED_BATCH_THRESHOLD {
-            // Dispatch to inner's batch path. For the rocksdb-backed
-            // StoreVmDatabase this is a sharded parallel multi_get on
-            // STORAGE_FLATKEYVALUE for the FKV-covered subset; the default impl
-            // loops for other backends.
             self.inner.get_storage_values_batch(&missing)?
         } else {
             self.point_get_storage_many(&missing)?
         };
-        let mut cache = self.write_storage()?;
-        for (key, value) in missing.into_iter().zip(values.into_iter()) {
-            cache.entry(key).or_insert(value);
+        let mut by_shard: [Vec<((Address, H256), U256)>; CACHE_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for ((addr, key), value) in missing.into_iter().zip(values) {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "storage_shard_idx masked to CACHE_SHARDS"
+            )]
+            by_shard[storage_shard_idx(&addr, &key)].push(((addr, key), value));
+        }
+        for (idx, entries) in by_shard.into_iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            #[expect(clippy::indexing_slicing, reason = "idx in 0..CACHE_SHARDS")]
+            let mut shard = self.storage[idx]
+                .write()
+                .map_err(poison_error_to_db_error)?;
+            for (k, value) in entries {
+                shard.entry(k).or_insert(value);
+            }
         }
         Ok(())
+    }
+
+    fn prefetch_accounts_batched(
+        &self,
+        addresses: &[Address],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let mut code_hashes = Vec::new();
+        let mut seen: SeededHashSet<Address> = Default::default();
+        let mut missing = Vec::new();
+        for &addr in addresses {
+            if !seen.insert(addr) {
+                continue;
+            }
+            if let Some(state) = self.cached_account_state(addr) {
+                if state.code_hash != *EMPTY_KECCAK_HASH {
+                    code_hashes.push(state.code_hash);
+                }
+            } else {
+                missing.push(addr);
+            }
+        }
+        let (states, read_counts) = match missing.as_slice() {
+            [] => {
+                return Ok((
+                    code_hashes,
+                    ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+                ));
+            }
+            [addr] if !measure_io => (
+                vec![self.inner.get_account_state(*addr)?],
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ),
+            addrs if !measure_io => (
+                self.inner.get_account_states_batch(addrs)?,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ),
+            addrs => self.inner.get_account_states_batch_counted(addrs)?,
+        };
+        let mut by_shard: [Vec<(Address, AccountState)>; CACHE_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for (addr, state) in missing.into_iter().zip(states) {
+            if state.code_hash != *EMPTY_KECCAK_HASH {
+                code_hashes.push(state.code_hash);
+            }
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "account_shard_idx masked to CACHE_SHARDS"
+            )]
+            by_shard[account_shard_idx(&addr)].push((addr, state));
+        }
+        for (idx, entries) in by_shard.into_iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            #[expect(clippy::indexing_slicing, reason = "idx in 0..CACHE_SHARDS")]
+            let mut shard = self.accounts[idx]
+                .write()
+                .map_err(poison_error_to_db_error)?;
+            for (addr, state) in entries {
+                shard.entry(addr).or_insert(state);
+            }
+        }
+        Ok((code_hashes, read_counts))
+    }
+
+    fn prefetch_storage_batched(
+        &self,
+        keys: &[(Address, H256)],
+        measure_io: bool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
+        let mut seen: SeededHashSet<(Address, H256)> = Default::default();
+        let missing: Vec<(Address, H256)> = keys
+            .iter()
+            .copied()
+            .filter(|&(addr, key)| {
+                seen.insert((addr, key)) && self.cached_storage_value(addr, key).is_none()
+            })
+            .collect();
+        let (values, read_counts) = match missing.as_slice() {
+            [] => {
+                return Ok(ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO);
+            }
+            [(addr, slot)] if !measure_io => (
+                vec![self.inner.get_storage_value(*addr, *slot)?],
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ),
+            batch if !measure_io => (
+                self.inner.get_storage_values_batch(batch)?,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ),
+            batch => self.inner.get_storage_values_batch_counted(batch)?,
+        };
+        let mut by_shard: [Vec<((Address, H256), U256)>; CACHE_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for ((addr, key), value) in missing.into_iter().zip(values) {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "storage_shard_idx masked to CACHE_SHARDS"
+            )]
+            by_shard[storage_shard_idx(&addr, &key)].push(((addr, key), value));
+        }
+        for (idx, entries) in by_shard.into_iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            #[expect(clippy::indexing_slicing, reason = "idx in 0..CACHE_SHARDS")]
+            let mut shard = self.storage[idx]
+                .write()
+                .map_err(poison_error_to_db_error)?;
+            for (k, value) in entries {
+                shard.entry(k).or_insert(value);
+            }
+        }
+        Ok(read_counts)
     }
 }
 
@@ -584,6 +1246,41 @@ mod code_bytes_tests {
         assert_eq!(cache.code_bytes(), 4 * size);
         assert_eq!(cache.read_code().unwrap().len(), 4);
     }
+
+    /// Seeding SHALL leave the union of both entry sets, whichever of the two is larger,
+    /// and `code_bytes` SHALL still count every distinct code once.
+    #[test]
+    fn seeding_keeps_the_union_and_counts_code_once() {
+        let size = code_for(H256::zero()).size() as u64;
+        let hash = H256::from_low_u64_be;
+        let address = Address::from_low_u64_be;
+        for (carried_codes, cached_codes) in [(1..=5u64, 5..=6u64), (5..=6u64, 1..=5u64)] {
+            let previous = CachingDatabase::new(Arc::new(BigCodeStore), false);
+            for i in carried_codes {
+                previous.get_account_code(hash(i)).unwrap();
+                previous.get_account_state(address(i)).unwrap();
+                previous.get_storage_value(address(i), hash(i)).unwrap();
+            }
+            let entries = previous.take_entries().unwrap();
+            assert_eq!(previous.code_bytes(), 0);
+            assert_eq!(entries.code_bytes, entries.code.len() as u64 * size);
+
+            let cache = CachingDatabase::new(Arc::new(BigCodeStore), false);
+            for i in cached_codes {
+                cache.get_account_code(hash(i)).unwrap();
+                cache.get_account_state(address(i)).unwrap();
+                cache.get_storage_value(address(i), hash(i)).unwrap();
+            }
+            cache.seed_entries(entries);
+
+            assert_eq!(cache.code_bytes(), 6 * size);
+            for i in 1..=6u64 {
+                assert!(cache.cached_account_code(hash(i)).is_some());
+                assert!(cache.cached_account_state(address(i)).is_some());
+                assert!(cache.cached_storage_value(address(i), hash(i)).is_some());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -628,8 +1325,18 @@ mod seeded_cache_tests {
     #[test]
     fn warming_caches_are_seeded() {
         let cache = CachingDatabase::new(Arc::new(EmptyStore), false);
-        assert_seeded(cache.read_accounts().expect("account cache lock").hasher());
-        assert_seeded(cache.read_storage().expect("storage cache lock").hasher());
+        assert_seeded(
+            cache.accounts[0]
+                .read()
+                .expect("account cache lock")
+                .hasher(),
+        );
+        assert_seeded(
+            cache.storage[0]
+                .read()
+                .expect("storage cache lock")
+                .hasher(),
+        );
         assert_seeded(cache.read_code().expect("code cache lock").hasher());
     }
 }

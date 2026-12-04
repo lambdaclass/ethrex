@@ -73,6 +73,16 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// Opens a new read view.
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError>;
 
+    /// Zero-copy point lookup without allocating a `StorageReadView` wrapper or copying the value.
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.begin_read()?.get_pinned_with(table, key, f)
+    }
+
     /// Opens a read view pinned to the database as it is now: writes committed
     /// after it opens are not visible through it. For reads that must not see a
     /// commit land partway through, such as checking that a state root is held
@@ -112,11 +122,61 @@ pub trait StorageBackend: Debug + Send + Sync {
     }
 }
 
+/// Result slice delivered to [`StorageReadView::multi_get_pinned_with`] callbacks.
+pub type PinnedSliceResult<'a> = Result<Option<&'a [u8]>, StoreError>;
+
 /// Read-only transaction interface.
 /// Provides methods to read data from the database
 pub trait StorageReadView: Send + Sync {
     /// Retrieves a value by key from the specified table.
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Zero-copy point lookup: invokes `f` with the value slice if present, returning whether a
+    /// key existed. Backends supporting pinned slices (e.g. RocksDB `get_pinned_cf`) override this
+    /// to avoid copying the value into a `Vec<u8>`.
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        match self.get(table, key)? {
+            Some(v) => {
+                f(&v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Zero-copy batched lookup: invokes `f(idx, res)` exactly once for every index in
+    /// `0..keys.len()` with pinned value slices without copying each hit into a `Vec<u8>`.
+    ///
+    /// Implementations MUST deliver one callback per input index (no omissions or duplicates);
+    /// callers treat missing or duplicate indices as a backend error.
+    fn multi_get_pinned_with(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+    ) {
+        for (idx, res) in self.multi_get(table, keys).into_iter().enumerate() {
+            match res {
+                Ok(Some(v)) => f(idx, Ok(Some(v.as_slice()))),
+                Ok(None) => f(idx, Ok(None)),
+                Err(e) => f(idx, Err(e)),
+            }
+        }
+    }
+
+    /// Warming-only batched read: populates backend caches and returns the number of keys found
+    /// without copying every value into a `Vec<u8>`.
+    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+        self.multi_get(table, keys)
+            .into_iter()
+            .filter(|r| matches!(r, Ok(Some(_))))
+            .count()
+    }
 
     /// Retrieves multiple values by key from the specified table.
     /// Returns results in the same order as the input keys.

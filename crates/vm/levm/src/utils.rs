@@ -78,14 +78,18 @@ pub fn restore_cache_state(
 ) -> Result<(), VMError> {
     for (address, account) in callframe_backup.original_accounts_info {
         if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
+            let needs_dirty = current_account.is_unmodified() && !account.is_unmodified();
             current_account.info = account.info;
             current_account.status = account.status;
             current_account.has_storage = account.has_storage;
             current_account.exists = account.exists;
+            if needs_dirty {
+                db.dirty_accounts.push(address);
+            }
         }
     }
 
-    for (address, storage) in callframe_backup.original_account_storage_slots {
+    for ((address, key), value) in callframe_backup.original_account_storage_slots {
         // This call to `get_account_mut` should never return None, because we are looking up accounts
         // that had their storage modified, which means they should be in the cache. That's why
         // we return an internal error in case we haven't found it.
@@ -94,18 +98,18 @@ pub fn restore_cache_state(
             .get_mut(&address)
             .ok_or(InternalError::AccountNotFound)?;
 
-        for (key, value) in storage {
-            account.storage.insert(key, value);
-        }
+        account.storage.insert(key, value);
+        db.mark_storage_dirty(address, key);
     }
 
     // Evict codes the reverted frame(s) deployed: a stale by-hash cache entry
     // would serve a later read of the same hash (from a pre-existing account)
     // without hitting the store, hiding the read from execution-witness
     // recording (EIP-8025). Only hashes that were NOT cached before the frame
-    // are tracked, so committed or store-loaded codes are never evicted.
+    // are tracked, so committed or store-loaded codes are never evicted; codes the
+    // block access list provided meanwhile are kept (see `evict_reverted_code`).
     for code_hash in callframe_backup.inserted_code_hashes {
-        db.codes.remove(&code_hash);
+        db.evict_reverted_code(&code_hash);
     }
 
     // Restore BAL recorder to checkpoint (but keep touched_addresses per EIP-7928)
@@ -131,7 +135,7 @@ pub fn get_base_fee_per_blob_gas(
         excess_blob_gas.into(),
         base_fee_update_fraction,
     )
-    .map_err(|err| VMError::Internal(InternalError::FakeExponentialError(err)))
+    .map_err(|err| VMError::from(InternalError::FakeExponentialError(err)))
 }
 
 /// Gets the max blob gas cost for a transaction that a user is
@@ -440,6 +444,7 @@ impl<'a> VM<'a> {
             // 6. Verify the nonce of authority is equal to nonce. In case authority does not exist in the trie, verify that nonce is equal to 0.
             // If it doesn't exist, it means the nonce is zero. The get_account() function will return Account::default()
             // If it has nonce, the account.info.nonce should equal auth_tuple.nonce
+            self.db.observe_nonce(authority_address);
             if authority_info.nonce != auth_tuple.nonce {
                 continue;
             }
@@ -768,6 +773,9 @@ impl<'a> VM<'a> {
 
     /// Calculates the minimum gas to be consumed in the transaction.
     pub fn get_min_gas_used(&self) -> Result<u64, VMError> {
+        if let Some(cached) = self.cached_min_gas_used {
+            return Ok(cached);
+        }
         let fork = self.env.config.fork;
 
         // If the transaction is a CREATE transaction, the calldata is emptied and the bytecode is assigned.
@@ -1074,8 +1082,21 @@ pub fn account_to_levm_account(account: Account) -> (LevmAccount, Code) {
     )
 }
 
+/// `a * b`, or `None` if it overflows 256 bits: [`U256::checked_mul`], with the product of two
+/// values below 2^64 (a gas amount and a price, in every transaction's fee arithmetic) taken in
+/// 128 bits, where it cannot overflow.
+#[inline]
+pub(crate) fn checked_mul_small(a: U256, b: U256) -> Option<U256> {
+    match (a.0, b.0) {
+        // Below 2^64 each, so the 128-bit product never wraps.
+        ([a, 0, 0, 0], [b, 0, 0, 0]) => Some(U256::from(u128::from(a).wrapping_mul(u128::from(b)))),
+        _ => a.checked_mul(b),
+    }
+}
+
 /// Converts a U256 value into usize, returning an error if the value is over 32 bits
 /// This is generally used for memory offsets and sizes, 32 bits is more than enough for this purpose.
+#[inline(always)]
 #[expect(clippy::as_conversions)]
 pub fn u256_to_usize(val: U256) -> Result<usize, VMError> {
     // OR the three high limbs into one branch instead of a 4-way `||` chain,
@@ -1089,6 +1110,7 @@ pub fn u256_to_usize(val: U256) -> Result<usize, VMError> {
 
 /// Converts U256 size and offset to usize.
 /// If the size is zero, the offset will be zero regardless of its original value as it is not relevant
+#[inline(always)]
 pub fn size_offset_to_usize(size: U256, offset: U256) -> Result<(usize, usize), VMError> {
     if size.is_zero() {
         // Offset is irrelevant
@@ -1127,5 +1149,34 @@ pub fn create_eth_transfer_log(
             H256::from(to_topic),
         ],
         data: Bytes::from(data.to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fast product matches the full one on values at and around every limb boundary,
+    /// including products that overflow 256 bits.
+    #[test]
+    fn checked_mul_small_matches_checked_mul() {
+        let values = [
+            U256::zero(),
+            U256::one(),
+            U256::from(21_000u64),
+            U256::from(u32::MAX),
+            U256::from(u64::MAX),
+            U256::from(u64::MAX) + 1,
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + 1,
+            U256::one() << 192,
+            U256::MAX >> 1,
+            U256::MAX,
+        ];
+        for a in values {
+            for b in values {
+                assert_eq!(checked_mul_small(a, b), a.checked_mul(b), "{a} * {b}");
+            }
+        }
     }
 }
