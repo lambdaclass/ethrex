@@ -7,7 +7,14 @@
 //! - one message of every eth/snap/p2p variant under every version that carries it
 //!   (`sample_messages`), as `p2p_message` inputs and as sealed `rlpx_frame` inputs,
 //! - well-formed auth and ack bodies for `rlpx_handshake`,
-//! - `GetBlockHeaders` requests by number and by hash for `block_headers`.
+//! - `GetBlockHeaders` requests by number and by hash for `block_headers`,
+//! - one packet of every discv4 and discv5 message, sealed by the target's harness, and the
+//!   discv5 packet kinds (ordinary, WHOAREYOU, handshake with and without a record),
+//! - node records (the node's own and the mainnet bootnodes' ENRs) and node URLs for `enr`,
+//! - one request per JSON-RPC method of the router, with parameters taken from the target's
+//!   in-memory chain, for `rpc_request`,
+//! - one transaction of every type, a blob transaction with its sidecar among them, for
+//!   `raw_transaction`.
 //!
 //! Run from `fuzz/`: `cargo run --example gen_seeds`. `tests/coverage.rs` fails when the
 //! seeds miss a message or a type, which is the cue to rerun this.
@@ -25,18 +32,28 @@ use ethrex_common::types::{
     FrameTransaction, LegacyTransaction, Log, P2PTransaction, Receipt, ReceiptWithBloom,
     Transaction, TxType, Withdrawal, WrappedEIP4844Transaction, block_access_list::BlockAccessList,
 };
+use ethrex_common::types::{BYTES_PER_BLOB, BlobsBundle, TxKind};
 use ethrex_fuzz::{
     Receipts68Body, dispatchable_messages, encode_message, eth_version, rlp_selector,
+    rpc::{HARNESS_CHAIN_LEN, RPC_METHODS, RpcHarness, request_body, sign},
 };
-use ethrex_p2p::rlpx::{
-    connection::fuzzing::{
-        HEADER_CHAIN_LEN, HandshakeHarness, HeadersHarness, message_variant, sample_messages,
+use ethrex_p2p::{
+    discovery::fuzzing::{
+        Discv4Harness, Discv5Harness, discv4_body, discv4_message_variant, discv4_sample_messages,
+        discv5_message_variant, discv5_plaintext, discv5_sample_messages, enr_signer,
+        sample_record,
     },
-    eth::blocks::{GetBlockHeaders, HashOrNumber},
-    message::RLPxMessage,
-    utils::snappy_decompress,
+    rlpx::{
+        connection::fuzzing::{
+            HEADER_CHAIN_LEN, HandshakeHarness, HeadersHarness, message_variant, sample_messages,
+        },
+        eth::blocks::{GetBlockHeaders, HashOrNumber},
+        message::RLPxMessage,
+        utils::snappy_decompress,
+    },
 };
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+use ethrex_rpc::types::payload::ExecutionPayload;
 
 struct Seeds {
     dir: PathBuf,
@@ -423,4 +440,545 @@ fn main() {
             }
         }
     }
+
+    discovery_seeds(root, repo);
+    let harness = RpcHarness::new();
+    rpc_seeds(root, &harness);
+    raw_transaction_seeds(root, &harness);
+}
+
+fn discovery_seeds(root: &Path, repo: &Path) {
+    // discv4_packet: mode 0 (sealed by the harness), mode 1 (the datagram as is).
+    let discv4 = Seeds::new(root, "discv4_packet");
+    let v4 = Discv4Harness::new();
+    for message in discv4_sample_messages() {
+        let variant = discv4_message_variant(&message);
+        let body = discv4_body(&message);
+        let mut sealed = vec![0];
+        sealed.extend_from_slice(&body);
+        discv4.add(&format!("sealed-{variant}"), &sealed);
+        let mut raw = vec![1];
+        raw.extend(v4.seal(&body));
+        discv4.add(&format!("raw-{variant}"), &raw);
+    }
+
+    // discv5_packet: `mode || nonce || masking-iv || rest`.
+    let discv5 = Seeds::new(root, "discv5_packet");
+    let v5 = Discv5Harness::new();
+    let nonce = [0x33; 12];
+    let iv = [0x44; 16];
+    let head = |mode: u8| {
+        let mut seed = vec![mode];
+        seed.extend_from_slice(&nonce);
+        seed.extend_from_slice(&iv);
+        seed
+    };
+    let record = v5.peer_record();
+    for message in discv5_sample_messages() {
+        let variant = discv5_message_variant(&message);
+        let plaintext = discv5_plaintext(&message);
+        let mut ordinary = head(0);
+        ordinary.extend_from_slice(&plaintext);
+        discv5.add(&format!("ordinary-{variant}"), &ordinary);
+        let mut known = head(1);
+        known.extend_from_slice(&plaintext);
+        discv5.add(&format!("handshake-{variant}"), &known);
+        let mut with_record = head(2);
+        with_record.extend((record.len() as u16).to_be_bytes());
+        with_record.extend_from_slice(&record);
+        with_record.extend_from_slice(&plaintext);
+        discv5.add(&format!("handshake-record-{variant}"), &with_record);
+        let mut raw = vec![4];
+        raw.extend(v5.seal_ordinary(nonce, iv, &plaintext));
+        discv5.add(&format!("raw-{variant}"), &raw);
+    }
+    // A WHOAREYOU: flag 1, a 16-byte id-nonce and an 8-byte enr-seq, no message.
+    let mut who_are_you = head(3);
+    who_are_you.push(1);
+    who_are_you.extend(24u16.to_be_bytes());
+    who_are_you.extend([0x55; 16]);
+    who_are_you.extend(7u64.to_be_bytes());
+    discv5.add("whoareyou", &who_are_you);
+    // An ordinary header with a message that is not encrypted, as a peer without the
+    // session sends.
+    let mut header = head(3);
+    header.push(0);
+    header.extend(32u16.to_be_bytes());
+    header.extend(v5.peer_node_id().as_bytes());
+    header.extend([0x66; 40]);
+    discv5.add("header-ordinary", &header);
+
+    // enr: mode 0 (as is), 1 (re-signed), 2 (a URL).
+    let enr = Seeds::new(root, "enr");
+    let own = sample_record(&enr_signer()).encode_to_vec();
+    for (mode, name) in [(0u8, "own"), (1, "own-resigned")] {
+        let mut seed = vec![mode];
+        seed.extend_from_slice(&own);
+        enr.add(name, &seed);
+    }
+    let bootnodes = fs::read_to_string(repo.join("cmd/ethrex/networks/mainnet/bootnodes.json"))
+        .unwrap_or_default();
+    let urls: Vec<String> = serde_json::from_str(&bootnodes).unwrap_or_default();
+    for (i, url) in urls.iter().enumerate() {
+        let mut text = vec![2];
+        text.extend_from_slice(url.as_bytes());
+        enr.add(&format!("url-mainnet-{i}"), &text);
+        if let Some(encoded) = url.strip_prefix("enr:") {
+            let mut record = vec![0];
+            record.extend(ethrex_common::base64::decode(encoded.as_bytes()));
+            enr.add(&format!("mainnet-{i}"), &record);
+        }
+    }
+    let enode = format!(
+        "enode://{}@10.0.0.1:30303?discport=30301",
+        hex::encode(Discv4Harness::new().peer_public_key())
+    );
+    let mut text = vec![2];
+    text.extend_from_slice(enode.as_bytes());
+    enr.add("url-enode", &text);
+}
+
+/// Parameters, as a JSON array, for one seed request to `method`, built from the values of
+/// the harness's chain. Every method the router serves needs an entry: the generator
+/// fails on one it does not know.
+fn rpc_params(method: &str, chain: &Chain) -> Vec<String> {
+    let Chain {
+        block_hash,
+        tx_hash,
+        sender,
+        payloads,
+        beacon_root,
+        parent_hash,
+        raw_tx,
+    } = chain;
+    let block = r#""0x1""#;
+    let call = format!(
+        r#"{{"from":"{sender}","to":"0x000000000000000000000000000000000000beef","gas":"0x5208","value":"0x1","input":"0x"}}"#
+    );
+    let forkchoice = format!(
+        r#"{{"headBlockHash":"{block_hash}","safeBlockHash":"{block_hash}","finalizedBlockHash":"{parent_hash}"}}"#
+    );
+    let attributes_v3 = format!(
+        r#"{{"timestamp":"0xffffffff","prevRandao":"{parent_hash}","suggestedFeeRecipient":"{sender}","withdrawals":[],"parentBeaconBlockRoot":"{parent_hash}"}}"#
+    );
+    let root = format!(r#""{beacon_root}""#);
+    let one = |param: String| vec![format!("[{param}]")];
+    match method {
+        "eth_chainId"
+        | "eth_syncing"
+        | "eth_blockNumber"
+        | "eth_blobBaseFee"
+        | "eth_gasPrice"
+        | "eth_maxPriorityFeePerGas"
+        | "eth_config"
+        | "eth_capabilities"
+        | "eth_newBlockFilter"
+        | "eth_newPendingTransactionFilter"
+        | "debug_chainConfig"
+        | "debug_getBadBlocks"
+        | "engine_exchangeCapabilities"
+        | "engine_getClientVersionV1"
+        | "admin_nodeInfo"
+        | "admin_peers"
+        | "admin_peerScores"
+        | "admin_syncStatus"
+        | "web3_clientVersion"
+        | "net_version"
+        | "net_listening"
+        | "net_peerCount"
+        | "txpool_content"
+        | "txpool_status"
+        | "txpool_inspect" => {
+            let mut params = vec!["[]".to_string()];
+            match method {
+                "engine_exchangeCapabilities" => {
+                    params = one(r#"["engine_newPayloadV4","engine_getPayloadV5"]"#.into())
+                }
+                "engine_getClientVersionV1" => params = one(
+                    r#"{"code":"LH","name":"Lighthouse","version":"v8.0.0","commit":"0xfa4ff922"}"#
+                        .into(),
+                ),
+                _ => {}
+            }
+            params
+        }
+        "eth_getBlockByNumber" => vec![format!("[{block},true]"), r#"["latest",false]"#.into()],
+        "eth_getBlockByHash" => vec![format!(r#"["{block_hash}",true]"#)],
+        "eth_getHeaderByNumber"
+        | "eth_getBlockTransactionCountByNumber"
+        | "eth_getUncleCountByBlockNumber"
+        | "eth_getBlockReceipts"
+        | "eth_getBlockAccessList"
+        | "debug_getRawHeader"
+        | "debug_getRawBlock"
+        | "debug_getRawReceipts"
+        | "debug_getRawBlockAccessList"
+        | "debug_executionWitness" => {
+            vec![format!("[{block}]"), r#"["pending"]"#.into()]
+        }
+        "eth_getHeaderByHash"
+        | "eth_getBlockTransactionCountByHash"
+        | "eth_getUncleCountByBlockHash"
+        | "debug_executionWitnessByBlockHash" => one(format!(r#""{block_hash}""#)),
+        "eth_getBalance" | "eth_getCode" | "eth_getTransactionCount" => {
+            vec![
+                format!(r#"["{sender}","latest"]"#),
+                format!(r#"["{sender}",{block}]"#),
+            ]
+        }
+        "eth_getStorageAt" => vec![format!(r#"["{sender}","0x0","latest"]"#)],
+        "eth_getStorageValues" => vec![format!(r#"[{{"{sender}":["0x0","0x1"]}},"latest"]"#)],
+        "eth_getRawTransactionByHash"
+        | "eth_getTransactionByHash"
+        | "eth_getTransactionReceipt"
+        | "debug_getRawTransaction" => one(format!(r#""{tx_hash}""#)),
+        "eth_getRawTransactionByBlockHashAndIndex" | "eth_getTransactionByBlockHashAndIndex" => {
+            vec![format!(r#"["{block_hash}","0x0"]"#)]
+        }
+        "eth_getRawTransactionByBlockNumberAndIndex"
+        | "eth_getTransactionByBlockNumberAndIndex" => vec![format!(r#"[{block},"0x1"]"#)],
+        "eth_createAccessList" | "eth_estimateGas" => {
+            vec![format!(r#"[{call},"latest"]"#)]
+        }
+        "eth_call" => vec![
+            format!(r#"[{call},"latest"]"#),
+            format!(
+                r#"[{call},"latest",{{"{sender}":{{"balance":"0xff","code":"0x60016000f3"}}}},{{"number":"0x1234"}}]"#
+            ),
+        ],
+        "eth_simulateV1" => vec![format!(
+            r#"[{{"blockStateCalls":[{{"calls":[{call}]}}],"validation":false}},"latest"]"#
+        )],
+        "eth_callBundle" => vec![format!(
+            r#"[{{"txs":["{raw_tx}"],"blockNumber":"0x4","stateBlockNumber":"latest"}}]"#
+        )],
+        "eth_feeHistory" => vec![r#"["0x4","latest",[25,75]]"#.into()],
+        "eth_getLogs" | "eth_newFilter" => vec![
+            format!(
+                r#"[{{"fromBlock":"0x0","toBlock":"latest","address":["{sender}"],"topics":[null,["{parent_hash}"]]}}]"#
+            ),
+            format!(r#"[{{"blockHash":"{block_hash}"}}]"#),
+        ],
+        "eth_uninstallFilter" | "eth_getFilterChanges" | "eth_getFilterLogs" => {
+            one(r#""0x1""#.into())
+        }
+        "eth_sendRawTransaction" => one(format!(r#""{raw_tx}""#)),
+        "eth_getProof" => vec![format!(r#"["{sender}",["0x0"],"latest"]"#)],
+        "testing_buildBlockV1" => vec![
+            format!(r#"["{parent_hash}",{attributes_v3},[]]"#),
+            format!(r#"["{parent_hash}",{attributes_v3},["{raw_tx}"],"0x65746872"]"#),
+        ],
+        "debug_setHead" => one(r#""0x3""#.into()),
+        "debug_traceTransaction" => vec![
+            format!(r#"["{tx_hash}"]"#),
+            format!(
+                r#"["{tx_hash}",{{"tracer":"callTracer","tracerConfig":{{"onlyTopCall":false,"withLog":true}}}}]"#
+            ),
+        ],
+        "debug_traceBlockByNumber" => {
+            vec![format!(
+                r#"[{block},{{"tracer":"callTracer","timeout":"5s"}}]"#
+            )]
+        }
+        "debug_traceBlockByHash" => {
+            vec![format!(r#"["{block_hash}",{{"tracer":"prestateTracer"}}]"#)]
+        }
+        "debug_traceCall" => vec![format!(r#"[{call},"latest",{{"tracer":"callTracer"}}]"#)],
+        "engine_forkchoiceUpdatedV1" | "engine_forkchoiceUpdatedV2" => {
+            vec![format!("[{forkchoice},null]")]
+        }
+        "engine_forkchoiceUpdatedV3" => vec![
+            format!("[{forkchoice},null]"),
+            format!("[{forkchoice},{attributes_v3}]"),
+        ],
+        "engine_forkchoiceUpdatedV4" => vec![format!(
+            r#"[{forkchoice},{{"timestamp":"0xffffffff","prevRandao":"{parent_hash}","suggestedFeeRecipient":"{sender}","withdrawals":[],"parentBeaconBlockRoot":"{parent_hash}","slotNumber":"0x1","targetGasLimit":"0x1c9c380"}}]"#
+        )],
+        "engine_newPayloadV1" => one(payloads[0].clone()),
+        "engine_newPayloadV2" => one(payloads[1].clone()),
+        "engine_newPayloadV3" => vec![format!("[{},[],{root}]", payloads[2])],
+        "engine_newPayloadV4" | "engine_newPayloadWithWitnessV4" => vec![
+            format!("[{},[],{root},[]]", payloads[3]),
+            format!(r#"[{},[],{root},["0x01aa","0x02bb"]]"#, payloads[3]),
+        ],
+        "engine_newPayloadV5" | "engine_newPayloadWithWitnessV5" => {
+            vec![format!("[{},[],{root},[]]", payloads[4])]
+        }
+        "engine_exchangeTransitionConfigurationV1" => vec![format!(
+            r#"[{{"terminalTotalDifficulty":"0x0","terminalBlockHash":"{parent_hash}","terminalBlockNumber":"0x0"}}]"#
+        )],
+        "engine_getPayloadV1"
+        | "engine_getPayloadV2"
+        | "engine_getPayloadV3"
+        | "engine_getPayloadV4"
+        | "engine_getPayloadV5"
+        | "engine_getPayloadV6" => one(r#""0x0000000000000001""#.into()),
+        "engine_getPayloadBodiesByHashV1" | "engine_getPayloadBodiesByHashV2" => {
+            one(format!(r#"["{block_hash}","{parent_hash}"]"#))
+        }
+        "engine_getPayloadBodiesByRangeV1" | "engine_getPayloadBodiesByRangeV2" => {
+            vec![r#"["0x1","0x4"]"#.into()]
+        }
+        "engine_getBlobsV1" | "engine_getBlobsV2" | "engine_getBlobsV3" => {
+            one(format!(r#"["{parent_hash}"]"#))
+        }
+        "engine_getBlobsV4" => vec![format!(
+            r#"[["{parent_hash}"],"0x0000000000000000000000000000000f"]"#
+        )],
+        "admin_setLogLevel" => one(r#""info""#.into()),
+        // Not dispatched by the target (`RPC_NOT_DISPATCHED`).
+        "admin_addPeer" => Vec::new(),
+        "web3_sha3" => one(r#""0x68656c6c6f""#.into()),
+        "txpool_contentFrom" => one(format!(r#""{sender}""#)),
+        other => panic!("no seed parameters for {other}: add them to rpc_params"),
+    }
+}
+
+/// Values of the RPC harness's chain the seeds refer to.
+struct Chain {
+    block_hash: String,
+    tx_hash: String,
+    sender: String,
+    /// The block after the head as an execution payload (JSON), per Engine API version
+    /// (`V1` to `V5`), and its parent beacon block root.
+    payloads: [String; 5],
+    beacon_root: String,
+    parent_hash: String,
+    /// A signed transaction from the funded account, hex.
+    raw_tx: String,
+}
+
+fn rpc_seeds(root: &Path, harness: &RpcHarness) {
+    let get = |body: String| harness.http(body).unwrap_or_default();
+    let block_1 = get(request_body("eth_getBlockByNumber", r#"["0x1",true]"#));
+    let next = &harness.next_block;
+    let payload = serde_json::to_value(ExecutionPayload::from_block(next.clone(), None))
+        .expect("payload serializes");
+    // Each Engine API version's payload carries the fields of its fork and no later ones.
+    let version = |drop: &[&str]| {
+        let mut payload = payload.clone();
+        if let Some(fields) = payload.as_object_mut() {
+            fields.retain(|key, _| !drop.contains(&key.as_str()));
+        }
+        payload.to_string()
+    };
+    let later = ["slotNumber", "blockAccessList"];
+    let payloads = [
+        version(&[&later[..], &["withdrawals", "blobGasUsed", "excessBlobGas"]].concat()),
+        version(&[&later[..], &["blobGasUsed", "excessBlobGas"]].concat()),
+        version(&later),
+        version(&later),
+        {
+            let mut v5 = payload.clone();
+            v5["blockAccessList"] = "0xc0".into();
+            v5["slotNumber"] = "0x1".into();
+            v5.to_string()
+        },
+    ];
+    let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+        chain_id: harness.chain_id,
+        nonce: 3 * HARNESS_CHAIN_LEN,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: 10_000_000_000,
+        gas_limit: 21_000,
+        to: TxKind::Call(Address::repeat_byte(0xbe)),
+        value: U256::one(),
+        ..Default::default()
+    });
+    sign(&mut tx, &harness.funded_key, harness.chain_id);
+    let chain = Chain {
+        block_hash: block_1["result"]["hash"]
+            .as_str()
+            .expect("block 1 of the harness chain")
+            .to_string(),
+        tx_hash: block_1["result"]["transactions"][0]["hash"]
+            .as_str()
+            .expect("a transaction in block 1")
+            .to_string(),
+        sender: format!("{:#x}", harness.funded),
+        payloads,
+        beacon_root: format!(
+            "{:#x}",
+            next.header.parent_beacon_block_root.unwrap_or_default()
+        ),
+        parent_hash: format!("{:#x}", next.header.parent_hash),
+        raw_tx: format!("0x{}", hex::encode(tx.encode_canonical_to_vec())),
+    };
+    let rpc = Seeds::new(root, "rpc_request");
+    for method in RPC_METHODS {
+        let ports: &[u8] = if method.starts_with("engine_") {
+            &[1, 2]
+        } else if method.starts_with("eth_") {
+            &[0, 2]
+        } else {
+            &[0]
+        };
+        for (i, params) in rpc_params(method, &chain).iter().enumerate() {
+            let body = request_body(method, params);
+            for &port in ports {
+                let mut seed = vec![port];
+                seed.extend_from_slice(body.as_bytes());
+                rpc.add(&format!("{method}-{i}-port{port}"), &seed);
+            }
+        }
+    }
+    // Batches, and bodies the router must refuse without dispatching.
+    for (name, body) in [
+        (
+            "batch",
+            format!(
+                "[{},{}]",
+                request_body("eth_blockNumber", "[]"),
+                request_body(
+                    "eth_getBalance",
+                    &format!(r#"["{}","latest"]"#, chain.sender)
+                )
+            ),
+        ),
+        ("batch-empty", "[]".to_string()),
+        ("not-json", "{\"jsonrpc\":".to_string()),
+        (
+            "no-params",
+            r#"{"jsonrpc":"2.0","id":"x","method":"eth_getBalance"}"#.to_string(),
+        ),
+    ] {
+        let mut seed = vec![0];
+        seed.extend_from_slice(body.as_bytes());
+        rpc.add(name, &seed);
+    }
+}
+
+fn raw_transaction_seeds(root: &Path, harness: &RpcHarness) {
+    let txs = Seeds::new(root, "raw_transaction");
+    let add = |name: &str, bytes: Vec<u8>| {
+        for mode in [0u8, 1] {
+            let mut seed = vec![mode];
+            seed.extend_from_slice(&bytes);
+            txs.add(&format!("{name}-mode{mode}"), &seed);
+        }
+    };
+    let chain_id = harness.context().storage.get_chain_config().chain_id;
+    let to = TxKind::Call(Address::repeat_byte(0xbe));
+    let legacy = LegacyTransaction {
+        gas_price: U256::from(10_000_000_000u64),
+        gas: 21_000,
+        to: to.clone(),
+        value: U256::one(),
+        ..Default::default()
+    };
+    let access_list = vec![(Address::repeat_byte(0xbe), vec![H256::repeat_byte(1)])];
+    let eip2930 = EIP2930Transaction {
+        chain_id,
+        gas_price: U256::from(10_000_000_000u64),
+        gas_limit: 30_000,
+        to: to.clone(),
+        value: U256::one(),
+        access_list: access_list.clone(),
+        ..Default::default()
+    };
+    let eip1559 = EIP1559Transaction {
+        chain_id,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: 10_000_000_000,
+        gas_limit: 30_000,
+        to: to.clone(),
+        value: U256::one(),
+        access_list: access_list.clone(),
+        ..Default::default()
+    };
+    let eip4844 = EIP4844Transaction {
+        chain_id,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: 10_000_000_000,
+        max_fee_per_blob_gas: U256::from(10_000_000_000u64),
+        gas: 30_000,
+        to: Address::repeat_byte(0xbe),
+        blob_versioned_hashes: vec![H256::repeat_byte(1)],
+        ..Default::default()
+    };
+    let eip7702 = EIP7702Transaction {
+        chain_id,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: 10_000_000_000,
+        gas_limit: 60_000,
+        to: Address::repeat_byte(0xbe),
+        authorization_list: vec![AuthorizationTuple {
+            chain_id: U256::from(chain_id),
+            address: Address::repeat_byte(0xde),
+            nonce: 1,
+            y_parity: U256::zero(),
+            r_signature: U256::one(),
+            s_signature: U256::one(),
+        }],
+        ..Default::default()
+    };
+    // Signed by the funded account with its next nonce, so they pass signature recovery and
+    // the balance and nonce checks.
+    let signed = |tx: Transaction| {
+        let mut tx = tx;
+        let nonce = 3 * HARNESS_CHAIN_LEN;
+        match &mut tx {
+            Transaction::LegacyTransaction(t) => t.nonce = nonce,
+            Transaction::EIP2930Transaction(t) => t.nonce = nonce,
+            Transaction::EIP1559Transaction(t) => t.nonce = nonce,
+            Transaction::EIP4844Transaction(t) => t.nonce = nonce,
+            Transaction::EIP7702Transaction(t) => t.nonce = nonce,
+            _ => {}
+        }
+        sign(&mut tx, &harness.funded_key, chain_id);
+        tx
+    };
+    let p2p = |tx: P2PTransaction| tx.encode_canonical_to_vec();
+    // A blob transaction with one blob, its commitment and its cell proofs (as of Osaka).
+    let bundle = BlobsBundle::create_from_blobs(&vec![[0x00; BYTES_PER_BLOB]], Some(1))
+        .expect("a zero blob has a commitment and proofs");
+    let mut eip4844 = eip4844;
+    eip4844.blob_versioned_hashes = bundle.generate_versioned_hashes();
+    let Transaction::EIP4844Transaction(eip4844) = signed(Transaction::EIP4844Transaction(eip4844))
+    else {
+        unreachable!("signing keeps the type")
+    };
+    for (name, tx) in [
+        ("legacy", Transaction::LegacyTransaction(legacy)),
+        ("eip2930", Transaction::EIP2930Transaction(eip2930)),
+        ("eip1559", Transaction::EIP1559Transaction(eip1559)),
+        ("eip7702", Transaction::EIP7702Transaction(eip7702)),
+    ] {
+        add(name, signed(tx).encode_canonical_to_vec());
+    }
+    add(
+        "fee-token",
+        p2p(P2PTransaction::FeeTokenTransaction(FeeTokenTransaction {
+            chain_id,
+            ..Default::default()
+        })),
+    );
+    add(
+        "frame",
+        p2p(P2PTransaction::FrameTransaction(FrameTransaction {
+            chain_id,
+            ..Default::default()
+        })),
+    );
+    // A privileged (L2) transaction, which the RPC method must turn down.
+    add(
+        "privileged",
+        Transaction::PrivilegedL2Transaction(Default::default()).encode_canonical_to_vec(),
+    );
+    // The blob transaction without its sidecar (not acceptable over RPC), and in the
+    // network form.
+    add(
+        "eip4844-bare",
+        Transaction::EIP4844Transaction(eip4844.clone()).encode_canonical_to_vec(),
+    );
+    add(
+        "eip4844-wrapped",
+        p2p(P2PTransaction::EIP4844TransactionWithBlobs(
+            WrappedEIP4844Transaction {
+                tx: eip4844,
+                wrapper_version: Some(1),
+                blobs_bundle: bundle,
+            },
+        )),
+    );
 }

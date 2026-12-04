@@ -158,24 +158,9 @@ impl Message {
     }
 
     pub fn encode_with_header(&self, buf: &mut dyn BufMut, node_signer: &SecretKey) {
-        let signature_size = 65_usize;
-        let mut data: Vec<u8> = Vec::with_capacity(signature_size.next_power_of_two());
-        data.resize(signature_size, 0);
-
-        self.encode_with_type(&mut data);
-
-        let digest: [u8; 32] = keccak_hash(&data[signature_size..]);
-
-        let (recovery_id, signature) = secp256k1::SECP256K1
-            .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(digest), node_signer)
-            .serialize_compact();
-
-        data[..signature_size - 1].copy_from_slice(&signature);
-        data[signature_size - 1] = Into::<i32>::into(recovery_id) as u8;
-
-        let hash = keccak_hash(&data[..]);
-        buf.put_slice(&hash);
-        buf.put_slice(&data[..]);
+        let mut body = Vec::new();
+        self.encode_with_type(&mut body);
+        seal_packet(&body, node_signer, buf);
     }
 
     fn encode_with_type(&self, buf: &mut dyn BufMut) {
@@ -232,6 +217,25 @@ impl Message {
             Message::ENRResponse(_) => 0x06,
         }
     }
+}
+
+/// Writes the discv4 packet `hash || signature || body` for `body` (`packet-type ||
+/// packet-data`): the signature is over `keccak256(body)`, the hash over everything after it.
+/// [`Packet::decode`] checks both.
+pub(crate) fn seal_packet(body: &[u8], signer: &SecretKey, buf: &mut dyn BufMut) {
+    let digest: [u8; 32] = keccak_hash(body);
+    let (recovery_id, signature) = secp256k1::SECP256K1
+        .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(digest), signer)
+        .serialize_compact();
+
+    let mut data = Vec::with_capacity(body.len().saturating_add(65));
+    data.extend_from_slice(&signature);
+    // A recovery id is 0 to 3.
+    data.push(u8::try_from(i32::from(recovery_id)).unwrap_or_default());
+    data.extend_from_slice(body);
+
+    buf.put_slice(&keccak_hash(&data));
+    buf.put_slice(&data);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

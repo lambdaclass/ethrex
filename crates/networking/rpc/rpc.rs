@@ -945,6 +945,13 @@ impl BodyBudgetPermit {
     fn take(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.0.lock().ok().and_then(|mut slot| slot.take())
     }
+
+    /// A permit as the body-budget layer reserves it, for driving
+    /// [`handle_authrpc_request`] without the router.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn reserved(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(Mutex::new(Some(permit))))
+    }
 }
 
 /// Request body bytes the Auth-RPC listener may hold at once, across all connections.

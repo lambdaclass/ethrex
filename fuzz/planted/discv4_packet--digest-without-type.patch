@@ -1,0 +1,21 @@
+Planted bug for the discv4_packet fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Hashes only the packet data for the signature, leaving out the packet type that the
+sender signs with it: every packet recovers to some key other than its sender's, so
+the node would file each peer under a node id it does not own. The scheduled job
+applies this and requires a short fuzz run to crash here; pull requests only check
+that it still applies.
+
+Expect: fuzz/src/discovery.rs
+Expect: recovered the wrong sender from a correctly signed packet
+
+--- a/crates/networking/p2p/discv4/messages.rs
++++ b/crates/networking/p2p/discv4/messages.rs
+@@ -70,7 +70,7 @@
+             return Err(PacketDecodeErr::HashMismatch);
+         }
+ 
+-        let digest: [u8; 32] = keccak_hash(encoded_msg);
++        let digest: [u8; 32] = keccak_hash(&encoded_msg[1..]);
+ 
+         let rid = RecoveryId::try_from(Into::<i32>::into(signature_bytes[64]))
+             .map_err(|_| PacketDecodeErr::InvalidSignature)?;
