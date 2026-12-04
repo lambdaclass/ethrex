@@ -230,6 +230,10 @@ enum Head {
     /// which layer is the last to commit before the crash depends on how the persist
     /// worker grouped the blocks, as it does in production.
     JournalTip { min: BlockNumber, max: BlockNumber },
+    /// The durable head on `A`: the forkchoice head, clamped to the flushed blocks. Read
+    /// from the crashed datadir and required within the bounds: the forkchoice update can
+    /// land while the persist worker is still flushing the last blocks, as in production.
+    Durable { min: BlockNumber, max: BlockNumber },
 }
 
 /// One row of the matrix.
@@ -363,7 +367,7 @@ const CASES: &[Case] = &[
     case("full-sync/block-data-after-write-200", &FULL_SYNC, BlockDataAfterWrite, AtBlock(200), Head::JournalTip { min: 60, max: 80 }),
     // The batch-end forkchoice update races the worker's commit of the last due layers.
     case("full-sync/forkchoice-before-write", &FULL_SYNC, ForkchoiceBeforeWrite, AtBlock(300), Head::JournalTip { min: 160, max: 172 }),
-    case("full-sync/forkchoice-after-write", &FULL_SYNC, ForkchoiceAfterWrite, AtBlock(300), Head::At(A, 300)),
+    case("full-sync/forkchoice-after-write", &FULL_SYNC, ForkchoiceAfterWrite, AtBlock(300), Head::Durable { min: 250, max: 300 }),
     // Crashes inside the adoption: after its forkchoice update, and around the marker
     // write that ends it.
     Case {
@@ -1213,6 +1217,16 @@ async fn run_case(case: &Case) {
                 case.name
             );
             (A, tip)
+        }
+        Head::Durable { min, max } => {
+            let latest = snapshot.latest();
+            let durable = snapshot.flushed().map_or(latest, |f| f.min(latest));
+            assert!(
+                (min..=max).contains(&durable),
+                "{}: durable head {durable}, expected {min}..={max}",
+                case.name
+            );
+            (A, durable)
         }
     };
     drop(snapshot);
