@@ -85,7 +85,7 @@ impl HeaderFetchOutcome {
         match self {
             HeaderFetchOutcome::Headers(_) => "headers received",
             HeaderFetchOutcome::NoPeerAvailable => {
-                "no eth-capable peer with a live connection to query (peers may be connecting or recently dropped)"
+                "no eth-capable peer with a live connection and spare request capacity to query (peers may be connecting, recently dropped or busy)"
             }
             HeaderFetchOutcome::PeerFailed => "peer(s) queried but did not serve headers",
         }

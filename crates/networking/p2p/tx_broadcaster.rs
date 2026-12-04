@@ -14,7 +14,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_interval},
+    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response, send_interval},
 };
 use tracing::{debug, error, trace};
 
@@ -46,7 +46,10 @@ pub const BROADCAST_INTERVAL_MS: u64 = 1000; // 1 second
 #[protocol]
 pub trait TxBroadcasterProtocol: Send + Sync {
     fn broadcast_txs(&self) -> Result<(), ActorError>;
-    fn add_txs(&self, tx_hashes: Vec<H256>, peer_id: H256) -> Result<(), ActorError>;
+    /// Records that `peer_id` knows `tx_hashes`. The reply comes once they are
+    /// recorded: a caller that awaits it before putting the transactions in the
+    /// pool knows no broadcast can send them back to `peer_id`.
+    fn add_txs(&self, tx_hashes: Vec<H256>, peer_id: H256) -> Response<()>;
     fn forget_txs(&self, tx_hashes: Vec<H256>, peer_id: H256) -> Result<(), ActorError>;
     fn prune_txs(&self) -> Result<(), ActorError>;
     fn remove_peer(&self, peer_id: H256) -> Result<(), ActorError>;
@@ -221,7 +224,7 @@ impl TxBroadcaster {
         });
     }
 
-    #[send_handler]
+    #[request_handler]
     async fn handle_add_txs(&mut self, msg: tx_broadcaster_protocol::AddTxs, _ctx: &Context<Self>) {
         debug!(received = "AddTxs", tx_count = msg.tx_hashes.len());
         self.do_add_txs(msg.tx_hashes, msg.peer_id);

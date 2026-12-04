@@ -173,6 +173,31 @@ fn hashes_received(wire: &FakeWire) -> Vec<H256> {
     out
 }
 
+/// What a connection was sent, message by message: the message kind (full
+/// bodies or an announcement, and which announcement format) and the hashes
+/// it carried.
+fn messages_received(wire: &FakeWire) -> Vec<(&'static str, Vec<H256>)> {
+    wire.sent
+        .iter()
+        .map(|message| match message {
+            Message::Transactions(txs) => (
+                "transactions",
+                txs.transactions
+                    .iter()
+                    .map(|tx| tx.hash(&NativeCrypto))
+                    .collect(),
+            ),
+            Message::NewPooledTransactionHashes(msg) => {
+                ("announcement", msg.transaction_hashes.clone())
+            }
+            Message::NewPooledTransactionHashes72(msg) => {
+                ("announcement/72", msg.transaction_hashes.clone())
+            }
+            _ => ("other", Vec::new()),
+        })
+        .collect()
+}
+
 /// What a broadcast scenario observed.
 struct BroadcastRun {
     /// Every registration, in connection order.
@@ -191,8 +216,9 @@ struct BroadcastRun {
 /// the broadcaster's 1 s timer runs, for 40 s of virtual time.
 ///
 /// A remote transaction follows the connection actor's path for an incoming
-/// `Transactions` message (`rlpx/connection/server.rs`): `add_txs` marks the
-/// sender as knowing it, then a spawned task inserts it into the pool.
+/// `Transactions` message (`rlpx/connection/server.rs`): `add_txs` asks the
+/// broadcaster to mark the sender as knowing it, then a spawned task waits
+/// for that and inserts it into the pool.
 async fn broadcast_during_churn(seed: u64) -> BroadcastRun {
     let mut rng = StdRng::seed_from_u64(seed);
     let store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
@@ -271,11 +297,10 @@ async fn broadcast_during_churn(seed: u64) -> BroadcastRun {
                 let origin = live[rng.gen_range(0..live.len())];
                 let (hash, sender, tx) = transaction(next_tx);
                 next_tx += 1;
-                broadcaster
-                    .add_txs(vec![hash], peers[origin].node_id)
-                    .expect("broadcaster is running");
+                let marked = broadcaster.add_txs(vec![hash], peers[origin].node_id);
                 let blockchain = blockchain.clone();
                 inserts.push(rt::spawn(async move {
+                    marked.await.expect("broadcaster is running");
                     blockchain
                         .mempool
                         .add_transaction(hash, sender, tx, None, None)
@@ -306,10 +331,10 @@ async fn broadcast_during_churn(seed: u64) -> BroadcastRun {
 }
 
 fn broadcast_fingerprint(run: &BroadcastRun) -> u64 {
-    let received: Vec<Vec<H256>> = run
+    let received: Vec<Vec<(&'static str, Vec<H256>)>> = run
         .peers
         .iter()
-        .map(|p| hashes_received(&p.wire()))
+        .map(|p| messages_received(&p.wire()))
         .collect();
     fingerprint((&run.all_txs, received))
 }
@@ -357,13 +382,12 @@ async fn tx_broadcast_during_churn(seed: u64) {
 
 /// No echo: a peer is never sent a transaction it sent us.
 ///
-/// Fails on some seeds: the connection actor calls `add_txs` before the pool
-/// insert, but a `BroadcastTxs` tick already queued in the broadcaster's
-/// mailbox ahead of that `AddTxs` runs first, reads the new transaction from
-/// the pool and sends it to every peer, its sender included. Seeds and replay
-/// commands: https://github.com/lambdaclass/ethrex/pull/7734
+/// This failed (seed 0 and others) while `add_txs` was fire-and-forget: a
+/// `BroadcastTxs` tick queued in the broadcaster's mailbox ahead of the
+/// `AddTxs` ran first, read the new transaction from the pool and sent it to
+/// every peer, its sender included. The admission task now waits for the
+/// broadcaster to record the sender before inserting.
 #[spawned_concurrency::sim_test]
-#[ignore = "known race, https://github.com/lambdaclass/ethrex/pull/7734: a queued BroadcastTxs echoes a transaction to its sender"]
 async fn tx_broadcast_never_echoes_to_sender(seed: u64) {
     let run = broadcast_during_churn(seed).await;
     for (hash, &origin) in &run.from_peer {
@@ -443,34 +467,88 @@ fn snapshot(
         .collect()
 }
 
+/// Checks the lease invariant once: the table counts a grant before the
+/// worker sees it and a release after the worker drops its permit, so its
+/// count for a connection is never below the leases that were live on it
+/// both before and after the table answered (they were live throughout), as
+/// long as the node kept that connection the whole time. Returns the
+/// violations: (time ms, node, table, live).
+async fn check_leases(
+    table: &PeerTable,
+    current: &Mutex<Vec<Option<FakePeer>>>,
+    live: &Leases,
+    start: spawned_rt::time::Instant,
+) -> Vec<(u128, H256, i64, i64)> {
+    let before = snapshot(current, live);
+    let diagnostics = table
+        .get_peer_diagnostics()
+        .await
+        .expect("table is running");
+    let after = snapshot(current, live);
+    let mut undercounts = Vec::new();
+    for (node_id, actor, held_before) in before {
+        let Some((_, _, held_after)) = after.iter().find(|(n, a, _)| *n == node_id && *a == actor)
+        else {
+            continue;
+        };
+        let Some(entry) = diagnostics.iter().find(|d| d.peer_id == node_id) else {
+            continue;
+        };
+        let held = held_before.intersection(held_after).count() as i64;
+        if entry.inflight_requests < held {
+            undercounts.push((
+                start.elapsed().as_millis(),
+                node_id,
+                entry.inflight_requests,
+                held,
+            ));
+        }
+    }
+    undercounts
+}
+
+/// The lease scenario's peers, by node number: what each does with requests.
+const LEASE_PEERS: [Behaviour; 6] = [
+    Behaviour::Fast,
+    Behaviour::Fast,
+    Behaviour::Slow,
+    Behaviour::Silent,
+    Behaviour::Fast,
+    Behaviour::Silent,
+];
+/// Nodes the churn task drops and reconnects; the others keep their first
+/// connection for the whole run.
+const LEASE_CHURNING: [usize; 2] = [4, 5];
+/// Enough workers that the peers' request caps (50 each at the starting
+/// score, 300 in all) bind: about a quarter of the first wave is refused.
+const LEASE_WORKERS: u64 = 400;
+const LEASE_ATTEMPTS: usize = 4;
+
 /// What a lease scenario observed.
 struct LeaseRun {
     /// Times the peer table's in-flight count for a node was below the
     /// leases live on that node's current connection: (time ms, node, table, live).
     undercounts: Vec<(u128, H256, i64, i64)>,
+    /// Requests refused because every peer was at its cap.
+    refusals: usize,
     /// In-flight counts the table reports once every lease is released.
     final_inflight: BTreeMap<H256, i64>,
-    /// Per worker: (node chosen, outcome) for every request.
-    outcomes: Vec<Vec<(H256, &'static str)>>,
+    /// Per worker: (node chosen, selector, outcome) for every request.
+    outcomes: Vec<Vec<(H256, &'static str, &'static str)>>,
     scores: BTreeMap<H256, i64>,
 }
 
-/// Six workers lease peers with `get_best_peer`, send each a request with the
-/// 5 s reply timeout and score the outcome, the way `PeerHandler` does, while
-/// a churn task drops connections and reconnects the same nodes. Eight peers:
-/// fast, slow and silent ones.
+/// Four hundred workers lease peers with `get_best_peer` or `get_random_peer`,
+/// send each a request with the 5 s reply timeout and score the outcome, the
+/// way `PeerHandler` does, while a churn task drops connections and
+/// reconnects the same nodes. Six peers: fast, slow and silent ones. The
+/// lease invariant is checked at every grant and every release.
 async fn leases_under_churn(seed: u64) -> LeaseRun {
     let table = PeerTableServer::spawn_with_filter(H256::zero(), 50, AcceptAll);
-    let behaviours: Vec<Behaviour> = (0..8)
-        .map(|n| match n % 4 {
-            0 | 1 => Behaviour::Fast,
-            2 => Behaviour::Slow,
-            _ => Behaviour::Silent,
-        })
-        .collect();
+    let start = spawned_rt::time::Instant::now();
     let mut current: Vec<FakePeer> = Vec::new();
-    for n in 0..8 {
-        current.push(connect(&table, n).await);
+    for n in 0..LEASE_PEERS.len() {
+        current.push(connect(&table, n as u64).await);
     }
     let current = Arc::new(Mutex::new(
         current.into_iter().map(Some).collect::<Vec<_>>(),
@@ -494,7 +572,7 @@ async fn leases_under_churn(seed: u64) -> LeaseRun {
                     .filter_map(|(n, p)| p.clone().map(|p| (n, p)))
                     .collect();
                 for (n, peer) in peers {
-                    answer_pending(&peer, behaviours[n], &mut rng);
+                    answer_pending(&peer, LEASE_PEERS[n], &mut rng);
                 }
             }
         })
@@ -508,7 +586,7 @@ async fn leases_under_churn(seed: u64) -> LeaseRun {
         rt::spawn(async move {
             for _ in 0..12 {
                 rt::sleep(Duration::from_millis(rng.gen_range(200..3_000))).await;
-                let n = rng.gen_range(0..8usize);
+                let n = LEASE_CHURNING[rng.gen_range(0..LEASE_CHURNING.len())];
                 let gone = current.lock().unwrap_or_else(|p| p.into_inner())[n].take();
                 if let Some(gone) = gone {
                     disconnect(&table, None, &gone);
@@ -520,70 +598,40 @@ async fn leases_under_churn(seed: u64) -> LeaseRun {
         })
     };
 
-    // Checker: the table counts a grant before the worker sees it and a
-    // release after the worker drops its permit, so its count for a
-    // connection is never below the leases that were live on it both before
-    // and after the table answered (they were live throughout), as long as
-    // the node kept that connection the whole time.
-    let checker = {
+    let mut workers = Vec::new();
+    for w in 0..LEASE_WORKERS {
         let table = table.clone();
         let current = current.clone();
-        let live = live.clone();
-        let done = done.clone();
-        rt::spawn(async move {
-            let start = spawned_rt::time::Instant::now();
-            let mut undercounts = Vec::new();
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                rt::sleep(Duration::from_millis(20)).await;
-                let before = snapshot(&current, &live);
-                let diagnostics = table
-                    .get_peer_diagnostics()
-                    .await
-                    .expect("table is running");
-                let after = snapshot(&current, &live);
-                for (node_id, actor, held_before) in before {
-                    let Some((_, _, held_after)) =
-                        after.iter().find(|(n, a, _)| *n == node_id && *a == actor)
-                    else {
-                        continue;
-                    };
-                    let Some(entry) = diagnostics.iter().find(|d| d.peer_id == node_id) else {
-                        continue;
-                    };
-                    let held = held_before.intersection(held_after).count() as i64;
-                    if entry.inflight_requests < held {
-                        undercounts.push((
-                            start.elapsed().as_millis(),
-                            node_id,
-                            entry.inflight_requests,
-                            held,
-                        ));
-                    }
-                }
-            }
-            undercounts
-        })
-    };
-
-    let mut workers = Vec::new();
-    for w in 0..6u64 {
-        let table = table.clone();
         let live = live.clone();
         let mut rng = StdRng::seed_from_u64(seed.wrapping_mul(31).wrapping_add(w));
         workers.push(rt::spawn(async move {
             let mut outcomes = Vec::new();
-            for _ in 0..15 {
-                let Some((node_id, mut connection, permit)) = table
-                    .get_best_peer(vec![ETH])
-                    .await
-                    .expect("table is running")
-                else {
-                    rt::sleep(Duration::from_millis(100)).await;
+            let mut undercounts = Vec::new();
+            let mut refusals = 0;
+            for attempt in 0..LEASE_ATTEMPTS {
+                let (selector, granted) = if rng.gen_bool(0.5) {
+                    let granted = table
+                        .get_best_peer(vec![ETH])
+                        .await
+                        .expect("table is running");
+                    ("best", granted)
+                } else {
+                    let granted = table
+                        .get_random_peer(vec![ETH])
+                        .await
+                        .expect("table is running")
+                        .map(|(node_id, connection, permit, _)| (node_id, connection, permit));
+                    ("random", granted)
+                };
+                let Some((node_id, mut connection, permit)) = granted else {
+                    refusals += 1;
+                    rt::sleep(Duration::from_millis(rng.gen_range(50..200))).await;
                     continue;
                 };
                 let actor = connection.actor_id();
-                let lease = w * 1_000 + outcomes.len() as u64;
+                let lease = w * 1_000 + attempt as u64;
                 leases(&live).entry(actor).or_default().insert(lease);
+                undercounts.extend(check_leases(&table, &current, &live, start).await);
                 let id = rng.r#gen::<u64>();
                 let request = Message::GetBlockHeaders(GetBlockHeaders::new(
                     id,
@@ -615,20 +663,26 @@ async fn leases_under_churn(seed: u64) -> LeaseRun {
                 };
                 leases(&live).entry(actor).or_default().remove(&lease);
                 drop(permit);
-                outcomes.push((node_id, outcome));
+                undercounts.extend(check_leases(&table, &current, &live, start).await);
+                outcomes.push((node_id, selector, outcome));
                 rt::sleep(Duration::from_millis(rng.gen_range(0..200))).await;
             }
-            outcomes
+            (outcomes, undercounts, refusals)
         }));
     }
 
     let mut outcomes = Vec::new();
+    let mut undercounts = Vec::new();
+    let mut refusals = 0;
     for worker in workers {
-        outcomes.push(worker.await.expect("worker finishes"));
+        let (worker_outcomes, worker_undercounts, worker_refusals) =
+            worker.await.expect("worker finishes");
+        outcomes.push(worker_outcomes);
+        undercounts.extend(worker_undercounts);
+        refusals += worker_refusals;
     }
     churn.await.expect("churn finishes");
     done.store(true, std::sync::atomic::Ordering::Relaxed);
-    let undercounts = checker.await.expect("checker finishes");
     responder.await.expect("responder finishes");
     // Every permit is dropped; let the table process the releases.
     rt::sleep(Duration::from_millis(100)).await;
@@ -638,6 +692,7 @@ async fn leases_under_churn(seed: u64) -> LeaseRun {
         .expect("table is running");
     LeaseRun {
         undercounts,
+        refusals,
         final_inflight: diagnostics
             .iter()
             .map(|d| (d.peer_id, d.inflight_requests))
@@ -650,17 +705,20 @@ async fn leases_under_churn(seed: u64) -> LeaseRun {
 fn lease_fingerprint(run: &LeaseRun) -> u64 {
     fingerprint((
         &run.outcomes,
+        run.refusals,
         &run.final_inflight,
         &run.scores,
         &run.undercounts,
     ))
 }
 
-/// Leases and selection under contention, churn and timeouts: every request
-/// ends (answered, timed out or failed with its connection), the table's
-/// in-flight count for a connection never falls below the leases live on it,
-/// every count is back to zero once all leases are released, and silent
-/// peers end up scored below fast ones.
+/// Leases and selection under contention, churn and timeouts: the request
+/// caps bind (some requests are refused), every request ends (answered,
+/// timed out or failed with its connection), the table's in-flight count for
+/// a connection is never below the leases live on it at any grant or
+/// release, every count is back to zero once all leases are released, and a
+/// silent peer ends up scored strictly below a fast one. (The table itself
+/// asserts, in debug builds, that no grant takes a connection past its cap.)
 #[spawned_concurrency::sim_test]
 async fn peer_leases_under_contention_and_churn(seed: u64) {
     let run = leases_under_churn(seed).await;
@@ -670,8 +728,10 @@ async fn peer_leases_under_contention_and_churn(seed: u64) {
         lease_fingerprint(&run),
     );
 
-    let requests: usize = run.outcomes.iter().map(Vec::len).sum();
-    assert!(requests > 0, "no request was made");
+    assert!(
+        run.refusals > 0,
+        "the request caps never bound: raise LEASE_WORKERS"
+    );
     assert!(
         run.final_inflight.values().all(|&n| n == 0),
         "in-flight counts left after every lease was released: {:?}",
@@ -683,34 +743,132 @@ async fn peer_leases_under_contention_and_churn(seed: u64) {
          connection (time ms, node, table, live): {:?}",
         run.undercounts
     );
-    let score = |n: u64| run.scores.get(&node(n).node_id()).copied();
-    // Nodes 3 and 7 never answer; nodes 0, 1, 4 and 5 always do quickly.
-    for silent in [3, 7] {
-        for fast in [0, 1, 4, 5] {
-            if let (Some(s), Some(f)) = (score(silent), score(fast)) {
-                assert!(
-                    s <= f,
-                    "silent node {silent} scored {s}, fast node {fast} {f}"
-                );
-            }
-        }
+    // Nodes 0 and 1 answer every request quickly and node 3 never answers,
+    // and none of them is churned: once each has served a request, every
+    // outcome raised the fast nodes' scores and lowered the silent one's.
+    let requests_to = |n: u64| {
+        let node_id = node(n).node_id();
+        run.outcomes
+            .iter()
+            .flatten()
+            .filter(|(id, _, _)| *id == node_id)
+            .count()
+    };
+    let score = |n: u64| {
+        run.scores
+            .get(&node(n).node_id())
+            .copied()
+            .expect("stable node is registered")
+    };
+    for n in [0, 1, 3] {
+        assert!(requests_to(n) > 0, "stable node {n} was never chosen");
     }
+    for fast in [0, 1] {
+        assert!(
+            score(3) < score(fast),
+            "silent node 3 scored {}, fast node {fast} {}",
+            score(3),
+            score(fast)
+        );
+    }
+}
+
+/// The request cap holds across a reconnect, for random selection too: a node
+/// reconnects while a permit from its old connection is still out, the new
+/// connection is filled to its cap through `get_random_peer`, then the old
+/// permit is dropped. The new connection's count must stay at the cap (the old
+/// release is not counted against it) and one more grant must be refused.
+#[spawned_concurrency::sim_test]
+async fn random_peer_respects_cap_across_reconnect(_seed: u64) {
+    let table = PeerTableServer::spawn_with_filter(H256::zero(), 50, AcceptAll);
+    let inflight_and_score = |table: PeerTable, node_id: H256| async move {
+        let diagnostics = table
+            .get_peer_diagnostics()
+            .await
+            .expect("table is running");
+        let entry = diagnostics
+            .iter()
+            .find(|d| d.peer_id == node_id)
+            .expect("node is registered");
+        (entry.inflight_requests, entry.score)
+    };
+
+    let old = connect(&table, 0).await;
+    let (_, _, old_permit, _) = table
+        .get_random_peer(vec![ETH])
+        .await
+        .expect("table is running")
+        .expect("the old connection has room");
+    disconnect(&table, None, &old);
+    let new = connect(&table, 0).await;
+
+    let (inflight, score) = inflight_and_score(table.clone(), new.node_id).await;
+    assert_eq!(inflight, 0, "a new connection starts with no requests");
+    assert_eq!(score, 0, "a new connection starts with a neutral score");
+    // At score 0 the cap is half of MAX_CONCURRENT_REQUESTS_PER_PEER (100).
+    let cap = 50;
+
+    let mut permits = Vec::new();
+    while permits.len() <= cap {
+        let Some((node_id, _, permit, _)) = table
+            .get_random_peer(vec![ETH])
+            .await
+            .expect("table is running")
+        else {
+            break;
+        };
+        assert_eq!(node_id, new.node_id);
+        permits.push(permit);
+    }
+    assert_eq!(
+        permits.len(),
+        cap,
+        "get_random_peer granted past the per-connection cap"
+    );
+
+    drop(old_permit);
+    // Let the table process the release.
+    rt::sleep(Duration::from_millis(10)).await;
+    let (inflight, _) = inflight_and_score(table.clone(), new.node_id).await;
+    assert_eq!(
+        inflight, cap as i64,
+        "the old connection's release changed the new connection's count"
+    );
+    assert!(
+        table
+            .get_random_peer(vec![ETH])
+            .await
+            .expect("table is running")
+            .is_none(),
+        "a grant past the cap was allowed after the old permit was released"
+    );
+
+    drop(permits);
+    rt::sleep(Duration::from_millis(10)).await;
+    let (inflight, _) = inflight_and_score(table.clone(), new.node_id).await;
+    assert_eq!(inflight, 0, "releases on the new connection were lost");
 }
 
 // ---------------------------------------------------------------------------
 // Determinism
 // ---------------------------------------------------------------------------
 
-/// Runs `scenario` twice for each of seeds `0..4`, each run in a fresh
-/// simulation, and checks both runs made the same scheduling decisions (the
-/// decision tape) and observed the same things (the fingerprint).
+/// Runs `scenario` twice for each seed in `0..SPAWNED_SIM_SEEDS` (default
+/// 8), each run in a fresh simulation, and checks both runs made the same
+/// scheduling decisions (the decision tape) and observed the same things (the
+/// fingerprint). Prints a `sim-tape` line per seed with digests of both, so
+/// `scripts/sim_tests.sh` can compare them across processes too.
 fn assert_replays<F, Fut>(name: &str, scenario: F)
 where
     F: Fn(u64) -> Fut + Sync,
     Fut: std::future::Future<Output = u64>,
 {
     use spawned_rt::tasks::sim::run_once;
-    for seed in 0..4 {
+    let seeds: u64 = std::env::var("SPAWNED_SIM_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    for seed in 0..seeds {
         let runs: Vec<(String, u64)> = (0..2)
             .map(|_| {
                 let seen = Mutex::new(None);
@@ -741,6 +899,11 @@ where
         assert!(
             runs[0].0 == runs[1].0,
             "{name} seed {seed}: two runs made different scheduling decisions"
+        );
+        eprintln!(
+            "sim-tape {name} seed={seed} {:016x} {:016x}",
+            fingerprint(&runs[0].0),
+            runs[0].1
         );
     }
 }
