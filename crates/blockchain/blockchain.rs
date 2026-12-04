@@ -165,10 +165,15 @@ const STATE_SHARD_PREFETCH_THRESHOLD: usize = 4;
 // clears the gate on each of its shards. Used only on the BAL-less / pre-Amsterdam
 // streaming path.
 const STREAM_STORAGE_PREFETCH_THRESHOLD: usize = 4;
+/// Maximum time an undersized (1-3 slot) per-account storage buffer waits in `handle_subtrie`
+/// for additional slots from subsequent batches to coalesce into a batched `prefetch_sorted`
+/// flush before draining during execution overlap.
+const STREAM_STORAGE_SMALL_FLUSH_AGE: Duration = Duration::from_millis(1);
+
 // Cap on the per-worker, per-trie slot buffer before an opportunistic mid-routing
 // flush (one sorted `prefetch_sorted` + the inserts). Bounds transient memory for
-// very heavy single-account blocks; smaller buffers flush when the worker is idle after
-// the block warmer is done, and what is left at RoutingDone.
+// very heavy single-account blocks; smaller buffers flush once they reach the prefetch
+// threshold or age past `STREAM_STORAGE_SMALL_FLUSH_AGE`, and what is left at RoutingDone.
 const STREAM_STORAGE_FLUSH_BATCH: usize = 1024;
 /// Default mempool occupancy percentage (0-100) at which gapped-nonce
 /// transaction admission is denied. Set to 100 to disable the check.
@@ -189,7 +194,10 @@ static DROP_SENDER: LazyLock<SyncSender<Box<dyn Send>>> = LazyLock::new(|| {
     let (tx, rx) = sync_channel::<Box<dyn Send>>(DROP_QUEUE_CAP);
     std::thread::Builder::new()
         .name("drop_thread".to_string())
-        .spawn(move || for _ in rx {})
+        .spawn(move || {
+            ethrex_common::utils::pin_current_thread_to_hybrid_e_cores();
+            for _ in rx {}
+        })
         .expect("failed to spawn drop thread");
     tx
 });
@@ -208,7 +216,7 @@ type BlockExecutionPipelineResult = (
     Option<Vec<AccountUpdate>>,
     Option<BlockAccessList>, // produced BAL (Some on Amsterdam+ blocks)
     usize,                   // max queue length
-    [Instant; 7],            // timing instants
+    [Instant; 9],            // timing instants
     Duration,                // warmer duration
 );
 
@@ -301,6 +309,10 @@ pub struct Blockchain {
     /// merkleizes seed a shared one via [`Self::for_test_harness_with_pool`].
     /// Use [`Self::merkle_pool`] to read it.
     merkle_pool: OnceLock<Arc<rayon::ThreadPool>>,
+    /// Serializes concurrent streaming merkleization scopes on this `Blockchain`'s 17-thread
+    /// `merkle_pool` (e.g. Engine API import vs full-sync import) so two 16-shard barriers can
+    /// never interleave and exhaust the pool.
+    merkle_scope_gate: std::sync::Mutex<()>,
     /// Cache handoff slot from the mempool prewarmer to
     /// `execute_block_pipeline`; see `PrewarmedCache` and `crate::prewarm`.
     prewarmed: PrewarmedCache,
@@ -963,6 +975,7 @@ impl Blockchain {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(17)
                 .thread_name(|i| format!("merkle-worker-{i}"))
+                .start_handler(|_| ethrex_common::utils::pin_current_thread_to_hybrid_workers())
                 .build()
                 .expect("Failed to create merkle thread pool"),
         )
@@ -1006,6 +1019,7 @@ impl Blockchain {
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: blockchain_opts,
             merkle_pool: OnceLock::new(),
+            merkle_scope_gate: std::sync::Mutex::new(()),
             prewarmed: PrewarmedCache::default(),
             carried: CarriedCache::default(),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -1036,6 +1050,7 @@ impl Blockchain {
                 ..Default::default()
             },
             merkle_pool: OnceLock::new(),
+            merkle_scope_gate: std::sync::Mutex::new(()),
             prewarmed: PrewarmedCache::default(),
             carried: CarriedCache::default(),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -1088,6 +1103,7 @@ impl Blockchain {
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
             merkle_pool: OnceLock::new(),
+            merkle_scope_gate: std::sync::Mutex::new(()),
             prewarmed: PrewarmedCache::default(),
             carried: CarriedCache::default(),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -1389,14 +1405,19 @@ impl Blockchain {
         }
         #[cfg(feature = "rayon")]
         let _trie_warm_done_guard = TrieWarmDoneGuard(trie_warm_done.clone());
-        // Set once the block warmer is done; until then merkle workers leave storage slots
-        // buffered, so their trie reads don't compete with warming for the disk and cores.
+        // Signals when warm-store startup or cold Wave-1 warming has completed: on warm blocks
+        // this is set immediately so idle storage flushes run without coalescing timers; during
+        // cold Wave-1 warming, undersized (1-3 slot) buffers age up to
+        // `STREAM_STORAGE_SMALL_FLUSH_AGE` so multi-batch writes coalesce for `prefetch_sorted`.
         let warming_done = AtomicBool::new(!cfg!(feature = "rayon"));
         // Witness collection also forces sequential execution: parallel lanes
         // re-read in-block-created state (e.g. a code deployed by an earlier
         // tx) from the logged store, while sequential execution serves it from
         // VM caches — recording accesses the canonical execution never makes.
-        let bal_parallel_exec_enabled = self.options.bal_parallel_exec_enabled && !collect_witness;
+        // Without the `rayon` feature, LEVM always executes sequentially and
+        // requires the streaming update channel.
+        let bal_parallel_exec_enabled =
+            cfg!(feature = "rayon") && self.options.bal_parallel_exec_enabled && !collect_witness;
 
         // Synthesize BAL updates pre-scope so the merkleizer thread can start
         // trie work immediately, in parallel with execution.
@@ -1407,12 +1428,17 @@ impl Blockchain {
         // executor (see `bal_parallel_exec_enabled` below) streams per-tx
         // updates over the channel, which only the streaming merkleizer
         // consumes — the synthesized path would leave the receiver dropped.
-        let optimistic_updates: Option<SeededHashMap<Address, BalSynthesisItem>> =
-            if self.options.bal_parallel_trie_enabled && !collect_witness {
-                bal.as_deref().map(synthesize_bal_updates)
-            } else {
-                None
-            };
+        let optimistic_updates: Option<SeededHashMap<Address, BalSynthesisItem>> = if cfg!(
+            feature = "rayon"
+        ) && self
+            .options
+            .bal_parallel_trie_enabled
+            && !collect_witness
+        {
+            bal.as_deref().map(synthesize_bal_updates)
+        } else {
+            None
+        };
 
         // Synchronously warm all BAL storage slots before the executor thread starts.
         //
@@ -1514,181 +1540,185 @@ impl Blockchain {
         #[cfg(feature = "rayon")]
         let bal_cold_sampler_ref = bal_cold_sampler.as_ref();
 
-        let (execution_result, merkleization_result, warmer_duration) = std::thread::scope(
-            |s| -> Result<_, ChainError> {
-                #[cfg(feature = "rayon")]
-                let vm_type = vm.vm_type;
-                let cancelled_ref = &cancelled;
-                #[cfg(feature = "rayon")]
-                let trie_warm_done_for_warmer = trie_warm_done.clone();
-                let warming_done_ref = &warming_done;
-                #[cfg(feature = "rayon")]
-                let bal_prefetch_enabled = self.options.bal_prefetch_enabled;
-                #[cfg(feature = "rayon")]
-                let warm_handle = (!collect_witness)
-                    .then(|| {
-                        std::thread::Builder::new()
-                            .name("block_executor_warmer".to_string())
-                            .spawn_scoped(s, move || {
-                                // Warming uses the same caching store, sharing cached state with execution.
-                                // Precompile cache lives inside CachingDatabase, shared automatically.
-                                let start = Instant::now();
-                                if let Some(bal) = bal_warmer {
-                                    if bal_prefetch_enabled {
-                                        // Amsterdam+: BAL-based precise prefetching (no tx re-execution).
-                                        if let Err(e) = LEVM::warm_block_from_bal(
-                                            &bal,
-                                            caching_store,
-                                            cancelled_ref,
-                                        ) {
-                                            debug!("BAL warming failed (non-fatal): {e}");
-                                        }
-                                    } else if !bal_parallel_exec_enabled {
-                                        // --no-bal-prefetch combined with --no-bal-parallel-exec:
-                                        // mirror the pre-Amsterdam setup where a parallel speculative
-                                        // warmer races ahead of the serial executor. With parallel
-                                        // exec still on, we skip warming instead — two parallel passes
-                                        // over the same txs would just fight for cores.
-                                        // Warming is best-effort (non-fatal): a warm tx hitting the
-                                        // EXECUTE precompile without a validator just fails and is
-                                        // logged; the real execution path carries the validator.
-                                        if let Err(e) = LEVM::warm_block(
-                                            block,
-                                            caching_store,
-                                            vm_type,
-                                            &NativeCrypto,
-                                            cancelled_ref,
-                                            None,
-                                            None,
-                                            false,
-                                            None,
-                                            bal_cold_sampler_ref,
-                                        ) {
-                                            debug!("Block warming failed (non-fatal): {e}");
-                                        }
+        let (
+            execution_result,
+            merkleization_result,
+            warmer_duration,
+            merkle_joined_instant,
+            warmer_joined_instant,
+        ) = std::thread::scope(|s| -> Result<_, ChainError> {
+            #[cfg(feature = "rayon")]
+            let vm_type = vm.vm_type;
+            let cancelled_ref = &cancelled;
+            #[cfg(feature = "rayon")]
+            let trie_warm_done_for_warmer = trie_warm_done.clone();
+            let warming_done_ref = &warming_done;
+            #[cfg(feature = "rayon")]
+            let bal_prefetch_enabled = self.options.bal_prefetch_enabled;
+            #[cfg(feature = "rayon")]
+            let warm_handle = (!collect_witness)
+                .then(|| {
+                    std::thread::Builder::new()
+                        .name("block_executor_warmer".to_string())
+                        .spawn_scoped(s, move || {
+                            ethrex_common::utils::pin_current_thread_to_hybrid_workers();
+                            // Warming uses the same caching store, sharing cached state with execution.
+                            // Precompile cache lives inside CachingDatabase, shared automatically.
+                            let start = Instant::now();
+                            if let Some(bal) = bal_warmer {
+                                if bal_prefetch_enabled {
+                                    // Amsterdam+: BAL-based precise prefetching (no tx re-execution).
+                                    if let Err(e) = LEVM::warm_block_from_bal(
+                                        &bal,
+                                        caching_store,
+                                        cancelled_ref,
+                                    ) {
+                                        debug!("BAL warming failed (non-fatal): {e}");
                                     }
-                                } else {
-                                    // Pre-Amsterdam / P2P sync: speculative tx re-execution.
-                                    // Without a BAL the merkleizer's write set is unknown up
-                                    // front, so the warmer reports what each unit wrote and its
-                                    // deduplicated, coalesced trie paths are read on `warm-bg`
-                                    // (expiring automatically once this block finishes).
-                                    let trie_batch = SpeculativeTrieBatch::new(
-                                        self.storage.clone(),
-                                        trie_warm_done_for_warmer,
-                                    );
-                                    let warm_trie_paths =
-                                        |event: ethrex_vm::backends::levm::WarmWritesEvent| {
-                                            match event {
-                                            ethrex_vm::backends::levm::WarmWritesEvent::Batch {
-                                                slots,
-                                                accounts,
-                                            } => trie_batch.record(slots, accounts),
-                                            ethrex_vm::backends::levm::WarmWritesEvent::Flush => {
-                                                trie_batch.flush_remaining()
-                                            }
-                                        }
-                                        };
+                                } else if !bal_parallel_exec_enabled {
+                                    // --no-bal-prefetch combined with --no-bal-parallel-exec:
+                                    // mirror the pre-Amsterdam setup where a parallel speculative
+                                    // warmer races ahead of the serial executor. With parallel
+                                    // exec still on, we skip warming instead — two parallel passes
+                                    // over the same txs would just fight for cores.
+                                    // Warming is best-effort (non-fatal): a warm tx hitting the
+                                    // EXECUTE precompile without a validator just fails and is
+                                    // logged; the real execution path carries the validator.
                                     if let Err(e) = LEVM::warm_block(
                                         block,
                                         caching_store,
                                         vm_type,
                                         &NativeCrypto,
                                         cancelled_ref,
-                                        Some(&warm_trie_paths),
-                                        warmed,
-                                        discovery,
-                                        Some(warming_done_ref),
                                         None,
+                                        None,
+                                        false,
+                                        None,
+                                        bal_cold_sampler_ref,
                                     ) {
                                         debug!("Block warming failed (non-fatal): {e}");
                                     }
                                 }
-                                warming_done_ref.store(true, Ordering::Relaxed);
-                                start.elapsed()
-                            })
-                            .map_err(|e| {
-                                ChainError::Custom(format!("Failed to spawn warmer thread: {e}"))
-                            })
-                    })
-                    .transpose()?;
-                #[cfg(feature = "rayon")]
-                if warm_handle.is_none() {
-                    warming_done_ref.store(true, Ordering::Relaxed);
-                }
-                // Guarantee the warmer (including Wave-2 conflict re-warming) is cancelled and
-                // woken if spawning subsequent scoped threads fails, returns early, or panics.
-                struct WarmCancelGuard<'a> {
-                    cancelled: &'a AtomicBool,
-                    warmed: Option<&'a ethrex_vm::backends::levm::WarmedTxs>,
-                }
-                impl Drop for WarmCancelGuard<'_> {
-                    fn drop(&mut self) {
-                        self.cancelled.store(true, Ordering::Release);
-                        if let Some(warmed) = self.warmed {
-                            warmed.finish();
-                        }
+                            } else {
+                                // Pre-Amsterdam / P2P sync: speculative tx re-execution.
+                                // Without a BAL the merkleizer's write set is unknown up
+                                // front, so the warmer reports what each unit wrote and its
+                                // deduplicated, coalesced trie paths are read on `warm-bg`
+                                // (expiring automatically once this block finishes).
+                                let trie_batch = SpeculativeTrieBatch::new(
+                                    self.storage.clone(),
+                                    trie_warm_done_for_warmer,
+                                );
+                                let warm_trie_paths =
+                                    |event: ethrex_vm::backends::levm::WarmWritesEvent| match event
+                                    {
+                                        ethrex_vm::backends::levm::WarmWritesEvent::Batch {
+                                            slots,
+                                            accounts,
+                                        } => trie_batch.record(slots, accounts),
+                                        ethrex_vm::backends::levm::WarmWritesEvent::Flush => {
+                                            trie_batch.flush_remaining()
+                                        }
+                                    };
+                                if let Err(e) = LEVM::warm_block(
+                                    block,
+                                    caching_store,
+                                    vm_type,
+                                    &NativeCrypto,
+                                    cancelled_ref,
+                                    Some(&warm_trie_paths),
+                                    warmed,
+                                    discovery,
+                                    Some(warming_done_ref),
+                                    None,
+                                ) {
+                                    debug!("Block warming failed (non-fatal): {e}");
+                                }
+                            }
+                            warming_done_ref.store(true, Ordering::Relaxed);
+                            start.elapsed()
+                        })
+                        .map_err(|e| {
+                            ChainError::Custom(format!("Failed to spawn warmer thread: {e}"))
+                        })
+                })
+                .transpose()?;
+            #[cfg(feature = "rayon")]
+            if warm_handle.is_none() {
+                warming_done_ref.store(true, Ordering::Relaxed);
+            }
+            // Guarantee the warmer (including Wave-2 conflict re-warming) is cancelled and
+            // woken if spawning subsequent scoped threads fails, returns early, or panics.
+            struct WarmCancelGuard<'a> {
+                cancelled: &'a AtomicBool,
+                warmed: Option<&'a ethrex_vm::backends::levm::WarmedTxs>,
+            }
+            impl Drop for WarmCancelGuard<'_> {
+                fn drop(&mut self) {
+                    self.cancelled.store(true, Ordering::Release);
+                    if let Some(warmed) = self.warmed {
+                        warmed.finish();
                     }
                 }
-                let _warm_cancel_guard = WarmCancelGuard {
-                    cancelled: cancelled_ref,
-                    warmed,
-                };
+            }
+            let _warm_cancel_guard = WarmCancelGuard {
+                cancelled: cancelled_ref,
+                warmed,
+            };
 
-                // Warm the merkleizer's trie-node reads concurrently on the existing background
-                // I/O pool (no per-block OS thread spawn or `.join()` on the critical path).
-                #[cfg(feature = "rayon")]
-                if let Some((slots, accounts)) = trie_prefetch_input {
-                    dispatch_trie_warm_job(
-                        self.storage.clone(),
-                        slots,
-                        accounts,
-                        0,
-                        trie_warm_done.clone(),
-                    );
-                }
+            // Warm the merkleizer's trie-node reads concurrently on the existing background
+            // I/O pool (no per-block OS thread spawn or `.join()` on the critical path).
+            #[cfg(feature = "rayon")]
+            if let Some((slots, accounts)) = trie_prefetch_input {
+                dispatch_trie_warm_job(
+                    self.storage.clone(),
+                    slots,
+                    accounts,
+                    0,
+                    trie_warm_done.clone(),
+                );
+            }
 
-                let max_queue_length_ref = &mut max_queue_length;
-                // Channel is needed whenever the merkleizer takes the streaming
-                // branch OR LEVM falls into the sequential path:
-                // - sequential LEVM (`!bal_parallel_exec_enabled`) sends per-tx
-                //   updates via `send_state_transitions_tx`; errors if Sender is None.
-                // - streaming merkleizer (`!bal_parallel_trie_enabled` or no BAL)
-                //   reads updates from `rx`.
-                // Only the default `bal=Some && parallel_exec && parallel_trie` case
-                // can skip both: parallel LEVM doesn't stream when its Sender is None,
-                // and the merkleizer uses the synthesized optimistic map directly.
-                let (tx, rx_for_merkle) =
-                    if optimistic_updates.is_some() && bal_parallel_exec_enabled {
-                        // Paired with the merkleizer's `rx_for_merkle.expect()` below:
-                        // this is the only arm allowed to skip the channel. If a future
-                        // refactor lets another branch reach here with `rx == None`, the
-                        // merkleizer would panic instead of silently dropping updates.
-                        (None, None)
-                    } else {
-                        let (tx, rx) = channel();
-                        (Some(tx), Some(rx))
-                    };
+            let max_queue_length_ref = &mut max_queue_length;
+            // Channel is needed whenever the merkleizer takes the streaming
+            // branch OR LEVM falls into the sequential path:
+            // - sequential LEVM (`!bal_parallel_exec_enabled`) sends per-tx
+            //   updates via `send_state_transitions_tx`; errors if Sender is None.
+            // - streaming merkleizer (`!bal_parallel_trie_enabled` or no BAL)
+            //   reads updates from `rx`.
+            // Only the default `bal=Some && parallel_exec && parallel_trie` case
+            // can skip both: parallel LEVM doesn't stream when its Sender is None,
+            // and the merkleizer uses the synthesized optimistic map directly.
+            let (tx, rx_for_merkle) = if optimistic_updates.is_some() && bal_parallel_exec_enabled {
+                // Paired with the merkleizer's `rx_for_merkle.expect()` below:
+                // this is the only arm allowed to skip the channel. If a future
+                // refactor lets another branch reach here with `rx == None`, the
+                // merkleizer would panic instead of silently dropping updates.
+                (None, None)
+            } else {
+                let (tx, rx) = channel();
+                (Some(tx), Some(rx))
+            };
 
-                let parent_header_ref = &parent_header; // Avoid moving to thread
-                // Merkleizer returns (list, streaming witness or None on BAL path, merkle_start, merkle_end).
-                type MerkleResult = Result<
-                    (
-                        AccountUpdatesList,
-                        Option<Vec<AccountUpdate>>,
-                        Instant,
-                        Instant,
-                    ),
-                    StoreError,
-                >;
-                #[cfg(feature = "rayon")]
-                let merkle_trie_warm_done = Arc::clone(&trie_warm_done);
-                let merkleize_handle = std::thread::Builder::new()
+            let parent_header_ref = &parent_header; // Avoid moving to thread
+            // Merkleizer returns (list, streaming witness or None on BAL path, merkle_start, merkle_end).
+            type MerkleResult = Result<
+                (
+                    AccountUpdatesList,
+                    Option<Vec<AccountUpdate>>,
+                    Instant,
+                    Instant,
+                ),
+                StoreError,
+            >;
+            #[cfg(feature = "rayon")]
+            let merkle_trie_warm_done = Arc::clone(&trie_warm_done);
+            let merkleize_handle = std::thread::Builder::new()
                     .name("block_executor_merkleizer".to_string())
                     .spawn_scoped(s, move || -> MerkleResult {
+                        ethrex_common::utils::pin_current_thread_to_hybrid_workers();
                         #[cfg(feature = "rayon")]
                         let _merkle_trie_warm_guard = TrieWarmDoneGuard(merkle_trie_warm_done);
-                        let merkle_start_instant = Instant::now();
                         // Merkleizer behavior MUST match the channel-creation decision above:
                         // a channel is created (and execution streams per-tx updates into it via
                         // `send_state_transitions_tx`) in every case except `bal=Some &&
@@ -1697,37 +1727,39 @@ impl Blockchain {
                         // created we must consume it. Taking the optimistic path while a channel is
                         // live drops `rx` mid-execution and races execution's later sends (the
                         // post-requests send especially), surfacing as "sending on a closed channel".
-                        let (account_updates_list, streaming_witness) = match rx_for_merkle {
-                            None => {
-                                let prepared = optimistic_updates.expect(
-                                    "optimistic updates are present when the streaming channel is absent",
-                                );
-                                let list = self.handle_merkleization_bal_from_updates(
-                                    prepared,
-                                    parent_header_ref,
-                                )?;
-                                // The merkleizer builds the trie from the BAL-synthesized
-                                // updates and ignores the streaming channel. But sequential
-                                // execution (`!bal_parallel_exec_enabled`) still streams per-tx
-                                // updates over `rx_for_merkle`; if we drop the receiver before
-                                // the executor's last send, that send fails with "sending on a
-                                // closed channel", racing the real validation error. Drain the
-                                // channel (the updates are redundant here — the BAL path is
-                                // authoritative) so the executor always completes cleanly.
-                                if let Some(rx) = rx_for_merkle {
-                                    for _ in rx {}
+                        let (account_updates_list, streaming_witness, merkle_start_instant) =
+                            match rx_for_merkle {
+                                None => {
+                                    let merkle_start_instant = Instant::now();
+                                    let prepared = optimistic_updates.expect(
+                                        "optimistic updates are present when the streaming channel is absent",
+                                    );
+                                    let list = self.handle_merkleization_bal_from_updates(
+                                        prepared,
+                                        parent_header_ref,
+                                    )?;
+                                    // The merkleizer builds the trie from the BAL-synthesized
+                                    // updates and ignores the streaming channel. But sequential
+                                    // execution (`!bal_parallel_exec_enabled`) still streams per-tx
+                                    // updates over `rx_for_merkle`; if we drop the receiver before
+                                    // the executor's last send, that send fails with "sending on a
+                                    // closed channel", racing the real validation error. Drain the
+                                    // channel (the updates are redundant here — the BAL path is
+                                    // authoritative) so the executor always completes cleanly.
+                                    if let Some(rx) = rx_for_merkle {
+                                        for _ in rx {}
+                                    }
+                                    (list, None, merkle_start_instant)
                                 }
-                                (list, None)
-                            }
-                            Some(rx) => self.handle_merkleization(
-                                rx,
-                                parent_header_ref,
-                                queue_length_ref,
-                                max_queue_length_ref,
-                                collect_witness,
-                                warming_done_ref,
-                            )?,
-                        };
+                                Some(rx) => self.handle_merkleization(
+                                    rx,
+                                    parent_header_ref,
+                                    queue_length_ref,
+                                    max_queue_length_ref,
+                                    collect_witness,
+                                    warming_done_ref,
+                                )?,
+                            };
                         let merkle_end_instant = Instant::now();
                         Ok((
                             account_updates_list,
@@ -1740,152 +1772,156 @@ impl Blockchain {
                         ChainError::Custom(format!("Failed to spawn merkleizer thread: {e}"))
                     })?;
 
-                // Run canonical block execution directly inline on the `block_executor` thread
-                // instead of spawning a fresh OS thread and immediately blocking on `.join()`.
-                // Keeps L1/L2 CPU caches and jemalloc thread caches warm across blocks and
-                // eliminates one `clone(2)` + stack mmap + scheduler wakeup per block, while
-                // preserving the per-block panic boundary so a panic cannot kill the worker.
-                let execution_result: Result<_, ChainError> =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let _exec_cancel_guard = WarmCancelGuard {
-                            cancelled: cancelled_ref,
-                            warmed,
-                        };
-                        // Cheap Arc pointer bump: `execute_block_pipeline` takes
-                        // ownership, but the header-commitment check below still needs
-                        // the input BAL on the parallel path (produced_bal == None).
-                        let header_bal = bal.clone();
-                        // Pin sequential Core-0 block execution to allowed Intel hybrid P-cores
-                        // (after warmer & merkleizer threads are already spawned so they do not
-                        // inherit the narrower affinity mask). Reuse LEVM's exact executor-selection
-                        // predicate (`rayon` feature, BAL presence, Amsterdam fork, and config flag)
-                        // so pinning matches the path that actually runs. Restored on drop.
-                        let runs_sequential = ethrex_vm::backends::levm::will_run_sequential(
-                            bal.is_some(),
-                            chain_config.is_amsterdam_activated(block.header.timestamp),
-                            bal_parallel_exec_enabled,
+            // Run canonical block execution directly inline on the `block_executor` thread
+            // instead of spawning a fresh OS thread and immediately blocking on `.join()`.
+            // Keeps L1/L2 CPU caches and jemalloc thread caches warm across blocks and
+            // eliminates one `clone(2)` + stack mmap + scheduler wakeup per block, while
+            // preserving the per-block panic boundary so a panic cannot kill the worker.
+            let execution_result: Result<_, ChainError> =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _exec_cancel_guard = WarmCancelGuard {
+                        cancelled: cancelled_ref,
+                        warmed,
+                    };
+                    // Cheap Arc pointer bump: `execute_block_pipeline` takes
+                    // ownership, but the header-commitment check below still needs
+                    // the input BAL on the parallel path (produced_bal == None).
+                    let header_bal = bal.clone();
+                    // Pin sequential Core-0 block execution to allowed Intel hybrid P-cores
+                    // (after warmer & merkleizer threads are already spawned so they do not
+                    // inherit the narrower affinity mask). Reuse LEVM's exact executor-selection
+                    // predicate (`rayon` feature, BAL presence, Amsterdam fork, and config flag)
+                    // so pinning matches the path that actually runs. Restored on drop.
+                    let runs_sequential = ethrex_vm::backends::levm::will_run_sequential(
+                        bal.is_some(),
+                        chain_config.is_amsterdam_activated(block.header.timestamp),
+                        bal_parallel_exec_enabled,
+                    );
+                    // Ensure the process-wide `receipts-hasher` thread is initialized with
+                    // the default affinity mask before narrowing this thread to P-cores,
+                    // only when sequential execution will actually use it (>= 16 txs).
+                    #[cfg(feature = "rayon")]
+                    if runs_sequential && block.body.transactions.len() >= 16 {
+                        ethrex_vm::backends::levm::init_receipts_hasher();
+                    }
+                    let _pcore_pin =
+                        runs_sequential.then(ethrex_common::utils::HybridPCorePinGuard::enter);
+                    #[cfg(feature = "rayon")]
+                    let bal_exec_scope = bal_cold_sampler_ref
+                        .map(|_| ethrex_common::utils::backend_read_metrics::Scope::enter());
+                    let result = vm.execute_block_pipeline(
+                        block,
+                        tx,
+                        queue_length_ref,
+                        bal,
+                        bal_parallel_exec_enabled,
+                        warmed,
+                    );
+                    #[cfg(feature = "rayon")]
+                    if let (Some(sampler), Some(scope)) = (bal_cold_sampler_ref, bal_exec_scope) {
+                        let (disk, total) = scope.take();
+                        sampler.record_execution_reads(disk, total);
+                    }
+                    drop(_pcore_pin);
+                    drop(_exec_cancel_guard);
+                    let (execution_result, produced_bal) = result?;
+
+                    // Validate execution went alright
+                    if let Err(e) =
+                        validate_gas_used(execution_result.block_gas_used, &block.header)
+                    {
+                        ethrex_vm::log_gas_used_mismatch(
+                            &execution_result.tx_gas_breakdowns,
+                            block.header.number,
+                            execution_result.block_gas_used,
+                            block.header.gas_used,
                         );
-                        // Ensure the process-wide `receipts-hasher` thread is initialized with
-                        // the default affinity mask before narrowing this thread to P-cores,
-                        // only when sequential execution will actually use it (>= 16 txs).
-                        #[cfg(feature = "rayon")]
-                        if runs_sequential && block.body.transactions.len() >= 16 {
-                            ethrex_vm::backends::levm::init_receipts_hasher();
+                        return Err(e.into());
+                    }
+                    if let Some((receipts_root, logs_bloom)) =
+                        execution_result.precomputed_receipts_root_and_bloom
+                    {
+                        if receipts_root != block.header.receipts_root {
+                            return Err(InvalidBlockError::ReceiptsRootMismatch.into());
                         }
-                        let _pcore_pin =
-                            runs_sequential.then(ethrex_common::utils::HybridPCorePinGuard::enter);
-                        #[cfg(feature = "rayon")]
-                        let bal_exec_scope = bal_cold_sampler_ref
-                            .map(|_| ethrex_common::utils::backend_read_metrics::Scope::enter());
-                        let result = vm.execute_block_pipeline(
-                            block,
-                            tx,
-                            queue_length_ref,
+                        if logs_bloom != block.header.logs_bloom {
+                            return Err(InvalidBlockError::LogsBloomMismatch.into());
+                        }
+                    } else {
+                        validate_receipts_root_and_logs_bloom(
+                            &block.header,
+                            &execution_result.receipts,
+                            &NativeCrypto,
+                        )?;
+                    }
+                    validate_requests_hash(
+                        &block.header,
+                        &chain_config,
+                        &execution_result.requests,
+                    )?;
+                    validate_burned_fees(
+                        &block.header,
+                        &chain_config,
+                        execution_result.burned_fees,
+                    )?;
+                    // EIP-7928 block_access_list_hash commitment check (see comment in parallel path).
+                    if let Some(bal) = &produced_bal {
+                        validate_block_access_list_hash(
+                            &block.header,
+                            &chain_config,
                             bal,
-                            bal_parallel_exec_enabled,
-                            warmed,
-                        );
-                        #[cfg(feature = "rayon")]
-                        if let (Some(sampler), Some(scope)) = (bal_cold_sampler_ref, bal_exec_scope)
-                        {
-                            let (disk, total) = scope.take();
-                            sampler.record_execution_reads(disk, total);
-                        }
-                        drop(_pcore_pin);
-                        drop(_exec_cancel_guard);
-                        let (execution_result, produced_bal) = result?;
-
-                        // Validate execution went alright
-                        if let Err(e) =
-                            validate_gas_used(execution_result.block_gas_used, &block.header)
-                        {
-                            ethrex_vm::log_gas_used_mismatch(
-                                &execution_result.tx_gas_breakdowns,
-                                block.header.number,
-                                execution_result.block_gas_used,
-                                block.header.gas_used,
-                            );
-                            return Err(e.into());
-                        }
-                        if let Some((receipts_root, logs_bloom)) =
-                            execution_result.precomputed_receipts_root_and_bloom
-                        {
-                            if receipts_root != block.header.receipts_root {
-                                return Err(InvalidBlockError::ReceiptsRootMismatch.into());
-                            }
-                            if logs_bloom != block.header.logs_bloom {
-                                return Err(InvalidBlockError::LogsBloomMismatch.into());
-                            }
-                        } else {
-                            validate_receipts_root_and_logs_bloom(
-                                &block.header,
-                                &execution_result.receipts,
-                                &NativeCrypto,
-                            )?;
-                        }
-                        validate_requests_hash(
-                            &block.header,
-                            &chain_config,
-                            &execution_result.requests,
+                            block.body.transactions.len(),
+                            &NativeCrypto,
                         )?;
-                        validate_burned_fees(
-                            &block.header,
-                            &chain_config,
-                            execution_result.burned_fees,
-                        )?;
-                        // EIP-7928 block_access_list_hash commitment check (see comment in parallel path).
-                        if let Some(bal) = &produced_bal {
-                            validate_block_access_list_hash(
-                                &block.header,
-                                &chain_config,
-                                bal,
-                                block.body.transactions.len(),
-                                &NativeCrypto,
-                            )?;
-                        } else if let Some(header_bal) = header_bal.as_deref()
-                            && chain_config.is_amsterdam_activated(block.header.timestamp)
-                            && !header_bal.matches_commitment(
-                                block.header.block_access_list_hash,
-                                &NativeCrypto,
-                            )
-                        {
-                            return Err(InvalidBlockError::BlockAccessListHashMismatch.into());
-                        }
+                    } else if let Some(header_bal) = header_bal.as_deref()
+                        && chain_config.is_amsterdam_activated(block.header.timestamp)
+                        && !header_bal
+                            .matches_commitment(block.header.block_access_list_hash, &NativeCrypto)
+                    {
+                        return Err(InvalidBlockError::BlockAccessListHashMismatch.into());
+                    }
 
-                        let exec_end_instant = Instant::now();
-                        Ok((execution_result, produced_bal, exec_end_instant))
-                    }))
-                    .unwrap_or_else(|_| {
-                        Err(ChainError::Custom("execution thread panicked".to_string()))
-                    });
-                let merkleization_result = merkleize_handle.join().unwrap_or_else(|_| {
-                    Err(StoreError::Custom(
-                        "merkleization thread panicked".to_string(),
-                    ))
+                    let exec_end_instant = Instant::now();
+                    Ok((execution_result, produced_bal, exec_end_instant))
+                }))
+                .unwrap_or_else(|_| {
+                    Err(ChainError::Custom("execution thread panicked".to_string()))
                 });
-                #[cfg(feature = "rayon")]
-                trie_warm_done.store(true, Ordering::Release);
-                #[cfg(feature = "rayon")]
-                let warmer_duration = warm_handle
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .inspect_err(|e| warn!("Warming thread error: {e:?}"))
-                            .ok()
-                            .unwrap_or(Duration::ZERO)
-                    })
-                    .unwrap_or(Duration::ZERO);
-                #[cfg(feature = "rayon")]
-                if let Some(warmed) = warmed {
-                    warmed.finish_cold_classifier();
-                } else if let Some(sampler) = bal_cold_sampler_ref {
-                    sampler.finish();
-                }
-                #[cfg(not(feature = "rayon"))]
-                let warmer_duration = Duration::ZERO;
-                Ok((execution_result, merkleization_result, warmer_duration))
-            },
-        )?;
+            let merkleization_result = merkleize_handle.join().unwrap_or_else(|_| {
+                Err(StoreError::Custom(
+                    "merkleization thread panicked".to_string(),
+                ))
+            });
+            let merkle_joined_instant = Instant::now();
+            #[cfg(feature = "rayon")]
+            trie_warm_done.store(true, Ordering::Release);
+            #[cfg(feature = "rayon")]
+            let warmer_duration = warm_handle
+                .map(|handle| {
+                    handle
+                        .join()
+                        .inspect_err(|e| warn!("Warming thread error: {e:?}"))
+                        .ok()
+                        .unwrap_or(Duration::ZERO)
+                })
+                .unwrap_or(Duration::ZERO);
+            #[cfg(not(feature = "rayon"))]
+            let warmer_duration = Duration::ZERO;
+            let warmer_joined_instant = Instant::now();
+            #[cfg(feature = "rayon")]
+            if let Some(warmed) = warmed {
+                warmed.finish_cold_classifier();
+            } else if let Some(sampler) = bal_cold_sampler_ref {
+                sampler.finish();
+            }
+            Ok((
+                execution_result,
+                merkleization_result,
+                warmer_duration,
+                merkle_joined_instant,
+                warmer_joined_instant,
+            ))
+        })?;
         // Offload dropping `WarmedTxs` (hundreds of tx read/write sets + overlay maps) off the
         // `engine_newPayload` critical path.
         if let Some(warmed_owned) = warmed_owned {
@@ -1933,6 +1969,8 @@ impl Blockchain {
                 merkle_start_instant,
                 exec_end_instant,
                 merkle_end_instant,
+                merkle_joined_instant,
+                warmer_joined_instant,
                 exec_merkle_end_instant,
             ],
             warmer_duration,
@@ -1953,7 +1991,7 @@ impl Blockchain {
         max_queue_length: &mut usize,
         collect_witness: bool,
         warming_done: &AtomicBool,
-    ) -> Result<(AccountUpdatesList, Option<Vec<AccountUpdate>>), StoreError> {
+    ) -> Result<(AccountUpdatesList, Option<Vec<AccountUpdate>>, Instant), StoreError> {
         let parent_state_root = parent_header.state_root;
 
         // Create 16 worker channels (crossbeam for select! support)
@@ -1985,8 +2023,16 @@ impl Blockchain {
         // Workers and watcher are spawned as pool tasks; the coordination logic
         // (dispatching messages, collecting results) runs on the calling thread
         // via in_place_scope, so it executes concurrently with the pool tasks.
+        // Serialize concurrent streaming scopes on this Blockchain's 17-thread `merkle_pool`
+        // so two simultaneous callers (e.g. Engine API + full sync) can never deadlock by each
+        // occupying a subset of the 16 cross-communicating shard workers.
+        let _merkle_scope_guard = self
+            .merkle_scope_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let merkle_start_instant = Instant::now();
         let watcher_error: Arc<std::sync::Mutex<Option<StoreError>>> = Default::default();
-        let result = self.merkle_pool().in_place_scope(|s| {
+        let result: Result<_, StoreError> = self.merkle_pool().in_place_scope(|s| {
             // Spawn 16 unified workers (each gets clone of all 16 senders)
             for (i, rx) in workers_rx.into_iter().enumerate() {
                 let all_senders = workers_tx.clone();
@@ -2186,7 +2232,12 @@ impl Blockchain {
             return Err(err);
         }
 
-        result
+        let (account_updates_list, accumulated_updates) = result?;
+        Ok((
+            account_updates_list,
+            accumulated_updates,
+            merkle_start_instant,
+        ))
     }
 
     /// Validation path synthesizes `BalSynthesisItem`s from the input BAL pre-execution and
@@ -3647,9 +3698,11 @@ impl Blockchain {
             merkle_start_instant,
             exec_end_instant,
             merkle_end_instant,
+            merkle_joined_instant,
+            warmer_joined_instant,
             exec_merkle_end_instant,
             stored_instant,
-        ]: [Instant; 8],
+        ]: [Instant; 10],
     ) {
         let total_ms = stored_instant.duration_since(start_instant).as_secs_f64() * 1000.0;
         if total_ms == 0.0 {
@@ -3682,21 +3735,38 @@ impl Blockchain {
             .as_secs_f64()
             * 1000.0;
 
-        // Concurrent merkle time: the portion of merkle that ran while exec was running
-        let merkle_concurrent_ms = (merkle_end_instant
-            .duration_since(exec_merkle_start)
+        // Concurrent merkle time: the intersection of [merkle_start, merkle_end] with
+        // [exec_merkle_start, exec_end], excluding pre-start setup and post-merkle waits.
+        let merkle_concurrent_ms = exec_end_instant
+            .min(merkle_end_instant)
+            .saturating_duration_since(merkle_start_instant)
             .as_secs_f64()
-            * 1000.0)
-            .min(exec_ms);
+            * 1000.0;
 
-        // Drain time: time spent finishing merkle after exec completed
+        // Drain time: total post-exec wait until merkle, warmer, and cache handoff finish.
         let merkle_drain_ms = exec_merkle_end_instant
             .saturating_duration_since(exec_end_instant)
             .as_secs_f64()
             * 1000.0;
+        let merkle_join_ms = merkle_joined_instant
+            .saturating_duration_since(exec_end_instant)
+            .as_secs_f64()
+            * 1000.0;
+        let warmer_join_ms = warmer_joined_instant
+            .saturating_duration_since(merkle_joined_instant)
+            .as_secs_f64()
+            * 1000.0;
+        let handoff_ms = exec_merkle_end_instant
+            .saturating_duration_since(warmer_joined_instant)
+            .as_secs_f64()
+            * 1000.0;
 
-        // Overlap percentage: how much of merkle work was done concurrently
-        let actual_merkle_ms = merkle_concurrent_ms + merkle_drain_ms;
+        // Overlap percentage: fraction of the merkleizer's own [merkle_start, merkle_end]
+        // interval that overlapped with execution (excluding setup, warmer join, and handoff).
+        let actual_merkle_ms = merkle_end_instant
+            .saturating_duration_since(merkle_start_instant)
+            .as_secs_f64()
+            * 1000.0;
         let overlap_pct = if actual_merkle_ms > 0.0 {
             (merkle_concurrent_ms / actual_merkle_ms) * 100.0
         } else {
@@ -3768,7 +3838,7 @@ impl Blockchain {
             bottleneck_marker("exec")
         );
         info!(
-            "  |- merkle:   {:>7.2} ms  ({:>2}%){}  [concurrent: {:.2} ms, drain: {:.2} ms, overlap: {:.0}%, queue: {}, start_delay: {:.2} ms]",
+            "  |- merkle:   {:>7.2} ms  ({:>2}%){}  [concurrent: {:.2} ms, drain: {:.2} ms, overlap: {:.0}%, queue: {}, start_delay: {:.2} ms, merkle_join: {:.2} ms, warmer_join: {:.2} ms, handoff: {:.2} ms]",
             merkle_drain_ms,
             pct(merkle_drain_ms),
             bottleneck_marker("merkle"),
@@ -3777,6 +3847,9 @@ impl Blockchain {
             overlap_pct,
             merkle_queue_length,
             merkle_start_delay_ms,
+            merkle_join_ms,
+            warmer_join_ms,
+            handoff_ms,
         );
         info!(
             "  |- store:    {:>7.2} ms  ({:>2}%){}",
@@ -5355,14 +5428,44 @@ fn collapse_root_node(
     }))
 }
 
+/// Flush coalesced dirty account states into the state trie.
+///
+/// Each modified account is RLP-encoded and inserted/removed once per flush rather than on every
+/// intermediate transaction batch (e.g. the fee recipient or busy contracts touched dozens of
+/// times in a block), while preserving final deletion and storage-reset state.
+fn flush_dirty_accounts(
+    state_trie: &mut Trie,
+    accounts: &FxHashMap<H256, AccountState>,
+    dirty_accounts: &mut FxHashSet<H256>,
+    state_dirty: &mut bool,
+) -> Result<(), StoreError> {
+    for prefix in dirty_accounts.drain() {
+        let acct = accounts
+            .get(&prefix)
+            .expect("dirty account must be present in accounts map");
+        let path = prefix.as_bytes();
+        if *acct != AccountState::default() {
+            state_trie.insert(path.to_vec(), acct.encode_to_vec())?;
+        } else {
+            state_trie.remove(path)?;
+        }
+        *state_dirty = true;
+    }
+    Ok(())
+}
+
 /// Collect the state trie shard, merge pre-collected nodes, and send results.
 fn collect_and_send(
     index: u8,
     state_trie: &mut Trie,
+    accounts: &FxHashMap<H256, AccountState>,
+    dirty_accounts: &mut FxHashSet<H256>,
     pre_collected_state: &mut Vec<TrieNode>,
     storage_nodes: &mut Vec<(H256, Vec<TrieNode>)>,
     tx: Sender<CollectedStateMsg>,
 ) -> Result<(), StoreError> {
+    let mut state_dirty = false;
+    flush_dirty_accounts(state_trie, accounts, dirty_accounts, &mut state_dirty)?;
     let (subroot, mut state_nodes) = collect_trie(index, std::mem::take(state_trie))?;
     if !pre_collected_state.is_empty() {
         let mut pre = std::mem::take(pre_collected_state);
@@ -5393,6 +5496,63 @@ fn get_or_open_storage_trie<'a>(
             Ok(e.insert(storage.open_storage_trie(prefix, parent_state_root, storage_root)?))
         }
     }
+}
+
+/// Per-account buffered storage writes awaiting prefetched trie flush:
+/// `(storage_root, pending slots, first buffered instant)`.
+type StorageBuffer = FxHashMap<H256, (H256, Vec<(H256, U256)>, Instant)>;
+
+/// Drains ready per-account storage buffers into their tries while execution still runs.
+///
+/// Once `warming_done` is true (immediately on warm blocks, or after cold Wave-1 completes),
+/// all buffered tries flush immediately with zero timer overhead. While cold Wave-1 warming is
+/// still running, tries reaching `STREAM_STORAGE_PREFETCH_THRESHOLD` flush immediately and
+/// undersized (1-3 slot) buffers flush once their own age reaches `STREAM_STORAGE_SMALL_FLUSH_AGE`.
+fn flush_ready_storage_buffers(
+    storage_buffer: &mut StorageBuffer,
+    storage_tries: &mut FxHashMap<H256, Trie>,
+    dirty_storage_tries: &mut FxHashSet<H256>,
+    storage: &Store,
+    parent_state_root: H256,
+    warming_done: bool,
+) -> Result<(), StoreError> {
+    if warming_done {
+        for (prefix, (root, slots, _)) in storage_buffer.drain() {
+            flush_storage_buffer(
+                storage_tries,
+                storage,
+                parent_state_root,
+                prefix,
+                root,
+                slots,
+            )?;
+            dirty_storage_tries.insert(prefix);
+        }
+    } else {
+        let now = Instant::now();
+        let ready_prefixes: Vec<H256> = storage_buffer
+            .iter()
+            .filter(|(_, (_, slots, first_at))| {
+                slots.len() >= STREAM_STORAGE_PREFETCH_THRESHOLD
+                    || now.saturating_duration_since(*first_at) >= STREAM_STORAGE_SMALL_FLUSH_AGE
+            })
+            .map(|(&prefix, _)| prefix)
+            .collect();
+        for prefix in ready_prefixes {
+            if let Some((root, slots, _)) = storage_buffer.remove(&prefix) {
+                flush_storage_buffer(
+                    storage_tries,
+                    storage,
+                    parent_state_root,
+                    prefix,
+                    root,
+                    slots,
+                )?;
+                dirty_storage_tries.insert(prefix);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Flush one storage trie's buffered slots (streaming merkleizer path). Opens the
@@ -5540,16 +5700,22 @@ fn handle_subtrie(
     let mut pre_collected_state: Vec<TrieNode> = vec![];
     let mut storage_tries: FxHashMap<H256, Trie> = Default::default();
     let mut pre_collected_storage: FxHashMap<H256, Vec<TrieNode>> = Default::default();
+    let mut dirty_accounts: FxHashSet<H256> = Default::default();
     let mut dirty_storage_tries: FxHashSet<H256> = Default::default();
     let mut state_dirty = false;
     // Per storage trie, slots buffered until they can be flushed as a prefetched
-    // batch (see `flush_storage_buffer`). Value is (storage_root, pending slots).
+    // batch (see `flush_storage_buffer`). Value is (storage_root, pending slots, first buffered at).
     // Cleared on delete; fully drained before storage collection begins.
-    let mut storage_buffer: FxHashMap<H256, (H256, Vec<(H256, U256)>)> = Default::default();
+    let mut storage_buffer: StorageBuffer = Default::default();
 
     // Held until collection finishes to keep cross-worker channels open.
     let mut worker_senders: Option<Vec<cb::Sender<WorkerRequest>>> = Some(worker_senders);
     let mut dirty = false;
+    // Bound how many inbound messages a busy shard processes before checking aged/ready
+    // storage buffers so a continuously fed shard never misses `STREAM_STORAGE_SMALL_FLUSH_AGE`
+    // or a `warming_done` transition until `RoutingDone`.
+    const BUSY_STORAGE_FLUSH_INTERVAL: usize = 16;
+    let mut busy_storage_msgs: usize = 0;
     // When active, we finalize one storage trie per loop iteration,
     // interleaving with incoming StorageShard messages.
     let mut collecting_storages = false;
@@ -5558,6 +5724,25 @@ fn handle_subtrie(
     let mut storage_to_collect: Vec<(H256, Trie)> = vec![];
 
     loop {
+        // Bound how many inbound messages a busy shard processes before checking aged/ready
+        // storage buffers so no sequence of messages (including early `continue`s, deletes, or
+        // batch-capped writes) can starve other accounts' buffers until `RoutingDone`.
+        if !collecting_storages
+            && !storage_buffer.is_empty()
+            && busy_storage_msgs >= BUSY_STORAGE_FLUSH_INTERVAL
+        {
+            let _permit = exec_gate.and_then(|g| g.acquire());
+            flush_ready_storage_buffers(
+                &mut storage_buffer,
+                &mut storage_tries,
+                &mut dirty_storage_tries,
+                &storage,
+                parent_state_root,
+                warming_done.load(Ordering::Relaxed),
+            )?;
+            busy_storage_msgs = 0;
+        }
+
         // When collecting storages, finalize one trie per iteration so that
         // incoming StorageShard messages can be processed in between.
         if collecting_storages {
@@ -5590,6 +5775,8 @@ fn handle_subtrie(
                     collect_and_send(
                         index,
                         &mut state_trie,
+                        &accounts,
+                        &mut dirty_accounts,
                         &mut pre_collected_state,
                         &mut storage_nodes,
                         tx,
@@ -5612,22 +5799,16 @@ fn handle_subtrie(
                     }
                     if dirty {
                         let _permit = exec_gate.and_then(|g| g.acquire());
-                        // Once warming is done, apply the buffered slots while execution
-                        // still runs, so the drain after its last update only has what
-                        // arrived since. Batches of one trie apply in arrival order, so the
-                        // last write still wins.
-                        if !collecting_storages && warming_done.load(Ordering::Relaxed) {
-                            for (prefix, (root, slots)) in storage_buffer.drain() {
-                                flush_storage_buffer(
-                                    &mut storage_tries,
-                                    &storage,
-                                    parent_state_root,
-                                    prefix,
-                                    root,
-                                    slots,
-                                )?;
-                                dirty_storage_tries.insert(prefix);
-                            }
+                        if !collecting_storages && !storage_buffer.is_empty() {
+                            flush_ready_storage_buffers(
+                                &mut storage_buffer,
+                                &mut storage_tries,
+                                &mut dirty_storage_tries,
+                                &storage,
+                                parent_state_root,
+                                warming_done.load(Ordering::Relaxed),
+                            )?;
+                            busy_storage_msgs = 0;
                         }
                         // Pre-collect state & storage tries ONLY on high-core hosts where spare
                         // cores are idle during execution (`exec_gate.is_none()`). On low-core /
@@ -5667,6 +5848,26 @@ fn handle_subtrie(
                     continue;
                 }
             }
+        } else if !collecting_storages && !storage_buffer.is_empty() {
+            let earliest = storage_buffer
+                .values()
+                .map(|(_, _, first_at)| *first_at)
+                .min()
+                .expect("non-empty storage_buffer");
+            let remaining = STREAM_STORAGE_SMALL_FLUSH_AGE.saturating_sub(earliest.elapsed());
+            select! {
+                recv(rx) -> msg => match msg {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                },
+                recv(shutdown_rx) -> _ => {
+                    return Err(StoreError::Custom("shard worker shutdown".into()));
+                },
+                recv(cb::after(remaining)) -> _ => {
+                    dirty = true;
+                    continue;
+                }
+            }
         } else {
             select! {
                 recv(rx) -> msg => match msg {
@@ -5679,6 +5880,9 @@ fn handle_subtrie(
             }
         };
 
+        if !collecting_storages && !storage_buffer.is_empty() {
+            busy_storage_msgs += 1;
+        }
         match msg {
             WorkerRequest::ProcessAccount {
                 prefix,
@@ -5692,12 +5896,12 @@ fn handle_subtrie(
                     .as_ref()
                     .expect("ProcessAccount after collection started");
 
-                // Always load account to warm state trie during execution overlap.
-                // `state_trie.get()` does not populate resolved trie nodes (and FlatKeyValue
-                // bypasses trie nodes altogether), so for storage-only account updates prefetch
-                // the state-trie path now without marking the trie dirty.
-                match accounts.entry(prefix) {
-                    Entry::Occupied(_) => {}
+                // Always load account on first sight to warm the state trie during execution
+                // overlap. `state_trie.get()` does not populate resolved trie nodes (and
+                // FlatKeyValue bypasses trie nodes altogether), so for storage-only first sights
+                // prefetch the state-trie path now without marking the trie dirty.
+                let first_sight = match accounts.entry(prefix) {
+                    Entry::Occupied(_) => false,
                     Entry::Vacant(vacant_entry) => {
                         if info.is_none() && !account_storage.is_empty() {
                             let _ = state_trie
@@ -5708,22 +5912,30 @@ fn handle_subtrie(
                             None => AccountState::default(),
                         };
                         vacant_entry.insert(account_state);
+                        true
                     }
-                }
+                };
 
-                // Apply info immediately and insert into trie
+                // Apply first-sight info updates immediately so the trie path is resolved and
+                // available for concurrent pre-collection during execution overlap, while
+                // coalescing repeat updates to hot accounts (e.g. fee recipient or busy
+                // contracts updated on every batch) in `dirty_accounts` until final collection.
                 if let Some(info) = info {
                     let acct = accounts.get_mut(&prefix).expect("just loaded");
                     acct.nonce = info.nonce;
                     acct.balance = info.balance;
                     acct.code_hash = info.code_hash;
-                    let path = prefix.as_bytes();
-                    if *acct != AccountState::default() {
-                        state_trie.insert(path.to_vec(), acct.encode_to_vec())?;
+                    if first_sight && !removed {
+                        let path = prefix.as_bytes();
+                        if *acct != AccountState::default() {
+                            state_trie.insert(path.to_vec(), acct.encode_to_vec())?;
+                        } else {
+                            state_trie.remove(path)?;
+                        }
+                        state_dirty = true;
                     } else {
-                        state_trie.remove(path)?;
+                        dirty_accounts.insert(prefix);
                     }
-                    state_dirty = true;
                 }
 
                 if removed || removed_storage {
@@ -5765,10 +5977,10 @@ fn handle_subtrie(
                                 // Local storage: buffer for a prefetched batch flush.
                                 let buf = storage_buffer
                                     .entry(prefix)
-                                    .or_insert_with(|| (storage_root, Vec::new()));
+                                    .or_insert_with(|| (storage_root, Vec::new(), Instant::now()));
                                 buf.1.push((hashed_key, value));
                                 if buf.1.len() >= STREAM_STORAGE_FLUSH_BATCH {
-                                    let (root, slots) = storage_buffer
+                                    let (root, slots, _) = storage_buffer
                                         .remove(&prefix)
                                         .expect("buffer just inserted");
                                     flush_storage_buffer(
@@ -5829,11 +6041,11 @@ fn handle_subtrie(
                 // Buffer for a prefetched batch flush (see local-storage path).
                 let buf = storage_buffer
                     .entry(prefix)
-                    .or_insert_with(|| (storage_root, Vec::new()));
+                    .or_insert_with(|| (storage_root, Vec::new(), Instant::now()));
                 buf.1.push((key, value));
                 if buf.1.len() >= STREAM_STORAGE_FLUSH_BATCH {
                     let _permit = exec_gate.and_then(|g| g.acquire());
-                    let (root, slots) = storage_buffer
+                    let (root, slots, _) = storage_buffer
                         .remove(&prefix)
                         .expect("buffer just inserted");
                     flush_storage_buffer(
@@ -5873,7 +6085,7 @@ fn handle_subtrie(
                     // Routing is done: no more slots will arrive, so flush every
                     // remaining buffer into its storage trie before draining for
                     // collection. Missing this would silently drop buffered slots.
-                    for (prefix, (root, slots)) in storage_buffer.drain() {
+                    for (prefix, (root, slots, _)) in storage_buffer.drain() {
                         flush_storage_buffer(
                             &mut storage_tries,
                             &storage,
@@ -5947,17 +6159,11 @@ fn handle_subtrie(
                     };
                     storage_nodes.push((prefix, state.nodes));
 
-                    // Update account's storage root and re-insert into state trie
+                    // Update account's storage root and mark dirty for coalesced state-trie flush
                     let old_state = accounts.get_mut(&prefix).expect("loaded in ProcessAccount");
                     old_state.storage_root = new_storage_root;
-                    let path = prefix.as_bytes();
-                    if *old_state != AccountState::default() {
-                        state_trie.insert(path.to_vec(), old_state.encode_to_vec())?;
-                    } else {
-                        state_trie.remove(path)?;
-                    }
+                    dirty_accounts.insert(prefix);
 
-                    state_dirty = true;
                     dirty = true;
                     pending_storage_accounts -= 1;
                     if pending_storage_accounts == 0
@@ -5968,6 +6174,8 @@ fn handle_subtrie(
                         collect_and_send(
                             index,
                             &mut state_trie,
+                            &accounts,
+                            &mut dirty_accounts,
                             &mut pre_collected_state,
                             &mut storage_nodes,
                             tx,
@@ -5981,6 +6189,8 @@ fn handle_subtrie(
                     collect_and_send(
                         index,
                         &mut state_trie,
+                        &accounts,
+                        &mut dirty_accounts,
                         &mut pre_collected_state,
                         &mut storage_nodes,
                         tx,

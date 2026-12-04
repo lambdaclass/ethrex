@@ -389,6 +389,7 @@ impl MempoolPrewarmer {
             std::thread::Builder::new()
                 .name("mempool_prewarmer".to_string())
                 .spawn(move || {
+                    ethrex_common::utils::pin_current_thread_to_hybrid_e_cores();
                     while let Ok(mut req) = receiver.recv() {
                         // Drain to the newest request; stale ones are already cancelled.
                         while let Ok(next) = receiver.try_recv() {
