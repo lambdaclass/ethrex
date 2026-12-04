@@ -105,6 +105,10 @@ enum Branch {
     C,
     /// A fork of `B`, above `B`'s pivot, at [`B2_PIVOT`].
     B2,
+    /// A fork of `A` whose first block, at [`PIVOT`], is `A`'s with another `extraData`:
+    /// same transactions, so the same state root, but another hash. Its later blocks
+    /// are its own.
+    S,
 }
 
 /// The block `C` forks from: below [`PIVOT`], so a deep reorg onto `C` after one onto `B`
@@ -117,6 +121,17 @@ const C_LEN: BlockNumber = 25;
 const B2_PIVOT: BlockNumber = 10;
 /// Blocks on `B2`, above its pivot.
 const B2_LEN: BlockNumber = 20;
+/// Blocks on `S` from [`PIVOT`] up, its first block included.
+const S_LEN: BlockNumber = 12;
+
+/// `block` with another `extraData`: a different block that executes to the same state
+/// root, since nothing in the state depends on its own hash.
+fn same_root_sibling(block: &Block) -> Block {
+    let mut header = block.header.clone();
+    header.extra_data = Bytes::from_static(b"same-root sibling");
+    header.hash = Default::default();
+    Block::new(header, block.body.clone())
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -141,6 +156,10 @@ enum Step {
     DeepReorg { branch: Branch, to: BlockNumber },
     /// `forkchoiceUpdated` to `branch`'s block `to`, already known, without a payload.
     Forkchoice { branch: Branch, to: BlockNumber },
+    /// `newPayload` with a same-root sibling of `A`'s block `number`, which stays on a
+    /// side chain: its layer is the one `A`'s block of that height finds when it executes
+    /// to the same root.
+    SameRootSibling { number: BlockNumber },
 }
 
 const fn live(branch: Branch, from: BlockNumber, to: BlockNumber, finalize: bool) -> Step {
@@ -282,6 +301,50 @@ const REORG_RETURN_LONG: Shape = Shape {
     finalize_after: false,
 };
 
+/// A forkchoice update back to `A`'s block 5, the pivot: a deep rewind, which replays
+/// nothing. Then one to `S`'s block 5, the pivot's same-root sibling, which the rebuilt
+/// state serves; `S` goes on from there. `S` 5 was executed (its payload sent) when `A`
+/// was at 4.
+const REWIND_TO_SIBLING: Shape = Shape {
+    setup: &[
+        live(A, 1, 4, false),
+        Step::SameRootSibling { number: PIVOT },
+        live(A, 5, 140, false),
+        Step::StoreSideChain,
+    ],
+    workload: &[
+        Step::Forkchoice {
+            branch: A,
+            to: PIVOT,
+        },
+        Step::Forkchoice {
+            branch: S,
+            to: PIVOT,
+        },
+        live(S, 6, 12, false),
+    ],
+    finalizes: false,
+    finalize_after: false,
+};
+
+/// `A` with a same-root sibling of its block 8 executed first, so the layer that block 8
+/// finds when it executes is the sibling's. A deep reorg onto `B` then unwinds the
+/// journal through block 8, which must name `A`'s block.
+const REORG_OVER_SIBLING: Shape = Shape {
+    setup: &[
+        live(A, 1, 7, false),
+        Step::SameRootSibling { number: 8 },
+        live(A, 8, 140, false),
+        Step::StoreSideChain,
+    ],
+    workload: &[
+        Step::DeepReorg { branch: B, to: 15 },
+        live(B, 16, 20, false),
+    ],
+    finalizes: false,
+    finalize_after: false,
+};
+
 /// A full-sync batch of 300 blocks: layers commit by depth while the canonical head
 /// stays at genesis until the batch ends.
 const FULL_SYNC: Shape = Shape {
@@ -360,7 +423,7 @@ const fn case(
     }
 }
 
-use Branch::{A, B, B2, C};
+use Branch::{A, B, B2, C, S};
 use CrashPoint::*;
 use Trigger::{AtBlock, Nth};
 
@@ -466,6 +529,11 @@ const CASES: &[Case] = &[
     case("after-reorg/return/forkchoice-after-write", &REORG_RETURN, ForkchoiceAfterWrite, Nth(2), Head::At(A, 6)),
     case("after-reorg/return/forkchoice-after-write-20", &REORG_RETURN, ForkchoiceAfterWrite, AtBlock(20), Head::At(A, 20)),
     case("after-reorg/return/trie-after-write", &REORG_RETURN_LONG, TrieAfterWrite, AtBlock(7), Head::At(A, 135)),
+    // Blocks that share a state root with another block of the same height.
+    case("after-reorg/rewind-to-sibling/forkchoice-after-write", &REWIND_TO_SIBLING, ForkchoiceAfterWrite, Nth(2), Head::At(S, 5)),
+    case("after-reorg/rewind-to-sibling/forkchoice-after-write-10", &REWIND_TO_SIBLING, ForkchoiceAfterWrite, AtBlock(10), Head::At(S, 10)),
+    case("after-reorg/over-sibling/forkchoice-after-write", &REORG_OVER_SIBLING, ForkchoiceAfterWrite, Nth(1), Head::At(B, 15)),
+    case("after-reorg/over-sibling/forkchoice-after-write-18", &REORG_OVER_SIBLING, ForkchoiceAfterWrite, AtBlock(18), Head::At(B, 18)),
     case("reorg-long/trie-after-write", &REORG_LONG, TrieAfterWrite, Nth(1), Head::At(B, 140)),
     // Full-sync batch: the canonical head stays at genesis while layers commit by depth,
     // so startup adopts the journaled block whose state is on disk.
@@ -505,6 +573,7 @@ fn sender_key(branch: Branch) -> SecretKey {
         B => 8,
         C => 9,
         B2 => 10,
+        S => 11,
     };
     SecretKey::from_slice(&[byte; 32]).unwrap()
 }
@@ -529,7 +598,7 @@ fn genesis() -> Genesis {
                 balance,
                 nonce: 0,
             };
-            for branch in [A, B, C, B2] {
+            for branch in [A, B, C, B2, S] {
                 genesis
                     .alloc
                     .insert(sender(branch), account(U256::from(10u64).pow(24.into())));
@@ -559,6 +628,8 @@ struct Chains {
     c: Vec<Block>,
     /// `b2[i]` is block `B2_PIVOT + 1 + i`.
     b2: Vec<Block>,
+    /// `s[i]` is block `PIVOT + i`.
+    s: Vec<Block>,
 }
 
 impl Chains {
@@ -568,6 +639,7 @@ impl Chains {
             C if number > C_PIVOT => &self.c[(number - C_PIVOT - 1) as usize],
             B2 if number > B2_PIVOT => &self.b2[(number - B2_PIVOT - 1) as usize],
             B2 => self.block(B, number),
+            S if number >= PIVOT => &self.s[(number - PIVOT) as usize],
             _ => &self.a[number as usize],
         }
     }
@@ -578,6 +650,7 @@ impl Chains {
             .chain(&self.b)
             .chain(&self.c)
             .chain(&self.b2)
+            .chain(&self.s)
             .find(|block| block.hash() == hash)
             .expect("a fixture block")
     }
@@ -591,6 +664,7 @@ impl Chains {
             b: side("b.rlp"),
             c: side("c.rlp"),
             b2: side("b2.rlp"),
+            s: side("s.rlp"),
         }
     }
 }
@@ -747,6 +821,22 @@ fn fixture_dir() -> &'static Path {
                     0x4000,
                 )
                 .await;
+                let blockchain = Blockchain::default_with_store(store.clone());
+                let s_first = same_root_sibling(&a[(PIVOT - 1) as usize]);
+                blockchain.add_block(s_first.clone()).unwrap();
+                let mut s = vec![s_first.clone()];
+                s.extend(
+                    build_on(
+                        &store,
+                        &blockchain,
+                        S,
+                        &s_first.header,
+                        S_LEN - 1,
+                        16,
+                        0x5000,
+                    )
+                    .await,
+                );
                 let dir = tempfile::Builder::new()
                     .prefix("ethrex-crash-matrix-chains")
                     .tempdir()
@@ -756,6 +846,7 @@ fn fixture_dir() -> &'static Path {
                 write_chain(&dir.join("b.rlp"), &b);
                 write_chain(&dir.join("c.rlp"), &c);
                 write_chain(&dir.join("b2.rlp"), &b2);
+                write_chain(&dir.join("s.rlp"), &s);
                 dir
             })
         })
@@ -858,9 +949,14 @@ async fn run_step(store: &Store, blockchain: &Arc<Blockchain>, chains: &Chains, 
                 .unwrap();
         }
         Step::StoreSideChain => {
-            for side in [&chains.b, &chains.c, &chains.b2] {
+            for side in [&chains.b, &chains.c, &chains.b2, &chains.s] {
                 store.add_blocks(side.clone()).await.unwrap();
             }
+        }
+        Step::SameRootSibling { number } => {
+            let sibling = same_root_sibling(chains.block(A, number));
+            blockchain.add_block_pipeline(sibling, None).unwrap();
+            store.wait_for_persistence_idle().await.unwrap();
         }
         Step::DeepReorg { branch, to } | Step::Forkchoice { branch, to } => {
             let hash = chains.block(branch, to).hash();

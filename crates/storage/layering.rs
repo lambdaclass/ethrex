@@ -97,7 +97,7 @@ use ethrex_rlp::decode::RLPDecode;
 use ethrex_trie::{Nibbles, Node, TrieDB, TrieError};
 
 use crate::{
-    api::{StorageBackend, tables::STATE_HISTORY},
+    api::{StorageBackend, StorageReadView, tables::STATE_HISTORY},
     error::StoreError,
     journal::{JournalDecodeError, JournalEntry},
     trie::classify_trie_key,
@@ -1044,12 +1044,13 @@ impl TrieLayerCache {
         let mut current_state_root = state_root;
         while let Some(entry) = self.layers.remove(&current_state_root) {
             let layer = Arc::unwrap_or_clone(entry.layer);
+            let root = current_state_root;
             current_state_root = layer.parent;
-            layers_to_commit.push(layer);
+            layers_to_commit.push((root, layer));
         }
         // `layers_to_commit` is built by walking parent links from `state_root`,
         // so `.first()` is the newest layer (the one at `state_root` itself).
-        let top_layer_id = layers_to_commit.first()?.id;
+        let top_layer_id = layers_to_commit.first()?.1.id;
         // older layers are useless
         let mut orphans = Vec::new();
         self.layers.retain(|_, entry| {
@@ -1065,6 +1066,7 @@ impl TrieLayerCache {
         self.index.retire(
             layers_to_commit
                 .iter()
+                .map(|(_, layer)| layer)
                 .chain(orphans.iter().map(Arc::as_ref)),
         );
         drop(orphans);
@@ -1073,9 +1075,10 @@ impl TrieLayerCache {
         let committed = layers_to_commit
             .into_iter()
             .rev()
-            .map(|layer| CommittedLayer {
+            .map(|(state_root, layer)| CommittedLayer {
                 block_number: layer.block_number,
                 block_hash: layer.block_hash,
+                state_root,
                 parent_state_root: layer.parent,
                 nodes: layer.nodes.into_iter().collect(),
             })
@@ -1093,8 +1096,12 @@ impl TrieLayerCache {
 pub struct CommittedLayer {
     /// Block number of the committed block.
     pub block_number: BlockNumber,
-    /// Block hash of the committed block.
+    /// Block hash of the block whose execution built the layer. Layers are keyed by state
+    /// root, so when two blocks left the same root (siblings with identical transactions)
+    /// this is whichever was added first, not necessarily the canonical one.
     pub block_hash: H256,
+    /// State root the layer leads to.
+    pub state_root: H256,
     /// Pre-state root of the committed block (the state to return to on rollback).
     pub parent_state_root: H256,
     /// Merged trie node updates in oldest-first order, ready for a sequential disk write.
@@ -1568,6 +1575,25 @@ impl Overlay {
         to_block: BlockNumber,
         expected_hash: impl Fn(BlockNumber) -> Option<H256>,
     ) -> Result<Self, OverlayError> {
+        // SAFETY: `StorageReadView` does not guarantee snapshot isolation on RocksDB.
+        // The only writer to STATE_HISTORY is `forkchoice_update_inner` (finality
+        // pruning); a concurrent FCU `delete_range` between two `.get()` calls below
+        // could cause a spurious `MissingEntry`. This is prevented by the
+        // reorg-in-progress guard: `Blockchain::enter_reorg` holds
+        // `Store::set_journal_pruning_paused(true)` for the whole apply pass, so
+        // pruning is deferred while the overlay is constructed (it catches up on
+        // the next finality advance after the pass).
+        let read = backend.begin_read()?;
+        Self::from_journal_view(read.as_ref(), from_block, to_block, expected_hash)
+    }
+
+    /// [`Self::from_journal`] over a read view that is already open.
+    pub fn from_journal_view(
+        read: &dyn StorageReadView,
+        from_block: BlockNumber,
+        to_block: BlockNumber,
+        expected_hash: impl Fn(BlockNumber) -> Option<H256>,
+    ) -> Result<Self, OverlayError> {
         // Hard guard (not debug-only): swapped arguments would underflow `n -= 1`
         // below in release builds and loop indefinitely.
         if from_block < to_block {
@@ -1581,16 +1607,6 @@ impl Overlay {
             to_block,
             ..Default::default()
         };
-
-        // SAFETY: `StorageReadView` does not guarantee snapshot isolation on RocksDB.
-        // The only writer to STATE_HISTORY is `forkchoice_update_inner` (finality
-        // pruning); a concurrent FCU `delete_range` between two `.get()` calls below
-        // could cause a spurious `MissingEntry`. This is prevented by the
-        // reorg-in-progress guard: `Blockchain::enter_reorg` holds
-        // `Store::set_journal_pruning_paused(true)` for the whole apply pass, so
-        // pruning is deferred while the overlay is constructed (it catches up on
-        // the next finality advance after the pass).
-        let read = backend.begin_read()?;
         let mut n = from_block;
         loop {
             let bytes = read

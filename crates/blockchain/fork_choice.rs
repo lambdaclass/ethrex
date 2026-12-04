@@ -289,6 +289,12 @@ async fn apply_fork_choice_with_hook(
         {
             blockchain.restore_fcu_pool_maintenance_if_unchanged(generation, prev_block);
         }
+        // Not an invalid forkchoice: the head's state is only unreachable from what the
+        // unreconciled deep reorg left, so sync toward it like any unreachable state.
+        if let StoreError::UnreconciledDeepReorg(why) = &err {
+            warn!(%why, "FCU head state not reachable during an unreconciled deep reorg");
+            return Err(InvalidForkChoice::StateNotReachable);
+        }
         return Err(err.into());
     }
 
