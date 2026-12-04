@@ -360,10 +360,10 @@ async fn tx_broadcast_during_churn(seed: u64) {
 /// Fails on some seeds: the connection actor calls `add_txs` before the pool
 /// insert, but a `BroadcastTxs` tick already queued in the broadcaster's
 /// mailbox ahead of that `AddTxs` runs first, reads the new transaction from
-/// the pool and sends it to every peer, its sender included. See the PR that
-/// added this test for seeds and replay commands.
+/// the pool and sends it to every peer, its sender included. Seeds and replay
+/// commands: https://github.com/lambdaclass/ethrex/pull/7734
 #[spawned_concurrency::sim_test]
-#[ignore = "known race: a queued BroadcastTxs echoes a transaction to its sender (see sim_tests docs)"]
+#[ignore = "known race, https://github.com/lambdaclass/ethrex/pull/7734: a queued BroadcastTxs echoes a transaction to its sender"]
 async fn tx_broadcast_never_echoes_to_sender(seed: u64) {
     let run = broadcast_during_churn(seed).await;
     for (hash, &origin) in &run.from_peer {
