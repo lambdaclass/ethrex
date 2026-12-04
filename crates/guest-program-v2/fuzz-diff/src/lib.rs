@@ -1,7 +1,7 @@
-//! The differential fuzzer: generated cases run on the guest's EVM and on three oracles,
-//! ethrex's LEVM and revm in process and geth's `evm t8n` as a subprocess; any difference with
-//! one of them is a crasher, and when the oracles disagree among themselves the execution spec's
-//! own t8n decides. Host only.
+//! The differential fuzzer: generated cases run on the guest's EVM and on three oracles: the
+//! node's LEVM (this tree's, through its block execution entry points) and revm in process, and
+//! geth's `evm t8n` as a subprocess. Any difference with one of them is a crasher, and when the
+//! oracles disagree among themselves the execution spec's own t8n decides. Host only.
 
 pub mod bal;
 pub mod case;
@@ -15,6 +15,7 @@ pub mod outcome;
 pub mod precompile_inputs;
 pub mod rng;
 pub mod run;
+pub mod sweep;
 
 use std::path::PathBuf;
 

@@ -3,6 +3,7 @@ name: Workflow Failure Alerts
 on:
   workflow_run:
     workflows:
+      - Cargo Deny
       - Daily Hive Report
       - Daily Lines of Code Report
       - Daily Snapsync Check

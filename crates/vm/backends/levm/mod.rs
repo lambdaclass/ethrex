@@ -172,6 +172,7 @@ fn bal_warm_pool() -> &'static rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("bal-warmer-{i}"))
+            .start_handler(|_| ethrex_common::utils::pin_current_thread_to_hybrid_workers())
             .build()
             .expect("Failed to create BAL warmer thread pool")
     })
@@ -858,20 +859,26 @@ const OVERLAY_MAX_DEFERRED_PUBLISHES: usize = 8;
 #[cfg(feature = "rayon")]
 const OVERLAY_MAX_DEFERRED_SLOTS: usize = 128;
 
+/// Minimum dirty storage slots buffered in `GeneralizedDatabase` before flushing an
+/// `AccountUpdate` batch early to an idle merkleizer (`queue_length == 0`), so heavy write
+/// transactions start storage-trie I/O immediately instead of waiting for 8 transactions.
+const MERKLE_FLUSH_DIRTY_SLOTS: usize = 64;
+
 /// Minimum per-transaction wait cap once a transaction crosses [`IN_FLIGHT_WAIT_MIN_GAS`].
 const IN_FLIGHT_WAIT_MIN_BUDGET: std::time::Duration = std::time::Duration::from_micros(300);
 
 /// Maximum time canonical execution will wait for a single already-in-flight warmer worker on a
 /// multi-million-gas transaction before falling back to executing it directly.
-const IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+const IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Cumulative cap across a single block on time Core 0 may spend waiting for in-flight warmer
 /// workers so multiple conflicting or slow speculative runs cannot stack stalls on warm blocks.
-const BLOCK_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+const BLOCK_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Minimum transaction gas limit worth parking Core 0 on a condvar for an in-flight warmer run;
-/// cheaper transactions execute faster directly than waiting on a cross-thread wake.
-const IN_FLIGHT_WAIT_MIN_GAS: u64 = 300_000;
+/// cheaper transactions execute faster directly than waiting on a cross-thread wake and incur
+/// high conflict/timeout waste on warm blocks.
+const IN_FLIGHT_WAIT_MIN_GAS: u64 = 1_500_000;
 
 /// Minimum worker head-start before Core 0 parks waiting; if a worker just started executing this
 /// slot, running directly on Core 0 avoids conflict risk and wastes less time.
@@ -2310,6 +2317,7 @@ fn read_ahead_pool() -> Option<&'static rayon::ThreadPool> {
         match rayon::ThreadPoolBuilder::new()
             .num_threads(READ_AHEAD_THREADS)
             .thread_name(|i| format!("read-ahead-{i}"))
+            .start_handler(|_| ethrex_common::utils::pin_current_thread_to_hybrid_workers())
             .build()
         {
             Ok(pool) => Some(pool),
@@ -3684,6 +3692,14 @@ pub struct WarmedTxs {
     pending_sampler: std::sync::Mutex<Option<BlockReadSampler<'static>>>,
     /// Remaining block-wide wait budget (in nanoseconds) Core 0 may spend in [`Self::take_or_wait`].
     wait_budget_ns_left: AtomicU64,
+    /// Total nanoseconds Core 0 spent parked waiting for an in-flight warmer run in this block.
+    wait_nanos: AtomicU64,
+    /// Number of transactions for which Core 0 parked waiting on an in-flight warmer run.
+    wait_count: std::sync::atomic::AtomicU32,
+    /// Waited transactions whose warmed result passed `holds()` and was reused.
+    wait_reused: std::sync::atomic::AtomicU32,
+    /// Waited transactions that timed out, dropped without publishing, or failed `holds()`.
+    wait_wasted: std::sync::atomic::AtomicU32,
 }
 
 impl WarmedTxs {
@@ -3706,6 +3722,10 @@ impl WarmedTxs {
             wait_budget_ns_left: AtomicU64::new(
                 u64::try_from(BLOCK_IN_FLIGHT_WAIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
             ),
+            wait_nanos: AtomicU64::new(0),
+            wait_count: std::sync::atomic::AtomicU32::new(0),
+            wait_reused: std::sync::atomic::AtomicU32::new(0),
+            wait_wasted: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -4002,11 +4022,19 @@ impl WarmedTxs {
     /// Takes the warmed transaction at `position`, waiting up to the gas-proportional budget
     /// (bounded by worker progress and the block-wide [`BLOCK_IN_FLIGHT_WAIT_BUDGET`]) when a
     /// warmer worker is already well into executing a heavy transaction.
-    fn take_or_wait(&self, position: usize, tx_gas_limit: u64) -> Option<WarmedTx> {
+    ///
+    /// Also returns whether Core 0 actually parked on the condvar so the caller can attribute
+    /// waited transactions to reuse hits vs wasted waits.
+    fn take_or_wait_tracked(&self, position: usize, tx_gas_limit: u64) -> (Option<WarmedTx>, bool) {
         let Some(timeout) = self.wait_timeout_for(tx_gas_limit) else {
-            return self.take_now(position);
+            return (self.take_now(position), false);
         };
         self.take_or_wait_inner(position, timeout, true)
+    }
+
+    #[cfg(test)]
+    fn take_or_wait(&self, position: usize, tx_gas_limit: u64) -> Option<WarmedTx> {
+        self.take_or_wait_tracked(position, tx_gas_limit).0
     }
 
     #[cfg(test)]
@@ -4015,7 +4043,7 @@ impl WarmedTxs {
         position: usize,
         timeout: std::time::Duration,
     ) -> Option<WarmedTx> {
-        self.take_or_wait_inner(position, timeout, false)
+        self.take_or_wait_inner(position, timeout, false).0
     }
 
     fn take_or_wait_inner(
@@ -4023,16 +4051,18 @@ impl WarmedTxs {
         position: usize,
         timeout: std::time::Duration,
         respect_progress: bool,
-    ) -> Option<WarmedTx> {
+    ) -> (Option<WarmedTx>, bool) {
         #[cfg(feature = "rayon")]
         if rayon::current_thread_index().is_some() {
-            return self.take(position);
+            return (self.take(position), false);
         }
-        let entry = self.slots.get(position)?;
+        let Some(entry) = self.slots.get(position) else {
+            return (None, false);
+        };
         let mut slot = match entry.slot.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::WouldBlock) => return (None, false),
         };
         let mut wait_start: Option<std::time::Instant> = None;
         let mut deadline: Option<std::time::Instant> = None;
@@ -4075,8 +4105,11 @@ impl WarmedTxs {
                 break;
             }
         }
+        let waited = wait_start.is_some();
         if let Some(started) = wait_start {
             let waited_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.wait_nanos.fetch_add(waited_ns, Ordering::Relaxed);
+            self.wait_count.fetch_add(1, Ordering::Relaxed);
             // Deduct actual waited time from the block-wide wait budget (saturating at 0).
             // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
             #[allow(deprecated)]
@@ -4088,7 +4121,24 @@ impl WarmedTxs {
         }
         #[cfg(feature = "rayon")]
         entry.ready_for_wave2.store(false, Ordering::Release);
-        slot.tx.take()
+        (slot.tx.take(), waited)
+    }
+
+    fn record_wait_outcome(&self, reused: bool) {
+        if reused {
+            self.wait_reused.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.wait_wasted.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn wait_stats(&self) -> (u64, u32, u32, u32) {
+        (
+            self.wait_nanos.load(Ordering::Relaxed),
+            self.wait_count.load(Ordering::Relaxed),
+            self.wait_reused.load(Ordering::Relaxed),
+            self.wait_wasted.load(Ordering::Relaxed),
+        )
     }
 
     /// Whether execution has finished every transaction of `unit`, so warming it would only
@@ -4570,6 +4620,7 @@ fn wave2_rewarm_pool() -> Option<&'static rayon::ThreadPool> {
         match rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("warm-rewarm-{i}"))
+            .start_handler(|_| ethrex_common::utils::pin_current_thread_to_hybrid_workers())
             .build()
         {
             Ok(pool) => Some(pool),
@@ -4599,6 +4650,7 @@ fn receipts_hasher_queue() -> Option<&'static std::sync::mpsc::SyncSender<Receip
             match std::thread::Builder::new()
                 .name("receipts-hasher".to_string())
                 .spawn(move || {
+                    ethrex_common::utils::pin_current_thread_to_hybrid_workers();
                     while let Ok(job) = rx.recv() {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                     }
@@ -4661,7 +4713,7 @@ impl StreamingReceiptsHasher {
         let job: ReceiptsHasherJob = Box::new(move || {
             let _lease = lease;
             let mut receipts = Vec::with_capacity(capacity);
-            let mut builder = ReceiptsTrieBuilder::new();
+            let mut builder = ReceiptsTrieBuilder::with_len(capacity);
             while let Ok(batch) = batch_rx.recv() {
                 if worker_aborted.load(Ordering::Relaxed) {
                     return;
@@ -4998,6 +5050,7 @@ fn spawn_io_threads(
         if std::thread::Builder::new()
             .name(format!("{name}-{i}"))
             .spawn(move || {
+                ethrex_common::utils::pin_current_thread_to_hybrid_workers();
                 while let Some((job, _active_guard)) = channel.recv() {
                     // A failed read only leaves a key cold; keep the thread.
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -6513,7 +6566,10 @@ impl LEVM {
                     && matches!(vm_type, VMType::L1)
                     && !matches!(tx, Transaction::FrameTransaction(_))
             });
-            let warmed_tx = reusable.and_then(|warmed| warmed.take_or_wait(tx_idx, tx.gas_limit()));
+            let (warmed_tx, waited_on_warmer) = match reusable {
+                Some(warmed) => warmed.take_or_wait_tracked(tx_idx, tx.gas_limit()),
+                None => (None, false),
+            };
             let (report, precomputed_bloom) = match warmed_tx {
                 Some(warmed_tx)
                     if warmed_tx.holds(
@@ -6524,6 +6580,9 @@ impl LEVM {
                         same_parent_store,
                     )? =>
                 {
+                    if waited_on_warmer && let Some(warmed) = reusable {
+                        warmed.record_wait_outcome(true);
+                    }
                     reused_txs += 1;
                     #[cfg(feature = "rayon")]
                     let overlay_arg =
@@ -6543,6 +6602,9 @@ impl LEVM {
                     warmed_tx.apply(db, block.header.coinbase, overlay_arg)?
                 }
                 _ => {
+                    if waited_on_warmer && let Some(warmed) = reusable {
+                        warmed.record_wait_outcome(false);
+                    }
                     #[cfg(feature = "rayon")]
                     let publish_overlay = warmed.is_some() && tx_idx + 1 < n_txs;
                     #[cfg(feature = "rayon")]
@@ -6725,7 +6787,9 @@ impl LEVM {
 
             let remaining_txs = block.body.transactions.len().saturating_sub(tx_idx + 1);
             let flush_threshold = if remaining_txs <= 16 { 4 } else { 8 };
-            if (queue_length.load(Ordering::Relaxed) == 0 && tx_since_last_flush >= flush_threshold)
+            if (queue_length.load(Ordering::Relaxed) == 0
+                && (tx_since_last_flush >= flush_threshold
+                    || db.pending_dirty_storage_slots() >= MERKLE_FLUSH_DIRTY_SLOTS))
                 || tx_since_last_flush >= 24
             {
                 LEVM::send_state_transitions_tx(&merkleizer, db, queue_length)?;
@@ -6819,13 +6883,29 @@ impl LEVM {
             ::tracing::info!("{}", precompiles_timings.info_pretty());
         }
 
-        if warmed.is_some() {
+        if let Some(warmed) = warmed {
+            let (wait_ns, wait_count, wait_reused, wait_wasted) = warmed.wait_stats();
+            let wait_ms = wait_ns as f64 / 1_000_000.0;
             ::tracing::debug!(
                 block = block.header.number,
                 transactions = n_txs,
                 reused = reused_txs,
+                wait_ms,
+                wait_count,
+                wait_reused,
+                wait_wasted,
                 "Reused warmed transactions"
             );
+            if wait_count > 0 {
+                ::tracing::info!(
+                    block = block.header.number,
+                    "Speculative wait: wait_ms={:.2} waited={} reused={} wasted={}",
+                    wait_ms,
+                    wait_count,
+                    wait_reused,
+                    wait_wasted,
+                );
+            }
         }
 
         // Always flush the tail of the transaction loop immediately so the concurrent merkleizer
@@ -14485,27 +14565,39 @@ mod reuse_tests {
         // both per-tx and block caps.
         let fresh = WarmedTxs::new(1);
         assert_eq!(fresh.wait_timeout_for(21_000), None);
+        assert_eq!(fresh.wait_timeout_for(IN_FLIGHT_WAIT_MIN_GAS - 1), None);
+        let min_gas_expected = std::time::Duration::from_micros(IN_FLIGHT_WAIT_MIN_GAS / 2_000)
+            .clamp(IN_FLIGHT_WAIT_MIN_BUDGET, IN_FLIGHT_WAIT_MAX_BUDGET)
+            .min(BLOCK_IN_FLIGHT_WAIT_BUDGET);
         assert_eq!(
             fresh.wait_timeout_for(IN_FLIGHT_WAIT_MIN_GAS),
-            Some(IN_FLIGHT_WAIT_MIN_BUDGET)
-        );
-        assert_eq!(
-            fresh.wait_timeout_for(2_000_000),
-            Some(std::time::Duration::from_millis(1))
+            Some(min_gas_expected)
         );
         assert_eq!(
             fresh.wait_timeout_for(30_000_000),
-            Some(IN_FLIGHT_WAIT_MAX_BUDGET)
+            Some(IN_FLIGHT_WAIT_MAX_BUDGET.min(BLOCK_IN_FLIGHT_WAIT_BUDGET))
         );
-        fresh
-            .wait_budget_ns_left
-            .store(1_000_000, Ordering::Relaxed);
+        fresh.wait_budget_ns_left.store(400_000, Ordering::Relaxed);
         assert_eq!(
             fresh.wait_timeout_for(8_000_000),
-            Some(std::time::Duration::from_millis(1))
+            Some(std::time::Duration::from_micros(400))
         );
         fresh.wait_budget_ns_left.store(0, Ordering::Relaxed);
         assert_eq!(fresh.wait_timeout_for(8_000_000), None);
+
+        // Wait stats track parked waits and reuse/wasted attribution.
+        let (wait_ns, wait_count, wait_reused, wait_wasted) = slots.wait_stats();
+        assert!(
+            wait_count >= 3,
+            "expected >= 3 parked waits, got {wait_count}"
+        );
+        assert!(wait_ns > 0);
+        assert_eq!(wait_reused, 0);
+        assert_eq!(wait_wasted, 0);
+        slots.record_wait_outcome(true);
+        slots.record_wait_outcome(false);
+        assert_eq!(slots.wait_stats().2, 1);
+        assert_eq!(slots.wait_stats().3, 1);
 
         // Case 6: freshly-started in-flight slot (< IN_FLIGHT_MIN_ELAPSED) bails out immediately
         // without blocking Core 0 or consuming block wait budget. Pin `in_flight_started` ahead
