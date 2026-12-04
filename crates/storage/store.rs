@@ -60,7 +60,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, RwLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TryRecvError, sync_channel},
     },
     thread::JoinHandle,
@@ -6281,6 +6281,72 @@ impl StateView {
         Ok(account)
     }
 
+    /// The state trie of this view's state, for a caller that changes it in memory to
+    /// compute the roots of states built on this one. It reads through this view's
+    /// snapshot, and nothing it holds is ever written to the database.
+    pub fn open_working_state_trie(&self) -> Result<Trie, StoreError> {
+        let pinned = &self.pinned;
+        self.store.open_state_trie_shared(
+            pinned.state_root,
+            pinned.read_view.clone(),
+            pinned.cache.clone(),
+            pinned.last_written.clone(),
+        )
+    }
+
+    /// The storage trie with root `storage_root` of the account at `hashed_address` in this
+    /// view's state, for a caller that changes it in memory like
+    /// [`Self::open_working_state_trie`]'s.
+    pub fn open_working_storage_trie(
+        &self,
+        hashed_address: H256,
+        storage_root: H256,
+    ) -> Result<Trie, StoreError> {
+        let pinned = &self.pinned;
+        self.store.open_storage_trie_shared(
+            hashed_address,
+            pinned.state_root,
+            storage_root,
+            pinned.read_view.clone(),
+            pinned.cache.clone(),
+            pinned.last_written.clone(),
+        )
+    }
+
+    /// The value of `address`'s storage slot `storage_key`, for a caller that already
+    /// read the account: `hashed_address` is its hashed address and `storage_root` its
+    /// storage root in this view's state. Skips the account read
+    /// [`Self::storage_at`] makes.
+    pub fn storage_at_with_root(
+        &self,
+        address: Address,
+        hashed_address: H256,
+        storage_root: H256,
+        storage_key: H256,
+    ) -> Result<Option<U256>, StoreError> {
+        let reads = self.pinned.reads.as_ref();
+        if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
+            return Ok(value);
+        }
+        let pinned = &self.pinned;
+        let storage_trie = self.store.open_storage_trie_shared(
+            hashed_address,
+            pinned.state_root,
+            storage_root,
+            pinned.read_view.clone(),
+            pinned.cache.clone(),
+            pinned.last_written.clone(),
+        )?;
+        let value = storage_trie
+            .get(&hash_key_fixed(&storage_key))?
+            .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
+            .transpose()?;
+        if let Some(reads) = reads {
+            reads.remember_slot((address, storage_key), value);
+        }
+        Ok(value)
+    }
+
     /// The value of `address`'s storage slot `storage_key`, or `None` if unset.
     pub fn storage_at(
         &self,
@@ -6321,7 +6387,22 @@ const HEAD_STATE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3
 /// The id the next [`PinnedState`] gets.
 static NEXT_PINNED_STATE_ID: AtomicU64 = AtomicU64::new(0);
 
-type HeadStateShard<K, V> = RwLock<SeededHashMap<K, V>>;
+/// One shard of [`HeadStateReads`]: a map that takes entries until it holds its cap.
+struct HeadStateShard<K, V> {
+    map: RwLock<SeededHashMap<K, V>>,
+    /// Set once the map holds its cap, so later misses skip the write lock.
+    full: AtomicBool,
+}
+
+impl<K, V> Default for HeadStateShard<K, V> {
+    fn default() -> Self {
+        Self {
+            map: RwLock::new(SeededHashMap::default()),
+            full: AtomicBool::new(false),
+        }
+    }
+}
+
 type HeadStateShards<K, V> = Box<[HeadStateShard<K, V>]>;
 
 /// Accounts and storage slots read through the head's pinned state, absent ones included.
@@ -6339,7 +6420,7 @@ impl Default for HeadStateReads {
     fn default() -> Self {
         fn shards<K, V>() -> HeadStateShards<K, V> {
             (0..HEAD_STATE_SHARDS)
-                .map(|_| RwLock::new(SeededHashMap::default()))
+                .map(|_| HeadStateShard::default())
                 .collect()
         }
         Self {
@@ -6383,19 +6464,27 @@ fn read_shard<K: std::hash::Hash + Eq, V: Copy>(
     shard: &HeadStateShard<K, V>,
     key: &K,
 ) -> Option<V> {
-    shard.read().ok()?.get(key).copied()
+    shard.map.read().ok()?.get(key).copied()
 }
 
+/// Keeps `key` unless the shard is full. A full shard is never locked for writing again:
+/// it stays full until the whole cache goes with the head.
 fn fill_shard<K: std::hash::Hash + Eq, V>(
     shard: &HeadStateShard<K, V>,
     key: K,
     value: V,
     cap: usize,
 ) {
-    if let Ok(mut shard) = shard.write()
-        && shard.len() < cap
-    {
-        shard.insert(key, value);
+    if shard.full.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut map) = shard.map.write() {
+        if map.len() < cap {
+            map.insert(key, value);
+        }
+        if map.len() >= cap {
+            shard.full.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -10848,12 +10937,31 @@ mod head_state_tests {
         }
         let mut held = 0;
         for shard in reads.accounts.iter() {
-            let len = shard.read().unwrap().len();
+            let len = shard.map.read().unwrap().len();
             assert!(len <= per_shard);
             held += len;
         }
         assert!(held <= HEAD_STATE_MAX_ACCOUNTS);
         assert!(held > HEAD_STATE_MAX_ACCOUNTS / 2);
+        // A shard is marked full exactly when it holds its cap, and a full shard takes
+        // nothing more.
+        for shard in reads.accounts.iter() {
+            let len = shard.map.read().unwrap().len();
+            assert_eq!(shard.full.load(Ordering::Relaxed), len == per_shard);
+        }
+        let full = reads
+            .accounts
+            .iter()
+            .position(|shard| shard.full.load(Ordering::Relaxed))
+            .unwrap();
+        fill_shard(
+            &reads.accounts[full],
+            Address::repeat_byte(0xfe),
+            None,
+            per_shard,
+        );
+        assert_eq!(reads.accounts[full].map.read().unwrap().len(), per_shard);
+        assert!(read_shard(&reads.accounts[full], &Address::repeat_byte(0xfe)).is_none());
         let slots_per_shard = HEAD_STATE_MAX_SLOTS / HEAD_STATE_SHARDS;
         for i in 0..(HEAD_STATE_MAX_SLOTS + 1000) as u64 {
             reads.remember_slot(
@@ -10865,7 +10973,7 @@ mod head_state_tests {
             reads
                 .slots
                 .iter()
-                .all(|shard| shard.read().unwrap().len() <= slots_per_shard)
+                .all(|shard| shard.map.read().unwrap().len() <= slots_per_shard)
         );
     }
 }

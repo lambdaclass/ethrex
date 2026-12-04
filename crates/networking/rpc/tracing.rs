@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ethrex_common::H256;
 use ethrex_common::types::{Block, BlockHash, GenericTransaction};
@@ -13,8 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
-    eth::transaction::simulation_gas_limit,
-    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
+    eth::{
+        RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking_with_timeout,
+        transaction::simulation_gas_limit,
+    },
+    response::RpcOutput,
+    rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
         block_override::BlockOverrideSet,
@@ -22,12 +26,14 @@ use crate::{
     },
     utils::RpcErr,
 };
-use ethrex_blockchain::tracing::TraceCallOverrides;
+use ethrex_blockchain::{error::ChainError, tracing::TraceCallOverrides};
 
 /// Default max amount of blocks to re-excute if it is not given
 const DEFAULT_REEXEC: u32 = 128;
 /// Default max amount of time to spend tracing a transaction (doesn't take into account state rebuild time)
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The error a trace that runs out of time answers with.
+const TRACING_TIMEOUT: &str = "Tracing Timeout";
 
 pub struct TraceTransactionRequest {
     tx_hash: H256,
@@ -297,17 +303,33 @@ impl TypedRpcHandler for TraceBlockByNumberRequest {
     type Output = BlockTraceOutput;
 
     async fn handle_typed(&self, context: RpcApiContext) -> Result<BlockTraceOutput, RpcErr> {
+        let block = self.block_to_trace(&context).await?;
+        trace_block(block, &self.trace_config, context, Ok).await
+    }
+}
+
+impl RawRpcHandler for TraceBlockByNumberRequest {
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        let block = self.block_to_trace(&context).await?;
+        trace_block(block, &self.trace_config, context, |output| {
+            RpcOutput::serialize(&output)
+        })
+        .await
+    }
+}
+
+impl TraceBlockByNumberRequest {
+    async fn block_to_trace(&self, context: &RpcApiContext) -> Result<Block, RpcErr> {
         let block_number = self
             .block
             .resolve_block_number(&context.storage)
             .await?
             .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
-        let block = context
+        context
             .storage
             .get_block_by_number(block_number)
             .await?
-            .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
-        trace_block(block, &self.trace_config, context).await
+            .ok_or(RpcErr::Internal("Block not Found".to_string()))
     }
 }
 
@@ -341,12 +363,28 @@ impl TypedRpcHandler for TraceBlockByHashRequest {
     type Output = BlockTraceOutput;
 
     async fn handle_typed(&self, context: RpcApiContext) -> Result<BlockTraceOutput, RpcErr> {
-        let block = context
+        let block = self.block_to_trace(&context).await?;
+        trace_block(block, &self.trace_config, context, Ok).await
+    }
+}
+
+impl RawRpcHandler for TraceBlockByHashRequest {
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        let block = self.block_to_trace(&context).await?;
+        trace_block(block, &self.trace_config, context, |output| {
+            RpcOutput::serialize(&output)
+        })
+        .await
+    }
+}
+
+impl TraceBlockByHashRequest {
+    async fn block_to_trace(&self, context: &RpcApiContext) -> Result<Block, RpcErr> {
+        context
             .storage
             .get_block_by_hash(self.block_hash)
             .await?
-            .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
-        trace_block(block, &self.trace_config, context).await
+            .ok_or(RpcErr::Internal("Block not Found".to_string()))
     }
 }
 
@@ -400,93 +438,132 @@ impl Serialize for BlockTraceOutput {
     }
 }
 
-/// Traces every transaction in `block` with the tracer selected by `trace_config` and
-/// returns the geth-RPC array shape shared by `debug_traceBlockByNumber` and
-/// `debug_traceBlockByHash` (one `{txHash, result}` entry per transaction).
-async fn trace_block(
+/// The tracer a block trace runs, with its configuration.
+enum BlockTracer {
+    Call(CallTracerConfig),
+    Prestate(PrestateTracerConfig),
+    Opcode(OpcodeTracerConfig),
+}
+
+impl BlockTracer {
+    /// The tracer `trace_config` selects, rejecting a configuration it cannot take.
+    fn from_config(trace_config: &TraceConfig) -> Result<Self, RpcErr> {
+        Ok(match trace_config.tracer {
+            TracerType::CallTracer => BlockTracer::Call(match &trace_config.tracer_config {
+                Some(value) => serde_json::from_value(value.clone())?,
+                None => CallTracerConfig::default(),
+            }),
+            TracerType::PrestateTracer => {
+                let config: PrestateTracerConfig = match &trace_config.tracer_config {
+                    Some(value) => serde_json::from_value(value.clone())?,
+                    None => PrestateTracerConfig::default(),
+                };
+                config.validate()?;
+                BlockTracer::Prestate(config)
+            }
+            TracerType::OpcodeTracer => BlockTracer::Opcode(
+                trace_config
+                    .tracer_config
+                    .as_ref()
+                    .map(|value| serde_json::from_value(value.clone()))
+                    .transpose()?
+                    .unwrap_or_default(),
+            ),
+        })
+    }
+}
+
+/// Traces every transaction in `block` with the tracer `trace_config` selects, one
+/// `{txHash, result}` entry per transaction as `debug_traceBlockByNumber` and
+/// `debug_traceBlockByHash` answer, and hands the result to `finish`.
+///
+/// The work runs on the bounded RPC EVM pool, `finish` included, so a caller that
+/// serializes there keeps the whole trace off the async workers. One deadline, the
+/// request's timeout, bounds the wait for an execution slot, the re-execution of
+/// ancestors whose state is not stored, the trace and `finish`; when it passes, the
+/// trace gives up between transactions or at its next jump.
+async fn trace_block<T: Send + 'static>(
     block: Block,
     trace_config: &TraceConfig,
     context: RpcApiContext,
-) -> Result<BlockTraceOutput, RpcErr> {
+    finish: impl FnOnce(BlockTraceOutput) -> Result<T, RpcErr> + Send + 'static,
+) -> Result<T, RpcErr> {
+    let started = Instant::now();
     let reexec = trace_config.reexec.unwrap_or(DEFAULT_REEXEC);
     let timeout = trace_config.timeout.unwrap_or(DEFAULT_TIMEOUT);
-    match trace_config.tracer {
-        TracerType::CallTracer => {
-            // Parse tracer config now that we know the type
-            let config = if let Some(value) = &trace_config.tracer_config {
-                serde_json::from_value(value.clone())?
-            } else {
-                CallTracerConfig::default()
-            };
-            let call_traces = context
-                .blockchain
-                .trace_block_calls(
-                    block,
-                    reexec,
-                    timeout,
-                    config.only_top_call,
-                    config.with_log,
-                )
-                .await
-                .map_err(|err| RpcErr::Internal(err.to_string()))?;
-            // Unwrap each CallTrace (Vec<CallTraceFrame>) to a single
-            // CallTraceFrame to match geth's callTracer response format.
-            let block_trace: BlockTrace<CallTraceFrame> = call_traces
-                .into_iter()
-                .map(|(hash, trace)| {
-                    let frame = trace
+    let tracer = BlockTracer::from_config(trace_config)?;
+    let permit = acquire_rpc_evm_permit(RpcEvmClass::Heavy, Some(timeout), TRACING_TIMEOUT).await?;
+    let parents = tokio::time::timeout(
+        timeout.saturating_sub(started.elapsed()),
+        context
+            .blockchain
+            .trace_parents(block.header.parent_hash, reexec),
+    )
+    .await
+    .map_err(|_| RpcErr::Internal(TRACING_TIMEOUT.to_string()))?
+    .map_err(trace_error)?;
+    let blockchain = context.blockchain.clone();
+    spawn_rpc_evm_blocking_with_timeout(
+        permit,
+        timeout.saturating_sub(started.elapsed()),
+        TRACING_TIMEOUT,
+        move |cancelled| {
+            let output = match tracer {
+                BlockTracer::Call(config) => {
+                    let call_traces = blockchain
+                        .trace_block_calls_with_cancel(
+                            &block,
+                            parents,
+                            config.only_top_call,
+                            config.with_log,
+                            &cancelled,
+                        )
+                        .map_err(trace_error)?;
+                    // A transaction's callTracer result is its top call frame alone.
+                    let block_trace: BlockTrace<CallTraceFrame> = call_traces
                         .into_iter()
-                        .next()
-                        .ok_or_else(|| RpcErr::Internal("Empty call trace".to_string()))?;
-                    Ok((hash, frame).into())
-                })
-                .collect::<Result<_, RpcErr>>()?;
-            Ok(BlockTraceOutput::Call(block_trace))
-        }
-        TracerType::PrestateTracer => {
-            let config: PrestateTracerConfig = if let Some(value) = &trace_config.tracer_config {
-                serde_json::from_value(value.clone())?
-            } else {
-                PrestateTracerConfig::default()
+                        .map(|(hash, trace)| {
+                            let frame = trace
+                                .into_iter()
+                                .next()
+                                .ok_or_else(|| RpcErr::Internal("Empty call trace".to_string()))?;
+                            Ok((hash, frame).into())
+                        })
+                        .collect::<Result<_, RpcErr>>()?;
+                    BlockTraceOutput::Call(block_trace)
+                }
+                // Each result is already the variant (Prestate or Diff) `diffMode` asks for.
+                BlockTracer::Prestate(config) => BlockTraceOutput::Prestate(
+                    blockchain
+                        .trace_block_prestate_with_cancel(
+                            &block,
+                            parents,
+                            config.diff_mode,
+                            config.include_empty,
+                            &cancelled,
+                        )
+                        .map_err(trace_error)?,
+                ),
+                BlockTracer::Opcode(cfg) => {
+                    let emit = StructLoggerEmit {
+                        mem_size: cfg.enable_memory,
+                        return_data: cfg.enable_return_data,
+                        refund: false,
+                    };
+                    let opcode_traces = blockchain
+                        .trace_block_opcodes_with_cancel(&block, parents, cfg, &cancelled)
+                        .map_err(trace_error)?;
+                    BlockTraceOutput::Opcode(opcode_traces, emit)
+                }
             };
-            config.validate()?;
-            let prestate_traces = context
-                .blockchain
-                .trace_block_prestate(
-                    block,
-                    reexec,
-                    timeout,
-                    config.diff_mode,
-                    config.include_empty,
-                )
-                .await
-                .map_err(|err| RpcErr::Internal(err.to_string()))?;
-            // Each trace result is already the correct variant (Prestate or Diff)
-            // based on the diff_mode flag, so it is serialized as it is.
-            Ok(BlockTraceOutput::Prestate(prestate_traces))
-        }
-        TracerType::OpcodeTracer => {
-            let cfg: OpcodeTracerConfig = trace_config
-                .tracer_config
-                .as_ref()
-                .map(|v| serde_json::from_value(v.clone()))
-                .transpose()?
-                .unwrap_or_default();
-            let emit = StructLoggerEmit {
-                mem_size: cfg.enable_memory,
-                return_data: cfg.enable_return_data,
-                refund: false,
-            };
-            let opcode_traces = context
-                .blockchain
-                .trace_block_opcodes(block, reexec, timeout, cfg)
-                .await
-                .map_err(|err| RpcErr::Internal(err.to_string()))?;
-            // Each result is wrapped with StructLoggerResult when serialized, so it takes
-            // the shape block-trace consumers expect.
-            Ok(BlockTraceOutput::Opcode(opcode_traces, emit))
-        }
-    }
+            finish(output)
+        },
+    )
+    .await
+}
+
+fn trace_error(error: ChainError) -> RpcErr {
+    RpcErr::Internal(error.to_string())
 }
 
 impl TraceCallRequest {
@@ -744,5 +821,290 @@ impl RpcHandler for TraceCallRequest {
                 .map_err(|error| RpcErr::Internal(error.to_string()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::rpc::{dispatch_public_request, map_http_requests};
+    use crate::test_utils::{TEST_GENESIS, context_without_p2p};
+    use crate::utils::RpcRequest;
+    use bytes::Bytes;
+    use ethrex_common::{
+        Address, U256,
+        types::{
+            BlockBody, BlockHeader, EIP1559Transaction, Genesis, GenesisAccount, Transaction,
+            TxKind,
+        },
+    };
+    use ethrex_crypto::{Crypto, NativeCrypto};
+    use ethrex_storage::{EngineType, Store};
+    use secp256k1::SecretKey;
+    use serde_json::json;
+
+    const CHAIN_ID: u64 = 9;
+    /// With 64 bytes of calldata `SSTORE(calldata[0..32], calldata[32..64])`, otherwise
+    /// returns `SLOAD(calldata[0..32])`; holds slot 1.
+    const SLOTS: Address = Address::repeat_byte(0xc1);
+    /// `SSTORE(0, 1)`, then `REVERT`.
+    const REVERTER: Address = Address::repeat_byte(0xc3);
+    /// `JUMPDEST; PUSH1 0; JUMP`, forever.
+    const LOOP: Address = Address::repeat_byte(0xc5);
+
+    fn secret() -> SecretKey {
+        SecretKey::from_byte_array(&[0x11; 32]).unwrap()
+    }
+
+    fn sender() -> Address {
+        let public = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &secret())
+            .serialize_uncompressed();
+        Address::from_slice(&NativeCrypto.keccak256(&public[1..])[12..])
+    }
+
+    fn signed(nonce: u64, to: TxKind, value: u64, data: Vec<u8>, gas: u64) -> Transaction {
+        let mut tx = EIP1559Transaction {
+            chain_id: CHAIN_ID,
+            nonce,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 1_000_000_000,
+            gas_limit: gas,
+            to,
+            value: U256::from(value),
+            data: Bytes::from(data),
+            ..Default::default()
+        };
+        let (payload, _) = Transaction::EIP1559Transaction(tx.clone())
+            .signing_payload()
+            .unwrap()
+            .unwrap();
+        let message = secp256k1::Message::from_digest(NativeCrypto.keccak256(&payload));
+        let (recovery_id, signature) = secp256k1::SECP256K1
+            .sign_ecdsa_recoverable(&message, &secret())
+            .serialize_compact();
+        tx.signature_r = U256::from_big_endian(&signature[..32]);
+        tx.signature_s = U256::from_big_endian(&signature[32..]);
+        tx.signature_y_parity = U256::from(u8::from(i32::from(recovery_id) != 0));
+        Transaction::EIP1559Transaction(tx)
+    }
+
+    fn word(n: u64) -> [u8; 32] {
+        H256::from_low_u64_be(n).0
+    }
+
+    fn contract(code: &str, storage: &[(u64, u64)]) -> GenesisAccount {
+        GenesisAccount {
+            code: Bytes::from(hex::decode(code).unwrap()),
+            storage: storage
+                .iter()
+                .map(|(key, value)| (U256::from(*key), U256::from(*value)))
+                .collect(),
+            balance: U256::zero(),
+            nonce: 1,
+        }
+    }
+
+    /// Adds `transactions` as the canonical block after `parent`, its state not stored.
+    async fn add_block(
+        store: &Store,
+        parent: &BlockHeader,
+        transactions: Vec<Transaction>,
+    ) -> BlockHeader {
+        let header = BlockHeader {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            // A root the store does not hold: tracing a child re-executes this block.
+            state_root: H256::repeat_byte(0x77),
+            timestamp: parent.timestamp + 12,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(7),
+            coinbase: Address::repeat_byte(0xcb),
+            parent_beacon_block_root: Some(H256::repeat_byte(0x99)),
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(0),
+            ..Default::default()
+        };
+        let block = Block::new(
+            header.clone(),
+            BlockBody {
+                transactions,
+                ..Default::default()
+            },
+        );
+        let hash = block.hash();
+        store.add_block(block).await.unwrap();
+        store
+            .forkchoice_update(vec![], header.number, hash, None, None)
+            .await
+            .unwrap();
+        header
+    }
+
+    /// A store whose block 1 transfers, writes, reads, reverts and creates, and whose
+    /// block 2 is one transaction that loops until its gas runs out.
+    async fn store() -> (Store, BlockHeader) {
+        let mut genesis: Genesis = serde_json::from_str(TEST_GENESIS).unwrap();
+        genesis.alloc.insert(
+            sender(),
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: Default::default(),
+                balance: U256::from(10u64).pow(U256::from(21)),
+                nonce: 0,
+            },
+        );
+        genesis.alloc.insert(
+            SLOTS,
+            contract(
+                "366040146013576000355460005260206000f35b6020356000355500",
+                &[(1, 5)],
+            ),
+        );
+        genesis
+            .alloc
+            .insert(REVERTER, contract("600160005560006000fd", &[]));
+        genesis.alloc.insert(LOOP, contract("5b600056", &[]));
+        let mut store = Store::new("trace-block-test", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let first = add_block(
+            &store,
+            &genesis,
+            vec![
+                signed(
+                    0,
+                    TxKind::Call(Address::repeat_byte(0xe1)),
+                    1,
+                    vec![],
+                    21_000,
+                ),
+                signed(
+                    1,
+                    TxKind::Call(SLOTS),
+                    0,
+                    [word(1), word(9)].concat(),
+                    100_000,
+                ),
+                signed(2, TxKind::Call(SLOTS), 0, word(1).to_vec(), 100_000),
+                signed(3, TxKind::Call(REVERTER), 0, vec![], 100_000),
+                signed(
+                    4,
+                    TxKind::Create,
+                    0,
+                    hex::decode("602a60005560006000f3").unwrap(),
+                    200_000,
+                ),
+            ],
+        )
+        .await;
+        add_block(
+            &store,
+            &first,
+            vec![signed(5, TxKind::Call(LOOP), 0, vec![], 16_000_000)],
+        )
+        .await;
+        (store, first)
+    }
+
+    fn request(method: &str, params: Value) -> RpcRequest {
+        serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap()
+    }
+
+    /// The serialized block trace SHALL be byte for byte what serializing the typed result
+    /// gives, by number and by hash and for every tracer, and SHALL parse to the result the
+    /// JSON-tree path answers.
+    #[tokio::test]
+    async fn serialized_block_traces_match_the_typed_results() {
+        let (store, first) = store().await;
+        let context = context_without_p2p(store);
+        let configs = [
+            json!({}),
+            json!({"tracer": "callTracer", "tracerConfig": {"withLog": true}}),
+            json!({"tracer": "prestateTracer"}),
+            json!({"tracer": "prestateTracer", "tracerConfig": {"diffMode": true}}),
+            json!({"tracer": "prestateTracer", "tracerConfig": {"includeEmpty": true}}),
+            json!({"tracer": "opcodeTracer", "tracerConfig": {"enableMemory": true}}),
+        ];
+        for config in configs {
+            for (method, block) in [
+                ("debug_traceBlockByNumber", json!("0x1")),
+                (
+                    "debug_traceBlockByHash",
+                    json!(format!("{:#x}", first.hash())),
+                ),
+            ] {
+                let req = request(method, json!([block, config]));
+                let RpcOutput::Raw(raw) = dispatch_public_request(&req, context.clone())
+                    .await
+                    .unwrap()
+                else {
+                    panic!("{method} {config}: expected a serialized result");
+                };
+                let typed = match method {
+                    "debug_traceBlockByNumber" => {
+                        TraceBlockByNumberRequest::parse(&req.params)
+                            .unwrap()
+                            .handle_typed(context.clone())
+                            .await
+                    }
+                    _ => {
+                        TraceBlockByHashRequest::parse(&req.params)
+                            .unwrap()
+                            .handle_typed(context.clone())
+                            .await
+                    }
+                }
+                .unwrap();
+                assert_eq!(
+                    raw.as_ref(),
+                    serde_json::to_vec(&typed).unwrap().as_slice(),
+                    "{method} {config}"
+                );
+                let tree = map_http_requests(&req, context.clone()).await.unwrap();
+                let parsed: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(parsed, tree, "{method} {config}");
+                assert_eq!(parsed.as_array().unwrap().len(), 5, "{method} {config}");
+            }
+        }
+    }
+
+    /// A block whose parent's state is not stored SHALL be traced after re-executing the
+    /// parent, and SHALL answer the timeout error once its deadline passes.
+    #[tokio::test]
+    async fn block_traces_reexecute_parents_within_their_deadline() {
+        let (store, _) = store().await;
+        let context = context_without_p2p(store);
+        let req = request("debug_traceBlockByNumber", json!(["0x2", {}]));
+        let RpcOutput::Raw(raw) = dispatch_public_request(&req, context.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a serialized result");
+        };
+        let traces: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(traces[0]["result"]["error"], json!("out of gas"));
+
+        let req = request(
+            "debug_traceBlockByNumber",
+            json!(["0x2", {"timeout": "1ns"}]),
+        );
+        let error = dispatch_public_request(&req, context.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, RpcErr::Internal(message) if message == TRACING_TIMEOUT),
+            "{error:?}"
+        );
+        let req = request("debug_traceBlockByNumber", json!(["0x2", {"reexec": 0}]));
+        assert!(
+            dispatch_public_request(&req, context.clone())
+                .await
+                .is_err()
+        );
     }
 }

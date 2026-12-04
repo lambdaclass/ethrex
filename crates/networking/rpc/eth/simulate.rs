@@ -175,7 +175,8 @@ impl RpcHandler for EthSimulateRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.simulate(context, |blocks| Ok(serde_json::to_value(blocks)?))
+        self.to_owned_request()
+            .simulate(context, |blocks| Ok(serde_json::to_value(blocks)?))
             .await
     }
 }
@@ -184,20 +185,49 @@ impl TypedRpcHandler for EthSimulateRequest {
     type Output = Box<RawValue>;
 
     async fn handle_typed(&self, context: RpcApiContext) -> Result<Box<RawValue>, RpcErr> {
-        // Serialized on the blocking pool along with the simulation, as `handle` does.
+        self.to_owned_request().simulate_raw(context).await
+    }
+}
+
+impl EthSimulateRequest {
+    /// [`TypedRpcHandler::call_direct`] that hands the parsed request to the simulation
+    /// rather than lending it, so its calls and override sets are moved into the engine's
+    /// block specs instead of copied.
+    pub(crate) async fn call_owned(
+        req: &crate::utils::RpcRequest,
+        context: RpcApiContext,
+    ) -> Result<crate::response::RpcOutput, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        crate::rpc::record_rpc_call(
+            req,
+            Box::pin(async move {
+                crate::response::RpcOutput::serialize(&request.simulate_raw(context).await?)
+            }),
+        )
+        .await
+    }
+
+    /// A copy of the request, for the entry points that only borrow it.
+    fn to_owned_request(&self) -> Self {
+        Self {
+            payload: self.payload.clone(),
+            block: self.block.clone(),
+        }
+    }
+
+    /// The simulation's blocks, serialized on the blocking pool along with the simulation.
+    async fn simulate_raw(self, context: RpcApiContext) -> Result<Box<RawValue>, RpcErr> {
         self.simulate(context, |blocks| {
             serde_json::value::to_raw_value(&blocks)
                 .map_err(|error| RpcErr::Internal(error.to_string()))
         })
         .await
     }
-}
 
-impl EthSimulateRequest {
     /// Runs the simulation and hands the resulting blocks to `finish`, on the blocking
     /// pool, for it to turn them into the response.
     async fn simulate<T: Send + 'static>(
-        &self,
+        self,
         context: RpcApiContext,
         finish: fn(Vec<RpcSimulatedBlock>) -> Result<T, RpcErr>,
     ) -> Result<T, RpcErr> {
@@ -212,12 +242,16 @@ impl EthSimulateRequest {
         // Acquire bounded queue + execution permit BEFORE materializing up to 256 block specs
         // and state overrides, sharing `SIMULATE_TIMEOUT` across queue wait + execution.
         let started = std::time::Instant::now();
-        let permit =
-            crate::eth::acquire_rpc_evm_permit(Some(SIMULATE_TIMEOUT), "eth_simulateV1 timeout")
-                .await?;
+        let permit = crate::eth::acquire_rpc_evm_permit(
+            crate::eth::RpcEvmClass::Heavy,
+            Some(SIMULATE_TIMEOUT),
+            "eth_simulateV1 timeout",
+        )
+        .await?;
+        let return_full_transactions = self.payload.return_full_transactions;
         let mut request = SimulationRequest {
             blocks: block_state_calls_to_specs(
-                &self.payload.block_state_calls,
+                self.payload.block_state_calls,
                 &base_header,
                 &chain_config,
                 vm_type,
@@ -232,7 +266,6 @@ impl EthSimulateRequest {
             .checked_sub(started.elapsed())
             .ok_or_else(|| RpcErr::Internal("eth_simulateV1 timeout".to_string()))?;
         let blockchain: Arc<Blockchain> = context.blockchain.clone();
-        let return_full_transactions = self.payload.return_full_transactions;
 
         // Up to 256 blocks of EVM execution, so run it on the bounded RPC EVM blocking pool
         // with cooperative cancellation so a timed-out simulation stops promptly instead of
@@ -272,7 +305,7 @@ fn invalid_params(message: String) -> RpcErr {
 }
 
 fn block_state_calls_to_specs(
-    entries: &[BlockStateCall],
+    entries: Vec<BlockStateCall>,
     base_header: &ethrex_common::types::BlockHeader,
     chain_config: &ChainConfig,
     vm_type: VMType,
@@ -280,7 +313,7 @@ fn block_state_calls_to_specs(
     let mut specs = Vec::with_capacity(entries.len());
     let mut prev_number = base_header.number;
     let mut prev_timestamp = base_header.timestamp;
-    for entry in entries.iter().cloned() {
+    for entry in entries {
         let number = entry
             .block_overrides
             .as_ref()
@@ -453,23 +486,25 @@ fn build_simulated_block(
         // RpcBlock::build recovers senders from signatures, which are zeroed
         // in simulated transactions — build the full body from the engine's
         // out-of-band senders instead.
+        let size = simulated.block.length() as u64;
         let transactions = simulated
             .block
             .body
             .transactions
-            .iter()
+            .into_iter()
+            .zip(tx_hashes)
             .enumerate()
-            .map(|(index, tx)| {
-                RpcTransaction::build_with_sender(
-                    tx.clone(),
+            .map(|(index, (tx, hash))| {
+                RpcTransaction::build_with_sender_and_hash(
+                    tx,
                     Some(block_number),
                     Some(block_hash),
                     Some(index),
                     simulated.senders.get(index).copied().unwrap_or_default(),
+                    hash,
                 )
             })
             .collect();
-        let size = simulated.block.length() as u64;
         RpcBlock {
             hash: block_hash,
             size,
@@ -678,7 +713,7 @@ mod tests {
             prague_time: Some(1000),
             ..Default::default()
         };
-        let specs = block_state_calls_to_specs(&entries, &base, &chain_config, VMType::L1)
+        let specs = block_state_calls_to_specs(entries, &base, &chain_config, VMType::L1)
             .expect("the second block is at Prague activation");
         assert_eq!(
             specs[1].state_overrides[&Address::from_low_u64_be(0x0b)].move_precompile_to,

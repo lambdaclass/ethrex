@@ -151,13 +151,17 @@ impl BlockIdentifier {
 }
 
 impl BlockIdentifierOrHash {
+    /// The header of the block this names. A hash names its own block, canonical or not,
+    /// and is read directly rather than through the number it is stored under.
     pub async fn resolve_block_header(
         &self,
         storage: &Store,
     ) -> Result<Option<BlockHeader>, StoreError> {
-        match self.resolve_block_number(storage).await? {
-            Some(block_number) => storage.get_block_header(block_number),
-            _ => Ok(None),
+        match self {
+            BlockIdentifierOrHash::Hash(block_hash) => {
+                storage.get_block_header_by_hash(*block_hash)
+            }
+            BlockIdentifierOrHash::Identifier(id) => id.resolve_block_header(storage).await,
         }
     }
 

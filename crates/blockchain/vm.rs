@@ -302,18 +302,50 @@ pub struct ReplayedVmDatabase<Inner> {
     inner: Inner,
     /// Seeded: the replayed call chooses these addresses.
     updates: Arc<SeededHashMap<Address, AccountUpdate>>,
+    /// Bytecode the replay deployed, by code hash: `get_state_transitions` clears the
+    /// replay's own `codes` map, so the updates are the only record of it.
+    codes: Arc<SeededHashMap<H256, Code>>,
 }
 
 impl<Inner> ReplayedVmDatabase<Inner> {
     /// `updates` must carry at most one entry per address, as
     /// `Evm::get_state_transitions` guarantees. A second update for the same address
-    /// overwrites the first rather than merging with it — see `AccountUpdate::merge`
-    /// (`crates/common/types/account_update.rs:38-50`) if a caller needs that instead.
+    /// overwrites the first rather than merging with it; [`Self::extend`] merges.
     pub fn new(inner: Inner, updates: Vec<AccountUpdate>) -> Self {
+        let codes = updates
+            .iter()
+            .filter_map(|update| update.code.as_ref())
+            .map(|code| (code.hash, code.clone()))
+            .collect();
         Self {
             inner,
             updates: Arc::new(updates.into_iter().map(|u| (u.address, u)).collect()),
+            codes: Arc::new(codes),
         }
+    }
+
+    /// Layers `updates`, the changes of one more replayed transaction, over those already
+    /// held, merging each into its address's entry the way [`SimulationOverlay`] merges
+    /// one simulated block into the next. The maps are copied only while another clone of
+    /// this database still shares them, so drop the `Evm` built over the previous state
+    /// before extending.
+    pub fn extend(&mut self, updates: Vec<AccountUpdate>) {
+        let merged = Arc::make_mut(&mut self.updates);
+        for update in updates {
+            if let Some(code) = &update.code {
+                Arc::make_mut(&mut self.codes).insert(code.hash, code.clone());
+            }
+            let entry = merged
+                .entry(update.address)
+                .or_insert_with(|| AccountUpdate::new(update.address));
+            merge_cumulative_update(entry, update);
+        }
+    }
+
+    /// The merged updates, one per address.
+    #[cfg(test)]
+    pub(crate) fn updates_vec(&self) -> Vec<AccountUpdate> {
+        self.updates.values().cloned().collect()
     }
 }
 
@@ -402,15 +434,8 @@ impl<Inner: VmDatabase + Clone> VmDatabase for ReplayedVmDatabase<Inner> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(Code::default());
         }
-        // `get_state_transitions` clears the replay's `codes` map, so these updates are
-        // the only record of bytecode the replay deployed. Linear scan for the same
-        // reason `OverlaidVmDatabase` does: one block's modified-account set is small.
-        for update in self.updates.values() {
-            if let Some(code) = &update.code
-                && code.hash == code_hash
-            {
-                return Ok(code.clone());
-            }
+        if let Some(code) = self.codes.get(&code_hash) {
+            return Ok(code.clone());
         }
         self.inner.get_account_code(code_hash)
     }
@@ -419,14 +444,10 @@ impl<Inner: VmDatabase + Clone> VmDatabase for ReplayedVmDatabase<Inner> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(CodeMetadata { length: 0 });
         }
-        for update in self.updates.values() {
-            if let Some(code) = &update.code
-                && code.hash == code_hash
-            {
-                return Ok(CodeMetadata {
-                    length: code.len() as u64,
-                });
-            }
+        if let Some(code) = self.codes.get(&code_hash) {
+            return Ok(CodeMetadata {
+                length: code.len() as u64,
+            });
         }
         self.inner.get_code_metadata(code_hash)
     }
@@ -510,6 +531,13 @@ impl SimulationOverlay {
     /// and would drop the new `info` — so it is folded into
     /// `removed_storage: true` + `info` instead.
     pub fn merge_update(&mut self, update: AccountUpdate) {
+        self.merge_update_reporting_clear(update);
+    }
+
+    /// [`Self::merge_update`], reporting whether it cleared the storage accumulated for the
+    /// address: a destruction, a storage reset, or a re-creation over a tombstone. After a
+    /// clear the address's storage is exactly the writes merged since.
+    pub fn merge_update_reporting_clear(&mut self, update: AccountUpdate) -> bool {
         if let (Some(info), Some(code)) = (&update.info, &update.code) {
             self.codes.insert(info.code_hash, code.clone());
         }
@@ -517,28 +545,7 @@ impl SimulationOverlay {
             .updates
             .entry(update.address)
             .or_insert_with(|| AccountUpdate::new(update.address));
-        if update.removed {
-            // Destruction voids everything accumulated for the address.
-            *entry = AccountUpdate::removed(update.address);
-        }
-        if update.removed_storage {
-            entry.added_storage.clear();
-            entry.removed_storage = true;
-        }
-        if let Some(info) = update.info {
-            if entry.removed {
-                // Re-created over a tombstone: the account exists again with
-                // its old storage cleared.
-                entry.removed = false;
-                entry.removed_storage = true;
-                entry.added_storage.clear();
-            }
-            entry.info = Some(info);
-        }
-        if let Some(code) = update.code {
-            entry.code = Some(code);
-        }
-        entry.added_storage.extend(update.added_storage);
+        merge_cumulative_update(entry, update)
     }
 
     /// Snapshot of the cumulative updates, for state-root computation against
@@ -560,6 +567,47 @@ impl SimulationOverlay {
     pub fn get_update(&self, address: &Address) -> Option<&AccountUpdate> {
         self.updates.get(address)
     }
+}
+
+/// Folds `update` into `entry`, everything merged for the same address so far, and
+/// reports whether it cleared the storage accumulated there: a destruction, a storage
+/// reset, or a re-creation over a tombstone. After a clear the address's storage is
+/// exactly the writes merged since.
+///
+/// [`AccountUpdate::merge`] is not usable here: it neither clears accumulated
+/// `added_storage` on an incoming `removed`/`removed_storage` nor handles re-creation
+/// over a destroyed account. Re-creation must not keep `removed: true` (the trie
+/// application, `apply_account_updates_from_trie_batch`, short-circuits on `removed` and
+/// would drop the new `info`), so it is folded into `removed_storage: true` + `info`.
+fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> bool {
+    let mut cleared = false;
+
+    if update.removed {
+        // Destruction voids everything accumulated for the address.
+        *entry = AccountUpdate::removed(update.address);
+        cleared = true;
+    }
+    if update.removed_storage {
+        entry.added_storage.clear();
+        entry.removed_storage = true;
+        cleared = true;
+    }
+    if let Some(info) = update.info {
+        if entry.removed {
+            // Re-created over a tombstone: the account exists again with
+            // its old storage cleared.
+            entry.removed = false;
+            entry.removed_storage = true;
+            entry.added_storage.clear();
+            cleared = true;
+        }
+        entry.info = Some(info);
+    }
+    if let Some(code) = update.code {
+        entry.code = Some(code);
+    }
+    entry.added_storage.extend(update.added_storage);
+    cleared
 }
 
 /// `VmDatabase` for `eth_simulateV1` block chains: reads go through the
@@ -688,7 +736,8 @@ pub struct StoreVmDatabase {
     pub state_root: H256,
     /// The committed state that single account and slot reads go through, when built by
     /// [`Self::new_with_state_view`]. A view of the head's state shares its snapshot and
-    /// its cached reads with every other view of it.
+    /// its cached reads with every other view of it; the accounts read through it are
+    /// also kept in `account_state_cache`, so a slot read never reads its account again.
     state_view: Option<Arc<StateView>>,
 }
 
@@ -816,10 +865,13 @@ impl StoreVmDatabase {
             return Ok(entry);
         }
 
-        let loaded = self
-            .store
-            .get_account_state_by_root(self.state_root, address)
-            .map_err(|e| EvmError::DB(e.to_string()))?;
+        let loaded = match &self.state_view {
+            Some(view) => view.account_state(address),
+            None => self
+                .store
+                .get_account_state_by_root(self.state_root, address),
+        }
+        .map_err(|e| EvmError::DB(e.to_string()))?;
         let cached = loaded.map(|state| AccountStateCacheEntry {
             state,
             hashed_address: H256::from(keccak_hash(address.to_fixed_bytes())),
@@ -844,11 +896,6 @@ impl VmDatabase for StoreVmDatabase {
         fields(namespace = "block_execution")
     )]
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
-        if let Some(view) = &self.state_view {
-            return view
-                .account_state(address)
-                .map_err(|e| EvmError::DB(e.to_string()));
-        }
         Ok(self
             .get_cached_account_state_entry(address)?
             .map(|entry| entry.state))
@@ -927,14 +974,14 @@ impl VmDatabase for StoreVmDatabase {
         fields(namespace = "block_execution")
     )]
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
-        if let Some(view) = &self.state_view {
-            return view
-                .storage_at(address, key)
-                .map_err(|e| EvmError::DB(e.to_string()));
-        }
         let Some(entry) = self.get_cached_account_state_entry(address)? else {
             return Ok(None);
         };
+        if let Some(view) = &self.state_view {
+            return view
+                .storage_at_with_root(address, entry.hashed_address, entry.state.storage_root, key)
+                .map_err(|e| EvmError::DB(e.to_string()));
+        }
         self.store
             .get_storage_at_root_with_known_storage_root(
                 self.state_root,
@@ -2319,6 +2366,34 @@ mod state_view_tests {
         let parent = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
         assert_eq!(shared_state(&parent), None);
         assert_eq!(balance(&parent), U256::one());
+    }
+
+    /// A database reading through a view SHALL keep each account it reads, whether the view
+    /// is the head's shared one or a past state's own, and read a slot with the storage
+    /// root of the account it kept rather than reading the account again.
+    #[tokio::test]
+    async fn view_reads_are_kept_per_database() {
+        let (store, genesis) = store_at_genesis().await;
+        let slot = H256::from_low_u64_be(SLOT);
+        let absent = Address::repeat_byte(0xee);
+        let child = commit_child(&store, &genesis).await;
+        for (header, shared, expected) in [(genesis, false, 5), (child, true, 6)] {
+            let db = StoreVmDatabase::new_with_state_view(store.clone(), header).unwrap();
+            assert_eq!(shared_state(&db).is_some(), shared);
+            assert_eq!(
+                db.get_storage_slot(account(), slot).unwrap(),
+                Some(U256::from(expected))
+            );
+            assert_eq!(db.get_storage_slot(absent, slot).unwrap(), None);
+            let kept = db.account_state_cache.read().unwrap();
+            let entry = kept.get(&account()).copied().flatten().unwrap();
+            assert_eq!(entry.state.balance, U256::from(expected - 4));
+            assert_eq!(
+                entry.hashed_address,
+                H256::from(keccak_hash(account().to_fixed_bytes()))
+            );
+            assert!(matches!(kept.get(&absent), Some(None)));
+        }
     }
 
     /// A state the node does not hold SHALL be reported as [`StoreVmDatabase::new`] reports

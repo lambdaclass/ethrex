@@ -173,14 +173,9 @@ impl BlockReceiptsJson {
     }
 }
 
-/// Runs `f` over `items` in order. Large batches run on a small pool of their own rather
-/// than the global one, which block execution relies on. Call from a blocking context.
-pub(crate) fn map_in_order<T, U, F>(items: Vec<T>, f: F) -> Result<Vec<U>, RpcErr>
-where
-    T: Send,
-    U: Send,
-    F: Fn(usize, T) -> Result<U, RpcErr> + Send + Sync,
-{
+/// The small pool RPC responses are built on, apart from the global one, which block
+/// execution relies on. `None` when it cannot be built; callers then run on their own thread.
+fn build_pool() -> Option<&'static rayon::ThreadPool> {
     static BUILD_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
         let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
         rayon::ThreadPoolBuilder::new()
@@ -189,7 +184,18 @@ where
             .build()
             .ok()
     });
-    match BUILD_POOL.as_ref() {
+    BUILD_POOL.as_ref()
+}
+
+/// Runs `f` over `items` in order. Large batches run on a small pool of their own rather
+/// than the global one, which block execution relies on. Call from a blocking context.
+pub(crate) fn map_in_order<T, U, F>(items: Vec<T>, f: F) -> Result<Vec<U>, RpcErr>
+where
+    T: Send,
+    U: Send,
+    F: Fn(usize, T) -> Result<U, RpcErr> + Send + Sync,
+{
+    match build_pool() {
         Some(pool) if items.len() >= PARALLEL_BUILD_MIN_TXS => pool.install(|| {
             items
                 .into_par_iter()
@@ -202,6 +208,25 @@ where
             .enumerate()
             .map(|(index, item)| f(index, item))
             .collect(),
+    }
+}
+
+/// Runs `f` on every item and returns every result in item order, on the build pool once
+/// there are `min_parallel` items or more. Unlike [`map_in_order`], one item's failure
+/// neither stops the others nor races them to be the one reported: the caller gets each
+/// result where its item was and decides what the first failure is. Call from a blocking
+/// context.
+pub(crate) fn map_each_in_order<T, U, F>(items: &[T], min_parallel: usize, f: F) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+    F: Fn(&T) -> U + Send + Sync,
+{
+    match build_pool() {
+        Some(pool) if items.len() >= min_parallel => {
+            pool.install(|| items.par_iter().map(&f).collect())
+        }
+        _ => items.iter().map(f).collect(),
     }
 }
 

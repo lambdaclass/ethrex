@@ -611,7 +611,7 @@ pub(crate) trait RawRpcHandler: RpcHandler {
 
 /// Records the duration and outcome of `call` in the RPC metrics, as
 /// [`RpcHandler::call`] does.
-async fn record_rpc_call<F>(req: &RpcRequest, call: F) -> Result<RpcOutput, RpcErr>
+pub(crate) async fn record_rpc_call<F>(req: &RpcRequest, call: F) -> Result<RpcOutput, RpcErr>
 where
     F: std::future::Future<Output = Result<RpcOutput, RpcErr>>,
 {
@@ -1059,6 +1059,12 @@ pub(crate) struct BodyBudgetPermit(Arc<Mutex<Option<tokio::sync::OwnedSemaphoreP
 impl BodyBudgetPermit {
     fn take(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// A slot holding `permit`, as [`reserve_body_budget`] fills it.
+    #[cfg(test)]
+    pub(crate) fn holding(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(Mutex::new(Some(permit))))
     }
 }
 
@@ -1703,11 +1709,18 @@ pub(crate) async fn handle_authrpc_request(
     body: String,
     body_permit: Option<BodyBudgetPermit>,
 ) -> Result<Response, StatusCode> {
+    /// The `engine_newPayload` versions served from the raw body.
+    enum RawNewPayload {
+        V3,
+        V4,
+        V5,
+    }
+
     enum AuthDispatch {
         NewPayload {
             id: RpcRequestId,
             method: &'static str,
-            is_v4: bool,
+            version: RawNewPayload,
             param_ranges: Option<Vec<std::ops::Range<usize>>>,
             detached_permit: tokio::sync::OwnedSemaphorePermit,
         },
@@ -1729,9 +1742,10 @@ pub(crate) async fn handle_authrpc_request(
         };
         match wrapper {
             BorrowedRpcRequestWrapper::Single(req) => {
-                if let Some((method, is_v4)) = match req.method.as_ref() {
-                    "engine_newPayloadV3" => Some(("engine_newPayloadV3", false)),
-                    "engine_newPayloadV4" => Some(("engine_newPayloadV4", true)),
+                if let Some((method, version)) = match req.method.as_ref() {
+                    "engine_newPayloadV3" => Some(("engine_newPayloadV3", RawNewPayload::V3)),
+                    "engine_newPayloadV4" => Some(("engine_newPayloadV4", RawNewPayload::V4)),
+                    "engine_newPayloadV5" => Some(("engine_newPayloadV5", RawNewPayload::V5)),
                     _ => None,
                 } {
                     let param_ranges = match &req.params {
@@ -1749,7 +1763,7 @@ pub(crate) async fn handle_authrpc_request(
                         AuthDispatch::NewPayload {
                             id: req.id,
                             method,
-                            is_v4,
+                            version,
                             param_ranges,
                             detached_permit,
                         }
@@ -1767,11 +1781,39 @@ pub(crate) async fn handle_authrpc_request(
     if let AuthDispatch::NewPayload {
         id,
         method,
-        is_v4,
+        version,
         param_ranges,
         detached_permit,
     } = dispatch
     {
+        let is_v4 = match version {
+            RawNewPayload::V3 => false,
+            RawNewPayload::V4 => true,
+            RawNewPayload::V5 => {
+                // Answered as a JSON value, written like every other engine response, so
+                // the bytes match the standard handler's.
+                let res = record_async_duration(
+                    "engine",
+                    method,
+                    Box::pin(crate::engine::payload::handle_new_payload_v5_raw_json(
+                        body,
+                        param_ranges,
+                        detached_permit,
+                        service_context,
+                    )),
+                )
+                .await;
+                let outcome = match &res {
+                    Ok(_) => RpcOutcome::Success,
+                    Err(err) => RpcOutcome::Error(get_error_kind(err)),
+                };
+                record_rpc_outcome("engine", method, outcome);
+                return Ok(json_http_response(
+                    StatusCode::OK,
+                    response_bytes(&id, res.map(RpcOutput::Value)),
+                ));
+            }
+        };
         let raw_res = record_async_duration(
             "engine",
             method,
@@ -2405,13 +2447,13 @@ pub(crate) async fn dispatch_public_request(
         "eth_getTransactionCount" => GetTransactionCountRequest::call_direct(req, context).await,
         "eth_call" => CallRequest::call_direct(req, context).await,
         "eth_callBundle" => CallBundleRequest::call_direct(req, context).await,
-        "eth_simulateV1" => EthSimulateRequest::call_direct(req, context).await,
+        "eth_simulateV1" => EthSimulateRequest::call_owned(req, context).await,
         "eth_getBlockByNumber" => GetBlockByNumberRequest::call_raw(req, context).await,
         "eth_getBlockByHash" => GetBlockByHashRequest::call_raw(req, context).await,
         "eth_getBlockReceipts" => GetBlockReceiptsRequest::call_raw(req, context).await,
         "eth_getTransactionReceipt" => GetTransactionReceiptRequest::call_raw(req, context).await,
-        "debug_traceBlockByNumber" => TraceBlockByNumberRequest::call_direct(req, context).await,
-        "debug_traceBlockByHash" => TraceBlockByHashRequest::call_direct(req, context).await,
+        "debug_traceBlockByNumber" => TraceBlockByNumberRequest::call_raw(req, context).await,
+        "debug_traceBlockByHash" => TraceBlockByHashRequest::call_raw(req, context).await,
         _ => map_public_namespace(namespace, req, context)
             .await
             .map(RpcOutput::Value),

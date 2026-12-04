@@ -48,12 +48,13 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::{
     broadcast,
     mpsc::{self, Sender},
+    oneshot,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -140,8 +141,9 @@ pub struct SubscriptionManager {
     /// How many `newPendingTransactions` subscribers there are, read by the mempool
     /// feed so it forwards nothing while there are none.
     pending_tx_subscriber_count: Arc<AtomicUsize>,
-    /// `logs` subscribers, by ID. The task behind `logs` holds their filters.
-    log_subscribers: HashMap<String, Sender<String>>,
+    /// `logs` subscribers, by ID, each with the flag its unsubscribe raises. The task
+    /// behind `logs` holds their filters.
+    log_subscribers: HashMap<String, (Sender<String>, Arc<AtomicBool>)>,
     /// Commands for the task that serves `logs` subscriptions.
     logs: mpsc::UnboundedSender<LogsCommand>,
 }
@@ -209,6 +211,11 @@ pub trait SubscriptionManagerProtocol: Send + Sync {
     /// otherwise.
     fn unsubscribe(&self, id: String) -> Response<bool>;
 
+    /// A receiver that resolves once the task serving `logs` subscriptions has handled
+    /// every head and subscription change sent to it before this call. The actor hands it
+    /// back without waiting for that task, so `newHeads` is never held up.
+    fn sync_logs(&self) -> Response<oneshot::Receiver<()>>;
+
     /// The live count of `newPendingTransactions` subscribers.
     fn pending_transaction_subscribers(&self) -> Response<Arc<AtomicUsize>>;
 }
@@ -243,7 +250,8 @@ impl SubscriptionManager {
         if !self.subscribers.is_empty() {
             self.notify_new_head(&header);
         }
-        self.log_subscribers.retain(|_, sender| !sender.is_closed());
+        self.log_subscribers
+            .retain(|_, (sender, _)| !sender.is_closed());
         let _ = self.logs.send(LogsCommand::NewHead(Box::new(header)));
     }
 
@@ -375,10 +383,17 @@ impl SubscriptionManager {
             return None;
         }
         let id = generate_subscription_id();
-        self.log_subscribers.insert(id.clone(), msg.sender.clone());
-        let _ = self
-            .logs
-            .send(LogsCommand::Subscribe(id.clone(), msg.sender, msg.filter));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.log_subscribers
+            .insert(id.clone(), (msg.sender.clone(), cancelled.clone()));
+        let _ = self.logs.send(LogsCommand::Subscribe(
+            id.clone(),
+            LogSubscriber {
+                sender: msg.sender,
+                filter: msg.filter,
+                cancelled,
+            },
+        ));
         Some(id)
     }
 
@@ -396,11 +411,25 @@ impl SubscriptionManager {
             self.count_pending_tx_subscribers();
             return true;
         }
-        if self.log_subscribers.remove(&msg.id).is_some() {
+        if let Some((_, cancelled)) = self.log_subscribers.remove(&msg.id) {
+            // The logs task may be working on a head right now, and reads the command
+            // below only after it: the flag stops that head from reaching the subscriber.
+            cancelled.store(true, Ordering::Release);
             let _ = self.logs.send(LogsCommand::Unsubscribe(msg.id));
             return true;
         }
         false
+    }
+
+    #[request_handler]
+    async fn handle_sync_logs(
+        &mut self,
+        _msg: subscription_manager_protocol::SyncLogs,
+        _ctx: &Context<Self>,
+    ) -> oneshot::Receiver<()> {
+        let (done, receiver) = oneshot::channel();
+        let _ = self.logs.send(LogsCommand::Flush(done));
+        receiver
     }
 
     #[request_handler]
@@ -425,7 +454,8 @@ impl SubscriptionManager {
     fn below_cap(&mut self) -> bool {
         // The `logs` task drops closed subscribers on its side; drop them here too so
         // they do not count against the cap.
-        self.log_subscribers.retain(|_, sender| !sender.is_closed());
+        self.log_subscribers
+            .retain(|_, (sender, _)| !sender.is_closed());
         if self.subscribers.len()
             + self.syncing_subscribers.len()
             + self.pending_tx_subscribers.len()
@@ -461,8 +491,24 @@ impl SubscriptionManager {
 /// A command for the task serving `logs` subscriptions.
 enum LogsCommand {
     NewHead(Box<BlockHeader>),
-    Subscribe(String, Sender<String>, LogSubscriptionFilter),
+    Subscribe(String, LogSubscriber),
     Unsubscribe(String),
+    /// Answered once every command before it is handled.
+    Flush(oneshot::Sender<()>),
+}
+
+/// A `logs` subscriber, as the task serving them holds it.
+struct LogSubscriber {
+    sender: Sender<String>,
+    filter: LogSubscriptionFilter,
+    /// Raised when it unsubscribes, ahead of the command that removes it here.
+    cancelled: Arc<AtomicBool>,
+}
+
+impl LogSubscriber {
+    fn unsubscribed(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 /// Serves `logs` subscriptions until the manager stops: each new head's logs (and those
@@ -477,11 +523,14 @@ async fn serve_log_subscriptions(store: Store, mut commands: mpsc::UnboundedRece
     while let Some(command) = commands.recv().await {
         match command {
             LogsCommand::NewHead(header) => notifier.new_head(&header).await,
-            LogsCommand::Subscribe(id, sender, filter) => {
-                notifier.log_subscribers.insert(id, (sender, filter));
+            LogsCommand::Subscribe(id, subscriber) => {
+                notifier.log_subscribers.insert(id, subscriber);
             }
             LogsCommand::Unsubscribe(id) => {
                 notifier.log_subscribers.remove(&id);
+            }
+            LogsCommand::Flush(done) => {
+                let _ = done.send(());
             }
         }
     }
@@ -489,14 +538,14 @@ async fn serve_log_subscriptions(store: Store, mut commands: mpsc::UnboundedRece
 
 struct LogsNotifier {
     store: Store,
-    log_subscribers: HashMap<String, (Sender<String>, LogSubscriptionFilter)>,
+    log_subscribers: HashMap<String, LogSubscriber>,
     last_head: Option<(BlockNumber, H256)>,
 }
 
 impl LogsNotifier {
     async fn new_head(&mut self, header: &BlockHeader) {
         self.log_subscribers
-            .retain(|_, (sender, _)| !sender.is_closed());
+            .retain(|_, subscriber| !subscriber.unsubscribed() && !subscriber.sender.is_closed());
         // A head whose logs could not be read is retried from the same previous head.
         if self.log_subscribers.is_empty() || self.notify_logs(self.last_head, header).await {
             self.last_head = Some((header.number, header.hash()));
@@ -541,10 +590,9 @@ impl LogsNotifier {
     }
 
     async fn matching_block_logs(&self, header: &BlockHeader) -> Result<Vec<RpcLog>, RpcErr> {
-        let covered = self
-            .log_subscribers
-            .values()
-            .any(|(_, filter)| filter.covers(header.number));
+        let covered = self.log_subscribers.values().any(|subscriber| {
+            !subscriber.unsubscribed() && subscriber.filter.covers(header.number)
+        });
         if !covered || header.logs_bloom.is_zero() {
             return Ok(Vec::new());
         }
@@ -554,9 +602,12 @@ impl LogsNotifier {
             .iter()
             .flat_map(|receipt| &receipt.logs)
             .any(|log| {
-                self.log_subscribers
-                    .values()
-                    .any(|(_, filter)| filter.matches(header.number, &log.address, &log.topics))
+                self.log_subscribers.values().any(|subscriber| {
+                    !subscriber.unsubscribed()
+                        && subscriber
+                            .filter
+                            .matches(header.number, &log.address, &log.topics)
+                })
             });
         if !matched {
             return Ok(Vec::new());
@@ -630,14 +681,15 @@ impl LogsNotifier {
 
 /// One queue entry per block per subscriber, so a busy block fits the channel.
 fn fan_out_logs(
-    subscribers: &mut HashMap<String, (Sender<String>, LogSubscriptionFilter)>,
+    subscribers: &mut HashMap<String, LogSubscriber>,
     logs: Vec<RpcLog>,
     removed: bool,
 ) {
     let mut serialized: Vec<Option<String>> = vec![None; logs.len()];
     let mut dead_ids: Vec<String> = Vec::new();
 
-    for (sub_id, (sender, filter)) in subscribers.iter() {
+    for (sub_id, subscriber) in subscribers.iter() {
+        let LogSubscriber { sender, filter, .. } = subscriber;
         if sender.is_closed() {
             dead_ids.push(sub_id.clone());
             continue;
@@ -665,6 +717,12 @@ fn fan_out_logs(
             batch.push_str(&subscription_notification(sub_id, json));
         }
         if batch.is_empty() {
+            continue;
+        }
+        // Checked last, after the block's logs were read: an unsubscribe does not wait
+        // for this task.
+        if subscriber.unsubscribed() {
+            dead_ids.push(sub_id.clone());
             continue;
         }
         match sender.try_send(batch) {

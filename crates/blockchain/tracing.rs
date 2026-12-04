@@ -5,17 +5,35 @@ use ethrex_common::{
     tracing::{CallTrace, OpcodeTraceResult, PrestateResult},
     types::{Block, BlockHeader, BlockNumber, GenericTransaction},
 };
+use ethrex_crypto::NativeCrypto;
 use ethrex_storage::Store;
 use ethrex_vm::tracing::OpcodeTracerConfig;
 use ethrex_vm::{Evm, EvmError};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::{
-    Blockchain,
+    Blockchain, BlockchainType,
     error::ChainError,
+    new_evm,
     vm::{ReplayedVmDatabase, StateOverride, StoreVmDatabase},
 };
+
+/// The blocks a trace has to re-execute to rebuild the state its block runs on: the
+/// ancestors whose state is not stored, newest first, down to the newest one whose state
+/// is, which `base` is the header of.
+pub struct TraceParents {
+    base: BlockHeader,
+    missing: Vec<Block>,
+}
+
+/// A cancellation check over `cancelled`, in the form the EVM takes.
+fn cancel_check(cancelled: &AtomicBool) -> impl Fn() -> bool + Sync + '_ {
+    move || cancelled.load(Ordering::Acquire)
+}
 
 /// The geth override sets applied to a `debug_traceCall`. `Default` means "no
 /// overrides", which is every other tracing entry point.
@@ -165,12 +183,18 @@ impl Blockchain {
         let Some(block) = self.storage.get_block_by_hash(block_hash).await? else {
             return Err(ChainError::Custom("Block not Found".to_string()));
         };
-        let mut vm = self
-            .rebuild_parent_state(block.header.parent_hash, reexec)
+        let (mut replay, base_db) = self
+            .rebuild_parent_state_with_db(block.header.parent_hash, reexec)
             .await?;
-        // Run the block until the transaction we want to trace
-        vm.rerun_block(&block, Some(tx_index))?;
-        // Trace the transaction
+        // Run the block until the transaction we want to trace, then trace it against a
+        // fresh cache over that state, so the accounts the earlier transactions loaded do
+        // not show up as accounts this one touched.
+        replay.rerun_block(&block, Some(tx_index))?;
+        let mut vm = self.new_evm(ReplayedVmDatabase::new(
+            base_db,
+            replay.get_state_transitions()?,
+        ))?;
+        drop(replay);
         timeout_trace_operation(timeout, move || {
             vm.trace_tx_prestate(&block, tx_index, diff_mode, include_empty)
         })
@@ -191,11 +215,21 @@ impl Blockchain {
         diff_mode: bool,
         include_empty: bool,
     ) -> Result<Vec<(H256, PrestateResult)>, ChainError> {
-        let mut vm = self
-            .rebuild_parent_state(block.header.parent_hash, reexec)
+        let (replay, base_db) = self
+            .rebuild_parent_state_with_db(block.header.parent_hash, reexec)
             .await?;
+        let blockchain_type = self.options.r#type.clone();
         timeout_trace_operation(timeout, move || {
-            vm.trace_block_prestate(&block, diff_mode, include_empty)
+            trace_block_prestate_isolated(
+                &blockchain_type,
+                replay,
+                base_db,
+                &block,
+                diff_mode,
+                include_empty,
+                None,
+            )
+            .map(|(traces, _)| traces)
         })
         .await
     }
@@ -431,46 +465,162 @@ impl Blockchain {
         parent_hash: H256,
         reexec: u32,
     ) -> Result<(Evm, StoreVmDatabase), ChainError> {
-        // Check if we need to re-execute parent blocks
-        let blocks_to_re_execute =
-            get_missing_state_parents(parent_hash, &self.storage, reexec).await?;
-        // Base our Evm's state on the newest parent block which's state we have available
-        let parent_hash = blocks_to_re_execute
-            .last()
-            .map(|b| b.header.parent_hash)
-            .unwrap_or(parent_hash);
+        let parents = self.trace_parents(parent_hash, reexec).await?;
+        self.replay_parents(parents, None)
+    }
+
+    /// The blocks to re-execute to rebuild the state of block `parent_hash`, at most
+    /// `reexec` of them. Only headers are read until a stored state is found, and only the
+    /// blocks to re-execute have their bodies read.
+    pub async fn trace_parents(
+        &self,
+        parent_hash: H256,
+        reexec: u32,
+    ) -> Result<TraceParents, ChainError> {
+        get_missing_state_parents(parent_hash, &self.storage, reexec).await
+    }
+
+    /// Re-executes `parents` over the newest stored state they lead to, returning an `Evm`
+    /// holding the rebuilt state and the [`StoreVmDatabase`] it reads through
+    /// (see [`Self::rebuild_parent_state_with_db`] for why that database matters). Gives
+    /// up between transactions once `cancel` returns true.
+    fn replay_parents(
+        &self,
+        parents: TraceParents,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<(Evm, StoreVmDatabase), ChainError> {
         // Cache block hashes for all parent blocks so we can access them during execution
-        let block_hash_cache = blocks_to_re_execute
+        let block_hash_cache = parents
+            .missing
             .iter()
             .map(|b| (b.header.number, b.hash()))
             .collect();
-        let parent_header = self
-            .storage
-            .get_block_header_by_hash(parent_hash)?
-            .ok_or(ChainError::ParentNotFound)?;
         let vm_db = StoreVmDatabase::new_with_block_hash_cache(
             self.storage.clone(),
-            parent_header,
+            parents.base,
             block_hash_cache,
         )?;
         let mut vm = self.new_evm(vm_db.clone())?;
         // Run parents to rebuild pre-state
-        for block in blocks_to_re_execute.iter().rev() {
-            vm.rerun_block(block, None)?;
+        for block in parents.missing.iter().rev() {
+            vm.rerun_block_with_cancel(block, None, cancel)?;
         }
         Ok((vm, vm_db))
     }
+
+    /// Traces every transaction of `block` with the callTracer, oldest to newest, after
+    /// re-executing `parents`, on the calling thread. Gives up, between transactions or
+    /// inside one at its next jump, once `cancelled` is set.
+    pub fn trace_block_calls_with_cancel(
+        &self,
+        block: &Block,
+        parents: TraceParents,
+        only_top_call: bool,
+        with_log: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<(H256, CallTrace)>, ChainError> {
+        let check = cancel_check(cancelled);
+        let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
+        let (mut vm, _) = self.replay_parents(parents, cancel)?;
+        Ok(vm.trace_block_calls_with_cancel(block, only_top_call, with_log, cancel)?)
+    }
+
+    /// [`Self::trace_block_calls_with_cancel`] with the prestateTracer. Each transaction
+    /// runs against a fresh cache over the state the ones before it left, so its trace
+    /// holds only the accounts and slots it touched.
+    pub fn trace_block_prestate_with_cancel(
+        &self,
+        block: &Block,
+        parents: TraceParents,
+        diff_mode: bool,
+        include_empty: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<(H256, PrestateResult)>, ChainError> {
+        let check = cancel_check(cancelled);
+        let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
+        let (replay, base_db) = self.replay_parents(parents, cancel)?;
+        let (traces, _) = trace_block_prestate_isolated(
+            &self.options.r#type,
+            replay,
+            base_db,
+            block,
+            diff_mode,
+            include_empty,
+            cancel,
+        )?;
+        Ok(traces)
+    }
+
+    /// [`Self::trace_block_calls_with_cancel`] with the opcode (EIP-3155) tracer.
+    pub fn trace_block_opcodes_with_cancel(
+        &self,
+        block: &Block,
+        parents: TraceParents,
+        cfg: OpcodeTracerConfig,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<(H256, OpcodeTraceResult)>, ChainError> {
+        let check = cancel_check(cancelled);
+        let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
+        let (mut vm, _) = self.replay_parents(parents, cancel)?;
+        Ok(vm.trace_block_opcodes_with_cancel(block, cfg, cancel)?)
+    }
+}
+
+/// The block's parent state with the changes of the transactions traced so far.
+type LayeredState = ReplayedVmDatabase<StoreVmDatabase>;
+
+/// Traces every transaction of `block` with the prestateTracer. `replay` holds the
+/// block's parent state over `base_db`, as [`Blockchain::replay_parents`] returns them.
+///
+/// Each transaction runs on a fresh cache over that state changed by the block's system
+/// calls and the transactions before it, held as a [`ReplayedVmDatabase`] that takes each
+/// transaction's changes as it finishes. A transaction's trace therefore holds exactly the
+/// accounts and slots it loaded, never ones an earlier transaction left in a shared cache,
+/// and no transaction copies the state the earlier ones built. Also returns that database
+/// after the last transaction.
+fn trace_block_prestate_isolated(
+    blockchain_type: &BlockchainType,
+    mut replay: Evm,
+    base_db: StoreVmDatabase,
+    block: &Block,
+    diff_mode: bool,
+    include_empty: bool,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(Vec<(H256, PrestateResult)>, LayeredState), EvmError> {
+    // The block's system calls, which run before its first transaction.
+    replay.rerun_block_with_cancel(block, Some(0), cancel)?;
+    let mut state = ReplayedVmDatabase::new(base_db, replay.get_state_transitions()?);
+    drop(replay);
+    let mut traces = Vec::with_capacity(block.body.transactions.len());
+    for (index, tx) in block.body.transactions.iter().enumerate() {
+        if cancel.is_some_and(|cancelled| cancelled()) {
+            return Err(EvmError::Custom("execution cancelled".to_string()));
+        }
+        let mut vm = new_evm(blockchain_type, state.clone())?;
+        let trace =
+            vm.trace_tx_prestate_with_cancel(block, index, diff_mode, include_empty, cancel)?;
+        let updates = vm.get_state_transitions()?;
+        // The `Evm` holds a clone of `state`; dropping it first lets `extend` change the
+        // maps in place instead of copying them.
+        drop(vm);
+        state.extend(updates);
+        traces.push((tx.hash(&NativeCrypto), trace));
+    }
+    Ok((traces, state))
 }
 
 /// Returns a list of all the parent blocks (starting from parent hash) who's state we don't have stored.
 /// The list will be sorted from newer to older
 /// We might be missing this state due to using batch execute or other methods while syncing the chain
 /// If we are not able to find a parent block with state after going through the amount of blocks given by `reexec` an error will be returned
+///
+/// Each block's header is read first: the block whose state is stored ends the walk on
+/// its header alone, and only the blocks to re-execute have their bodies read.
 async fn get_missing_state_parents(
     mut parent_hash: H256,
     store: &Store,
     reexec: u32,
-) -> Result<Vec<Block>, ChainError> {
+) -> Result<TraceParents, ChainError> {
     let mut missing_state_parents = Vec::new();
     loop {
         if missing_state_parents.len() > reexec as usize {
@@ -478,17 +628,22 @@ async fn get_missing_state_parents(
                 "Exceeded max amount of blocks to re-execute for tracing".to_string(),
             ));
         }
-        let Some(parent_block) = store.get_block_by_hash(parent_hash).await? else {
+        let Some(header) = store.get_block_header_by_hash(parent_hash)? else {
             return Err(ChainError::Custom("Parent Block not Found".to_string()));
         };
-        if store.has_state_root(parent_block.header.state_root)? {
-            break;
+        if store.has_state_root(header.state_root)? {
+            return Ok(TraceParents {
+                base: header,
+                missing: missing_state_parents,
+            });
         }
-        parent_hash = parent_block.header.parent_hash;
+        let Some(body) = store.get_block_body_by_hash(parent_hash).await? else {
+            return Err(ChainError::Custom("Parent Block not Found".to_string()));
+        };
+        parent_hash = header.parent_hash;
         // Add parent to re-execute list
-        missing_state_parents.push(parent_block);
+        missing_state_parents.push(Block::new(header, body));
     }
-    Ok(missing_state_parents)
 }
 
 /// Runs the given evm trace operation, aborting if it takes more than the time given by `tiemout`
@@ -503,4 +658,403 @@ where
             .map_err(|_| ChainError::Custom("Tracing Timeout".to_string()))?
             .map_err(|_| ChainError::Custom("Unexpected Runtime Error".to_string()))??,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use bytes::Bytes;
+    use ethrex_common::{
+        U256,
+        types::{BlockBody, EIP1559Transaction, Genesis, GenesisAccount, Transaction, TxKind},
+    };
+    use ethrex_storage::EngineType;
+    use std::sync::atomic::AtomicUsize;
+
+    const SENDER: Address = Address::repeat_byte(0x5e);
+    const COINBASE: Address = Address::repeat_byte(0xcb);
+    const RECIPIENT: Address = Address::repeat_byte(0xe1);
+    /// With 64 bytes of calldata `SSTORE(calldata[0..32], calldata[32..64])`, otherwise
+    /// returns `SLOAD(calldata[0..32])`; holds slot 1.
+    const SLOTS: Address = Address::repeat_byte(0xc1);
+    /// `SSTORE(0, 1)`, then `REVERT`.
+    const REVERTER: Address = Address::repeat_byte(0xc3);
+    /// `SELFDESTRUCT(0xbe)`; holds slot 0 and a balance.
+    const DESTRUCTIBLE: Address = Address::repeat_byte(0xc4);
+    /// `JUMPDEST; PUSH1 0; JUMP`, forever.
+    const LOOP: Address = Address::repeat_byte(0xc5);
+
+    fn word(n: u64) -> [u8; 32] {
+        H256::from_low_u64_be(n).0
+    }
+
+    fn contract(code: &str, storage: &[(u64, u64)], balance: u64) -> GenesisAccount {
+        GenesisAccount {
+            code: Bytes::from(bytes(code)),
+            storage: storage
+                .iter()
+                .map(|(key, value)| (U256::from(*key), U256::from(*value)))
+                .collect(),
+            balance: U256::from(balance),
+            nonce: 1,
+        }
+    }
+
+    /// A store at the test genesis with the contracts above, Cancun and later forks
+    /// dropped when `pre_cancun`, so `SELFDESTRUCT` deletes an existing account.
+    async fn store(pre_cancun: bool) -> (Store, BlockHeader) {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/genesis/l1.json");
+        let mut genesis = Genesis::try_from(path.as_path()).unwrap();
+        if pre_cancun {
+            genesis.config.cancun_time = None;
+            genesis.config.prague_time = None;
+            genesis.config.osaka_time = None;
+        }
+        genesis.alloc.insert(
+            SENDER,
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: Default::default(),
+                balance: U256::from(10u64).pow(U256::from(21)),
+                nonce: 0,
+            },
+        );
+        genesis.alloc.insert(
+            SLOTS,
+            contract(
+                "366040146013576000355460005260206000f35b6020356000355500",
+                &[(1, 5)],
+                0,
+            ),
+        );
+        genesis
+            .alloc
+            .insert(REVERTER, contract("600160005560006000fd", &[], 0));
+        genesis
+            .alloc
+            .insert(DESTRUCTIBLE, contract("60beff", &[(0, 7)], 1_000));
+        genesis.alloc.insert(LOOP, contract("5b600056", &[], 0));
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let header = store.get_block_header(0).unwrap().unwrap();
+        (store, header)
+    }
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn tx(nonce: u64, to: TxKind, value: u64, data: Vec<u8>, gas: u64) -> Transaction {
+        let tx = EIP1559Transaction {
+            chain_id: 9,
+            nonce,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 1_000_000_000,
+            gas_limit: gas,
+            to,
+            value: U256::from(value),
+            data: Bytes::from(data),
+            ..Default::default()
+        };
+        tx.sender_cache.set(SENDER).unwrap();
+        Transaction::EIP1559Transaction(tx)
+    }
+
+    fn new_block(parent: &BlockHeader, pre_cancun: bool, transactions: Vec<Transaction>) -> Block {
+        let header = BlockHeader {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            timestamp: parent.timestamp + 12,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(7),
+            coinbase: COINBASE,
+            parent_beacon_block_root: (!pre_cancun).then(|| H256::repeat_byte(0x99)),
+            excess_blob_gas: (!pre_cancun).then_some(0),
+            blob_gas_used: (!pre_cancun).then_some(0),
+            ..Default::default()
+        };
+        Block::new(
+            header,
+            BlockBody {
+                transactions,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Account creation by transfer, an overwrite and a new slot, a read of the slot an
+    /// earlier transaction wrote, a revert, a self-destruct, a transfer to the destroyed
+    /// address, a contract creation, a slot cleared, and a read of a slot written before
+    /// another slot of the same account changed.
+    fn mixed_block(parent: &BlockHeader, pre_cancun: bool) -> Block {
+        let store_call = |nonce, slot: u64, value: u64| {
+            tx(
+                nonce,
+                TxKind::Call(SLOTS),
+                0,
+                [word(slot), word(value)].concat(),
+                100_000,
+            )
+        };
+        let read_call =
+            |nonce, slot: u64| tx(nonce, TxKind::Call(SLOTS), 0, word(slot).to_vec(), 100_000);
+        new_block(
+            parent,
+            pre_cancun,
+            vec![
+                tx(0, TxKind::Call(RECIPIENT), 1, vec![], 21_000),
+                store_call(1, 1, 9),
+                store_call(2, 2, 4),
+                read_call(3, 1),
+                tx(4, TxKind::Call(REVERTER), 0, vec![], 100_000),
+                tx(5, TxKind::Call(DESTRUCTIBLE), 0, vec![], 100_000),
+                tx(6, TxKind::Call(DESTRUCTIBLE), 3, vec![], 100_000),
+                tx(7, TxKind::Create, 0, bytes("602a60005560006000f3"), 200_000),
+                store_call(8, 1, 0),
+                read_call(9, 2),
+            ],
+        )
+    }
+
+    fn render(result: &PrestateResult) -> String {
+        format!("{result:?}")
+    }
+
+    /// Transaction `index` of `block` traced alone, on a fresh cache over the state the
+    /// block's system calls and earlier transactions left on top of `parent`.
+    fn traced_alone(
+        blockchain: &Blockchain,
+        parent: &BlockHeader,
+        block: &Block,
+        index: usize,
+        diff_mode: bool,
+        include_empty: bool,
+    ) -> PrestateResult {
+        let base = StoreVmDatabase::new(blockchain.storage.clone(), parent.clone()).unwrap();
+        let mut replay = blockchain.new_evm(base.clone()).unwrap();
+        replay.rerun_block(block, Some(index)).unwrap();
+        let replayed = ReplayedVmDatabase::new(base, replay.get_state_transitions().unwrap());
+        let mut vm = blockchain.new_evm(replayed).unwrap();
+        vm.trace_tx_prestate(block, index, diff_mode, include_empty)
+            .unwrap()
+    }
+
+    /// Each transaction's prestate trace in a block trace SHALL equal that transaction
+    /// traced alone on a fresh cache at its pre-state, in diff and non-diff modes, both
+    /// with Cancun's `SELFDESTRUCT` and with the one that deletes accounts.
+    #[tokio::test]
+    async fn block_prestate_traces_match_each_transaction_traced_alone() {
+        for pre_cancun in [false, true] {
+            let (store, genesis) = store(pre_cancun).await;
+            let blockchain = Blockchain::default_with_store(store);
+            let block = mixed_block(&genesis, pre_cancun);
+            for (diff_mode, include_empty) in [(false, false), (false, true), (true, false)] {
+                let parents = blockchain.trace_parents(genesis.hash(), 0).await.unwrap();
+                let traces = blockchain
+                    .trace_block_prestate_with_cancel(
+                        &block,
+                        parents,
+                        diff_mode,
+                        include_empty,
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
+                assert_eq!(traces.len(), block.body.transactions.len());
+                for (index, (hash, trace)) in traces.iter().enumerate() {
+                    assert_eq!(*hash, block.body.transactions[index].hash(&NativeCrypto));
+                    let alone = traced_alone(
+                        &blockchain,
+                        &genesis,
+                        &block,
+                        index,
+                        diff_mode,
+                        include_empty,
+                    );
+                    assert_eq!(
+                        render(trace),
+                        render(&alone),
+                        "pre_cancun {pre_cancun}, diff {diff_mode}, include_empty \
+                         {include_empty}, tx {index}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The changes the block trace layers transaction by transaction SHALL add up to the
+    /// block's own: applied to the parent state they give the root a plain re-execution
+    /// of the block gives.
+    #[tokio::test]
+    async fn layered_transaction_changes_add_up_to_the_block() {
+        for pre_cancun in [false, true] {
+            let (store, genesis) = store(pre_cancun).await;
+            let blockchain = Blockchain::default_with_store(store.clone());
+            let block = mixed_block(&genesis, pre_cancun);
+            let parents = blockchain.trace_parents(genesis.hash(), 0).await.unwrap();
+            let (replay, base_db) = blockchain.replay_parents(parents, None).unwrap();
+            let (_, state) = trace_block_prestate_isolated(
+                &blockchain.options.r#type,
+                replay,
+                base_db,
+                &block,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+            let layered = store
+                .apply_account_updates_batch(genesis.hash(), &state.updates_vec())
+                .unwrap()
+                .unwrap()
+                .state_trie_hash;
+
+            let base = StoreVmDatabase::new(store.clone(), genesis.clone()).unwrap();
+            let mut vm = blockchain.new_evm(base).unwrap();
+            vm.rerun_block(&block, None).unwrap();
+            let whole = store
+                .apply_account_updates_batch(genesis.hash(), &vm.get_state_transitions().unwrap())
+                .unwrap()
+                .unwrap()
+                .state_trie_hash;
+            assert_eq!(layered, whole, "pre_cancun {pre_cancun}");
+            assert_ne!(layered, genesis.state_root);
+        }
+    }
+
+    /// A non-diff block trace SHALL NOT report, for a transaction, the accounts only an
+    /// earlier transaction touched, which a cache shared across the block does; and in
+    /// diff mode, which that shared cache already filters, both SHALL agree.
+    #[tokio::test]
+    async fn accounts_of_earlier_transactions_stay_out_of_later_traces() {
+        let (store, genesis) = store(false).await;
+        let blockchain = Blockchain::default_with_store(store);
+        let block = mixed_block(&genesis, false);
+        let genesis_hash = genesis.hash();
+        let shared_cache = async |diff_mode| {
+            let parents = blockchain.trace_parents(genesis_hash, 0).await.unwrap();
+            let (mut vm, _) = blockchain.replay_parents(parents, None).unwrap();
+            vm.trace_block_prestate(&block, diff_mode, false).unwrap()
+        };
+        let isolated = async |diff_mode| {
+            let parents = blockchain.trace_parents(genesis_hash, 0).await.unwrap();
+            blockchain
+                .trace_block_prestate_with_cancel(
+                    &block,
+                    parents,
+                    diff_mode,
+                    false,
+                    &AtomicBool::new(false),
+                )
+                .unwrap()
+        };
+        let accounts = |result: &PrestateResult| match result {
+            PrestateResult::Prestate(trace) => trace.keys().copied().collect::<Vec<_>>(),
+            PrestateResult::Diff(_) => unreachable!(),
+        };
+        let shared = shared_cache(false).await;
+        let own = isolated(false).await;
+        // The read of the slot an earlier transaction wrote.
+        let read = 3;
+        assert!(accounts(&shared[read].1).contains(&RECIPIENT));
+        assert!(!accounts(&own[read].1).contains(&RECIPIENT));
+        assert!(!accounts(&own[read].1).contains(&REVERTER));
+        assert!(accounts(&own[read].1).contains(&SLOTS));
+        let PrestateResult::Prestate(trace) = &own[read].1 else {
+            unreachable!()
+        };
+        assert_eq!(
+            trace[&SLOTS].storage.get(&H256::from_low_u64_be(1)),
+            Some(&H256::from_low_u64_be(9)),
+            "the slot holds what the earlier transaction wrote"
+        );
+
+        let shared = shared_cache(true).await;
+        let own = isolated(true).await;
+        for (index, ((_, shared), (_, own))) in shared.iter().zip(&own).enumerate() {
+            assert_eq!(render(shared), render(own), "tx {index}");
+        }
+    }
+
+    /// A block trace SHALL give up before the next transaction once its flag is set, and
+    /// inside a transaction at its next jump.
+    #[tokio::test]
+    async fn cancelled_traces_give_up() {
+        let (store, genesis) = store(false).await;
+        let blockchain = Blockchain::default_with_store(store);
+        let block = mixed_block(&genesis, false);
+        let parents = blockchain.trace_parents(genesis.hash(), 0).await.unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            blockchain
+                .trace_block_prestate_with_cancel(&block, parents, false, false, &cancelled)
+                .is_err()
+        );
+        let parents = blockchain.trace_parents(genesis.hash(), 0).await.unwrap();
+        assert!(
+            blockchain
+                .trace_block_calls_with_cancel(&block, parents, false, false, &cancelled)
+                .is_err()
+        );
+        let parents = blockchain.trace_parents(genesis.hash(), 0).await.unwrap();
+        assert!(
+            blockchain
+                .trace_block_opcodes_with_cancel(
+                    &block,
+                    parents,
+                    OpcodeTracerConfig::default(),
+                    &cancelled,
+                )
+                .is_err()
+        );
+
+        // One transaction that loops until its gas runs out: the check before it passes,
+        // the first one at a jump does not.
+        let looping = new_block(
+            &genesis,
+            false,
+            vec![tx(0, TxKind::Call(LOOP), 0, vec![], 16_000_000)],
+        );
+        let checks = AtomicUsize::new(0);
+        let check = || checks.fetch_add(1, Ordering::Relaxed) >= 1;
+        let parents = blockchain.trace_parents(genesis.hash(), 0).await.unwrap();
+        let (mut vm, _) = blockchain.replay_parents(parents, None).unwrap();
+        assert!(
+            vm.trace_block_calls_with_cancel(&looping, false, false, Some(&check))
+                .is_err()
+        );
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+    }
+
+    /// The walk back to a stored state SHALL stop at the newest block whose state is
+    /// stored without reading its body, and SHALL read the body of every block to
+    /// re-execute.
+    #[tokio::test]
+    async fn the_walk_to_a_stored_state_reads_only_the_bodies_it_replays() {
+        let (store, genesis) = store(false).await;
+        let blockchain = Blockchain::default_with_store(store.clone());
+        // Block 1 is stored without its state: tracing block 2 re-executes it.
+        let first = mixed_block(&genesis, false);
+        store.add_block(first.clone()).await.unwrap();
+        let parents = blockchain.trace_parents(first.hash(), 4).await.unwrap();
+        assert_eq!(parents.base.hash(), genesis.hash());
+        assert_eq!(parents.missing.len(), 1);
+        assert_eq!(parents.missing[0].hash(), first.hash());
+        assert_eq!(parents.missing[0].body, first.body);
+        // The genesis body is never needed, so a store without it still answers.
+        let parents = blockchain.trace_parents(genesis.hash(), 0).await.unwrap();
+        assert!(parents.missing.is_empty());
+        assert!(blockchain.trace_parents(first.hash(), 0).await.is_err());
+        assert!(
+            blockchain
+                .trace_parents(H256::repeat_byte(0x42), 4)
+                .await
+                .is_err()
+        );
+    }
 }
