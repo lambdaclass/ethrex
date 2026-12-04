@@ -20,7 +20,7 @@ Every byte a peer sends goes through the RLP decoder (`crates/common/rlp`) and t
 code (`crates/networking/p2p/rlpx`): the handshake, the frame codec and the eth/snap/p2p
 message decoders. A panic, a hang or an unbounded allocation there can be triggered by
 any peer, so these decoders have coverage-guided fuzz targets ([cargo-fuzz] and
-libFuzzer, with AddressSanitizer) in [`fuzz/`](https://github.com/lambdaclass/ethrex/tree/main/fuzz).
+libFuzzer, with AddressSanitizer) in `fuzz/` at the repository root.
 
 | Target | What it feeds | Into |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ minimized input, next to the fix.
 
 ### CI
 
-[`pr-daily_fuzz.yaml`](https://github.com/lambdaclass/ethrex/blob/main/.github/workflows/pr-daily_fuzz.yaml)
+`.github/workflows/pr-daily_fuzz.yaml`
 builds the targets, runs the checks above and fuzzes each target for 60 s on pull
 requests that touch `crates/common/rlp`, `crates/common/types`,
 `crates/networking/p2p/rlpx` or `fuzz/`. Every night it fuzzes each target for 10
