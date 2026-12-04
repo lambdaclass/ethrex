@@ -1563,6 +1563,43 @@ mod tests {
         assert_eq!(left, Some((start, end)));
     }
 
+    // The account at 0x1010..10 is the only one under nibble 1: a leaf that holds the rest
+    // of its hash, on the path of any chunk start beginning with 0x1.
+    #[test]
+    fn absence_proof_with_compressed_leaf_after_start_is_rejected() {
+        let (root, trie, _) = low_state();
+        let mut start = H256::zero();
+        start.0[0] = 0x10;
+        let end = H256([0xff; 32]);
+        let proof: Vec<Bytes> = trie
+            .get_proof(&start.0)
+            .unwrap()
+            .into_iter()
+            .map(Bytes::from)
+            .collect();
+        let (accounts, left) = process_account_range_response(root, start, end, vec![], &proof);
+        assert!(accounts.is_empty());
+        assert_eq!(left, Some((start, end)));
+    }
+
+    #[test]
+    fn absence_proof_after_compressed_leaf_completes_chunk() {
+        let (root, trie, _) = low_state();
+        let mut start = H256::zero();
+        start.0[0] = 0x10;
+        start.0[1] = 0x20;
+        let end = H256([0xff; 32]);
+        let proof: Vec<Bytes> = trie
+            .get_proof(&start.0)
+            .unwrap()
+            .into_iter()
+            .map(Bytes::from)
+            .collect();
+        let (accounts, left) = process_account_range_response(root, start, end, vec![], &proof);
+        assert!(accounts.is_empty());
+        assert_eq!(left, None);
+    }
+
     #[test]
     fn whole_range_without_proof_completes_chunk() {
         let (root, _, units) = low_state();
