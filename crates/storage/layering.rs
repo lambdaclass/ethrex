@@ -117,7 +117,66 @@ struct TrieLayer {
     block_number: BlockNumber,
     /// Hash of the block whose post-state this layer represents.
     block_hash: H256,
+    /// Accounts whose storage this layer wipes: every storage slot of the account that this
+    /// layer does not write reads as absent from this layer on, whatever older layers and the
+    /// flat tables hold. Built from the [`storage_wipe_marker`] entries of the layer's batch.
+    storage_wipes: Vec<H256>,
 }
+
+/// The nibble that marks a storage wipe in a layer batch. It is no nibble of a trie path
+/// (those are 0 to 15, and 16 ends a leaf), so the marker's key names no trie node.
+const STORAGE_WIPE_NIBBLE: u8 = 18;
+
+/// The storage-trie update that marks the wipe of its account's storage: placed among the
+/// account's storage updates, as a path of the account's storage trie, it reaches
+/// [`TrieLayerCache::put_batch`] as the account's storage prefix followed by
+/// [`STORAGE_WIPE_NIBBLE`]. The layer then reads every slot of the account it does not
+/// write as absent, and its commit deletes the account's flat storage rows before writing
+/// the layer's own (see `commit_to_disk`).
+///
+/// A wipe is what a storage trie restarted from the empty root needs: the new trie's own
+/// changes never name the slots it dropped, and flat reads look slots up by key.
+pub fn storage_wipe_marker() -> (Nibbles, Vec<u8>) {
+    (Nibbles::from_hex(vec![STORAGE_WIPE_NIBBLE]), Vec::new())
+}
+
+/// The account whose storage wipe `key` marks, if `key` is a [`storage_wipe_marker`] with
+/// its account prefix applied.
+fn storage_wipe_of(key: &[u8]) -> Option<H256> {
+    if key.len() != 67 || key[64] != 16 || key[65] != 17 || key[66] != STORAGE_WIPE_NIBBLE {
+        return None;
+    }
+    Some(account_of_nibbles(&key[..64]))
+}
+
+/// Packs the 64 nibbles of a hashed address back into its 32 bytes.
+fn account_of_nibbles(nibbles: &[u8]) -> H256 {
+    let mut account = [0u8; 32];
+    for (byte, pair) in account.iter_mut().zip(nibbles.chunks_exact(2)) {
+        *byte = (pair[0] << 4) | (pair[1] & 0x0f);
+    }
+    H256(account)
+}
+
+/// The account whose storage `key` is a flat leaf of, if `key` is a 131-byte storage leaf.
+pub(crate) fn storage_leaf_account(key: &[u8]) -> Option<H256> {
+    (key.len() == 131).then(|| account_of_nibbles(&key[..64]))
+}
+
+/// The keys of `account`'s flat storage rows: the range from the account's storage prefix to
+/// the prefix of the next nibble, end excluded.
+pub(crate) fn storage_flat_range(account: &H256) -> ([u8; 66], [u8; 66]) {
+    let mut start = [0u8; 66];
+    start[..65].copy_from_slice(&account_leaf_key(account));
+    start[65] = 17;
+    let mut end = start;
+    end[65] = 18;
+    (start, end)
+}
+
+/// What a lookup returns for a slot of an account a layer of its chain wiped and no newer
+/// layer wrote: an empty value, as for a deleted key.
+static WIPED_SLOT: Vec<u8> = Vec::new();
 
 /// The layers a lookup from one state root visits, newest to oldest: the layer at that root,
 /// then each parent that is still a layer in the same cache.
@@ -140,6 +199,9 @@ struct ResolvedChain {
     /// with that id, or [`NOT_IN_CHAIN`]. Empty when the chain is not monotonic, or when its
     /// ids are too spread out for a table; ids are then found by binary search.
     positions: Box<[u32]>,
+    /// For each account some layer of the chain wipes, the position in `layers` of the
+    /// newest such layer.
+    wipes: FxHashMap<H256, usize>,
 }
 
 /// Marks an id of [`ResolvedChain::positions`] that belongs to no layer of the chain.
@@ -172,13 +234,49 @@ impl ResolvedChain {
         } else {
             Box::default()
         };
+        let mut wipes = FxHashMap::default();
+        for (position, layer) in layers.iter().enumerate() {
+            for account in &layer.storage_wipes {
+                wipes.entry(*account).or_insert(position);
+            }
+        }
         Self {
             layers: layers.into(),
             cyclic,
             monotonic,
             min_id,
             positions,
+            wipes,
         }
+    }
+
+    /// Whether the value a lookup of `key` found at chain position `found` (`None`: in no
+    /// layer) is hidden by a newer wipe of the key's account: a layer at or above `found`
+    /// would hold it, but a wipe of the account in a layer strictly newer than `found`, or
+    /// in any layer when nothing was found, drops it.
+    fn wiped(&self, key: &[u8], found: Option<usize>) -> bool {
+        if self.wipes.is_empty() {
+            return false;
+        }
+        let Some(account) = storage_leaf_account(key) else {
+            return false;
+        };
+        self.wipes
+            .get(&account)
+            .is_some_and(|&wipe| found.is_none_or(|found| wipe < found))
+    }
+
+    /// The position in `layers` of the layer of this (monotonic) chain with id `id`, if any.
+    fn position_with_id(&self, id: usize) -> Option<usize> {
+        let offset = id.checked_sub(self.min_id)?;
+        if self.positions.is_empty() {
+            return self.layers.binary_search_by(|layer| id.cmp(&layer.id)).ok();
+        }
+        let position = *self.positions.get(offset)?;
+        if position == NOT_IN_CHAIN {
+            return None;
+        }
+        usize::try_from(position).ok()
     }
 
     /// Whether lookups on this chain may go through the [`FlatIndex`]. They need the ids
@@ -188,40 +286,21 @@ impl ResolvedChain {
         self.monotonic && !self.cyclic
     }
 
-    /// The layer of this (monotonic) chain with id `id`, if any.
-    fn layer_with_id(&self, id: usize) -> Option<&TrieLayer> {
-        let offset = id.checked_sub(self.min_id)?;
-        if self.positions.is_empty() {
-            // Ids decrease along the chain.
-            let position = self
-                .layers
-                .binary_search_by(|layer| id.cmp(&layer.id))
-                .ok()?;
-            return self.layers.get(position).map(Arc::as_ref);
-        }
-        let position = *self.positions.get(offset)?;
-        if position == NOT_IN_CHAIN {
-            return None;
-        }
-        self.layers
-            .get(usize::try_from(position).ok()?)
-            .map(Arc::as_ref)
-    }
-
-    /// The layers of this (monotonic) chain with ids below `bound`: a suffix of the chain.
-    fn layers_below(&self, bound: usize) -> &[Arc<TrieLayer>] {
+    /// The start in `layers` of the layers of this (monotonic) chain with ids below
+    /// `bound`: a suffix of the chain.
+    fn start_below(&self, bound: usize) -> usize {
         if self.min_id >= bound {
-            return &[];
+            return self.layers.len();
         }
-        let start = self.layers.partition_point(|layer| layer.id >= bound);
-        self.layers.get(start..).unwrap_or_default()
+        self.layers.partition_point(|layer| layer.id >= bound)
     }
 
-    /// The lookup without the index: the first layer along the chain that holds `key`.
-    fn walk(&self, key: &[u8]) -> Option<&Vec<u8>> {
-        for layer in self.layers.iter() {
+    /// The lookup without the index: the first layer along the chain that holds `key`, and
+    /// its position.
+    fn walk(&self, key: &[u8]) -> Option<(usize, &Vec<u8>)> {
+        for (position, layer) in self.layers.iter().enumerate() {
             if let Some(value) = layer.nodes.get(key) {
-                return Some(value);
+                return Some((position, value));
             }
         }
         if self.cyclic {
@@ -721,6 +800,24 @@ impl TrieLayerCache {
             return Some(value);
         }
         let chain = entry.chain.get_or_init(|| self.resolve_chain(state_root));
+        let found = self.find_in_chain(entry, chain, key);
+        // A wipe newer than the layer that holds the slot, or a wipe and no layer holding it,
+        // drops the slot: it reads as deleted instead of falling through to older layers or
+        // to the flat tables, which still hold the account's slots from before the wipe.
+        if chain.wiped(key, found.map(|(position, _)| position)) {
+            return Some(&WIPED_SLOT);
+        }
+        found.map(|(_, value)| value)
+    }
+
+    /// [`Self::find`] below the layer at the root, which it already probed, ignoring wipes:
+    /// the newest layer of `chain` that holds `key`, with its position in the chain.
+    fn find_in_chain<'a>(
+        &self,
+        entry: &LayerEntry,
+        chain: &'a ResolvedChain,
+        key: &[u8],
+    ) -> Option<(usize, &'a Vec<u8>)> {
         let hash = self.index.hash(key);
         let shard = self
             .index
@@ -750,20 +847,21 @@ impl TrieLayerCache {
                 if id < retired_below {
                     break;
                 }
-                if let Some(layer) = chain.layer_with_id(id)
-                    && let Some(value) = layer.nodes.get(key)
+                if let Some(position) = chain.position_with_id(id)
+                    && let Some(value) = chain.layers[position].nodes.get(key)
                 {
-                    return Some(value);
+                    return Some((position, value));
                 }
             }
         }
         drop(shard);
         // No layer at or above the watermark holds the key. The ones below it, which the
         // index may no longer name, are the oldest of the chain: probe them in chain order.
-        chain
-            .layers_below(retired_below)
+        let start = chain.start_below(retired_below);
+        chain.layers[start..]
             .iter()
-            .find_map(|layer| layer.nodes.get(key))
+            .enumerate()
+            .find_map(|(offset, layer)| layer.nodes.get(key).map(|value| (start + offset, value)))
     }
 
     /// Collects the layers a lookup from `state_root` visits: the layer at `state_root`, then
@@ -904,14 +1002,20 @@ impl TrieLayerCache {
         // The index has to name the layer before any lookup can reach it. Other threads reach
         // it once this clone is published, this clone once it is in `layers` below.
         let id = self.index.next_layer_id();
-        let keys: Vec<&[u8]> = key_values.iter().map(|(path, _)| path.as_ref()).collect();
+        let mut storage_wipes = Vec::new();
+        let mut nodes: SeededHashMap<Vec<u8>, Vec<u8>> =
+            SeededHashMap::with_capacity_and_hasher(key_values.len(), SeededState::default());
+        for (path, value) in key_values {
+            match storage_wipe_of(path.as_ref()) {
+                Some(account) => storage_wipes.push(account),
+                None => {
+                    nodes.insert(path.into_vec(), value);
+                }
+            }
+        }
+        let keys: Vec<&[u8]> = nodes.keys().map(Vec::as_slice).collect();
         self.index.insert_layer(id, &keys);
         drop(keys);
-
-        let nodes: SeededHashMap<Vec<u8>, Vec<u8>> = key_values
-            .into_iter()
-            .map(|(path, value)| (path.into_vec(), value))
-            .collect();
 
         let entry = TrieLayer {
             nodes,
@@ -919,6 +1023,7 @@ impl TrieLayerCache {
             id,
             block_number,
             block_hash,
+            storage_wipes,
         };
         // The new layer can be the missing parent of a layer inserted before it.
         self.clear_chains();
@@ -1037,6 +1142,7 @@ impl TrieLayerCache {
                 block_hash: layer.block_hash,
                 parent_state_root: layer.parent,
                 nodes: layer.nodes.into_iter().collect(),
+                storage_wipes: layer.storage_wipes,
             })
             .collect();
         Some(committed)
@@ -1058,6 +1164,9 @@ pub struct CommittedLayer {
     pub parent_state_root: H256,
     /// Merged trie node updates in oldest-first order, ready for a sequential disk write.
     pub nodes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Accounts whose storage this block wiped: their flat storage rows are deleted before
+    /// `nodes` is written.
+    pub storage_wipes: Vec<H256>,
 }
 
 /// [`TrieDB`] adapter that checks in-memory diff-layers ([`TrieLayerCache`]) first,
@@ -1667,6 +1776,17 @@ impl Overlay {
     /// Iterates every overlay entry across the four CFs as `(cf, key, value)`. Used
     /// by the reconciliation step in `commit_to_disk` to fold overlay-only entries
     /// into the first new-chain commit.
+    /// The overlay's entries for `account`'s flat storage rows.
+    pub(crate) fn storage_flat_entries_of(
+        &self,
+        account: &H256,
+    ) -> impl Iterator<Item = (&Vec<u8>, &Option<Vec<u8>>)> {
+        let account = *account;
+        self.storage_flat
+            .iter()
+            .filter(move |(key, _)| storage_leaf_account(key) == Some(account))
+    }
+
     pub fn iter_all_entries(
         &self,
     ) -> impl Iterator<Item = (OverlayCf, &Vec<u8>, &Option<Vec<u8>>)> {
@@ -3398,6 +3518,7 @@ mod seeded_map_tests {
             id: 0,
             block_number: 0,
             block_hash: H256::zero(),
+            storage_wipes: Vec::new(),
         };
         assert_seeded(layer.nodes.hasher());
 

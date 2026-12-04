@@ -19,7 +19,7 @@ use crate::{
     journal::{FlatDiff, JournalEntry},
     layering::{
         Overlay, OverlayCf, TrieLayerCache, TrieWrapper, account_leaf_key,
-        prefixed_storage_leaf_key,
+        prefixed_storage_leaf_key, storage_flat_range, storage_leaf_account, storage_wipe_marker,
     },
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, BackendTrieDBLocked, classify_trie_key},
@@ -743,10 +743,27 @@ impl Default for StoreConfig {
 }
 
 /// Control messages for the FlatKeyValue generator
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 enum FKVGeneratorControlMessage {
-    Stop,
+    /// Pause generation. The generator answers on the channel once it holds no batch it
+    /// could still commit, so the sender's next read of the frontier and of the flat tables
+    /// sees everything the generator will write before the next `Continue`.
+    Stop(std::sync::mpsc::SyncSender<()>),
     Continue,
+}
+
+/// Pauses the flat-key-value generator and waits until it has parked (see
+/// [`FKVGeneratorControlMessage::Stop`]). Returns at once when no generator runs.
+fn stop_flatkeyvalue_generator(fkv_ctl: &SyncSender<FKVGeneratorControlMessage>) {
+    let (parked_tx, parked_rx) = sync_channel(1);
+    if fkv_ctl
+        .send(FKVGeneratorControlMessage::Stop(parked_tx))
+        .is_ok()
+    {
+        // An error means the generator dropped the message unanswered as it exited, which
+        // it does only after its last commit.
+        let _ = parked_rx.recv();
+    }
 }
 
 /// Byte budget for the in-memory bytecode cache.
@@ -3474,7 +3491,9 @@ impl Store {
             loop {
                 match rx.recv() {
                     Ok(FKVGeneratorControlMessage::Continue) => break,
-                    Ok(FKVGeneratorControlMessage::Stop) => {}
+                    Ok(FKVGeneratorControlMessage::Stop(parked)) => {
+                        let _ = parked.send(());
+                    }
                     Err(std::sync::mpsc::RecvError) => {
                         debug!("Closing FlatKeyValue generator.");
                         return;
@@ -3820,82 +3839,20 @@ impl Store {
         )?))
     }
 
-    /// `updates`, the changes of a storage trie rebuilt from the empty root after a wipe of
-    /// `account_hash`'s storage (`removed` or `removed_storage`), preceded by a deletion for
-    /// every slot of `wiped_root`, the storage trie the wipe dropped, as it stands at
-    /// `state_root`. A slot `updates` writes again gets no deletion.
+    /// Whether an update restarts `account`'s storage trie from the empty root, which the
+    /// layer it lands in has to record as a wipe ([`storage_wipe_marker`]).
     ///
-    /// A storage trie rebuilt from the empty root never visits the slots it dropped, so its
-    /// changes say nothing about them. Flat reads look a slot up by key, in the layer cache
-    /// and then in `STORAGE_FLATKEYVALUE`, without walking from the account's storage root,
-    /// so without these deletions every dropped slot stays readable once the account has a
-    /// non-empty storage trie again (an account destroyed and then re-created). The deletions
-    /// mask the dropped slots in the wiping block's layer and delete their flat rows when that
-    /// layer is committed, journaled like any other write so a reorg puts them back.
-    ///
-    /// The walk costs one read per node of the dropped trie. Since Cancun (EIP-6780 and
-    /// EIP-7610) execution never wipes storage that has reached the trie, so this runs only
-    /// for blocks before Cancun.
-    pub fn with_storage_wipe_deletions(
-        &self,
-        state_root: H256,
-        account_hash: H256,
-        wiped_root: H256,
-        updates: Vec<TrieNode>,
-    ) -> Result<Vec<TrieNode>, StoreError> {
-        if wiped_root == EMPTY_TRIE_HASH {
-            return Ok(updates);
-        }
-        let trie = self.open_storage_trie(account_hash, state_root, wiped_root)?;
-        let missing = |path: &Nibbles| {
-            StoreError::Custom(format!(
-                "storage trie {wiped_root:?} of account {account_hash:?} at state {state_root:?} \
-                 has no node at path {path:?}, so the slots its wipe drops cannot be deleted"
-            ))
-        };
-        let root = trie
-            .root_node()?
-            .ok_or_else(|| missing(&Nibbles::default()))?;
-        let rewritten: rustc_hash::FxHashSet<&[u8]> = updates
-            .iter()
-            .filter(|(path, _)| path.is_leaf())
-            .map(|(path, _)| path.as_ref())
-            .collect();
-        let mut deletions = Vec::new();
-        let mut stack = vec![(Nibbles::default(), root)];
-        while let Some((path, node)) = stack.pop() {
-            match node.as_ref() {
-                Node::Branch(branch) => {
-                    for (choice, child) in branch.choices.iter().enumerate() {
-                        if !child.is_valid() {
-                            continue;
-                        }
-                        let child_path = path.append_new(choice as u8);
-                        let child = child
-                            .get_node(trie.db(), child_path.clone())?
-                            .ok_or_else(|| missing(&child_path))?;
-                        stack.push((child_path, child));
-                    }
-                }
-                Node::Extension(extension) => {
-                    let child_path = path.concat(&extension.prefix);
-                    let child = extension
-                        .child
-                        .get_node(trie.db(), child_path.clone())?
-                        .ok_or_else(|| missing(&child_path))?;
-                    stack.push((child_path, child));
-                }
-                Node::Leaf(leaf) => {
-                    let slot = path.concat(&leaf.partial);
-                    if !rewritten.contains(slot.as_ref()) {
-                        deletions.push((slot, Vec::new()));
-                    }
-                }
-            }
-        }
-        drop(rewritten);
-        deletions.extend(updates);
-        Ok(deletions)
+    /// `old_root` is the account's storage root before the update. The update drops a
+    /// non-empty storage trie (`removed` or `removed_storage`), or it writes slots into an
+    /// empty one: a slot the account held before its storage became empty may still have a
+    /// flat row, left by a wipe committed before wipes deleted them, and a trie started from
+    /// the empty root never names it.
+    fn update_wipes_storage(update: &AccountUpdate, old_root: H256) -> bool {
+        let drops = (update.removed || update.removed_storage) && old_root != EMPTY_TRIE_HASH;
+        let starts_empty = !update.removed
+            && !update.added_storage.is_empty()
+            && (update.removed_storage || old_root == EMPTY_TRIE_HASH);
+        drops || starts_empty
     }
 
     pub fn apply_account_updates_from_trie_batch<'a>(
@@ -3934,22 +3891,11 @@ impl Store {
                     Some(encoded_state) => AccountState::decode(&encoded_state)?,
                     None => AccountState::default(),
                 };
-                // The storage trie a wipe drops; see `with_storage_wipe_deletions`.
-                let wiped_root = (update.removed || update.removed_storage)
-                    .then_some(account_state.storage_root)
-                    .filter(|root| *root != EMPTY_TRIE_HASH);
+                let wipe = Self::update_wipes_storage(update, account_state.storage_root);
                 if update.removed {
                     state_trie.remove(hashed_address.as_bytes())?;
-                    if let Some(wiped_root) = wiped_root {
-                        ret_storage_updates.push((
-                            hashed_address,
-                            self.with_storage_wipe_deletions(
-                                state_root,
-                                hashed_address,
-                                wiped_root,
-                                Vec::new(),
-                            )?,
-                        ));
+                    if wipe {
+                        ret_storage_updates.push((hashed_address, vec![storage_wipe_marker()]));
                     }
                     continue;
                 }
@@ -3965,23 +3911,10 @@ impl Store {
                     }
                 }
                 if !update.added_storage.is_empty() {
-                    storage_work.push((
-                        hashed_address,
-                        account_state,
-                        &update.added_storage,
-                        wiped_root,
-                    ));
+                    storage_work.push((hashed_address, account_state, &update.added_storage, wipe));
                 } else {
-                    if let Some(wiped_root) = wiped_root {
-                        ret_storage_updates.push((
-                            hashed_address,
-                            self.with_storage_wipe_deletions(
-                                state_root,
-                                hashed_address,
-                                wiped_root,
-                                Vec::new(),
-                            )?,
-                        ));
+                    if wipe {
+                        ret_storage_updates.push((hashed_address, vec![storage_wipe_marker()]));
                     }
                     state_trie.insert(
                         hashed_address.as_bytes().to_vec(),
@@ -3999,8 +3932,7 @@ impl Store {
 
             let computed = storage_work
                 .into_par_iter()
-                .map(|work| {
-                    let (hashed_address, mut account_state, added_storage, wiped) = work;
+                .map(|(hashed_address, mut account_state, added_storage, wipe)| {
                     let mut storage_trie = self.open_storage_trie_shared(
                         hashed_address,
                         state_root,
@@ -4020,13 +3952,8 @@ impl Store {
                     }
                     let (storage_hash, mut storage_updates) =
                         storage_trie.collect_changes_since_last_hash(&NativeCrypto);
-                    if let Some(wiped_root) = wiped {
-                        storage_updates = self.with_storage_wipe_deletions(
-                            state_root,
-                            hashed_address,
-                            wiped_root,
-                            storage_updates,
-                        )?;
+                    if wipe {
+                        storage_updates.push(storage_wipe_marker());
                     }
                     account_state.storage_root = storage_hash;
                     Ok((hashed_address, account_state, storage_updates))
@@ -4041,52 +3968,57 @@ impl Store {
                 )?;
             }
         } else {
-            // Each account's storage root in the state these updates start from. An address
-            // can repeat here, and only this root names a trie the store holds.
-            let mut parent_storage_roots: rustc_hash::FxHashMap<H256, H256> = Default::default();
+            // An address can repeat here. Each account's storage trie stays open across its
+            // updates, so a later update continues the trie the earlier ones built, instead
+            // of reopening a root whose nodes exist only in this batch's changes, and the
+            // account is written once, after its last update.
+            struct Pending {
+                /// The account after the updates so far; `None` while it does not exist.
+                state: Option<AccountState>,
+                /// Its storage trie, once an update writes storage or wipes it.
+                storage: Option<Trie>,
+                /// Whether some update wiped its storage (see `update_wipes_storage`).
+                wiped: bool,
+            }
+            let mut pending: rustc_hash::FxHashMap<H256, Pending> = Default::default();
+            let mut order: Vec<H256> = Vec::new();
             for update in updates {
                 let hashed_address = hash_address_fixed(&update.address);
-                // Add or update AccountState in the trie
-                // Fetch current state or create a new state to be inserted
-                let mut account_state = match state_trie.get(hashed_address.as_bytes())? {
-                    Some(encoded_state) => AccountState::decode(&encoded_state)?,
-                    None => AccountState::default(),
-                };
-                let parent_storage_root = *parent_storage_roots
-                    .entry(hashed_address)
-                    .or_insert(account_state.storage_root);
-                // A wipe drops the parent's slots (see `with_storage_wipe_deletions`) and any
-                // this batch wrote, which an earlier update of the address left in
-                // `ret_storage_updates`.
-                let wiped_storage = update.removed || update.removed_storage;
-                if wiped_storage {
-                    for (account, nodes) in ret_storage_updates.iter_mut() {
-                        if *account == hashed_address {
-                            nodes.retain(|(path, _)| !path.is_leaf());
-                        }
+                let account = match pending.entry(hashed_address) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        order.push(hashed_address);
+                        let state = state_trie
+                            .get(hashed_address.as_bytes())?
+                            .map(|encoded| AccountState::decode(&encoded))
+                            .transpose()?;
+                        entry.insert(Pending {
+                            state,
+                            storage: None,
+                            wiped: false,
+                        })
                     }
-                }
-                let wiped_root = wiped_storage
-                    .then_some(parent_storage_root)
-                    .filter(|root| *root != EMPTY_TRIE_HASH);
+                };
+                // The root the account's storage trie was opened at: the parent's, or empty
+                // once an update of this batch restarted it. Hashing the open trie instead
+                // would mark its changes as collected. A trie restarted from empty only holds
+                // slots this batch writes, so marking its wipe again is harmless.
+                let opened_root = account
+                    .state
+                    .as_ref()
+                    .map_or(EMPTY_TRIE_HASH, |state| state.storage_root);
+                account.wiped |= Self::update_wipes_storage(update, opened_root);
                 if update.removed {
                     // Remove account from trie
-                    state_trie.remove(hashed_address.as_bytes())?;
-                    if let Some(wiped_root) = wiped_root {
-                        ret_storage_updates.push((
-                            hashed_address,
-                            self.with_storage_wipe_deletions(
-                                state_root,
-                                hashed_address,
-                                wiped_root,
-                                Vec::new(),
-                            )?,
-                        ));
-                    }
+                    account.state = None;
+                    account.storage = None;
                     continue;
                 }
+                // Add or update AccountState in the trie
+                let mut account_state = account.state.take().unwrap_or_default();
                 if update.removed_storage {
                     account_state.storage_root = EMPTY_TRIE_HASH;
+                    account.storage = Some(Trie::new_temp());
                 }
                 if let Some(info) = &update.info {
                     account_state.nonce = info.nonce;
@@ -4097,13 +4029,16 @@ impl Store {
                         code_updates.push((info.code_hash, code.clone()));
                     }
                 }
-                // Store the added storage in the account's storage trie and compute its new root
+                // Store the added storage in the account's storage trie
                 if !update.added_storage.is_empty() {
-                    let mut storage_trie = self.open_storage_trie(
-                        hashed_address,
-                        state_root,
-                        account_state.storage_root,
-                    )?;
+                    let storage_trie = match &mut account.storage {
+                        Some(trie) => trie,
+                        storage @ None => storage.insert(self.open_storage_trie(
+                            hashed_address,
+                            state_root,
+                            account_state.storage_root,
+                        )?),
+                    };
                     for (storage_key, storage_value) in &update.added_storage {
                         let hashed_key = hash_key_fixed(storage_key);
                         if storage_value.is_zero() {
@@ -4113,33 +4048,37 @@ impl Store {
                                 .insert(hashed_key.to_vec(), storage_value.encode_to_vec())?;
                         }
                     }
-                    let (storage_hash, mut storage_updates) =
-                        storage_trie.collect_changes_since_last_hash(&NativeCrypto);
-                    if let Some(wiped_root) = wiped_root {
-                        storage_updates = self.with_storage_wipe_deletions(
-                            state_root,
-                            hashed_address,
-                            wiped_root,
-                            storage_updates,
+                }
+                account.state = Some(account_state);
+            }
+            for hashed_address in order {
+                let Some(account) = pending.remove(&hashed_address) else {
+                    continue;
+                };
+                let mut storage_updates = Vec::new();
+                match account.state {
+                    None => {
+                        state_trie.remove(hashed_address.as_bytes())?;
+                    }
+                    Some(mut account_state) => {
+                        if let Some(mut storage_trie) = account.storage {
+                            let (storage_hash, changes) =
+                                storage_trie.collect_changes_since_last_hash(&NativeCrypto);
+                            account_state.storage_root = storage_hash;
+                            storage_updates = changes;
+                        }
+                        state_trie.insert(
+                            hashed_address.as_bytes().to_vec(),
+                            account_state.encode_to_vec(),
                         )?;
                     }
-                    account_state.storage_root = storage_hash;
-                    ret_storage_updates.push((hashed_address, storage_updates));
-                } else if let Some(wiped_root) = wiped_root {
-                    ret_storage_updates.push((
-                        hashed_address,
-                        self.with_storage_wipe_deletions(
-                            state_root,
-                            hashed_address,
-                            wiped_root,
-                            Vec::new(),
-                        )?,
-                    ));
                 }
-                state_trie.insert(
-                    hashed_address.as_bytes().to_vec(),
-                    account_state.encode_to_vec(),
-                )?;
+                if account.wiped {
+                    storage_updates.push(storage_wipe_marker());
+                }
+                if !storage_updates.is_empty() {
+                    ret_storage_updates.push((hashed_address, storage_updates));
+                }
             }
         }
         let (state_trie_hash, state_updates) = collect_state_trie_changes(state_trie);
@@ -4178,9 +4117,9 @@ impl Store {
             let account_hash = H256::from_slice(&hashed_address);
 
             if update.removed {
-                // The storage trie the removal drops, read off a trie that records no witness,
+                // The storage root the removal drops, read off a trie that records no witness,
                 // so the witness keeps only the nodes the removal itself reads.
-                let wiped_root = self
+                let old_root = self
                     .open_state_trie(state_root)?
                     .get(&hashed_address)?
                     .map(|encoded| AccountState::decode(&encoded))
@@ -4188,16 +4127,8 @@ impl Store {
                     .map_or(EMPTY_TRIE_HASH, |account| account.storage_root);
                 // Remove account from trie
                 state_trie.remove(&hashed_address)?;
-                if wiped_root != EMPTY_TRIE_HASH {
-                    ret_storage_updates.push((
-                        account_hash,
-                        self.with_storage_wipe_deletions(
-                            state_root,
-                            account_hash,
-                            wiped_root,
-                            Vec::new(),
-                        )?,
-                    ));
+                if Self::update_wipes_storage(update, old_root) {
+                    ret_storage_updates.push((account_hash, vec![storage_wipe_marker()]));
                 }
 
                 continue;
@@ -4210,10 +4141,7 @@ impl Store {
                 None => AccountState::default(),
             };
 
-            // The storage trie a wipe drops; see `with_storage_wipe_deletions`.
-            let wiped_root = (update.removed_storage
-                && account_state.storage_root != EMPTY_TRIE_HASH)
-                .then_some(account_state.storage_root);
+            let wipe = Self::update_wipes_storage(update, account_state.storage_root);
             if update.removed_storage {
                 account_state.storage_root = EMPTY_TRIE_HASH;
             }
@@ -4231,13 +4159,24 @@ impl Store {
                 }
             }
 
+            let mut storage_updates = Vec::new();
             // Store the added storage in the account's storage trie and compute its new root
             if !update.added_storage.is_empty() {
                 let (_witness, storage_trie) = match storage_tries.entry(update.address) {
-                    Entry::Occupied(value) => value.into_mut(),
+                    Entry::Occupied(value) => {
+                        let entry = value.into_mut();
+                        if update.removed_storage {
+                            // The trie preloaded for execution holds the storage the wipe
+                            // dropped: the writes go to an empty one, as the guest's do. The
+                            // witness keeps what execution read.
+                            entry.1 =
+                                self.open_storage_trie(account_hash, state_root, EMPTY_TRIE_HASH)?;
+                        }
+                        entry
+                    }
                     Entry::Vacant(vacant) => {
                         let trie = self.open_storage_trie(
-                            H256::from_slice(&hashed_address),
+                            account_hash,
                             state_root,
                             account_state.storage_root,
                         )?;
@@ -4255,30 +4194,16 @@ impl Store {
                     }
                 }
 
-                let (storage_hash, mut storage_updates) =
+                let (storage_hash, changes) =
                     storage_trie.collect_changes_since_last_hash(&NativeCrypto);
-                if let Some(wiped_root) = wiped_root {
-                    storage_updates = self.with_storage_wipe_deletions(
-                        state_root,
-                        account_hash,
-                        wiped_root,
-                        storage_updates,
-                    )?;
-                }
-
                 account_state.storage_root = storage_hash;
-
+                storage_updates = changes;
+            }
+            if wipe {
+                storage_updates.push(storage_wipe_marker());
+            }
+            if !storage_updates.is_empty() {
                 ret_storage_updates.push((account_hash, storage_updates));
-            } else if let Some(wiped_root) = wiped_root {
-                ret_storage_updates.push((
-                    account_hash,
-                    self.with_storage_wipe_deletions(
-                        state_root,
-                        account_hash,
-                        wiped_root,
-                        Vec::new(),
-                    )?,
-                ));
             }
 
             state_trie.insert(hashed_address, account_state.encode_to_vec())?;
@@ -5769,18 +5694,14 @@ impl Store {
             for key in storage_keys {
                 let hashed_key = hash_key(key);
                 let proof = storage_trie.get_proof(&hashed_key)?;
-                // `get` reads the flat tables by key once they are generated, and those may
-                // still hold slots of an account whose storage was wiped before wipes deleted
-                // them. An empty storage trie holds no slot.
-                let value = if account.storage_root == EMPTY_TRIE_HASH {
-                    U256::zero()
-                } else {
-                    storage_trie
-                        .get(&hashed_key)?
-                        .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
-                        .transpose()?
-                        .unwrap_or_default()
-                };
+                // The value the proof proves, off the same nodes: the flat tables of a
+                // database that wiped storage before wipes deleted its rows may still hold
+                // slots the trie no longer has.
+                let value = storage_trie
+                    .get_from_nodes(&hashed_key)?
+                    .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
+                    .transpose()?
+                    .unwrap_or_default();
 
                 let slot_proof = StorageSlotProof {
                     proof,
@@ -7288,9 +7209,11 @@ fn commit_to_disk(
         return Ok(());
     }
 
-    // Stop the flat-key-value generator thread, as the underlying trie is about to change.
-    // Ignore the error, if the channel is closed it means there is no worker to notify.
-    let _ = fkv_ctl.send(FKVGeneratorControlMessage::Stop);
+    // Stop the flat-key-value generator thread, as the underlying trie is about to change,
+    // and wait until it has parked: a batch it committed after `last_written` is read below
+    // would hold rows of the state this commit replaces, past the frontier this commit
+    // writes and deletes up to, and the generator would resume after them.
+    stop_flatkeyvalue_generator(fkv_ctl);
 
     // RCU to remove the bottom layer: update step needs to happen after disk layer is updated.
     let mut trie_mut = (**trie).clone();
@@ -7434,6 +7357,13 @@ fn commit_to_disk(
     // A follow-up could batch these via `multi_get_cf` if profiling shows it's significant.
     let mut overlay: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
 
+    // The accounts whose flat storage rows an earlier layer of this commit put, which a
+    // storage wipe in a later layer has to delete although disk does not show them yet;
+    // with the keys put when the overlay is tracked, whose values a wipe journals. Only a
+    // later layer reads it, so a single-layer commit records nothing.
+    let record_staged_storage = committed_layers.len() > 1;
+    let mut staged_storage: rustc_hash::FxHashMap<H256, Vec<Vec<u8>>> = Default::default();
+
     // From before the first write, which some backends show at once, until the swap below
     // drops the committed layers from the cache, a reader may see either side of each write;
     // see `Store::bind_flat_reads`.
@@ -7465,10 +7395,23 @@ fn commit_to_disk(
         // above `to_block` and the bridge entries would be neither written nor
         // journaled before the overlay is cleared.
         let is_reconciliation_layer = overlay_for_reconciliation.is_some();
-        let extra: &[(Vec<u8>, Vec<u8>)] = if is_reconciliation_layer {
+        // A bridge entry for a flat storage row of an account this layer wipes would put
+        // back a slot of the pivot's storage that the wipe dropped.
+        let extra_kept: Vec<(Vec<u8>, Vec<u8>)>;
+        let extra: &[(Vec<u8>, Vec<u8>)] = if !is_reconciliation_layer {
+            &[]
+        } else if layer.storage_wipes.is_empty() {
             &extra_writes
         } else {
-            &[]
+            extra_kept = extra_writes
+                .iter()
+                .filter(|(key, _)| {
+                    storage_leaf_account(key)
+                        .is_none_or(|account| !layer.storage_wipes.contains(&account))
+                })
+                .cloned()
+                .collect();
+            &extra_kept
         };
 
         // Pre-images for the reconciliation layer must be taken at the pivot, not at the
@@ -7479,6 +7422,90 @@ fn commit_to_disk(
         // `None` in the overlay means "absent at the pivot", which is exactly the journal's
         // "delete on rollback" entry.
         let pivot_overlay = overlay_for_reconciliation.as_ref();
+
+        // Storage wipes: the layer reads every slot of a wiped account it does not write as
+        // absent (see `storage_wipe_marker`), so the account's flat rows from before it go,
+        // in one range delete staged ahead of the layer's own writes, which land after it.
+        // The rows present before the layer are journaled with their values, so a rollback
+        // puts them back, and enter the overlay as deleted, so later pre-images see the wipe.
+        // The keys journaled here are not journaled again by the layer's writes below.
+        let mut wiped_rows_journaled: rustc_hash::FxHashSet<Vec<u8>> = Default::default();
+        for account in &layer.storage_wipes {
+            let (start, end) = storage_flat_range(account);
+            let mut on_disk: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let rows = match read_view.prefix_iterator(STORAGE_FLATKEYVALUE, &start) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    result = Err(e);
+                    break 'layers;
+                }
+            };
+            for row in rows {
+                let (key, value) = match row {
+                    Ok(row) => row,
+                    Err(e) => {
+                        result = Err(e);
+                        break 'layers;
+                    }
+                };
+                if key.as_ref() >= end.as_slice() {
+                    break;
+                }
+                on_disk.push((key.into_vec(), value.into_vec()));
+                // Without an overlay to keep, one row is enough to know the range holds some.
+                if !track_overlay {
+                    break;
+                }
+            }
+            let staged = staged_storage.get(account);
+            if track_overlay {
+                // The value of each row before this layer: staged in this commit, else the
+                // pivot's for the reconciliation layer, else on disk; as for pre-images below.
+                let mut seen: rustc_hash::FxHashSet<Vec<u8>> = Default::default();
+                let mut present = Vec::new();
+                for (key, value) in on_disk.iter() {
+                    seen.insert(key.clone());
+                    let before = match overlay.get(key) {
+                        Some(staged) => staged.clone(),
+                        None => match pivot_overlay
+                            .and_then(|ov| ov.lookup(OverlayCf::StorageFlat, key))
+                        {
+                            Some(pivot) => pivot,
+                            None => Some(value.clone()),
+                        },
+                    };
+                    present.push((key.clone(), before));
+                }
+                for key in staged.into_iter().flatten() {
+                    if seen.insert(key.clone()) {
+                        present.push((key.clone(), overlay.get(key).cloned().flatten()));
+                    }
+                }
+                if let Some(ov) = pivot_overlay {
+                    for (key, pivot) in ov.storage_flat_entries_of(account) {
+                        if !seen.contains(key) && !overlay.contains_key(key) {
+                            seen.insert(key.clone());
+                            present.push((key.clone(), pivot.clone()));
+                        }
+                    }
+                }
+                for (key, before) in present {
+                    if let Some(value) = before {
+                        if journal_layer {
+                            journal_storage_flat.push((key.clone(), Some(value)));
+                            wiped_rows_journaled.insert(key.clone());
+                        }
+                        overlay.insert(key, None);
+                    }
+                }
+            }
+            if !on_disk.is_empty() || staged.is_some() {
+                result = write_tx.delete_range(STORAGE_FLATKEYVALUE, &start, &end);
+                if result.is_err() {
+                    break 'layers;
+                }
+            }
+        }
 
         // Batch-prefetch all on-disk pre-images for this journaled layer via sorted `multi_get`
         // (enabling RocksDB `batched_multi_get_cf_opt` + `sorted_input` + `io_uring` `async_io`)
@@ -7594,10 +7621,22 @@ fn commit_to_disk(
             }
             #[cfg(test)]
             commit_wrote_a_key();
+            if record_staged_storage
+                && !value.is_empty()
+                && let Some(account) = storage_leaf_account(key)
+            {
+                let keys = staged_storage.entry(account).or_default();
+                if track_overlay {
+                    keys.push(key.clone());
+                }
+            }
 
             // Record the reverse-diff entry after the put/delete is staged, so a write
-            // error doesn't accumulate state we won't persist.
-            if let Some(prev) = prev_value {
+            // error doesn't accumulate state we won't persist. A row a wipe of this layer
+            // journaled already has its pre-layer value recorded.
+            if let Some(prev) = prev_value
+                && !wiped_rows_journaled.contains(key)
+            {
                 let bucket = match (is_leaf, is_account) {
                     (false, true) => &mut journal_account_trie,
                     (false, false) => &mut journal_storage_trie,
@@ -7849,11 +7888,19 @@ fn flatkeyvalue_generator(
         });
         match res {
             Err(StoreError::PivotChanged) => {
-                match control_rx.recv() {
-                    Ok(FKVGeneratorControlMessage::Continue) => {}
-                    Ok(FKVGeneratorControlMessage::Stop) => {
-                        return Err(StoreError::Custom("Unexpected Stop message".to_string()));
+                // Parked: the batch in progress is dropped uncommitted when this iteration
+                // ends, and the next one starts from the frontier on disk with a fresh view.
+                let resumed = loop {
+                    match control_rx.recv() {
+                        Ok(FKVGeneratorControlMessage::Continue) => break Ok(()),
+                        Ok(FKVGeneratorControlMessage::Stop(parked)) => {
+                            let _ = parked.send(());
+                        }
+                        Err(err) => break Err(err),
                     }
+                };
+                match resumed {
+                    Ok(()) => {}
                     // If the channel was closed, we stop generation prematurely
                     Err(std::sync::mpsc::RecvError) => {
                         info!("Store closed, stopping FlatKeyValue generation.");
@@ -7880,7 +7927,13 @@ fn fkv_check_for_stop_msg(
     control_rx: &std::sync::mpsc::Receiver<FKVGeneratorControlMessage>,
 ) -> Result<(), StoreError> {
     match control_rx.try_recv() {
-        Ok(FKVGeneratorControlMessage::Stop) | Err(TryRecvError::Disconnected) => {
+        Ok(FKVGeneratorControlMessage::Stop(parked)) => {
+            // Everything this generator committed is on disk, and the batch in progress is
+            // dropped uncommitted once the caller sees `PivotChanged`.
+            let _ = parked.send(());
+            return Err(StoreError::PivotChanged);
+        }
+        Err(TryRecvError::Disconnected) => {
             return Err(StoreError::PivotChanged);
         }
         Ok(FKVGeneratorControlMessage::Continue) => {
@@ -11956,6 +12009,368 @@ mod wiped_storage_tests {
         }
     }
 
+    fn plant_flat_row(store: &Store, address: Address, slot: H256, value: u64) {
+        let mut tx = store.backend.begin_write().unwrap();
+        tx.put(
+            STORAGE_FLATKEYVALUE,
+            &prefixed_storage_leaf_key(&hash_address_fixed(&address), &hash_key_fixed(&slot)),
+            &U256::from(value).encode_to_vec(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    /// A database written before wipes deleted their slots keeps the flat rows of an
+    /// account destroyed then. When a later block re-creates the account with storage, its
+    /// storage starts from the empty root, so the layer SHALL hide the old rows and its
+    /// commit SHALL delete them, whether or not the account still exists in between.
+    #[test]
+    fn a_legacy_flat_row_is_dropped_when_its_account_gets_storage_again() {
+        for account_exists in [false, true] {
+            let (store, _dir) = fkv_store();
+            let address = Address::from_low_u64_be(0x6666);
+            let (stale, fresh) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+            let base = if account_exists {
+                seed(&store, address, &[])
+            } else {
+                seed(&store, Address::from_low_u64_be(0x7777), &[])
+            };
+            plant_flat_row(&store, address, stale, 7);
+            let context = format!("account exists before: {account_exists}");
+
+            let mut recreation = AccountUpdate::new(address);
+            recreation.info = info(2);
+            recreation.added_storage.insert(fresh, U256::from(9));
+            let root = apply_layer(&store, base, 1, &[recreation]);
+            assert_reads(&store, root, address, stale, None, &context);
+            assert_reads(&store, root, address, fresh, Some(U256::from(9)), &context);
+            commit(&store, root);
+            assert_reads(&store, root, address, stale, None, &context);
+            assert_reads(&store, root, address, fresh, Some(U256::from(9)), &context);
+            assert_eq!(flat_row(&store, address, stale), None, "{context}");
+        }
+    }
+
+    /// `eth_getProof` SHALL return the value its proof proves: a flat row the storage trie
+    /// does not hold, left by a wipe committed before wipes deleted rows, is not it.
+    #[test]
+    fn a_storage_proof_value_comes_from_the_trie_not_a_legacy_flat_row() {
+        let (store, _dir) = fkv_store();
+        let address = Address::from_low_u64_be(0x8888);
+        let (kept, stale) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        let base = seed(&store, address, &[(kept, 5)]);
+        plant_flat_row(&store, address, stale, 7);
+        let proof = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(store.get_account_proof(base, address, &[kept, stale]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(proof.storage_proof[0].value, U256::from(5));
+        assert_eq!(proof.storage_proof[1].value, U256::zero());
+    }
+
+    /// The updates a caller passes for one block may name an address several times, in
+    /// order. Each SHALL apply on top of the ones before it, a removal or wipe dropping the
+    /// slots before it, as if the updates were merged into one.
+    #[test]
+    fn several_updates_to_one_address_in_one_batch_apply_in_order() {
+        let address = Address::from_low_u64_be(0x9999);
+        let other = Address::from_low_u64_be(0xaaaa);
+        let slot = |n: u64| H256::from_low_u64_be(n);
+        let write = |pairs: &[(u64, u64)], wipe: bool| {
+            let mut update = AccountUpdate::new(address);
+            update.info = info(1);
+            update.removed_storage = wipe;
+            for (s, v) in pairs {
+                update.added_storage.insert(slot(*s), U256::from(*v));
+            }
+            update
+        };
+        let mut other_write = AccountUpdate::new(other);
+        other_write.info = info(1);
+        other_write.added_storage.insert(slot(1), U256::from(1));
+        // A name, the updates in order, and the slots that remain, with their values.
+        type Case = (&'static str, Vec<AccountUpdate>, Vec<(u64, u64)>);
+        let cases: Vec<Case> = vec![
+            (
+                "writes",
+                vec![write(&[(1, 1)], false), write(&[(3, 3), (2, 0)], false)],
+                vec![(1, 1), (3, 3)],
+            ),
+            (
+                "writes around a wipe",
+                vec![
+                    write(&[(1, 1)], false),
+                    write(&[(3, 3)], false),
+                    write(&[(4, 4)], true),
+                    write(&[(5, 5), (1, 6)], false),
+                ],
+                vec![(1, 6), (4, 4), (5, 5)],
+            ),
+            (
+                "a removal and a re-creation",
+                vec![
+                    write(&[(1, 1)], false),
+                    AccountUpdate::removed(address),
+                    write(&[(3, 3)], false),
+                ],
+                vec![(3, 3)],
+            ),
+            (
+                "a removal last",
+                vec![write(&[(1, 1)], false), AccountUpdate::removed(address)],
+                vec![],
+            ),
+        ];
+        for (name, updates, expected) in cases {
+            let merged = updates
+                .iter()
+                .cloned()
+                .reduce(|mut merged, update| {
+                    merged.merge(update);
+                    merged
+                })
+                .unwrap();
+            // The reference: the merged update, on the same state, in a store of its own.
+            let (reference, _reference_dir) = fkv_store();
+            let reference_base = seed(&reference, address, &[(slot(1), 7), (slot(2), 8)]);
+            let reference_root = apply_layer(
+                &reference,
+                reference_base,
+                1,
+                &[merged, other_write.clone()],
+            );
+
+            let (store, _dir) = fkv_store();
+            let base = seed(&store, address, &[(slot(1), 7), (slot(2), 8)]);
+            let mut batch = updates.clone();
+            // A second account keeps the batch off the single-account path.
+            batch.push(other_write.clone());
+            let root = apply_layer(&store, base, 1, &batch);
+            assert_eq!(root, reference_root, "{name}: state root");
+            for committed in [false, true] {
+                if committed {
+                    commit(&store, root);
+                }
+                for s in 1..=5 {
+                    let value = expected
+                        .iter()
+                        .find(|(slot, _)| *slot == s)
+                        .map(|(_, v)| U256::from(*v));
+                    let context = format!("{name}, slot {s}, committed: {committed}");
+                    assert_reads(&store, root, address, slot(s), value, &context);
+                    if committed {
+                        assert_eq!(
+                            flat_row(&store, address, slot(s)).is_some(),
+                            value.is_some(),
+                            "{context}: flat row"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A deep reorg unwinds committed blocks through their journal entries. Across a block
+    /// that wiped storage, and across a reconciliation that wipes, the unwound state SHALL
+    /// read the slots the wipe dropped, through the overlay and once the new chain's first
+    /// block commits it to disk with its flat rows.
+    #[test]
+    fn a_deep_reorg_across_a_wipe_restores_the_wiped_slots() {
+        let (store, _dir) = fkv_store();
+        let address = Address::from_low_u64_be(0xbbbb);
+        let slot = |n: u64| H256::from_low_u64_be(n);
+        let reads = |root: H256, expected: &[(u64, Option<u64>)], context: &str| {
+            for (s, value) in expected {
+                assert_reads(
+                    &store,
+                    root,
+                    address,
+                    slot(*s),
+                    value.map(U256::from),
+                    &format!("{context}, slot {s}"),
+                );
+                assert_eq!(
+                    flat_row(&store, address, slot(*s)).is_some(),
+                    value.is_some(),
+                    "{context}, slot {s}: flat row"
+                );
+            }
+        };
+        let block = |parent: H256, number: u64, clock: u64, update: Option<AccountUpdate>| {
+            let mut tick = AccountUpdate::new(Address::from_low_u64_be(CLOCK));
+            tick.info = info(clock);
+            let updates: Vec<_> = update.into_iter().chain([tick]).collect();
+            let root = apply_layer(&store, parent, number, &updates);
+            commit(&store, root);
+            root
+        };
+        let write = |pairs: &[(u64, u64)], wipe: bool| {
+            let mut update = AccountUpdate::new(address);
+            update.info = info(1);
+            update.removed_storage = wipe;
+            for (s, v) in pairs {
+                update.added_storage.insert(slot(*s), U256::from(*v));
+            }
+            Some(update)
+        };
+        let hash = |n: BlockNumber| Some(H256::from_low_u64_be(n));
+
+        let pivot = seed(&store, address, &[(slot(1), 7), (slot(2), 8)]);
+        // Old chain: block 1 wipes and keeps slot 2 only. Disk keeps only the newest state,
+        // so reads go to the head.
+        let old_1 = block(pivot, 1, 1, write(&[(2, 9)], true));
+        let old_2 = block(old_1, 2, 2, None);
+        reads(old_2, &[(1, None), (2, Some(9))], "old chain");
+
+        // Unwind both blocks: the pivot has both slots again.
+        store.install_overlay_for_reorg(2, 1, hash).unwrap();
+        for (s, value) in [(1, 7), (2, 8)] {
+            assert_reads(
+                &store,
+                pivot,
+                address,
+                slot(s),
+                Some(U256::from(value)),
+                "pivot",
+            );
+        }
+        // The new chain's block 1 wipes too, keeping slot 3 only: the bridge must not put
+        // the pivot's slots back.
+        let new_1 = block(pivot, 1, 101, write(&[(3, 3)], true));
+        reads(
+            new_1,
+            &[(1, None), (2, None), (3, Some(3))],
+            "reconciliation that wipes",
+        );
+        // Then a block that wipes again, and one more on top.
+        let new_2 = block(new_1, 2, 102, write(&[(4, 4)], true));
+        let new_3 = block(new_2, 3, 103, None);
+        reads(new_3, &[(3, None), (4, Some(4))], "second wipe");
+
+        // Unwind the normal wipe: slot 3 comes back.
+        store.install_overlay_for_reorg(3, 2, hash).unwrap();
+        let other_2 = block(new_1, 2, 202, None);
+        reads(
+            other_2,
+            &[(1, None), (2, None), (3, Some(3)), (4, None)],
+            "unwound a normal wipe",
+        );
+
+        // Unwind the reconciliation's wipe too: back to the pivot's slots.
+        store.install_overlay_for_reorg(2, 1, hash).unwrap();
+        let other_1 = block(pivot, 1, 301, None);
+        reads(
+            other_1,
+            &[(1, Some(7)), (2, Some(8)), (3, None), (4, None)],
+            "unwound the reconciliation's wipe",
+        );
+    }
+
+    /// A commit stops the flat-key-value generator before reading its frontier. Once the stop
+    /// returns, the generator SHALL write nothing until it is told to continue, and a second
+    /// stop while it is parked SHALL NOT end it.
+    #[test]
+    fn a_stopped_generator_writes_nothing_until_it_continues() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        let mut trie = store.open_direct_state_trie(EMPTY_TRIE_HASH).unwrap();
+        for n in 0..60_000u64 {
+            let state = AccountState {
+                nonce: n,
+                ..Default::default()
+            };
+            trie.insert(
+                hash_address_fixed(&Address::from_low_u64_be(n))
+                    .as_bytes()
+                    .to_vec(),
+                state.encode_to_vec(),
+            )
+            .unwrap();
+        }
+        trie.commit(&NativeCrypto).unwrap();
+
+        let progress = || {
+            let view = backend.begin_read().unwrap();
+            let frontier = view
+                .get(MISC_VALUES, b"last_written")
+                .unwrap()
+                .unwrap_or_default();
+            let rows = view
+                .prefix_iterator(ACCOUNT_FLATKEYVALUE, &[])
+                .unwrap()
+                .count();
+            (frontier, rows)
+        };
+        store.generate_flatkeyvalue().unwrap();
+        let started = std::time::Instant::now();
+        while progress().1 == 0 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30));
+            std::thread::yield_now();
+        }
+        for _ in 0..3 {
+            stop_flatkeyvalue_generator(&store.flatkeyvalue_control_tx);
+            let parked = progress();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(progress(), parked, "the generator wrote after it stopped");
+        }
+        // Fails only if the generator already finished, and with it its thread.
+        let _ = store.generate_flatkeyvalue();
+        let started = std::time::Instant::now();
+        while !store.flatkeyvalue_fully_generated().unwrap() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "the generator did not finish after a stop while parked"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(progress().1, 60_000);
+    }
+
+    /// Execution preloads the storage tries it reads for the witness. A destroy and
+    /// re-create in the block then writes into an empty storage trie, not the preloaded one:
+    /// the witness path SHALL compute the batch path's state root and storage.
+    #[test]
+    fn the_witness_path_writes_a_wiped_account_into_an_empty_storage_trie() {
+        let (store, _dir) = fkv_store();
+        let address = Address::from_low_u64_be(0xcccc);
+        let hashed = hash_address_fixed(&address);
+        let (a, b) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        let base = seed(&store, address, &[(a, 7), (b, 8)]);
+        let old_root = trie_read(&store, base, address, a).0;
+
+        let mut update = AccountUpdate::new(address);
+        update.info = info(1);
+        update.removed_storage = true;
+        update.added_storage.insert(b, U256::from(9));
+
+        let mut expected_trie = store.open_state_trie(base).unwrap();
+        let expected = store
+            .apply_account_updates_from_trie_batch(&mut expected_trie, [&update])
+            .unwrap();
+
+        let mut storage_tries = StorageTries::default();
+        let (witness, preloaded) =
+            TrieLogger::open_trie(store.open_storage_trie(hashed, base, old_root).unwrap());
+        assert!(preloaded.get(&hash_key_fixed(&a)).unwrap().is_some());
+        storage_tries.insert(address, (witness, preloaded));
+        let (_, list) = store
+            .apply_account_updates_from_trie_with_witness(
+                store.open_state_trie(base).unwrap(),
+                &[update],
+                storage_tries,
+            )
+            .unwrap();
+        assert_eq!(list.state_trie_hash, expected.state_trie_hash);
+    }
+
     const SLOTS: u64 = 4;
     const ACCOUNTS: u64 = 2;
     /// Bumped every block so no two blocks share a state root.
@@ -11973,12 +12388,15 @@ mod wiped_storage_tests {
 
     #[derive(Clone, Debug)]
     enum Step {
-        /// One block of operations, at most one per account.
+        /// One block of operations, applied in order; an account may repeat.
         Block(Vec<Op>),
         /// Commits every layer.
         CommitAll,
         /// Commits every layer but the newest.
         CommitAllButNewest,
+        /// Commits every layer, unwinds that many committed blocks by a deep reorg, and
+        /// builds and commits the new chain's first block, of these operations.
+        Reorg(u64, Vec<Op>),
     }
 
     fn writes() -> impl Strategy<Value = Vec<(u64, u64)>> {
@@ -11995,10 +12413,52 @@ mod wiped_storage_tests {
 
     fn step() -> impl Strategy<Value = Step> {
         prop_oneof![
-            6 => prop::collection::vec(op(), 1..3).prop_map(Step::Block),
+            6 => prop::collection::vec(op(), 1..4).prop_map(Step::Block),
             1 => Just(Step::CommitAll),
             1 => Just(Step::CommitAllButNewest),
+            1 => (1..4u64, prop::collection::vec(op(), 0..3))
+                .prop_map(|(depth, ops)| Step::Reorg(depth, ops)),
         ]
+    }
+
+    type Model = BTreeMap<u64, Option<BTreeMap<u64, U256>>>;
+
+    /// The updates of one block of `ops`, applied to `model` in order.
+    fn block_updates(model: &mut Model, ops: &[Op], clock: u64) -> Vec<AccountUpdate> {
+        let mut updates = Vec::new();
+        for op in ops {
+            let update = match op {
+                Op::Write(index, pairs) | Op::Wipe(index, pairs) => {
+                    let mut update = AccountUpdate::new(account(*index));
+                    update.info = info(1);
+                    let entry = model.entry(*index).or_default();
+                    let wipe = matches!(op, Op::Wipe(..)) || entry.is_none();
+                    update.removed_storage = matches!(op, Op::Wipe(..));
+                    let slots = entry.get_or_insert_with(BTreeMap::new);
+                    if wipe {
+                        slots.clear();
+                    }
+                    for (s, v) in pairs {
+                        update.added_storage.insert(slot(*s), U256::from(*v));
+                        if *v == 0 {
+                            slots.remove(s);
+                        } else {
+                            slots.insert(*s, U256::from(*v));
+                        }
+                    }
+                    update
+                }
+                Op::Remove(index) => {
+                    model.insert(*index, None);
+                    AccountUpdate::removed(account(*index))
+                }
+            };
+            updates.push(update);
+        }
+        let mut tick = AccountUpdate::new(Address::from_low_u64_be(CLOCK));
+        tick.info = info(clock);
+        updates.push(tick);
+        updates
     }
 
     fn account(index: u64) -> Address {
@@ -12040,48 +12500,19 @@ mod wiped_storage_tests {
             };
             let mut layers: Vec<H256> = Vec::new();
             let mut number = 0u64;
+            // Bumped every block, so no two blocks, of either chain, share a state root.
+            let mut clock = 0u64;
+            // The root and model of every block of the chain, by number.
+            let mut chain: Vec<(H256, Model)> = vec![(root, model.clone())];
             for (i, step) in steps.iter().enumerate() {
                 match step {
                     Step::Block(ops) => {
                         number += 1;
-                        let mut touched = std::collections::BTreeSet::new();
-                        let mut updates = Vec::new();
-                        for op in ops {
-                            let (Op::Write(index, _) | Op::Wipe(index, _) | Op::Remove(index)) = op;
-                            // One update per account per block, as execution produces.
-                            if !touched.insert(*index) {
-                                continue;
-                            }
-                            let update = match op {
-                                Op::Write(index, pairs) | Op::Wipe(index, pairs) => {
-                                    let mut update = AccountUpdate::new(account(*index));
-                                    update.info = info(1);
-                                    let entry = model.entry(*index).or_default();
-                                    let wipe = matches!(op, Op::Wipe(..)) || entry.is_none();
-                                    // Wiping an absent account would only re-create it.
-                                    update.removed_storage = matches!(op, Op::Wipe(..));
-                                    let slots = entry.get_or_insert_with(BTreeMap::new);
-                                    if wipe {
-                                        slots.clear();
-                                    }
-                                    for (s, v) in pairs {
-                                        update.added_storage.insert(slot(*s), U256::from(*v));
-                                        if *v == 0 { slots.remove(s); } else { slots.insert(*s, U256::from(*v)); }
-                                    }
-                                    update
-                                }
-                                Op::Remove(index) => {
-                                    model.insert(*index, None);
-                                    AccountUpdate::removed(account(*index))
-                                }
-                            };
-                            updates.push(update);
-                        }
-                        let mut clock = AccountUpdate::new(Address::from_low_u64_be(CLOCK));
-                        clock.info = info(number);
-                        updates.push(clock);
+                        clock += 1;
+                        let updates = block_updates(&mut model, ops, clock);
                         root = apply_layer(&store, root, number, &updates);
                         layers.push(root);
+                        chain.push((root, model.clone()));
                     }
                     Step::CommitAll => {
                         if let Some(&newest) = layers.last() {
@@ -12094,6 +12525,29 @@ mod wiped_storage_tests {
                             commit(&store, layers[layers.len() - 2]);
                             layers.drain(..layers.len() - 1);
                         }
+                    }
+                    Step::Reorg(depth, ops) => {
+                        if *depth > number {
+                            continue;
+                        }
+                        if let Some(&newest) = layers.last() {
+                            commit(&store, newest);
+                            layers.clear();
+                        }
+                        let pivot = number - depth;
+                        store
+                            .install_overlay_for_reorg(number, pivot + 1, |n| {
+                                Some(H256::from_low_u64_be(n))
+                            })
+                            .unwrap();
+                        chain.truncate(usize::try_from(pivot).unwrap() + 1);
+                        (root, model) = chain.last().cloned().unwrap();
+                        number = pivot + 1;
+                        clock += 1;
+                        let updates = block_updates(&mut model, ops, clock);
+                        root = apply_layer(&store, root, number, &updates);
+                        commit(&store, root);
+                        chain.push((root, model.clone()));
                     }
                 }
                 for index in 0..ACCOUNTS {

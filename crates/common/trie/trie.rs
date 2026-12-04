@@ -155,20 +155,7 @@ impl Trie {
                 }
                 return Ok(Some(value_rlp));
             }
-            let slice = path.as_ref();
-            return Ok(match self.root {
-                NodeRef::Node(ref node, _) => node.get_slice(self.db.as_ref(), slice, 0)?,
-                NodeRef::Hash(hash) if hash.is_valid() => {
-                    Node::decode(&self.db.get(Nibbles::default())?.ok_or_else(|| {
-                        TrieError::InconsistentTree(Box::new(InconsistentTreeError::RootNotFound(
-                            hash.finalize(&NativeCrypto),
-                        )))
-                    })?)
-                    .map_err(TrieError::RLPDecode)?
-                    .get_slice(self.db.as_ref(), slice, 0)?
-                }
-                _ => None,
-            });
+            return self.get_slice_from_nodes(path.as_ref());
         }
 
         let mut stack_nibbles = [0u8; 65];
@@ -180,7 +167,17 @@ impl Trie {
                 heap_nibbles = Nibbles::from_bytes(pathrlp);
                 heap_nibbles.as_ref()
             };
+        self.get_slice_from_nodes(slice)
+    }
 
+    /// Like [`Self::get`], but read off the trie's nodes even where the database keeps a flat
+    /// key-value table, so the value is the one a proof of `pathrlp` from this trie proves.
+    pub fn get_from_nodes(&self, pathrlp: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
+        self.get_slice_from_nodes(Nibbles::from_bytes(pathrlp).as_ref())
+    }
+
+    /// The value at the nibble path `slice`, walking the trie's nodes from the root.
+    fn get_slice_from_nodes(&self, slice: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
         Ok(match self.root {
             NodeRef::Node(ref node, _) => node.get_slice(self.db.as_ref(), slice, 0)?,
             NodeRef::Hash(hash) if hash.is_valid() => {
