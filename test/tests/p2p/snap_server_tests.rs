@@ -1177,13 +1177,36 @@ fn slot_hashes(res: &StorageRanges) -> Vec<Vec<H256>> {
         .collect()
 }
 
-/// The limit hash of `GetStorageRanges` bounds the first account only; a later account is
-/// served from its first slot to its last.
+/// The storage root of `account_hash` in the state at `root`.
+fn storage_root(store: &Store, root: H256, account_hash: H256) -> H256 {
+    let account_rlp = store
+        .open_state_trie(root)
+        .unwrap()
+        .get(account_hash.as_bytes())
+        .unwrap()
+        .expect("the account is in the state");
+    AccountState::decode(&account_rlp).unwrap().storage_root
+}
+
+/// Verifies the last slot list of a `StorageRanges` reply, which starts at `starting_hash`,
+/// against `storage_root` with the proof of the reply, and returns whether more slots follow.
+fn verify_last_range(res: &StorageRanges, storage_root: H256, starting_hash: H256) -> bool {
+    let last = res.slots.last().expect("the reply has a slot list");
+    let keys: Vec<H256> = last.iter().map(|slot| slot.hash).collect();
+    let values: Vec<Vec<u8>> = last.iter().map(|slot| slot.data.encode_to_vec()).collect();
+    let proof: Vec<Vec<u8>> = res.proof.iter().map(|node| node.to_vec()).collect();
+    verify_range(storage_root, &starting_hash, &keys, &values, &proof)
+        .expect("the proof of the reply must verify its last slot list")
+}
+
+/// A limit hash that cuts the first account before its last slot makes its range partial,
+/// so it is proved, and a proved range is the last of a reply.
 #[tokio::test]
-async fn storage_ranges_limit_bounds_first_account_only() -> Result<(), SnapError> {
+async fn storage_ranges_limit_cut_first_range_is_proved() -> Result<(), SnapError> {
     let first = H256::from_low_u64_be(0xaaaa);
     let second = H256::from_low_u64_be(0xbbbb);
     let (store, root) = setup_storage_state(&[(first, 8), (second, 8)])?;
+    let first_storage_root = storage_root(&store, root, first);
 
     let request = GetStorageRanges {
         id: 0,
@@ -1198,8 +1221,43 @@ async fn storage_ranges_limit_bounds_first_account_only() -> Result<(), SnapErro
         .unwrap();
 
     let first_range: Vec<H256> = (1..=5).map(storage_key).collect();
+    assert_eq!(slot_hashes(&res), vec![first_range]);
+    assert!(
+        verify_last_range(&res, first_storage_root, *HASH_MIN),
+        "the proof must show that slots follow the first range"
+    );
+    Ok(())
+}
+
+/// The limit hash of `GetStorageRanges` bounds the first account only. A first account whose
+/// slots all precede it is served whole, with no proof, and a later account is served from its
+/// first slot to its last.
+#[tokio::test]
+async fn storage_ranges_limit_bounds_first_account_only() -> Result<(), SnapError> {
+    let first = H256::from_low_u64_be(0xaaaa);
+    let second = H256::from_low_u64_be(0xbbbb);
+    let (store, root) = setup_storage_state(&[(first, 4), (second, 8)])?;
+
+    let request = GetStorageRanges {
+        id: 0,
+        root_hash: root,
+        account_hashes: vec![first, second],
+        starting_hash: *HASH_MIN,
+        limit_hash: storage_key(5),
+        response_bytes: MAX_RESPONSE_BYTES,
+    };
+    let res = process_storage_ranges_request(request, store)
+        .await
+        .unwrap();
+
+    let first_range: Vec<H256> = (1..=4).map(storage_key).collect();
     let second_range: Vec<H256> = (1..=8).map(storage_key).collect();
     assert_eq!(slot_hashes(&res), vec![first_range, second_range]);
+    assert!(
+        res.proof.is_empty(),
+        "got {} proof node(s)",
+        res.proof.len()
+    );
     Ok(())
 }
 
@@ -1211,6 +1269,7 @@ async fn storage_ranges_origin_bounds_first_account_only() -> Result<(), SnapErr
     let first = H256::from_low_u64_be(0xaaaa);
     let second = H256::from_low_u64_be(0xbbbb);
     let (store, root) = setup_storage_state(&[(first, 8), (second, 8)])?;
+    let first_storage_root = storage_root(&store, root, first);
 
     let request = GetStorageRanges {
         id: 0,
@@ -1227,8 +1286,8 @@ async fn storage_ranges_origin_bounds_first_account_only() -> Result<(), SnapErr
     let first_range: Vec<H256> = (3..=5).map(storage_key).collect();
     assert_eq!(slot_hashes(&res), vec![first_range]);
     assert!(
-        !res.proof.is_empty(),
-        "the partial first range must be proved"
+        verify_last_range(&res, first_storage_root, storage_key(3)),
+        "the proof must show that slots follow the first range"
     );
     Ok(())
 }

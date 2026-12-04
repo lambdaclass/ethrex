@@ -97,12 +97,15 @@ pub async fn process_storage_ranges_request(
             if let Some(storage_iter) =
                 store.iter_storage_from(request.root_hash, hashed_address, starting_hash)?
             {
-                for (hash, data) in storage_iter {
+                let mut storage_iter = storage_iter.peekable();
+                while let Some((hash, data)) = storage_iter.next() {
                     debug_assert!(hash >= starting_hash);
                     bytes_used += 64_u64; // slot size
                     account_slots.push(StorageSlot { hash, data });
                     if hash >= limit_hash || bytes_used >= byte_budget {
-                        if bytes_used >= byte_budget {
+                        // A range that the limit hash cuts before the last slot of the account
+                        // is partial too, so it is proved like one cut by the byte budget.
+                        if bytes_used >= byte_budget || storage_iter.peek().is_some() {
                             res_capped = true;
                         }
                         break;
@@ -111,7 +114,7 @@ pub async fn process_storage_ranges_request(
             }
 
             // Generate proofs only if the response doesn't contain the full storage range for the account
-            // Aka if the starting hash is not zero or if the response was capped due to byte limit
+            // Aka if the starting hash is not zero or if the range was cut by the byte budget or the limit hash
             let proved = !starting_hash.is_zero() || res_capped && !account_slots.is_empty();
             if proved {
                 proof.extend(proof_to_encodable(
