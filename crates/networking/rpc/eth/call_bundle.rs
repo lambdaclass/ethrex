@@ -398,6 +398,50 @@ impl TypedRpcHandler for CallBundleRequest {
     type Output = CallBundleResponse;
 
     async fn handle_typed(&self, context: RpcApiContext) -> Result<CallBundleResponse, RpcErr> {
+        self.execute(
+            context,
+            || (self.txs.clone(), self.state_overrides.clone()),
+            Ok,
+        )
+        .await
+    }
+}
+
+impl CallBundleRequest {
+    /// [`TypedRpcHandler::call_direct`] that hands the parsed bundle to the execution
+    /// rather than lending it, so its raw transactions and state overrides are moved
+    /// instead of copied, and that serializes the response on the blocking pool into the
+    /// bytes it is answered with.
+    pub(crate) async fn call_owned(
+        req: &crate::utils::RpcRequest,
+        context: RpcApiContext,
+    ) -> Result<crate::response::RpcOutput, RpcErr> {
+        let mut request = Self::parse(&req.params)?;
+        crate::rpc::record_rpc_call(
+            req,
+            Box::pin(async move {
+                let raw_txs = std::mem::take(&mut request.txs);
+                let state_overrides = request.state_overrides.take();
+                request
+                    .execute(
+                        context,
+                        move || (raw_txs, state_overrides),
+                        |response| crate::response::RpcOutput::serialize(&response),
+                    )
+                    .await
+            }),
+        )
+        .await
+    }
+
+    /// Runs the bundle and hands its response to `finish`, on the blocking pool. `bundle`
+    /// gives the raw transactions and the state overrides once an execution slot is held.
+    async fn execute<T: Send + 'static>(
+        &self,
+        context: RpcApiContext,
+        bundle: impl FnOnce() -> (Vec<Bytes>, Option<StateOverrideSet>),
+        finish: fn(CallBundleResponse) -> Result<T, RpcErr>,
+    ) -> Result<T, RpcErr> {
         // One deadline for the whole request: reading the chain, waiting for an execution
         // slot, decoding and running the bundle.
         let started = Instant::now();
@@ -453,12 +497,11 @@ impl TypedRpcHandler for CallBundleRequest {
             ),
             None => None,
         };
-        let raw_txs = self.txs.clone();
-        let state_overrides = self.state_overrides.clone();
+        let (raw_txs, state_overrides) = bundle();
         let blockchain = context.blockchain.clone();
         // Offload transaction RLP decoding, secp256k1 sender recovery, KZG blob validation,
         // and bundle EVM execution together so up to 256 signed txs never block Tokio workers.
-        let result = crate::eth::spawn_rpc_evm_blocking_with_timeout(
+        crate::eth::spawn_rpc_evm_blocking_with_timeout(
             permit,
             budget.saturating_sub(started.elapsed()),
             CALL_BUNDLE_TIMEOUT_MESSAGE,
@@ -491,10 +534,10 @@ impl TypedRpcHandler for CallBundleRequest {
                         },
                     )
                     .map_err(call_bundle_error_to_rpc)
+                    .and_then(|result| finish(CallBundleResponse::from(result)))
             },
         )
-        .await?;
-        Ok(CallBundleResponse::from(result))
+        .await
     }
 }
 
@@ -1156,6 +1199,63 @@ mod tests {
         assert_eq!(response["bundleGasPrice"], GWEI.to_string());
         assert_eq!(response["totalGasUsed"], 21_000);
         assert_eq!(response["stateBlockNumber"], 0);
+    }
+
+    /// The bytes `eth_callBundle` answers with on the public endpoints SHALL be the typed
+    /// response's serialization, byte for byte, for transfers, reverts and state overrides.
+    #[tokio::test]
+    async fn owned_bundle_bytes_match_the_typed_response() {
+        use crate::response::RpcOutput;
+        let reverting = Tx {
+            to: TxKind::Call(REVERTER),
+            gas: 100_000,
+            ..Default::default()
+        }
+        .signed(&rich());
+        let first_transfer = Tx {
+            value: ETHER,
+            ..Default::default()
+        }
+        .signed(&rich());
+        let transfer = Tx {
+            nonce: 1,
+            value: ETHER,
+            ..Default::default()
+        }
+        .signed(&rich());
+        let context = context_without_p2p(store().await);
+        let bundles = [
+            json!({
+                "txs": [raw(&first_transfer)], "blockNumber": "0x1", "stateBlockNumber": "latest",
+            }),
+            json!({
+                "txs": [raw(&reverting), raw(&transfer)], "blockNumber": "0x1",
+                "stateBlockNumber": "latest", "coinbase": format!("{:#x}", Address::repeat_byte(0xcb)),
+            }),
+            json!({
+                "txs": [raw(&reverting)], "blockNumber": "0x1", "stateBlockNumber": "latest",
+                "stateOverrides": {format!("{FRESH:#x}"): {"balance": "0x1"}},
+            }),
+        ];
+        for bundle in bundles {
+            let request: RpcRequest = serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_callBundle", "params": [bundle],
+            }))
+            .unwrap();
+            let owned = CallBundleRequest::call_owned(&request, context.clone()).await;
+            let typed = CallBundleRequest::parse(&request.params)
+                .unwrap()
+                .handle_typed(context.clone())
+                .await;
+            match (owned, typed) {
+                (Ok(RpcOutput::Raw(owned)), Ok(typed)) => assert_eq!(
+                    owned.as_ref(),
+                    serde_json::to_vec(&typed).unwrap().as_slice(),
+                    "{bundle}"
+                ),
+                (owned, typed) => panic!("{bundle}: {owned:?} / {:?}", typed.map(|_| ())),
+            }
+        }
     }
 
     #[tokio::test]

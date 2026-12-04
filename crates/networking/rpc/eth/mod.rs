@@ -135,7 +135,9 @@ where
 }
 
 /// Runs a CPU-heavy public RPC operation with a cooperative cancellation flag and bounded
-/// remaining timeout using an already-acquired [`RpcEvmPermit`].
+/// remaining timeout using an already-acquired [`RpcEvmPermit`]. The flag is also raised
+/// when the returned future is dropped before the operation ends, as when its request is
+/// abandoned, so the operation stops instead of running on with its execution slot.
 pub(crate) async fn spawn_rpc_evm_blocking_with_timeout<F, T>(
     permit: RpcEvmPermit,
     remaining: Duration,
@@ -146,7 +148,17 @@ where
     F: FnOnce(Arc<AtomicBool>) -> Result<T, RpcErr> + Send + 'static,
     T: Send + 'static,
 {
+    /// Raises the flag when dropped; once the operation has ended nothing reads it.
+    struct CancelOnDrop(Arc<AtomicBool>);
+
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let worker_cancelled = Arc::clone(&cancelled);
     let fut = async move {
         tokio::task::spawn_blocking(move || {
@@ -169,6 +181,54 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// An operation whose future is dropped while it runs SHALL see its flag raised, and
+    /// one that ends SHALL return what it gave.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_operation_is_told_to_stop() {
+        let limiter = Arc::new(RpcEvmLimiter::with_limits(1, 4, 4));
+        let permit = limiter
+            .acquire(RpcEvmClass::Heavy, None, "timeout")
+            .await
+            .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+        let operation = spawn_rpc_evm_blocking_with_timeout(
+            permit,
+            Duration::from_secs(60),
+            "timeout",
+            move |cancelled| {
+                started_tx.send(()).unwrap();
+                let give_up = std::time::Instant::now() + Duration::from_secs(10);
+                while !cancelled.load(Ordering::Acquire) && std::time::Instant::now() < give_up {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                stopped_tx.send(cancelled.load(Ordering::Acquire)).unwrap();
+                Ok(())
+            },
+        );
+        let abandoned = tokio::time::timeout(Duration::from_millis(50), operation).await;
+        assert!(abandoned.is_err());
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            stopped_rx.recv_timeout(Duration::from_secs(20)).unwrap(),
+            "the flag was not raised"
+        );
+
+        let permit = limiter
+            .acquire(RpcEvmClass::Heavy, None, "timeout")
+            .await
+            .unwrap();
+        let finished = spawn_rpc_evm_blocking_with_timeout(
+            permit,
+            Duration::from_secs(60),
+            "timeout",
+            |cancelled| Ok(cancelled.load(Ordering::Acquire)),
+        )
+        .await
+        .unwrap();
+        assert!(!finished);
+    }
 
     fn queue_full(result: &Result<RpcEvmPermit, RpcErr>) -> bool {
         matches!(result, Err(RpcErr::ServerError(message)) if message == "RPC EVM execution queue full")

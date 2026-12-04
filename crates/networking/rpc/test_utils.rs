@@ -709,7 +709,9 @@ pub async fn read_response(stream: &mut tokio::net::TcpStream) -> (u16, String) 
 /// Drive the public HTTP RPC handler without needing axum extractor types at
 /// the call site.
 pub async fn call_http(context: &RpcApiContext, body: String) -> Value {
-    let response = serve_public_body(context, serde_json::from_str(&body)).await;
+    let response = serve_public_body(context, serde_json::from_str(&body))
+        .await
+        .into_vec();
     serde_json::from_slice(&response).expect("the public HTTP handler answers with JSON")
 }
 

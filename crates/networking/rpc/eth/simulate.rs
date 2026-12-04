@@ -192,7 +192,8 @@ impl TypedRpcHandler for EthSimulateRequest {
 impl EthSimulateRequest {
     /// [`TypedRpcHandler::call_direct`] that hands the parsed request to the simulation
     /// rather than lending it, so its calls and override sets are moved into the engine's
-    /// block specs instead of copied.
+    /// block specs instead of copied. The blocks are serialized once, on the blocking pool,
+    /// into the bytes the response carries.
     pub(crate) async fn call_owned(
         req: &crate::utils::RpcRequest,
         context: RpcApiContext,
@@ -201,7 +202,11 @@ impl EthSimulateRequest {
         crate::rpc::record_rpc_call(
             req,
             Box::pin(async move {
-                crate::response::RpcOutput::serialize(&request.simulate_raw(context).await?)
+                request
+                    .simulate(context, |blocks| {
+                        crate::response::RpcOutput::serialize(&blocks)
+                    })
+                    .await
             }),
         )
         .await
@@ -1115,6 +1120,63 @@ mod integration_tests {
         assert_eq!(call["logs"], json!([]));
         // Hash-only transactions by default.
         assert!(blocks[0]["transactions"][0].is_string());
+    }
+
+    /// The bytes `eth_simulateV1` answers with on the public endpoints SHALL be the
+    /// typed result's serialization, byte for byte, for single and gap-filled block
+    /// chains, with hashes or full transactions, with validation on or off.
+    #[tokio::test]
+    async fn owned_simulation_bytes_match_the_typed_result() {
+        use crate::response::RpcOutput;
+        use crate::rpc::{RpcHandler, TypedRpcHandler};
+        let storage = setup_store().await;
+        let context = default_context_with_storage(storage).await;
+        let payloads = [
+            json!([{"blockStateCalls": [{}]}, "latest"]),
+            json!([{
+                "blockStateCalls": [
+                    {
+                        "stateOverrides": {FRESH_A: {"balance": "0xde0b6b3a7640000"}},
+                        "calls": [{"from": FRESH_A, "to": FRESH_B, "value": "0x1"}],
+                    },
+                    {"blockOverrides": {"number": "0x5"}},
+                    {"calls": [{"from": RICH, "to": FRESH_B, "value": "0x2"}]},
+                ],
+                "returnFullTransactions": true,
+                "traceTransfers": true,
+            }, "latest"]),
+            json!([{
+                "blockStateCalls": [{
+                    "calls": [{
+                        "from": RICH, "to": FRESH_A, "value": "0x3",
+                        "maxFeePerGas": "0xe8d4a51000", "maxPriorityFeePerGas": "0x1",
+                    }],
+                }],
+                "validation": true,
+            }, "latest"]),
+        ];
+        for params in payloads {
+            let request: RpcRequest = serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_simulateV1", "params": params,
+            }))
+            .unwrap();
+            let owned = super::EthSimulateRequest::call_owned(&request, context.clone())
+                .await
+                .unwrap();
+            let RpcOutput::Raw(owned) = owned else {
+                panic!("the simulation must be answered with its serialized blocks");
+            };
+            let typed = super::EthSimulateRequest::parse(&request.params)
+                .unwrap()
+                .handle_typed(context.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                owned.as_ref(),
+                serde_json::to_vec(&typed).unwrap().as_slice(),
+                "{params}"
+            );
+        }
     }
 
     #[tokio::test]

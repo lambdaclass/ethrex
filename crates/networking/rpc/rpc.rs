@@ -61,7 +61,8 @@ use crate::eth::{
 };
 use crate::ipc::IpcListener;
 use crate::response::{
-    RpcOutput, json_http_response, null_id_error_bytes, write_batch, write_response,
+    ResponseBytes, RpcOutput, json_http_response, json_http_response_bytes, null_id_error_bytes,
+    response_parts, write_batch, write_response,
 };
 use crate::server::{self, HttpServerConfig};
 use crate::subscription_manager::{
@@ -1573,7 +1574,7 @@ pub(crate) async fn handle_http_request(
         }
     };
     drop(body);
-    json_http_response(
+    json_http_response_bytes(
         StatusCode::OK,
         serve_public_body(&service_context, parsed).await,
     )
@@ -1583,7 +1584,7 @@ pub(crate) async fn handle_http_request(
 pub(crate) async fn serve_public_body(
     context: &RpcApiContext,
     parsed: Result<RpcRequestWrapper, serde_json::Error>,
-) -> Vec<u8> {
+) -> ResponseBytes {
     let Ok(wrapper) = parsed else {
         let mut buf = Vec::with_capacity(96);
         write_response(
@@ -1591,28 +1592,28 @@ pub(crate) async fn serve_public_body(
             &RpcRequestId::String(String::new()),
             Err::<RpcOutput, _>(RpcErr::ServerError("Invalid request body".to_string())),
         );
-        return buf;
+        return buf.into();
     };
     if let Some(err) = validate_batch(&wrapper) {
-        return serde_json::to_vec(&err).unwrap_or_default();
+        return serde_json::to_vec(&err).unwrap_or_default().into();
     }
     match wrapper {
         RpcRequestWrapper::Single(request) => serve_public_request(&request, context.clone()).await,
-        RpcRequestWrapper::Multiple(requests) => {
-            serve_batch(requests, |request| async move {
-                serve_public_request(&request, context.clone()).await
-            })
-            .await
-        }
+        RpcRequestWrapper::Multiple(requests) => serve_batch(requests, |request| async move {
+            serve_public_request(&request, context.clone()).await
+        })
+        .await
+        .into(),
     }
 }
 
 /// The response to one request on a public endpoint.
-pub(crate) async fn serve_public_request(request: &RpcRequest, context: RpcApiContext) -> Vec<u8> {
+pub(crate) async fn serve_public_request(
+    request: &RpcRequest,
+    context: RpcApiContext,
+) -> ResponseBytes {
     let result = dispatch_public_request(request, context).await;
-    let mut buf = Vec::with_capacity(128);
-    write_response(&mut buf, &request.id, result);
-    buf
+    response_parts(&request.id, result)
 }
 
 /// Most requests of one batch served at once. Responses keep the order of the requests
@@ -1666,18 +1667,19 @@ fn runs_evm(method: &str) -> bool {
 /// Serves a batch with `serve_one` and joins the responses into one JSON array, in the
 /// requests' order. Independent requests run concurrently, bounded by
 /// [`MAX_BATCH_CONCURRENCY`]; a batch with an order-sensitive request runs in order.
-pub(crate) async fn serve_batch<F, Fut>(requests: Vec<RpcRequest>, serve_one: F) -> Vec<u8>
+pub(crate) async fn serve_batch<F, Fut, R>(requests: Vec<RpcRequest>, serve_one: F) -> Vec<u8>
 where
     F: Fn(RpcRequest) -> Fut,
-    Fut: std::future::Future<Output = Vec<u8>>,
+    Fut: std::future::Future<Output = R>,
+    R: Into<ResponseBytes>,
 {
-    let responses: Vec<Vec<u8>> = if requests
+    let responses: Vec<ResponseBytes> = if requests
         .iter()
         .any(|request| is_order_sensitive(&request.method))
     {
         let mut responses = Vec::with_capacity(requests.len());
         for request in requests {
-            responses.push(serve_one(request).await);
+            responses.push(serve_one(request).await.into());
         }
         responses
     } else {
@@ -1691,7 +1693,7 @@ where
                 } else {
                     None
                 };
-                serve_one(request).await
+                serve_one(request).await.into()
             })
             .buffered(MAX_BATCH_CONCURRENCY)
             .collect()
@@ -1790,8 +1792,7 @@ pub(crate) async fn handle_authrpc_request(
             RawNewPayload::V3 => false,
             RawNewPayload::V4 => true,
             RawNewPayload::V5 => {
-                // Answered as a JSON value, written like every other engine response, so
-                // the bytes match the standard handler's.
+                // Answered with the bytes the standard handler's JSON value is written as.
                 let res = record_async_duration(
                     "engine",
                     method,
@@ -1808,10 +1809,7 @@ pub(crate) async fn handle_authrpc_request(
                     Err(err) => RpcOutcome::Error(get_error_kind(err)),
                 };
                 record_rpc_outcome("engine", method, outcome);
-                return Ok(json_http_response(
-                    StatusCode::OK,
-                    response_bytes(&id, res.map(RpcOutput::Value)),
-                ));
+                return Ok(json_http_response(StatusCode::OK, response_bytes(&id, res)));
             }
         };
         let raw_res = record_async_duration(
@@ -1898,10 +1896,10 @@ pub(crate) async fn handle_authrpc_request(
         // Engine calls in one batch keep their order: a `forkchoiceUpdated` may name the
         // block a `newPayload` before it carries.
         RpcRequestWrapper::Multiple(requests) => {
-            let mut responses = Vec::with_capacity(requests.len());
+            let mut responses: Vec<ResponseBytes> = Vec::with_capacity(requests.len());
             for req in requests {
                 let res = map_authrpc_requests(&req, service_context.clone()).await;
-                responses.push(response_bytes(&req.id, res.map(RpcOutput::Value)));
+                responses.push(response_bytes(&req.id, res.map(RpcOutput::Value)).into());
             }
             write_batch(responses)
         }
@@ -1993,23 +1991,24 @@ impl MessageTransport for WsTransport<'_> {
 pub(crate) async fn serve_routed<R, RF, O, E>(
     wrapper: RpcRequestWrapper,
     route: &R,
-) -> Option<String>
+) -> ResponseBytes
 where
     R: Fn(RpcRequest) -> RF,
     RF: std::future::Future<Output = Result<O, E>>,
     O: Into<RpcOutput>,
     E: Into<RpcErrorMetadata>,
 {
-    let response = match wrapper {
+    match wrapper {
         RpcRequestWrapper::Single(request) => routed_response(request, route).await,
         RpcRequestWrapper::Multiple(requests) => {
-            serve_batch(requests, |request| routed_response(request, route)).await
+            serve_batch(requests, |request| routed_response(request, route))
+                .await
+                .into()
         }
-    };
-    String::from_utf8(response).ok()
+    }
 }
 
-async fn routed_response<R, RF, O, E>(request: RpcRequest, route: &R) -> Vec<u8>
+async fn routed_response<R, RF, O, E>(request: RpcRequest, route: &R) -> ResponseBytes
 where
     R: Fn(RpcRequest) -> RF,
     RF: std::future::Future<Output = Result<O, E>>,
@@ -2018,7 +2017,7 @@ where
 {
     let id = request.id.clone();
     let result = route(request).await;
-    response_bytes(&id, result.map(Into::into))
+    response_parts(&id, result.map(Into::into))
 }
 
 /// [`serve_routed`] on a task of its own. Should that task panic, every request it was
@@ -2026,7 +2025,7 @@ where
 pub(crate) fn spawn_routed<F, Fut, O, E>(
     wrapper: RpcRequestWrapper,
     route: F,
-) -> impl std::future::Future<Output = Option<String>>
+) -> impl std::future::Future<Output = ResponseBytes>
 where
     F: Fn(RpcRequest) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<O, E>> + Send + 'static,
@@ -2050,12 +2049,11 @@ where
                     let error = RpcErr::Internal("the request failed to complete".to_string());
                     response_bytes(id, Err::<RpcOutput, _>(error))
                 };
-                let response = if batch {
-                    write_batch(ids.iter().map(error_response))
+                if batch {
+                    write_batch(ids.iter().map(|id| error_response(id).into()).collect()).into()
                 } else {
-                    ids.first().map(error_response).unwrap_or_default()
-                };
-                String::from_utf8(response).ok()
+                    ids.first().map(error_response).unwrap_or_default().into()
+                }
             }
         }
     }
@@ -2446,7 +2444,7 @@ pub(crate) async fn dispatch_public_request(
         "eth_getBalance" => GetBalanceRequest::call_direct(req, context).await,
         "eth_getTransactionCount" => GetTransactionCountRequest::call_direct(req, context).await,
         "eth_call" => CallRequest::call_direct(req, context).await,
-        "eth_callBundle" => CallBundleRequest::call_direct(req, context).await,
+        "eth_callBundle" => CallBundleRequest::call_owned(req, context).await,
         "eth_simulateV1" => EthSimulateRequest::call_owned(req, context).await,
         "eth_getBlockByNumber" => GetBlockByNumberRequest::call_raw(req, context).await,
         "eth_getBlockByHash" => GetBlockByHashRequest::call_raw(req, context).await,
@@ -4209,6 +4207,66 @@ mod tests {
                 .unwrap();
             assert!(!value.is_null(), "{method}");
         }
+    }
+
+    /// A large result SHALL reach HTTP/1.1 and cleartext HTTP/2 clients of the public
+    /// endpoint as the single-buffer writer writes it, with its exact length declared and
+    /// never chunked.
+    #[tokio::test]
+    async fn large_results_reach_http_clients_whole() {
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 1, 60).await;
+        let context = default_context_with_storage(storage).await.into_detached();
+        let body =
+            r#"{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["latest",true]}"#;
+        let expected =
+            serve_public_request(&serde_json::from_str(body).unwrap(), context.clone()).await;
+        assert!(matches!(expected, ResponseBytes::Spliced { .. }));
+        let expected = expected.into_vec();
+        let router = Router::new()
+            .route("/", post(handle_http_request))
+            .layer(CorsLayer::permissive())
+            .with_state(context);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(server::serve(
+            listener,
+            router,
+            HttpServerConfig::default(),
+            stop.clone().cancelled_owned(),
+        ));
+        for client in [
+            reqwest::Client::new(),
+            reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .build()
+                .unwrap(),
+        ] {
+            let response = client
+                .post(format!("http://{addr}"))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let version = response.version();
+            let headers = response.headers().clone();
+            assert_eq!(
+                headers["content-length"],
+                expected.len().to_string().as_str(),
+                "{version:?}"
+            );
+            assert_eq!(headers["content-type"], "application/json", "{version:?}");
+            assert!(headers.get("transfer-encoding").is_none(), "{version:?}");
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                expected.as_slice(),
+                "{version:?}"
+            );
+        }
+        stop.cancel();
+        server.await.unwrap().unwrap();
     }
 
     /// A batch's responses keep the order of its requests whatever order they complete

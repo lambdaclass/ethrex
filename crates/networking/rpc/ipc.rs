@@ -10,7 +10,7 @@
 //! on, or any other kind of file, is not touched and the bind fails.
 
 use std::{
-    io,
+    io::{self, IoSlice},
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -18,7 +18,7 @@ use std::{
 use bytes::BytesMut;
 use serde::de::IgnoredAny;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{
         UnixListener, UnixStream,
         unix::{OwnedReadHalf, OwnedWriteHalf},
@@ -29,7 +29,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     connection::{MessageTransport, run_connection},
-    response::null_id_error_bytes,
+    response::{ResponseBytes, null_id_error_bytes},
     rpc::{RpcApiContext, dispatch_public_request, spawn_routed},
     utils::{RpcErr, RpcRequest},
 };
@@ -249,9 +249,27 @@ impl MessageTransport for IpcTransport {
         }
     }
 
-    async fn send(&mut self, mut message: String) -> bool {
-        message.push('\n');
-        self.writer.write_all(message.as_bytes()).await.is_ok()
+    async fn send(&mut self, message: String) -> bool {
+        let mut slices = [IoSlice::new(message.as_bytes()), IoSlice::new(b"\n")];
+        write_all_vectored(&mut self.writer, &mut slices)
+            .await
+            .is_ok()
+    }
+
+    /// Writes the response's parts and the line's end as they are, with as few writes as
+    /// the socket takes: a large result is neither copied next to its envelope nor
+    /// checked again to be text.
+    async fn send_response(&mut self, response: ResponseBytes) -> bool {
+        let [first, second, third] = response.parts();
+        let mut slices = [
+            IoSlice::new(first),
+            IoSlice::new(second),
+            IoSlice::new(third),
+            IoSlice::new(b"\n"),
+        ];
+        write_all_vectored(&mut self.writer, &mut slices)
+            .await
+            .is_ok()
     }
 
     fn send_notifications(
@@ -263,11 +281,148 @@ impl MessageTransport for IpcTransport {
     }
 }
 
+/// Writes every byte of `slices`, in order, however few of them each write takes.
+async fn write_all_vectored<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut slices: &mut [IoSlice<'_>],
+) -> io::Result<()> {
+    // Leading empty slices go first, so an empty write is never taken for a closed socket.
+    IoSlice::advance_slices(&mut slices, 0);
+    while !slices.is_empty() {
+        let written = writer.write_vectored(slices).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        IoSlice::advance_slices(&mut slices, written);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::{default_context_with_storage, setup_store};
     use tokio::io::{AsyncBufReadExt, BufReader};
+
+    /// A writer that takes at most `max` bytes per write, vectored or not.
+    struct Trickle {
+        written: Vec<u8>,
+        max: usize,
+    }
+
+    impl AsyncWrite for Trickle {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let taken = buf.len().min(this.max);
+            this.written.extend_from_slice(&buf[..taken]);
+            std::task::Poll::Ready(Ok(taken))
+        }
+
+        fn poll_write_vectored(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let mut left = this.max;
+            let mut taken = 0;
+            for buf in bufs {
+                let part = buf.len().min(left);
+                this.written.extend_from_slice(&buf[..part]);
+                taken += part;
+                left -= part;
+                if left == 0 {
+                    break;
+                }
+            }
+            std::task::Poll::Ready(Ok(taken))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Every byte SHALL be written once and in order, however few each write takes, with
+    /// empty parts anywhere; a socket that takes nothing SHALL fail the write.
+    #[tokio::test]
+    async fn vectored_writes_finish_after_partial_writes() {
+        let parts: [&[u8]; 6] = [b"", b"{\"id\":1,", b"", b"[1,2,3]", b"}", b"\n"];
+        let expected: Vec<u8> = parts.concat();
+        for max in [1, 2, 3, 5, 8, 13, expected.len(), 1 << 20] {
+            let mut writer = Trickle {
+                written: Vec::new(),
+                max,
+            };
+            let mut slices = parts.map(IoSlice::new);
+            write_all_vectored(&mut writer, &mut slices).await.unwrap();
+            assert_eq!(writer.written, expected, "{max} bytes per write");
+        }
+        let mut nothing_written = Trickle {
+            written: Vec::new(),
+            max: 0,
+        };
+        let mut slices = parts.map(IoSlice::new);
+        let error = write_all_vectored(&mut nothing_written, &mut slices)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        let mut empty: [IoSlice<'_>; 2] = [IoSlice::new(b""), IoSlice::new(b"")];
+        write_all_vectored(&mut nothing_written, &mut empty)
+            .await
+            .unwrap();
+    }
+
+    /// A large result SHALL reach an IPC client as the single-buffer writer writes it,
+    /// on one line.
+    #[tokio::test]
+    async fn large_results_reach_ipc_clients_whole() {
+        let storage = setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 1, 60).await;
+        let context = default_context_with_storage(storage).await.into_detached();
+        let request = r#"{"jsonrpc":"2.0","id":"big","method":"eth_getBlockByNumber","params":["latest",true]}"#;
+        let expected = crate::rpc::serve_public_request(
+            &serde_json::from_str(request).unwrap(),
+            context.clone(),
+        )
+        .await;
+        assert!(matches!(expected, ResponseBytes::Spliced { .. }));
+        let expected = expected.into_vec();
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(serve_ipc_connection(server, context));
+        let (reader, mut writer) = client.into_split();
+        writer
+            .write_all(format!("{request}{request}").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        for _ in 0..2 {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(line.as_bytes(), expected.as_slice());
+        }
+    }
 
     #[test]
     fn a_stale_socket_is_replaced_and_anything_else_is_left_alone() {

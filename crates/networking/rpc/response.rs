@@ -11,11 +11,24 @@
 //! responses are byte-for-byte the same as before. Objects inside a serialized result
 //! keep the field order of their Rust type rather than being sorted; JSON objects are
 //! unordered, so the fields and values are the same.
+//!
+//! A large result already serialized is not copied next to its envelope: the response
+//! keeps the two apart ([`ResponseBytes::Spliced`]) and they are written one after the
+//! other, over HTTP as frames of a body whose length is known up front
+//! ([`VectoredJsonBody`]), over IPC with one vectored write.
+
+use std::{
+    convert::Infallible,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use bytes::Bytes;
+use hyper::body::{Body, Frame, SizeHint};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -72,15 +85,113 @@ fn write_success(
     id: &RpcRequestId,
     output: RpcOutput,
 ) -> Result<(), serde_json::Error> {
+    write_success_envelope(buf, id)?;
+    match output {
+        RpcOutput::Value(value) => serde_json::to_writer(&mut *buf, &value)?,
+        RpcOutput::Raw(raw) => {
+            buf.reserve(raw.len().saturating_add(SUCCESS_END.len()));
+            buf.extend_from_slice(&raw);
+        }
+    }
+    buf.extend_from_slice(SUCCESS_END);
+    Ok(())
+}
+
+/// What a success response holds before its result.
+fn write_success_envelope(buf: &mut Vec<u8>, id: &RpcRequestId) -> Result<(), serde_json::Error> {
     buf.extend_from_slice(b"{\"id\":");
     serde_json::to_writer(&mut *buf, id)?;
     buf.extend_from_slice(b",\"jsonrpc\":\"2.0\",\"result\":");
-    match output {
-        RpcOutput::Value(value) => serde_json::to_writer(&mut *buf, &value)?,
-        RpcOutput::Raw(raw) => buf.extend_from_slice(&raw),
-    }
-    buf.push(b'}');
     Ok(())
+}
+
+/// What a success response holds after its result.
+const SUCCESS_END: &[u8] = b"}";
+
+/// Results at least this long are kept apart from their envelope rather than copied next
+/// to it. Below it, one buffer written at once costs less than the extra writes.
+const MIN_SPLICED_RESULT_BYTES: usize = 8 * 1024;
+
+/// One response, ready to be written.
+#[derive(Debug)]
+pub(crate) enum ResponseBytes {
+    /// The whole response in one buffer.
+    Whole(Vec<u8>),
+    /// A success response whose result was already serialized: `envelope`, then `result`
+    /// as it is, then [`SUCCESS_END`].
+    Spliced { envelope: Vec<u8>, result: Bytes },
+}
+
+impl From<Vec<u8>> for ResponseBytes {
+    fn from(response: Vec<u8>) -> Self {
+        ResponseBytes::Whole(response)
+    }
+}
+
+impl ResponseBytes {
+    /// The response's length in bytes.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            ResponseBytes::Whole(response) => response.len(),
+            ResponseBytes::Spliced { envelope, result } => envelope
+                .len()
+                .saturating_add(result.len())
+                .saturating_add(SUCCESS_END.len()),
+        }
+    }
+
+    /// The response's parts in the order they are written, empty past the last one.
+    pub(crate) fn parts(&self) -> [&[u8]; 3] {
+        match self {
+            ResponseBytes::Whole(response) => [response.as_slice(), &[], &[]],
+            ResponseBytes::Spliced { envelope, result } => {
+                [envelope.as_slice(), result.as_ref(), SUCCESS_END]
+            }
+        }
+    }
+
+    /// The response in one buffer, allocated at its exact length when it was spliced.
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        match self {
+            ResponseBytes::Whole(response) => response,
+            spliced @ ResponseBytes::Spliced { .. } => {
+                let mut buf = Vec::with_capacity(spliced.len());
+                for part in spliced.parts() {
+                    buf.extend_from_slice(part);
+                }
+                buf
+            }
+        }
+    }
+
+    /// The response as text. Everything written here is UTF-8, being JSON written by
+    /// `serde_json`; should it ever not be, there is nothing to send.
+    pub(crate) fn into_string(self) -> Option<String> {
+        String::from_utf8(self.into_vec()).ok()
+    }
+}
+
+/// The response to the request `id` with `result`: a result already serialized and
+/// [`MIN_SPLICED_RESULT_BYTES`] long or more is kept as it is, beside its envelope;
+/// anything else is written whole, as [`write_response`] writes it.
+pub(crate) fn response_parts<E: Into<RpcErrorMetadata>>(
+    id: &RpcRequestId,
+    result: Result<RpcOutput, E>,
+) -> ResponseBytes {
+    if let Ok(RpcOutput::Raw(raw)) = &result
+        && raw.len() >= MIN_SPLICED_RESULT_BYTES
+    {
+        let mut envelope = Vec::with_capacity(64);
+        if write_success_envelope(&mut envelope, id).is_ok() {
+            return ResponseBytes::Spliced {
+                envelope,
+                result: raw.clone(),
+            };
+        }
+    }
+    let mut buf = Vec::with_capacity(128);
+    write_response(&mut buf, id, result);
+    ResponseBytes::Whole(buf)
 }
 
 /// Appends an error response; a `None` id is written as `null`, for a request whose id
@@ -110,18 +221,23 @@ pub(crate) fn null_id_error_bytes(error: RpcErr) -> Vec<u8> {
     buf
 }
 
-/// Writes the responses of a batch as one JSON array.
-pub(crate) fn write_batch(responses: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
-    let mut iter = responses.into_iter();
-    let Some(first) = iter.next() else {
-        return b"[]".to_vec();
-    };
-    let mut buf = Vec::with_capacity(first.len().saturating_mul(2).saturating_add(2));
+/// Writes the responses of a batch as one JSON array, into a buffer allocated once at
+/// the array's exact length.
+pub(crate) fn write_batch(responses: Vec<ResponseBytes>) -> Vec<u8> {
+    // The brackets and a comma between each two responses.
+    let framing = responses.len().saturating_add(1).max(2);
+    let total = responses.iter().fold(framing, |total, response| {
+        total.saturating_add(response.len())
+    });
+    let mut buf = Vec::with_capacity(total);
     buf.push(b'[');
-    buf.extend_from_slice(&first);
-    for response in iter {
-        buf.push(b',');
-        buf.extend_from_slice(&response);
+    for (index, response) in responses.iter().enumerate() {
+        if index > 0 {
+            buf.push(b',');
+        }
+        for part in response.parts() {
+            buf.extend_from_slice(part);
+        }
     }
     buf.push(b']');
     buf
@@ -132,9 +248,81 @@ pub(crate) fn json_http_response(status: StatusCode, body: Vec<u8>) -> Response 
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
-        bytes::Bytes::from(body),
+        Bytes::from(body),
     )
         .into_response()
+}
+
+/// [`json_http_response`] of a response that may have been spliced, whose result then
+/// goes out as it is, in a body of its own (see [`VectoredJsonBody`]).
+pub(crate) fn json_http_response_bytes(status: StatusCode, response: ResponseBytes) -> Response {
+    match response {
+        ResponseBytes::Whole(body) => json_http_response(status, body),
+        ResponseBytes::Spliced { envelope, result } => (
+            status,
+            [(header::CONTENT_TYPE, "application/json")],
+            axum::body::Body::new(VectoredJsonBody::new([
+                Bytes::from(envelope),
+                result,
+                Bytes::from_static(SUCCESS_END),
+            ])),
+        )
+            .into_response(),
+    }
+}
+
+/// An HTTP body sent as a few frames that are already in memory, whose total length is
+/// declared up front: the server then sends a `Content-Length` header, as it does for a
+/// body of one buffer, and writes the frames one after the other without joining them.
+#[derive(Debug)]
+pub(crate) struct VectoredJsonBody {
+    /// The frames, the ones sent already left empty.
+    frames: [Bytes; 3],
+    /// The first frame not sent yet.
+    next: usize,
+}
+
+impl VectoredJsonBody {
+    pub(crate) fn new(frames: [Bytes; 3]) -> Self {
+        Self { frames, next: 0 }
+    }
+
+    /// Bytes not sent yet.
+    fn remaining(&self) -> u64 {
+        self.frames
+            .iter()
+            .skip(self.next)
+            .map(|frame| frame.len() as u64)
+            .sum()
+    }
+}
+
+impl Body for VectoredJsonBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let body = self.get_mut();
+        while let Some(frame) = body.frames.get_mut(body.next) {
+            body.next += 1;
+            // Empty frames are skipped, never sent.
+            if !frame.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(std::mem::take(frame)))));
+            }
+        }
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining() == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining())
+    }
 }
 
 /// A quantity serialized as a `0x`-prefixed hex JSON string, written straight into the
@@ -221,9 +409,228 @@ mod tests {
     fn batches_are_json_arrays() {
         assert_eq!(write_batch(Vec::new()), b"[]");
         assert_eq!(
-            write_batch(vec![b"{\"a\":1}".to_vec(), b"{\"b\":2}".to_vec()]),
+            write_batch(vec![
+                b"{\"a\":1}".to_vec().into(),
+                b"{\"b\":2}".to_vec().into()
+            ]),
             br#"[{"a":1},{"b":2}]"#
         );
+    }
+
+    fn ids() -> [RpcRequestId; 4] {
+        [
+            RpcRequestId::Number(7),
+            RpcRequestId::Number(u64::MAX),
+            RpcRequestId::String(String::new()),
+            RpcRequestId::String("a\"b\\c\u{1}é".to_string()),
+        ]
+    }
+
+    fn raw_result(len: usize) -> Bytes {
+        // A JSON string `len` bytes long.
+        let mut raw = vec![b'x'; len.max(2)];
+        raw[0] = b'"';
+        raw[len.max(2) - 1] = b'"';
+        Bytes::from(raw)
+    }
+
+    /// A response SHALL be byte for byte what the single-buffer writer writes, whether
+    /// kept whole or spliced, and only large results SHALL be spliced.
+    #[test]
+    fn spliced_responses_are_the_bytes_written_whole() {
+        for id in ids() {
+            for len in [
+                2,
+                100,
+                MIN_SPLICED_RESULT_BYTES - 1,
+                MIN_SPLICED_RESULT_BYTES,
+                3 * MIN_SPLICED_RESULT_BYTES + 5,
+            ] {
+                let raw = raw_result(len);
+                let expected = written(id.clone(), Ok(RpcOutput::Raw(raw.clone())));
+                let response = response_parts(&id, Ok::<_, RpcErr>(RpcOutput::Raw(raw)));
+                assert_eq!(
+                    matches!(response, ResponseBytes::Spliced { .. }),
+                    len >= MIN_SPLICED_RESULT_BYTES,
+                    "{len}"
+                );
+                assert_eq!(response.len(), expected.len());
+                assert_eq!(response.into_vec(), expected);
+            }
+            for result in [
+                Ok(RpcOutput::Value(serde_json::json!({"b": 1, "a": "x"}))),
+                Err(RpcErr::Internal("boom".to_string())),
+            ] {
+                let expected = {
+                    let mut buf = Vec::new();
+                    let result = match &result {
+                        Ok(RpcOutput::Value(value)) => Ok(RpcOutput::Value(value.clone())),
+                        Ok(RpcOutput::Raw(raw)) => Ok(RpcOutput::Raw(raw.clone())),
+                        Err(error) => Err(error.clone()),
+                    };
+                    write_response(&mut buf, &id, result);
+                    buf
+                };
+                let response = response_parts(&id, result);
+                assert!(matches!(response, ResponseBytes::Whole(_)));
+                assert_eq!(response.into_vec(), expected);
+            }
+        }
+    }
+
+    /// A batch SHALL be the JSON array of its responses, whole or spliced, in a buffer
+    /// allocated once at its exact length.
+    #[test]
+    fn batches_are_allocated_at_their_exact_length() {
+        let id = RpcRequestId::Number(1);
+        let large = raw_result(2 * MIN_SPLICED_RESULT_BYTES);
+        let responses = || {
+            vec![
+                response_parts(&id, Ok::<_, RpcErr>(RpcOutput::Raw(large.clone()))),
+                b"{\"a\":1}".to_vec().into(),
+                response_parts(&id, Err::<RpcOutput, _>(RpcErr::Internal("x".into()))),
+            ]
+        };
+        let expected = {
+            let parts: Vec<Vec<u8>> = responses()
+                .into_iter()
+                .map(ResponseBytes::into_vec)
+                .collect();
+            let mut joined = b"[".to_vec();
+            joined.extend_from_slice(&parts.join(&b","[..]));
+            joined.push(b']');
+            joined
+        };
+        let batch = write_batch(responses());
+        assert_eq!(batch, expected);
+        assert_eq!(batch.capacity(), batch.len());
+        let single = write_batch(vec![b"{}".to_vec().into()]);
+        assert_eq!(single, b"[{}]");
+        assert_eq!(single.capacity(), single.len());
+    }
+
+    /// The body SHALL yield its non-empty frames in order, declare exactly the bytes it
+    /// has left, and end only once none are left.
+    #[test]
+    fn vectored_body_declares_what_is_left() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for frames in [
+            [
+                Bytes::from("{\"id\":1,"),
+                Bytes::from("[1,2]"),
+                Bytes::from("}"),
+            ],
+            [Bytes::from("{"), Bytes::new(), Bytes::from("}")],
+            [Bytes::new(), Bytes::new(), Bytes::new()],
+        ] {
+            let expected: Vec<u8> = frames.iter().flat_map(|f| f.to_vec()).collect();
+            let mut body = VectoredJsonBody::new(frames);
+            let mut sent = Vec::new();
+            loop {
+                let left = (expected.len() - sent.len()) as u64;
+                assert_eq!(body.size_hint().exact(), Some(left));
+                assert_eq!(body.is_end_stream(), left == 0);
+                match Pin::new(&mut body).poll_frame(&mut cx) {
+                    Poll::Ready(Some(Ok(frame))) => {
+                        let data = frame.into_data().unwrap();
+                        assert!(!data.is_empty());
+                        sent.extend_from_slice(&data);
+                    }
+                    Poll::Ready(None) => break,
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(sent, expected);
+            assert!(body.is_end_stream());
+        }
+    }
+
+    /// Over real HTTP/1.1 and cleartext HTTP/2 connections, a spliced response SHALL go
+    /// out with an exact `Content-Length`, never chunked, as JSON, with the bytes the
+    /// single-buffer writer writes.
+    #[tokio::test]
+    async fn spliced_http_responses_declare_their_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let id = RpcRequestId::String("q\"1".to_string());
+        let raw = raw_result(300 * 1024 + 7);
+        let expected = written(id.clone(), Ok(RpcOutput::Raw(raw.clone())));
+        let router = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::post(move || {
+                    let (id, raw) = (id.clone(), raw.clone());
+                    async move {
+                        let response = response_parts(&id, Ok::<_, RpcErr>(RpcOutput::Raw(raw)));
+                        assert!(matches!(response, ResponseBytes::Spliced { .. }));
+                        json_http_response_bytes(StatusCode::OK, response)
+                    }
+                }),
+            )
+            .layer(tower_http::cors::CorsLayer::permissive());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let server = tokio::spawn(crate::server::serve(
+            listener,
+            router,
+            crate::server::HttpServerConfig::default(),
+            stop.clone().cancelled_owned(),
+        ));
+
+        // HTTP/1.1, read off the socket as sent.
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_to_end(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let head_end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
+        let head = String::from_utf8_lossy(&response[..head_end]).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(
+            head.lines()
+                .any(|line| line == format!("content-length: {}", expected.len())),
+            "{head}"
+        );
+        assert!(
+            head.lines()
+                .any(|line| line == "content-type: application/json"),
+            "{head}"
+        );
+        assert!(!head.contains("transfer-encoding"), "{head}");
+        assert_eq!(&response[head_end + 4..], expected.as_slice());
+
+        // Cleartext HTTP/2.
+        let client = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        let response = client.post(format!("http://{addr}")).send().await.unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        assert_eq!(
+            response.headers()["content-length"],
+            expected.len().to_string().as_str()
+        );
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            response.bytes().await.unwrap().as_ref(),
+            expected.as_slice()
+        );
+
+        stop.cancel();
+        server.await.unwrap().unwrap();
     }
 
     #[test]

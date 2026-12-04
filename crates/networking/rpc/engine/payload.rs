@@ -25,11 +25,13 @@ use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
 use crate::engine::in_flight::{self, Role};
+use crate::response::RpcOutput;
 use crate::rpc::{RpcApiContext, RpcHandler};
 use crate::types::payload::{
     BorrowedExecutionPayload, BorrowedExecutionPayloadV5, ExecutionPayload, ExecutionPayloadBody,
     ExecutionPayloadBodyV2, ExecutionPayloadResponse, MIN_TRANSACTIONS_FOR_PAYLOAD_POOL,
-    PayloadStatus, PayloadValidationStatus, TxDecodeError, decode_hex_transactions_with_root,
+    PayloadStatus, PayloadStatusSortedKeys, PayloadValidationStatus, TxDecodeError,
+    decode_hex_transactions_with_root,
 };
 use crate::utils::RpcErr;
 use crate::utils::{RpcRequest, RpcRequestId, parse_json_hex};
@@ -714,13 +716,17 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
     param_ranges: Option<Vec<Range<usize>>>,
     body_permit: tokio::sync::OwnedSemaphorePermit,
     context: RpcApiContext,
-) -> Result<Value, RpcErr> {
+) -> Result<RpcOutput, RpcErr> {
     let Some(ranges) = param_ranges else {
-        return Box::pin(new_payload_v5_from_body(&body, None, context)).await;
+        return Box::pin(new_payload_v5_from_body(&body, None, context))
+            .await
+            .map(RpcOutput::Value);
     };
     let (block, claimed_header, block_access_list, expected_blob_versioned_hashes) = {
         let Some(parts) = well_formed_new_payload_v5(&body, &ranges) else {
-            return Box::pin(new_payload_v5_from_body(&body, Some(&ranges), context)).await;
+            return Box::pin(new_payload_v5_from_body(&body, Some(&ranges), context))
+                .await
+                .map(RpcOutput::Value);
         };
         let claimed_hash = parts.payload.block_hash;
         let block_number = parts.payload.block_number;
@@ -732,7 +738,9 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         let Ok((transactions, transactions_root)) =
             decode_hex_transactions_with_root(&parts.payload.transactions)
         else {
-            return Box::pin(new_payload_v5_from_body(&body, Some(&ranges), context)).await;
+            return Box::pin(new_payload_v5_from_body(&body, Some(&ranges), context))
+                .await
+                .map(RpcOutput::Value);
         };
 
         debug!(block_hash = %claimed_hash, %block_number, "Received new payload");
@@ -783,7 +791,9 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         false,
     )
     .await?;
-    serde_json::to_value(payload_status).map_err(|error| RpcErr::Internal(error.to_string()))
+    // Written with the keys in the order a JSON tree writes them, as the standard handler
+    // answers, without building the tree.
+    RpcOutput::serialize(&PayloadStatusSortedKeys(&payload_status))
 }
 
 pub struct NewPayloadWithWitnessV5Request(pub NewPayloadV5Request);

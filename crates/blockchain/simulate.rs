@@ -388,7 +388,7 @@ impl BlockChanges {
 /// block, takes the block's writes, or is rebuilt from the cumulative ones when it is
 /// first touched or the block cleared it.
 struct SimulatedStateRoots {
-    base: StateView,
+    base: Arc<StateView>,
     state_trie: Trie,
     /// Each open storage trie with its root, kept so a block that changes an account
     /// but none of its slots reuses the root instead of hashing the trie again.
@@ -401,12 +401,17 @@ impl SimulatedStateRoots {
         let Some(base) = store.state_view(base_root).map_err(internal)? else {
             return Ok(None);
         };
+        Self::over(Arc::new(base)).map(Some)
+    }
+
+    /// The tries of the state `base` reads.
+    fn over(base: Arc<StateView>) -> Result<Self, SimulationError> {
         let state_trie = base.open_working_state_trie().map_err(internal)?;
-        Ok(Some(Self {
+        Ok(Self {
             base,
             state_trie,
             storage_tries: Default::default(),
-        }))
+        })
     }
 
     /// The root after applying `changes`, one block's, whose cumulative result `overlay`
@@ -731,8 +736,12 @@ impl Blockchain {
         // database built from the previous contents is still alive.
         let mut overlay = Arc::new(SimulationOverlay::new(base.number));
         // `None` when no snapshot of the base state opens; each block's root is then
-        // computed from the cumulative changes instead.
-        let mut state_roots = SimulatedStateRoots::open(&self.storage, base.state_root)?;
+        // computed from the cumulative changes instead. The tries read through the view the
+        // database reads through, when it has one.
+        let mut state_roots = match store_db.state_view() {
+            Some(view) => Some(SimulatedStateRoots::over(view.clone())?),
+            None => SimulatedStateRoots::open(&self.storage, base.state_root)?,
+        };
         let mut budget_remaining = if request.gas_cap == 0 {
             u64::MAX
         } else {
@@ -971,9 +980,23 @@ impl Blockchain {
                 }
             };
             check_cancelled()?;
-            header.transactions_root = compute_transactions_root(&transactions, &NativeCrypto);
-            header.receipts_root = compute_receipts_root(&receipts, &NativeCrypto);
-            header.logs_bloom = bloom_from_logs(&block_logs, &NativeCrypto);
+            // A block without transactions, such as one filling a gap in the requested
+            // numbers, has the empty roots and bloom; nothing needs building for them.
+            header.transactions_root = if transactions.is_empty() {
+                *EMPTY_TRIE_HASH
+            } else {
+                compute_transactions_root(&transactions, &NativeCrypto)
+            };
+            header.receipts_root = if receipts.is_empty() {
+                *EMPTY_TRIE_HASH
+            } else {
+                compute_receipts_root(&receipts, &NativeCrypto)
+            };
+            header.logs_bloom = if block_logs.is_empty() {
+                Default::default()
+            } else {
+                bloom_from_logs(&block_logs, &NativeCrypto)
+            };
 
             let body = BlockBody {
                 transactions,
@@ -1289,6 +1312,21 @@ mod state_root_tests {
     /// (in a later block, in the same update, and in a later update of the same block),
     /// storage-only changes to absent and destroyed accounts, and blocks that change
     /// nothing.
+    /// The roots and bloom set directly for a block without transactions SHALL be the ones
+    /// built from its empty lists.
+    #[test]
+    fn empty_block_roots_match_the_built_ones() {
+        assert_eq!(
+            compute_transactions_root(&[], &NativeCrypto),
+            *EMPTY_TRIE_HASH
+        );
+        assert_eq!(compute_receipts_root(&[], &NativeCrypto), *EMPTY_TRIE_HASH);
+        assert_eq!(
+            bloom_from_logs(&[], &NativeCrypto),
+            ethrex_common::Bloom::default()
+        );
+    }
+
     #[tokio::test]
     async fn incremental_roots_match_the_cumulative_application() {
         let (store, genesis) = store_at_genesis().await;

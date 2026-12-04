@@ -862,8 +862,8 @@ impl Store {
     /// used for further writes. Idempotent only in the sense that a second call
     /// errors on the closed channel — call it exactly once, on shutdown.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
-        // A pinned head state holds a database snapshot.
-        self.latest_block_header.release_head_state(|_| true);
+        // A pinned state holds a database snapshot.
+        self.latest_block_header.release_pinned_states(|_| true);
         let persist_tx = self.persist_tx.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
@@ -5354,11 +5354,28 @@ impl Store {
     /// Opens a [`StateView`] of `state_root`, or `None` when the node does not
     /// hold that state.
     ///
-    /// The head's state is pinned once and shared: a view of the canonical head's state
-    /// root reuses the database snapshot taken for it, and the accounts and slots read
-    /// through it, until the head changes or [`HEAD_STATE_MAX_AGE`] passes. A view of any
-    /// other root is opened for the caller alone.
+    /// The states of the head and of the heads just before it are pinned once each and
+    /// shared: a view of one of those state roots reuses the database snapshot taken for
+    /// it, and the accounts and slots read through it, for [`HEAD_STATE_MAX_AGE`] at most,
+    /// and while it stays among the last [`RECENT_PINNED_STATES`] heads' states. A view of
+    /// any other root is opened for the caller alone.
     pub fn state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
+        self.open_state_view(state_root, true)
+    }
+
+    /// [`Self::state_view`] when the view it would open is shared: `None` for a root that
+    /// is not one of the recent heads', or whose state another caller is pinning at this
+    /// moment, as well as for a state the node does not hold. Never opens a view for the
+    /// caller alone.
+    pub fn shared_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
+        self.open_state_view(state_root, false)
+    }
+
+    fn open_state_view(
+        &self,
+        state_root: H256,
+        or_unshared: bool,
+    ) -> Result<Option<StateView>, StoreError> {
         let head = &self.latest_block_header;
         if let Some(pinned) = head.pinned_state(state_root) {
             return Ok(Some(StateView {
@@ -5366,12 +5383,12 @@ impl Store {
                 pinned,
             }));
         }
-        // One caller at a time pins the head's state, and only where a runtime can expire
-        // the pin; the others meanwhile read through a view of their own, as every caller
-        // did before.
+        // One caller at a time pins a recent head's state, and only where a runtime can
+        // expire the pin; the others meanwhile read through a view of their own, as every
+        // caller did before.
         let runtime = tokio::runtime::Handle::try_current().ok();
         let refresh = match &runtime {
-            Some(_) if head.state_root() == state_root => head.try_begin_refresh(),
+            Some(_) if head.is_recent_state_root(state_root) => head.try_begin_refresh(),
             _ => None,
         };
         if refresh.is_some()
@@ -5382,12 +5399,19 @@ impl Store {
                 pinned,
             }));
         }
+        if refresh.is_none() && !or_unshared {
+            return Ok(None);
+        }
         let Some(mut pinned) = self.pin_state(state_root)? else {
             return Ok(None);
         };
         let pinned = match (refresh, runtime) {
             (Some(_refresh), Some(runtime)) => {
-                pinned.reads = Some(HeadStateReads::default());
+                pinned.reads = Some(if head.state_root() == state_root {
+                    HeadStateReads::default()
+                } else {
+                    HeadStateReads::recent()
+                });
                 let pinned = Arc::new(pinned);
                 head.install_pinned_state(&pinned, &runtime);
                 pinned
@@ -6238,7 +6262,7 @@ pub struct StateView {
 }
 
 /// What a [`StateView`] reads through. Holds no [`Store`], so the store can keep the
-/// head's own (see [`LatestBlockHeader::head_state`]) without holding itself.
+/// recent heads' own (see [`LatestBlockHeader::recent_states`]) without holding itself.
 struct PinnedState {
     /// Unique to this pin for the life of the process, unlike its address, which a later
     /// pin may reuse once this one is freed.
@@ -6248,8 +6272,8 @@ struct PinnedState {
     cache: Arc<TrieLayerCache>,
     last_written: Vec<u8>,
     state_trie: Trie,
-    /// The reads made through the head's pinned state, kept for the views that share it.
-    /// `None` on a view opened for one caller.
+    /// The reads made through a recent head's pinned state, kept for the views that share
+    /// it. `None` on a view opened for one caller.
     reads: Option<HeadStateReads>,
 }
 
@@ -6259,9 +6283,9 @@ impl StateView {
         self.pinned.state_root
     }
 
-    /// Identifies the head state this view shares: views with the same id read through one
-    /// database snapshot and one set of cached reads. `None` for a view opened for its
-    /// caller alone.
+    /// Identifies the pinned state this view shares, the head's or a recent head's: views
+    /// with the same id read through one database snapshot and one set of cached reads.
+    /// `None` for a view opened for its caller alone.
     pub fn shared_state_id(&self) -> Option<u64> {
         self.pinned.reads.as_ref().map(|_| self.pinned.id)
     }
@@ -6380,7 +6404,17 @@ const HEAD_STATE_MAX_ACCOUNTS: usize = 65_536;
 /// Most storage slots [`HeadStateReads`] keeps, unset ones included.
 const HEAD_STATE_MAX_SLOTS: usize = 131_072;
 
-/// Longest a pinned head state is kept: a head that stops changing must not hold its
+/// Most accounts kept by the [`HeadStateReads`] of a pinned state other than the head's.
+const RECENT_STATE_MAX_ACCOUNTS: usize = 8_192;
+/// Most storage slots kept by the [`HeadStateReads`] of a pinned state other than the
+/// head's.
+const RECENT_STATE_MAX_SLOTS: usize = 32_768;
+
+/// Most states pinned at once: the head's and those of the heads just before it, which
+/// the parent of a block traced at the head and calls on the last few blocks read.
+const RECENT_PINNED_STATES: usize = 4;
+
+/// Longest a state is kept pinned: a head that stops changing must not hold its
 /// database snapshot, and with it every value written over since, for longer than this.
 const HEAD_STATE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -6405,15 +6439,21 @@ impl<K, V> Default for HeadStateShard<K, V> {
 
 type HeadStateShards<K, V> = Box<[HeadStateShard<K, V>]>;
 
-/// Accounts and storage slots read through the head's pinned state, absent ones included.
+/// Accounts and storage slots read through a recent head's pinned state, absent ones
+/// included.
 ///
 /// The state they come from never changes, so an entry is never stale and nothing is
-/// evicted: each shard takes entries until it is full and the whole cache goes when the
-/// head changes. Shards and maps are seeded, since requests choose the keys.
+/// evicted: each shard takes entries until it is full and the whole cache goes with its
+/// pinned state. A state other than the head's keeps fewer entries, and the head's keeps
+/// only that many once a new head replaces it. Shards and maps are seeded, since requests
+/// choose the keys.
 struct HeadStateReads {
     accounts: HeadStateShards<Address, Option<AccountState>>,
     slots: HeadStateShards<(Address, H256), Option<U256>>,
     shard_hasher: SeededState,
+    /// Set once these are the reads of a state other than the head's, held to
+    /// [`RECENT_STATE_MAX_ACCOUNTS`] and [`RECENT_STATE_MAX_SLOTS`].
+    recent: AtomicBool,
 }
 
 impl Default for HeadStateReads {
@@ -6427,11 +6467,34 @@ impl Default for HeadStateReads {
             accounts: shards(),
             slots: shards(),
             shard_hasher: SeededState::default(),
+            recent: AtomicBool::new(false),
         }
     }
 }
 
 impl HeadStateReads {
+    /// Reads for a state other than the head's.
+    fn recent() -> Self {
+        let reads = Self::default();
+        reads.recent.store(true, Ordering::Relaxed);
+        reads
+    }
+
+    fn is_recent(&self) -> bool {
+        self.recent.load(Ordering::Relaxed)
+    }
+
+    /// Holds these reads to a recent state's caps from now on, dropping what each shard
+    /// holds past its part of them.
+    fn limit_to_recent(&self) {
+        self.recent.store(true, Ordering::Relaxed);
+        trim_shards(
+            &self.accounts,
+            RECENT_STATE_MAX_ACCOUNTS / HEAD_STATE_SHARDS,
+        );
+        trim_shards(&self.slots, RECENT_STATE_MAX_SLOTS / HEAD_STATE_SHARDS);
+    }
+
     fn shard<'a, K: std::hash::Hash, V>(
         &self,
         shards: &'a [HeadStateShard<K, V>],
@@ -6445,7 +6508,12 @@ impl HeadStateReads {
     }
 
     fn remember_account(&self, address: Address, account: Option<AccountState>) {
-        let cap = HEAD_STATE_MAX_ACCOUNTS / HEAD_STATE_SHARDS;
+        let max = if self.is_recent() {
+            RECENT_STATE_MAX_ACCOUNTS
+        } else {
+            HEAD_STATE_MAX_ACCOUNTS
+        };
+        let cap = max / HEAD_STATE_SHARDS;
         fill_shard(self.shard(&self.accounts, &address), address, account, cap);
     }
 
@@ -6454,7 +6522,12 @@ impl HeadStateReads {
     }
 
     fn remember_slot(&self, key: (Address, H256), value: Option<U256>) {
-        let cap = HEAD_STATE_MAX_SLOTS / HEAD_STATE_SHARDS;
+        let max = if self.is_recent() {
+            RECENT_STATE_MAX_SLOTS
+        } else {
+            HEAD_STATE_MAX_SLOTS
+        };
+        let cap = max / HEAD_STATE_SHARDS;
         fill_shard(self.shard(&self.slots, &key), key, value, cap);
     }
 }
@@ -6488,10 +6561,55 @@ fn fill_shard<K: std::hash::Hash + Eq, V>(
     }
 }
 
+/// Drops what each of `shards` holds past `cap` entries, and marks the ones left holding
+/// `cap` full. Any entries may go: they only cache.
+fn trim_shards<K: std::hash::Hash + Eq, V>(shards: &[HeadStateShard<K, V>], cap: usize) {
+    for shard in shards {
+        let Ok(mut map) = shard.map.write() else {
+            continue;
+        };
+        if map.len() > cap {
+            let mut kept = 0;
+            map.retain(|_, _| {
+                kept += 1;
+                kept <= cap
+            });
+            map.shrink_to_fit();
+        }
+        if map.len() >= cap {
+            shard.full.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Picks one of `shards` from the high bits of `hash`, which a map in the shard does not
 /// index its buckets by.
 fn shard_of(hash: u64, shards: usize) -> usize {
     ((u128::from(hash) * shards as u128) >> 64) as usize
+}
+
+/// Holds the reads of a state that stopped being the head's to a recent state's caps, off
+/// the calling thread: dropping what they hold past them can take a millisecond, which a
+/// forkchoice update must not wait on.
+fn limit_to_recent_off_thread(pinned: Arc<PinnedState>) {
+    let Some(reads) = &pinned.reads else {
+        return;
+    };
+    if reads.is_recent() {
+        return;
+    }
+    // Takes no more entries from now on, whenever the trimming runs.
+    reads.recent.store(true, Ordering::Relaxed);
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn_blocking(move || {
+                if let Some(reads) = &pinned.reads {
+                    reads.limit_to_recent();
+                }
+            });
+        }
+        Err(_) => reads.limit_to_recent(),
+    }
 }
 
 /// Drops a pinned state off the calling thread when it was the last holder. Its trie
@@ -7360,14 +7478,24 @@ struct LatestBlockHeader {
     /// it never outlives the head it was checked for: a head's state is not pruned while
     /// it is the head.
     state_root_on_disk: ArcSwapOption<H256>,
-    /// The head's state, pinned for the views that read it (see [`Store::state_view`]).
-    /// Taken out on every update, and set only under `head_state_lock` while it is still
-    /// the head's, so it never outlives the head it was pinned for.
-    head_state: ArcSwapOption<PinnedState>,
-    /// Held to set or take out `head_state`, never while pinning a state.
+    /// The state roots of the last heads and the states pinned for them (see
+    /// [`Store::state_view`]). Changed only under `head_state_lock`, so a state is pinned
+    /// only while its root is among those heads'.
+    recent_states: ArcSwap<RecentStates>,
+    /// Held to change `recent_states`, never while pinning a state.
     head_state_lock: Mutex<()>,
-    /// Held by the one caller pinning the head's state.
+    /// Held by the one caller pinning a recent head's state.
     head_state_refresh: Mutex<()>,
+}
+
+/// The state roots of the last [`RECENT_PINNED_STATES`] heads and the states pinned for
+/// some of them.
+#[derive(Default)]
+struct RecentStates {
+    /// The heads' state roots, the current head's first, each once.
+    roots: Vec<H256>,
+    /// The states pinned for those roots, one per root at most, the latest pinned first.
+    pinned: Vec<Arc<PinnedState>>,
 }
 
 impl std::fmt::Debug for LatestBlockHeader {
@@ -7376,7 +7504,7 @@ impl std::fmt::Debug for LatestBlockHeader {
             .field("header", &self.header)
             .field("number", &self.number)
             .field("state_root_on_disk", &self.state_root_on_disk)
-            .field("head_state_pinned", &self.head_state.load().is_some())
+            .field("pinned_states", &self.recent_states.load().pinned.len())
             .finish_non_exhaustive()
     }
 }
@@ -7392,10 +7520,54 @@ impl LatestBlockHeaderCache {
 
     pub fn update(&self, header: BlockHeader) {
         let number = header.number;
+        let state_root = header.state_root;
         self.current.header.store(Arc::new(header));
         self.current.number.store(number, Ordering::Release);
         self.current.state_root_on_disk.store(None);
-        self.release_head_state(|_| true);
+        self.head_state_changed(state_root);
+    }
+
+    /// Puts `state_root` first among the recent heads' state roots. The states pinned for
+    /// the heads before it stay pinned, held to a recent state's caps, while their roots
+    /// stay among the last [`RECENT_PINNED_STATES`]; the others are let go.
+    fn head_state_changed(&self, state_root: H256) {
+        let (released, demoted) = {
+            let _guard = self
+                .current
+                .head_state_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.current.recent_states.load_full();
+            let mut roots = Vec::with_capacity(RECENT_PINNED_STATES);
+            roots.push(state_root);
+            roots.extend(
+                current
+                    .roots
+                    .iter()
+                    .filter(|root| **root != state_root)
+                    .take(RECENT_PINNED_STATES - 1),
+            );
+            let (pinned, released): (Vec<_>, Vec<_>) = current
+                .pinned
+                .iter()
+                .cloned()
+                .partition(|pinned| roots.contains(&pinned.state_root));
+            let demoted: Vec<_> = pinned
+                .iter()
+                .filter(|pinned| pinned.state_root != state_root)
+                .cloned()
+                .collect();
+            self.current
+                .recent_states
+                .store(Arc::new(RecentStates { roots, pinned }));
+            (released, demoted)
+        };
+        for pinned in demoted {
+            limit_to_recent_off_thread(pinned);
+        }
+        for pinned in released {
+            release_off_thread(Some(pinned));
+        }
     }
 
     /// The head's state root.
@@ -7403,13 +7575,24 @@ impl LatestBlockHeaderCache {
         self.current.header.load().state_root
     }
 
-    /// The pinned head state, if it reads `state_root`.
+    /// Whether `state_root` is the state root of the head or of one of the heads just
+    /// before it.
+    fn is_recent_state_root(&self, state_root: H256) -> bool {
+        self.current
+            .recent_states
+            .load()
+            .roots
+            .contains(&state_root)
+    }
+
+    /// The pinned state that reads `state_root`, if any.
     fn pinned_state(&self, state_root: H256) -> Option<Arc<PinnedState>> {
         self.current
-            .head_state
+            .recent_states
             .load()
-            .as_ref()
-            .filter(|pinned| pinned.state_root == state_root)
+            .pinned
+            .iter()
+            .find(|pinned| pinned.state_root == state_root)
             .cloned()
     }
 
@@ -7422,47 +7605,95 @@ impl LatestBlockHeaderCache {
         }
     }
 
-    /// Keeps `pinned` for the views that follow while it reads the head's state, and
+    /// Keeps `pinned` for the views that follow while it reads a recent head's state, and
     /// lets it go after [`HEAD_STATE_MAX_AGE`] at the latest.
     fn install_pinned_state(&self, pinned: &Arc<PinnedState>, runtime: &tokio::runtime::Handle) {
+        self.install_pinned_state_for(pinned, runtime, HEAD_STATE_MAX_AGE);
+    }
+
+    /// [`Self::install_pinned_state`] kept for `max_age` at most. A state pinned before
+    /// for the same root, and the oldest pinned state past [`RECENT_PINNED_STATES`], are
+    /// let go.
+    fn install_pinned_state_for(
+        &self,
+        pinned: &Arc<PinnedState>,
+        runtime: &tokio::runtime::Handle,
+        max_age: std::time::Duration,
+    ) {
         let replaced = {
             let _guard = self
                 .current
                 .head_state_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A head that changed since the caller looked must not get the old one's state.
-            if self.state_root() != pinned.state_root {
+            let current = self.current.recent_states.load_full();
+            // A root that left the recent heads' since the caller looked must not be pinned.
+            if !current.roots.contains(&pinned.state_root) {
                 return;
             }
-            self.current.head_state.swap(Some(pinned.clone()))
+            if current.roots.first() != Some(&pinned.state_root)
+                && let Some(reads) = &pinned.reads
+            {
+                // Pinned for the head, which changed before it was installed; it holds
+                // nothing yet.
+                reads.recent.store(true, Ordering::Relaxed);
+            }
+            let mut kept = Vec::with_capacity(RECENT_PINNED_STATES);
+            kept.push(pinned.clone());
+            let mut replaced = Vec::new();
+            for other in &current.pinned {
+                if other.state_root == pinned.state_root || kept.len() >= RECENT_PINNED_STATES {
+                    replaced.push(other.clone());
+                } else {
+                    kept.push(other.clone());
+                }
+            }
+            self.current.recent_states.store(Arc::new(RecentStates {
+                roots: current.roots.clone(),
+                pinned: kept,
+            }));
+            replaced
         };
-        release_off_thread(replaced);
+        for pinned in replaced {
+            release_off_thread(Some(pinned));
+        }
         let current = Arc::downgrade(&self.current);
         let expiring = pinned.id;
         runtime.spawn(async move {
-            tokio::time::sleep(HEAD_STATE_MAX_AGE).await;
+            tokio::time::sleep(max_age).await;
             if let Some(current) = current.upgrade() {
                 LatestBlockHeaderCache { current }
-                    .release_head_state(|pinned| pinned.id == expiring);
+                    .release_pinned_states(|pinned| pinned.id == expiring);
             }
         });
     }
 
-    /// Takes out the pinned head state if `release` picks it.
-    fn release_head_state(&self, release: impl FnOnce(&Arc<PinnedState>) -> bool) {
+    /// Lets go of the pinned states `release` picks.
+    fn release_pinned_states(&self, release: impl Fn(&Arc<PinnedState>) -> bool) {
         let released = {
             let _guard = self
                 .current
                 .head_state_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &*self.current.head_state.load() {
-                Some(pinned) if release(pinned) => self.current.head_state.swap(None),
-                _ => None,
+            let current = self.current.recent_states.load_full();
+            if !current.pinned.iter().any(&release) {
+                return;
             }
+            let (released, kept): (Vec<_>, Vec<_>) = current
+                .pinned
+                .iter()
+                .cloned()
+                .partition(|pinned| release(pinned));
+            self.current.recent_states.store(Arc::new(RecentStates {
+                roots: current.roots.clone(),
+                pinned: kept,
+            }));
+            released
         };
-        release_off_thread(released);
+        for pinned in released {
+            release_off_thread(Some(pinned));
+        }
     }
 
     fn state_root_known_on_disk(&self, state_root: H256) -> bool {
@@ -10755,8 +10986,20 @@ mod head_state_tests {
         });
     }
 
+    /// The pinned state of the head's root, if any.
     fn pinned(store: &Store) -> Option<Arc<PinnedState>> {
-        store.latest_block_header.current.head_state.load_full()
+        let head = &store.latest_block_header;
+        head.pinned_state(head.state_root())
+    }
+
+    fn pinned_count(store: &Store) -> usize {
+        store
+            .latest_block_header
+            .current
+            .recent_states
+            .load()
+            .pinned
+            .len()
     }
 
     /// Waits for a state let go off the calling thread to be freed.
@@ -10770,11 +11013,22 @@ mod head_state_tests {
         panic!("the head state was not freed");
     }
 
+    /// Makes heads of roots no view ever reads, until every earlier head's root has left
+    /// the recent ones.
+    fn push_out_recent_heads(store: &Store, from_number: BlockNumber) {
+        for offset in 0..RECENT_PINNED_STATES as u64 {
+            let number = from_number + offset;
+            set_head(store, number, H256::from_low_u64_be(0xf000 + number));
+        }
+    }
+
     /// Views of the head's state SHALL share one pinned state, with the accounts and
-    /// slots read through it, absent ones included. A new head SHALL take it out at once
-    /// and free it once no view holds it, and its own state SHALL be pinned afresh.
+    /// slots read through it, absent ones included. A new head SHALL leave it pinned and
+    /// shared as a recent state, holding it to a recent state's caps, and its own state
+    /// SHALL be pinned apart; the two SHALL never answer for one another. It SHALL be let
+    /// go once its root leaves the recent heads', and freed once no view holds it.
     #[tokio::test]
-    async fn head_state_is_shared_until_the_head_changes() {
+    async fn head_state_is_shared_and_stays_shared_as_a_recent_state() {
         let store = Store::new("", EngineType::InMemory).unwrap();
         let address = Address::from_low_u64_be(0xabcd);
         let absent = Address::from_low_u64_be(0xdead);
@@ -10789,82 +11043,269 @@ mod head_state_tests {
         assert_eq!(first.account_state(absent).unwrap(), None);
         assert_eq!(first.storage_at(address, slot).unwrap(), None);
         let reads = second.pinned.reads.as_ref().unwrap();
+        assert!(!reads.is_recent());
         assert_eq!(reads.account(&address).unwrap().unwrap().nonce, 1);
         assert_eq!(reads.account(&absent), Some(None));
         assert_eq!(reads.slot(&(address, slot)), Some(None));
         assert_eq!(second.account_state(absent).unwrap(), None);
 
-        // A request still reading the old head keeps its state while it runs.
         let old = Arc::downgrade(&first.pinned);
         drop(second);
         let newer_root = write_account_nonce(&store, root, address, 2);
         set_head(&store, 2, newer_root);
         assert!(pinned(&store).is_none());
-        assert_eq!(first.account_state(address).unwrap().unwrap().nonce, 1);
-        drop(first);
-        assert_freed(old).await;
+        let again = store.state_view(root).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&again.pinned, &first.pinned));
+        assert!(again.pinned.reads.as_ref().unwrap().is_recent());
+        assert_eq!(again.account_state(address).unwrap().unwrap().nonce, 1);
 
         let newer = store.state_view(newer_root).unwrap().unwrap();
         assert_eq!(newer.account_state(address).unwrap().unwrap().nonce, 2);
         assert!(Arc::ptr_eq(&newer.pinned, &pinned(&store).unwrap()));
+        assert!(!newer.pinned.reads.as_ref().unwrap().is_recent());
+        assert_ne!(newer.shared_state_id(), again.shared_state_id());
+        assert_eq!(again.account_state(address).unwrap().unwrap().nonce, 1);
+
+        // A request still reading the old state keeps it while it runs.
+        push_out_recent_heads(&store, 3);
+        assert_eq!(pinned_count(&store), 0);
+        assert_eq!(first.account_state(address).unwrap().unwrap().nonce, 1);
+        drop((first, again));
+        assert_freed(old).await;
     }
 
-    /// A reorg to a sibling head SHALL replace the pinned state with the sibling's, and the
-    /// replaced head's state SHALL then be read through a view of its own, unshared.
+    /// A reorg to a sibling head SHALL pin the sibling's state apart from the replaced
+    /// head's, which stays shared as a recent state, and neither SHALL answer for the
+    /// other. A root that was never a recent head's SHALL never be pinned.
     #[tokio::test]
-    async fn reorg_replaces_the_pinned_state() {
+    async fn reorg_pins_the_sibling_apart() {
         let store = Store::new("", EngineType::InMemory).unwrap();
         let address = Address::from_low_u64_be(0xabcd);
+        let other = Address::from_low_u64_be(7);
         let parent = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
         let fork_a = write_account_nonce(&store, parent, address, 2);
         set_head(&store, 2, fork_a);
         let a = store.state_view(fork_a).unwrap().unwrap();
         assert!(a.pinned.reads.is_some());
-        let a_state = Arc::downgrade(&a.pinned);
-        drop(a);
 
         // The sibling's state is also held, so both can be opened.
-        let fork_b = write_account_nonce(&store, parent, Address::from_low_u64_be(7), 1);
+        let fork_b = write_account_nonce(&store, parent, other, 1);
         set_head(&store, 2, fork_b);
         assert!(pinned(&store).is_none());
-        assert_freed(a_state).await;
         let b = store.state_view(fork_b).unwrap().unwrap();
         assert!(Arc::ptr_eq(&b.pinned, &pinned(&store).unwrap()));
+        assert_ne!(a.shared_state_id(), b.shared_state_id());
+        for _ in 0..2 {
+            assert_eq!(b.account_state(other).unwrap().unwrap().nonce, 1);
+            assert_eq!(a.account_state(other).unwrap(), None);
+            assert_eq!(a.account_state(address).unwrap().unwrap().nonce, 2);
+        }
+        let a_again = store.state_view(fork_a).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&a_again.pinned, &a.pinned));
+
+        // A root that is not a recent head's is never pinned.
+        if let Some(view) = store.state_view(parent).unwrap() {
+            assert!(view.pinned.reads.is_none());
+            assert_eq!(view.shared_state_id(), None);
+        }
+        assert!(store.shared_state_view(parent).unwrap().is_none());
+        assert_eq!(pinned_count(&store), 2);
+    }
+
+    /// The states of the last heads SHALL each be pinned once and shared, the head's with
+    /// a head's caps and the others with a recent state's; a fifth head SHALL let go of the
+    /// oldest one's, and every view SHALL read its own state.
+    #[tokio::test]
+    async fn the_last_heads_states_are_shared_up_to_the_ring_size() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let mut roots = Vec::new();
+        let mut views = Vec::new();
+        let mut root = EMPTY_TRIE_HASH;
+        // The fixture rewrites the disk in place, so each state is read through a view
+        // opened while it is the newest written.
+        for nonce in 1..=RECENT_PINNED_STATES as u64 {
+            root = write_account_nonce(&store, root, address, nonce);
+            set_head(&store, nonce, root);
+            roots.push(root);
+            views.push(store.state_view(root).unwrap().unwrap());
+        }
+        let ids: Vec<u64> = views
+            .iter()
+            .map(|view| view.shared_state_id().unwrap())
+            .collect();
+        for (index, view) in views.iter().enumerate() {
+            let is_head = index == RECENT_PINNED_STATES - 1;
+            assert_eq!(view.pinned.reads.as_ref().unwrap().is_recent(), !is_head);
+            assert_eq!(
+                view.account_state(address).unwrap().unwrap().nonce,
+                index as u64 + 1
+            );
+            let again = store.shared_state_view(roots[index]).unwrap().unwrap();
+            assert_eq!(again.shared_state_id(), Some(ids[index]));
+            assert_eq!(
+                again.account_state(address).unwrap().unwrap().nonce,
+                index as u64 + 1
+            );
+            assert!(ids[..index].iter().all(|id| *id != ids[index]));
+        }
+        assert_eq!(pinned_count(&store), RECENT_PINNED_STATES);
+
+        let oldest = Arc::downgrade(&views[0].pinned);
+        views.remove(0);
+        let fifth = write_account_nonce(&store, root, address, RECENT_PINNED_STATES as u64 + 1);
+        set_head(&store, RECENT_PINNED_STATES as u64 + 1, fifth);
+        assert_freed(oldest).await;
+        assert!(store.shared_state_view(roots[0]).unwrap().is_none());
+        let head = store.state_view(fifth).unwrap().unwrap();
         assert_eq!(
-            b.account_state(Address::from_low_u64_be(7))
-                .unwrap()
-                .unwrap()
-                .nonce,
-            1
+            head.account_state(address).unwrap().unwrap().nonce,
+            RECENT_PINNED_STATES as u64 + 1
         );
-        // A root that is not the head's is never pinned.
-        if let Some(other) = store.state_view(parent).unwrap() {
-            assert!(other.pinned.reads.is_none());
-            assert!(Arc::ptr_eq(&b.pinned, &pinned(&store).unwrap()));
+        assert_eq!(pinned_count(&store), RECENT_PINNED_STATES);
+        for (index, root) in roots.iter().enumerate().skip(1) {
+            let view = store.shared_state_view(*root).unwrap().unwrap();
+            assert_eq!(view.shared_state_id(), Some(ids[index]));
+            assert_eq!(
+                view.account_state(address).unwrap().unwrap().nonce,
+                index as u64 + 1
+            );
         }
     }
 
-    /// A state pinned for a head that changed before it could be installed SHALL be
-    /// dropped, not installed; and the expiry SHALL take out only the state it was set for,
-    /// told apart by id, never by address.
+    /// A recent head's state that nothing pinned while it was the head SHALL be pinned on
+    /// the first view of it, with a recent state's caps, and shared by the views after it.
     #[tokio::test]
-    async fn only_the_current_heads_state_is_installed_or_expired() {
+    async fn a_recent_heads_state_is_pinned_on_request() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
+        set_head(&store, 1, root);
+        set_head(&store, 2, H256::repeat_byte(0x22));
+        assert_eq!(pinned_count(&store), 0);
+        let first = store.state_view(root).unwrap().unwrap();
+        let second = store.shared_state_view(root).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first.pinned, &second.pinned));
+        assert!(first.pinned.reads.as_ref().unwrap().is_recent());
+        assert_eq!(second.account_state(address).unwrap().unwrap().nonce, 1);
+    }
+
+    /// A pinned state SHALL be let go once its time is up, and a later view SHALL pin the
+    /// state afresh.
+    #[tokio::test]
+    async fn pinned_states_expire() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, Address::from_low_u64_be(1), 1);
+        set_head(&store, 1, root);
+        let mut pin = store.pin_state(root).unwrap().unwrap();
+        pin.reads = Some(HeadStateReads::default());
+        let pin = Arc::new(pin);
+        let expiring = Arc::downgrade(&pin);
+        store.latest_block_header.install_pinned_state_for(
+            &pin,
+            &tokio::runtime::Handle::current(),
+            std::time::Duration::from_millis(20),
+        );
+        assert!(Arc::ptr_eq(&pinned(&store).unwrap(), &pin));
+        drop(pin);
+        assert_freed(expiring).await;
+        assert!(pinned(&store).is_none());
+        let view = store.state_view(root).unwrap().unwrap();
+        assert!(view.shared_state_id().is_some());
+    }
+
+    /// The reads of the head and of three recent states SHALL hold, all told, no more than
+    /// a head's caps and three recent states' once the head has moved on, whatever each
+    /// held while it was the head.
+    #[tokio::test]
+    async fn recent_states_are_held_to_their_caps() {
+        fn count<K, V>(shards: &[HeadStateShard<K, V>]) -> usize {
+            shards
+                .iter()
+                .map(|shard| shard.map.read().unwrap().len())
+                .sum()
+        }
+        fn held(reads: &HeadStateReads) -> (usize, usize) {
+            (count(&reads.accounts), count(&reads.slots))
+        }
+        fn fill(view: &StateView, seed: u64) {
+            let reads = view.pinned.reads.as_ref().unwrap();
+            for i in 0..(HEAD_STATE_MAX_ACCOUNTS as u64 * 2) {
+                reads.remember_account(Address::from_low_u64_be(seed << 32 | i), None);
+            }
+            for i in 0..(HEAD_STATE_MAX_SLOTS as u64 * 2) {
+                reads.remember_slot(
+                    (Address::zero(), H256::from_low_u64_be(seed << 32 | i)),
+                    None,
+                );
+            }
+        }
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let mut root = EMPTY_TRIE_HASH;
+        let mut views = Vec::new();
+        for nonce in 1..=RECENT_PINNED_STATES as u64 {
+            root = write_account_nonce(&store, root, address, nonce);
+            set_head(&store, nonce, root);
+            let view = store.state_view(root).unwrap().unwrap();
+            fill(&view, nonce);
+            views.push(view);
+        }
+        let bound = (
+            HEAD_STATE_MAX_ACCOUNTS + (RECENT_PINNED_STATES - 1) * RECENT_STATE_MAX_ACCOUNTS,
+            HEAD_STATE_MAX_SLOTS + (RECENT_PINNED_STATES - 1) * RECENT_STATE_MAX_SLOTS,
+        );
+        let total = || {
+            views.iter().fold((0, 0), |(accounts, slots), view| {
+                let (a, s) = held(view.pinned.reads.as_ref().unwrap());
+                (accounts + a, slots + s)
+            })
+        };
+        // Trimming runs off the thread that changed the head.
+        for _ in 0..1000 {
+            if total().0 <= bound.0 && total().1 <= bound.1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let (accounts, slots) = total();
+        assert!(
+            accounts <= bound.0 && slots <= bound.1,
+            "{accounts} {slots}"
+        );
+        for view in &views[..RECENT_PINNED_STATES - 1] {
+            let reads = view.pinned.reads.as_ref().unwrap();
+            assert!(reads.is_recent());
+            let (accounts, slots) = held(reads);
+            assert!(accounts <= RECENT_STATE_MAX_ACCOUNTS, "{accounts}");
+            assert!(slots <= RECENT_STATE_MAX_SLOTS, "{slots}");
+            // Full at the recent cap, and takes nothing more.
+            fill(view, 99);
+            assert_eq!(held(reads), (accounts, slots));
+        }
+    }
+
+    /// A state pinned for a root that left the recent heads' before it could be installed
+    /// SHALL be dropped, not installed; and the expiry SHALL take out only the state it was
+    /// set for, told apart by id, never by address.
+    #[tokio::test]
+    async fn only_a_recent_heads_state_is_installed_or_expired() {
         let store = Store::new("", EngineType::InMemory).unwrap();
         let address = Address::from_low_u64_be(0xabcd);
         let root = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
         set_head(&store, 1, root);
         let late = Arc::new(store.pin_state(root).unwrap().unwrap());
         let late_id = late.id;
-        set_head(&store, 2, H256::repeat_byte(2));
+        push_out_recent_heads(&store, 2);
         let runtime = tokio::runtime::Handle::current();
         store
             .latest_block_header
             .install_pinned_state(&late, &runtime);
-        assert!(pinned(&store).is_none());
+        assert_eq!(pinned_count(&store), 0);
         // Freed before the next pin, whose allocation may then take its address.
         drop(late);
 
-        set_head(&store, 1, root);
+        set_head(&store, 10, root);
         let view = store.state_view(root).unwrap().unwrap();
         let current = pinned(&store).unwrap();
         assert!(Arc::ptr_eq(&view.pinned, &current));
@@ -10872,13 +11313,13 @@ mod head_state_tests {
         assert_eq!(view.shared_state_id(), Some(current.id));
         store
             .latest_block_header
-            .release_head_state(|pinned| pinned.id == late_id);
+            .release_pinned_states(|pinned| pinned.id == late_id);
         assert!(Arc::ptr_eq(&pinned(&store).unwrap(), &current));
         let current_id = current.id;
         drop(current);
         store
             .latest_block_header
-            .release_head_state(|pinned| pinned.id == current_id);
+            .release_pinned_states(|pinned| pinned.id == current_id);
         assert!(pinned(&store).is_none());
     }
 
@@ -10913,7 +11354,7 @@ mod head_state_tests {
         assert!(pinned(&store).is_none());
     }
 
-    /// Shutting the store down SHALL let the pinned state, and its snapshot, go.
+    /// Shutting the store down SHALL let every pinned state, and its snapshot, go.
     #[tokio::test]
     async fn shutdown_releases_the_pinned_state() {
         let store = Store::new("", EngineType::InMemory).unwrap();
@@ -10921,9 +11362,14 @@ mod head_state_tests {
         set_head(&store, 1, root);
         let state = Arc::downgrade(&store.state_view(root).unwrap().unwrap().pinned);
         assert!(pinned(&store).is_some());
+        let next = write_account_nonce(&store, root, Address::from_low_u64_be(1), 2);
+        set_head(&store, 2, next);
+        let next_state = Arc::downgrade(&store.state_view(next).unwrap().unwrap().pinned);
+        assert_eq!(pinned_count(&store), 2);
         store.shutdown().await.unwrap();
-        assert!(pinned(&store).is_none());
+        assert_eq!(pinned_count(&store), 0);
         assert_freed(state).await;
+        assert_freed(next_state).await;
     }
 
     /// Each shard SHALL stop taking entries once full, and keep answering for those it has.

@@ -1,6 +1,6 @@
-//! Block and receipt results kept serialized, so a block or a block's receipts asked for
-//! again are answered from memory, for any request id, without reading, decoding or
-//! serializing anything.
+//! Block, receipt and block trace results kept serialized, so a block, a block's receipts
+//! or a block's trace asked for again are answered from memory, for any request id,
+//! without reading, decoding, executing or serializing anything.
 //!
 //! Entries are keyed by block hash. A hash fixes the block's header and body, and with
 //! them its receipts, so a reorg changes which hash a block number resolves to but never
@@ -8,6 +8,12 @@
 //! kept, and while the node runs it never deletes the body or the receipts of a block (a
 //! forkchoice update drops canonical-number entries only, and history is only ever
 //! backfilled), so a cached result is served exactly when the cold path would serve it.
+//!
+//! A block trace is keyed by the block hash and every tracer option that changes its
+//! output. Re-executing a block from its parent's state with the same tracer always gives
+//! the same result, so only the time a request allows and how far back it lets the state
+//! be rebuilt are left out: a trace kept answers any request for it, however short its
+//! timeout. Only complete traces are kept, never a failed, timed-out or cancelled one.
 //!
 //! Each cache is held to a byte budget split into shards, each evicting its least recently
 //! used results first; a result larger than a shard's part of the budget is served but not
@@ -19,7 +25,11 @@ use std::{
     future::Future,
     hash::{BuildHasher, Hash, RandomState},
     ops::Range,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -35,20 +45,29 @@ use crate::utils::RpcErr;
 const SHARDS: usize = 16;
 /// Byte budget of the serialized blocks, hydrated or not.
 const BLOCK_CACHE_BYTES: usize = 128 * 1024 * 1024;
-/// Byte budget of the serialized block receipts.
-const RECEIPTS_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Byte budget of the serialized block receipts: a mainnet block's take about 0.8 MiB, so
+/// this keeps the receipts of some 300 recent blocks.
+const RECEIPTS_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Byte budget of the serialized block traces.
+const TRACE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Shards the trace cache is split into: fewer than the others', so a trace of up to a
+/// quarter of the budget can be kept.
+const TRACE_CACHE_SHARDS: usize = 4;
 /// Bytes charged per entry beyond its result: the key, the LRU node and its table slot.
 const ENTRY_OVERHEAD: usize = 128;
 /// Fewest transactions for which a build recovers senders and builds results in parallel.
 pub(crate) const PARALLEL_BUILD_MIN_TXS: usize = 8;
 
 /// The serialized results of `eth_getBlockByNumber`, `eth_getBlockByHash`,
-/// `eth_getBlockReceipts` and `eth_getTransactionReceipt`. See the module docs.
+/// `eth_getBlockReceipts`, `eth_getTransactionReceipt`, `debug_traceBlockByNumber` and
+/// `debug_traceBlockByHash`. See the module docs.
 pub struct RpcResultCache {
     blocks: ByteBoundedCache<(BlockHash, bool), Bytes>,
     receipts: ByteBoundedCache<BlockHash, Arc<BlockReceiptsJson>>,
-    block_builds: SingleFlight<(BlockHash, bool), Bytes>,
-    receipt_builds: SingleFlight<BlockHash, Arc<BlockReceiptsJson>>,
+    traces: ByteBoundedCache<TraceCacheKey, Bytes>,
+    block_builds: SingleFlight<(BlockHash, bool), Outcome<Bytes>>,
+    receipt_builds: SingleFlight<BlockHash, Outcome<Arc<BlockReceiptsJson>>>,
+    trace_builds: SingleFlight<TraceCacheKey, Bytes>,
     /// Bounds the builds running at once, so a scan over cold blocks cannot take more
     /// threads than the node has cores.
     build_permits: Semaphore,
@@ -62,18 +81,20 @@ impl std::fmt::Debug for RpcResultCache {
 
 impl Default for RpcResultCache {
     fn default() -> Self {
-        Self::new(BLOCK_CACHE_BYTES, RECEIPTS_CACHE_BYTES)
+        Self::new(BLOCK_CACHE_BYTES, RECEIPTS_CACHE_BYTES, TRACE_CACHE_BYTES)
     }
 }
 
 impl RpcResultCache {
-    fn new(block_bytes: usize, receipt_bytes: usize) -> Self {
+    fn new(block_bytes: usize, receipt_bytes: usize, trace_bytes: usize) -> Self {
         let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
         Self {
             blocks: ByteBoundedCache::new(block_bytes),
             receipts: ByteBoundedCache::new(receipt_bytes),
+            traces: ByteBoundedCache::with_shards(trace_bytes, TRACE_CACHE_SHARDS),
             block_builds: SingleFlight::default(),
             receipt_builds: SingleFlight::default(),
+            trace_builds: SingleFlight::default(),
             build_permits: Semaphore::new(cores),
         }
     }
@@ -114,6 +135,48 @@ impl RpcResultCache {
         .await
     }
 
+    /// The serialized block trace kept for `key`, if any.
+    pub(crate) fn cached_trace(&self, key: &TraceCacheKey) -> Option<Bytes> {
+        self.traces.get(key)
+    }
+
+    /// The serialized block trace for `key`, from the cache or from `build`, kept once
+    /// built, for a request that has until `deadline`.
+    ///
+    /// Requests for a trace being built wait for that build. Only a build that succeeds is
+    /// shared and kept: one that fails, times out or is dropped answers its own request
+    /// alone, and a request waiting on it builds the trace in its place. A request waiting
+    /// on another's build gives up at its deadline with `timed_out`, leaving the build to
+    /// run on; a request building the trace itself is held to its deadline by `build`.
+    pub(crate) async fn block_trace(
+        &self,
+        key: TraceCacheKey,
+        deadline: Instant,
+        timed_out: impl FnOnce() -> RpcErr,
+        build: impl Future<Output = Result<Bytes, RpcErr>>,
+    ) -> Result<Bytes, RpcErr> {
+        if let Some(trace) = self.traces.get(&key) {
+            return Ok(trace);
+        }
+        let building = AtomicBool::new(false);
+        let shared = self.trace_builds.run_sharing_success(key, async {
+            building.store(true, Ordering::Relaxed);
+            // A build that finished between the lookup above and this one kept its trace.
+            if let Some(trace) = self.traces.get(&key) {
+                return Ok(trace);
+            }
+            let trace = build.await?;
+            self.traces.insert(key, trace.clone(), trace.len());
+            Ok(trace)
+        });
+        tokio::pin!(shared);
+        match tokio::time::timeout_at(deadline.into(), &mut shared).await {
+            Ok(trace) => trace,
+            Err(_) if building.load(Ordering::Relaxed) => shared.await,
+            Err(_) => Err(timed_out()),
+        }
+    }
+
     /// Waits for a turn to build a result.
     pub(crate) async fn build_permit(&self) -> Result<SemaphorePermit<'_>, RpcErr> {
         self.build_permits
@@ -121,6 +184,35 @@ impl RpcResultCache {
             .await
             .map_err(|error| RpcErr::Internal(error.to_string()))
     }
+}
+
+/// What a block trace's output depends on besides the state it runs on: the block, whose
+/// hash fixes its transactions and its parent's state, and the tracer with every option
+/// that changes what it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TraceCacheKey {
+    pub(crate) block: BlockHash,
+    pub(crate) tracer: TracerCacheSpec,
+}
+
+/// A tracer and every one of its options that changes its output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TracerCacheSpec {
+    Call {
+        only_top_call: bool,
+        with_log: bool,
+    },
+    Prestate {
+        diff_mode: bool,
+        include_empty: bool,
+    },
+    Opcode {
+        disable_stack: bool,
+        enable_memory: bool,
+        disable_storage: bool,
+        enable_return_data: bool,
+        limit: usize,
+    },
 }
 
 /// A JSON array serialized once, with where each element lies in it, so the whole array
@@ -233,7 +325,7 @@ where
 /// The cached value for `key`, or the one `build` makes, kept when found.
 async fn get_or_build<K, V>(
     cache: &ByteBoundedCache<K, V>,
-    builds: &SingleFlight<K, V>,
+    builds: &SingleFlight<K, Outcome<V>>,
     key: K,
     build: impl Future<Output = Result<Option<V>, RpcErr>>,
     weight: impl FnOnce(&V) -> usize,
@@ -261,15 +353,17 @@ where
 }
 
 /// One build per key at a time: requests for a key being built wait for that build and
-/// share its outcome. A build whose request is dropped mid-way is taken over by one of the
-/// requests waiting on it, and a key whose requests are all gone is forgotten, built or not.
-struct SingleFlight<K, V> {
-    in_flight: Mutex<HashMap<K, Arc<Flight<V>>>>,
+/// share what it gives, a `T`. A build whose request is dropped mid-way is taken over by
+/// one of the requests waiting on it, and a key whose requests are all gone is forgotten,
+/// built or not.
+struct SingleFlight<K, T> {
+    in_flight: Mutex<HashMap<K, Arc<OnceCell<T>>>>,
 }
 
-type Flight<V> = OnceCell<Result<Option<V>, RpcErr>>;
+/// What a build of a result that may not exist gives, errors included.
+type Outcome<V> = Result<Option<V>, RpcErr>;
 
-impl<K, V> Default for SingleFlight<K, V> {
+impl<K, T> Default for SingleFlight<K, T> {
     fn default() -> Self {
         Self {
             in_flight: Mutex::new(HashMap::new()),
@@ -277,26 +371,30 @@ impl<K, V> Default for SingleFlight<K, V> {
     }
 }
 
-impl<K: Hash + Eq + Clone, V: Clone> SingleFlight<K, V> {
-    async fn run(
-        &self,
-        key: K,
-        build: impl Future<Output = Result<Option<V>, RpcErr>>,
-    ) -> Result<Option<V>, RpcErr> {
+impl<K: Hash + Eq + Clone, T> SingleFlight<K, T> {
+    /// This request's hold on the flight of `key`; `None` if the map cannot be locked,
+    /// when building alone is always correct, only slower.
+    fn join(&self, key: K) -> Option<FlightRequest<'_, K, T>> {
         let flight = self
             .in_flight
             .lock()
             .ok()
-            .map(|mut in_flight| in_flight.entry(key.clone()).or_default().clone());
-        let Some(flight) = flight else {
-            // Building alone is always correct, only slower.
-            return build.await;
-        };
+            .map(|mut in_flight| in_flight.entry(key.clone()).or_default().clone())?;
         // Leaves the map when this request ends, whether it finishes or is dropped mid-way.
-        let request = FlightRequest {
+        Some(FlightRequest {
             in_flight: &self.in_flight,
             key,
             flight: Some(flight),
+        })
+    }
+}
+
+impl<K: Hash + Eq + Clone, V: Clone> SingleFlight<K, Outcome<V>> {
+    /// Builds `key` once for every request waiting on it, which share the outcome,
+    /// whatever it is.
+    async fn run(&self, key: K, build: impl Future<Output = Outcome<V>>) -> Outcome<V> {
+        let Some(request) = self.join(key) else {
+            return build.await;
         };
         match &request.flight {
             Some(flight) => flight.get_or_init(|| build).await.clone(),
@@ -305,15 +403,34 @@ impl<K: Hash + Eq + Clone, V: Clone> SingleFlight<K, V> {
     }
 }
 
-/// A request's hold on the flight of its key.
-struct FlightRequest<'a, K: Hash + Eq, V> {
-    in_flight: &'a Mutex<HashMap<K, Arc<Flight<V>>>>,
-    key: K,
-    /// Always `Some` until dropped.
-    flight: Option<Arc<Flight<V>>>,
+impl<K: Hash + Eq + Clone, V: Clone> SingleFlight<K, V> {
+    /// Builds `key` once for every request waiting on it while builds succeed: a build
+    /// that fails answers its own request alone, and one of the requests waiting on it then
+    /// builds in its place.
+    async fn run_sharing_success(
+        &self,
+        key: K,
+        build: impl Future<Output = Result<V, RpcErr>>,
+    ) -> Result<V, RpcErr> {
+        let Some(request) = self.join(key) else {
+            return build.await;
+        };
+        match &request.flight {
+            Some(flight) => flight.get_or_try_init(|| build).await.cloned(),
+            None => build.await,
+        }
+    }
 }
 
-impl<K: Hash + Eq, V> Drop for FlightRequest<'_, K, V> {
+/// A request's hold on the flight of its key.
+struct FlightRequest<'a, K: Hash + Eq, T> {
+    in_flight: &'a Mutex<HashMap<K, Arc<OnceCell<T>>>>,
+    key: K,
+    /// Always `Some` until dropped.
+    flight: Option<Arc<OnceCell<T>>>,
+}
+
+impl<K: Hash + Eq, T> Drop for FlightRequest<'_, K, T> {
     /// Removes the key's flight once it is built, since a later request reads the cache or
     /// builds anew if nothing was kept, or once no other request holds it, since a flight
     /// left unbuilt would otherwise stay in the map for good.
@@ -354,13 +471,18 @@ struct Shard<K, V> {
 
 impl<K: Hash + Eq, V: Clone> ByteBoundedCache<K, V> {
     fn new(max_bytes: usize) -> Self {
+        Self::with_shards(max_bytes, SHARDS)
+    }
+
+    fn with_shards(max_bytes: usize, shards: usize) -> Self {
+        let shards = shards.max(1);
         Self {
-            shards: (0..SHARDS)
+            shards: (0..shards)
                 .map(|_| {
                     Mutex::new(Shard {
                         entries: LruCache::unbounded(),
                         bytes: 0,
-                        max_bytes: max_bytes / SHARDS,
+                        max_bytes: max_bytes / shards,
                     })
                 })
                 .collect(),
@@ -632,6 +754,278 @@ mod tests {
             assert!(request.await.unwrap_err().is_cancelled());
         }
         assert_eq!(in_flight(&cache), 0);
+    }
+
+    const TRACERS: [TracerCacheSpec; 12] = [
+        TracerCacheSpec::Call {
+            only_top_call: false,
+            with_log: false,
+        },
+        TracerCacheSpec::Call {
+            only_top_call: true,
+            with_log: false,
+        },
+        TracerCacheSpec::Call {
+            only_top_call: false,
+            with_log: true,
+        },
+        TracerCacheSpec::Prestate {
+            diff_mode: false,
+            include_empty: false,
+        },
+        TracerCacheSpec::Prestate {
+            diff_mode: true,
+            include_empty: false,
+        },
+        TracerCacheSpec::Prestate {
+            diff_mode: false,
+            include_empty: true,
+        },
+        TracerCacheSpec::Opcode {
+            disable_stack: false,
+            enable_memory: false,
+            disable_storage: false,
+            enable_return_data: false,
+            limit: 0,
+        },
+        TracerCacheSpec::Opcode {
+            disable_stack: true,
+            enable_memory: false,
+            disable_storage: false,
+            enable_return_data: false,
+            limit: 0,
+        },
+        TracerCacheSpec::Opcode {
+            disable_stack: false,
+            enable_memory: true,
+            disable_storage: false,
+            enable_return_data: false,
+            limit: 0,
+        },
+        TracerCacheSpec::Opcode {
+            disable_stack: false,
+            enable_memory: false,
+            disable_storage: true,
+            enable_return_data: false,
+            limit: 0,
+        },
+        TracerCacheSpec::Opcode {
+            disable_stack: false,
+            enable_memory: false,
+            disable_storage: false,
+            enable_return_data: true,
+            limit: 0,
+        },
+        TracerCacheSpec::Opcode {
+            disable_stack: false,
+            enable_memory: false,
+            disable_storage: false,
+            enable_return_data: false,
+            limit: 10,
+        },
+    ];
+
+    fn trace_key(block: u8, tracer: TracerCacheSpec) -> TraceCacheKey {
+        TraceCacheKey {
+            block: H256::repeat_byte(block),
+            tracer,
+        }
+    }
+
+    fn later() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    fn timed_out() -> RpcErr {
+        RpcErr::Internal("Tracing Timeout".to_string())
+    }
+
+    fn traces_in_flight(cache: &RpcResultCache) -> usize {
+        cache.trace_builds.in_flight.lock().unwrap().len()
+    }
+
+    /// Traces of different blocks, or of one block with tracers or options that differ,
+    /// SHALL never answer for one another; a kept trace SHALL be answered without
+    /// building, however little time the request has left; a failed trace SHALL NOT be
+    /// kept.
+    #[tokio::test]
+    async fn traces_are_kept_per_block_and_tracer() {
+        let cache = RpcResultCache::default();
+        for block in [1, 2] {
+            for (index, tracer) in TRACERS.into_iter().enumerate() {
+                let trace = format!("{block}-{index}");
+                let built = cache
+                    .block_trace(trace_key(block, tracer), later(), timed_out, async {
+                        Ok(Bytes::from(trace.clone()))
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(built, trace);
+            }
+        }
+        for block in [1, 2] {
+            for (index, tracer) in TRACERS.into_iter().enumerate() {
+                let kept = cache
+                    .block_trace(trace_key(block, tracer), Instant::now(), timed_out, async {
+                        Err(RpcErr::Internal("must be kept".to_string()))
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(kept, format!("{block}-{index}"));
+            }
+        }
+        let key = trace_key(3, TRACERS[0]);
+        let failed = cache
+            .block_trace(key, later(), timed_out, async {
+                Err(RpcErr::Internal("boom".to_string()))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert!(cache.cached_trace(&key).is_none());
+        let built = cache
+            .block_trace(key, later(), timed_out, async { Ok(Bytes::from("3")) })
+            .await
+            .unwrap();
+        assert_eq!(built, "3");
+        assert_eq!(traces_in_flight(&cache), 0);
+    }
+
+    /// Concurrent requests for a trace SHALL wait for one build.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_trace_requests_share_one_build() {
+        let cache = Arc::new(RpcResultCache::default());
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = trace_key(7, TRACERS[3]);
+        let requests: Vec<_> = (0..32)
+            .map(|_| {
+                let (cache, builds) = (cache.clone(), builds.clone());
+                tokio::spawn(async move {
+                    cache
+                        .block_trace(key, later(), timed_out, async move {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            Ok(Bytes::from("trace"))
+                        })
+                        .await
+                })
+            })
+            .collect();
+        for request in requests {
+            assert_eq!(request.await.unwrap().unwrap(), "trace");
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(traces_in_flight(&cache), 0);
+    }
+
+    /// A trace build that fails SHALL answer its own request alone: a request waiting on
+    /// it SHALL build the trace itself, and that trace SHALL be kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_trace_build_is_not_shared() {
+        let cache = Arc::new(RpcResultCache::default());
+        let key = trace_key(8, TRACERS[6]);
+        let building = Arc::new(tokio::sync::Notify::new());
+        let (fail, failed) = tokio::sync::oneshot::channel::<()>();
+        let leader = {
+            let (cache, building) = (cache.clone(), building.clone());
+            tokio::spawn(async move {
+                cache
+                    .block_trace(key, later(), timed_out, async move {
+                        building.notify_one();
+                        let _ = failed.await;
+                        Err(RpcErr::Internal("Tracing Timeout".to_string()))
+                    })
+                    .await
+            })
+        };
+        building.notified().await;
+        let waiter = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                cache
+                    .block_trace(key, later(), timed_out, async {
+                        Ok(Bytes::from("rebuilt"))
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        fail.send(()).unwrap();
+        assert!(leader.await.unwrap().is_err());
+        assert_eq!(waiter.await.unwrap().unwrap(), "rebuilt");
+        assert_eq!(cache.cached_trace(&key).unwrap(), "rebuilt");
+        assert_eq!(traces_in_flight(&cache), 0);
+    }
+
+    /// A request waiting on another's build SHALL give up at its own deadline without
+    /// stopping that build, whose trace SHALL be kept; a request building the trace
+    /// itself SHALL get it even past its deadline, its build being what holds it to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_request_gives_up_at_its_deadline() {
+        let cache = Arc::new(RpcResultCache::default());
+        let key = trace_key(9, TRACERS[1]);
+        let building = Arc::new(tokio::sync::Notify::new());
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let leader = {
+            let (cache, building) = (cache.clone(), building.clone());
+            tokio::spawn(async move {
+                cache
+                    .block_trace(key, later(), timed_out, async move {
+                        building.notify_one();
+                        let _ = released.await;
+                        Ok(Bytes::from("slow"))
+                    })
+                    .await
+            })
+        };
+        building.notified().await;
+        let started = Instant::now();
+        let waiter = cache
+            .block_trace(
+                key,
+                Instant::now() + std::time::Duration::from_millis(30),
+                timed_out,
+                async { Err(RpcErr::Internal("the waiter must not build".to_string())) },
+            )
+            .await;
+        assert!(matches!(waiter, Err(RpcErr::Internal(message)) if message == "Tracing Timeout"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!leader.is_finished());
+        release.send(()).unwrap();
+        assert_eq!(leader.await.unwrap().unwrap(), "slow");
+        assert_eq!(cache.cached_trace(&key).unwrap(), "slow");
+
+        let late = cache
+            .block_trace(
+                trace_key(10, TRACERS[1]),
+                Instant::now(),
+                timed_out,
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    Ok(Bytes::from("late"))
+                },
+            )
+            .await;
+        assert_eq!(late.unwrap(), "late");
+        assert_eq!(traces_in_flight(&cache), 0);
+    }
+
+    /// A trace up to a quarter of the budget SHALL be kept, and a larger one served but
+    /// not kept.
+    #[tokio::test]
+    async fn traces_up_to_a_quarter_of_the_budget_are_kept() {
+        let budget = TRACE_CACHE_SHARDS * 64 * 1024;
+        let cache = RpcResultCache::new(SHARDS * 4096, SHARDS * 4096, budget);
+        let fits = budget / TRACE_CACHE_SHARDS - ENTRY_OVERHEAD;
+        for (block, len, kept) in [(1, fits, true), (2, fits + 1, false)] {
+            let key = trace_key(block, TRACERS[0]);
+            let trace = cache
+                .block_trace(key, later(), timed_out, async { Ok(bytes(len, block)) })
+                .await
+                .unwrap();
+            assert_eq!(trace.len(), len);
+            assert_eq!(cache.cached_trace(&key).is_some(), kept, "{len}");
+        }
     }
 
     /// The array SHALL be byte for byte what serializing the slice gives, and each element

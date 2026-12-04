@@ -18,7 +18,7 @@ use serde::de::IgnoredAny;
 use tokio::sync::mpsc;
 
 use crate::{
-    response::RpcOutput,
+    response::{ResponseBytes, RpcOutput},
     rpc::{
         MAX_BATCH_SIZE, RpcApiContext, RpcRequestWrapper, batch_proof_keys_error,
         handle_ws_wrapper, ws_error_response,
@@ -40,6 +40,20 @@ pub(crate) trait MessageTransport {
 
     /// Writes one message. `false` if the connection can no longer be written to.
     fn send(&mut self, message: String) -> impl Future<Output = bool> + Send;
+
+    /// Writes one response, by default as a message of text built at its exact length.
+    fn send_response(&mut self, response: ResponseBytes) -> impl Future<Output = bool> + Send
+    where
+        Self: Send,
+    {
+        async move {
+            match response.into_string() {
+                Some(message) => self.send(message).await,
+                // A response that is not text is not sent, and the connection goes on.
+                None => true,
+            }
+        }
+    }
 
     /// Writes a notification entry, which holds one notification per line.
     fn send_notifications(&mut self, entry: String) -> impl Future<Output = bool> + Send
@@ -92,7 +106,7 @@ pub(crate) async fn run_connection<T, R, RF, O, E, D, DF>(
     O: Into<RpcOutput>,
     E: Into<RpcErrorMetadata>,
     D: FnMut(RpcRequestWrapper) -> DF,
-    DF: Future<Output = Option<String>>,
+    DF: Future<Output = ResponseBytes>,
 {
     let (heads, mut heads_rx) = mpsc::channel::<String>(SUBSCRIBER_CHANNEL_CAPACITY);
     let (others, mut others_rx) = mpsc::channel::<String>(SUBSCRIBER_CHANNEL_CAPACITY);
@@ -116,9 +130,7 @@ pub(crate) async fn run_connection<T, R, RF, O, E, D, DF>(
                 }
             }
             Some(response) = in_flight.next(), if !in_flight.is_empty() => {
-                if let Some(response) = response
-                    && !transport.send(response).await
-                {
+                if !transport.send_response(response).await {
                     break;
                 }
             }

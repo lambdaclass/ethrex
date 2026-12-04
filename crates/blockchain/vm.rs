@@ -851,6 +851,46 @@ impl StoreVmDatabase {
         })
     }
 
+    /// [`Self::new_with_block_hash_cache`] whose single account and slot reads go through
+    /// the shared view of `block_header`'s state when that is the head's or a recent
+    /// head's (see [`Store::shared_state_view`]), reusing the reads every other view of it
+    /// made. Any other state is read as [`Self::new_with_block_hash_cache`] reads it,
+    /// without opening a view.
+    pub fn new_with_shared_state_and_block_hash_cache(
+        store: Store,
+        block_header: BlockHeader,
+        mut block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
+    ) -> Result<Self, EvmError> {
+        let Some(view) = store
+            .shared_state_view(block_header.state_root)
+            .map_err(|e| EvmError::DB(e.to_string()))?
+        else {
+            return Self::new_with_block_hash_cache(store, block_header, block_hash_cache);
+        };
+        let block_hash = block_header.hash();
+        block_hash_cache
+            .entry(block_header.number)
+            .or_insert(block_hash);
+        if block_header.number > 0 {
+            block_hash_cache
+                .entry(block_header.number - 1)
+                .or_insert(block_header.parent_hash);
+        }
+        Ok(StoreVmDatabase {
+            store,
+            block_hash,
+            block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
+            account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
+            state_root: block_header.state_root,
+            state_view: Some(Arc::new(view)),
+        })
+    }
+
+    /// The view this database reads its state through, when it was built with one.
+    pub fn state_view(&self) -> Option<&Arc<StateView>> {
+        self.state_view.as_ref()
+    }
+
     fn get_cached_account_state_entry(
         &self,
         address: Address,
@@ -2242,15 +2282,26 @@ mod state_view_tests {
     /// Commits a child of `parent` where `account()` holds balance 2 and slot `SLOT` holds 6,
     /// and makes it the head.
     async fn commit_child(store: &Store, parent: &BlockHeader) -> BlockHeader {
+        commit_child_with(store, parent, 2, 6).await
+    }
+
+    /// Commits a child of `parent` where `account()` holds `balance` and slot `SLOT` holds
+    /// `value`, and makes it the head.
+    async fn commit_child_with(
+        store: &Store,
+        parent: &BlockHeader,
+        balance: u64,
+        value: u64,
+    ) -> BlockHeader {
         let mut update = AccountUpdate::new(account());
         update.info = Some(AccountInfo {
             code_hash: *EMPTY_KECCAK_HASH,
-            balance: U256::from(2),
+            balance: U256::from(balance),
             nonce: 0,
         });
         update
             .added_storage
-            .insert(H256::from_low_u64_be(SLOT), U256::from(6));
+            .insert(H256::from_low_u64_be(SLOT), U256::from(value));
         let updates = store
             .apply_account_updates_batch(parent.hash(), &[update])
             .unwrap()
@@ -2289,9 +2340,10 @@ mod state_view_tests {
     /// read what [`StoreVmDatabase::new`] reads, and a state override SHALL never reach the
     /// reads they share. Once the head changes, a new database SHALL read the new head's
     /// state through a pinned state of its own, while one built before keeps reading the
-    /// state it was built on, and the old head's state is no longer shared.
+    /// state it was built on, and the old head's state stays shared, apart from the new
+    /// head's, as a recent head's.
     #[tokio::test]
-    async fn simulations_share_the_head_state_until_the_head_changes() {
+    async fn simulations_share_the_head_state_and_the_recent_ones() {
         let (store, genesis) = store_at_genesis().await;
         let slot = H256::from_low_u64_be(SLOT);
         let absent = Address::repeat_byte(0xee);
@@ -2364,19 +2416,29 @@ mod state_view_tests {
             Some(U256::from(5))
         );
         let parent = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
-        assert_eq!(shared_state(&parent), None);
+        assert_eq!(shared_state(&parent), head_state);
         assert_eq!(balance(&parent), U256::one());
+        assert_eq!(
+            parent.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(5))
+        );
+        assert_eq!(balance(&after), U256::from(2));
     }
 
     /// A database reading through a view SHALL keep each account it reads, whether the view
-    /// is the head's shared one or a past state's own, and read a slot with the storage
-    /// root of the account it kept rather than reading the account again.
+    /// is a recent head's shared one or an older state's own, and read a slot with the
+    /// storage root of the account it kept rather than reading the account again.
     #[tokio::test]
     async fn view_reads_are_kept_per_database() {
         let (store, genesis) = store_at_genesis().await;
         let slot = H256::from_low_u64_be(SLOT);
         let absent = Address::repeat_byte(0xee);
         let child = commit_child(&store, &genesis).await;
+        // Heads after the child, until genesis is no longer one of the recent heads'.
+        let mut head = child.clone();
+        for value in 0..3 {
+            head = commit_child_with(&store, &head, 10 + value, 20 + value).await;
+        }
         for (header, shared, expected) in [(genesis, false, 5), (child, true, 6)] {
             let db = StoreVmDatabase::new_with_state_view(store.clone(), header).unwrap();
             assert_eq!(shared_state(&db).is_some(), shared);
@@ -2394,6 +2456,46 @@ mod state_view_tests {
             );
             assert!(matches!(kept.get(&absent), Some(None)));
         }
+    }
+
+    /// A database for replaying blocks SHALL read a recent head's state through the view
+    /// its other readers share, with the block hashes it was given, and SHALL read any
+    /// other state without a view, as [`StoreVmDatabase::new_with_block_hash_cache`] does.
+    #[tokio::test]
+    async fn replays_share_a_recent_heads_state_only() {
+        let (store, genesis) = store_at_genesis().await;
+        let slot = H256::from_low_u64_be(SLOT);
+        let head = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        let known = BTreeMap::from([(7, H256::repeat_byte(7))]);
+        let replay = StoreVmDatabase::new_with_shared_state_and_block_hash_cache(
+            store.clone(),
+            genesis.clone(),
+            known.clone(),
+        )
+        .unwrap();
+        assert!(shared_state(&replay).is_some());
+        assert_eq!(shared_state(&replay), shared_state(&head));
+        assert_eq!(
+            replay.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(5))
+        );
+        let plain = StoreVmDatabase::new_with_block_hash_cache(
+            store.clone(),
+            genesis.clone(),
+            known.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            *replay.block_hash_cache.lock().unwrap(),
+            *plain.block_hash_cache.lock().unwrap()
+        );
+
+        // Not a recent head's state: no view at all.
+        let mut other = genesis;
+        other.state_root = H256::repeat_byte(0x42);
+        let missing =
+            StoreVmDatabase::new_with_shared_state_and_block_hash_cache(store, other, known);
+        assert!(matches!(missing, Err(EvmError::DB(_))));
     }
 
     /// A state the node does not hold SHALL be reported as [`StoreVmDatabase::new`] reports

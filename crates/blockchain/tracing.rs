@@ -30,6 +30,13 @@ pub struct TraceParents {
     missing: Vec<Block>,
 }
 
+impl TraceParents {
+    /// The ancestors to re-execute before the traced block, newest first.
+    pub fn blocks_to_replay(&self) -> &[Block] {
+        &self.missing
+    }
+}
+
 /// A cancellation check over `cancelled`, in the form the EVM takes.
 fn cancel_check(cancelled: &AtomicBool) -> impl Fn() -> bool + Sync + '_ {
     move || cancelled.load(Ordering::Acquire)
@@ -495,7 +502,8 @@ impl Blockchain {
             .iter()
             .map(|b| (b.header.number, b.hash()))
             .collect();
-        let vm_db = StoreVmDatabase::new_with_block_hash_cache(
+        // A recent head's state is read through the view other readers of it share.
+        let vm_db = StoreVmDatabase::new_with_shared_state_and_block_hash_cache(
             self.storage.clone(),
             parents.base,
             block_hash_cache,
