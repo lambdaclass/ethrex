@@ -2,7 +2,7 @@ use bytes::Bytes;
 use ethereum_types::{Address, Bloom, BloomInput, H256};
 use ethrex_crypto::Crypto;
 use ethrex_rlp::{
-    decode::{RLPDecode, get_rlp_bytes_item_payload, is_encoded_as_bytes},
+    decode::{RLPDecode, decode_bytes, is_encoded_as_bytes},
     encode::RLPEncode,
     error::RLPDecodeError,
     structs::{Decoder, Encoder},
@@ -525,10 +525,13 @@ impl RLPDecode for ReceiptWithBloom {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         // The minimum size for a ReceiptWithBloom is > 256 bytes (due to the Bloom type field) meaning that it is safe
         // to check for bytes prefix to diferenticate between legacy receipts and non-legacy receipt payloads
-        let (tx_type, rlp) = if is_encoded_as_bytes(rlp)? {
-            let payload = get_rlp_bytes_item_payload(rlp)?;
+        let (tx_type, rlp, envelope_rest) = if is_encoded_as_bytes(rlp)? {
+            // `decode_bytes` checks the envelope's declared length against the input and
+            // splits off what follows it, so a wrong length is rejected rather than ignored.
+            let (payload, envelope_rest) = decode_bytes(rlp)?;
+            // No `0x0`: a legacy receipt is a bare list, never a typed envelope (EIP-2718),
+            // and the encoder never wraps one.
             let tx_type = match payload.first().ok_or(RLPDecodeError::InvalidLength)? {
-                0x0 => TxType::Legacy,
                 0x1 => TxType::EIP2930,
                 0x2 => TxType::EIP1559,
                 0x3 => TxType::EIP4844,
@@ -542,9 +545,9 @@ impl RLPDecode for ReceiptWithBloom {
                     )));
                 }
             };
-            (tx_type, &payload[1..])
+            (tx_type, &payload[1..], Some(envelope_rest))
         } else {
-            (TxType::Legacy, rlp)
+            (TxType::Legacy, rlp, None)
         };
 
         let decoder = Decoder::new(rlp)?;
@@ -561,7 +564,12 @@ impl RLPDecode for ReceiptWithBloom {
                 bloom,
                 logs,
             },
-            decoder.finish()?,
+            match (decoder.finish()?, envelope_rest) {
+                // The receipt list must fill the typed envelope exactly.
+                ([], Some(rest)) => rest,
+                (_, Some(_)) => return Err(RLPDecodeError::InvalidLength),
+                (rest, None) => rest,
+            },
         ))
     }
 }
@@ -1090,5 +1098,38 @@ mod test {
         let (decoded, _) = Receipt::decode_inner_with_bloom(&encoded).unwrap();
         assert_eq!(decoded.payer, None);
         assert_eq!(decoded, receipt);
+    }
+
+    /// Found by the `rlp_roundtrip` fuzz target: a typed `ReceiptWithBloom` skipped its
+    /// envelope's length bytes without checking them, so any declared length was accepted,
+    /// and it returned the bytes left inside the envelope instead of after it, so a list
+    /// of typed receipts silently lost every receipt after the first.
+    #[test]
+    fn typed_receipt_with_bloom_checks_its_envelope_length() {
+        let receipt = ReceiptWithBloom::new(TxType::EIP1559, true, 21_000, vec![]);
+        let encoded = receipt.encode_to_vec();
+        assert_eq!(encoded[0], 0xb9, "a typed receipt is a long byte string");
+        assert_eq!(ReceiptWithBloom::decode(&encoded), Ok(receipt.clone()));
+
+        let mut wrong_length = encoded.clone();
+        wrong_length[1] ^= 0x10;
+        assert!(ReceiptWithBloom::decode(&wrong_length).is_err());
+
+        let two = vec![receipt.clone(), receipt];
+        assert_eq!(
+            Vec::<ReceiptWithBloom>::decode(&two.encode_to_vec()),
+            Ok(two)
+        );
+
+        // Found by the same target: a legacy receipt wrapped in an envelope with type 0 is
+        // a second encoding of it, and was accepted.
+        let legacy = ReceiptWithBloom::new(TxType::Legacy, false, 42_000, vec![]);
+        let mut wrapped = vec![0x00];
+        wrapped.extend(legacy.encode_to_vec());
+        assert!(ReceiptWithBloom::decode(&Bytes::from(wrapped).encode_to_vec()).is_err());
+        assert_eq!(
+            ReceiptWithBloom::decode(&legacy.encode_to_vec()),
+            Ok(legacy)
+        );
     }
 }

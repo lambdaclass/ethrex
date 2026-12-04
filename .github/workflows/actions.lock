@@ -46,6 +46,12 @@ workflows:
         - 'docker/build-push-action@v7.4.0'
         - 'docker/login-action@v4.7.0'
         - 'docker/setup-buildx-action@v4.4.1'
+    '.github/workflows/pr-daily_fuzz.yaml':
+        - 'actions/cache@v5.1.0'
+        - 'actions/checkout@v6.1.0'
+        - 'actions/upload-artifact@v6.0.0'
+        - 'dtolnay/rust-toolchain@master'
+        - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/pr-main_l1.yaml':
         - 'actions/checkout@v6.1.0'
         - 'actions/download-artifact@v6.0.0'

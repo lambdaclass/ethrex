@@ -399,9 +399,10 @@ impl RLPxMessage for PingMessage {
         let decompressed_data = snappy_decompress(msg_data)?;
         let (_, payload, remaining) = decode_rlp_item(&decompressed_data)?;
 
-        let empty: &[u8] = &[];
-        assert_eq!(payload, empty, "Ping payload should be &[]");
-        assert_eq!(remaining, empty, "Ping remaining should be &[]");
+        // Peer-controlled: a non-empty ping is a protocol error, not a bug here.
+        if !payload.is_empty() || !remaining.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
         Ok(Self {})
     }
 }
@@ -425,9 +426,36 @@ impl RLPxMessage for PongMessage {
         let decompressed_data = snappy_decompress(msg_data)?;
         let (_, payload, remaining) = decode_rlp_item(&decompressed_data)?;
 
-        let empty: &[u8] = &[];
-        assert_eq!(payload, empty, "Pong payload should be &[]");
-        assert_eq!(remaining, empty, "Pong remaining should be &[]");
+        // Peer-controlled: a non-empty pong is a protocol error, not a bug here.
+        if !payload.is_empty() || !remaining.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
         Ok(Self {})
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use crate::rlpx::utils::snappy_compress;
+
+    /// Found by the `p2p_message` and `rlpx_frame` fuzz targets: a ping or pong whose body
+    /// was not the empty list hit an `assert_eq!` and panicked the connection task. Any
+    /// peer could send one, before or after Hello.
+    #[test]
+    fn ping_and_pong_with_a_body_are_rejected_not_panicked() {
+        for body in [
+            vec![0x01],
+            vec![0xc1, 0x01],
+            vec![0xc0, 0xc0],
+            vec![0x81, 0xff],
+        ] {
+            let data = snappy_compress(body).expect("compress");
+            assert!(PingMessage::decode(&data).is_err());
+            assert!(PongMessage::decode(&data).is_err());
+        }
+        let empty = snappy_compress(vec![0xc0]).expect("compress");
+        assert!(PingMessage::decode(&empty).is_ok());
+        assert!(PongMessage::decode(&empty).is_ok());
     }
 }

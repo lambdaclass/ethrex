@@ -1,0 +1,18 @@
+Planted bug for the p2p_message fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Reverts the GetStorageRanges starting-hash length check, so a snap peer sending a
+non-empty starting hash that is not 32 bytes long reaches H256::from_slice and panics.
+The scheduled job applies this and requires a short fuzz run to crash; pull requests
+only check that it still applies.
+
+--- a/crates/networking/p2p/rlpx/snap/codec.rs
++++ b/crates/networking/p2p/rlpx/snap/codec.rs
+@@ -148,8 +148,7 @@
+         // length, and these bytes come from the peer.
+         let starting_hash = match starting_hash.len() {
+             0 => Default::default(),
+-            32 => H256::from_slice(&starting_hash),
+-            _ => return Err(RLPDecodeError::InvalidLength),
++            _ => H256::from_slice(&starting_hash),
+         };
+         // Handle empty limit_hash as max hash
+         let (limit_hash, decoder): (Bytes, _) = decoder.decode_field("limitHash")?;

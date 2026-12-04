@@ -115,6 +115,8 @@ store-test-db-*/
 # Patch files
 *.patch
 *.diff
+# ...except the planted bugs the fuzz targets must find (see fuzz/planted).
+!fuzz/planted/*.patch
 
 # Editor/merge temporary files
 *.swp

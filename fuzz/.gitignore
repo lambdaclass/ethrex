@@ -1,0 +1,5 @@
+target/
+# Written by libFuzzer while it runs. The checked-in starting inputs live in seeds/.
+corpus/
+artifacts/
+coverage/
