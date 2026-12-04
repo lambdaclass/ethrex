@@ -552,13 +552,20 @@ mod tests {
     async fn a_waiting_request_takes_over_a_dropped_build() {
         let cache = Arc::new(RpcResultCache::default());
         let hash = H256::repeat_byte(4);
+        // Signalled from inside the build, so the builder holds it before the waiter comes.
+        let building = Arc::new(tokio::sync::Notify::new());
         let builder = {
             let cache = cache.clone();
-            tokio::spawn(async move { cache.block(hash, true, std::future::pending()).await })
+            let building = building.clone();
+            tokio::spawn(async move {
+                let build = async move {
+                    building.notify_one();
+                    std::future::pending().await
+                };
+                cache.block(hash, true, build).await
+            })
         };
-        while in_flight(&cache) == 0 {
-            tokio::task::yield_now().await;
-        }
+        building.notified().await;
         let waiter = {
             let cache = cache.clone();
             tokio::spawn(async move {
