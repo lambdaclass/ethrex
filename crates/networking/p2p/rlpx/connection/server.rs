@@ -2062,9 +2062,6 @@ async fn handle_incoming_message(
             state.txs_sent_to_peer += batch_size;
         }
         Message::PooledTransactions(msg) if peer_supports_eth => {
-            if !msg.pooled_transactions.is_empty() {
-                state.received_txs_from_peer = true;
-            }
             // Always clear in-flight tracking for this response, regardless of sync status,
             // so other connections can re-request these hashes if needed.
             let removed_request = state.requested_pooled_txs.remove(&msg.id);
@@ -2084,6 +2081,10 @@ async fn handle_incoming_message(
                     "Dropping pooled transactions that answer no pending request",
                 );
                 return Ok(());
+            }
+            // Only an answer to one of our requests counts as the peer sharing transactions.
+            if !msg.pooled_transactions.is_empty() {
+                state.received_txs_from_peer = true;
             }
             // If we receive a blob transaction without blobs or with blobs that don't match the versioned hashes we must disconnect from the peer
             for tx in &msg.pooled_transactions {
@@ -2178,9 +2179,6 @@ async fn handle_incoming_message(
         // eth/72 (EIP-8070): PooledTransactions72 handler.
         // Blob txs arrive with elided blobs — do NOT trigger the missing-blob disconnect.
         Message::PooledTransactions72(msg) if peer_supports_eth => {
-            if !msg.pooled_transactions.is_empty() {
-                state.received_txs_from_peer = true;
-            }
             let removed_request = state.requested_pooled_txs_72.remove(&msg.id);
             if let Some((_, ref requested_hashes, _, _)) = removed_request {
                 state
@@ -2196,6 +2194,9 @@ async fn handle_incoming_message(
                     "Dropping pooled transactions that answer no pending request",
                 );
                 return Ok(());
+            }
+            if !msg.pooled_transactions.is_empty() {
+                state.received_txs_from_peer = true;
             }
             if state.blockchain.is_synced() {
                 let mut delivered = None;
@@ -3843,6 +3844,7 @@ mod tx_announcement_tests {
                 );
             }
             assert_eq!(state.short_tx_answer_strikes, 0, "eth/{eth_version}");
+            assert!(!state.received_txs_from_peer, "eth/{eth_version}");
         }
     }
 
