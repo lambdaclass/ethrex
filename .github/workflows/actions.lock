@@ -12,6 +12,10 @@ workflows:
         - 'dtolnay/rust-toolchain@master'
         - 'peter-evans/create-pull-request@v8.1.1'
         - 'swatinem/rust-cache@v2.9.3'
+    '.github/workflows/daily_difffuzz_levm.yaml':
+        - 'actions/checkout@v6.1.0'
+        - 'dtolnay/rust-toolchain@master'
+        - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/daily_hive_report.yaml':
         - 'actions/checkout@v6.1.0'
         - 'actions/download-artifact@v6.0.0'
