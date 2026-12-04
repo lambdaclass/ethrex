@@ -479,6 +479,10 @@ struct WarmUnit<'a> {
     positions: Vec<usize>,
     /// A single transaction taken out of its sender's group, run against the parent state.
     split: bool,
+    /// True when an earlier transaction from `sender` was dispatched in the warm-store head slice,
+    /// so this tail unit captures results only once the head transaction's nonce is committed on
+    /// the overlay (and otherwise warms caches/precompiles unchecked while Wave 2 watches it).
+    prior_head_sender: bool,
 }
 
 #[cfg(feature = "rayon")]
@@ -523,6 +527,7 @@ fn group_by_sender_offset<'a>(
             txs,
             positions,
             split: false,
+            prior_head_sender: false,
         })
         .collect()
 }
@@ -584,6 +589,7 @@ fn split_heavy_sender_groups(groups: Vec<WarmUnit<'_>>, workers: usize) -> Vec<W
                         txs: vec![tx],
                         positions: vec![position],
                         split: true,
+                        prior_head_sender: group.prior_head_sender,
                     }),
             );
         } else {
@@ -628,6 +634,7 @@ fn split_warm_monster_sender_groups(
                         txs: vec![tx],
                         positions: vec![position],
                         split: true,
+                        prior_head_sender: group.prior_head_sender,
                     }),
             );
         } else {
@@ -1725,17 +1732,21 @@ impl WarmedTx {
                 }
             } else {
                 *buf.acct_only_count += 1;
-                if *buf.acct_only_count >= 16
-                    && buf.overlay.try_publish_iter(
+                if *buf.acct_only_count >= 16 {
+                    let force = *buf.deferred_count >= OVERLAY_MAX_DEFERRED_PUBLISHES
+                        || buf.pending_accounts.len() >= OVERLAY_MAX_DEFERRED_SLOTS;
+                    if buf.overlay.try_publish_iter(
                         buf.pending_accounts,
                         std::iter::empty(),
                         &[],
-                        false,
-                    )
-                {
-                    buf.pending_accounts.clear();
-                    *buf.acct_only_count = 0;
-                    *buf.deferred_count = 0;
+                        force,
+                    ) {
+                        buf.pending_accounts.clear();
+                        *buf.acct_only_count = 0;
+                        *buf.deferred_count = 0;
+                    } else {
+                        *buf.deferred_count += 1;
+                    }
                 }
             }
         }
@@ -6213,17 +6224,22 @@ impl LEVM {
                             }
                         } else {
                             overlay_acct_only_count += 1;
-                            if overlay_acct_only_count >= 16
-                                && warmed.overlay.try_publish_iter(
+                            if overlay_acct_only_count >= 16 {
+                                let force = overlay_deferred_count
+                                    >= OVERLAY_MAX_DEFERRED_PUBLISHES
+                                    || overlay_accts_buf.len() >= OVERLAY_MAX_DEFERRED_SLOTS;
+                                if warmed.overlay.try_publish_iter(
                                     &overlay_accts_buf,
                                     std::iter::empty(),
                                     &[],
-                                    false,
-                                )
-                            {
-                                overlay_accts_buf.clear();
-                                overlay_acct_only_count = 0;
-                                overlay_deferred_count = 0;
+                                    force,
+                                ) {
+                                    overlay_accts_buf.clear();
+                                    overlay_acct_only_count = 0;
+                                    overlay_deferred_count = 0;
+                                } else {
+                                    overlay_deferred_count += 1;
+                                }
                             }
                         }
                     }
@@ -8585,10 +8601,12 @@ impl LEVM {
 
         // Warm-store fast path: recover the first 32 senders fine-grained (~50 µs across all
         // workers) so Core 0 hits cached senders immediately, then start warming `0..32` right
-        // away while recovering senders `32..N` concurrently in parallel.
+        // away while recovering senders `32..N` concurrently in parallel. Requires >= 2 Rayon
+        // threads so head warming never sits queued behind a single-thread Wave-2 join.
         let warmed = if !cold
             && let Some(results) = results
             && txs.len() > HEAD_PRE_RECOVER_TXS
+            && rayon::current_num_threads() >= 2
         {
             let head_with_sender =
                 recover_tx_slice_senders(&txs[..HEAD_PRE_RECOVER_TXS], crypto, true)?;
@@ -8776,22 +8794,20 @@ impl LEVM {
                 txs_with_sender.extend_from_slice(&head_with_sender);
                 txs_with_sender.extend_from_slice(&tail_with_sender);
 
-                let raw_tail_units = group_by_sender_offset(
+                let mut raw_tail_units = group_by_sender_offset(
                     &txs_with_sender[HEAD_PRE_RECOVER_TXS..],
                     HEAD_PRE_RECOVER_TXS,
                 );
-                let mut tail_units = Vec::with_capacity(raw_tail_units.len());
-                for unit in raw_tail_units {
+                for unit in &mut raw_tail_units {
                     if head_senders.contains(&unit.sender) {
+                        unit.prior_head_sender = true;
                         for &pos in &unit.positions {
                             results.mark_needs_overlay_warm(pos);
                         }
-                    } else {
-                        tail_units.push(unit);
                     }
                 }
                 let tail_units =
-                    split_warm_monster_sender_groups(tail_units, block.header.gas_limit);
+                    split_warm_monster_sender_groups(raw_tail_units, block.header.gas_limit);
 
                 Self::warm_units_discovering(
                     tail_units,
@@ -9167,15 +9183,21 @@ impl LEVM {
         // they were sorted: a parallel iterator would split the list and start halfway in.
         let next = std::sync::atomic::AtomicUsize::new(0);
         // A split-out transaction runs against the parent state, which is the state execution
-        // finds only for its sender's first transaction of the block.
+        // finds only for its sender's first transaction of the block (excluding senders that
+        // already had an earlier transaction in the warm-store head slice).
         let mut first_split: FxHashMap<Address, usize> = FxHashMap::default();
-        for unit in units.iter().filter(|unit| unit.split) {
+        for unit in units
+            .iter()
+            .filter(|unit| unit.split && !unit.prior_head_sender)
+        {
             let first = first_split.entry(unit.sender).or_insert(usize::MAX);
             *first = (*first).min(unit.first_position());
         }
         if let Some(results) = results {
             for unit in units.iter().filter(|unit| unit.split) {
-                if first_split.get(&unit.sender) != Some(&unit.first_position()) {
+                if unit.prior_head_sender
+                    || first_split.get(&unit.sender) != Some(&unit.first_position())
+                {
                     results.mark_needs_overlay_warm(unit.first_position());
                 }
             }
@@ -9191,10 +9213,38 @@ impl LEVM {
             // split heavy sender still feed the cold-store classifier even though their results
             // are not published for reuse.
             let block_results = results;
+            // For a tail unit whose sender already appeared in the head slice, capture results
+            // only if Core 0 has already committed that sender's expected starting nonce on the
+            // live overlay; otherwise warm caches/precompiles unchecked and let Wave 2 re-warm.
+            let prior_overlay_cid = if unit.prior_head_sender
+                && !unit.split
+                && let Some(r) = results
+                && let Some(first_tx) = unit.txs.first()
+            {
+                let cid = r.overlay.commit_id.load(Ordering::Acquire);
+                if cid > 0
+                    && r.overlay
+                        .log
+                        .read()
+                        .ok()
+                        .and_then(|log| log.latest_account(unit.sender, cid))
+                        .is_some_and(|a| a.nonce == first_tx.nonce())
+                {
+                    Some(cid)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // A whole sender group runs each transaction after the ones before it, as execution
             // will, so its results are kept for execution to take.
             let results = results.filter(|_| {
-                !unit.split || first_split.get(&unit.sender) == Some(&unit.first_position())
+                if unit.prior_head_sender {
+                    prior_overlay_cid.is_some()
+                } else {
+                    !unit.split || first_split.get(&unit.sender) == Some(&unit.first_position())
+                }
             });
             let keep_results = results.is_some();
             // Without discovery a run reads the store itself, so each result is ready as its
@@ -9461,24 +9511,40 @@ impl LEVM {
             // Only read through `OverlayDb` once user transactions have committed (`cid > 1`),
             // avoiding `overlay.log.read()` contention on Core 0 when only `prepare_block`
             // system contracts (`cid == 1`) have published.
-            let mut db = if let Some(results) = results
+            let (mut db, using_parent_store) = if let Some(cid) = prior_overlay_cid
+                && let Some(results) = results
+            {
+                (
+                    GeneralizedDatabase::new(Arc::new(OverlayDb::new(
+                        store.clone(),
+                        results.overlay.clone(),
+                        cid,
+                    ))),
+                    false,
+                )
+            } else if let Some(results) = results
                 && unit.txs.len() == 1
                 && !unit.split
             {
                 let cid = results.overlay.commit_id.load(Ordering::Acquire);
                 if cid > 1 {
-                    GeneralizedDatabase::new(Arc::new(OverlayDb::new(
-                        store.clone(),
-                        results.overlay.clone(),
-                        cid,
-                    )))
+                    (
+                        GeneralizedDatabase::new(Arc::new(OverlayDb::new(
+                            store.clone(),
+                            results.overlay.clone(),
+                            cid,
+                        ))),
+                        true,
+                    )
                 } else {
-                    GeneralizedDatabase::new(store.clone())
+                    (GeneralizedDatabase::new(store.clone()), true)
                 }
             } else {
-                GeneralizedDatabase::new(store.clone())
+                (GeneralizedDatabase::new(store.clone()), true)
             };
-            let _ = run(&mut db, unit.split, true, true);
+            let disable_nonce_check =
+                unit.split || (unit.prior_head_sender && prior_overlay_cid.is_none());
+            let _ = run(&mut db, disable_nonce_check, true, using_parent_store);
             if let Some(writes) = writes
                 && !stopped()
             {
@@ -9668,6 +9734,7 @@ impl LEVM {
                         DISCOVERY_PASSES
                     }
                 } else if discovery
+                    && !unit.prior_head_sender
                     && i.is_multiple_of(DISCOVERY_PROBE_EVERY)
                     && unit_gas < WARM_PROBE_MAX_GAS
                 {
@@ -13732,13 +13799,20 @@ mod reuse_tests {
         assert_eq!(fresh.wait_timeout_for(8_000_000), None);
 
         // Case 6: freshly-started in-flight slot (< IN_FLIGHT_MIN_ELAPSED) bails out immediately
-        // without blocking Core 0 or consuming block wait budget.
+        // without blocking Core 0 or consuming block wait budget. Pin `in_flight_started` ahead
+        // of `Instant::now()` so `saturating_duration_since` is deterministically zero even under
+        // scheduler jitter.
         let fresh_slots = WarmedTxs::new(1);
         let _guard_new = fresh_slots.try_begin_in_flight(0).unwrap();
+        {
+            let mut slot = fresh_slots.slots[0].slot.lock().unwrap();
+            slot.in_flight_started =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        }
         let before_budget = fresh_slots.wait_budget_ns_left.load(Ordering::Relaxed);
         let t0 = std::time::Instant::now();
         assert!(fresh_slots.take_or_wait(0, 8_000_000).is_none());
-        assert!(t0.elapsed() < std::time::Duration::from_millis(1));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
         assert_eq!(
             fresh_slots.wait_budget_ns_left.load(Ordering::Relaxed),
             before_budget

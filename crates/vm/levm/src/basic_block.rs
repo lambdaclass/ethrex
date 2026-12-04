@@ -19,7 +19,7 @@ use crate::opcode_handlers::{
     arithmetic::wrapping_mul,
     bitwise_comparison::{shift_left, shift_right, store_u64},
 };
-#[cfg(not(feature = "perf_opcode_timings"))]
+#[cfg(any(test, not(feature = "perf_opcode_timings")))]
 use ethrex_common::U256;
 use ethrex_common::{
     H256,
