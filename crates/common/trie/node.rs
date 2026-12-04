@@ -33,6 +33,10 @@ impl<T> OnceLock<T> {
 
     #[inline]
     fn get(&self) -> Option<&T> {
+        // SAFETY: the type is `!Sync`, so no other thread can touch the cell. On this
+        // thread, the only `&mut` to the slot is the one in `try_insert`, which is
+        // created only when the slot is `None` (so no `&T` from `get` exists yet) and
+        // is not held across any call into user code.
         unsafe { &*self.0.get() }.as_ref()
     }
 
@@ -65,6 +69,10 @@ impl<T> OnceLock<T> {
         if let Some(old) = self.get() {
             return Err((old, value));
         }
+        // SAFETY: the slot is `None`, so no `&T` into it exists, and the type is
+        // `!Sync`, so no other thread holds a reference into it either. The `&mut`
+        // lives only for the `insert`, which drops nothing (the slot is empty) and so
+        // runs no user code.
         let slot = unsafe { &mut *self.0.get() };
         Ok(slot.insert(value))
     }
@@ -72,9 +80,15 @@ impl<T> OnceLock<T> {
     #[inline]
     fn try_init<E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
         let val = f()?;
-        let slot = unsafe { &mut *self.0.get() };
-        debug_assert!(slot.is_none());
-        Ok(slot.insert(val))
+        // `f` may have initialized this same cell (reentrant init) and handed out a
+        // `&T` to that value. Writing the slot unconditionally would drop that value
+        // while the reference is live (use-after-free in release builds, where the old
+        // `debug_assert!` is compiled out). `try_insert` only writes an empty slot;
+        // panic on reentrancy as `once_cell::unsync::OnceCell` does.
+        match self.try_insert(val) {
+            Ok(val) => Ok(val),
+            Err(_) => panic!("reentrant init"),
+        }
     }
 
     #[inline]
@@ -1090,4 +1104,46 @@ impl Node {
 pub enum NodeRemoveResult {
     Mutated,
     New(Node),
+}
+
+/// Exercises the no_std `OnceLock`'s `unsafe` blocks directly so Miri reaches them
+/// (`cargo miri test -p ethrex-trie --no-default-features --lib once_lock`).
+#[cfg(all(test, not(feature = "std")))]
+mod once_lock_tests {
+    extern crate std;
+
+    use super::OnceLock;
+    use alloc::string::String;
+
+    #[test]
+    fn get_set_take_and_clone() {
+        let mut cell: OnceLock<String> = OnceLock::new();
+        assert!(cell.get().is_none());
+        assert_eq!(cell.get_or_init(|| String::from("a")), "a");
+        assert_eq!(cell.set(String::from("b")), Err(String::from("b")));
+        let clone = cell.clone();
+        assert!(clone == cell);
+        assert_eq!(cell.take().as_deref(), Some("a"));
+        assert!(cell.get().is_none());
+        assert_eq!(clone.get().map(String::as_str), Some("a"));
+        assert_eq!(cell.get_or_try_init(|| Err::<String, ()>(())), Err(()));
+        assert!(cell.set(String::from("c")).is_ok());
+        assert_eq!(cell.get().map(String::as_str), Some("c"));
+    }
+
+    /// Regression: `try_init` used to write the slot unconditionally after running
+    /// `f`. If `f` initialized the same cell, the value it got a reference to was
+    /// dropped while that reference was live. Without the fix, Miri reports the
+    /// use-after-free under `--release` (in debug builds a `debug_assert!` fired first).
+    #[test]
+    #[should_panic(expected = "reentrant init")]
+    fn reentrant_init_panics_instead_of_freeing_a_live_value() {
+        let cell: OnceLock<String> = OnceLock::new();
+        let mut inner: Option<&String> = None;
+        cell.get_or_init(|| {
+            inner = Some(cell.get_or_init(|| String::from("inner")));
+            String::from("outer")
+        });
+        assert_eq!(inner.map(String::as_str), Some("inner"));
+    }
 }
