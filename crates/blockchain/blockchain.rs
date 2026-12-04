@@ -5730,6 +5730,10 @@ fn handle_subtrie(
     let mut state_trie = storage.open_state_trie(parent_state_root)?;
     let mut storage_nodes: Vec<(H256, Vec<TrieNode>)> = vec![];
     let mut accounts: FxHashMap<H256, AccountState> = Default::default();
+    // For each account this shard owns whose storage the block wipes, the storage root the
+    // wipe drops, as of `parent_state_root`. Its slots are deleted when the account's new
+    // storage root resolves (see `Store::with_storage_wipe_deletions`).
+    let mut wiped_storage_roots: FxHashMap<H256, H256> = Default::default();
     let mut expected_shards: FxHashMap<H256, u16> = Default::default();
     let mut storage_state: FxHashMap<H256, PreMerkelizedAccountState> = Default::default();
     let mut received_shards: FxHashMap<H256, u16> = Default::default();
@@ -5943,7 +5947,16 @@ fn handle_subtrie(
                                 .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
                         }
                     }
-                    accounts.get_mut(&prefix).expect("just loaded").storage_root = *EMPTY_TRIE_HASH;
+                    let account = accounts.get_mut(&prefix).expect("just loaded");
+                    // Until the account's storage resolves, which happens once every update
+                    // has been routed, its root is the parent's, or empty after an earlier
+                    // wipe in this block, which keeps the parent's recorded here.
+                    if account.storage_root != *EMPTY_TRIE_HASH {
+                        wiped_storage_roots
+                            .entry(prefix)
+                            .or_insert(account.storage_root);
+                    }
+                    account.storage_root = *EMPTY_TRIE_HASH;
                     if expected_shards.insert(prefix, 0xFFFF).is_none() {
                         pending_storage_accounts += 1;
                     }
@@ -6148,7 +6161,16 @@ fn handle_subtrie(
                     } else {
                         *EMPTY_TRIE_HASH
                     };
-                    storage_nodes.push((prefix, state.nodes));
+                    let nodes = match wiped_storage_roots.remove(&prefix) {
+                        Some(wiped_root) => storage.with_storage_wipe_deletions(
+                            parent_state_root,
+                            prefix,
+                            wiped_root,
+                            state.nodes,
+                        )?,
+                        None => state.nodes,
+                    };
+                    storage_nodes.push((prefix, nodes));
 
                     // Update account's storage root and re-insert into state trie
                     let old_state = accounts.get_mut(&prefix).expect("loaded in ProcessAccount");
