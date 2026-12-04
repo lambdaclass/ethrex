@@ -1,11 +1,14 @@
 # Inventory of `unsafe` code under crates/, checked by
-# .github/scripts/check_unsafe_inventory.sh (run in .github/workflows/pr-main_miri.yaml).
+# .github/scripts/check_unsafe_inventory.py (run in .github/workflows/pr_lint_unsafe.yaml).
 #
 # Format: <count> <path> <status> <reason>
-#   count   `unsafe` keywords outside comments (blocks, fn, impl, extern, trait);
-#           print the current counts with `check_unsafe_inventory.sh --counts`
-#   status  miri:   the crate is in the Miri job, denies
-#                   clippy::undocumented_unsafe_blocks, and a test reaches the code
+#   count   `unsafe` keyword tokens, not counting comments, strings or char literals
+#           (blocks, fn, impl, extern, trait); print the current counts with
+#           `check_unsafe_inventory.py --counts`
+#   status  miri:   run under Miri: .github/scripts/miri.sh tests the file's crate
+#                   (unfiltered, or with a filter naming the file's module; the check
+#                   verifies this), the crate denies clippy::undocumented_unsafe_blocks,
+#                   and a test reaches the code
 #           exempt: not run under Miri, for the reason given
 #
 # Adding `unsafe` to a file, or a new file with `unsafe`, fails CI until the count
@@ -13,7 +16,7 @@
 # runs; otherwise list it as `exempt` with the reason Miri cannot cover it.
 
 # --- Covered by Miri ---
-2 crates/common/rlp/encode.rs miri ByteCounter: unsafe impl BufMut
+3 crates/common/rlp/encode.rs miri ByteCounter: unsafe impl BufMut (plus advance_mut in its test)
 22 crates/common/types/account.rs miri SSE2/SSSE3 (x86_64) and NEON (aarch64) lanes for jumpdest analysis; Miri runs the x86_64 side
 3 crates/common/types/unsync_cell.rs miri ZisK-guest OnceCell (UnsafeCell); compiled for host tests so Miri checks it
 39 crates/common/trie/nibbles.rs miri SIMD nibble expand/pack/prefix kernels and their Vec/array writers

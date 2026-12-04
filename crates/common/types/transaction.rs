@@ -46,12 +46,12 @@ use ethrex_rlp::{
     structs::{Decoder, Encoder},
 };
 
-#[cfg(all(feature = "zisk", target_arch = "riscv64"))]
+#[cfg(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk"))]
 use super::unsync_cell::OnceCell;
 use crate::types::{
     AccessList, AuthorizationList, BlobsBundle, constants::VERSIONED_HASH_VERSION_KZG,
 };
-#[cfg(not(all(feature = "zisk", target_arch = "riscv64")))]
+#[cfg(not(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk")))]
 use once_cell::sync::OnceCell;
 
 // The `#[serde(untagged)]` attribute allows the `Transaction` enum to be serialized without

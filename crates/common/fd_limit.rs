@@ -78,7 +78,7 @@ pub fn raise_fd_limit() -> Result<Outcome, Error> {
         let mut maxfiles: libc::c_int = 0;
         let mut size: libc::size_t = size_of_val(&maxfiles) as libc::size_t;
         if libc::sysctl(
-            &mut mib[0],
+            mib.as_mut_ptr(),
             2,
             &mut maxfiles as *mut _ as *mut _,
             &mut size,

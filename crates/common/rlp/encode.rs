@@ -1,6 +1,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use bytes::{BufMut, Bytes};
+use core::mem::MaybeUninit;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use ethereum_types::U256;
 
@@ -53,32 +54,54 @@ pub const fn bytes_length(bytes_len: usize, first_byte: u8) -> usize {
     1 + be_len as usize + bytes_len // prefix + len(len) + payload
 }
 
+/// Size of the scratch buffer `ByteCounter::chunk_mut` hands out.
+const BYTE_COUNTER_SCRATCH: usize = 64;
+
 /// Struct implementing `BufMut`, but only counting the number of bytes pushed into the buffer.
-#[derive(Debug, Clone, Copy, Default)]
 struct ByteCounter {
     count: usize,
+    /// Writable memory for callers that go through `chunk_mut` (generic `BufMut`
+    /// code, adapters such as `Limit`). Whatever they write there is discarded; only
+    /// the length they advance by is counted. Left uninitialized: never read.
+    scratch: [MaybeUninit<u8>; BYTE_COUNTER_SCRATCH],
 }
 
-// SAFETY: `BufMut` is unsafe to implement because callers may write `chunk_mut()`
-// through raw pointers and then `advance_mut` over those bytes, trusting that the chunk
-// is valid writable memory. `ByteCounter` hands out no memory at all: `chunk_mut`
-// panics instead of returning a slice, and every write method that would need it
-// (`put`, `put_slice`, `put_bytes`, and the provided `put_u8`/`put_uN` that call
-// `put_slice`) is overridden to only add to `count`. So no caller ever writes through a
-// pointer obtained from this type, and `advance_mut` only does arithmetic.
+impl ByteCounter {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            count: 0,
+            scratch: [MaybeUninit::uninit(); BYTE_COUNTER_SCRATCH],
+        }
+    }
+}
+
+// SAFETY: `BufMut` is unsafe to implement because callers write through the slice
+// `chunk_mut()` returns (possibly via raw pointers) and then `advance_mut` over those
+// bytes, trusting that the chunk is valid writable memory of the length it reports.
+// `chunk_mut` returns `self.scratch`, a real, writable 64-byte buffer owned by the
+// counter (an empty slice only once `remaining_mut()` is 0, as the trait documents),
+// so writes through it are in bounds; it never panics. `advance_mut` only adds to
+// `count`, saturating, which is how the trait says an advance past `remaining_mut()`
+// must behave, and never reads the scratch bytes, so it does not rely on the caller
+// having initialized them. The overridden `put`, `put_slice` and `put_bytes` (and the
+// provided `put_u8`/`put_uN`, which call `put_slice`) skip the scratch and only count.
 unsafe impl BufMut for ByteCounter {
     fn remaining_mut(&self) -> usize {
         usize::MAX - self.count
     }
 
     unsafe fn advance_mut(&mut self, cnt: usize) {
-        self.count += cnt;
+        self.count = self.count.saturating_add(cnt);
     }
 
     fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
-        unreachable!(
-            "shouldn't be reachable since all the functions that call this are reimplemented"
-        )
+        let len = if self.remaining_mut() == 0 {
+            0
+        } else {
+            BYTE_COUNTER_SCRATCH
+        };
+        bytes::buf::UninitSlice::uninit(&mut self.scratch[..len])
     }
 
     fn put<T: bytes::buf::Buf>(&mut self, src: T)
@@ -102,7 +125,7 @@ pub trait RLPEncode {
 
     fn length(&self) -> usize {
         // Run the `encode` function, but only counting the bytes pushed.
-        let mut counter = ByteCounter::default();
+        let mut counter = ByteCounter::new();
         self.encode(&mut counter);
         counter.count
     }
@@ -625,13 +648,26 @@ mod byte_counter_tests {
     use super::*;
     use alloc::vec;
 
+    /// Encodes like the wrapped value but keeps the provided `length()`, which runs
+    /// `encode` into a `ByteCounter`. Most `RLPEncode` impls override `length()` with
+    /// arithmetic, so without the wrapper the counter would never run.
+    struct DefaultLength<'a, T: ?Sized>(&'a T);
+
+    impl<T: RLPEncode + ?Sized> RLPEncode for DefaultLength<'_, T> {
+        fn encode(&self, buf: &mut dyn BufMut) {
+            self.0.encode(buf)
+        }
+    }
+
     fn check<T: RLPEncode + ?Sized>(value: &T) {
+        let wrapped = DefaultLength(value);
+        assert_eq!(wrapped.length(), value.encode_to_vec().len());
         assert_eq!(value.length(), value.encode_to_vec().len());
     }
 
-    /// `length()` drives the `unsafe impl BufMut for ByteCounter` through every write
-    /// path the encoders use (single bytes, short and long strings, list headers), so
-    /// Miri checks that nothing reaches `chunk_mut` or writes through a pointer.
+    /// `length()` on `DefaultLength` drives the `unsafe impl BufMut for ByteCounter`
+    /// through every write path the encoders use (single bytes, short and long
+    /// strings, list headers, nested lists, whose items' own `length()` also runs).
     #[test]
     fn byte_counter_length_matches_encoding() {
         check(&true);
@@ -653,5 +689,30 @@ mod byte_counter_tests {
         check(&(1u8, String::from("x"), vec![U256::one()]));
         check(&IpAddr::V6(Ipv6Addr::LOCALHOST));
         check(&ethereum_types::H256::repeat_byte(0x11));
+    }
+
+    /// Generic `BufMut` code writes through `chunk_mut` and `advance_mut` instead of
+    /// the overridden `put_*` methods. `Limit` does (its `put_slice` is the provided
+    /// one), so this writes into the scratch buffer across several chunks.
+    #[test]
+    fn byte_counter_through_chunk_mut() {
+        let mut counter = ByteCounter::new();
+        let chunk = counter.chunk_mut();
+        assert_eq!(chunk.len(), BYTE_COUNTER_SCRATCH);
+        chunk.write_byte(0, 0xAA);
+        chunk.copy_from_slice(&[0x55; BYTE_COUNTER_SCRATCH]);
+        // SAFETY: the whole chunk was just written.
+        unsafe { counter.advance_mut(BYTE_COUNTER_SCRATCH) };
+        assert_eq!(counter.count, BYTE_COUNTER_SCRATCH);
+
+        let mut limited = (&mut counter).limit(1000);
+        limited.put_slice(&[1u8; 150]);
+        limited.put_bytes(2, 30);
+        assert_eq!(counter.count, BYTE_COUNTER_SCRATCH + 180);
+
+        // At the end of the range the chunk is empty, as `BufMut` requires.
+        counter.count = usize::MAX;
+        assert_eq!(counter.remaining_mut(), 0);
+        assert_eq!(counter.chunk_mut().len(), 0);
     }
 }

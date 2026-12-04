@@ -9,9 +9,13 @@ pub struct OnceCell<T>(core::cell::UnsafeCell<Option<T>>);
 
 // SAFETY: not actually thread-safe: two threads could race in `try_insert`. It is
 // sound only because the ZisK guest runs on a single thread, so the type is never
-// shared across threads in practice. The impl is limited to that target; host builds
-// (where this module is compiled only for tests) keep the type `!Sync`.
-#[cfg(all(feature = "zisk", target_arch = "riscv64"))]
+// shared across threads in practice. The impl is therefore limited to the ZisK
+// zkVM target itself (`riscv64ima-zisk-zkvm-elf`: `target_os = "zkvm"`,
+// `target_vendor = "zisk"`), not to any riscv64 build with the `zisk` feature: a
+// threaded riscv64 Linux build keeps `once_cell::sync::OnceCell`. Host builds (where
+// this module is compiled only for tests) keep this type `!Sync`. If the ZisK guest
+// ever runs more than one thread, this impl must go.
+#[cfg(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk"))]
 unsafe impl<T: Sync> Sync for OnceCell<T> {}
 
 impl<T> OnceCell<T> {

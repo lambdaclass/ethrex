@@ -113,12 +113,12 @@ fn zeroed_bitmap_in(scratch: Option<Arc<[u8]>>, len: usize) -> Arc<[u8]> {
 /// See [`Code::compute_jumpdests`] for why the scan depends on the target.
 fn mark_jumpdests(code: &[u8], bitmap: &mut [u8]) -> bool {
     #[cfg(any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     ))]
     let any = by_block::jumpdests(code, bitmap);
     #[cfg(not(any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     )))]
     let any = jumpdests_by_opcode(code, bitmap);
@@ -341,7 +341,7 @@ const OP_PUSH32: u8 = 0x7F;
 /// of every iteration rather than only the ones that find a destination.
 #[cfg_attr(
     any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     ),
     allow(dead_code)
@@ -388,7 +388,7 @@ fn jumpdests_by_opcode(code: &[u8], bitmap: &mut [u8]) -> bool {
 ///    leaves a group is where it enters the next one, so four dependent loads pick the
 ///    walk of each group, and give where the walk enters the next block.
 #[cfg(any(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "x86_64", target_feature = "ssse3")
 ))]
 mod by_block {
@@ -520,7 +520,7 @@ mod by_block {
         (exits, low_stops, high_stops)
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     mod lanes {
         use core::arch::aarch64::*;
 
@@ -528,69 +528,70 @@ mod by_block {
         #[derive(Clone, Copy)]
         pub(super) struct Lanes(uint8x16_t);
 
-        // SAFETY (every `unsafe` below): NEON is part of the aarch64 baseline, and the
-        // loads and stores go through a reference to exactly 16 bytes, with no alignment
-        // requirement.
+        // SAFETY (every `unsafe` below): NEON is enabled at compile time (this module is
+        // gated on `target_feature = "neon"`, which every aarch64 target except the
+        // soft-float ones has), and the loads and stores go through a reference to
+        // exactly 16 bytes, with no alignment requirement.
         impl Lanes {
             #[inline(always)]
             pub(super) fn load(bytes: &[u8; 16]) -> Self {
-                // SAFETY: NEON (aarch64 baseline); reads exactly the 16 bytes of `bytes`, unaligned loads allowed.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); reads exactly the 16 bytes of `bytes`, unaligned loads allowed.
                 unsafe { Self(vld1q_u8(bytes.as_ptr())) }
             }
 
             #[inline(always)]
             pub(super) fn store(self, out: &mut [u8; 16]) {
-                // SAFETY: NEON (aarch64 baseline); writes exactly the 16 bytes of `out`, unaligned stores allowed.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); writes exactly the 16 bytes of `out`, unaligned stores allowed.
                 unsafe { vst1q_u8(out.as_mut_ptr(), self.0) }
             }
 
             #[inline(always)]
             pub(super) fn splat(byte: u8) -> Self {
-                // SAFETY: NEON (aarch64 baseline); register-only, no memory access.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vdupq_n_u8(byte)) }
             }
 
             #[inline(always)]
             pub(super) fn and(self, other: Self) -> Self {
-                // SAFETY: NEON (aarch64 baseline); register-only, no memory access.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vandq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn or(self, other: Self) -> Self {
-                // SAFETY: NEON (aarch64 baseline); register-only, no memory access.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vorrq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn add(self, other: Self) -> Self {
-                // SAFETY: NEON (aarch64 baseline); register-only, no memory access.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vaddq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn sub(self, other: Self) -> Self {
-                // SAFETY: NEON (aarch64 baseline); register-only, no memory access.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vsubq_u8(self.0, other.0)) }
             }
 
             /// All ones in the lanes that are equal, zero in the others.
             #[inline(always)]
             pub(super) fn eq(self, other: Self) -> Self {
-                // SAFETY: NEON (aarch64 baseline); register-only, no memory access.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vceqq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn max(self, other: Self) -> Self {
-                // SAFETY: NEON (aarch64 baseline); register-only, no memory access.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vmaxq_u8(self.0, other.0)) }
             }
 
             /// Lane `i` of `self` for each lane `i` of `indices` below 16, zero for the rest.
             #[inline(always)]
             pub(super) fn lookup(self, indices: Self) -> Self {
-                // SAFETY: NEON (aarch64 baseline); register-only, no memory access.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vqtbl1q_u8(self.0, indices.0)) }
             }
 
@@ -601,7 +602,7 @@ mod by_block {
             /// pack them into one `u64`.
             #[inline(always)]
             pub(super) fn bits(masks: [Self; 4]) -> u64 {
-                // SAFETY: NEON (aarch64 baseline); register-only, no memory access.
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe {
                     let position_bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
                     let [a, b, c, d] = masks.map(|m| vandq_u8(m.0, position_bits));
@@ -1196,7 +1197,7 @@ mod test {
     // On these targets `compute_jumpdests` runs `by_block`, so the scan it replaces only
     // runs here, as the reference: both must give the same bitmap.
     #[cfg(any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     ))]
     mod by_block_against_the_scan {

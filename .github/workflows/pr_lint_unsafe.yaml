@@ -7,7 +7,8 @@ on:
     paths:
       - "crates/**.rs"
       - ".github/unsafe-inventory.txt"
-      - ".github/scripts/check_unsafe_inventory.sh"
+      - ".github/scripts/check_unsafe_inventory.py"
+      - ".github/scripts/miri.sh"
       - ".github/workflows/pr_lint_unsafe.yaml"
 
 permissions:
@@ -31,4 +32,4 @@ jobs:
           persist-credentials: false
 
       - name: Compare unsafe code with the inventory
-        run: bash .github/scripts/check_unsafe_inventory.sh
+        run: python3 .github/scripts/check_unsafe_inventory.py

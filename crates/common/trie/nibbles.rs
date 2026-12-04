@@ -29,7 +29,7 @@ unsafe fn expand_bytes_to_nibbles(bytes: &[u8], output: *mut u8) {
         unsafe { expand_bytes_to_nibbles_x86_64(bytes, output) };
         return;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: caller guarantees output is writable for bytes.len() * 2 bytes.
         unsafe { expand_bytes_to_nibbles_aarch64(bytes, output) };
@@ -108,7 +108,7 @@ unsafe fn expand_bytes_to_nibbles_x86_64(bytes: &[u8], output: *mut u8) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 #[allow(unsafe_code)]
 #[inline]
@@ -118,8 +118,9 @@ unsafe fn expand_bytes_to_nibbles_aarch64(bytes: &[u8], output: *mut u8) {
     let n = bytes.len();
     let mut i = 0usize;
 
-    // NEON is mandatory on aarch64; no runtime detection needed.
-    // SAFETY: NEON is always available on aarch64; bounds are maintained by the loop guard.
+    // NEON is enabled at compile time (see the `cfg` above); no runtime detection.
+    // SAFETY: NEON is enabled for this build (the function is only compiled with
+    // `target_feature = "neon"`); bounds are maintained by the loop guard.
     unsafe {
         let mask_0f = vdupq_n_u8(0x0F);
         while i + 16 <= n {
@@ -183,7 +184,7 @@ unsafe fn pack_nibble_pairs(nibbles: &[u8], output: *mut u8) {
         unsafe { pack_nibble_pairs_x86_64(nibbles, output) };
         return;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: caller guarantees output is writable for nibbles.len() / 2 bytes.
         unsafe { pack_nibble_pairs_aarch64(nibbles, output) };
@@ -240,7 +241,7 @@ unsafe fn pack_nibble_pairs_x86_64(nibbles: &[u8], output: *mut u8) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 #[allow(unsafe_code)]
 #[inline]
@@ -251,7 +252,8 @@ unsafe fn pack_nibble_pairs_aarch64(nibbles: &[u8], output: *mut u8) {
     let mut i = 0usize;
     let mut o = 0usize;
 
-    // SAFETY: NEON always available; bounds maintained by loop guard.
+    // SAFETY: NEON is enabled for this build (see the `cfg` above); bounds are
+    // maintained by the loop guard.
     unsafe {
         while i + 32 <= n {
             // Load 32 nibbles interleaved as [hi, lo] pairs.
@@ -297,9 +299,10 @@ fn count_common_prefix(a: &[u8], b: &[u8]) -> usize {
         // SAFETY: x86_64 SIMD; bounds are maintained within the function.
         return unsafe { count_common_prefix_x86_64(a, b) };
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        // SAFETY: NEON enabled; bounds are maintained within the function.
+        // SAFETY: NEON is enabled for this build (see the `cfg` above); bounds are
+        // maintained within the function.
         return unsafe { count_common_prefix_aarch64(a, b) };
     }
     #[allow(unreachable_code)]
@@ -352,7 +355,7 @@ unsafe fn count_common_prefix_x86_64(a: &[u8], b: &[u8]) -> usize {
     i + count_common_prefix_scalar(&a[i..n], &b[i..n])
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 #[allow(unsafe_code)]
 #[inline]
@@ -362,7 +365,8 @@ unsafe fn count_common_prefix_aarch64(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0usize;
 
-    // SAFETY: NEON always available; pointer arithmetic stays within bounds.
+    // SAFETY: NEON is enabled for this build (see the `cfg` above); pointer arithmetic
+    // stays within bounds.
     unsafe {
         while i + 16 <= n {
             let va = vld1q_u8(a.as_ptr().add(i));
