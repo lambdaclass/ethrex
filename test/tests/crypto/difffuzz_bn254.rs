@@ -123,7 +123,8 @@ enum Op {
 type Outcome = Result<Option<Vec<u8>>, String>;
 
 /// Runs `input` through LEVM's precompile dispatch. A success must charge the EIP-1108 gas
-/// (150, 6000, `45000 + 34000 k`); any other charge panics, which counts as a mismatch.
+/// (150, 6000, `45000 + 34000 k`); any other charge, or an internal error rather than a
+/// rejection, panics, which counts as a mismatch.
 fn levm(op: Op, input: &[u8], crypto: &dyn Crypto) -> Outcome {
     guarded(|| {
         let (address, cost) = match op {
@@ -137,6 +138,11 @@ fn levm(op: Op, input: &[u8], crypto: &dyn Crypto) -> Outcome {
         let limit = 1u64 << 40;
         let mut gas = limit;
         let result = execute_precompile(address, input, &mut gas, Fork::Prague, None, crypto, None);
+        if let Err(e) = &result
+            && e.should_propagate()
+        {
+            panic!("internal error: {e:?}");
+        }
         let out = result.ok().map(|b| b.to_vec());
         if out.is_some() && limit - gas != cost {
             panic!("charged {} gas instead of {cost}", limit - gas);

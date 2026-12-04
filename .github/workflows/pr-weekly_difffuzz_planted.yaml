@@ -8,9 +8,13 @@ name: Difffuzz planted bugs
 #   every patch must still apply (`git apply --check`), so a refactor that moves
 #   planted code regenerates the patch in the same PR instead of letting the
 #   matrix rot silently.
-# - Weekly on main (and on demand), every patch is applied in turn and its quick
-#   fuzzer must fail; a fuzzer that stops noticing its bug fails this workflow,
-#   which the failure alerts report.
+# - Weekly on main (and on demand), the named fuzzers must first pass on the
+#   unpatched tree; then every patch is applied in turn and its quick fuzzer
+#   must fail with the mismatch the patch's `Expect:` header names. A fuzzer
+#   that stops noticing its bug fails this workflow. Scheduled failures are
+#   posted by common_failure_alerts.yaml; like every other workflow there, a
+#   manual (workflow_dispatch) run is not alerted, since whoever started it is
+#   watching it.
 on:
   pull_request:
     paths:

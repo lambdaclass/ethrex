@@ -1,5 +1,6 @@
 Planted bug 03 (hash-gas-floor-words): SHA2-256, RIPEMD-160 and IDENTITY round the word count down.
 Caught-by: levm::difffuzz_precompiles::difffuzz_precompiles_quick
+Expect: ^(SHA2-256|RIPEMD-160|IDENTITY) \(NativeCrypto, [a-z ]+\) MISMATCH .* levm=ok\(out=[0-9a-f]* gas=[0-9]+\) expected=(ok\(out=[0-9a-f]* gas=[0-9]+\)|halt\(gas=[0-9]+\))$
 
 diff --git a/crates/vm/levm/src/gas_cost.rs b/crates/vm/levm/src/gas_cost.rs
 index 7f06a12..0e95406 100644

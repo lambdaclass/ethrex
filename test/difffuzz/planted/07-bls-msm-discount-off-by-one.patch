@@ -1,5 +1,6 @@
 Planted bug 07 (bls-msm-discount-off-by-one): G1MSM and G2MSM read the discount for k + 1 pairs.
 Caught-by: levm::difffuzz_bls_ops::difffuzz_bls_ops_quick
+Expect: ^G[12]MSM \(NativeCrypto, [a-z ]+\) MISMATCH .* levm=(ok\(out=[0-9a-f]* gas=[0-9]+\)|halt\(gas=[0-9]+\)) expected=(ok\(out=[0-9a-f]* gas=[0-9]+\)|halt\(gas=[0-9]+\))$
 
 diff --git a/crates/vm/levm/src/gas_cost.rs b/crates/vm/levm/src/gas_cost.rs
 index 7f06a12..75c7a8b 100644
