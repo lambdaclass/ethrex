@@ -3937,7 +3937,7 @@ impl Blockchain {
             transactions_count += block_tx_count;
 
             log_batch_progress(blocks_len as u32, i as u32);
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
 
         let elapsed_seconds = interval.elapsed().as_secs_f64();
@@ -4258,7 +4258,7 @@ impl Blockchain {
         };
         if should_spawn {
             let blockchain = Arc::clone(self);
-            tokio::task::spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
+            spawned_rt::tasks::spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
         }
     }
 

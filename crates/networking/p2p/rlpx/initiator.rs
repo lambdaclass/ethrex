@@ -63,7 +63,7 @@ impl RLPxInitiator {
     async fn started(&mut self, ctx: &Context<Self>) {
         send_message_on(
             ctx.clone(),
-            tokio::signal::ctrl_c(),
+            spawned_rt::tasks::ctrl_c(),
             rlpx_initiator_protocol::Shutdown,
         );
     }

@@ -10,7 +10,8 @@ use ethrex_p2p::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use tokio::time::{Duration, Instant};
+use spawned_rt::time::Instant;
+use std::time::Duration;
 
 /// Serializable peer data returned by the node's rpc
 #[derive(Serialize)]
@@ -141,7 +142,7 @@ pub async fn add_peer(context: &mut RpcApiContext, request: &RpcRequest) -> Resu
             return serde_json::to_value(false)
                 .map_err(|error| RpcErr::Internal(error.to_string()));
         }
-        let _ = tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = spawned_rt::tasks::sleep(Duration::from_millis(100)).await;
     }
 }
 

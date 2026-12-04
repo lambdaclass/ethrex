@@ -476,7 +476,7 @@ mod tests {
         let (cursor, diagnostics) = (DownloadCursor::new(1), diagnostics());
         let asked = Mutex::new(Vec::new());
 
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             Duration::from_secs(10),
             catch_up_via(
                 &store,
@@ -538,7 +538,7 @@ mod tests {
         let (cursor, diagnostics) = (DownloadCursor::new(1), diagnostics());
         let asked = Mutex::new(Vec::new());
 
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             Duration::from_secs(10),
             catch_up_via(
                 &store,
@@ -586,7 +586,7 @@ mod tests {
         let (cursor, diagnostics) = (DownloadCursor::new(1), diagnostics());
         let asked = Mutex::new(Vec::new());
 
-        let result = tokio::time::timeout(
+        let result = spawned_rt::tasks::timeout(
             Duration::from_secs(10),
             catch_up_via(
                 &store,
@@ -647,7 +647,7 @@ mod tests {
         let (cursor, diagnostics) = (DownloadCursor::new(1), diagnostics());
         let asked = Mutex::new(Vec::new());
 
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             Duration::from_secs(10),
             catch_up_via(
                 &store,

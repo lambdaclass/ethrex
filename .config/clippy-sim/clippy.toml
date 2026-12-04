@@ -1,0 +1,129 @@
+# Direct Tokio task and timer calls that must go through `spawned_rt`, so the
+# code runs on Spawned's deterministic simulator (`--cfg spawned_sim`): there,
+# `spawned_rt::tasks` spawns simulated tasks on virtual time, while a direct
+# `tokio::spawn` fails the run and a direct `tokio::time` timer panics.
+#
+# This config is only used by `make lint-sim`, which runs clippy in a
+# simulator build of the crates actors use (p2p, rpc, blockchain, storage).
+# It cannot go in the normal clippy.toml files: outside the simulator,
+# `spawned_rt::tasks::{spawn, sleep, timeout, JoinSet, ...}` are re-exports of
+# the Tokio items themselves, so clippy cannot tell a routed call from a
+# direct one. Under `--cfg spawned_sim` they are distinct items.
+#
+# Not listed: `tokio::task::id` / `tokio::task::Id` (spawned_rt has no
+# portable task id type yet) and `tokio::net` (sockets, a later step).
+#
+# Clippy reads one config per crate, so this file also repeats the settings of
+# the repository's clippy.toml files that the lint run would otherwise lose.
+
+allow-unwrap-in-tests = true
+
+[[disallowed-methods]]
+path = "ethereum_types::U256::as_u64"
+reason = "panics on overflow"
+replacement = "u64::try_from()"
+
+[[disallowed-methods]]
+path = "ethereum_types::U256::as_u32"
+reason = "panics on overflow"
+replacement = "u32::try_from()"
+
+[[disallowed-methods]]
+path = "ethereum_types::U256::as_usize"
+reason = "panics on overflow"
+replacement = "usize::try_from()"
+
+[[disallowed-methods]]
+path = "tokio::task::spawn"
+reason = "a direct Tokio task escapes the simulator"
+replacement = "spawned_rt::tasks::spawn"
+
+[[disallowed-methods]]
+path = "tokio::task::spawn_blocking"
+reason = "a direct Tokio blocking task escapes the simulator"
+replacement = "spawned_rt::tasks::spawn_blocking"
+
+[[disallowed-methods]]
+path = "tokio::task::yield_now"
+reason = "use the simulator-aware yield"
+replacement = "spawned_rt::tasks::yield_now"
+
+[[disallowed-methods]]
+path = "tokio::task::block_in_place"
+reason = "use the simulator-aware block_in_place"
+replacement = "spawned_rt::tasks::block_in_place"
+
+[[disallowed-methods]]
+path = "tokio_util::task::TaskTracker::spawn"
+reason = "spawns a direct Tokio task; track the future and spawn it through spawned_rt"
+replacement = "spawned_rt::tasks::spawn(tracker.track_future(..))"
+
+[[disallowed-methods]]
+path = "tokio_util::task::TaskTracker::spawn_blocking"
+reason = "spawns a direct Tokio blocking task"
+replacement = "spawned_rt::tasks::spawn_blocking"
+
+[[disallowed-methods]]
+path = "tokio::time::sleep"
+reason = "Tokio timers do not run on virtual time"
+replacement = "spawned_rt::tasks::sleep"
+
+[[disallowed-methods]]
+path = "tokio::time::sleep_until"
+reason = "Tokio timers do not run on virtual time"
+replacement = "spawned_rt::tasks::sleep_until"
+
+[[disallowed-methods]]
+path = "tokio::time::timeout"
+reason = "Tokio timers do not run on virtual time"
+replacement = "spawned_rt::tasks::timeout"
+
+[[disallowed-methods]]
+path = "tokio::time::interval"
+reason = "Tokio timers do not run on virtual time"
+replacement = "spawned_rt::tasks::interval"
+
+[[disallowed-methods]]
+path = "tokio::time::interval_at"
+reason = "Tokio timers do not run on virtual time"
+replacement = "spawned_rt::tasks::interval_at"
+
+[[disallowed-methods]]
+path = "tokio::time::Instant::now"
+reason = "use the clock that is virtual under the simulator"
+replacement = "spawned_rt::time::Instant::now"
+
+[[disallowed-methods]]
+path = "tokio::runtime::Handle::current"
+reason = "a Tokio handle spawns outside the simulator"
+replacement = "spawned_rt::tasks::Handle::current"
+
+[[disallowed-methods]]
+path = "tokio::runtime::Handle::try_current"
+reason = "a Tokio handle spawns outside the simulator"
+replacement = "spawned_rt::tasks::Handle::try_current"
+
+[[disallowed-methods]]
+path = "tokio::signal::ctrl_c"
+reason = "signals do not exist in a simulation (spawned_rt's never completes there)"
+replacement = "spawned_rt::tasks::ctrl_c"
+
+[[disallowed-types]]
+path = "tokio::task::JoinSet"
+reason = "a Tokio JoinSet spawns direct Tokio tasks"
+replacement = "spawned_rt::tasks::JoinSet"
+
+[[disallowed-types]]
+path = "tokio::task::JoinHandle"
+reason = "use the handle of the spawner the code goes through"
+replacement = "spawned_rt::tasks::JoinHandle"
+
+[[disallowed-types]]
+path = "tokio::time::Instant"
+reason = "use the clock that is virtual under the simulator"
+replacement = "spawned_rt::time::Instant"
+
+[[disallowed-types]]
+path = "tokio::time::Interval"
+reason = "Tokio timers do not run on virtual time"
+replacement = "spawned_rt::tasks::Interval"

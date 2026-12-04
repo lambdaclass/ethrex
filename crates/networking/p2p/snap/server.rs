@@ -32,7 +32,7 @@ pub async fn process_account_range_request(
     request: GetAccountRange,
     store: Store,
 ) -> Result<AccountRange, SnapError> {
-    tokio::task::spawn_blocking(move || {
+    spawned_rt::tasks::spawn_blocking(move || {
         // `responseBytes` is a soft limit chosen by the requester; clamp it to our server
         // maximum so a peer cannot request an unbounded walk of the whole state trie
         // (a single such request buffers every account into memory before replying — OOM).
@@ -66,7 +66,7 @@ pub async fn process_storage_ranges_request(
     request: GetStorageRanges,
     store: Store,
 ) -> Result<StorageRanges, SnapError> {
-    tokio::task::spawn_blocking(move || {
+    spawned_rt::tasks::spawn_blocking(move || {
         // Same soft-limit clamp as the account-range handler: bound the attacker-supplied
         // budget so a peer cannot walk a contract's entire storage trie into memory.
         let byte_budget = request.response_bytes.min(MAX_RESPONSE_BYTES);
@@ -136,7 +136,7 @@ pub async fn process_byte_codes_request(
     request: GetByteCodes,
     store: Store,
 ) -> Result<ByteCodes, SnapError> {
-    tokio::task::spawn_blocking(move || {
+    spawned_rt::tasks::spawn_blocking(move || {
         // Clamp the peer-supplied budget: `hashes` can be a large (or snappy-inflated,
         // repeated) list, so an unbounded `bytes` would let one request buffer many large
         // bytecodes into memory.
@@ -170,7 +170,7 @@ pub async fn process_trie_nodes_request(
     request: GetTrieNodes,
     store: Store,
 ) -> Result<TrieNodes, SnapError> {
-    tokio::task::spawn_blocking(move || {
+    spawned_rt::tasks::spawn_blocking(move || {
         let mut nodes = vec![];
         // Clamp the peer-supplied budget so a single request cannot pull an unbounded
         // number of trie nodes into memory.

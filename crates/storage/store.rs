@@ -1221,7 +1221,7 @@ impl Store {
     /// `Ping` is enqueued, that block may not be flushed by the time this returns.
     pub async fn wait_for_persistence_idle(&self) -> Result<(), StoreError> {
         let persist_tx = self.persist_tx.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
             {
                 let guard = persist_tx.lock().map_err(|_| StoreError::LockError)?;
@@ -1263,7 +1263,7 @@ impl Store {
     pub async fn shutdown(&self) -> Result<(), StoreError> {
         let persist_tx = self.persist_tx.clone();
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
             {
                 // Atomically close future submissions and enqueue `Shutdown` under the
@@ -1297,7 +1297,7 @@ impl Store {
     /// This will store -> BlockHeader, BlockBody, BlockTransactions, BlockNumber.
     pub async fn add_blocks(&self, blocks: Vec<Block>) -> Result<(), StoreError> {
         let db = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let mut tx = db.begin_write()?;
 
             for block in blocks {
@@ -1424,7 +1424,7 @@ impl Store {
             tx_index_floor = Some(current.map_or(floor, |current| current.max(floor)));
         }
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let mut txn = backend.begin_write()?;
             for block in &blocks {
                 let hash = block.header.hash();
@@ -1495,7 +1495,7 @@ impl Store {
         };
 
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let hash_key = hash.encode_to_vec();
 
             let mut txn = backend.begin_write()?;
@@ -1521,7 +1521,7 @@ impl Store {
         // TODO: Implement read bulk
         let block_buffer = self.block_data_buffer.clone();
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let numbers: Vec<BlockNumber> = (from..=to).collect();
             let txn = backend.begin_read()?;
             let mut hashes: Vec<Option<BlockHash>> = Vec::with_capacity(numbers.len());
@@ -1591,7 +1591,7 @@ impl Store {
         let block_buffer = self.block_data_buffer.clone();
         let backend = self.backend.clone();
         // TODO: Implement read bulk
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             // Check the in-memory buffer BEFORE opening the read snapshot: flush commits to
             // disk before evicting from the buffer, so any miss here is guaranteed visible in
             // the read transaction opened immediately after. Collect only `Arc` handles under
@@ -1732,7 +1732,7 @@ impl Store {
         // The buffer is read first: a flush commits to disk before it evicts, so an
         // entry that has left the buffer since is on disk by now.
         let db = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let tx = db.begin_read()?;
             let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? else {
                 return Ok(false);
@@ -1762,7 +1762,7 @@ impl Store {
         locations: Vec<(H256, BlockNumber, BlockHash, Index)>,
     ) -> Result<(), StoreError> {
         let db = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let mut tx = db.begin_write()?;
             for (tx_hash, block_number, block_hash, index) in locations {
                 tx.merge(
@@ -1784,7 +1784,7 @@ impl Store {
     ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
         let buffered = self.buffer()?.get_tx_locations(&transaction_hash);
         let db = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let tx = db.begin_read()?;
             let mut locations = buffered;
             if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
@@ -1940,7 +1940,7 @@ impl Store {
         // `spawn` would panic. Skipping just leaves the next read to recompute
         // again; there is no correctness dependency (matches the code-metadata
         // backfill in `get_code_metadata`).
-        if was_legacy && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if was_legacy && let Ok(handle) = spawned_rt::tasks::Handle::try_current() {
             let buf = encode_code(&code);
             let hash_key = code_hash.0.to_vec();
             let backend = self.backend.clone();
@@ -2262,10 +2262,10 @@ impl Store {
                 //
                 // Only when a Tokio runtime is reachable: this read is on the execution
                 // path (`EXTCODESIZE`), which runs on rayon workers, and
-                // `tokio::task::spawn` panics outside a runtime. Skipping the backfill
+                // `spawned_rt::tasks::spawn` panics outside a runtime. Skipping the backfill
                 // costs one code read the next time that hash is asked for; panicking
                 // would take the node down.
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                if let Ok(handle) = spawned_rt::tasks::Handle::try_current() {
                     let metadata_buf = metadata.length.to_be_bytes().to_vec();
                     let hash_key = code_hash.0.to_vec();
                     let backend = self.backend.clone();
@@ -2302,7 +2302,7 @@ impl Store {
 
         // Write both code and metadata atomically
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let mut tx = backend.begin_write()?;
             tx.put(ACCOUNT_CODES, &hash_key, &buf)?;
             tx.put(ACCOUNT_CODE_METADATA, &hash_key, &metadata_buf)?;
@@ -2315,7 +2315,7 @@ impl Store {
     /// Clears all checkpoint data created during the last snap sync
     pub async fn clear_snap_state(&self) -> Result<(), StoreError> {
         let db = self.backend.clone();
-        tokio::task::spawn_blocking(move || db.clear_table(SNAP_STATE))
+        spawned_rt::tasks::spawn_blocking(move || db.clear_table(SNAP_STATE))
             .await
             .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
@@ -2382,7 +2382,7 @@ impl Store {
             return Ok(Some(last.hash()));
         }
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             backend
                 .begin_read()?
                 .get(
@@ -2461,7 +2461,7 @@ impl Store {
         tx_index_floor: Option<BlockNumber>,
     ) -> Result<(), StoreError> {
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let mut txn = backend.begin_write()?;
             if let Some(floor) = tx_index_floor {
                 txn.put(
@@ -2550,7 +2550,7 @@ impl Store {
         let latest = self.load_latest_block_number().await?.unwrap_or(0);
         let db = self.backend.clone();
         let journal_pruning_paused = self.journal_pruning_paused.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let mut txn = db.begin_write()?;
 
             for (block_number, block_hash) in new_canonical_blocks {
@@ -2700,7 +2700,7 @@ impl Store {
         let backend = self.backend.clone();
         let block_hash = *block_hash;
 
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let txn = backend.begin_read()?;
             let prefix = block_hash.as_bytes().to_vec();
             // Seek directly to block_hash || start_index to avoid O(start_index) scan.
@@ -2799,7 +2799,7 @@ impl Store {
             return Ok((None, None));
         }
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let txn = backend.begin_read()?;
             let first_val = txn
                 .get(INVALID_CHAINS, first.as_bytes())?
@@ -2896,7 +2896,7 @@ impl Store {
         storage_trie_nodes: StorageUpdates,
     ) -> Result<(), StoreError> {
         let mut txn = self.backend.begin_write()?;
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             for (address_hash, nodes) in storage_trie_nodes {
                 for (node_path, node_data) in nodes {
                     let key = apply_prefix(Some(address_hash), node_path);
@@ -2970,7 +2970,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let backend = self.backend.clone();
 
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let mut txn = backend.begin_write()?;
             txn.put(table, &key, &value)?;
             txn.commit()
@@ -2988,7 +2988,7 @@ impl Store {
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let backend = self.backend.clone();
 
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let txn = backend.begin_read()?;
             txn.get(table, &key)
         })
@@ -3014,7 +3014,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let backend = self.backend.clone();
 
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let mut txn = backend.begin_write()?;
             txn.put_batch(table, batch_ops)?;
             txn.commit()
@@ -4676,7 +4676,7 @@ impl Store {
             // root advances, poke the worker to flush the now-committable backlog up to it.
             if self.set_safe_commit_root(root)? {
                 let persist_tx = self.persist_tx.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = spawned_rt::tasks::spawn_blocking(move || {
                     if let Ok(guard) = persist_tx.lock()
                         && let Some(tx) = guard.as_ref()
                     {

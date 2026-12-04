@@ -203,7 +203,11 @@ pub async fn start_network(
         error!("Failed to start discovery server: {e}");
     })?;
 
-    context.tracker.spawn(serve_p2p_requests(context.clone()));
+    spawned_rt::tasks::spawn(
+        context
+            .tracker
+            .track_future(serve_p2p_requests(context.clone())),
+    );
 
     Ok(())
 }
@@ -372,7 +376,7 @@ pub async fn periodically_show_peer_stats_during_syncing(
 
         let metrics_enabled = *METRICS.enabled.lock().await;
         if !metrics_enabled {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            spawned_rt::tasks::sleep(Duration::from_secs(1)).await;
             continue;
         }
 
@@ -406,7 +410,7 @@ pub async fn periodically_show_peer_stats_during_syncing(
 
         // Only show phase progress after the SNAP SYNC STARTED banner
         if !sync_started_logged {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            spawned_rt::tasks::sleep(Duration::from_secs(1)).await;
             continue;
         }
 
@@ -495,7 +499,7 @@ pub async fn periodically_show_peer_stats_during_syncing(
         // Update previous interval counters for next rate calculation
         prev_interval = PhaseCounters::capture_current();
 
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        spawned_rt::tasks::sleep(Duration::from_secs(10)).await;
     }
 }
 
@@ -854,8 +858,8 @@ fn format_thousands(n: u64) -> String {
 
 /// Shows the amount of connected peers, active peers, and peers suitable for snap sync on a set interval
 pub async fn periodically_show_peer_stats_after_sync(peer_table: &PeerTable) {
-    const INTERVAL_DURATION: tokio::time::Duration = tokio::time::Duration::from_secs(60);
-    let mut interval = tokio::time::interval(INTERVAL_DURATION);
+    const INTERVAL_DURATION: std::time::Duration = std::time::Duration::from_secs(60);
+    let mut interval = spawned_rt::tasks::interval(INTERVAL_DURATION);
     loop {
         // clone peers to keep the lock short
         let peers: Vec<PeerData> = peer_table.get_peers_data().await.unwrap_or(Vec::new());
@@ -903,8 +907,8 @@ fn spawn_fork_id_publisher(
 ) -> watch::Receiver<Option<ForkId>> {
     let storage = context.storage.clone();
     let (tx, rx) = watch::channel(initial);
-    context.tracker.spawn(async move {
-        let mut interval = tokio::time::interval(FORK_ID_REFRESH_INTERVAL);
+    spawned_rt::tasks::spawn(context.tracker.track_future(async move {
+        let mut interval = spawned_rt::tasks::interval(FORK_ID_REFRESH_INTERVAL);
         loop {
             interval.tick().await;
             match storage.get_fork_id().await {
@@ -924,6 +928,6 @@ fn spawn_fork_id_publisher(
                 Err(e) => debug!(error = ?e, "Could not derive the fork id for the local ENR"),
             }
         }
-    });
+    }));
     rx
 }

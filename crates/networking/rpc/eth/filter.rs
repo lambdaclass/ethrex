@@ -853,7 +853,7 @@ mod tests {
         let server_handle = start_test_api().await;
 
         // Give the server some time to start
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        spawned_rt::tasks::sleep(Duration::from_secs(1)).await;
 
         // Install a filter through the endpiont
         let client = reqwest::Client::new();
@@ -898,8 +898,8 @@ mod tests {
                 ,"id":1
         });
 
-        tokio::time::sleep(FILTER_DURATION).await;
-        tokio::time::sleep(FILTER_DURATION).await;
+        spawned_rt::tasks::sleep(FILTER_DURATION).await;
+        spawned_rt::tasks::sleep(FILTER_DURATION).await;
 
         let response: serde_json::Value = client
             .post("http://localhost:8500")

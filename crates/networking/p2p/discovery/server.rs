@@ -254,7 +254,7 @@ impl DiscoveryServer {
         // Shutdown handler
         send_message_on(
             ctx.clone(),
-            tokio::signal::ctrl_c(),
+            spawned_rt::tasks::ctrl_c(),
             discovery_server_protocol::Shutdown,
         );
     }

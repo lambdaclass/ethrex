@@ -26,7 +26,7 @@ pub async fn ensure_dir_exists(path: &Path) -> Result<(), SnapError> {
 /// upfront (for `ingest_external_file` or batch iteration).
 pub async fn read_dir_paths(dir: &Path) -> Result<Vec<PathBuf>, SnapError> {
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    spawned_rt::tasks::spawn_blocking(move || {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map_err(|e| SnapError::FileSystem {
                 operation: "read directory",

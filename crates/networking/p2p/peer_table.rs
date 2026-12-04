@@ -594,7 +594,7 @@ impl PeerTableServer {
     async fn started(&mut self, ctx: &Context<Self>) {
         send_message_on(
             ctx.clone(),
-            tokio::signal::ctrl_c(),
+            spawned_rt::tasks::ctrl_c(),
             peer_table_server_protocol::Shutdown,
         );
     }

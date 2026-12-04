@@ -12,6 +12,7 @@ license.workspace = true
 ethrex-rpc.workspace = true
 
 tokio.workspace = true
+spawned-rt.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 jsonwebtoken.workspace = true

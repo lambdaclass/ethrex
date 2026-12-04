@@ -9,10 +9,9 @@ use std::{
 use ethrex_blockchain::Blockchain;
 use ethrex_common::{H256, types::ChainConfig};
 use ethrex_storage::Store;
-use tokio::{
-    sync::Mutex,
-    time::{Duration, sleep},
-};
+use spawned_rt::tasks::sleep;
+use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{error, info, warn};
 
@@ -144,20 +143,20 @@ impl SyncManager {
         if backfill_config.mode != HistoryChain::Off {
             // Tracked like every other long-lived task, so shutdown waits for it
             // rather than dropping it mid-batch.
-            tracker.spawn(run_history_backfill(
+            spawned_rt::tasks::spawn(tracker.track_future(run_history_backfill(
                 backfill_peers,
                 store.clone(),
                 backfill_blockchain,
                 backfill_config,
                 backfill_cancel,
                 diagnostics.clone(),
-            ));
+            )));
         } else {
-            tracker.spawn(reconcile_history_bounds_when_synced(
+            spawned_rt::tasks::spawn(tracker.track_future(reconcile_history_bounds_when_synced(
                 store.clone(),
                 backfill_blockchain,
                 backfill_cancel,
-            ));
+            )));
         }
         let sync_manager = Self {
             snap_enabled,
@@ -275,7 +274,7 @@ impl SyncManager {
         let last_fcu_head = self.last_fcu_head.clone();
         let diagnostics = self.diagnostics.clone();
 
-        tokio::spawn(async move {
+        spawned_rt::tasks::spawn(async move {
             // If we can't get hold of the syncer, then it means that there is an active sync in process
             let Ok(mut syncer) = syncer.try_lock() else {
                 return;
@@ -365,8 +364,8 @@ async fn was_recently_at_tip(store: &Store) -> bool {
 /// sync cycle would be wasted work. Re-reads the head on every poll so newer FCUs arriving
 /// during the wait are accounted for.
 async fn wait_for_newpayload_heal(store: &Store, last_fcu_head: &Arc<Mutex<H256>>) -> bool {
-    let deadline = tokio::time::Instant::now() + NEWPAYLOAD_HEAL_WAIT;
-    while tokio::time::Instant::now() < deadline {
+    let deadline = spawned_rt::time::Instant::now() + NEWPAYLOAD_HEAL_WAIT;
+    while spawned_rt::time::Instant::now() < deadline {
         let head = match last_fcu_head.try_lock() {
             Ok(head) => *head,
             Err(_) => H256::zero(),
