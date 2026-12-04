@@ -46,6 +46,9 @@ workflows:
         - 'docker/build-push-action@v7.4.0'
         - 'docker/login-action@v4.7.0'
         - 'docker/setup-buildx-action@v4.4.1'
+    '.github/workflows/pr-daily_cargo_deny.yaml':
+        - 'actions/checkout@v6.1.0'
+        - 'embarkstudios/cargo-deny-action@v2.1.5'
     '.github/workflows/pr-main_l1.yaml':
         - 'actions/checkout@v6.1.0'
         - 'actions/download-artifact@v6.0.0'
@@ -340,6 +343,11 @@ dependencies:
         commit: 'sha1-683b588c487a69d01f6c6ddf40f036ff682cc2c8'
         owner_id: 1940490
         repo_id: 260749683
+    'embarkstudios/cargo-deny-action@v2.1.5':
+        ref: 'v2.1.5'
+        commit: 'sha1-bb119f768ea239e765aeaef5769558d4f21213aa'
+        owner_id: 44887257
+        repo_id: 228054692
     'ethpandaops/assertoor-github-action@v1':
         ref: 'v1'
         commit: 'sha1-2c0747b6d798a3a646d4339c85258940b8fa66ff'
