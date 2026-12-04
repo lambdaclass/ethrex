@@ -477,7 +477,7 @@ impl Trie {
                 break;
             };
             let root_mut = Arc::make_mut(root_arc);
-            install_prefetch_targets(root_mut, &Nibbles::default(), paths, &mut results)?;
+            install_prefetch_targets(root_mut, 0, paths, &mut results)?;
         }
 
         Ok(())
@@ -524,6 +524,20 @@ impl Trie {
         if self.root.is_valid() {
             // 512 is the maximum size of an encoded node
             let mut buf = Vec::with_capacity(512);
+            self.root
+                .compute_hash_no_alloc(&mut buf, crypto)
+                .finalize(crypto)
+        } else {
+            EMPTY_TRIE_HASH
+        }
+    }
+
+    /// Computes the trie root hash strictly on the calling thread (using single-threaded
+    /// SIMD batch hashing when supported, without spawning onto the global Rayon pool).
+    pub fn hash_no_commit_sequential(&self, crypto: &(impl Crypto + ?Sized)) -> H256 {
+        if self.root.is_valid() {
+            let mut buf = Vec::with_capacity(512);
+            self.root.memoize_hashes_sequential(&mut buf, crypto);
             self.root
                 .compute_hash_no_alloc(&mut buf, crypto)
                 .finalize(crypto)
@@ -615,6 +629,22 @@ impl Trie {
         acc.extend(self.pending_removal.drain().map(|nib| (nib, vec![])));
 
         acc
+    }
+
+    /// Drains any `pending_removal` tombstones belonging to top-level nibble shard `index`
+    /// into `acc` as `(nib, vec![])`, leaving tombstones of other shards untouched.
+    pub fn drain_pending_removals_for_shard(&mut self, index: u8, acc: &mut Vec<TrieNode>) {
+        if self.pending_removal.is_empty() {
+            return;
+        }
+        self.pending_removal.retain(|nib| {
+            if nib.as_ref().first() == Some(&index) {
+                acc.push((nib.clone(), Vec::new()));
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Obtain a merkle proof for the given path.
@@ -1283,13 +1313,12 @@ fn collect_prefetch_targets(
 /// path); the subsequent `insert` will create it.
 fn install_prefetch_targets(
     node: &mut Node,
-    path: &Nibbles,
+    depth: usize,
     sorted_paths: &[Nibbles],
     results: &mut alloc::vec::IntoIter<Result<Option<Vec<u8>>, TrieError>>,
 ) -> Result<(), TrieError> {
     match node {
         Node::Branch(branch) => {
-            let depth = path.len();
             let mut idx = sorted_paths.partition_point(|n| n.as_ref().len() <= depth);
             while idx < sorted_paths.len() {
                 let nibble = sorted_paths[idx].as_ref()[depth];
@@ -1298,7 +1327,6 @@ fn install_prefetch_targets(
                     end += 1;
                 }
                 if nibble < 16 {
-                    let child_path = path.append_new(nibble);
                     let slot = &mut branch.choices[nibble as usize];
                     match slot {
                         NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
@@ -1317,7 +1345,7 @@ fn install_prefetch_targets(
                             let child_mut = Arc::make_mut(child);
                             install_prefetch_targets(
                                 child_mut,
-                                &child_path,
+                                depth + 1,
                                 &sorted_paths[idx..end],
                                 results,
                             )?;
@@ -1329,11 +1357,11 @@ fn install_prefetch_targets(
             }
         }
         Node::Extension(ext) => {
-            let matched = matching_prefix_subslice(sorted_paths, path.len(), ext.prefix.as_ref());
+            let matched = matching_prefix_subslice(sorted_paths, depth, ext.prefix.as_ref());
             if matched.is_empty() {
                 return Ok(());
             }
-            let child_path = path.concat(&ext.prefix);
+            let next_depth = depth + ext.prefix.len();
             let slot = &mut ext.child;
             match slot {
                 NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
@@ -1350,7 +1378,7 @@ fn install_prefetch_targets(
                 }
                 NodeRef::Node(child, _) => {
                     let child_mut = Arc::make_mut(child);
-                    install_prefetch_targets(child_mut, &child_path, matched, results)?;
+                    install_prefetch_targets(child_mut, next_depth, matched, results)?;
                 }
                 _ => {}
             }

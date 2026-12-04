@@ -166,12 +166,14 @@ impl RpcHandler for CallRequest {
             Some(bo) => Some(bo.apply_to(header.clone(), &chain_config)?),
             None => None,
         };
+        // Acquire bounded queue + execution permit BEFORE cloning state overrides and tx inputs.
+        let permit = crate::eth::acquire_rpc_evm_permit(None, "eth_call queue timeout").await?;
         let state_overrides_req = self.state_overrides.clone();
         let transaction_req = self.transaction.clone();
         let storage = context.storage;
         let blockchain = context.blockchain;
         let rpc_gas_cap = context.rpc_gas_cap;
-        let output = crate::eth::run_rpc_evm_blocking(move || {
+        let output = crate::eth::spawn_rpc_evm_blocking(permit, move || {
             let env_header = effective_header.as_ref().unwrap_or(&header);
             let state_overrides = convert_state_overrides(
                 state_overrides_req,

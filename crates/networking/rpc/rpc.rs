@@ -65,8 +65,8 @@ use crate::tracing::{
 };
 use crate::types::transaction::SendRawTransactionRequest;
 use crate::utils::{
-    CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace, RpcRequest,
-    RpcRequestId, RpcSuccessResponse,
+    BorrowedRpcRequest, CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace,
+    RpcRequest, RpcRequestId, RpcSuccessResponse,
 };
 use crate::{admin, net};
 use crate::{eth, mempool};
@@ -232,6 +232,52 @@ impl<'de> Deserialize<'de> for RpcRequestWrapper {
 
         deserializer.deserialize_any(WrapperVisitor)
     }
+}
+
+/// Borrowing counterpart of [`RpcRequestWrapper`] for Auth-RPC so single requests can
+/// avoid copying large parameter payloads (such as `engine_newPayloadV3/V4`) into
+/// intermediate `Box<RawValue>` buffers.
+enum BorrowedRpcRequestWrapper<'a> {
+    Single(BorrowedRpcRequest<'a>),
+    Multiple(Vec<RpcRequest>),
+}
+
+impl<'de> Deserialize<'de> for BorrowedRpcRequestWrapper<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BorrowedWrapperVisitor;
+
+        impl<'de> Visitor<'de> for BorrowedWrapperVisitor {
+            type Value = BorrowedRpcRequestWrapper<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON-RPC request object or an array of them")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                BorrowedRpcRequest::deserialize(MapAccessDeserializer::new(map))
+                    .map(BorrowedRpcRequestWrapper::Single)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                CappedSeqVisitor {
+                    max: MAX_BATCH_SIZE,
+                    marker: PhantomData,
+                }
+                .visit_seq(seq)
+                .map(BorrowedRpcRequestWrapper::Multiple)
+            }
+        }
+
+        deserializer.deserialize_any(BorrowedWrapperVisitor)
+    }
+}
+
+fn slice_range_in_body(body: &str, slice: &str) -> Option<std::ops::Range<usize>> {
+    let base = body.as_ptr() as usize;
+    let start = (slice.as_ptr() as usize).checked_sub(base)?;
+    let end = start.checked_add(slice.len())?;
+    (end <= body.len() && body.is_char_boundary(start) && body.is_char_boundary(end))
+        .then_some(start..end)
 }
 
 /// Channel message type for the block executor worker thread.
@@ -855,7 +901,8 @@ pub(crate) fn authrpc_router(
         crate::authentication::JwtVerifier::new(&service_context.node_data.jwt_secret);
     let budget = BodyBudget::new(max_inflight_body_size, budget_wait_timeout);
     let max_body_size = budget.max_body_size;
-    let handler = move |ctx, request: Request| async move {
+    let handler = move |ctx, mut request: Request| async move {
+        let body_permit = request.extensions_mut().remove::<BodyBudgetPermit>();
         let body = match timeout(body_read_timeout, String::from_request(request, &())).await {
             Ok(Ok(body)) => body,
             Ok(Err(rejection)) => {
@@ -872,7 +919,9 @@ pub(crate) fn authrpc_router(
             }
         };
         let _ = consensus_liveness.send(());
-        handle_authrpc_request(ctx, body).await.into_response()
+        handle_authrpc_request(ctx, body, body_permit)
+            .await
+            .into_response()
     };
     Router::new()
         .route("/", post(handler))
@@ -882,6 +931,20 @@ pub(crate) fn authrpc_router(
         .layer(DefaultBodyLimit::max(max_body_size))
         .layer(middleware::from_fn_with_state(budget, reserve_body_budget))
         .layer(middleware::from_fn_with_state(jwt_verifier, require_jwt))
+}
+
+/// Shared slot carrying the body-budget semaphore permit from [`reserve_body_budget`] into
+/// [`handle_authrpc_request`]. If a detached `engine_newPayload` task keeps ownership of the
+/// raw HTTP `body: String` as its cold-path backup, it takes the permit out of this slot so
+/// the body remains charged against `--authrpc.max-inflight-body-size` even if the client
+/// disconnects before execution finishes.
+#[derive(Clone)]
+pub(crate) struct BodyBudgetPermit(Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+
+impl BodyBudgetPermit {
+    fn take(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
 }
 
 /// Request body bytes the Auth-RPC listener may hold at once, across all connections.
@@ -992,9 +1055,10 @@ async fn reserve_body_budget(
             return (StatusCode::PAYLOAD_TOO_LARGE, Json(null_id_error(error))).into_response();
         }
     };
+    let mut request = request;
     // Fast path: acquire immediately without registering a Tokio timer-wheel entry when
     // permits are already available (99.99% of Auth-RPC calls).
-    let _reservation = match budget.available.clone().try_acquire_many_owned(permits) {
+    let reservation = match budget.available.clone().try_acquire_many_owned(permits) {
         Ok(permit) => permit,
         Err(_) => {
             let reservation = timeout(
@@ -1012,7 +1076,11 @@ async fn reserve_body_budget(
             permit
         }
     };
-    next.run(request).await
+    let permit_slot = BodyBudgetPermit(Arc::new(Mutex::new(Some(reservation))));
+    request.extensions_mut().insert(permit_slot.clone());
+    let response = next.run(request).await;
+    drop(permit_slot);
+    response
 }
 
 /// Runs a request whose body has no declared length (chunked). Reserving the per-request
@@ -1371,19 +1439,115 @@ pub(crate) async fn handle_http_request(
 pub(crate) async fn handle_authrpc_request(
     State(service_context): State<RpcApiContext>,
     body: String,
+    body_permit: Option<BodyBudgetPermit>,
 ) -> Result<Response, StatusCode> {
-    let wrapper: RpcRequestWrapper = match serde_json::from_str(&body) {
-        Ok(w) => w,
-        Err(_) => {
-            return Ok(Json(null_id_error(RpcErr::InvalidRequest(
-                "could not parse JSON-RPC request body".to_string(),
-            )))
-            .into_response());
+    enum AuthDispatch {
+        NewPayload {
+            id: RpcRequestId,
+            method: &'static str,
+            is_v4: bool,
+            param_ranges: Option<Vec<std::ops::Range<usize>>>,
+            detached_permit: tokio::sync::OwnedSemaphorePermit,
+        },
+        Single(RpcRequest),
+        Multiple(Vec<RpcRequest>),
+    }
+
+    let dispatch = {
+        let wrapper: BorrowedRpcRequestWrapper<'_> = match serde_json::from_str(&body) {
+            Ok(w) => w,
+            Err(_) => {
+                return Ok(Json(null_id_error(RpcErr::InvalidRequest(
+                    "could not parse JSON-RPC request body".to_string(),
+                )))
+                .into_response());
+            }
+        };
+        match wrapper {
+            BorrowedRpcRequestWrapper::Single(req) => {
+                if let Some((method, is_v4)) = match req.method.as_ref() {
+                    "engine_newPayloadV3" => Some(("engine_newPayloadV3", false)),
+                    "engine_newPayloadV4" => Some(("engine_newPayloadV4", true)),
+                    _ => None,
+                } {
+                    let param_ranges = match &req.params {
+                        None => Some(None),
+                        Some(params) => params
+                            .iter()
+                            .map(|raw| slice_range_in_body(&body, raw.get()))
+                            .collect::<Option<Vec<_>>>()
+                            .map(Some),
+                    };
+                    if let (Some(param_ranges), Some(detached_permit)) = (
+                        param_ranges,
+                        body_permit.as_ref().and_then(BodyBudgetPermit::take),
+                    ) {
+                        AuthDispatch::NewPayload {
+                            id: req.id,
+                            method,
+                            is_v4,
+                            param_ranges,
+                            detached_permit,
+                        }
+                    } else {
+                        AuthDispatch::Single(req.into_owned())
+                    }
+                } else {
+                    AuthDispatch::Single(req.into_owned())
+                }
+            }
+            BorrowedRpcRequestWrapper::Multiple(requests) => AuthDispatch::Multiple(requests),
         }
     };
-    // The parsed request owns copies of its params, so the body text is not needed while
-    // they are decoded and handled.
+
+    if let AuthDispatch::NewPayload {
+        id,
+        method,
+        is_v4,
+        param_ranges,
+        detached_permit,
+    } = dispatch
+    {
+        let raw_res = record_async_duration(
+            "engine",
+            method,
+            Box::pin(crate::engine::payload::handle_new_payload_v3_v4_raw_json(
+                id.clone(),
+                is_v4,
+                body,
+                param_ranges,
+                detached_permit,
+                service_context,
+            )),
+        )
+        .await;
+        let outcome = match &raw_res {
+            Ok(_) => RpcOutcome::Success,
+            Err(err) => RpcOutcome::Error(get_error_kind(err)),
+        };
+        record_rpc_outcome("engine", method, outcome);
+        return match raw_res {
+            Ok(json_bytes) => Ok((
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                json_bytes,
+            )
+                .into_response()),
+            Err(err) => Ok(
+                Json(rpc_response(id, Err(err)).map_err(|_| StatusCode::BAD_REQUEST)?)
+                    .into_response(),
+            ),
+        };
+    }
+
+    // All non-newPayload paths own their parsed params, so release the raw HTTP body now.
     drop(body);
+
+    let wrapper = match dispatch {
+        AuthDispatch::Single(req) => RpcRequestWrapper::Single(req),
+        AuthDispatch::Multiple(requests) => RpcRequestWrapper::Multiple(requests),
+        AuthDispatch::NewPayload { .. } => unreachable!(),
+    };
 
     // Reject empty / oversize batches before any dispatch work.
     if let Some(err) = validate_batch(&wrapper) {

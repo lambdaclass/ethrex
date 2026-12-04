@@ -76,13 +76,13 @@ const GLOBAL_SETS: usize = 4096;
 /// Associativity of each global cache set (`4096 * 8 = 32,768` deployed contracts).
 const GLOBAL_WAYS: usize = 8;
 /// Number of direct-mapped slots in each thread's lock-free L1 cache (power of two).
-const TL_SLOTS: usize = 128;
+const TL_SLOTS: usize = 256;
 /// Hard byte budget across all live quickened tables process-wide (256 MiB), tracked until
 /// the final `Drop` of each `BasicBlockTable` across global cache, TLS caches, and live frames.
 const MAX_GLOBAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
-/// Per-thread byte cap for `TL_BB_CACHE` (1 MiB) so even long-idle threads cannot pin a
-/// large fraction of `MAX_GLOBAL_CACHE_BYTES`.
-const MAX_TL_CACHE_BYTES: usize = 1024 * 1024;
+/// Per-thread byte cap for `TL_BB_CACHE` (8 MiB, ~90 large contracts per thread) with
+/// incremental rotating-victim eviction instead of full-cache wipes.
+const MAX_TL_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum rotating cross-set eviction probes per miss when the global byte budget is full.
 const CROSS_SET_EVICT_PROBES: usize = 16;
 /// Maximum bytecode length eligible for shared quickening cache (64 KiB; covers both 24 KiB
@@ -344,6 +344,7 @@ struct TlCache {
     last_hash: H256,
     last_entry: LocalEntry,
     total_bytes: usize,
+    evict_cursor: usize,
     slots: [TlSlot; TL_SLOTS],
 }
 
@@ -353,6 +354,7 @@ impl TlCache {
         last_hash: H256::zero(),
         last_entry: None,
         total_bytes: 0,
+        evict_cursor: 0,
         slots: [const { TlSlot::EMPTY }; TL_SLOTS],
     };
 
@@ -364,6 +366,7 @@ impl TlCache {
             slot.bytes = 0;
         }
         self.total_bytes = 0;
+        self.evict_cursor = 0;
         self.last_hash = H256::zero();
         self.last_entry = None;
         self.epoch = new_epoch;
@@ -381,20 +384,37 @@ impl TlCache {
     fn insert(&mut self, tl_idx: usize, hash: H256, local: LocalEntry) {
         self.sync_epoch();
         let new_bytes = local.as_ref().map_or(0, |h| h.as_table().byte_size());
+        if new_bytes > MAX_TL_CACHE_BYTES {
+            return;
+        }
         #[expect(clippy::indexing_slicing, reason = "tl_idx masked to 0..TL_SLOTS")]
         let old_bytes = self.slots[tl_idx].bytes;
-        let next_total = self
-            .total_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        if next_total > MAX_TL_CACHE_BYTES {
+        self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        // Evict individual rotating victim slots instead of wiping all hot contracts on overflow.
+        let mut probed = 0usize;
+        while self.total_bytes.saturating_add(new_bytes) > MAX_TL_CACHE_BYTES && probed < TL_SLOTS {
+            let victim = self.evict_cursor & (TL_SLOTS - 1);
+            self.evict_cursor = self.evict_cursor.wrapping_add(1);
+            probed = probed.saturating_add(1);
+            if victim == tl_idx {
+                continue;
+            }
+            #[expect(clippy::indexing_slicing, reason = "victim masked to 0..TL_SLOTS")]
+            let vslot = &mut self.slots[victim];
+            if vslot.bytes > 0 {
+                self.total_bytes = self.total_bytes.saturating_sub(vslot.bytes);
+                if self.last_hash == vslot.hash {
+                    self.last_hash = H256::zero();
+                    self.last_entry = None;
+                }
+                vslot.hash = H256::zero();
+                vslot.entry = None;
+                vslot.bytes = 0;
+            }
+        }
+        if self.total_bytes.saturating_add(new_bytes) > MAX_TL_CACHE_BYTES {
             let epoch = self.epoch;
             self.clear_all(epoch);
-            if new_bytes > MAX_TL_CACHE_BYTES {
-                return;
-            }
-        } else {
-            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(new_bytes);
         self.last_hash = hash;
@@ -766,6 +786,18 @@ impl BasicBlockTable {
     }
 }
 
+#[inline(always)]
+fn u256_from_20_be(bytes: &[u8; 20]) -> U256 {
+    let limb0 = u64::from_be_bytes([
+        bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
+    ]);
+    let limb1 = u64::from_be_bytes([
+        bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+    ]);
+    let limb2 = u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    U256([limb0, limb1, limb2, 0])
+}
+
 /// Executes a verified fused basic block `[start_pc .. end_pc)` with zero per-opcode gas or
 /// stack bounds checks.
 #[inline]
@@ -817,10 +849,10 @@ pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc
                 unsafe { store_u64(&mut *vals.add(sp), imm) };
             }
             0x73 => {
-                let bytes = unsafe { core::slice::from_raw_parts(buf.add(pc), 20) };
+                let bytes = unsafe { *(buf.add(pc).cast::<[u8; 20]>()) };
                 pc += 20;
                 sp -= 1;
-                unsafe { *vals.add(sp) = U256::from_big_endian(bytes) };
+                unsafe { *vals.add(sp) = u256_from_20_be(&bytes) };
             }
             0x7F => {
                 let bytes = unsafe { *(buf.add(pc).cast::<[u8; 32]>()) };
@@ -1001,11 +1033,11 @@ pub(crate) fn execute_fused_block(frame: &mut CallFrame, start_pc: usize, end_pc
             },
             0x30 => {
                 sp -= 1;
-                unsafe { *vals.add(sp) = U256::from_big_endian(&frame.to.0) };
+                unsafe { *vals.add(sp) = u256_from_20_be(&frame.to.0) };
             }
             0x33 => {
                 sp -= 1;
-                unsafe { *vals.add(sp) = U256::from_big_endian(&frame.msg_sender.0) };
+                unsafe { *vals.add(sp) = u256_from_20_be(&frame.msg_sender.0) };
             }
             0x34 => {
                 sp -= 1;
@@ -1198,8 +1230,11 @@ mod tests {
                 origin: sender,
                 gas_limit,
                 block_gas_limit: 30_000_000,
-                tx_max_fee_per_gas: Some(U256::from(1)),
-                gas_price: U256::from(1),
+                block_number: 22_000_123,
+                chain_id: U256::from(1),
+                base_fee_per_gas: U256::from(15_000_000_000u64),
+                tx_max_fee_per_gas: Some(U256::from(20_000_000_000u64)),
+                gas_price: U256::from(17_000_000_000u64),
                 ..Default::default()
             };
             env.config.fork = Fork::Prague;
@@ -1308,5 +1343,72 @@ mod tests {
         // immediate (valid) and as an executed opcode (InvalidOpcode) must match unfused.
         let real_sentinel_invalid = [0x60, 0xEE, 0x60, 0x01, 0x01, 0xEE, 0x00, 0x00];
         assert_fused_matches_unfused(&real_sentinel_invalid, 100_000, &[]);
+    }
+
+    #[test]
+    fn fused_execution_matches_unfused_across_expanded_alu_env_and_calldataload() {
+        // Exercises CALLDATALOAD (in-bounds, partial-end zero-padded, out-of-range offset),
+        // SDIV (positive/negative/INT256_MIN/-1/div-by-0), SMOD, ADDMOD, MULMOD, SIGNEXTEND,
+        // PUSH20, ORIGIN, GASPRICE, NUMBER, CHAINID, BASEFEE, plus GAS observation.
+        let mut code = vec![
+            // CALLDATALOAD(0), CALLDATALOAD(4), CALLDATALOAD(2^255)
+            0x5F, 0x35, // PUSH0; CALLDATALOAD
+            0x60, 0x04, 0x35, // PUSH1 4; CALLDATALOAD (partial zero-pad)
+            0x01, // ADD
+            0x60, 0x01, 0x60, 0xFF, 0x1B,
+            0x35, // PUSH1 1; PUSH1 255; SHL; CALLDATALOAD (oob -> 0)
+            0x01, // ADD
+            // SDIV: (-17) / 3, INT256_MIN / -1, 5 / 0
+            0x60, 0x03, 0x60, 0x11, 0x5F, 0x03, 0x05, // (0 - 17) sdiv 3
+            0x01, // ADD
+            0x5F, 0x19, 0x60, 0x01, 0x60, 0xFF, 0x1B, 0x05, // INT256_MIN sdiv -1
+            0x01, // ADD
+            0x5F, 0x60, 0x05, 0x05, // 5 sdiv 0
+            0x01, // ADD
+            // SMOD: (-17) % 5, (-17) % (-5), 5 % 0
+            0x60, 0x05, 0x60, 0x11, 0x5F, 0x03, 0x07, // (-17) smod 5
+            0x01, // ADD
+            0x60, 0x05, 0x5F, 0x03, 0x60, 0x11, 0x5F, 0x03, 0x07, // (-17) smod (-5)
+            0x01, // ADD
+            0x5F, 0x60, 0x05, 0x07, // 5 smod 0
+            0x01, // ADD
+            // ADDMOD: (MAX + MAX) % 97, (5 + 6) % 0
+            0x60, 0x61, 0x5F, 0x19, 0x5F, 0x19, 0x08, // addmod(MAX, MAX, 97)
+            0x01, // ADD
+            0x5F, 0x60, 0x06, 0x60, 0x05, 0x08, // addmod(5, 6, 0)
+            0x01, // ADD
+            // MULMOD: (MAX * (MAX - 1)) % 101, (5 * 6) % 0
+            0x60, 0x65, 0x60, 0x02, 0x5F, 0x03, 0x5F, 0x19, 0x09, // mulmod(MAX, MAX-1, 101)
+            0x01, // ADD
+            0x5F, 0x60, 0x06, 0x60, 0x05, 0x09, // mulmod(5, 6, 0)
+            0x01, // ADD
+            // SIGNEXTEND: signextend(0, 0x80), signextend(0, 0x7f), signextend(31, 0x80)
+            0x60, 0x80, 0x5F, 0x0B, // signextend(0, 0x80) = -128
+            0x01, // ADD
+            0x60, 0x7F, 0x5F, 0x0B, // signextend(0, 0x7f) = 127
+            0x01, // ADD
+            0x60, 0x80, 0x60, 0x1F, 0x0B, // signextend(31, 0x80) = 0x80
+            0x01, // ADD
+            // PUSH20 + ORIGIN + GASPRICE + NUMBER + CHAINID + BASEFEE
+            0x73, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, // PUSH20
+            0x18, // XOR
+            0x32, 0x01, // ORIGIN; ADD
+            0x3A, 0x01, // GASPRICE; ADD
+            0x43, 0x01, // NUMBER; ADD
+            0x46, 0x01, // CHAINID; ADD
+            0x48, 0x01, // BASEFEE; ADD
+            0x5A, 0x01, // GAS; ADD
+            0x60, 0x00, 0x52, // PUSH1 0; MSTORE
+            0x60, 0x20, 0x60, 0x00, 0xF3, // RETURN(0, 32)
+        ];
+        // Also test OOG mid-block on ternary ADDMOD/MULMOD fallback.
+        let mut oog_ternary = vec![0x60, 0x07, 0x60, 0x05, 0x60, 0x03, 0x08, 0x00];
+        assert_fused_matches_unfused(&code, 200_000, &[0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe]);
+        assert_fused_matches_unfused(&oog_ternary, 21_010, &[]);
+        oog_ternary[6] = 0x09;
+        assert_fused_matches_unfused(&oog_ternary, 21_010, &[]);
+        // Suppress unused mut warning if we keep Vec literal uniform.
+        code.clear();
     }
 }

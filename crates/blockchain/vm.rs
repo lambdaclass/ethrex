@@ -793,24 +793,6 @@ impl StoreVmDatabase {
             .insert(address, cached);
         Ok(cached)
     }
-}
-
-impl VmDatabase for StoreVmDatabase {
-    fn code_cache_budget_bytes(&self) -> u64 {
-        self.store.code_cache_budget_bytes()
-    }
-
-    #[instrument(
-        level = "trace",
-        name = "Account read",
-        skip_all,
-        fields(namespace = "block_execution")
-    )]
-    fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
-        Ok(self
-            .get_cached_account_state_entry(address)?
-            .map(|entry| entry.state))
-    }
 
     #[instrument(
         level = "trace",
@@ -818,10 +800,19 @@ impl VmDatabase for StoreVmDatabase {
         skip_all,
         fields(namespace = "block_execution", n = addresses.len())
     )]
-    fn get_account_states_batch(
+    fn get_account_states_batch_inner(
         &self,
         addresses: &[Address],
-    ) -> Result<Vec<Option<AccountState>>, EvmError> {
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<AccountState>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
         // Split into cached / uncached so the rocksdb multi_get only fires for
         // addresses we haven't memoized yet on this StoreVmDatabase.
         let mut results: Vec<Option<AccountState>> = vec![None; addresses.len()];
@@ -845,13 +836,21 @@ impl VmDatabase for StoreVmDatabase {
         }
 
         if miss_addrs.is_empty() {
-            return Ok(results);
+            return Ok((results, BatchReadCounts::ZERO));
         }
 
-        let fetched = self
-            .store
-            .get_account_states_batch_by_root(self.state_root, &miss_addrs)
-            .map_err(|e| EvmError::DB(e.to_string()))?;
+        let (fetched, store_reads) = if measure_io {
+            self.store
+                .get_account_states_batch_by_root_counted(self.state_root, &miss_addrs)
+                .map_err(|e| EvmError::DB(e.to_string()))?
+        } else {
+            (
+                self.store
+                    .get_account_states_batch_by_root(self.state_root, &miss_addrs)
+                    .map_err(|e| EvmError::DB(e.to_string()))?,
+                BatchReadCounts::ZERO,
+            )
+        };
 
         // Populate the per-DB cache and assemble results. `insert` (vs `or_insert`)
         // is intentional: `state_root` is fixed for this `StoreVmDatabase`, so a
@@ -862,11 +861,7 @@ impl VmDatabase for StoreVmDatabase {
             .account_state_cache
             .write()
             .map_err(|_| EvmError::Custom("LockError".to_string()))?;
-        for ((slot, addr), state) in miss_idx
-            .iter()
-            .zip(miss_addrs.iter())
-            .zip(fetched.into_iter())
-        {
+        for ((slot, addr), state) in miss_idx.iter().zip(miss_addrs.iter()).zip(fetched) {
             let cached = state.map(|state| AccountStateCacheEntry {
                 state,
                 hashed_address: H256::from(keccak_hash(addr.to_fixed_bytes())),
@@ -875,27 +870,7 @@ impl VmDatabase for StoreVmDatabase {
             results[*slot] = cached.map(|e| e.state);
         }
 
-        Ok(results)
-    }
-
-    #[instrument(
-        level = "trace",
-        name = "Storage read",
-        skip_all,
-        fields(namespace = "block_execution")
-    )]
-    fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
-        let Some(entry) = self.get_cached_account_state_entry(address)? else {
-            return Ok(None);
-        };
-        self.store
-            .get_storage_at_root_with_known_storage_root(
-                self.state_root,
-                entry.hashed_address,
-                entry.state.storage_root,
-                key,
-            )
-            .map_err(|e| EvmError::DB(e.to_string()))
+        Ok((results, store_reads))
     }
 
     #[instrument(
@@ -904,12 +879,21 @@ impl VmDatabase for StoreVmDatabase {
         skip_all,
         fields(namespace = "block_execution", n = keys.len())
     )]
-    fn get_storage_slots_batch(
+    fn get_storage_slots_batch_inner(
         &self,
         keys: &[(Address, H256)],
-    ) -> Result<Vec<Option<U256>>, EvmError> {
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
         if keys.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), BatchReadCounts::ZERO));
         }
 
         // Resolve the account state (hashed address + storage root) for each
@@ -935,8 +919,10 @@ impl VmDatabase for StoreVmDatabase {
                 }
             }
         }
+        let mut store_reads = BatchReadCounts::ZERO;
         if !miss_addrs.is_empty() {
-            let _ = self.get_account_states_batch(&miss_addrs)?;
+            let (_, acct_reads) = self.get_account_states_batch_inner(&miss_addrs, measure_io)?;
+            store_reads = store_reads.merge(acct_reads);
             let cache = self
                 .account_state_cache
                 .read()
@@ -961,18 +947,166 @@ impl VmDatabase for StoreVmDatabase {
         }
 
         if batch.is_empty() {
-            return Ok(results);
+            return Ok((results, store_reads));
         }
 
-        let fetched = self
-            .store
-            .get_storage_values_batch_by_root(self.state_root, &batch)
-            .map_err(|e| EvmError::DB(e.to_string()))?;
-        for (i, value) in batch_idx.into_iter().zip(fetched.into_iter()) {
+        let (fetched, slot_reads) = if measure_io {
+            self.store
+                .get_storage_values_batch_by_root_counted(self.state_root, &batch)
+                .map_err(|e| EvmError::DB(e.to_string()))?
+        } else {
+            (
+                self.store
+                    .get_storage_values_batch_by_root(self.state_root, &batch)
+                    .map_err(|e| EvmError::DB(e.to_string()))?,
+                BatchReadCounts::ZERO,
+            )
+        };
+        store_reads = store_reads.merge(slot_reads);
+        for (i, value) in batch_idx.into_iter().zip(fetched) {
             results[i] = value;
         }
 
-        Ok(results)
+        Ok((results, store_reads))
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Account codes batch read",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    fn get_account_codes_batch_inner(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        // The empty hash is answered here rather than sent to the store, matching
+        // `get_account_code`, so a batch containing EOAs does not fault on it.
+        let to_read: Vec<H256> = code_hashes
+            .iter()
+            .copied()
+            .filter(|h| *h != *EMPTY_KECCAK_HASH)
+            .collect();
+        let (read, counts) = if measure_io {
+            self.store
+                .get_account_codes_batch_counted(&to_read)
+                .map_err(|e| EvmError::DB(e.to_string()))?
+        } else {
+            (
+                self.store
+                    .get_account_codes_batch(&to_read)
+                    .map_err(|e| EvmError::DB(e.to_string()))?,
+                BatchReadCounts::ZERO,
+            )
+        };
+
+        let mut by_hash: SeededHashMap<H256, Code> = Default::default();
+        for (hash, code) in to_read.iter().zip(read) {
+            if let Some(code) = code {
+                by_hash.insert(*hash, code);
+            }
+        }
+
+        let codes = code_hashes
+            .iter()
+            .map(|h| {
+                if *h == *EMPTY_KECCAK_HASH {
+                    Some(Code::default())
+                } else {
+                    by_hash.get(h).cloned()
+                }
+            })
+            .collect();
+        Ok((codes, counts))
+    }
+}
+
+impl VmDatabase for StoreVmDatabase {
+    fn code_cache_budget_bytes(&self) -> u64 {
+        self.store.code_cache_budget_bytes()
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Account read",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
+        Ok(self
+            .get_cached_account_state_entry(address)?
+            .map(|entry| entry.state))
+    }
+
+    fn get_account_states_batch(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<Option<AccountState>>, EvmError> {
+        self.get_account_states_batch_inner(addresses, false)
+            .map(|(states, _)| states)
+    }
+
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<Option<AccountState>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        self.get_account_states_batch_inner(addresses, true)
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Storage read",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
+        let Some(entry) = self.get_cached_account_state_entry(address)? else {
+            return Ok(None);
+        };
+        self.store
+            .get_storage_at_root_with_known_storage_root(
+                self.state_root,
+                entry.hashed_address,
+                entry.state.storage_root,
+                key,
+            )
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
+    fn get_storage_slots_batch(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<Vec<Option<U256>>, EvmError> {
+        self.get_storage_slots_batch_inner(keys, false)
+            .map(|(values, _)| values)
+    }
+
+    fn get_storage_slots_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        self.get_storage_slots_batch_inner(keys, true)
     }
 
     #[instrument(
@@ -1095,42 +1229,22 @@ impl VmDatabase for StoreVmDatabase {
         }
     }
 
-    #[instrument(
-        level = "trace",
-        name = "Account codes batch read",
-        skip_all,
-        fields(namespace = "block_execution")
-    )]
     fn get_account_codes_batch(&self, code_hashes: &[H256]) -> Result<Vec<Option<Code>>, EvmError> {
-        // The empty hash is answered here rather than sent to the store, matching
-        // `get_account_code`, so a batch containing EOAs does not fault on it.
-        let to_read: Vec<H256> = code_hashes
-            .iter()
-            .copied()
-            .filter(|h| *h != *EMPTY_KECCAK_HASH)
-            .collect();
-        let read = self
-            .store
-            .get_account_codes_batch(&to_read)
-            .map_err(|e| EvmError::DB(e.to_string()))?;
+        self.get_account_codes_batch_inner(code_hashes, false)
+            .map(|(codes, _)| codes)
+    }
 
-        let mut by_hash: SeededHashMap<H256, Code> = Default::default();
-        for (hash, code) in to_read.iter().zip(read.into_iter()) {
-            if let Some(code) = code {
-                by_hash.insert(*hash, code);
-            }
-        }
-
-        Ok(code_hashes
-            .iter()
-            .map(|h| {
-                if *h == *EMPTY_KECCAK_HASH {
-                    Some(Code::default())
-                } else {
-                    by_hash.get(h).cloned()
-                }
-            })
-            .collect())
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        self.get_account_codes_batch_inner(code_hashes, true)
     }
 
     #[instrument(

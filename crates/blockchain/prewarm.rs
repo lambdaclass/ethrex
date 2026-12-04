@@ -19,13 +19,15 @@ use crate::{Blockchain, BlockchainType};
 use ethrex_common::H256;
 #[cfg(feature = "rayon")]
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
-use ethrex_common::types::{BlockHeader, MempoolTransaction, Transaction};
+#[cfg(any(feature = "rayon", test))]
+use ethrex_common::types::Transaction;
+use ethrex_common::types::{BlockHeader, MempoolTransaction};
 use ethrex_common::{Address, U256};
 #[cfg(feature = "rayon")]
 use ethrex_crypto::NativeCrypto;
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 #[cfg(feature = "rayon")]
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,25 +41,29 @@ const SLOT_DURATION_SECS: u64 = 12;
 
 /// Warm up to this multiple of the parent block's gas limit worth of
 /// mempool txs per warming snapshot (the initial pass and each delta).
+/// 3x covers >99% of includable public mempool transactions while halving
+/// inter-slot CPU/memory churn compared to 6x.
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
-const GAS_BUDGET_MULTIPLIER: u64 = 6;
+const GAS_BUDGET_MULTIPLIER: u64 = 3;
 
-/// Keep warming this long past the slot boundary. The next block cannot arrive
-/// before its slot starts (one slot after the parent), but it typically lands
-/// ~2s into the slot; most includable txs a start-of-slot pass misses arrive in
-/// that propagation window. Warming ~1s past the boundary recovers the bulk of
-/// them (~4/5 of the recoverable late txs, measured on mainnet) while still
-/// stopping ~1s before the block's average arrival, so the prewarmer isn't
-/// running when execution begins. `cancel` (next block imported) stops warming
-/// earlier for blocks that arrive within this window.
-const PREWARM_EXTEND_PAST_SLOT_SECS: u64 = 1;
+/// Stop warming this many seconds before the next slot boundary on hybrid/low-core
+/// hosts (`effective_fast_cpus() <= 12`) so the CPU exits sustained PL1/thermal load,
+/// refills turbo headroom, and finishes before `engine_newPayload` arrives.
+const PREWARM_STOP_BEFORE_SLOT_SECS_NUC: u64 = 1;
 
-/// Warming deadline: the slot boundary plus [`PREWARM_EXTEND_PAST_SLOT_SECS`],
-/// to catch txs that arrive during the block's propagation window.
+/// Warming deadline for the child slot. On hybrid/low-core hosts (`<= 12` fast CPUs)
+/// stops 1s before the slot boundary to preserve PL2 turbo headroom; on larger servers
+/// stops at the slot boundary (`parent_timestamp + SLOT_DURATION_SECS`) so prewarming
+/// is finished before the block arrives (~1–2s into the slot).
 fn next_slot_deadline_unix(parent_timestamp: u64) -> u64 {
+    let stop_before = if ethrex_common::utils::effective_fast_cpus() <= 12 {
+        PREWARM_STOP_BEFORE_SLOT_SECS_NUC
+    } else {
+        0
+    };
     parent_timestamp
         .saturating_add(SLOT_DURATION_SECS)
-        .saturating_add(PREWARM_EXTEND_PAST_SLOT_SECS)
+        .saturating_sub(stop_before)
 }
 
 /// Picks the warm set from a mempool snapshot: sender groups in nonce order,
@@ -65,15 +71,13 @@ fn next_slot_deadline_unix(parent_timestamp: u64) -> u64 {
 /// `gas_budget` (sum of gas limits) is crossed — the crossing tx is included
 /// and the group it belongs to is truncated there. Ordering fidelity does
 /// not matter for warming, only membership; senders are never interleaved.
-// This and the helpers below are only called from `run_pass`, which is
-// compiled out when the rayon feature is disabled;
-// keep them compiled for the unit tests instead of cfg-ing them out.
+/// Keeps `MempoolTransaction` (`Arc`-backed) rather than deep-cloning `Transaction`.
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
 fn select_warm_set(
     txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>>,
     base_fee: Option<u64>,
     gas_budget: u64,
-) -> Vec<(Transaction, Address)> {
+) -> Vec<(MempoolTransaction, Address)> {
     let mut groups: Vec<(U256, Address, Vec<MempoolTransaction>)> = txs_by_sender
         .into_iter()
         .filter_map(|(sender, txs)| {
@@ -88,7 +92,7 @@ fn select_warm_set(
     'outer: for (_, sender, txs) in groups {
         for mtx in txs {
             gas_acc = gas_acc.saturating_add(mtx.transaction().gas_limit());
-            out.push((mtx.transaction().clone(), sender));
+            out.push((mtx, sender));
             if gas_acc >= gas_budget {
                 break 'outer;
             }
@@ -132,23 +136,47 @@ fn trim_to_ready(txs: Vec<MempoolTransaction>, account_nonce: u64) -> Vec<Mempoo
 }
 
 /// Trims each sender's snapshot to its ready contiguous prefix (see
-/// [`trim_to_ready`]) using the account nonce from parent state. The nonce
-/// read goes through the warming cache, so it also warms the sender account;
-/// on a read error the sender is left unfiltered. Empty senders are removed.
+/// [`trim_to_ready`]) using the account nonce from parent state, memoizing
+/// immutable parent-state nonces across delta ticks in `nonce_cache` so
+/// thousands of mempool senders are not re-probed on every tick.
 #[cfg(feature = "rayon")]
-fn filter_ready(
+fn filter_ready_cached(
     mut txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>>,
     db: &dyn ethrex_vm::backends::LevmDatabase,
+    nonce_cache: &mut SeededHashMap<Address, u64>,
+    should_stop: &dyn Fn() -> bool,
 ) -> FxHashMap<Address, Vec<MempoolTransaction>> {
     use ethrex_vm::backends::LevmDatabase;
+    let mut cancelled = false;
     txs_by_sender.retain(|sender, txs| {
-        if let Ok(acc) = LevmDatabase::get_account_state(db, *sender) {
+        if cancelled || should_stop() {
+            cancelled = true;
+            return false;
+        }
+        let nonce = if let Some(&cached) = nonce_cache.get(sender) {
+            Some(cached)
+        } else if let Ok(acc) = LevmDatabase::get_account_state(db, *sender) {
+            nonce_cache.insert(*sender, acc.nonce);
+            Some(acc.nonce)
+        } else {
+            None
+        };
+        if let Some(account_nonce) = nonce {
             let taken = std::mem::take(txs);
-            *txs = trim_to_ready(taken, acc.nonce);
+            *txs = trim_to_ready(taken, account_nonce);
         }
         !txs.is_empty()
     });
     txs_by_sender
+}
+
+#[cfg(all(test, feature = "rayon"))]
+fn filter_ready(
+    txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>>,
+    db: &dyn ethrex_vm::backends::LevmDatabase,
+) -> FxHashMap<Address, Vec<MempoolTransaction>> {
+    let mut nonce_cache = SeededHashMap::default();
+    filter_ready_cached(txs_by_sender, db, &mut nonce_cache, &|| false)
 }
 
 /// Filters a selected `warm_set` down to sender groups whose selected tx-hash sequence differs
@@ -157,15 +185,15 @@ fn filter_ready(
 /// repeatedly when its selected prefix is unchanged.
 #[cfg(feature = "rayon")]
 fn filter_delta_warm_set(
-    warm_set: Vec<(Transaction, Address)>,
+    warm_set: Vec<(MempoolTransaction, Address)>,
     warmed_senders: &SeededHashMap<Address, Vec<H256>>,
-) -> Vec<(Transaction, Address)> {
+) -> Vec<(MempoolTransaction, Address)> {
     // `select_warm_set` emits each sender's txs contiguously, so group by runs of `sender`
     // and move retained entries out without cloning them again.
     let mut out = Vec::with_capacity(warm_set.len());
-    let mut group: Vec<(Transaction, Address)> = Vec::new();
-    let flush_group = |group: &mut Vec<(Transaction, Address)>,
-                       out: &mut Vec<(Transaction, Address)>| {
+    let mut group: Vec<(MempoolTransaction, Address)> = Vec::new();
+    let flush_group = |group: &mut Vec<(MempoolTransaction, Address)>,
+                       out: &mut Vec<(MempoolTransaction, Address)>| {
         let Some(&(_, sender)) = group.first() else {
             return;
         };
@@ -174,7 +202,7 @@ fn filter_delta_warm_set(
                 && group
                     .iter()
                     .zip(prev.iter())
-                    .all(|((tx, _), h)| tx.hash(&NativeCrypto) == *h)
+                    .all(|((mtx, _), h)| mtx.transaction().hash(&NativeCrypto) == *h)
         });
         if unchanged {
             group.clear();
@@ -195,7 +223,7 @@ fn filter_delta_warm_set(
 /// Records the exact ordered tx-hash prefix warmed for each sender in `warm_set`.
 #[cfg(feature = "rayon")]
 fn record_warmed_senders(
-    warm_set: &[(Transaction, Address)],
+    warm_set: &[(MempoolTransaction, Address)],
     warmed_senders: &mut SeededHashMap<Address, Vec<H256>>,
 ) {
     let mut idx = 0usize;
@@ -207,7 +235,7 @@ fn record_warmed_senders(
         }
         let hashes: Vec<H256> = warm_set[idx..end]
             .iter()
-            .map(|(tx, _)| tx.hash(&NativeCrypto))
+            .map(|(mtx, _)| mtx.transaction().hash(&NativeCrypto))
             .collect();
         warmed_senders.insert(sender, hashes);
         idx = end;
@@ -230,22 +258,62 @@ fn cap_sender_depth(
     txs_by_sender
 }
 
+struct PrewarmCancel {
+    cancelled: AtomicBool,
+    wait_mu: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl PrewarmCancel {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            wait_mu: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let _guard = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.cvar.notify_all();
+    }
+
+    #[cfg(feature = "rayon")]
+    fn sleep_or_cancel(&self, duration: Duration) {
+        if self.is_cancelled() {
+            return;
+        }
+        let guard = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            return;
+        }
+        let _ = self.cvar.wait_timeout(guard, duration);
+    }
+}
+
 // Fields are only read by `run_pass`, which is compiled out when the rayon
 // feature is disabled; avoid a dead-code warning in
 // that configuration, where the fields are still written by `trigger`.
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
 struct PrewarmRequest {
     parent_header: BlockHeader,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<PrewarmCancel>,
     deadline_unix: u64,
 }
 
 pub struct PrewarmHandle {
     sender: mpsc::Sender<PrewarmRequest>,
-    /// Cancel flag of the most recently triggered pass. `trigger` replaces
+    /// Cancel signal of the most recently triggered pass. `trigger` replaces
     /// it, `cancel_current` fires it. Both are called only from the single
     /// block-executor thread, so replace/fire cannot race.
-    current_cancel: Mutex<Arc<AtomicBool>>,
+    current_cancel: Mutex<Arc<PrewarmCancel>>,
 }
 
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
@@ -257,21 +325,23 @@ fn unix_now() -> u64 {
 }
 
 impl PrewarmHandle {
-    /// Fires the cancel flag of the most recently triggered pass. Called by
-    /// the block executor before each import so in-flight warming stops
-    /// competing with execution.
+    /// Fires the cancel signal of the most recently triggered pass and wakes
+    /// its idle poll sleep immediately so in-flight warming stops competing
+    /// with execution and drops its `CachingDatabase` reference promptly.
     pub fn cancel_current(&self) {
         if let Ok(flag) = self.current_cancel.lock() {
-            flag.store(true, Ordering::Relaxed);
+            flag.cancel();
         }
     }
 
     /// Queues a warming pass for the child of `parent_header` (the newly
-    /// imported head), installing a fresh cancel flag as the current one.
+    /// imported head), cancelling any previous pass and installing a fresh
+    /// cancel signal as the current one.
     pub fn trigger(&self, parent_header: BlockHeader) {
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(PrewarmCancel::new());
         if let Ok(mut current) = self.current_cancel.lock() {
-            *current = cancel.clone();
+            let prev = std::mem::replace(&mut *current, cancel.clone());
+            prev.cancel();
         }
         let deadline_unix = next_slot_deadline_unix(parent_header.timestamp);
         let _ = self.sender.send(PrewarmRequest {
@@ -279,6 +349,18 @@ impl PrewarmHandle {
             cancel,
             deadline_unix,
         });
+    }
+}
+
+/// Sizes the inter-slot mempool prewarmer pool: kept compact (`<= 3` on hybrid/low-core NUCs for
+/// PL1/turbo headroom, `<= 6` on high-core servers because prewarming runs across ~10s of idle
+/// inter-slot time and finishes in <200 ms without spawning 16+ idle Rayon spin-wait threads).
+#[cfg(feature = "rayon")]
+fn prewarm_pool_threads(fast_cpus: usize) -> usize {
+    if fast_cpus <= 12 {
+        (fast_cpus / 3).clamp(1, 3)
+    } else {
+        (fast_cpus / 4).clamp(4, 6)
     }
 }
 
@@ -302,21 +384,7 @@ impl MempoolPrewarmer {
         }
         #[cfg(feature = "rayon")]
         {
-            // Cap prewarm worker threads on hybrid/low-core NUCs so inter-slot warming
-            // stays well below sustained PL1 TDP limits and leaves full turbo headroom
-            // for `engine_newPayload` arrival.
-            let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-            let threads = if fast_cpus <= 12 {
-                (fast_cpus / 3).clamp(1, 3)
-            } else {
-                (fast_cpus / 2).max(1)
-            };
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(|i| format!("prewarm-{i}"))
-                .build()
-                .inspect_err(|e| warn!("Mempool prewarm disabled: pool creation failed: {e}"))
-                .ok()?;
+            let max_workers = prewarm_pool_threads(ethrex_common::utils::effective_fast_cpus());
             let (sender, receiver) = mpsc::channel::<PrewarmRequest>();
             std::thread::Builder::new()
                 .name("mempool_prewarmer".to_string())
@@ -333,7 +401,7 @@ impl MempoolPrewarmer {
                         // disables itself for the rest of the process.
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                run_pass(&blockchain, &pool, req)
+                                run_pass(&blockchain, max_workers, req)
                             }));
                         if outcome.is_err() {
                             warn!("Prewarm pass panicked; worker continuing");
@@ -344,14 +412,14 @@ impl MempoolPrewarmer {
                 .ok()?;
             Some(PrewarmHandle {
                 sender,
-                current_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+                current_cancel: Mutex::new(Arc::new(PrewarmCancel::new())),
             })
         }
     }
 }
 
 #[cfg(feature = "rayon")]
-fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmRequest) {
+fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     use crate::mempool::PendingTxFilter;
     use crate::vm::StoreVmDatabase;
     use ethrex_common::types::{
@@ -362,7 +430,7 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     use ethrex_vm::backends::levm::LEVM;
     use tracing::debug;
 
-    if req.cancel.load(Ordering::Relaxed) || unix_now() >= req.deadline_unix {
+    if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
         debug!(
             "Prewarm pass for child of block {} skipped: stale at start",
             req.parent_header.number
@@ -451,23 +519,42 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     let cancel = req.cancel.clone();
     let deadline = req.deadline_unix;
     // End the slot once its cache holds as much bytecode as the node's code cache is
-    // configured to keep. Nothing warmed in a slot is evicted: the cache is shared by every
-    // pass and handed to the next block, and each sender group's database keeps every code
-    // its transactions touched until the group ends. The gas budget alone (6x the gas
-    // limit, per pass) let pending transactions that each call thousands of distinct large
-    // contracts hold tens of GiB. Transactions already running finish, so the slot can pass
-    // the budget by what they load.
+    // configured to keep.
     let code_budget = blockchain.storage.code_cache_budget_bytes();
     let budget_cache = cache.clone();
+    // Coarse stop check used between passes/ticks (checks deadline & code budget).
     let should_stop = move || {
-        cancel.load(Ordering::Relaxed)
-            || unix_now() >= deadline
-            || budget_cache.code_bytes() >= code_budget
+        cancel.is_cancelled() || unix_now() >= deadline || budget_cache.code_bytes() >= code_budget
+    };
+    // Low-overhead stop check passed to LEVM's per-JUMP cancel hook: checks the cancel
+    // flag and code-byte budget on every jump (two relaxed atomic loads, ~1ns) and samples
+    // the slot deadline every 1024 jumps via a thread-local counter so long speculative
+    // transactions still honor both limits promptly without invoking `SystemTime::now()`
+    // on every jump opcode.
+    thread_local! {
+        static VM_JUMP_TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let cancel_vm = req.cancel.clone();
+    let budget_cache_vm = cache.clone();
+    let vm_should_stop = move || {
+        if cancel_vm.is_cancelled() || budget_cache_vm.code_bytes() >= code_budget {
+            return true;
+        }
+        let tick = VM_JUMP_TICKS.with(|c| {
+            let next = c.get().wrapping_add(1);
+            c.set(next);
+            next
+        });
+        (tick & 1023) == 0 && unix_now() >= deadline
     };
 
     // Per-sender ordered tx hashes already warmed this slot so delta ticks only execute
     // senders whose ready prefix actually changed (new tx arrival or replacement).
     let mut warmed_senders: SeededHashMap<Address, Vec<H256>> = Default::default();
+    // Parent-state nonces are immutable for the entire slot; memoize to avoid probing
+    // `CachingDatabase` for thousands of senders on every delta tick.
+    let mut sender_nonces: SeededHashMap<Address, u64> = Default::default();
+    let mut last_merkle_warm: Option<Instant> = None;
     // Log-only tally of the slot's distinct warmed txs and their total gas,
     // keyed by tx hash to dedup across the re-warming delta passes. Not
     // load-bearing for warming control.
@@ -485,14 +572,6 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
     // `None` forces the first snapshot regardless of the counter's value.
     let mut last_seq: Option<u64> = None;
 
-    // Refreshing delta passes: re-warm each sender's full pending prefix every
-    // time the mempool changes, until the next block arrives (cancel) or the
-    // slot boundary (deadline). Warming from nonce 0 (rather than only new
-    // arrivals) lets a sender's successor txs validate against their
-    // predecessors' state within one `warm_txs` call; the already-cached reads
-    // make the replay cheap. Most included txs are sent moments before their
-    // block, so a single start-of-slot pass would miss them. All deltas share
-    // `cache`, so later passes get faster as the slot's state accumulates.
     loop {
         if should_stop() {
             break;
@@ -510,46 +589,68 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
             // Keep only each sender's ready contiguous prefix (drops stale +
             // gapped txs that would fail the nonce check and warm nothing), then
             // skip any sender whose selected prefix was already warmed this slot.
-            let ready = filter_ready(txs_by_sender, cache_dyn.as_ref());
+            let ready = filter_ready_cached(
+                txs_by_sender,
+                cache_dyn.as_ref(),
+                &mut sender_nonces,
+                &should_stop,
+            );
+            if should_stop() {
+                break;
+            }
             let capped = cap_sender_depth(ready, MAX_WARMED_TXS_PER_SENDER_PER_PASS);
             let selected = select_warm_set(capped, base_fee, gas_budget);
             let warm_set = filter_delta_warm_set(selected, &warmed_senders);
             if !warm_set.is_empty() {
-                for (tx, _) in &warm_set {
-                    warmed_union.insert(tx.hash(&NativeCrypto), tx.gas_limit());
+                for (mtx, _) in &warm_set {
+                    warmed_union.insert(
+                        mtx.transaction().hash(&NativeCrypto),
+                        mtx.transaction().gas_limit(),
+                    );
                 }
-                // `warm_txs` takes borrowed transactions; bridge the owned set.
-                let view: Vec<(&Transaction, Address)> =
-                    warm_set.iter().map(|(tx, s)| (tx, *s)).collect();
-                let result = pool.install(|| {
-                    LEVM::warm_txs_capturing(
-                        &view,
-                        &header,
-                        cache_dyn.clone(),
-                        VMType::L1,
-                        &NativeCrypto,
-                        &should_stop,
-                        Some(&prewarmed_txs),
-                    )
-                });
+                // `warm_txs_capturing` takes borrowed transactions directly from the `Arc` and
+                // caps concurrency to `max_workers` on the existing global Rayon pool.
+                let view: Vec<(&Transaction, Address)> = warm_set
+                    .iter()
+                    .map(|(mtx, s)| (mtx.transaction(), *s))
+                    .collect();
+                let result = LEVM::warm_txs_capturing(
+                    &view,
+                    &header,
+                    cache_dyn.clone(),
+                    VMType::L1,
+                    &NativeCrypto,
+                    &should_stop,
+                    &vm_should_stop,
+                    Some(&prewarmed_txs),
+                    Some(max_workers),
+                );
                 any_err |= result.is_err();
                 if !should_stop() {
                     record_warmed_senders(&warm_set, &mut warmed_senders);
                 }
                 passes += 1;
-                merkle_paths += warm_merkle_paths(
-                    blockchain,
-                    parent,
-                    &cache,
-                    &mut walked_accounts,
-                    &mut walked_slots,
-                    &should_stop,
-                );
+                // Throttle full-cache merkle-path scans to at most once per second after the
+                // initial pass so delta ticks never hold `CachingDatabase` read locks repeatedly.
+                let due_for_merkle =
+                    last_merkle_warm.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                if due_for_merkle && !should_stop() {
+                    merkle_paths += warm_merkle_paths(
+                        blockchain,
+                        parent,
+                        &cache,
+                        &mut walked_accounts,
+                        &mut walked_slots,
+                        &should_stop,
+                    );
+                    last_merkle_warm = Some(Instant::now());
+                }
             }
         }
-        // Arrival-poll cadence. Sleeping burns no CPU; the only cost is up to
-        // one interval of harmless lag on cancel (no work is in flight).
-        std::thread::sleep(Duration::from_millis(100));
+        // Arrival-poll cadence: 250ms keeps inter-slot CPU and allocator overhead low on
+        // power-constrained NUCs while still picking up new mempool arrivals promptly,
+        // waking immediately on cancellation so `cache` is dropped before `carry_block_writes`.
+        req.cancel.sleep_or_cancel(Duration::from_millis(250));
     }
 
     if passes == 0 {
@@ -557,7 +658,7 @@ fn run_pass(blockchain: &Blockchain, pool: &rayon::ThreadPool, req: PrewarmReque
         return;
     }
 
-    let stop_reason = if req.cancel.load(Ordering::Relaxed) {
+    let stop_reason = if req.cancel.is_cancelled() {
         "cancelled"
     } else if unix_now() >= deadline {
         "deadline"
@@ -744,10 +845,15 @@ mod tests {
     }
 
     #[test]
-    fn deadline_is_slot_boundary_plus_extension() {
+    fn deadline_stops_at_or_before_slot_boundary() {
+        let stop_before = if ethrex_common::utils::effective_fast_cpus() <= 12 {
+            PREWARM_STOP_BEFORE_SLOT_SECS_NUC
+        } else {
+            0
+        };
         assert_eq!(
             next_slot_deadline_unix(1_700_000_000),
-            1_700_000_000 + SLOT_DURATION_SECS + PREWARM_EXTEND_PAST_SLOT_SECS
+            1_700_000_000 + SLOT_DURATION_SECS - stop_before
         );
     }
 
@@ -772,8 +878,8 @@ mod tests {
         map.insert(a, vec![tx0, tx1]);
         let set = select_warm_set(map, Some(1), 1_000_000);
         assert_eq!(set.len(), 2);
-        assert_eq!(set[0].0.nonce(), 0);
-        assert_eq!(set[1].0.nonce(), 1);
+        assert_eq!(set[0].0.transaction().nonce(), 0);
+        assert_eq!(set[1].0.transaction().nonce(), 1);
     }
 
     #[test]
@@ -891,27 +997,32 @@ mod tests {
         let (b, b0) = make_tx(0x02, 0, 100, 50, 21_000);
 
         let mut warmed: SeededHashMap<Address, Vec<H256>> = Default::default();
-        record_warmed_senders(&[(a0.transaction().clone(), a)], &mut warmed);
+        record_warmed_senders(&[(a0.clone(), a)], &mut warmed);
 
         // Unchanged sender `a` is skipped; new sender `b` is kept.
-        let delta1 = filter_delta_warm_set(
-            vec![(a0.transaction().clone(), a), (b0.transaction().clone(), b)],
-            &warmed,
-        );
+        let delta1 = filter_delta_warm_set(vec![(a0.clone(), a), (b0, b)], &warmed);
         assert_eq!(delta1.len(), 1);
         assert_eq!(delta1[0].1, b);
 
         // Appending a second tx for `a` re-includes `a`.
-        let delta2 = filter_delta_warm_set(
-            vec![(a0.transaction().clone(), a), (a1.transaction().clone(), a)],
-            &warmed,
-        );
+        let delta2 = filter_delta_warm_set(vec![(a0, a), (a1, a)], &warmed);
         assert_eq!(delta2.len(), 2);
         assert_eq!(delta2[0].1, a);
 
         // Replacing `a0` with a fee-bumped tx re-includes `a`.
-        let delta3 = filter_delta_warm_set(vec![(a0_bumped.transaction().clone(), a)], &warmed);
+        let delta3 = filter_delta_warm_set(vec![(a0_bumped, a)], &warmed);
         assert_eq!(delta3.len(), 1);
         assert_eq!(delta3[0].1, a);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn prewarm_pool_threads_stays_compact() {
+        assert_eq!(prewarm_pool_threads(1), 1);
+        assert_eq!(prewarm_pool_threads(6), 2);
+        assert_eq!(prewarm_pool_threads(12), 3);
+        assert_eq!(prewarm_pool_threads(16), 4);
+        assert_eq!(prewarm_pool_threads(32), 6);
+        assert_eq!(prewarm_pool_threads(128), 6);
     }
 }

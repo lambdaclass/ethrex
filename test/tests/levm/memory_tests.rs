@@ -86,7 +86,7 @@ fn calldata_view_reads_caller_memory_in_place() {
     callee.store_data(1 << 20, &[0xff]).unwrap();
     assert_ne!(before, callee.buffer_addr(), "the buffer did not move");
 
-    assert_eq!(view.with_slice(<[u8]>::to_vec).unwrap(), args);
+    assert_eq!(view.to_bytes().unwrap().as_ref(), args.as_slice());
     assert_eq!(view.len(), 40);
     let mut word = [0u8; 32];
     word[..8].copy_from_slice(&args[32..]);
@@ -101,7 +101,7 @@ fn calldata_view_reads_caller_memory_in_place() {
 fn calldata_view_past_memory_reads_zeros() {
     let mut caller = Memory::new();
     let view = caller.calldata_view(100, 50).unwrap();
-    assert_eq!(view.with_slice(<[u8]>::to_vec).unwrap(), vec![0; 50]);
+    assert_eq!(view.to_bytes().unwrap().as_ref(), vec![0; 50].as_slice());
     assert_eq!(caller.len(), 160);
 
     assert!(caller.calldata_view(1 << 30, 0).unwrap().is_empty());

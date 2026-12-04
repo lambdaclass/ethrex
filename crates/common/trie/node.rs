@@ -500,7 +500,7 @@ impl NodeRef {
         if collected.len() <= 2 || max_depth >= depth_counts.len() {
             collected.sort_unstable_by_key(|a| core::cmp::Reverse(a.0));
             for (_, node_path, node, hash_lock) in collected {
-                let mut buf = Vec::with_capacity(128);
+                let mut buf = Vec::new();
                 node.encode_into_vec(&mut buf);
                 let _ = hash_lock.set(NodeHash::from_encoded(&buf, crypto));
                 if let Node::Leaf(leaf) = node {
@@ -538,7 +538,7 @@ impl NodeRef {
 
                 for (j, slot) in chunk.iter().enumerate() {
                     if let Some((_, node, hash_lock)) = slot {
-                        let mut buf = Vec::with_capacity(128);
+                        let mut buf = Vec::new();
                         node.encode_into_vec(&mut buf);
                         if buf.len() < 32 {
                             let _ = hash_lock.set(NodeHash::from_slice(&buf));
@@ -630,6 +630,37 @@ impl NodeRef {
             }
             NodeRef::Hash(hash) => hash,
         }
+    }
+
+    /// Memoizes all unhashed nodes in this subtrie strictly on the calling thread (never
+    /// dispatching onto the global Rayon pool), using depth-bucketed SIMD batch hashing
+    /// when `crypto.supports_keccak256_batch()` is true.
+    pub fn memoize_hashes_sequential(&self, buf: &mut Vec<u8>, crypto: &(impl Crypto + ?Sized)) {
+        let NodeRef::Node(root_node, root_hash) = self else {
+            return;
+        };
+        if root_hash.get().is_some() {
+            return;
+        }
+        if matches!(root_node.as_ref(), Node::Leaf(_)) || !crypto.supports_keccak256_batch() {
+            match root_node.as_ref() {
+                Node::Branch(b) => {
+                    for child in &b.choices {
+                        child.memoize_hashes_sequential(buf, crypto);
+                    }
+                    let _ = root_hash.set(b.compute_hash_no_alloc(buf, crypto));
+                }
+                Node::Extension(e) => {
+                    e.child.memoize_hashes_sequential(buf, crypto);
+                    let _ = root_hash.set(e.compute_hash_no_alloc(buf, crypto));
+                }
+                Node::Leaf(l) => {
+                    let _ = root_hash.set(l.compute_hash_no_alloc(buf, crypto));
+                }
+            }
+            return;
+        }
+        self.memoize_hashes(buf, crypto);
     }
 
     pub fn memoize_hashes(&self, buf: &mut Vec<u8>, crypto: &(impl Crypto + ?Sized)) {

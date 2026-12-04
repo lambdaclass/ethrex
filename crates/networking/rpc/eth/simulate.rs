@@ -183,6 +183,12 @@ impl RpcHandler for EthSimulateRequest {
         };
         let chain_config = context.storage.get_chain_config();
         let vm_type = context.blockchain.vm_type()?;
+        // Acquire bounded queue + execution permit BEFORE materializing up to 256 block specs
+        // and state overrides, sharing `SIMULATE_TIMEOUT` across queue wait + execution.
+        let started = std::time::Instant::now();
+        let permit =
+            crate::eth::acquire_rpc_evm_permit(Some(SIMULATE_TIMEOUT), "eth_simulateV1 timeout")
+                .await?;
         let mut request = SimulationRequest {
             blocks: block_state_calls_to_specs(
                 &self.payload.block_state_calls,
@@ -196,14 +202,18 @@ impl RpcHandler for EthSimulateRequest {
             gas_cap: context.rpc_gas_cap,
             cancelled: None,
         };
+        let remaining = SIMULATE_TIMEOUT
+            .checked_sub(started.elapsed())
+            .ok_or_else(|| RpcErr::Internal("eth_simulateV1 timeout".to_string()))?;
         let blockchain: Arc<Blockchain> = context.blockchain.clone();
         let return_full_transactions = self.payload.return_full_transactions;
 
         // Up to 256 blocks of EVM execution, so run it on the bounded RPC EVM blocking pool
         // with cooperative cancellation so a timed-out simulation stops promptly instead of
         // burning CPU in the background.
-        crate::eth::run_rpc_evm_blocking_with_timeout(
-            SIMULATE_TIMEOUT,
+        crate::eth::spawn_rpc_evm_blocking_with_timeout(
+            permit,
+            remaining,
             "eth_simulateV1 timeout",
             move |cancelled| {
                 request.cancelled = Some(Arc::clone(&cancelled));

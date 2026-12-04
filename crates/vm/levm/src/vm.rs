@@ -425,6 +425,12 @@ impl Substate {
         }
     }
 
+    /// Extract all logs in order by moving out of the substate (zero clone).
+    #[inline]
+    pub fn take_logs(&mut self) -> Vec<Log> {
+        std::mem::take(&mut self.logs)
+    }
+
     /// Extract all logs in order.
     #[inline]
     pub fn extract_logs(&self) -> Vec<Log> {
@@ -3983,7 +3989,7 @@ impl<'a> VM<'a> {
         // Only include logs if transaction succeeded. When a transaction reverts,
         // no logs should be emitted (including EIP-7708 Transfer logs).
         let logs = if ctx_result.is_success() {
-            self.substate.extract_logs()
+            self.substate.take_logs()
         } else {
             Vec::new()
         };

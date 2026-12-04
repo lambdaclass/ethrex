@@ -78,10 +78,14 @@ pub fn restore_cache_state(
 ) -> Result<(), VMError> {
     for (address, account) in callframe_backup.original_accounts_info {
         if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
+            let needs_dirty = current_account.is_unmodified() && !account.is_unmodified();
             current_account.info = account.info;
             current_account.status = account.status;
             current_account.has_storage = account.has_storage;
             current_account.exists = account.exists;
+            if needs_dirty {
+                db.dirty_accounts.push(address);
+            }
         }
     }
 
@@ -95,6 +99,7 @@ pub fn restore_cache_state(
             .ok_or(InternalError::AccountNotFound)?;
 
         account.storage.insert(key, value);
+        db.mark_storage_dirty(address, key);
     }
 
     // Evict codes the reverted frame(s) deployed: a stale by-hash cache entry
@@ -1077,6 +1082,18 @@ pub fn account_to_levm_account(account: Account) -> (LevmAccount, Code) {
     )
 }
 
+/// `a * b`, or `None` if it overflows 256 bits: [`U256::checked_mul`], with the product of two
+/// values below 2^64 (a gas amount and a price, in every transaction's fee arithmetic) taken in
+/// 128 bits, where it cannot overflow.
+#[inline]
+pub(crate) fn checked_mul_small(a: U256, b: U256) -> Option<U256> {
+    match (a.0, b.0) {
+        // Below 2^64 each, so the 128-bit product never wraps.
+        ([a, 0, 0, 0], [b, 0, 0, 0]) => Some(U256::from(u128::from(a).wrapping_mul(u128::from(b)))),
+        _ => a.checked_mul(b),
+    }
+}
+
 /// Converts a U256 value into usize, returning an error if the value is over 32 bits
 /// This is generally used for memory offsets and sizes, 32 bits is more than enough for this purpose.
 #[inline(always)]
@@ -1132,5 +1149,34 @@ pub fn create_eth_transfer_log(
             H256::from(to_topic),
         ],
         data: Bytes::from(data.to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fast product matches the full one on values at and around every limb boundary,
+    /// including products that overflow 256 bits.
+    #[test]
+    fn checked_mul_small_matches_checked_mul() {
+        let values = [
+            U256::zero(),
+            U256::one(),
+            U256::from(21_000u64),
+            U256::from(u32::MAX),
+            U256::from(u64::MAX),
+            U256::from(u64::MAX) + 1,
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + 1,
+            U256::one() << 192,
+            U256::MAX >> 1,
+            U256::MAX,
+        ];
+        for a in values {
+            for b in values {
+                assert_eq!(checked_mul_small(a, b), a.checked_mul(b), "{a} * {b}");
+            }
+        }
     }
 }

@@ -56,7 +56,7 @@ pub struct ProofCoordinator {
     prover_timeout: Duration,
 }
 
-#[actor(protocol = ProofCoordinatorProtocol)]
+#[actor(protocol = ProofCoordinatorProtocol, allow_shared_state)]
 impl ProofCoordinator {
     pub fn new(
         config: &SequencerConfig,

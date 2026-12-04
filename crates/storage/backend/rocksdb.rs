@@ -127,7 +127,16 @@ impl RocksDBBackend {
         opts.set_allow_concurrent_memtable_write(true);
         opts.set_enable_write_thread_adaptive_yield(true);
         opts.set_compaction_readahead_size(4 * 1024 * 1024); // 4MB
-        opts.set_advise_random_on_open(false);
+        // Hint the kernel that SST files are read at random (`FADV_RANDOM`, RocksDB's
+        // default), so a point lookup's block read (4-32 KB here) does not pull in the
+        // kernel's sequential readahead window along with it. Compaction reads remain buffered
+        // like foreground reads (`use_direct_reads = false` below) and get the same hint, but
+        // they do not rely on the kernel's own readahead: when a compaction read falls outside
+        // the current window, RocksDB explicitly requests `compaction_readahead_size` (4 MiB,
+        // above), subject to the OS's caps. The hint does not apply to flush and compaction
+        // writes, which use direct I/O when `use_direct_io_for_flush_and_compaction` is
+        // enabled below.
+        opts.set_advise_random_on_open(true);
         opts.set_compression_type(rocksdb::DBCompressionType::None);
 
         // Keep foreground reads in the OS page cache (`use_direct_reads = false`) while
@@ -240,7 +249,25 @@ impl RocksDBBackend {
             }
 
             match cf_name.as_str() {
-                HEADERS | BODIES => {
+                HEADERS => {
+                    cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
+                    cf_opts.set_max_write_buffer_number(4);
+                    cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
+
+                    let mut block_opts = BlockBasedOptions::default();
+                    block_opts.set_block_size(32 * 1024); // 32KB blocks
+                    // `engine_newPayload` looks a payload's block up by hash before the
+                    // block is stored, so for every new block the lookup misses. Without
+                    // a filter a miss reads an index and a data block in each level that
+                    // could hold the hash; the filter rules those levels out from memory.
+                    // About 10 bits per header (some 30 MB on mainnet), kept in the shared
+                    // block cache. Only SST files written after this setting carry a
+                    // filter, so an existing database gains it as compaction rewrites them.
+                    block_opts.set_bloom_filter(10.0, false); // 10 bits per key
+                    configure_block_cache(&mut block_opts);
+                    cf_opts.set_block_based_table_factory(&block_opts);
+                }
+                BODIES => {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(4);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
@@ -1085,6 +1112,149 @@ mod tests {
         }
     }
 
+    /// The `HEADERS` SST files carry a bloom filter, so looking up the hash of a block
+    /// that is not stored is answered without reading their data blocks. `BODIES`,
+    /// read only for stored blocks, stays without one.
+    #[test]
+    fn headers_sst_files_carry_a_bloom_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend =
+            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap();
+        let filtered_keys = |table: &'static str| {
+            let cf = backend.db.cf_handle(table).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(table, H256::repeat_byte(1).as_bytes(), b"value")
+                .unwrap();
+            tx.commit().unwrap();
+            backend.db.flush_cf(&cf).unwrap();
+            backend
+                .db
+                .property_value_cf(&cf, "rocksdb.aggregated-table-properties")
+                .unwrap()
+                .unwrap_or_default()
+        };
+
+        // The aggregated properties do not name the policy, but count the keys
+        // each table's filter holds.
+        let headers = filtered_keys(HEADERS);
+        assert!(headers.contains("# entries for filter=1;"), "{headers}");
+        let bodies = filtered_keys(BODIES);
+        assert!(bodies.contains("# entries for filter=0;"), "{bodies}");
+
+        // A hash that was never stored is still a clean miss.
+        let read = backend.begin_read().unwrap();
+        assert!(
+            read.get(HEADERS, H256::repeat_byte(2).as_bytes())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// HEADERS files written without a filter, as before this change, SHALL read back
+    /// under the current options and gain a filter when compacted; HEADERS files written
+    /// with one SHALL read back under the previous options, as after a rollback.
+    #[test]
+    fn headers_read_back_across_the_filter_change_in_both_directions() {
+        // The previous HEADERS options: BODIES's 32 KB blocks, no filter.
+        fn open_with_previous_options(path: &Path) -> DBWithThreadMode<MultiThreaded> {
+            let mut db_opts = Options::default();
+            db_opts.create_if_missing(true);
+            db_opts.create_missing_column_families(true);
+            let descriptors = TABLES.iter().copied().chain(["default"]).map(|table| {
+                let mut cf_opts = Options::default();
+                if table == TRANSACTION_LOCATIONS {
+                    cf_opts.set_merge_operator_associative(
+                        "tx_locations_merge",
+                        tx_locations_merge_op,
+                    );
+                }
+                if table == ACCOUNT_CODES {
+                    cf_opts.set_enable_blob_files(true);
+                    cf_opts.set_min_blob_size(32);
+                }
+                if table == HEADERS {
+                    let mut block_opts = BlockBasedOptions::default();
+                    block_opts.set_block_size(32 * 1024);
+                    cf_opts.set_block_based_table_factory(&block_opts);
+                }
+                ColumnFamilyDescriptor::new(table, cf_opts)
+            });
+            DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(&db_opts, path, descriptors)
+                .unwrap()
+        }
+        fn header(n: u64) -> (Vec<u8>, Vec<u8>) {
+            (
+                H256::from_low_u64_be(n).as_bytes().to_vec(),
+                vec![n as u8; 512],
+            )
+        }
+        // How many keys the HEADERS files' filters hold, over all of them.
+        fn filtered_keys(db: &DBWithThreadMode<MultiThreaded>) -> u64 {
+            let cf = db.cf_handle(HEADERS).unwrap();
+            db.property_value_cf(&cf, "rocksdb.aggregated-table-properties")
+                .unwrap()
+                .unwrap_or_default()
+                .split(';')
+                .find_map(|field| field.trim().strip_prefix("# entries for filter="))
+                .map_or(0, |count| count.parse().unwrap())
+        }
+        let absent = H256::from_low_u64_be(1_000);
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = open_with_previous_options(dir.path());
+            let cf = db.cf_handle(HEADERS).unwrap();
+            for n in 0..100 {
+                let (key, value) = header(n);
+                db.put_cf(&cf, key, value).unwrap();
+            }
+            db.flush_cf(&cf).unwrap();
+            assert_eq!(filtered_keys(&db), 0);
+        }
+        {
+            let backend =
+                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                    .unwrap();
+            let read_all = |count: u64| {
+                let read = backend.begin_read().unwrap();
+                for n in 0..count {
+                    let (key, value) = header(n);
+                    assert_eq!(read.get(HEADERS, &key).unwrap(), Some(value), "header {n}");
+                }
+                assert!(read.get(HEADERS, absent.as_bytes()).unwrap().is_none());
+            };
+            read_all(100);
+            let mut tx = backend.begin_write().unwrap();
+            for n in 100..200 {
+                let (key, value) = header(n);
+                tx.put(HEADERS, &key, &value).unwrap();
+            }
+            tx.commit().unwrap();
+            let cf = backend.db.cf_handle(HEADERS).unwrap();
+            backend.db.flush_cf(&cf).unwrap();
+            assert_eq!(filtered_keys(&backend.db), 100);
+            // Rewrite every file, as compaction eventually does; a plain full compaction
+            // would only move the files down and keep their filters as they were.
+            let mut compact = rocksdb::CompactOptions::default();
+            compact.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+            backend
+                .db
+                .compact_range_cf_opt(&cf, None::<&[u8]>, None::<&[u8]>, &compact);
+            assert_eq!(filtered_keys(&backend.db), 200);
+            read_all(200);
+        }
+        {
+            let db = open_with_previous_options(dir.path());
+            let cf = db.cf_handle(HEADERS).unwrap();
+            for n in 0..200 {
+                let (key, value) = header(n);
+                assert_eq!(db.get_cf(&cf, key).unwrap(), Some(value), "header {n}");
+            }
+            assert!(db.get_cf(&cf, absent.as_bytes()).unwrap().is_none());
+        }
+    }
+
     /// End-to-end guard for the associative merge operator at the real RocksDB
     /// layer: write many operands for the same key, each flushed into its own
     /// SST file, then force a compaction (which exercises the merge operator,
@@ -1171,6 +1341,34 @@ mod tests {
             got,
             vec![(200, bh, 7)],
             "later write for same block_hash wins"
+        );
+    }
+
+    /// The database SHALL tell the kernel that its SST files are read at random.
+    #[test]
+    fn sst_files_are_opened_for_random_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(
+            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap(),
+        );
+        // RocksDB writes an OPTIONS file on every open from the options it applied.
+        let options_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("OPTIONS-"))
+            })
+            .max()
+            .expect("an OPTIONS file");
+        let options = std::fs::read_to_string(options_file).unwrap();
+        assert!(
+            options
+                .lines()
+                .any(|line| line.trim() == "advise_random_on_open=true"),
+            "{options}"
         );
     }
 }

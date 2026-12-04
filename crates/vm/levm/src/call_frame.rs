@@ -33,10 +33,16 @@ const U64_PER_U256: usize = U256::MAX.0.len();
 /// reducing the number of checks performed on the stack.
 pub struct Stack {
     pub values: Box<[U256; STACK_LIMIT]>,
-    pub offset: usize,
+    pub(crate) offset: usize,
 }
 
 impl Stack {
+    /// Returns the current index of the top of the stack inside `values` (`STACK_LIMIT - self.len()`).
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
     #[inline]
     pub fn pop<const N: usize>(&mut self) -> Result<&[U256; N], ExceptionalHalt> {
         // Compile-time check for stack underflow.
@@ -351,8 +357,8 @@ impl Hash for Stack {
 /// Call frames relationships can be thought of as a parent-child relation.
 pub struct CallFrame {
     // --- Hot per-opcode fields packed together for cache-line locality ---
-    /// Program Counter
-    pub pc: usize,
+    /// Program Counter (kept `pub(crate)` so external callers cannot set out-of-bounds PCs).
+    pub(crate) pc: usize,
     /// Keeps track of the remaining gas in the current context.
     ///
     /// This is a i64 for performance reasons, to allow faster gas cost substraction and checks.
@@ -549,13 +555,38 @@ impl StateJournal {
 
     #[inline(always)]
     pub fn record_account(&mut self, address: Address, account: &LevmAccount) {
+        self.record_account_parts(
+            address,
+            &account.info,
+            &account.status,
+            account.has_storage,
+            account.exists,
+        );
+    }
+
+    #[inline(always)]
+    pub fn record_account_parts(
+        &mut self,
+        address: Address,
+        info: &ethrex_common::types::AccountInfo,
+        status: &crate::account::AccountStatus,
+        has_storage: bool,
+        exists: bool,
+    ) {
         if self.accounts.len() > self.dedup_floor_accounts
             && self.accounts.last().is_some_and(|(a, _)| *a == address)
         {
             return;
         }
-        self.accounts
-            .push((address, AccountBackupSnapshot::from_account(account)));
+        self.accounts.push((
+            address,
+            AccountBackupSnapshot {
+                info: info.clone(),
+                status: status.clone(),
+                has_storage,
+                exists,
+            },
+        ));
     }
 
     #[inline(always)]
@@ -617,10 +648,15 @@ impl StateJournal {
     ) -> Result<(), VMError> {
         for (address, account) in self.accounts.drain(checkpoint.accounts_len..).rev() {
             if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
+                let needs_dirty = current_account.is_unmodified()
+                    && !matches!(account.status, crate::account::AccountStatus::Unmodified);
                 current_account.info = account.info;
                 current_account.status = account.status;
                 current_account.has_storage = account.has_storage;
                 current_account.exists = account.exists;
+                if needs_dirty {
+                    db.dirty_accounts.push(address);
+                }
             }
         }
         for (address, key, value) in self.slots.drain(checkpoint.slots_len..).rev() {
@@ -629,6 +665,7 @@ impl StateJournal {
                 .get_mut(&address)
                 .ok_or(InternalError::AccountNotFound)?;
             account.storage.insert(key, value);
+            db.mark_storage_dirty(address, key);
         }
         for code_hash in self
             .inserted_code_hashes
