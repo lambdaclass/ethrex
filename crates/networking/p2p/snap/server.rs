@@ -75,8 +75,9 @@ pub async fn process_storage_ranges_request(
         let mut bytes_used = 0;
 
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
-        // storage trie, and a list of accounts with empty storage returns nothing, so the byte
-        // budget alone wouldn't bound the walk. Partial responses are protocol-legal.
+        // storage trie, and the byte budget charges only the slots served, so on its own it
+        // would let a list of accounts with one slot each open thousands of tries. Partial
+        // responses are protocol-legal.
         for hashed_address in request.account_hashes.into_iter().take(MAX_SERVE_LOOKUPS) {
             let mut account_slots = vec![];
             let mut res_capped = false;
@@ -107,6 +108,13 @@ pub async fn process_storage_ranges_request(
                 }
             }
 
+            // An account with no slots in the range ends the reply: leaving it out would put
+            // the slot lists of the later accounts at its position. Past the first account the
+            // reply ends with the previous account's range, so this one is not proved either.
+            if account_slots.is_empty() && !slots.is_empty() {
+                break;
+            }
+
             // Generate proofs only if the response doesn't contain the full storage range for the account
             // Aka if the starting hash is not zero or if the response was capped due to byte limit
             if !request.starting_hash.is_zero() || res_capped && !account_slots.is_empty() {
@@ -122,11 +130,12 @@ pub async fn process_storage_ranges_request(
                 ));
             }
 
-            // Empty ranges return no slots and aren't included; the lookup-count cap (not a
-            // byte charge) bounds a walk over many accounts with empty storage.
-            if !account_slots.is_empty() {
-                slots.push(account_slots);
+            // A first account with no slots in the range ends the reply with no slot list, and
+            // with the proof of absence above when the starting hash is not zero.
+            if account_slots.is_empty() {
+                break;
             }
+            slots.push(account_slots);
 
             if bytes_used >= byte_budget {
                 break;
