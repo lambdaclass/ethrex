@@ -5498,6 +5498,10 @@ fn get_or_open_storage_trie<'a>(
     }
 }
 
+/// Per-account buffered storage writes awaiting prefetched trie flush:
+/// `(storage_root, pending slots, first buffered instant)`.
+type StorageBuffer = FxHashMap<H256, (H256, Vec<(H256, U256)>, Instant)>;
+
 /// Drains ready per-account storage buffers into their tries while execution still runs.
 ///
 /// Once `warming_done` is true (immediately on warm blocks, or after cold Wave-1 completes),
@@ -5505,7 +5509,7 @@ fn get_or_open_storage_trie<'a>(
 /// still running, tries reaching `STREAM_STORAGE_PREFETCH_THRESHOLD` flush immediately and
 /// undersized (1-3 slot) buffers flush once their own age reaches `STREAM_STORAGE_SMALL_FLUSH_AGE`.
 fn flush_ready_storage_buffers(
-    storage_buffer: &mut FxHashMap<H256, (H256, Vec<(H256, U256)>, Instant)>,
+    storage_buffer: &mut StorageBuffer,
     storage_tries: &mut FxHashMap<H256, Trie>,
     dirty_storage_tries: &mut FxHashSet<H256>,
     storage: &Store,
@@ -5702,8 +5706,7 @@ fn handle_subtrie(
     // Per storage trie, slots buffered until they can be flushed as a prefetched
     // batch (see `flush_storage_buffer`). Value is (storage_root, pending slots, first buffered at).
     // Cleared on delete; fully drained before storage collection begins.
-    let mut storage_buffer: FxHashMap<H256, (H256, Vec<(H256, U256)>, Instant)> =
-        Default::default();
+    let mut storage_buffer: StorageBuffer = Default::default();
 
     // Held until collection finishes to keep cross-worker channels open.
     let mut worker_senders: Option<Vec<cb::Sender<WorkerRequest>>> = Some(worker_senders);
