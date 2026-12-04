@@ -1070,10 +1070,10 @@ mod tests {
         assert_eq!(traces_in_flight(&cache), 0);
     }
 
-    /// A trace up to a quarter of the budget SHALL be kept, and a larger one served but
-    /// not kept.
+    /// A trace up to a shard's share of the budget SHALL be kept, and a larger one served
+    /// but not kept.
     #[tokio::test]
-    async fn traces_up_to_a_quarter_of_the_budget_are_kept() {
+    async fn traces_up_to_a_shards_share_of_the_budget_are_kept() {
         let budget = TRACE_CACHE_SHARDS * 64 * 1024;
         let cache = RpcResultCache::new(SHARDS * 4096, SHARDS * 4096, budget);
         let fits = budget / TRACE_CACHE_SHARDS - ENTRY_OVERHEAD;
