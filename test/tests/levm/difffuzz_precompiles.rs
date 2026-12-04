@@ -677,8 +677,13 @@ fn modexp_cost(m: &ModexpInput, fork: Fork) -> Option<BigUint> {
 }
 
 /// EIP-198's output: `base^exp mod m` left-padded to the modulus length, zeros for a zero
-/// modulus. Only called with lengths a test can afford.
+/// modulus. Only called with lengths a test can afford, except that before Osaka an empty modulus
+/// (and base) prices at the 200 floor whatever the exponent length, which may not even fit a
+/// `usize`: the output is empty then, and nothing is read.
 fn modexp_output(m: &ModexpInput) -> Vec<u8> {
+    if m.lens[2] == BigUint::ZERO {
+        return Vec::new();
+    }
     let [b_len, e_len, m_len] = m.lens.clone().map(|l| usize::try_from(&l).unwrap());
     let base = ModexpInput::read(m.input, 96, b_len);
     let exp = ModexpInput::read(m.input, 96 + b_len, e_len);
@@ -774,37 +779,66 @@ fn modexp_forks() -> [Fork; 4] {
 
 /// Checks `n` inputs, each at every fork of `forks`, so every input crosses the Osaka transition.
 fn modexp_check(r: &mut Rng, n: usize, max_len: usize, heavy: bool, forks: &[Fork]) -> usize {
-    let providers: [(&str, &dyn Crypto); 1] = [("NativeCrypto", &NativeCrypto)];
     let mut bad = 0;
     for _ in 0..n {
         let input = modexp_gen(r, max_len, heavy);
-        let m = ModexpInput::new(&input);
-        for &fork in forks {
-            let (gas, exp) = match modexp_cost(&m, fork) {
-                None => (1 << 40, halt(1 << 40)),
-                Some(cost) => match u64::try_from(&cost) {
-                    Ok(cost) if cost <= MODEXP_MAX_COMPUTED_COST => {
-                        let gas = gas_limit(r, cost);
-                        let out = (gas >= cost).then(|| modexp_output(&m));
-                        (gas, expected(cost, out, gas))
-                    }
-                    // Too dear to compute: short of gas, the call must fail before any work.
-                    _ => {
-                        let gas = r.below(MODEXP_MAX_COMPUTED_COST);
-                        (gas, halt(gas))
-                    }
-                },
-            };
-            check_case_at(
-                fork,
-                "MODEXP",
-                MODEXP.address,
-                &input,
-                gas,
-                &exp,
-                &providers,
-                &mut bad,
-            );
+        modexp_check_input(r, &input, forks, &mut bad);
+    }
+    bad
+}
+
+/// Checks one MODEXP input at each of `forks`.
+fn modexp_check_input(r: &mut Rng, input: &[u8], forks: &[Fork], bad: &mut usize) {
+    let providers: [(&str, &dyn Crypto); 1] = [("NativeCrypto", &NativeCrypto)];
+    let m = ModexpInput::new(input);
+    for &fork in forks {
+        let (gas, exp) = match modexp_cost(&m, fork) {
+            None => (1 << 40, halt(1 << 40)),
+            Some(cost) => match u64::try_from(&cost) {
+                Ok(cost) if cost <= MODEXP_MAX_COMPUTED_COST => {
+                    let gas = gas_limit(r, cost);
+                    let out = (gas >= cost).then(|| modexp_output(&m));
+                    (gas, expected(cost, out, gas))
+                }
+                // Too dear to compute: short of gas, the call must fail before any work.
+                _ => {
+                    let gas = r.below(MODEXP_MAX_COMPUTED_COST);
+                    (gas, halt(gas))
+                }
+            },
+        };
+        check_case_at(
+            fork,
+            "MODEXP",
+            MODEXP.address,
+            input,
+            gas,
+            &exp,
+            &providers,
+            bad,
+        );
+    }
+}
+
+/// An empty base and modulus price at EIP-2565's 200 floor before Osaka whatever the exponent
+/// length, up to `2^256 - 1`; from Osaka the length is over EIP-7823's bound. Deterministic, since
+/// the generator draws such headers rarely.
+fn modexp_empty_modulus_check(r: &mut Rng, forks: &[Fork]) -> usize {
+    let mut bad = 0;
+    let e_lens = [
+        BigUint::from(1025u32),
+        BigUint::from(1u8) << 40,
+        BigUint::from(1u8) << 64,
+        BigUint::from(1u8) << 255,
+        BigUint::from_bytes_be(&[0xff; 32]),
+    ];
+    for e_len in &e_lens {
+        for tail in [0usize, 1, 40] {
+            let mut input = [BigUint::ZERO, e_len.clone(), BigUint::ZERO]
+                .map(|l| be(&l))
+                .concat();
+            input.extend(r.bytes(tail));
+            modexp_check_input(r, &input, forks, &mut bad);
         }
     }
     bad
@@ -1266,6 +1300,7 @@ pub(crate) fn difffuzz_precompiles_quick() {
     let (recovered, bad_ecrecover) = ecrecover_check(&mut r, 2000 / QUICK_DIVISOR);
     let bad_hashes = hashes_check(&mut r, 2000 / QUICK_DIVISOR, 5000);
     let bad_modexp = modexp_check(&mut r, 400 / QUICK_DIVISOR, 1024, false, &modexp_forks());
+    let bad_modexp = bad_modexp + modexp_empty_modulus_check(&mut r, &modexp_forks());
     let bad_blake2f = blake2f_check(&mut r, 2000 / QUICK_DIVISOR, 2000);
     let (valid, bad_p256) = p256_check(&mut r, 2000 / QUICK_DIVISOR);
     eprintln!(
