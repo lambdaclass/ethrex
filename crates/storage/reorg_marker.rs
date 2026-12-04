@@ -45,6 +45,10 @@ use crate::{
     store::root_of_row,
 };
 
+// Demo for #7757 (soundness-sync): a production change to covered code. Do not merge.
+#[allow(dead_code)]
+const SOUNDNESS_SYNC_DEMO: u8 = 0;
+
 /// Key of the marker in `MISC_VALUES`.
 pub const DEEP_REORG_MARKER_KEY: &[u8] = b"deep_reorg_marker";
 
