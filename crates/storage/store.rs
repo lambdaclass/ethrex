@@ -772,6 +772,15 @@ const CODE_CACHE_MAX_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 /// `EXTCODESIZE` sweep over unique contracts can pin.
 const CODE_METADATA_CACHE_MAX_ENTRIES: usize = (16 * 1024 * 1024) / 64;
 
+/// Reaches a crash point of the storage write path (see [`crate::failpoint`]). Compiles to
+/// nothing outside tests and the `testing` feature.
+macro_rules! crash_point {
+    ($point:ident) => {
+        #[cfg(any(test, feature = "testing"))]
+        crate::failpoint::hit(crate::failpoint::CrashPoint::$point);
+    };
+}
+
 /// Key used to persist the `flushed_upto` block number in `MISC_VALUES`.
 pub(crate) const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
 
@@ -2659,7 +2668,10 @@ impl Store {
                 }
             }
 
-            txn.commit()
+            crash_point!(ForkchoiceBeforeWrite);
+            txn.commit()?;
+            crash_point!(ForkchoiceAfterWrite);
+            Ok(())
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -6795,7 +6807,9 @@ fn flush_block_data(
         )?;
     }
     write_flushed_upto(tx.as_mut(), max_number)?;
+    crash_point!(BlockDataBeforeWrite);
     tx.commit()?;
+    crash_point!(BlockDataAfterWrite);
 
     // Phase 3: evict only the exact committed hashes after the commit succeeded.
     mutate_block_buffer(buffer, |b| {
@@ -7455,7 +7469,11 @@ fn commit_to_disk(
     }
 
     if result.is_ok() {
+        crash_point!(TrieBeforeWrite);
         result = write_tx.commit();
+        if result.is_ok() {
+            crash_point!(TrieAfterWrite);
+        }
     }
     // We want to send this message even if there was an error during the batch write
     let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
@@ -7587,6 +7605,7 @@ fn flatkeyvalue_generator(
             write_txn.put(ACCOUNT_FLATKEYVALUE, path.as_ref(), &node.value)?;
             ctr += 1;
             if ctr > 10_000 {
+                crash_point!(FlatKeyValueBeforeWrite);
                 write_txn.commit()?;
                 write_txn = backend.begin_write()?;
                 *last_computed_fkv
@@ -7618,6 +7637,7 @@ fn flatkeyvalue_generator(
                 write_txn.put(STORAGE_FLATKEYVALUE, key.as_ref(), &node.value)?;
                 ctr += 1;
                 if ctr > 10_000 {
+                    crash_point!(FlatKeyValueBeforeWrite);
                     write_txn.commit()?;
                     write_txn = backend.begin_write()?;
                     *last_computed_fkv
@@ -7648,6 +7668,7 @@ fn flatkeyvalue_generator(
             Err(err) => return Err(err),
             Ok(()) => {
                 write_txn.put(MISC_VALUES, "last_written".as_bytes(), &[0xff])?;
+                crash_point!(FlatKeyValueBeforeWrite);
                 write_txn.commit()?;
                 *last_computed_fkv
                     .write()
