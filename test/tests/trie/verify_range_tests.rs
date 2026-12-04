@@ -62,6 +62,59 @@ fn verify_range_rejects_keys_missing_before_first_key() {
 }
 
 #[test]
+fn verify_range_accepts_left_bound_after_every_key_of_a_subtree() {
+    let mut key_a = [0x10; 32];
+    key_a[31] = 0x01;
+    let mut key_b = [0x10; 32];
+    key_b[31] = 0x05;
+    let key_c = [0x20; 32];
+    let mut trie = Trie::new_temp();
+    for key in [key_a, key_b, key_c] {
+        trie.insert(key.to_vec(), vec![0x42; 40]).unwrap();
+    }
+    let root = trie.hash_no_commit(&NativeCrypto);
+
+    // The range starts after both keys of the 0x10.. subtree. Its proof walks into the subtree
+    // and leaves out the leaves of both keys, which share the path down to their branch node.
+    let mut start = [0x10; 32];
+    start[31] = 0x09;
+    let mut proof = trie.get_proof(&start.to_vec()).unwrap();
+    proof.extend(trie.get_proof(&key_c.to_vec()).unwrap());
+
+    let keys = &[H256(key_c)];
+    let values = &[vec![0x42; 40]];
+    let fetch_more = verify_range(root, &H256(start), keys, values, &proof).unwrap();
+    assert!(!fetch_more);
+}
+
+#[test]
+fn verify_range_rejects_key_inside_a_subtree_before_left_bound() {
+    let mut key_a = [0x10; 32];
+    key_a[31] = 0x01;
+    let mut key_b = [0x10; 32];
+    key_b[31] = 0x05;
+    let key_c = [0x20; 32];
+    let mut trie = Trie::new_temp();
+    for key in [key_a, key_b, key_c] {
+        trie.insert(key.to_vec(), vec![0x42; 40]).unwrap();
+    }
+    let root = trie.hash_no_commit(&NativeCrypto);
+
+    // Every key of the 0x1.. subtree lies before the start, so the proof stands for the whole
+    // subtree with its hash
+    let mut start = [0x00; 32];
+    start[0] = 0x1F;
+    // A made-up key after the start, inside that subtree
+    let key = [0x1F; 32];
+    let mut proof = trie.get_proof(&start.to_vec()).unwrap();
+    proof.extend(trie.get_proof(&key.to_vec()).unwrap());
+
+    let keys = &[H256(key)];
+    let values = &[vec![0x42; 40]];
+    assert!(verify_range(root, &H256(start), keys, values, &proof).is_err());
+}
+
+#[test]
 fn verify_range_regular_case_only_branch_nodes() {
     // The trie will have keys and values ranging from 25-100
     // We will prove the range from 50-75

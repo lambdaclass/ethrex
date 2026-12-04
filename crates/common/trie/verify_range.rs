@@ -111,6 +111,19 @@ pub fn verify_range(
         trie.insert(key.0.to_vec(), value.clone())?;
     }
 
+    // An external reference stands for a subtree outside the range, so no key may lie in it. The
+    // keys inside a subtree sit next to each other in the sorted range.
+    for (partial_path, _) in &result.external_references {
+        if keys
+            .binary_search_by(|key| Nibbles::from_bytes(&key.0).compare_prefix(partial_path))
+            .is_ok()
+        {
+            return Err(TrieError::Verify(
+                "key range overlaps a subtree outside the range".to_string(),
+            ));
+        }
+    }
+
     // Fill up the state with the nodes from the proof
     let mut trie = ProofTrie::from(trie);
     for (partial_path, external_ref) in result.external_references {
