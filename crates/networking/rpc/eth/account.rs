@@ -338,8 +338,9 @@ impl RpcHandler for GetProofRequest {
         };
         let raw_keys: Vec<String> = serde_json::from_str(params[1].get())
             .map_err(|error| RpcErr::InvalidParams(format!("invalid storage keys: {error}")))?;
+        // execution-apis: a request over the client's key limit gets -32602.
         if raw_keys.len() > MAX_PROOF_STORAGE_KEYS {
-            return Err(RpcErr::LimitExceeded(format!(
+            return Err(RpcErr::InvalidParams(format!(
                 "too many storage keys (max {MAX_PROOF_STORAGE_KEYS})"
             )));
         }
@@ -955,7 +956,7 @@ mod tests {
         let keys = vec!["0x"; MAX_PROOF_STORAGE_KEYS + 1];
         assert!(matches!(
             GetProofRequest::parse(&proof_params(json!(keys))),
-            Err(RpcErr::LimitExceeded(ref msg)) if msg.contains("too many storage keys")
+            Err(RpcErr::InvalidParams(ref msg)) if msg.contains("too many storage keys")
         ));
     }
 
