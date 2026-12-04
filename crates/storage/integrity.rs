@@ -43,7 +43,8 @@
 //! Some leftovers are by design and are counted, not reported: deleting an account,
 //! or clearing its storage, leaves its storage trie nodes and flat storage rows on
 //! disk, and the reads skip them because the account is absent or its storage root
-//! is empty. Flat storage rows under a live storage trie that the trie does not hold
+//! is empty; removing a key leaves the nodes under the branch it collapses, which no
+//! path reaches any more. Flat storage rows under a live storage trie that the trie does not hold
 //! are reported ([`ProblemKind::StaleFlatStorage`]): reads serve them.
 //!
 //! Everything streams: the trie walk holds one path of nodes per worker, the flat
@@ -124,7 +125,7 @@ pub const TABLE_COVERAGE: &[(&str, TableCoverage)] = {
         ),
         (
             ACCOUNT_CODES,
-            Checked("trie: every code hash resolves to bytecode hashing to it"),
+            Checked("trie: every code hash resolves; every row hashes to its key, bitmap matches"),
         ),
         (
             ACCOUNT_CODE_METADATA,
@@ -132,7 +133,7 @@ pub const TABLE_COVERAGE: &[(&str, TableCoverage)] = {
         ),
         (
             BODIES,
-            Checked("head: bodies of the blocks re-executed to rebuild the head state"),
+            Checked("head: bodies of the blocks re-executed on start exist and decode"),
         ),
         (
             BLOCK_NUMBERS,
@@ -168,11 +169,11 @@ pub const TABLE_COVERAGE: &[(&str, TableCoverage)] = {
         ),
         (
             ACCOUNT_TRIE_NODES,
-            Checked("trie: every node hash and reference from the state root"),
+            Checked("trie: every node from the state root; counts nodes no path reaches"),
         ),
         (
             STORAGE_TRIE_NODES,
-            Checked("trie: every node hash and reference from each storage root"),
+            Checked("trie: every node from each storage root; counts nodes no path reaches"),
         ),
         (
             FULLSYNC_HEADERS,
@@ -200,7 +201,7 @@ pub const TABLE_COVERAGE: &[(&str, TableCoverage)] = {
         ),
         (
             STATE_HISTORY,
-            Checked("head: the newest entry, when the state is above the head"),
+            Checked("head: every entry decodes and matches its key; the tip is adoptable"),
         ),
         (BAD_BLOCKS, NotChecked("debug list of rejected blocks")),
     ]
@@ -279,8 +280,6 @@ pub enum ProblemKind {
     /// not hold. Reads serve it. Deleting an account, or clearing its storage, leaves its
     /// flat storage rows behind, and recreating the account with storage brings them back.
     StaleFlatStorage,
-    /// A stored trie node that no path from its root reaches, inside a live trie.
-    UnreachableNode,
     /// A key in a trie or flat table that is not a valid key of that table.
     MalformedKey,
     /// The storage root rebuilt from the flat storage entries differs from the account's.
@@ -376,6 +375,9 @@ pub struct IntegrityStats {
     pub leftover_flat_storage: u64,
     /// Storage trie nodes of deleted accounts or cleared storage (left by design).
     pub leftover_storage_nodes: u64,
+    /// Trie nodes inside a live trie that no path from its root reaches: removing a
+    /// key does not delete the nodes under the branch it collapses.
+    pub unreachable_trie_nodes: u64,
     pub journal_entries: u64,
 }
 
@@ -516,6 +518,13 @@ pub fn check_view(
             s.leftover_flat_storage, s.leftover_storage_nodes
         ));
     }
+    if s.unreachable_trie_nodes > 0 {
+        report.notes.push(format!(
+            "{} stored trie nodes are not reachable from their root: the store does not \
+             delete the nodes under a branch that collapses, and reads never reach them",
+            s.unreachable_trie_nodes
+        ));
+    }
     let (problems, total) = sink.finish();
     report.problems = problems;
     report.total_problems = total;
@@ -591,6 +600,7 @@ struct Counters {
     blocks_checked: AtomicU64,
     leftover_flat_storage: AtomicU64,
     leftover_storage_nodes: AtomicU64,
+    unreachable_trie_nodes: AtomicU64,
     journal_entries: AtomicU64,
 }
 
@@ -608,6 +618,7 @@ impl Counters {
             blocks_checked: get(&self.blocks_checked),
             leftover_flat_storage: get(&self.leftover_flat_storage),
             leftover_storage_nodes: get(&self.leftover_storage_nodes),
+            unreachable_trie_nodes: get(&self.unreachable_trie_nodes),
             journal_entries: get(&self.journal_entries),
         }
     }
@@ -1326,6 +1337,8 @@ struct FlatCursor<'v> {
     live: Option<Vec<u8>>,
     /// Storage rows outside any live storage trie, left by design.
     leftovers: u64,
+    /// Trie nodes inside a live trie that the walk never reached.
+    unreachable: u64,
     /// Whether to report keys that are not valid keys of the table.
     report_malformed: bool,
     /// The nibbles every key of the range starts with.
@@ -1356,6 +1369,7 @@ impl<'v> FlatCursor<'v> {
             end,
             live: None,
             leftovers: 0,
+            unreachable: 0,
             report_malformed: true,
             group: start
                 .iter()
@@ -1425,29 +1439,23 @@ impl<'v> FlatCursor<'v> {
             self.leftovers += 1;
             return;
         }
-        let (kind, location, detail) = match self.table {
+        let (kind, detail) = match self.table {
             STORAGE_FLATKEYVALUE => (
                 ProblemKind::StaleFlatStorage,
-                flat_location(key),
                 "flat storage entry has no leaf in the account's storage trie; reads serve it",
             ),
             ACCOUNT_FLATKEYVALUE => (
                 ProblemKind::FlatExtraEntry,
-                flat_location(key),
                 "flat account entry has no account trie leaf",
             ),
-            STORAGE_TRIE_NODES => (
-                ProblemKind::UnreachableNode,
-                node_location(key),
-                "stored storage trie node is not reachable from the account's storage root",
-            ),
-            _ => (
-                ProblemKind::UnreachableNode,
-                node_location(key),
-                "stored account trie node is not reachable from the state root",
-            ),
+            // Removing a key never deletes the nodes under a branch it collapses: dead
+            // rows inside a live trie are normal, and reads never reach them.
+            _ => {
+                self.unreachable += 1;
+                return;
+            }
         };
-        sink.report(kind, location, None, None, detail);
+        sink.report(kind, flat_location(key), None, None, detail);
     }
 
     /// Reports and drops entries below `key`.
@@ -1609,18 +1617,6 @@ fn check_keys_beyond(view: &dyn StorageReadView, opts: &IntegrityOptions, sink: 
                 Err(e) => sink.read_error(Location::Database, &e),
             }
         }
-    }
-}
-
-fn node_location(key: &[u8]) -> Location {
-    let account = hash_from_nibbles(key.get(..64).unwrap_or(key));
-    let prefix = storage_prefix(account);
-    match key.strip_prefix(prefix.as_slice()) {
-        Some(path) => Location::StorageTrie {
-            account,
-            path: path.to_vec(),
-        },
-        None => Location::AccountTrie { path: key.to_vec() },
     }
 }
 
@@ -2180,6 +2176,14 @@ fn walk_tries(
             counters
                 .leftover_storage_nodes
                 .fetch_add(c.leftovers, Ordering::Relaxed);
+        }
+        for c in [&walker.account_nodes, &walker.storage_nodes]
+            .into_iter()
+            .flatten()
+        {
+            counters
+                .unreachable_trie_nodes
+                .fetch_add(c.unreachable, Ordering::Relaxed);
         }
     })
 }

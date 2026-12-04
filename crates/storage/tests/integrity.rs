@@ -526,8 +526,10 @@ async fn stale_flat_storage_under_a_live_trie_is_caught() {
     assert_eq!(report.stats.leftover_flat_storage, 0);
 }
 
+/// Removing a key never deletes the nodes under the branch it collapses, so dead
+/// nodes inside a live trie are normal: counted, not reported.
 #[tokio::test]
-async fn unreachable_trie_nodes_are_caught() {
+async fn unreachable_trie_nodes_are_counted() {
     let store = build_store(0).await;
     // 300 accounts make an account trie three or four levels deep, and 20 slots a
     // storage trie two deep: nothing hangs ten nibbles down.
@@ -539,24 +541,9 @@ async fn unreachable_trie_nodes_are_caught() {
         .write(STORAGE_TRIE_NODES, storage_node_key(0, &deep), vec![0xc0])
         .unwrap();
     let report = check(&store);
-    assert!(
-        report
-            .problems
-            .iter()
-            .any(|p| p.kind == ProblemKind::UnreachableNode
-                && p.location == Location::AccountTrie { path: deep.clone() })
-    );
-    assert!(
-        report
-            .problems
-            .iter()
-            .any(|p| p.kind == ProblemKind::UnreachableNode
-                && p.location
-                    == Location::StorageTrie {
-                        account: hashed(0),
-                        path: deep.clone()
-                    })
-    );
+    assert_clean(&report);
+    assert_eq!(report.stats.unreachable_trie_nodes, 2);
+    assert_eq!(report.stats.leftover_storage_nodes, 0);
 }
 
 #[tokio::test]
