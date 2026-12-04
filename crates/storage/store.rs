@@ -766,6 +766,11 @@ fn stop_flatkeyvalue_generator(fkv_ctl: &SyncSender<FKVGeneratorControlMessage>)
     }
 }
 
+/// `MISC_VALUES` marker, written by the v4 → v5 migration: the flat tables were written by
+/// a binary whose storage wipes left flat rows behind, and whether to regenerate them is
+/// still to be decided (see `Store::regenerate_flat_tables_from_before_wipe_fix`).
+pub(crate) const FLAT_STORAGE_WIPES_PENDING_KEY: &[u8] = b"flat_storage_wipes_pending";
+
 /// Byte budget for the in-memory bytecode cache.
 ///
 /// Bytecode is a small fraction of the working set next to trie nodes and flat
@@ -4119,9 +4124,10 @@ impl Store {
             if update.removed {
                 // The storage root the removal drops, read off a trie that records no witness,
                 // so the witness keeps only the nodes the removal itself reads.
+                // Off the nodes, as every other read of this path is.
                 let old_root = self
                     .open_state_trie(state_root)?
-                    .get(&hashed_address)?
+                    .get_from_nodes(&hashed_address)?
                     .map(|encoded| AccountState::decode(&encoded))
                     .transpose()?
                     .map_or(EMPTY_TRIE_HASH, |account| account.storage_root);
@@ -4511,10 +4517,12 @@ impl Store {
                     stored_genesis = %header.hash(),
                     "Skipping genesis state validation; trusting the genesis header and state already stored in the datadir"
                 );
+                self.regenerate_flat_tables_from_before_wipe_fix(genesis.timestamp)?;
                 return Ok(());
             }
             Some(header) if header.hash() == genesis_hash => {
                 info!("Received genesis file matching a previously stored one, nothing to do");
+                self.regenerate_flat_tables_from_before_wipe_fix(genesis.timestamp)?;
                 return Ok(());
             }
             Some(_) => {
@@ -4548,6 +4556,65 @@ impl Store {
         self.mark_history_bounds_reconciled(None).await?;
         self.forkchoice_update(vec![], genesis_block_number, genesis_hash, None, None)
             .await?;
+        self.regenerate_flat_tables_from_before_wipe_fix(genesis.timestamp)?;
+        Ok(())
+    }
+
+    /// Has the flat tables regenerated, once, when they may hold rows that storage wipes
+    /// committed by an earlier binary left behind. Runs after the genesis is validated, so
+    /// the fork schedule it reads is the database's.
+    ///
+    /// Before wipes deleted their accounts' flat storage rows, a SELFDESTRUCT before Cancun
+    /// left the destroyed contract's rows in place, and a contract redeployed at the address
+    /// before this binary ran reads them back for every slot it never wrote. Nothing on disk
+    /// tells those accounts apart, or whether the database executed the blocks that wiped
+    /// storage or was snap-synced past them, and checking every row against the trie costs
+    /// as much as regenerating the tables. So a database the v4 → v5 migration marked, whose
+    /// chain had forks before Cancun after genesis and whose flat tables were started, has
+    /// them regenerated; reads walk the trie past the frontier until the generator is done.
+    fn regenerate_flat_tables_from_before_wipe_fix(
+        &self,
+        genesis_timestamp: u64,
+    ) -> Result<(), StoreError> {
+        let read = self.backend.begin_read()?;
+        if read
+            .get(MISC_VALUES, FLAT_STORAGE_WIPES_PENDING_KEY)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let started = read
+            .get(MISC_VALUES, "last_written".as_bytes())?
+            .is_some_and(|frontier| !frontier.is_empty());
+        drop(read);
+        let wipes_possible = self
+            .chain_config
+            .cancun_time
+            .is_none_or(|cancun| cancun > genesis_timestamp);
+        let regenerate = started && wipes_possible;
+        // This runs before anything starts the generator: on the next trie commit, or on
+        // `generate_flatkeyvalue`, which startup calls in full sync mode. In snap mode, which
+        // must not generate over a state still being downloaded, it waits for the commit.
+        let mut tx = self.backend.begin_write()?;
+        if regenerate {
+            warn!(
+                "Regenerating the flat key-value tables: they may hold storage slots that \
+                 contracts destroyed before Cancun left behind. Reads walk the trie until \
+                 the regeneration completes."
+            );
+            // An absent frontier makes the generator clear both tables and start over.
+            tx.delete(MISC_VALUES, "last_written".as_bytes())?;
+        }
+        tx.delete(MISC_VALUES, FLAT_STORAGE_WIPES_PENDING_KEY)?;
+        tx.commit()?;
+        if regenerate {
+            // As `Store::from_backend` loads an absent frontier.
+            *self
+                .last_computed_flatkeyvalue
+                .write()
+                .map_err(|_| StoreError::LockError)? = vec![0u8; 64];
+            self.fkv_complete.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -5680,8 +5747,9 @@ impl Store {
         let state_trie = self.open_state_trie(state_root)?;
         let address_path = hash_address_fixed(&address);
         let proof = state_trie.get_proof(address_path.as_bytes())?;
+        // The account the proof proves, off the same nodes, not a flat row read separately.
         let account_opt = state_trie
-            .get(address_path.as_bytes())?
+            .get_from_nodes(address_path.as_bytes())?
             .map(|encoded_state| AccountState::decode(&encoded_state))
             .transpose()?;
 
@@ -5757,7 +5825,8 @@ impl Store {
         starting_slot: H256,
     ) -> Result<Option<impl Iterator<Item = (H256, U256)>>, StoreError> {
         let state_trie = self.open_locked_state_trie(state_root)?;
-        let Some(account_rlp) = state_trie.get(hashed_address.as_bytes())? else {
+        // Off the trie's nodes, like the storage iterated below, so both come from one state.
+        let Some(account_rlp) = state_trie.get_from_nodes(hashed_address.as_bytes())? else {
             return Ok(None);
         };
         let storage_root = AccountState::decode(&account_rlp)?.storage_root;
@@ -6060,16 +6129,27 @@ impl Store {
     /// Opens a [`StateView`] of `state_root`, or `None` when the node does not
     /// hold that state.
     pub fn state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
-        // The order matters. The flat-key-value frontier only moves forward while
-        // it is generated, so reading it before the snapshot never has reads skip
-        // the trie for keys the snapshot has no flat value for yet. A commit
-        // writes the disk before it drops the committed layer from the cache, so
-        // taking the snapshot before the cache can pair an older disk with a newer
-        // cache, where the root then reads as not held, but never a newer disk with
-        // layers it has already absorbed, which would answer with newer state.
-        let last_written = self.last_written()?;
-        let read_view = self.backend.begin_snapshot_read()?;
-        let cache = self.gated_snapshot(state_root)?;
+        // The frontier, layers and disk snapshot are bound as for a batched flat read: a
+        // commit writes disk before it drops the layers it wrote from the cache, so a cache
+        // and snapshot taken around it can hold a layer older than the state on disk, and a
+        // read at that layer's root would fall through to the newer disk for every key the
+        // layers below it would have answered. Such a root is not held.
+        let (last_written, read_view, cache) = if state_root == EMPTY_TRIE_HASH {
+            (
+                self.last_written()?,
+                self.backend.begin_snapshot_read()?,
+                self.gated_snapshot(state_root)?,
+            )
+        } else {
+            match self.try_bind_flat_reads(state_root)? {
+                Ok(FlatReadView {
+                    last_written,
+                    trie_cache,
+                    disk,
+                }) => (last_written, disk, trie_cache),
+                Err(_) => return Ok(None),
+            }
+        };
         let state_trie = self.open_state_trie_shared(
             state_root,
             read_view.clone(),
@@ -6474,6 +6554,20 @@ impl Store {
     /// Keys the flat tables cannot answer are read from the trie through the same view, so
     /// both kinds of key in one batch come from the same state.
     fn bind_flat_reads(&self, state_root: H256) -> Result<FlatReadView, StoreError> {
+        self.try_bind_flat_reads(state_root)?.map_err(|disk_root| {
+            StoreError::Custom(format!(
+                "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
+                     which its layers do not lead to"
+            ))
+        })
+    }
+
+    /// [`Self::bind_flat_reads`], with the state on disk, when the layers of `state_root` do
+    /// not lead to it, as the error.
+    fn try_bind_flat_reads(
+        &self,
+        state_root: H256,
+    ) -> Result<Result<FlatReadView, H256>, StoreError> {
         // A root whose layer is still being built is read once the layer is in the cache.
         self.pending_trie_roots.wait_until_ready(state_root)?;
         let mut attempts = 0u32;
@@ -6512,18 +6606,15 @@ impl Store {
             #[cfg(test)]
             let reaches_disk = reaches_disk || FLAT_READ_CHECKS_OFF.get();
             if !reaches_disk {
-                return Err(StoreError::Custom(format!(
-                    "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
-                     which its layers do not lead to"
-                )));
+                return Ok(Err(disk_root));
             }
             #[cfg(test)]
             flat_read_view_bound();
-            return Ok(FlatReadView {
+            return Ok(Ok(FlatReadView {
                 last_written,
                 trie_cache,
                 disk,
-            });
+            }));
         }
     }
 
@@ -12415,6 +12506,214 @@ mod wiped_storage_tests {
         assert_eq!(list.state_trie_hash, expected.state_trie_hash);
     }
 
+    /// Waits until the flat-key-value generator has finished.
+    fn wait_generated(store: &Store) {
+        let started = std::time::Instant::now();
+        while !store.flatkeyvalue_fully_generated().unwrap() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "the flat tables were not regenerated"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A database where a contract was destroyed before Cancun and redeployed, both by an
+    /// earlier binary, holds flat rows for slots the new contract never wrote. Starting on a
+    /// chain with forks before Cancun SHALL have the flat tables regenerated once, after the
+    /// v4 → v5 migration marked them, reads walking the trie meanwhile; a chain that starts
+    /// at Cancun keeps them, and a database the migration did not mark is left alone.
+    #[test]
+    fn flat_tables_from_before_the_fix_are_regenerated_on_chains_with_pre_cancun_forks() {
+        for (cancun_time, regenerates) in [(Some(100), true), (None, true), (Some(0), false)] {
+            let (mut store, _dir) = fkv_store();
+            store.chain_config.cancun_time = cancun_time;
+            let address = Address::from_low_u64_be(0x1234);
+            let (kept, stale) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+            let root = seed(&store, address, &[(kept, 5)]);
+            plant_flat_row(&store, address, stale, 7);
+            // The premise: the flat tables serve the stale row.
+            assert_eq!(
+                store.get_storage_at_root(root, address, stale).unwrap(),
+                Some(U256::from(7))
+            );
+
+            // Not marked: a database this binary created.
+            store
+                .regenerate_flat_tables_from_before_wipe_fix(0)
+                .unwrap();
+            assert!(store.flatkeyvalue_fully_generated().unwrap());
+            crate::migrations::MIGRATIONS[3](store.backend.as_ref()).unwrap();
+            store
+                .regenerate_flat_tables_from_before_wipe_fix(0)
+                .unwrap();
+            let context = format!("cancun at {cancun_time:?}");
+            if !regenerates {
+                assert!(store.flatkeyvalue_fully_generated().unwrap(), "{context}");
+                assert!(flat_row(&store, address, stale).is_some(), "{context}");
+                continue;
+            }
+            assert_reads(&store, root, address, stale, None, &context);
+            assert_reads(&store, root, address, kept, Some(U256::from(5)), &context);
+            store.generate_flatkeyvalue().unwrap();
+            wait_generated(&store);
+            assert_reads(&store, root, address, stale, None, &context);
+            assert_reads(&store, root, address, kept, Some(U256::from(5)), &context);
+            assert_eq!(flat_row(&store, address, stale), None, "{context}");
+
+            // Once only.
+            plant_flat_row(&store, address, stale, 7);
+            store
+                .regenerate_flat_tables_from_before_wipe_fix(0)
+                .unwrap();
+            assert!(store.flatkeyvalue_fully_generated().unwrap(), "{context}");
+        }
+    }
+
+    /// A commit writes disk before it drops the layers it wrote from the cache. A state
+    /// view taken in between, at the root of a layer older than the committed one, SHALL NOT
+    /// read through that layer into the newer disk: the root is not held then.
+    #[test]
+    fn a_state_view_does_not_pair_an_older_layer_with_a_newer_disk() {
+        let (store, _dir) = fkv_store();
+        let address = Address::from_low_u64_be(0x4321);
+        let slot = H256::from_low_u64_be(1);
+        let base = seed(&store, address, &[(slot, 7)]);
+        let mut tick = AccountUpdate::new(Address::from_low_u64_be(CLOCK));
+        tick.info = info(1);
+        let older = apply_layer(&store, base, 1, &[tick]);
+        let mut wipe = AccountUpdate::new(address);
+        wipe.info = info(1);
+        wipe.removed_storage = true;
+        wipe.added_storage
+            .insert(H256::from_low_u64_be(2), U256::from(2));
+        let newer = apply_layer(&store, older, 2, &[wipe]);
+
+        // The cache a reader cloned before the commit swapped it, with the disk after it.
+        let before = store.trie_cache.read().unwrap().clone();
+        commit(&store, newer);
+        *store.trie_cache.write().unwrap() = before;
+
+        if let Some(view) = store.state_view(older).unwrap() {
+            assert_eq!(
+                view.storage_at(address, slot).unwrap(),
+                Some(U256::from(7)),
+                "the older root read the newer disk"
+            );
+        }
+        let view = store.state_view(newer).unwrap().unwrap();
+        assert_eq!(view.storage_at(address, slot).unwrap(), None);
+    }
+
+    /// The old chain wrote a slot without a wipe; the new chain's first block wipes the
+    /// account. The reconciliation SHALL NOT write the pivot's rows of the account back
+    /// through the overlay's bridge.
+    #[test]
+    fn a_reconciliation_that_wipes_drops_the_pivot_rows_the_bridge_carries() {
+        let (store, _dir) = fkv_store();
+        let address = Address::from_low_u64_be(0x5678);
+        let slot = |n: u64| H256::from_low_u64_be(n);
+        let pivot = seed(&store, address, &[(slot(1), 7), (slot(2), 8)]);
+        let block = |parent: H256, number: u64, clock: u64, update: Option<AccountUpdate>| {
+            let mut tick = AccountUpdate::new(Address::from_low_u64_be(CLOCK));
+            tick.info = info(clock);
+            let updates: Vec<_> = update.into_iter().chain([tick]).collect();
+            let root = apply_layer(&store, parent, number, &updates);
+            commit(&store, root);
+            root
+        };
+        let mut write = AccountUpdate::new(address);
+        write.info = info(1);
+        write.added_storage.insert(slot(1), U256::from(1));
+        let old_1 = block(pivot, 1, 1, Some(write));
+        block(old_1, 2, 2, None);
+
+        store
+            .install_overlay_for_reorg(2, 1, |n| Some(H256::from_low_u64_be(n)))
+            .unwrap();
+        let mut wipe = AccountUpdate::new(address);
+        wipe.info = info(1);
+        wipe.removed_storage = true;
+        wipe.added_storage.insert(slot(3), U256::from(3));
+        let new_1 = block(pivot, 1, 101, Some(wipe));
+        wait_generated(&store);
+        for (s, value) in [(1, None), (2, None), (3, Some(3u64))] {
+            let context = format!("slot {s}");
+            assert_reads(
+                &store,
+                new_1,
+                address,
+                slot(s),
+                value.map(U256::from),
+                &context,
+            );
+            assert_eq!(
+                flat_row(&store, address, slot(s)).is_some(),
+                value.is_some(),
+                "{context}: flat row"
+            );
+        }
+    }
+
+    /// The old chain cleared every slot of an account without a wipe, so disk holds no row of
+    /// it; the new chain's first block wipes it, dropping the pivot's rows the overlay
+    /// restored. A second deep reorg back to the pivot SHALL read the pivot's slots again.
+    #[test]
+    fn a_second_reorg_restores_pivot_slots_a_reconciliation_wipe_dropped() {
+        let (store, _dir) = fkv_store();
+        let address = Address::from_low_u64_be(0x6789);
+        let slot = |n: u64| H256::from_low_u64_be(n);
+        let pivot = seed(&store, address, &[(slot(1), 7), (slot(2), 8)]);
+        let block = |parent: H256, number: u64, clock: u64, update: Option<AccountUpdate>| {
+            let mut tick = AccountUpdate::new(Address::from_low_u64_be(CLOCK));
+            tick.info = info(clock);
+            let updates: Vec<_> = update.into_iter().chain([tick]).collect();
+            let root = apply_layer(&store, parent, number, &updates);
+            commit(&store, root);
+            root
+        };
+        let mut clear = AccountUpdate::new(address);
+        clear.info = info(1);
+        clear.added_storage.insert(slot(1), U256::zero());
+        clear.added_storage.insert(slot(2), U256::zero());
+        let old_1 = block(pivot, 1, 1, Some(clear));
+        block(old_1, 2, 2, None);
+        wait_generated(&store);
+
+        store
+            .install_overlay_for_reorg(2, 1, |n| Some(H256::from_low_u64_be(n)))
+            .unwrap();
+        let mut wipe = AccountUpdate::new(address);
+        wipe.info = info(1);
+        wipe.removed_storage = true;
+        wipe.added_storage.insert(slot(3), U256::from(3));
+        let new_1 = block(pivot, 1, 101, Some(wipe));
+        block(new_1, 2, 102, None);
+        wait_generated(&store);
+
+        store
+            .install_overlay_for_reorg(2, 1, |n| Some(H256::from_low_u64_be(n)))
+            .unwrap();
+        let other_1 = block(pivot, 1, 201, None);
+        wait_generated(&store);
+        for (s, value) in [(1, Some(7u64)), (2, Some(8)), (3, None)] {
+            let context = format!("slot {s}");
+            assert_reads(
+                &store,
+                other_1,
+                address,
+                slot(s),
+                value.map(U256::from),
+                &context,
+            );
+            assert_eq!(
+                flat_row(&store, address, slot(s)).is_some(),
+                value.is_some(),
+                "{context}: flat row"
+            );
+        }
+    }
+
     const SLOTS: u64 = 4;
     const ACCOUNTS: u64 = 2;
     /// Bumped every block so no two blocks share a state root.
@@ -13552,5 +13851,139 @@ mod flat_batch_read_tests {
             assert_eq!(*bound, Some(account(a)), "account {a}");
             assert_eq!(*fresh, Some(account(a + REWRITTEN)), "account {a}");
         }
+    }
+}
+
+/// What regenerating the flat tables costs: how long the generator takes over a state of
+/// `FLAT_BENCH_ACCOUNTS` accounts with `FLAT_BENCH_SLOTS` slots each (defaults 100 000 and
+/// 4), on RocksDB, and how much slower reads are while it runs, when they walk the trie.
+/// Run with `--release --ignored --nocapture`.
+#[cfg(all(test, feature = "rocksdb"))]
+#[allow(clippy::unwrap_used)]
+mod flat_regeneration_cost {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn env(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    fn address(n: u64) -> Address {
+        Address::from_low_u64_be(n + 1)
+    }
+
+    fn slot(n: u64) -> H256 {
+        H256::from_low_u64_be(n + 1)
+    }
+
+    fn wait_generated(store: &Store) -> Duration {
+        let started = Instant::now();
+        while !store.flatkeyvalue_fully_generated().unwrap() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        started.elapsed()
+    }
+
+    /// Mean time of `reads` storage reads and as many account reads, at random keys.
+    fn read_latency(store: &Store, root: H256, accounts: u64, slots: u64) -> (Duration, Duration) {
+        const READS: u64 = 200_000;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 17
+        };
+        let keys: Vec<_> = (0..READS)
+            .map(|_| (address(next() % accounts), slot(next() % slots)))
+            .collect();
+        let started = Instant::now();
+        for (a, s) in &keys {
+            assert!(store.get_storage_at_root(root, *a, *s).unwrap().is_some());
+        }
+        let storage = started.elapsed() / READS as u32;
+        let started = Instant::now();
+        for (a, _) in &keys {
+            assert!(store.get_account_state_by_root(root, *a).unwrap().is_some());
+        }
+        (storage, started.elapsed() / READS as u32)
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn measure() {
+        let accounts = env("FLAT_BENCH_ACCOUNTS", 100_000);
+        let slots = env("FLAT_BENCH_SLOTS", 4);
+        let dir = std::env::var("FLAT_BENCH_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("flat-regeneration-cost"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(&dir, EngineType::RocksDB).unwrap();
+
+        let started = Instant::now();
+        let mut root = EMPTY_TRIE_HASH;
+        const CHUNK: u64 = 20_000;
+        for chunk in (0..accounts).step_by(CHUNK as usize) {
+            let mut state = store.open_direct_state_trie(root).unwrap();
+            for n in chunk..(chunk + CHUNK).min(accounts) {
+                let hashed = hash_address_fixed(&address(n));
+                let mut storage = store
+                    .open_direct_storage_trie(hashed, EMPTY_TRIE_HASH)
+                    .unwrap();
+                for s in 0..slots {
+                    storage
+                        .insert(
+                            hash_key_fixed(&slot(s)).to_vec(),
+                            U256::from(n * slots + s + 1).encode_to_vec(),
+                        )
+                        .unwrap();
+                }
+                storage.commit(&NativeCrypto).unwrap();
+                let account = AccountState {
+                    nonce: 1,
+                    storage_root: storage.hash_no_commit(&NativeCrypto),
+                    ..Default::default()
+                };
+                state
+                    .insert(hashed.as_bytes().to_vec(), account.encode_to_vec())
+                    .unwrap();
+            }
+            state.commit(&NativeCrypto).unwrap();
+            root = state.hash_no_commit(&NativeCrypto);
+        }
+        eprintln!(
+            "state: {accounts} accounts x {slots} slots built in {:.1?}",
+            started.elapsed()
+        );
+
+        // A database whose frontier is gone, as the startup repair leaves it.
+        store.generate_flatkeyvalue().unwrap();
+        let rebuild = wait_generated(&store);
+        eprintln!(
+            "regeneration: {:.1?} ({:.0} accounts/s, {:.0} rows/s)",
+            rebuild,
+            accounts as f64 / rebuild.as_secs_f64(),
+            (accounts * (slots + 1)) as f64 / rebuild.as_secs_f64()
+        );
+
+        let (storage_flat, account_flat) = read_latency(&store, root, accounts, slots);
+        // The generator has finished and exited; readers see the frontier a regeneration
+        // starts from.
+        *store.last_computed_flatkeyvalue.write().unwrap() = vec![0u8; 64];
+        store.fkv_complete.store(false, Ordering::Release);
+        let (storage_trie, account_trie) = read_latency(&store, root, accounts, slots);
+        eprintln!(
+            "storage read: {storage_flat:.2?} complete, {storage_trie:.2?} regenerating ({:.1}x)",
+            storage_trie.as_secs_f64() / storage_flat.as_secs_f64()
+        );
+        eprintln!(
+            "account read: {account_flat:.2?} complete, {account_trie:.2?} regenerating ({:.1}x)",
+            account_trie.as_secs_f64() / account_flat.as_secs_f64()
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
