@@ -36,7 +36,7 @@ impl L2BlockImporter {
     /// Creates the importer and starts importing queued blocks in the background.
     pub fn spawn(storage: Store, blockchain: Arc<Blockchain>, store_rollup: StoreRollup) -> Self {
         let importer = Self::default();
-        tokio::spawn(importer.clone().run(storage, blockchain, store_rollup));
+        spawned_rt::tasks::spawn(importer.clone().run(storage, blockchain, store_rollup));
         importer
     }
 
@@ -100,7 +100,7 @@ impl L2BlockImporter {
             // concedes. Every other bulk-import path in the tree (startup regeneration, RLP
             // import, L1 full sync, add_blocks_in_batch) already uses this entry point; the L2
             // importer was the one that did not.
-            tokio::task::spawn_blocking(move || {
+            spawned_rt::tasks::spawn_blocking(move || {
                 importer.add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD)
             })
             .await

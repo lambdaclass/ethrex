@@ -95,6 +95,7 @@ use serde::{
 };
 use serde_json::{Value, value::RawValue};
 use spawned_concurrency::tasks::ActorRef;
+use spawned_rt::tasks::timeout;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -110,7 +111,6 @@ use tokio::sync::{
     mpsc::{UnboundedSender, error::SendError, unbounded_channel},
     oneshot,
 };
-use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
@@ -755,8 +755,8 @@ pub async fn bind_api(
 
     // Periodically clean up the active filters for the filters endpoints.
     let filter_cancel = cancel_token.clone();
-    tokio::task::spawn(async move {
-        let mut interval = tokio::time::interval(FILTER_DURATION);
+    spawned_rt::tasks::spawn(async move {
+        let mut interval = spawned_rt::tasks::interval(FILTER_DURATION);
         let filters = active_filters.clone();
         loop {
             tokio::select! {
@@ -1134,7 +1134,7 @@ impl BoundRpc {
         let cancel_token = self.cancel_token;
         let mut timer_receiver = self.consensus_receiver;
         let consensus_cancel = cancel_token.clone();
-        tokio::spawn(async move {
+        spawned_rt::tasks::spawn(async move {
             loop {
                 tokio::select! {
                     result = timeout(Duration::from_secs(30), timer_receiver.changed()) => {
@@ -1319,6 +1319,9 @@ async fn ws_upgrade_handler(
 /// (not just Ctrl+C) is what makes the servers — the Engine API in particular — stop
 /// accepting requests on SIGTERM (e.g. `docker stop`) before the store is flushed, and lets
 /// a fatal subsystem abort the node.
+// Tokio's `ctrl_c` stays: this future handles a failed handler install, and
+// `spawned_rt::tasks::ctrl_c` panics on that error instead of returning it.
+#[allow(clippy::disallowed_methods)]
 pub async fn shutdown_signal(cancel_token: CancellationToken) {
     tokio::select! {
         result = tokio::signal::ctrl_c() => {
@@ -2750,7 +2753,7 @@ mod tests {
             response["result"].clone()
         };
         let next_result = async |out_rx: &mut tokio::sync::mpsc::Receiver<String>, id: &Value| {
-            let notification = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            let notification = spawned_rt::tasks::timeout(Duration::from_secs(10), out_rx.recv())
                 .await
                 .expect("timed out waiting for the notification")
                 .unwrap();
@@ -2951,10 +2954,11 @@ mod tests {
 
             let mut notified = Vec::new();
             for _ in &hash_ids {
-                let notification = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
-                    .await
-                    .expect("timed out waiting for the notification")
-                    .unwrap();
+                let notification =
+                    spawned_rt::tasks::timeout(Duration::from_secs(2), out_rx.recv())
+                        .await
+                        .expect("timed out waiting for the notification")
+                        .unwrap();
                 let notification: Value = serde_json::from_str(&notification).unwrap();
                 assert_eq!(notification["method"], "eth_subscription");
                 assert_eq!(notification["params"]["result"], format!("{hash:#x}"));
@@ -2964,10 +2968,11 @@ mod tests {
                 assert!(notified.contains(id), "{id} not notified");
             }
 
-            let notification = tokio::time::timeout(Duration::from_secs(2), full_out_rx.recv())
-                .await
-                .expect("timed out waiting for the notification")
-                .unwrap();
+            let notification =
+                spawned_rt::tasks::timeout(Duration::from_secs(2), full_out_rx.recv())
+                    .await
+                    .expect("timed out waiting for the notification")
+                    .unwrap();
             let notification: Value = serde_json::from_str(&notification).unwrap();
             assert_eq!(notification["params"]["subscription"], full_id);
             let by_hash = map_http_requests(

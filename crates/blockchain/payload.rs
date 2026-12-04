@@ -55,7 +55,7 @@ use tracing::{debug, warn};
 
 #[derive(Debug)]
 pub struct PayloadBuildTask {
-    task: tokio::task::JoinHandle<Result<PayloadBuildResult, ChainError>>,
+    task: spawned_rt::tasks::JoinHandle<Result<PayloadBuildResult, ChainError>>,
     cancel: CancellationToken,
 }
 
@@ -442,7 +442,7 @@ impl Blockchain {
     /// finishing `engine_getPayload`.
     pub async fn get_payload(&self, payload_id: u64) -> Result<PayloadBuildResult, ChainError> {
         let payloads = self.payloads.clone();
-        tokio::spawn(async move {
+        spawned_rt::tasks::spawn(async move {
             let (task_to_finish, notify_tx, my_token, mut waiter_rx) = {
                 let mut guard = payloads.lock().await;
                 let idx = guard
@@ -525,7 +525,7 @@ impl Blockchain {
         let self_clone = self.clone();
         let cancel_token = CancellationToken::new();
         let cancel_token_clone = cancel_token.clone();
-        let payload_build_task = tokio::task::spawn(async move {
+        let payload_build_task = spawned_rt::tasks::spawn(async move {
             self_clone
                 .build_payload_loop(payload, cancel_token_clone)
                 .await
@@ -566,13 +566,13 @@ impl Blockchain {
             tokio::select! {
                 _ = notified => {}
                 _ = cancel_token.cancelled() => break,
-                _ = tokio::time::sleep(remaining) => break,
+                _ = spawned_rt::tasks::sleep(remaining) => break,
             }
             let payload = payload.clone();
             let self_clone = self.clone();
             let seq_before = self.mempool.tx_seq();
             let building_task =
-                tokio::task::spawn_blocking(move || self_clone.build_payload(payload));
+                spawned_rt::tasks::spawn_blocking(move || self_clone.build_payload(payload));
             // Cancel the current build process and return the previous payload if it is requested earlier
             // TODO(#5011): this doesn't stop the building task, but only keeps it running in the background,
             //   which wastes CPU resources.
@@ -619,7 +619,8 @@ impl Blockchain {
             && (!cancel_token.is_cancelled() || res.payload.body.transactions.is_empty())
         {
             let blockchain = self.clone();
-            match tokio::task::spawn_blocking(move || blockchain.build_payload(payload)).await {
+            match spawned_rt::tasks::spawn_blocking(move || blockchain.build_payload(payload)).await
+            {
                 Ok(Ok(final_res)) => res = final_res,
                 Ok(Err(err)) => {
                     warn!(%err, "Final payload rebuild failed; returning previous result")

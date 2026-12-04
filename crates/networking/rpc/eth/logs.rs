@@ -601,7 +601,7 @@ async fn bloom_matching_headers(
     from: BlockNumber,
     to: BlockNumber,
 ) -> Result<Vec<BlockHeader>, RpcErr> {
-    tokio::task::spawn_blocking(move || {
+    spawned_rt::tasks::spawn_blocking(move || {
         let mut matching = Vec::new();
         for block_num in from..=to {
             let block_header = storage
@@ -1780,7 +1780,7 @@ mod tests {
 
         let mut scan = Box::pin(fetch_logs_with_filter(&filter, storage.clone(), &limits));
         // Poll once: the query reserves its work and waits on its first header chunk.
-        let first_poll = tokio::time::timeout(std::time::Duration::ZERO, &mut scan).await;
+        let first_poll = spawned_rt::tasks::timeout(std::time::Duration::ZERO, &mut scan).await;
         assert!(first_poll.is_err(), "the scan should still be running");
         assert!(limits.work_budget.available_permits() < budget as usize);
 

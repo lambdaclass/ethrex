@@ -26,17 +26,15 @@ use ethrex_storage::{Store, error::StoreError};
 use ethrex_trie::{EMPTY_TRIE_HASH, Nibbles, Node};
 use rand::random;
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use spawned_rt::tasks::{JoinSet, yield_now};
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::{BinaryHeap, HashMap},
     sync::atomic::Ordering,
     time::Instant,
 };
-use tokio::{sync::mpsc::error::TryRecvError, task::JoinSet};
-use tokio::{
-    sync::mpsc::{Sender, error::TrySendError},
-    task::yield_now,
-};
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tracing::{debug, trace, warn};
 
 /// This struct stores the metadata we need when we request a node
@@ -203,7 +201,7 @@ pub async fn heal_storage_trie(
     > = JoinSet::new();
 
     let mut nodes_to_write: HashMap<H256, Vec<(Nibbles, Node)>> = HashMap::new();
-    let mut db_joinset = tokio::task::JoinSet::new();
+    let mut db_joinset = spawned_rt::tasks::JoinSet::new();
 
     // channel to send the tasks to the peers
     let (task_sender, mut task_receiver) =
@@ -407,7 +405,7 @@ async fn ask_peers_for_nodes(
             }
             *logged_no_free_peers_count -= 1;
             // Sleep for a bit to avoid busy polling
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(std::time::Duration::from_millis(10)).await;
             return;
         };
         // Pop the deepest STORAGE_BATCH_SIZE items from the heap.

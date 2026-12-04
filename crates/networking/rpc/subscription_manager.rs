@@ -604,7 +604,7 @@ pub fn spawn_pending_transactions_feed(
     manager: ActorRef<SubscriptionManager>,
     cancel_token: CancellationToken,
 ) {
-    tokio::spawn(async move {
+    spawned_rt::tasks::spawn(async move {
         loop {
             tokio::select! {
                 received = new_transactions.recv() => match received {
@@ -643,7 +643,7 @@ pub fn spawn_syncing_feed(
     let storage = context.storage.clone();
     let blockchain = context.blockchain.clone();
     let mut changes = storage.sync_status_changes();
-    tokio::spawn(async move {
+    spawned_rt::tasks::spawn(async move {
         let mut synced = false;
         let mut failing = false;
         loop {

@@ -97,6 +97,28 @@ jobs:
         run: cargo fmt --all -- --check
         working-directory: tooling
 
+  simulator:
+    # Keeps the crates actors use runnable on Spawned's deterministic simulator:
+    # a direct Tokio task or timer call there fails this job.
+    name: Deterministic simulation
+    runs-on: ubuntu-26.04
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.run_tests == 'true' }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Setup Rust Environment
+        uses: $/.github/actions/setup-rust
+        with:
+          components: clippy
+
+      - name: Lint direct Tokio calls (simulator build)
+        run: make lint-sim
+
   test:
     name: Test - ${{ matrix.runner }}
     needs: detect-changes

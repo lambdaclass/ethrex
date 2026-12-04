@@ -253,7 +253,7 @@ pub fn example_shared_local_node() -> SharedLocalNode {
 // ...
 // server_handle.abort();
 // ```
-pub async fn start_test_api() -> tokio::task::JoinHandle<()> {
+pub async fn start_test_api() -> spawned_rt::tasks::JoinHandle<()> {
     let http_addr: SocketAddr = "127.0.0.1:8500".parse().unwrap();
     let authrpc_addr: SocketAddr = "127.0.0.1:8501".parse().unwrap();
     let mut storage =
@@ -265,7 +265,7 @@ pub async fn start_test_api() -> tokio::task::JoinHandle<()> {
     let blockchain = Arc::new(Blockchain::for_test_harness(storage.clone()));
     let jwt_secret = Default::default();
     let shared_local_node = example_shared_local_node();
-    tokio::spawn(async move {
+    spawned_rt::tasks::spawn(async move {
         start_api(
             http_addr,
             None,
@@ -556,14 +556,14 @@ pub fn jwt_auth_header_for(context: &RpcApiContext) -> Option<TypedHeader<Author
 pub struct AuthRpcTestServer {
     pub addr: SocketAddr,
     stop: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
+    task: spawned_rt::tasks::JoinHandle<()>,
 }
 
 impl AuthRpcTestServer {
     /// Stop accepting connections and wait until every open one has closed.
     pub async fn shutdown(self) {
         self.stop.cancel();
-        tokio::time::timeout(Duration::from_secs(10), self.task)
+        spawned_rt::tasks::timeout(Duration::from_secs(10), self.task)
             .await
             .expect("Auth-RPC test server did not shut down within 10s")
             .unwrap();
@@ -605,7 +605,7 @@ pub async fn spawn_authrpc_server_with_timeouts(
     let addr = listener.local_addr().unwrap();
     let stop = CancellationToken::new();
     let stopped = stop.clone();
-    let task = tokio::spawn(async move {
+    let task = spawned_rt::tasks::spawn(async move {
         axum::serve(listener, router)
             .with_graceful_shutdown(async move { stopped.cancelled().await })
             .await
@@ -697,7 +697,7 @@ pub async fn read_response(stream: &mut tokio::net::TcpStream) -> (u16, String) 
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), read)
+    spawned_rt::tasks::timeout(Duration::from_secs(10), read)
         .await
         .expect("no response within 10s")
 }

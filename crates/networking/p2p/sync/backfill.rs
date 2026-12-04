@@ -12,7 +12,8 @@ use ethrex_blockchain::{Blockchain, BlockchainType};
 use ethrex_common::types::{BlockHeader, BlockNumber};
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{BackfilledBlock, Store};
-use tokio::time::{Duration, sleep};
+use spawned_rt::tasks::sleep;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 

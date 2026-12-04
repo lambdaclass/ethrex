@@ -69,7 +69,7 @@ pub(crate) async fn acquire_rpc_evm_permit(
         .map_err(|_| RpcErr::ServerError("RPC EVM execution queue full".to_string()))?;
     let wait_limit = timeout.unwrap_or(RPC_EVM_ACQUIRE_TIMEOUT);
     let exec_permit =
-        tokio::time::timeout(wait_limit, Arc::clone(rpc_evm_semaphore()).acquire_owned())
+        spawned_rt::tasks::timeout(wait_limit, Arc::clone(rpc_evm_semaphore()).acquire_owned())
             .await
             .map_err(|_| RpcErr::Internal(timeout_msg.to_string()))?
             .map_err(|_| RpcErr::Internal("RPC EVM semaphore closed".to_string()))?;
@@ -86,7 +86,7 @@ where
     F: FnOnce() -> Result<T, RpcErr> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
+    spawned_rt::tasks::spawn_blocking(move || {
         let _permit = permit;
         f()
     })
@@ -121,14 +121,14 @@ where
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let worker_cancelled = Arc::clone(&cancelled);
     let fut = async move {
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let _permit = permit;
             f(worker_cancelled)
         })
         .await
         .map_err(|_| RpcErr::Internal("Unexpected runtime error".to_string()))?
     };
-    match tokio::time::timeout(remaining, fut).await {
+    match spawned_rt::tasks::timeout(remaining, fut).await {
         Ok(res) => res,
         Err(_) => {
             cancelled.store(true, Ordering::Release);

@@ -390,7 +390,7 @@ impl PeerHandler {
                 }
                 logged_no_free_peers_count -= 1;
                 // Sleep a bit to avoid busy polling
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
                 continue;
             };
 
@@ -409,13 +409,13 @@ impl PeerHandler {
                 // Queue drained but in-flight tasks haven't returned yet.
                 // Drop the permit we just acquired (end of scope) and yield
                 // so the result receive path gets a chance to run.
-                tokio::task::yield_now().await;
+                spawned_rt::tasks::yield_now().await;
                 continue;
             };
             let tx = task_sender.clone();
             debug!("Downloader {peer_id} is now busy");
 
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 trace!(
                     "Sync Log 5: Requesting block headers from peer {peer_id}, chunk_limit: {chunk_limit}"
                 );
