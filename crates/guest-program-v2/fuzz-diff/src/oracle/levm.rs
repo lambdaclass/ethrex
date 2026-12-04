@@ -27,7 +27,7 @@
 //! `fuzzed_fork`, `fuzzed_tx_type`): a variant added to LEVM fails this crate's build until the
 //! fuzzer says what it means.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
@@ -41,11 +41,18 @@ use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::{
     AccountState, AccountUpdate, BlobSchedule, Block, BlockBody, BlockHeader, ChainConfig, Code,
     CodeMetadata, ELASTICITY_MULTIPLIER, Fork, ForkBlobSchedule, Receipt, Transaction, TxType,
-    calc_excess_blob_gas,
+    calc_excess_blob_gas, calculate_base_fee_per_gas,
 };
-use ethrex_common::validation::{validate_block_access_list_size, validate_block_pre_execution};
+use ethrex_common::validation::{
+    validate_block_access_list_hash, validate_block_access_list_size, validate_block_pre_execution,
+    validate_supplied_block_access_list,
+};
 use ethrex_common::{Address as NAddress, H256, NativeCrypto, U256 as NU256};
 use ethrex_levm::errors::{ExceptionalHalt, PrecompileError};
+use ethrex_levm::opcodes::is_instruction;
+use ethrex_rlp::decode::RLPDecode;
+use ethrex_rlp::encode::RLPEncode;
+use ethrex_vm::tracing::OpcodeTracerConfig;
 use ethrex_vm::{BlockExecutionResult, Evm, EvmError, TxResult, TxStatus, VMError, VmDatabase};
 use primitives::{Address, B256, U256};
 
@@ -55,6 +62,7 @@ use crate::bal::{AccountBal, Bal};
 use crate::case::{
     Account, CHAIN_ID, Case, CaseFork, Env, World, block_hash, parse_address, parse_bytes,
 };
+use crate::diagnose::Step;
 use crate::outcome::{HaltKind, Log, Outcome, Status};
 
 pub struct Levm;
@@ -284,10 +292,56 @@ fn ignored() -> Vec<Address> {
         .collect()
 }
 
+/// The node's base fee for a child of a parent with the case's gas limit (`check_gas_limit`
+/// then holds), `fee` and `used` gas.
+fn child_fee(gas_limit: u64, used: u64, fee: u64) -> Option<u64> {
+    calculate_base_fee_per_gas(gas_limit, gas_limit, used, fee, ELASTICITY_MULTIPLIER)
+}
+
+/// The gas a parent with base fee `fee` must use for the node to give its child `child`, if any
+/// amount does: the fee is monotone in the gas used, so a binary search finds the least amount
+/// that reaches `child`.
+fn gas_for_fee(gas_limit: u64, fee: u64, child: u64) -> Option<u64> {
+    let (mut low, mut high) = (0, gas_limit);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if child_fee(gas_limit, middle, fee)? < child {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    (child_fee(gas_limit, low, fee)? == child).then_some(low)
+}
+
+/// The least `fee` for which `reaches(fee)` holds, `reaches` monotone over `0..=bound`.
+fn least(bound: u64, reaches: impl Fn(u64) -> bool) -> Option<u64> {
+    let (mut low, mut high) = (0, bound);
+    if !reaches(high) {
+        return None;
+    }
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if reaches(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    Some(low)
+}
+
 /// A parent the case's header can follow, for `validate_block_pre_execution`: the same gas
-/// limit, gas used at the target (so the base fee carries over unchanged), the block and second
-/// before, and a blob gas pair from which the node's own `calc_excess_blob_gas` gives the case's
-/// excess blob gas. `None` when no candidate does.
+/// limit, the block and second before, and a base fee, gas used, excess blob gas and blob gas
+/// used from which the node's own `calculate_base_fee_per_gas` and `calc_excess_blob_gas` give
+/// the case's base fee and excess blob gas.
+///
+/// The parent's base fee matters to the blob gas: EIP-7918 updates the excess one way when the
+/// parent's execution base fee prices blobs over their reserve, and another below it. So the
+/// search covers the extremes of the parent fees that can lead to the case's (the least, reached
+/// by a full parent, and the greatest, by an empty one) and the case's own, each with the
+/// parent gas used that gives the case's fee, and every blob count a parent can carry under both
+/// of EIP-7918's updates. `None` when no parent gives the case's header: no chain has it.
 fn parent(env: &Env, config: &ChainConfig) -> Option<BlockHeader> {
     let schedule = config.get_fork_blob_schedule(env.timestamp)?;
     let fork = config.fork(env.timestamp);
@@ -295,36 +349,56 @@ fn parent(env: &Env, config: &ChainConfig) -> Option<BlockHeader> {
     let target = u64::from(schedule.target) * gas_per_blob;
     let max = u64::from(schedule.max) * gas_per_blob;
     let excess = env.excess_blob_gas;
-    // (parent excess, parent blob gas used): none at all; a full parent, which both of
-    // EIP-7918's branches carry to the same excess; one from zero below the reserve price; and
-    // one at the target above it.
-    let candidates = [
-        Some((0, 0)),
-        (excess + target)
-            .checked_sub(max)
-            .map(|parent| (parent, max)),
-        (excess + target <= max).then_some((0, excess + target)),
-        excess
-            .checked_sub(target * (max - target) / max)
-            .map(|parent| (parent, target)),
-    ];
-    candidates
+    let (limit, child) = (env.gas_limit, env.base_fee);
+    let bound = child.saturating_mul(2).saturating_add(16);
+    let lowest = least(bound, |fee| {
+        child_fee(limit, limit, fee).is_some_and(|fee| fee >= child)
+    });
+    // The greatest fee an empty parent still lowers to the case's fee or under.
+    let highest = least(bound, |fee| {
+        child_fee(limit, 0, fee).is_none_or(|fee| fee > child)
+    })
+    .and_then(|fee| fee.checked_sub(1));
+    let mut fees: Vec<u64> = [Some(child), lowest, highest]
         .into_iter()
         .flatten()
-        .find_map(|(parent_excess, used)| {
-            let parent = BlockHeader {
-                ommers_hash: *DEFAULT_OMMERS_HASH,
-                number: env.number.checked_sub(1)?,
-                timestamp: env.timestamp.checked_sub(1)?,
-                gas_limit: env.gas_limit,
-                gas_used: env.gas_limit / ELASTICITY_MULTIPLIER,
-                base_fee_per_gas: Some(env.base_fee),
-                excess_blob_gas: Some(parent_excess),
-                blob_gas_used: Some(used),
-                ..BlockHeader::default()
-            };
-            (calc_excess_blob_gas(&parent, schedule, fork) == excess).then_some(parent)
-        })
+        .flat_map(|fee| fee.saturating_sub(2)..=fee.saturating_add(2))
+        .collect();
+    fees.sort_unstable();
+    fees.dedup();
+    let parents = fees.into_iter().filter_map(|fee| {
+        let used = gas_for_fee(limit, fee, child)?;
+        Some((fee, used))
+    });
+    for (fee, used) in parents {
+        for blobs in 0..=u64::from(schedule.max) {
+            let blob_gas = blobs * gas_per_blob;
+            // (parent excess) under EIP-7918's reserve-price update, under the plain one, and
+            // from nothing (an excess that the plain update floors at zero).
+            let candidates = [
+                excess.checked_sub(blob_gas * (max - target) / max),
+                (excess + target).checked_sub(blob_gas),
+                (excess == 0).then_some(0),
+            ];
+            for parent_excess in candidates.into_iter().flatten() {
+                let parent = BlockHeader {
+                    ommers_hash: *DEFAULT_OMMERS_HASH,
+                    number: env.number.checked_sub(1)?,
+                    timestamp: env.timestamp.checked_sub(1)?,
+                    gas_limit: limit,
+                    gas_used: used,
+                    base_fee_per_gas: Some(fee),
+                    excess_blob_gas: Some(parent_excess),
+                    blob_gas_used: Some(blob_gas),
+                    ..BlockHeader::default()
+                };
+                if calc_excess_blob_gas(&parent, schedule, fork) == excess {
+                    return Some(parent);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The block of the case's one transaction, its header the case's environment over `parent`.
@@ -361,10 +435,15 @@ fn block(case: &Case, parent: &BlockHeader, tx: Transaction) -> Block {
 /// What one path reports.
 struct Run {
     status: Status,
-    gas_spent: u64,
+    /// The receipt as the path produced it: its success bit, cumulative gas and logs are
+    /// reported from here, not rebuilt.
+    receipt: Receipt,
+    /// The block's gas as the path accounts it: the import's own `block_gas_used` (what
+    /// `validate_gas_used` checks against the header), the builder's `max(regular, state)`.
+    block_gas: u64,
+    /// The transaction's pre-refund gas and its state-gas share, per the gas breakdown.
     gas_used: u64,
     state_gas: u64,
-    logs: Vec<Log>,
     updates: Vec<AccountUpdate>,
     bal: Option<BlockAccessList>,
     output: Option<Vec<u8>>,
@@ -414,18 +493,26 @@ fn import(case: &Case, block: &Block) -> PathResult {
     let [breakdown] = result.tx_gas_breakdowns.as_slice() else {
         return Err(Some("import: no gas breakdown".into()));
     };
-    let status = match breakdown.status {
-        TxStatus::Success => Status::Success,
-        TxStatus::Revert => Status::Revert,
+    // The receipt's success bit is what the block commits to; the breakdown only tells a
+    // revert from a halt, and must say the same about success.
+    let status = match (receipt.succeeded, breakdown.status) {
+        (true, TxStatus::Success) => Status::Success,
+        (false, TxStatus::Revert) => Status::Revert,
         // Block import does not say which halt: the build path does.
-        TxStatus::Halt => Status::Failed,
+        (false, TxStatus::Halt) => Status::Failed,
+        (true, TxStatus::Revert | TxStatus::Halt) | (false, TxStatus::Success) => {
+            return Err(Some(format!(
+                "import: the receipt's success bit is {}, the gas breakdown says {:?}",
+                receipt.succeeded, breakdown.status
+            )));
+        }
     };
     Ok(Run {
         status,
-        gas_spent: receipt.cumulative_gas_used,
+        receipt: receipt.clone(),
+        block_gas: result.block_gas_used,
         gas_used: breakdown.gas_used,
         state_gas: breakdown.state_gas_used,
-        logs: logs(receipt),
         updates,
         bal,
         output: None,
@@ -496,12 +583,22 @@ fn build(case: &Case, block: &Block) -> PathResult {
     let updates = vm
         .get_state_transitions()
         .map_err(|error| Some(format!("build: state transitions: {error}")))?;
+    let status = status(&report.result, case.tx.to.as_ref());
+    if receipt.succeeded != (status == Status::Success) {
+        return Err(Some(format!(
+            "build: the receipt's success bit is {}, the transaction's result {status}",
+            receipt.succeeded
+        )));
+    }
+    // `apply_plain_transaction`'s accounting: EIP-8037's max of the two dimensions, which is
+    // the transaction's gas before Amsterdam (no state gas).
+    let regular = report.gas_used.saturating_sub(report.state_gas_used);
     Ok(Run {
-        status: status(&report.result, case.tx.to.as_ref()),
-        gas_spent: receipt.cumulative_gas_used,
+        status,
+        block_gas: regular.max(report.state_gas_used),
+        receipt,
         gas_used: report.gas_used,
         state_gas: report.state_gas_used,
-        logs: logs(&receipt),
         updates,
         bal: None,
         output: Some(report.output.to_vec()),
@@ -581,6 +678,7 @@ fn post(pre: &World, updates: &[AccountUpdate], ignore: &[Address]) -> Result<Wo
     Ok(post)
 }
 
+/// The list in its own order, so `bal::compare` sees any departure from EIP-7928's order.
 fn bal(list: &BlockAccessList, ignore: &[Address]) -> Bal {
     Bal {
         accounts: list
@@ -632,23 +730,71 @@ fn bal(list: &BlockAccessList, ignore: &[Address]) -> Bal {
             .collect(),
     }
     .without(ignore)
-    .sorted()
 }
 
-/// The report of one path as an outcome: the block's gas is its one transaction's.
+/// The report of one path as an outcome: the receipt's gas and logs and the path's own block
+/// gas, with the two dimensions from the gas breakdown.
 fn outcome(case: &Case, run: &Run, ignore: &[Address]) -> Result<Outcome, Error> {
-    let regular = run.gas_used.saturating_sub(run.state_gas);
     Ok(Outcome {
         status: run.status.clone(),
-        gas_used: run.gas_spent,
-        block_regular_gas: Some(regular),
+        gas_used: run.receipt.cumulative_gas_used,
+        block_regular_gas: Some(run.gas_used.saturating_sub(run.state_gas)),
         block_state_gas: Some(run.state_gas),
-        block_gas: regular.max(run.state_gas),
+        block_gas: run.block_gas,
         output: run.output.clone(),
-        logs: run.logs.clone(),
+        logs: logs(&run.receipt),
         post: post(&case.pre, &run.updates, ignore).map_err(Error::Failed)?,
         bal: run.bal.as_ref().map(|list| bal(list, ignore)),
     })
+}
+
+/// The list as a peer receives it with the block: the import's list encoded and decoded by
+/// the node's own RLP, which keeps the order it was sent in. It must pass the checks the node
+/// runs on a list it is handed (`validate_supplied_block_access_list`: canonical order, code
+/// sizes, the commitment) and on the list it computes (`validate_block_access_list_hash`:
+/// indices, size, the header's hash), with the header committing to the import's list.
+fn received(
+    block: &Block,
+    config: &ChainConfig,
+    list: &BlockAccessList,
+) -> Result<BlockAccessList, String> {
+    let commitment = list.compute_hash(&NativeCrypto);
+    let received = BlockAccessList::decode(&list.encode_to_vec())
+        .map_err(|error| format!("the import's block access list does not decode: {error}"))?;
+    validate_supplied_block_access_list(&received, Some(commitment), &NativeCrypto)
+        .map_err(|error| format!("the import's block access list as received: {error}"))?;
+    let mut header = block.header.clone();
+    header.block_access_list_hash = Some(commitment);
+    validate_block_access_list_hash(
+        &header,
+        config,
+        &received,
+        block.body.transactions.len(),
+        &NativeCrypto,
+    )
+    .map_err(|error| format!("the import's block access list: {error}"))?;
+    Ok(received)
+}
+
+/// The items the block's system calls put on the system accounts' entries, from the same
+/// block without its transaction.
+fn system_items(case: &Case, block: &Block, ignore: &[Address]) -> Result<u64, String> {
+    let mut empty = block.clone();
+    empty.body.transactions.clear();
+    empty.header.blob_gas_used = Some(0);
+    let mut vm = Evm::new_for_l1(Store::new(case), Arc::new(NativeCrypto));
+    let (_, list) = vm
+        .execute_block(&empty)
+        .map_err(|error| format!("the block without its transaction: {error}"))?;
+    let list = list.ok_or("the block without its transaction has no block access list")?;
+    Ok(BlockAccessList::from_accounts(
+        list.accounts()
+            .iter()
+            .filter(|account| ignore.contains(&from_address(&account.address)))
+            .cloned()
+            .collect(),
+    )
+    .item_count())
 }
 
 impl Oracle for Levm {
@@ -706,149 +852,278 @@ impl Oracle for Levm {
         }
         reported.status = built.status;
         reported.output = built.output;
-        if let Some(list) = &imported.bal {
-            // `Blockchain::execute_block` checks the list's size after execution
-            // (`validate_block_access_list_hash`); the header's hash is a placeholder, so the
-            // size check runs alone. The system contracts' entries are the harness's, not the
-            // case's: when the list fits the gas limit without them, no real chain has the case.
-            if validate_block_access_list_size(&block.header, &config, list).is_err() {
-                let own = BlockAccessList::from_accounts(
-                    list.accounts()
-                        .iter()
-                        .filter(|account| !ignore.contains(&from_address(&account.address)))
-                        .cloned()
-                        .collect(),
-                );
-                if validate_block_access_list_size(&block.header, &config, &own).is_ok() {
-                    return Err(Error::Unsupported(SYSTEM_ITEMS_OVER_CAP.into()));
-                }
-                return rejected();
+        let amsterdam = case.fork == CaseFork::Amsterdam;
+        let list = match (amsterdam, &imported.bal) {
+            (true, Some(list)) => list,
+            (false, None) => return Ok(reported),
+            (true, None) => {
+                return Err(Error::Failed(
+                    "the Amsterdam import produced no block access list".into(),
+                ));
             }
-            let (result, updates) = parallel(case, &block, list).map_err(Error::Failed)?;
-            let receipt = result
-                .receipts
-                .first()
-                .map(|receipt| (receipt.cumulative_gas_used, logs(receipt)));
-            if receipt != Some((imported.gas_spent, imported.logs.clone()))
-                || result.block_gas_used != reported.block_gas
+            (false, Some(_)) => {
+                return Err(Error::Failed(
+                    "the import produced a block access list before Amsterdam".into(),
+                ));
+            }
+        };
+        // `Blockchain::execute_block` checks the list's size after execution
+        // (`validate_block_access_list_hash`). The system contracts' entries are the
+        // harness's, not the case's: when the case's own entries fit the gas limit and the
+        // system calls add exactly what they add to the same block without the transaction,
+        // no real chain has the case. Anything more on a system account is not excused.
+        if validate_block_access_list_size(&block.header, &config, list).is_err() {
+            let (own, system): (Vec<_>, Vec<_>) = list
+                .accounts()
+                .iter()
+                .cloned()
+                .partition(|account| !ignore.contains(&from_address(&account.address)));
+            let own = BlockAccessList::from_accounts(own);
+            let system = BlockAccessList::from_accounts(system).item_count();
+            if validate_block_access_list_size(&block.header, &config, &own).is_ok()
+                && system == system_items(case, &block, &ignore).map_err(Error::Failed)?
             {
-                return Err(Error::Failed(format!(
-                    "parallel import differs: receipt {receipt:?} block gas {}, the import's \
-                     {} and {}",
-                    result.block_gas_used, imported.gas_spent, reported.block_gas
-                )));
+                return Err(Error::Unsupported(SYSTEM_ITEMS_OVER_CAP.into()));
             }
-            let mut parallel_report = reported.clone();
-            parallel_report.post = post(&case.pre, &updates, &ignore).map_err(Error::Failed)?;
-            if let Some(difference) = crate::outcome::compare(&reported, &parallel_report).first() {
-                return Err(Error::Failed(format!(
-                    "parallel import's state differs from the import's on {}: {} vs {}",
-                    difference.field, difference.left, difference.right
-                )));
-            }
+            return rejected();
+        }
+        let list = received(&block, &config, list).map_err(Error::Failed)?;
+        reported.bal = Some(bal(&list, &ignore));
+        let (result, updates) = parallel(case, &block, &list).map_err(Error::Failed)?;
+        if result.receipts != [imported.receipt.clone()]
+            || result.block_gas_used != imported.block_gas
+        {
+            return Err(Error::Failed(format!(
+                "parallel import differs: receipts {:?} block gas {}, the import's {:?} and {}",
+                result.receipts, result.block_gas_used, imported.receipt, imported.block_gas
+            )));
+        }
+        let mut parallel_report = reported.clone();
+        parallel_report.post = post(&case.pre, &updates, &ignore).map_err(Error::Failed)?;
+        if let Some(difference) = crate::outcome::compare(&reported, &parallel_report).first() {
+            return Err(Error::Failed(format!(
+                "parallel import's state differs from the import's on {}: {} vs {}",
+                difference.field, difference.left, difference.right
+            )));
         }
         Ok(reported)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use super::*;
-    use crate::case::call_case;
-    use crate::generate::{Target, generate_for};
-
-    /// The opcodes LEVM runs under `fork`, read from LEVM itself: each byte alone as the code
-    /// of a call, run through the executor above (block import), and every byte LEVM does not
-    /// halt on as an invalid opcode is one its table for the fork enables.
-    fn levm_opcodes(fork: CaseFork) -> BTreeSet<u8> {
-        (0..=u8::MAX)
-            .filter(|&op| {
-                let mut case = call_case(&[op], 100_000);
-                case.fork = fork;
-                let outcome = Levm
-                    .run(&case)
-                    .unwrap_or_else(|error| panic!("{op:#04x}: {error:?}"));
-                assert_ne!(outcome.status, Status::Rejected, "{op:#04x}");
-                outcome.status != Status::Halt(HaltKind::InvalidOpcode)
-            })
-            .collect()
+/// LEVM's opcode (EIP-3155) trace of the case's transaction, through the node's
+/// `debug_traceBlock` entry point (`Evm::trace_block_opcodes`), on the block `run` imports.
+/// `None` when LEVM does not run the case (`UNREACHABLE_HEADER`) or the node rejects its
+/// transaction.
+pub fn trace(case: &Case) -> Result<Option<Vec<Step>>, String> {
+    let config = chain_config(case.fork);
+    let Some(parent) = parent(&case.env, &config) else {
+        return Ok(None);
+    };
+    let Ok(tx) = Transaction::decode_canonical(&case.tx.encode()) else {
+        return Ok(None);
+    };
+    let block = block(case, &parent, tx);
+    if validate_block_pre_execution(&block, &parent, &config, ELASTICITY_MULTIPLIER).is_err() {
+        return Ok(None);
     }
+    let mut vm = Evm::new_for_l1(Store::new(case), Arc::new(NativeCrypto));
+    let cfg = OpcodeTracerConfig {
+        disable_stack: true,
+        disable_storage: true,
+        ..OpcodeTracerConfig::default()
+    };
+    let traces = match vm.trace_block_opcodes(&block, cfg) {
+        Ok(traces) => traces,
+        Err(error) => return rejection("trace", error).map_or(Ok(None), Err),
+    };
+    let [(_, trace)] = traces.as_slice() else {
+        return Err(format!("trace: {} transactions traced", traces.len()));
+    };
+    Ok(Some(
+        trace
+            .steps
+            .iter()
+            .map(|step| Step {
+                pc: step.pc,
+                op: step.op,
+                depth: u64::from(step.depth),
+                gas_cost: step.gas_cost,
+            })
+            .collect(),
+    ))
+}
 
-    /// The opcodes in `code`, instruction by instruction: push data and the immediates of
-    /// DUPN, SWAPN and EXCHANGE are skipped.
-    fn opcodes_of(code: &[u8], found: &mut BTreeSet<u8>) {
-        let mut pc = 0;
-        while let Some(&op) = code.get(pc) {
-            found.insert(op);
-            pc += 1 + match op {
-                0x60..=0x7f => usize::from(op - 0x5f),
-                0xe6..=0xe8 => 1,
-                _ => 0,
-            };
+/// LEVM's forks from Paris on, in the order the node schedules them: each fork's activation
+/// set one second after the one before, read back through `ChainConfig::fork`. The last is the
+/// latest fork LEVM has.
+pub fn levm_forks() -> Vec<Fork> {
+    let config = ChainConfig {
+        shanghai_time: Some(1),
+        cancun_time: Some(2),
+        prague_time: Some(3),
+        osaka_time: Some(4),
+        bpo1_time: Some(5),
+        bpo2_time: Some(6),
+        bpo3_time: Some(7),
+        bpo4_time: Some(8),
+        bpo5_time: Some(9),
+        amsterdam_time: Some(10),
+        hegota_time: Some(11),
+        lstar_time: Some(12),
+        ..chain_config(CaseFork::Bpo2)
+    };
+    let mut forks: Vec<Fork> = Vec::new();
+    let mut time = 0;
+    loop {
+        let fork = config.fork(time);
+        if forks.last() != Some(&fork) {
+            forks.push(fork);
+        }
+        match config.next_fork(time) {
+            Some(_) => time += 1,
+            None => break,
         }
     }
+    forks
+}
 
-    /// Every opcode LEVM's table enables under each fork the fuzzer runs, and every transaction
-    /// type LEVM knows that the fuzzer runs (`fuzzed_tx_type`), appears in the generated cases.
-    /// The lists come from LEVM, so an opcode or a type added to it fails this test until the
-    /// generator produces it (or, for a type, `fuzzed_tx_type` says why not).
+/// The instructions LEVM's table enables under `fork` (`ethrex_levm::opcodes::is_instruction`).
+pub fn instructions(fork: Fork) -> BTreeSet<u8> {
+    (0..=u8::MAX)
+        .filter(|&byte| is_instruction(fork, byte))
+        .collect()
+}
+
+/// The instructions LEVM has that the fuzzer does not run, each with why: the forks they come
+/// in are past the last one the guest's EVM and the pinned spec implement. The coverage test
+/// requires this to be exactly what LEVM's latest fork enables beyond the covered ones, so an
+/// instruction LEVM adds fails it until the generator runs it or it is listed here, and an
+/// entry LEVM drops fails it too.
+pub const NOT_FUZZED: [(u8, &str); 6] = [
+    (0xaa, HEGOTA_FRAMES),
+    (0xb0, HEGOTA_FRAMES),
+    (0xb1, HEGOTA_FRAMES),
+    (0xb2, HEGOTA_FRAMES),
+    (0xb3, HEGOTA_FRAMES),
+    (0xb4, HEGOTA_FRAMES),
+];
+
+const HEGOTA_FRAMES: &str = "EIP-8141 frame transaction instruction (APPROVE, TXPARAM, \
+    FRAMEDATALOAD, FRAMEDATACOPY, FRAMEPARAM, SIGPARAM): Hegota, after Amsterdam, where the \
+    guest's EVM and the pinned spec (tests-zkevm@v21.0.7) stop";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generate::{Target, generate_for};
+
     #[test]
-    fn the_generator_covers_every_opcode_and_transaction_type_levm_runs() {
-        const CASES_PER_TARGET: u64 = 400;
-        let fuzzed_forks: Vec<CaseFork> = [Fork::BPO2, Fork::Amsterdam]
-            .into_iter()
-            .map(|fork| fuzzed_fork(fork).unwrap())
+    fn levm_s_forks_run_from_paris_to_its_latest() {
+        let forks = levm_forks();
+        assert_eq!(forks.first(), Some(&Fork::Paris));
+        assert!(forks.contains(&Fork::BPO2) && forks.contains(&Fork::Amsterdam));
+        assert!(forks.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(forks.last(), Some(&Fork::LStar));
+    }
+
+    /// Every instruction LEVM's table enables under each fork the fuzzer runs is executed, and
+    /// every transaction type LEVM has that the fuzzer runs (`fuzzed_tx_type`) is accepted, in
+    /// the generated cases. Executed means LEVM's own tracer saw the instruction run in a
+    /// transaction the node accepted: code that is never reached, or a transaction that is
+    /// rejected, counts for nothing. Over every fork LEVM has, its latest included, what the
+    /// table enables beyond what is covered must be exactly `NOT_FUZZED`, and every type
+    /// `fuzzed_tx_type` turns away says why. The lists come from LEVM, so an instruction, a
+    /// type or a fork added to it fails this test, or the build, until the fuzzer covers it
+    /// or says why not.
+    #[test]
+    fn the_generator_covers_every_instruction_and_transaction_type_levm_runs() {
+        const CASES_PER_TARGET: u64 = 1_000;
+        let forks = levm_forks();
+        let fuzzed: Vec<(Fork, CaseFork)> = forks
+            .iter()
+            .filter_map(|&fork| Some((fork, fuzzed_fork(fork).ok()?)))
             .collect();
+        assert!(!fuzzed.is_empty());
         let wanted_types: BTreeSet<u8> = (0..=u8::MAX)
             .filter_map(TxType::from_u8)
             .filter_map(|tx_type| fuzzed_tx_type(tx_type).ok())
             .collect();
-        for fork in fuzzed_forks {
-            let enabled = levm_opcodes(fork);
-            // The probe reads the table: SLOTNUM and DUPN are Amsterdam's alone.
-            assert!(
-                enabled.len() > 140,
-                "{}: {} opcodes",
-                fork.name(),
-                enabled.len()
-            );
-            assert_eq!(
-                enabled.contains(&0x4b) && enabled.contains(&0xe6),
-                fork == CaseFork::Amsterdam
-            );
-            let mut generated = BTreeSet::new();
+        let mut covered = BTreeSet::new();
+        for &(fork, case_fork) in &fuzzed {
+            let enabled = instructions(fork);
+            let mut executed = BTreeSet::new();
             let mut types = BTreeSet::new();
             for target in Target::ALL {
                 for index in 0..CASES_PER_TARGET {
-                    let case = generate_for(target, fork, 1, index);
+                    let case = generate_for(target, case_fork, 1, index);
+                    let steps = trace(&case)
+                        .unwrap_or_else(|error| panic!("{} {index}: {error}", target.name()));
+                    let Some(steps) = steps else { continue };
                     types.insert(case.tx.tx_type);
-                    for account in case.pre.values() {
-                        opcodes_of(&account.code, &mut generated);
-                    }
-                    if case.tx.to.is_none() {
-                        opcodes_of(&case.tx.data, &mut generated);
-                    }
+                    executed.extend(steps.iter().map(|step| step.op));
                 }
             }
             let missing: Vec<String> = enabled
-                .difference(&generated)
+                .difference(&executed)
                 .map(|op| format!("{op:#04x}"))
                 .collect();
             assert!(
                 missing.is_empty(),
-                "{}: LEVM runs opcodes the generator never emits: {}",
-                fork.name(),
+                "{fork:?}: LEVM enables instructions no accepted generated transaction executes: {}",
                 missing.join(" ")
             );
             let missing: Vec<&u8> = wanted_types.difference(&types).collect();
             assert!(
                 missing.is_empty(),
-                "{}: transaction types LEVM runs that the generator never emits: {missing:?}",
-                fork.name()
+                "{fork:?}: transaction types LEVM runs that no generated transaction it accepts \
+                 has: {missing:?}"
+            );
+            covered.extend(enabled.intersection(&executed).copied());
+        }
+        let not_fuzzed: BTreeSet<u8> = NOT_FUZZED.iter().map(|(op, _)| *op).collect();
+        for &fork in &forks {
+            let uncovered: BTreeSet<u8> =
+                instructions(fork).difference(&covered).copied().collect();
+            let acknowledged: BTreeSet<u8> = not_fuzzed
+                .iter()
+                .copied()
+                .filter(|&op| is_instruction(fork, op))
+                .collect();
+            assert_eq!(
+                uncovered, acknowledged,
+                "{fork:?}: the instructions LEVM enables that the fuzzer does not cover are not \
+                 the ones NOT_FUZZED lists"
             );
         }
+        let latest = *forks.last().unwrap();
+        assert!(
+            not_fuzzed.iter().all(|&op| is_instruction(latest, op)),
+            "NOT_FUZZED lists an instruction LEVM's latest fork ({latest:?}) does not have"
+        );
+        for tx_type in (0..=u8::MAX).filter_map(TxType::from_u8) {
+            if let Err(why) = fuzzed_tx_type(tx_type) {
+                assert!(!why.is_empty(), "{tx_type:?}");
+            }
+        }
+    }
+
+    /// Codex's example: a child at base fee 17 with one blob's excess follows a parent at fee
+    /// 16 that used its blob target and a little more than its gas target.
+    #[test]
+    fn a_parent_with_another_base_fee_reaches_the_case_s_header() {
+        let mut case = crate::case::call_case(&[0x00], 0);
+        case.env.base_fee = 17;
+        case.env.excess_blob_gas = u64::from(GAS_PER_BLOB);
+        let config = chain_config(case.fork);
+        let parent = parent(&case.env, &config).expect("a parent");
+        assert_eq!(
+            child_fee(
+                case.env.gas_limit,
+                parent.gas_used,
+                parent.base_fee_per_gas.unwrap()
+            ),
+            Some(17)
+        );
     }
 
     /// The forks the fuzzer runs are the ones `CaseFork` has.

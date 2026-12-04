@@ -208,14 +208,16 @@ jobs:
 
   # The transaction-level differential fuzzer (crates/guest-program-v2/fuzz-diff), with this
   # tree's LEVM run through the node's block execution entry points beside the guest's EVM and
-  # revm. Its quick test runs a fixed seed; the nightly `daily_difffuzz_levm.yaml` runs the long
-  # campaign and checks that the planted bugs below are caught. fuzz-diff is its own workspace on
-  # its own toolchain, so this job does not share the l1 cache pool.
+  # revm, and the execution spec adjudicating. Its quick test runs a fixed seed; the nightly
+  # `daily_difffuzz_levm.yaml` runs the long campaign and checks that the planted bugs below are
+  # caught. fuzz-diff is its own workspace on its own toolchain, so this job does not share the l1
+  # cache pool. Cold cache, the whole job takes about 6 to 9 minutes.
   difffuzz-levm:
     name: Differential fuzz LEVM (quick)
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: crates/guest-program-v2
@@ -230,6 +232,7 @@ jobs:
         run: |
           for p in crates/guest-program-v2/fuzz-diff/planted/*.patch; do
             git apply --check "$p" || { echo "::error file=$p::no longer applies; regenerate it against this tree"; exit 1; }
+            grep -q '^Expect: ' "$p" || { echo "::error file=$p::has no Expect: line naming what the quick run must report"; exit 1; }
           done
 
       - name: Free Disk Space
@@ -257,8 +260,20 @@ jobs:
           cargo fmt -p fuzz-diff -- --check
           cargo clippy --release -p fuzz-diff --all-targets -- -D warnings
 
+      # The adjudicator: the quick run fails a disagreement an exclusion covers unless the spec
+      # confirms it.
+      - name: Cache the execution spec
+        uses: actions/cache@v5.1.0
+        with:
+          path: ~/fuzz-diff-spec
+          key: fuzz-diff-spec-tests-zkevm-v21.0.7-uv-0.13.9-py3.12-${{ runner.os }}
+
+      - name: Install the execution spec
+        working-directory: .
+        run: .github/scripts/setup-fuzz-diff-spec.sh "$HOME/fuzz-diff-spec"
+
       # The unit tests (exclusions against the real executors, the generator's coverage of
-      # every opcode and transaction type LEVM runs), the kept crashers, and the quick run.
+      # every instruction and transaction type LEVM runs), the kept crashers, and the quick run.
       - name: Run fuzz-diff's tests and the quick differential run
         run: cargo test --release -p fuzz-diff -- --nocapture
 
