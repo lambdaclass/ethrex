@@ -56,6 +56,10 @@ pub struct SyncManager {
     last_fcu_head: Arc<Mutex<H256>>,
     store: Store,
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
+    /// Main Tokio runtime handle captured at startup so `start_sync` always spawns sync
+    /// cycles onto the main runtime even when triggered by `engine_forkchoiceUpdated` on the
+    /// dedicated Auth-RPC runtime.
+    runtime: tokio::runtime::Handle,
 }
 
 impl SyncManager {
@@ -166,6 +170,7 @@ impl SyncManager {
             last_fcu_head,
             store: store.clone(),
             diagnostics,
+            runtime: tokio::runtime::Handle::current(),
         };
         // If the node was in the middle of a sync and then re-started we must resume syncing
         // Otherwise we will incorreclty assume the node is already synced and work on invalid state
@@ -275,7 +280,7 @@ impl SyncManager {
         let last_fcu_head = self.last_fcu_head.clone();
         let diagnostics = self.diagnostics.clone();
 
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             // If we can't get hold of the syncer, then it means that there is an active sync in process
             let Ok(mut syncer) = syncer.try_lock() else {
                 return;

@@ -112,6 +112,8 @@ use tokio::sync::{
 };
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, Registry, reload};
@@ -290,6 +292,51 @@ type BlockWorkerMessage = (
     Option<BlockHeader>,
 );
 
+/// Coordinates detached `engine_newPayload` classifier task admission and shutdown drain.
+///
+/// Once [`Self::close_and_drain`] sets `closed = true`, no late connection handler (even
+/// one still alive after the HTTP drain deadline) can reserve a new token and enqueue a
+/// block or write to the store. If any classifier task is still pending when
+/// `drain_timeout` expires (e.g. on the shared-runtime fallback), `force_cancel` aborts
+/// it before returning so it cannot race with `store.shutdown()`.
+#[derive(Clone, Default)]
+pub(crate) struct AuthRpcClassifierGate {
+    closed: Arc<Mutex<bool>>,
+    tasks: TaskTracker,
+    force_cancel: CancellationToken,
+}
+
+impl AuthRpcClassifierGate {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn try_reserve(&self) -> Option<(TaskTrackerToken, CancellationToken)> {
+        let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed {
+            return None;
+        }
+        Some((self.tasks.token(), self.force_cancel.clone()))
+    }
+
+    async fn close_and_drain(&self, drain_timeout: Duration) {
+        {
+            let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+            *closed = true;
+            self.tasks.close();
+        }
+        if timeout(drain_timeout, self.tasks.wait()).await.is_err() {
+            warn!(
+                remaining = self.tasks.len(),
+                timeout_secs = drain_timeout.as_secs(),
+                "Auth-RPC classifier tasks did not finish before deadline; cancelling remaining tasks"
+            );
+            self.force_cancel.cancel();
+            let _ = timeout(AUTHRPC_HANDLER_CANCEL_GRACE, self.tasks.wait()).await;
+        }
+    }
+}
+
 /// Hands blocks to the block executor thread, and tracks the ones being executed so a
 /// re-sent `engine_newPayload` waits for the running execution instead of queueing its
 /// block again.
@@ -297,6 +344,7 @@ type BlockWorkerMessage = (
 pub struct BlockWorkerChannel {
     sender: UnboundedSender<BlockWorkerMessage>,
     in_flight: Arc<InFlightPayloads>,
+    classifier_gate: AuthRpcClassifierGate,
 }
 
 impl BlockWorkerChannel {
@@ -307,6 +355,16 @@ impl BlockWorkerChannel {
 
     pub(crate) fn in_flight(&self) -> &Arc<InFlightPayloads> {
         &self.in_flight
+    }
+
+    /// Reserves a tracked classifier/write slot before enqueuing a block or writing to
+    /// storage. Returns `None` once Auth-RPC has closed admission for shutdown.
+    pub(crate) fn try_reserve_classifier(&self) -> Option<(TaskTrackerToken, CancellationToken)> {
+        self.classifier_gate.try_reserve()
+    }
+
+    pub(crate) fn classifier_gate(&self) -> &AuthRpcClassifierGate {
+        &self.classifier_gate
     }
 }
 
@@ -648,6 +706,7 @@ pub fn start_block_executor(
     let block_worker_channel = BlockWorkerChannel {
         sender: block_worker_channel,
         in_flight: Arc::default(),
+        classifier_gate: AuthRpcClassifierGate::new(),
     };
     (block_worker_channel, executor)
 }
@@ -731,6 +790,7 @@ pub async fn bind_api(
     // The node runs for the lifetime of the process, so the executor thread is
     // left detached; only test harnesses join it (see `test_utils::TestContext`).
     let (block_worker_channel, _executor) = start_block_executor(blockchain.clone());
+    let authrpc_classifier_gate = block_worker_channel.classifier_gate().clone();
     let service_context = RpcApiContext {
         storage,
         blockchain,
@@ -857,6 +917,8 @@ pub async fn bind_api(
         http: (http_listener, http_router),
         authrpc: (authrpc_listener, authrpc_router),
         ws: ws_bound,
+        authrpc_classifier_gate,
+        authrpc_done: CancellationToken::new(),
         consensus_receiver: timer_receiver,
         cancel_token,
     })
@@ -1117,6 +1179,12 @@ pub struct BoundRpc {
     authrpc: (TcpListener, Router),
     /// Present only when WebSocket runs on its own listener (i.e. not merged onto HTTP).
     ws: Option<(TcpListener, Router)>,
+    /// Gates and tracks detached `engine_newPayload` classification tasks so Auth-RPC
+    /// shutdown drains them instead of cancelling bad-block/sync side effects.
+    authrpc_classifier_gate: AuthRpcClassifierGate,
+    /// Cancelled as soon as Auth-RPC has finished draining connections, handlers,
+    /// classifiers, and runtime teardown — independent of public HTTP/WS server shutdown.
+    authrpc_done: CancellationToken,
     /// Receiver for the consensus-liveness monitor; its sender lives in the Auth-RPC
     /// handler state and drops when the servers stop.
     consensus_receiver: tokio::sync::watch::Receiver<()>,
@@ -1126,6 +1194,13 @@ pub struct BoundRpc {
 }
 
 impl BoundRpc {
+    /// Returns a token cancelled once the Auth-RPC server has finished draining
+    /// connections, handlers, detached payload classifiers, and dedicated runtime
+    /// teardown — independent of public HTTP/WS connections.
+    pub fn authrpc_done(&self) -> CancellationToken {
+        self.authrpc_done.clone()
+    }
+
     /// Serves every bound listener until graceful shutdown, returning the first serve
     /// error so the caller can treat a runtime serve failure as fatal.
     pub async fn serve(self) -> Result<(), RpcErr> {
@@ -1159,9 +1234,19 @@ impl BoundRpc {
             .into_future();
 
         let (authrpc_listener, authrpc_router) = self.authrpc;
-        let authrpc_server = axum::serve(authrpc_listener, authrpc_router)
-            .with_graceful_shutdown(shutdown_signal(cancel_token.clone()))
-            .into_future();
+        let authrpc_done = self.authrpc_done;
+        let authrpc_classifier_gate = self.authrpc_classifier_gate;
+        let authrpc_cancel = cancel_token.clone();
+        let authrpc_server = async move {
+            let _done_guard = authrpc_done.drop_guard();
+            serve_authrpc_isolated(
+                authrpc_listener,
+                authrpc_router,
+                authrpc_cancel,
+                authrpc_classifier_gate,
+            )
+            .await
+        };
 
         if let Some((ws_listener, ws_router)) = self.ws {
             let ws_server = axum::serve(ws_listener, ws_router)
@@ -1174,6 +1259,382 @@ impl BoundRpc {
                 .map_err(|e| RpcErr::Internal(e.to_string()))?;
         }
         Ok(())
+    }
+}
+
+/// Worker count for the dedicated Auth-RPC Tokio runtime. Engine API traffic is low-QPS
+/// (`engine_getBlobs`, `engine_newPayload`, `engine_forkchoiceUpdated`) and delegates block
+/// execution to `block_executor`, so two workers give full concurrency between concurrent
+/// `getBlobs` and `newPayload` calls while isolating Auth-RPC from P2P and public RPC load.
+const AUTHRPC_RUNTIME_WORKERS: usize = 2;
+
+/// Maximum time `axum::serve` on Auth-RPC may spend draining open HTTP connections after
+/// shutdown is signalled before cancelling remaining handlers and forcing teardown.
+const AUTHRPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Grace period after cancelling in-flight Auth-RPC handlers on drain timeout to confirm
+/// handler futures have dropped before closing the classifier gate.
+const AUTHRPC_HANDLER_CANCEL_GRACE: Duration = Duration::from_secs(1);
+
+/// Maximum time Auth-RPC waits for detached `engine_newPayload` classification tasks to
+/// finish after HTTP connections have drained.
+const AUTHRPC_CLASSIFIER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time the dedicated Auth-RPC runtime waits for in-flight blocking tasks during
+/// shutdown after `axum::serve` and classifier tasks finish draining.
+const AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on total Auth-RPC shutdown time (connection drain + handler cancel grace +
+/// classifier drain + classifier cancel grace + runtime blocking shutdown + margin). Used
+/// by node shutdown so the database is not flushed/closed while Auth-RPC classifiers or
+/// handlers are still running.
+pub const AUTHRPC_MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(
+    AUTHRPC_DRAIN_TIMEOUT.as_secs()
+        + AUTHRPC_HANDLER_CANCEL_GRACE.as_secs()
+        + AUTHRPC_CLASSIFIER_DRAIN_TIMEOUT.as_secs()
+        + AUTHRPC_HANDLER_CANCEL_GRACE.as_secs()
+        + AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT.as_secs()
+        + 1,
+);
+
+/// Startup handshake result from the dedicated Auth-RPC runtime OS thread.
+enum AuthRpcStartup {
+    /// Dedicated runtime started and registered the TCP listener cleanly.
+    Ready,
+    /// Runtime build failed or panicked while `(std_listener, authrpc_router)` is still
+    /// available in the shared payload slot for fallback onto the shared Tokio runtime.
+    Fallback(String),
+    /// Listener registration failed after taking ownership of `std_listener`; surface the
+    /// underlying `io::Error` directly.
+    Fatal(std::io::Error),
+}
+
+/// Aborts a spawned helper task when dropped so early returns or future cancellation never
+/// leave detached tasks behind.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn serve_axum_with_bounded_drain(
+    listener: TcpListener,
+    router: Router,
+    shutdown: CancellationToken,
+    drain_timeout: Duration,
+    label: &str,
+) -> Result<(), std::io::Error> {
+    let force_cancel = CancellationToken::new();
+    let active_requests = TaskTracker::new();
+    let layer_cancel = force_cancel.clone();
+    let layer_requests = active_requests.clone();
+    // Wrap the router so that if graceful draining hits `drain_timeout`, cancelling
+    // `force_cancel` immediately aborts every active request handler (including on the
+    // shared-runtime fallback) and prevents any late keep-alive request from reaching
+    // `next.run(req)` or writing to the store after shutdown returns.
+    let router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let cancel = layer_cancel.clone();
+        let requests = layer_requests.clone();
+        async move {
+            // Acquire the request token *before* checking `cancel` so shutdown's
+            // `cancel() -> close() -> wait()` ordering guarantees no handler can enter
+            // `next.run(req)` after `active_requests.wait()` returns.
+            let _req_token = requests.token();
+            if cancel.is_cancelled() {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                resp = next.run(req) => resp,
+            }
+        }
+    }));
+
+    let drain_shutdown = shutdown.clone();
+    let serve_fut = axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .into_future();
+    let drain_deadline = async move {
+        drain_shutdown.cancelled().await;
+        tokio::time::sleep(drain_timeout).await;
+    };
+    let serve_res = tokio::select! {
+        res = serve_fut => res,
+        () = drain_deadline => {
+            warn!(
+                timeout_secs = drain_timeout.as_secs(),
+                "{label} did not finish draining connections before deadline; cancelling remaining handlers"
+            );
+            Ok(())
+        }
+    };
+    force_cancel.cancel();
+    active_requests.close();
+    if timeout(AUTHRPC_HANDLER_CANCEL_GRACE, active_requests.wait())
+        .await
+        .is_err()
+    {
+        warn!(
+            remaining = active_requests.len(),
+            "{label} still had active request handlers after cancel grace period"
+        );
+    }
+    serve_res
+}
+
+async fn serve_authrpc_fallback(
+    std_listener: std::net::TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+    drain_timeout: Duration,
+    classifier_drain_timeout: Duration,
+) -> Result<(), std::io::Error> {
+    let listener = TcpListener::from_std(std_listener)?;
+    let fallback_shutdown = CancellationToken::new();
+    let _shutdown_guard = fallback_shutdown.clone().drop_guard();
+    let signal_shutdown = fallback_shutdown.clone();
+    let _signal_forwarder = AbortOnDrop(tokio::spawn(async move {
+        shutdown_signal(cancel_token).await;
+        signal_shutdown.cancel();
+    }));
+    let res = serve_axum_with_bounded_drain(
+        listener,
+        authrpc_router,
+        fallback_shutdown,
+        drain_timeout,
+        "Auth-RPC fallback server",
+    )
+    .await;
+    classifier_gate
+        .close_and_drain(classifier_drain_timeout)
+        .await;
+    res
+}
+
+/// Serves Auth-RPC on its own dedicated Tokio runtime and OS epoll IO driver so P2P gossip,
+/// public HTTP/WS RPC, or Tokio LIFO-slot scheduling on the main runtime can never stall
+/// `engine_newPayload` or `engine_getBlobs`.
+///
+/// Falls back cleanly to serving on the current Tokio runtime if spawning the dedicated
+/// runtime thread or building its Tokio runtime fails or panics.
+async fn serve_authrpc_isolated(
+    authrpc_listener: TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+) -> Result<(), std::io::Error> {
+    serve_authrpc_isolated_with_timeouts(
+        authrpc_listener,
+        authrpc_router,
+        cancel_token,
+        classifier_gate,
+        AUTHRPC_DRAIN_TIMEOUT,
+        AUTHRPC_CLASSIFIER_DRAIN_TIMEOUT,
+        AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT,
+    )
+    .await
+}
+
+async fn serve_authrpc_isolated_with_timeouts(
+    authrpc_listener: TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+    drain_timeout: Duration,
+    classifier_drain_timeout: Duration,
+    runtime_shutdown_timeout: Duration,
+) -> Result<(), std::io::Error> {
+    let std_listener = authrpc_listener.into_std()?;
+    std_listener.set_nonblocking(true)?;
+
+    let authrpc_shutdown = CancellationToken::new();
+    let _shutdown_guard = authrpc_shutdown.clone().drop_guard();
+
+    let payload = Arc::new(Mutex::new(Some((std_listener, authrpc_router))));
+    let thread_payload = Arc::clone(&payload);
+    let thread_shutdown = authrpc_shutdown.clone();
+    let thread_classifiers = classifier_gate.clone();
+    let (startup_tx, startup_rx) = tokio::sync::oneshot::channel::<AuthRpcStartup>();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<Result<(), std::io::Error>>();
+
+    let spawn_res = std::thread::Builder::new()
+        .name("authrpc-runtime".to_string())
+        .spawn(move || {
+            // Tokio's multi-thread Builder::build() can panic if the OS refuses worker
+            // thread creation; catch that so the caller can recover `payload` and fall
+            // back to the shared Tokio runtime.
+            let rt = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(AUTHRPC_RUNTIME_WORKERS)
+                    .thread_name("authrpc-worker")
+                    .enable_all()
+                    .build()
+            })) {
+                Ok(Ok(rt)) => rt,
+                Ok(Err(err)) => {
+                    let _ = startup_tx.send(AuthRpcStartup::Fallback(err.to_string()));
+                    return;
+                }
+                Err(panic_payload) => {
+                    let reason = panic_payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("runtime builder panicked");
+                    let _ = startup_tx.send(AuthRpcStartup::Fallback(reason.to_string()));
+                    return;
+                }
+            };
+
+            let taken = thread_payload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let Some((std_listener, authrpc_router)) = taken else {
+                let _ = startup_tx.send(AuthRpcStartup::Fatal(std::io::Error::other(
+                    "Auth-RPC listener missing during runtime startup",
+                )));
+                rt.shutdown_timeout(runtime_shutdown_timeout);
+                return;
+            };
+
+            let serve_result = rt.block_on(async move {
+                let listener = match TcpListener::from_std(std_listener) {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        let _ = startup_tx.send(AuthRpcStartup::Fatal(err));
+                        return Ok(());
+                    }
+                };
+                let _ = startup_tx.send(AuthRpcStartup::Ready);
+
+                // Bound connection draining inside the dedicated runtime so a stalled
+                // client (or a dropped outer serving future) cannot keep this OS thread
+                // alive indefinitely.
+                let serve_res = serve_axum_with_bounded_drain(
+                    listener,
+                    authrpc_router,
+                    thread_shutdown,
+                    drain_timeout,
+                    "Dedicated Auth-RPC server",
+                )
+                .await;
+                // Atomically close new classifier admission and drain all in-flight
+                // `engine_newPayload` classifier tasks before tearing down the runtime so
+                // bad-block recording and sync triggers complete cleanly.
+                thread_classifiers
+                    .close_and_drain(classifier_drain_timeout)
+                    .await;
+                serve_res
+            });
+            // Shut down the dedicated runtime on this non-Tokio OS thread *before*
+            // signalling completion (dropping a Tokio runtime on another runtime's worker
+            // thread panics, and signalling after shutdown avoids needing `spawn_blocking`
+            // to join the OS thread under thread exhaustion).
+            rt.shutdown_timeout(runtime_shutdown_timeout);
+            let _ = result_tx.send(serve_result);
+        });
+
+    match spawn_res {
+        Ok(handle) => match startup_rx.await {
+            Ok(AuthRpcStartup::Ready) => {
+                // Keep the handle alive until completion; dropping it after `result_rx`
+                // resolves avoids spawning a blocking join thread under OS thread limits
+                // while `rt.shutdown_timeout` has already completed before `result_tx.send`.
+                let _thread_handle = handle;
+                // Forward main-runtime shutdown (Ctrl+C or cancel_token) into the
+                // dedicated Auth-RPC runtime so only the main runtime registers
+                // process-wide Ctrl+C handlers.
+                let signal_shutdown = authrpc_shutdown.clone();
+                let _signal_forwarder = AbortOnDrop(tokio::spawn(async move {
+                    shutdown_signal(cancel_token).await;
+                    signal_shutdown.cancel();
+                }));
+
+                match result_rx.await {
+                    Ok(res) => res,
+                    Err(_) => Err(std::io::Error::other(
+                        "Auth-RPC runtime thread exited unexpectedly",
+                    )),
+                }
+            }
+            Ok(AuthRpcStartup::Fatal(err)) => {
+                drop(handle);
+                Err(err)
+            }
+            Ok(AuthRpcStartup::Fallback(reason)) => {
+                // Do not call `spawn_blocking(handle.join)` here: if the OS refused thread
+                // creation during runtime build, spawning a blocking join thread on the
+                // main runtime could itself panic under thread exhaustion. The startup
+                // thread returns immediately after sending `Fallback`.
+                drop(handle);
+                warn!(
+                    "Failed to build dedicated Auth-RPC runtime ({reason}); falling back to shared Tokio runtime"
+                );
+                let (std_listener, authrpc_router) = payload
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .ok_or_else(|| {
+                        std::io::Error::other("Auth-RPC listener unavailable for fallback")
+                    })?;
+                serve_authrpc_fallback(
+                    std_listener,
+                    authrpc_router,
+                    cancel_token,
+                    classifier_gate,
+                    drain_timeout,
+                    classifier_drain_timeout,
+                )
+                .await
+            }
+            Err(_) => {
+                drop(handle);
+                let fallback = payload.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((std_listener, authrpc_router)) = fallback {
+                    warn!(
+                        "Dedicated Auth-RPC runtime thread exited before taking listener; falling back to shared Tokio runtime"
+                    );
+                    return serve_authrpc_fallback(
+                        std_listener,
+                        authrpc_router,
+                        cancel_token,
+                        classifier_gate,
+                        drain_timeout,
+                        classifier_drain_timeout,
+                    )
+                    .await;
+                }
+                Err(std::io::Error::other(
+                    "Auth-RPC runtime thread exited before startup completed",
+                ))
+            }
+        },
+        Err(err) => {
+            warn!(
+                "Failed to spawn dedicated Auth-RPC runtime thread ({err}); falling back to shared Tokio runtime"
+            );
+            let (std_listener, authrpc_router) = payload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| {
+                    std::io::Error::other("Auth-RPC listener unavailable for fallback")
+                })?;
+            serve_authrpc_fallback(
+                std_listener,
+                authrpc_router,
+                cancel_token,
+                classifier_gate,
+                drain_timeout,
+                classifier_drain_timeout,
+            )
+            .await
+        }
     }
 }
 
@@ -3632,5 +4093,279 @@ mod tests {
                 "{params} gave {result:?}"
             );
         }
+    }
+
+    fn http_get_ping(addr: SocketAddr, io_timeout: Duration) -> std::io::Result<String> {
+        use std::io::{Read, Write};
+
+        let mut stream = std::net::TcpStream::connect_timeout(&addr, io_timeout)?;
+        stream.set_read_timeout(Some(io_timeout))?;
+        stream.set_write_timeout(Some(io_timeout))?;
+        stream.write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp)?;
+        Ok(resp)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_authrpc_isolated_stays_responsive_when_main_runtime_is_blocked() {
+        use std::sync::Barrier;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/ping",
+            axum::routing::get(|| async {
+                let name = std::thread::current()
+                    .name()
+                    .unwrap_or_default()
+                    .to_string();
+                assert!(
+                    name.starts_with("authrpc-worker"),
+                    "Auth-RPC handler ran on unexpected thread: {name}"
+                );
+                "ok"
+            }),
+        );
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(serve_authrpc_isolated(
+            listener,
+            router,
+            cancel.clone(),
+            AuthRpcClassifierGate::new(),
+        ));
+
+        // Wait until the dedicated Auth-RPC runtime has actually handled an HTTP request,
+        // not merely bound the socket.
+        let mut ready = false;
+        for _ in 0..50 {
+            let probe = tokio::task::spawn_blocking(move || {
+                http_get_ping(addr, Duration::from_millis(100))
+            })
+            .await
+            .unwrap();
+            if let Ok(resp) = probe
+                && resp.starts_with("HTTP/1.1 200 OK")
+                && resp.ends_with("ok")
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready, "isolated Auth-RPC server did not serve HTTP /ping");
+
+        // Saturate every worker on the main 2-thread Tokio runtime for 300 ms while an
+        // external probe sends an HTTP request to Auth-RPC.
+        let barrier = Arc::new(Barrier::new(3));
+        let mut blockers = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier);
+            blockers.push(tokio::spawn(async move {
+                b.wait();
+                std::thread::sleep(Duration::from_millis(300));
+            }));
+        }
+
+        let probe_barrier = Arc::clone(&barrier);
+        let probe = std::thread::spawn(move || {
+            probe_barrier.wait();
+            let start = std::time::Instant::now();
+            let resp = http_get_ping(addr, Duration::from_millis(150)).unwrap();
+            (start.elapsed(), resp)
+        });
+
+        let (elapsed, resp) = tokio::task::spawn_blocking(move || probe.join().unwrap())
+            .await
+            .unwrap();
+        for b in blockers {
+            b.await.unwrap();
+        }
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("ok"),
+            "unexpected Auth-RPC response: {resp:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "Auth-RPC stalled behind blocked main Tokio runtime: {elapsed:?}"
+        );
+
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("Auth-RPC server did not shut down cleanly")
+            .expect("server task panicked");
+        assert!(
+            res.is_ok(),
+            "serve_authrpc_isolated returned error: {res:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_authrpc_isolated_forces_shutdown_when_client_stalls() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler_entered = Arc::new(AtomicBool::new(false));
+        let entered_clone = Arc::clone(&handler_entered);
+        let router = Router::new()
+            .route("/ping", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/stall",
+                axum::routing::get(move || {
+                    let entered = Arc::clone(&entered_clone);
+                    async move {
+                        entered.store(true, Ordering::Release);
+                        std::future::pending::<&'static str>().await
+                    }
+                }),
+            );
+
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(serve_authrpc_isolated_with_timeouts(
+            listener,
+            router,
+            cancel.clone(),
+            AuthRpcClassifierGate::new(),
+            Duration::from_millis(150),
+            Duration::from_millis(150),
+            Duration::from_millis(500),
+        ));
+
+        // Confirm HTTP readiness before opening the stalled request.
+        for _ in 0..50 {
+            if let Ok(resp) =
+                tokio::task::spawn_blocking(move || http_get_ping(addr, Duration::from_millis(100)))
+                    .await
+                    .unwrap()
+                && resp.starts_with("HTTP/1.1 200 OK")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Open an in-flight HTTP request that never finishes.
+        let mut stalled_client =
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).unwrap();
+        stalled_client
+            .write_all(b"GET /stall HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        for _ in 0..50 {
+            if handler_entered.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            handler_entered.load(Ordering::Acquire),
+            "stalled handler never started"
+        );
+
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("Auth-RPC shutdown hung on stalled client")
+            .expect("server task panicked");
+        assert!(res.is_ok());
+        drop(stalled_client);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_authrpc_isolated_drains_classifier_tasks_before_exit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let classifier_gate = AuthRpcClassifierGate::new();
+        let classifier_finished = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+        let handler_gate = classifier_gate.clone();
+        let handler_finished = Arc::clone(&classifier_finished);
+        let router = Router::new().route(
+            "/ping",
+            axum::routing::get(move || {
+                let gate = handler_gate.clone();
+                let finished = Arc::clone(&handler_finished);
+                let rx_slot = Arc::clone(&release_rx);
+                async move {
+                    if let Some(rx) = rx_slot.lock().unwrap().take() {
+                        let (token, force_cancel) = gate
+                            .try_reserve()
+                            .expect("classifier gate open during request");
+                        tokio::spawn(async move {
+                            let _token = token;
+                            tokio::select! {
+                                biased;
+                                () = force_cancel.cancelled() => {}
+                                _ = rx => {
+                                    finished.store(true, Ordering::Release);
+                                }
+                            }
+                        });
+                    }
+                    "ok"
+                }
+            }),
+        );
+
+        let cancel = CancellationToken::new();
+        let post_shutdown_gate = classifier_gate.clone();
+        let server_task = tokio::spawn(serve_authrpc_isolated_with_timeouts(
+            listener,
+            router,
+            cancel.clone(),
+            classifier_gate,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        ));
+
+        let mut served = false;
+        for _ in 0..50 {
+            if let Ok(resp) =
+                tokio::task::spawn_blocking(move || http_get_ping(addr, Duration::from_millis(100)))
+                    .await
+                    .unwrap()
+                && resp.starts_with("HTTP/1.1 200 OK")
+            {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(served, "Auth-RPC server did not serve /ping");
+
+        // Signal shutdown after the HTTP request has completed, while the detached
+        // classifier task is still waiting on its simulated block executor.
+        cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !server_task.is_finished(),
+            "Auth-RPC exited before draining tracked classifier task"
+        );
+        // Once Auth-RPC closes its gate for draining, late handlers must not be able to
+        // reserve new classifier slots.
+        assert!(
+            post_shutdown_gate.try_reserve().is_none(),
+            "classifier gate must reject new reservations during shutdown drain"
+        );
+
+        // Complete the simulated block execution and verify the classifier runs to
+        // completion before the dedicated Auth-RPC runtime shuts down.
+        let _ = release_tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("Auth-RPC server did not finish after classifier completed")
+            .expect("server task panicked");
+        assert!(res.is_ok());
+        assert!(
+            classifier_finished.load(Ordering::Acquire),
+            "tracked classifier task did not complete before Auth-RPC shutdown"
+        );
     }
 }
