@@ -185,7 +185,7 @@ async fn apply_fork_choice_with_hook(
         (head_is_canonical, new_canonical_blocks)
     };
 
-    let (link_block_number, link_block_hash) = match new_canonical_blocks.last() {
+    let (_, link_block_hash) = match new_canonical_blocks.last() {
         Some((number, hash)) => (*number, *hash),
         None => (head.number, head_hash),
     };
@@ -228,7 +228,7 @@ async fn apply_fork_choice_with_hook(
     // Check that finalized and safe blocks are part of the new canonical chain.
     if let Some(ref finalized) = finalized_res
         && !((is_canonical(store, finalized.number, finalized_hash).await?
-            && finalized.number <= link_block_number)
+            && finalized.number <= canonical_link_height)
             || (finalized.number == head.number && finalized_hash == head_hash)
             || new_canonical_blocks.contains(&(finalized.number, finalized_hash)))
     {
@@ -240,7 +240,7 @@ async fn apply_fork_choice_with_hook(
 
     if let Some(ref safe) = safe_res
         && !((is_canonical(store, safe.number, safe_hash).await?
-            && safe.number <= link_block_number)
+            && safe.number <= canonical_link_height)
             || (safe.number == head.number && safe_hash == head_hash)
             || new_canonical_blocks.contains(&(safe.number, safe_hash)))
     {
@@ -939,5 +939,79 @@ mod tests {
                 .is_ok()
             );
         }
+    }
+
+    fn child(parent: &BlockHeader, timestamp: u64) -> BlockHeader {
+        BlockHeader {
+            number: parent.number + 1,
+            parent_hash: parent.hash(),
+            state_root: parent.state_root,
+            timestamp,
+            ..Default::default()
+        }
+    }
+
+    /// Canonical G-A(1)-B(2)-C(3) and a side branch A-B'(2')-D(3').
+    /// Returns (store, A, B, D).
+    async fn store_with_side_branch() -> (Store, BlockHeader, BlockHeader, BlockHeader) {
+        use ethrex_common::types::Genesis;
+        use ethrex_storage::EngineType;
+
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(Genesis::default()).await.unwrap();
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let a = child(&genesis, 1);
+        let b = child(&a, 2);
+        let c = child(&b, 3);
+        let b_side = child(&a, 20);
+        let d = child(&b_side, 30);
+        for h in [&a, &b, &c, &b_side, &d] {
+            store.add_block_header(h.hash(), h.clone()).await.unwrap();
+        }
+        store
+            .forkchoice_update(
+                vec![(1, a.hash()), (2, b.hash()), (3, c.hash())],
+                3,
+                c.hash(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        (store, a, b, d)
+    }
+
+    #[tokio::test]
+    async fn finalized_replaced_by_reorg_is_disconnected() {
+        let (store, _, b, d) = store_with_side_branch().await;
+        let err = apply_fork_choice(&store, d.hash(), H256::zero(), b.hash(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            InvalidForkChoice::Disconnected(ForkChoiceElement::Head, ForkChoiceElement::Finalized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn safe_replaced_by_reorg_is_disconnected() {
+        let (store, _, b, d) = store_with_side_branch().await;
+        let err = apply_fork_choice(&store, d.hash(), b.hash(), H256::zero(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            InvalidForkChoice::Disconnected(ForkChoiceElement::Head, ForkChoiceElement::Safe)
+        ));
+    }
+
+    #[tokio::test]
+    async fn finalized_at_shared_ancestor_is_accepted() {
+        let (store, a, _, d) = store_with_side_branch().await;
+        let head = apply_fork_choice(&store, d.hash(), H256::zero(), a.hash(), None)
+            .await
+            .unwrap();
+        assert_eq!(head.hash(), d.hash());
+        assert_eq!(store.get_finalized_block_number().await.unwrap(), Some(1));
     }
 }
