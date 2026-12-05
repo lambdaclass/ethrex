@@ -730,6 +730,12 @@ fn decode_node_record_optional_fields(
 ) -> Result<(Vec<(Bytes, Bytes)>, Decoder), RLPDecodeError> {
     let (key, decoder): (Option<Bytes>, Decoder) = decoder.decode_optional_field();
     if let Some(k) = key {
+        // The key/value pairs must be sorted by key and must be unique.
+        if pairs.last().is_some_and(|(previous, _)| *previous >= k) {
+            return Err(RLPDecodeError::Custom(
+                "Invalid node record, keys not sorted or not unique".into(),
+            ));
+        }
         let (value, decoder): (Vec<u8>, Decoder) = decoder.get_encoded_item()?;
         pairs.push((k, Bytes::from(value)));
         decode_node_record_optional_fields(pairs, decoder)
@@ -813,6 +819,39 @@ mod tests {
             record.verify_signature(),
             "ENR with public IP must have valid signature"
         );
+    }
+
+    /// The RLP of a record `[signature, seq, k, v, ...]` with the pairs in the given order.
+    fn raw_record_with_pairs(pairs: &[(&'static [u8], &'static [u8])]) -> Vec<u8> {
+        let mut buf = vec![];
+        let mut encoder = Encoder::new(&mut buf)
+            .encode_field(&H512::zero())
+            .encode_field(&1u64);
+        for (key, value) in pairs {
+            encoder = encoder
+                .encode_field(&Bytes::from_static(key))
+                .encode_field(&Bytes::from_static(value));
+        }
+        encoder.finish();
+        buf
+    }
+
+    #[test]
+    fn node_record_with_sorted_keys_is_decoded() {
+        let record = raw_record_with_pairs(&[(b"id", b"v4"), (b"za", b"1"), (b"zz", b"2")]);
+        assert!(NodeRecord::decode(&record).is_ok());
+    }
+
+    #[test]
+    fn node_record_with_a_repeated_key_is_rejected() {
+        let record = raw_record_with_pairs(&[(b"id", b"v4"), (b"zz", b"1"), (b"zz", b"2")]);
+        assert!(NodeRecord::decode(&record).is_err());
+    }
+
+    #[test]
+    fn node_record_with_unsorted_keys_is_rejected() {
+        let record = raw_record_with_pairs(&[(b"zz", b"1"), (b"id", b"v4")]);
+        assert!(NodeRecord::decode(&record).is_err());
     }
 
     const ENODE_PUBLIC_KEY: &str = "4aeb4ab6c14b23e2c4cfdce879c04b0748a20d8e9b59e25ded2a08143e265c6c25936e74cbc8e641e3312ca288673d91f2f93f8e277de3cfa444ecdaaf982052";
