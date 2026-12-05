@@ -15,7 +15,8 @@ use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
 use crate::{
-    rpc::{RpcApiContext, RpcHandler},
+    response::{HexQuantity, RpcOutput},
+    rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     utils::RpcErr,
 };
 
@@ -26,10 +27,17 @@ impl RpcHandler for ChainId {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let chain_id = self.handle_typed(context).await?;
+        Ok(Value::String(format!("{:#x}", chain_id.0)))
+    }
+}
+
+impl TypedRpcHandler for ChainId {
+    type Output = HexQuantity;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<HexQuantity, RpcErr> {
         debug!("Requested chain id");
-        let chain_spec = context.storage.get_chain_config();
-        serde_json::to_value(format!("{:#x}", chain_spec.chain_id))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(HexQuantity(context.storage.get_chain_config().chain_id))
     }
 }
 
@@ -64,6 +72,24 @@ pub enum SyncStatus {
     Syncing(SyncProgress),
 }
 
+/// Serializes as `eth_syncing`'s result, the same text as [`SyncStatus::to_rpc_value`]
+/// (its object keys sorted, as a `Value` writes them).
+impl Serialize for SyncStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Synced => serializer.serialize_bool(false),
+            Self::Syncing(progress) => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("currentBlock", &HexQuantity(progress.current_block))?;
+                map.serialize_entry("highestBlock", &HexQuantity(progress.highest_block))?;
+                map.serialize_entry("startingBlock", &HexQuantity(progress.starting_block))?;
+                map.end()
+            }
+        }
+    }
+}
+
 impl SyncStatus {
     /// `eth_syncing`'s result: `false`, or `{startingBlock, currentBlock, highestBlock}`.
     pub fn to_rpc_value(self) -> Value {
@@ -95,19 +121,37 @@ impl RpcHandler for Syncing {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        Ok(self.handle_typed(context).await?.to_rpc_value())
+    }
+}
+
+impl TypedRpcHandler for Syncing {
+    type Output = SyncStatus;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<SyncStatus, RpcErr> {
         let Some(syncer) = &context.syncer else {
             return Err(RpcErr::Internal(
                 "Syncing status requested but syncer is not initialized".to_string(),
             ));
         };
-        let status = sync_status(
+        sync_status(
             &context.storage,
             &context.blockchain,
             syncer,
             SYNCED_HEAD_TOLERANCE,
         )
-        .await?;
-        Ok(status.to_rpc_value())
+        .await
+    }
+}
+
+impl RawRpcHandler for Syncing {
+    /// [`TypedRpcHandler::handle_typed`]'s status serialized: a synced node's `false` is
+    /// answered with static bytes, serializing nothing.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        match self.handle_typed(context).await? {
+            SyncStatus::Synced => Ok(RpcOutput::Raw(bytes::Bytes::from_static(b"false"))),
+            syncing => RpcOutput::serialize(&syncing),
+        }
     }
 }
 
@@ -119,6 +163,19 @@ pub(crate) async fn sync_status(
     syncer: &SyncManager,
     head_tolerance: u64,
 ) -> Result<SyncStatus, RpcErr> {
+    let latest = storage.get_latest_block_header();
+    let canonical_head = latest.number;
+    let head_hash = syncer.get_last_fcu_head();
+    let at_forkchoice_head = latest.hash() == head_hash;
+    let head_state_on_disk = storage.has_state_root_memoized(latest.state_root)?;
+
+    // A node following the chain is polled at its head over and over: the forkchoice
+    // target is the canonical head and its state is on disk, so every input is in memory
+    // and the answer is the one the general path below would reach.
+    if blockchain.is_synced() && at_forkchoice_head && head_state_on_disk {
+        return Ok(SyncStatus::Synced);
+    }
+
     // `current_block` must reflect the executed/state head, not the canonical
     // pointer. An FCU can canonicalize blocks before their state is computed
     // (full-sync wedge), and snap may not have healed up to the head, so the
@@ -126,31 +183,32 @@ pub(crate) async fn sync_status(
     // near-synced while it has no state up to the tip. Use the canonical head
     // only when its post-state is on disk; otherwise report the executed head
     // recorded by the sync cycle.
-    let canonical_head = storage.get_latest_block_number()?;
-    let current_block = match storage.get_block_header(canonical_head)? {
-        Some(header) if storage.has_state_root(header.state_root)? => canonical_head,
-        _ => syncer
+    let current_block = if head_state_on_disk {
+        canonical_head
+    } else {
+        syncer
             .diagnostics()
             .read()
             .await
             .executed_head
-            .min(canonical_head),
+            .min(canonical_head)
     };
 
-    // `get_last_fcu_head` returns the head *hash* from the last forkchoiceUpdated.
-    // Resolve it to a block number (the consensus-provided sync target). If the
-    // header isn't canonical yet it may still be a pending block whose number we
-    // can read; only when neither is available (e.g. mid snap-sync, target not
-    // downloaded) fall back to the canonical head instead of reporting garbage.
-    let head_hash = syncer
-        .get_last_fcu_head()
-        .map_err(|error| RpcErr::Internal(error.to_string()))?;
-    let highest_block = match storage.get_block_number(head_hash).await? {
-        Some(number) => number,
-        None => match storage.get_pending_block(head_hash).await? {
-            Some(block) => block.header.number,
-            None => canonical_head,
-        },
+    // `head_hash` is the head *hash* from the last forkchoiceUpdated. Resolve it
+    // to a block number (the consensus-provided sync target). If the header isn't
+    // canonical yet it may still be a pending block whose number we can read; only
+    // when neither is available (e.g. mid snap-sync, target not downloaded) fall
+    // back to the canonical head instead of reporting garbage.
+    let highest_block = if at_forkchoice_head {
+        canonical_head
+    } else {
+        match storage.get_block_number(head_hash).await? {
+            Some(number) => number,
+            None => match storage.get_pending_block(head_hash).await? {
+                Some(block) => block.header.number,
+                None => canonical_head,
+            },
+        }
     };
 
     // `is_synced()` is a latch: it flips true on the first successful FCU and is
@@ -281,4 +339,134 @@ async fn get_config_for_fork(
         precompiles,
         system_contracts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{context_without_p2p, dummy_peer_handler, setup_store};
+    use ethrex_common::H256;
+    use ethrex_p2p::sync::{BackfillConfig, HistoryChain, SyncMode};
+    use std::sync::Arc;
+    use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+    async fn context_with_syncer() -> (
+        crate::test_utils::TestContext,
+        Arc<tokio::sync::Mutex<H256>>,
+    ) {
+        let storage = setup_store().await;
+        let peer_handler = dummy_peer_handler(storage.clone()).await;
+        let forkchoice_head = peer_handler.latest_fcu_head.clone();
+        let mut context = context_without_p2p(storage.clone());
+        let syncer = SyncManager::new(
+            peer_handler,
+            &SyncMode::Full,
+            CancellationToken::new(),
+            context.blockchain.clone(),
+            storage,
+            ".".into(),
+            BackfillConfig {
+                mode: HistoryChain::Off,
+                tx_index_horizon: 0,
+            },
+            TaskTracker::new(),
+        )
+        .await;
+        context.syncer = Some(Arc::new(syncer));
+        (context, forkchoice_head)
+    }
+
+    /// The snap-sync pivot reads the forkchoice head under a lock; `eth_syncing` must
+    /// answer while it is held instead of failing to read the head.
+    #[tokio::test]
+    async fn syncing_answers_while_the_forkchoice_head_lock_is_held() {
+        let (context, forkchoice_head) = context_with_syncer().await;
+        let _held = forkchoice_head.lock().await;
+        let status = Syncing.handle_typed(context.clone()).await;
+        assert!(status.is_ok(), "{status:?}");
+    }
+
+    /// Many concurrent polls all get an answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_syncing_polls_all_succeed() {
+        let (context, _) = context_with_syncer().await;
+        let polls = (0..64).map(|_| {
+            let context = context.clone();
+            tokio::spawn(async move { Syncing.handle_typed(context).await })
+        });
+        for status in futures::future::join_all(polls).await {
+            let status = status.unwrap();
+            assert!(status.is_ok(), "{status:?}");
+        }
+    }
+
+    /// `eth_syncing`'s serialized answer SHALL parse to what the `Value` path answers,
+    /// syncing or synced, and a synced node's SHALL be `false`.
+    #[tokio::test]
+    async fn serialized_sync_status_matches_the_value() {
+        let (syncing, _) = context_with_syncer().await;
+        let storage = setup_store().await;
+        let peer_handler = dummy_peer_handler(storage.clone()).await;
+        *peer_handler.latest_fcu_head.lock().await = storage.get_latest_block_header().hash();
+        let mut synced = context_without_p2p(storage.clone());
+        let syncer = SyncManager::new(
+            peer_handler,
+            &SyncMode::Full,
+            CancellationToken::new(),
+            synced.blockchain.clone(),
+            storage,
+            ".".into(),
+            BackfillConfig {
+                mode: HistoryChain::Off,
+                tx_index_horizon: 0,
+            },
+            TaskTracker::new(),
+        )
+        .await;
+        synced.syncer = Some(Arc::new(syncer));
+        synced.blockchain.set_synced();
+        for (context, is_synced) in [(&*syncing, false), (&*synced, true)] {
+            let RpcOutput::Raw(raw) = Syncing.handle_raw(context.clone()).await.unwrap() else {
+                panic!("expected a serialized result");
+            };
+            let value = Syncing.handle(context.clone()).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), value);
+            if is_synced {
+                assert_eq!(raw.as_ref(), b"false");
+            } else {
+                assert!(value.is_object(), "{value}");
+            }
+        }
+    }
+
+    /// The serialized result is the `Value` `eth_syncing` has always returned.
+    #[test]
+    fn sync_status_serializes_as_its_rpc_value() {
+        for status in [
+            SyncStatus::Synced,
+            SyncStatus::Syncing(SyncProgress {
+                starting_block: 0,
+                current_block: 0x14,
+                highest_block: 0x28,
+            }),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&status).unwrap(),
+                status.to_rpc_value().to_string()
+            );
+        }
+    }
+
+    /// A state root found on disk is remembered until the head changes; one that is not
+    /// is checked again every time.
+    #[tokio::test]
+    async fn head_state_root_check_is_memoized_only_when_found() {
+        let storage = setup_store().await;
+        let head = storage.get_latest_block_header();
+        assert!(storage.has_state_root_memoized(head.state_root).unwrap());
+        assert!(storage.has_state_root_memoized(head.state_root).unwrap());
+        let unknown = H256::repeat_byte(0xab);
+        assert!(!storage.has_state_root_memoized(unknown).unwrap());
+        assert!(!storage.has_state_root_memoized(unknown).unwrap());
+    }
 }

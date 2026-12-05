@@ -6,8 +6,12 @@ use ethrex_common::{
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::RLPEncode;
 
-use crate::utils::RpcErr;
+use crate::{
+    cache::{map_in_order, to_vec_exact},
+    utils::RpcErr,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +23,21 @@ pub struct RpcBlock {
     pub header: BlockHeader,
     #[serde(flatten)]
     pub body: BlockBodyWrapper,
+}
+
+/// An [`RpcBlock`] with full transactions, each already serialized, laid out as
+/// `RpcBlock` is so that it serializes to the same bytes.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HydratedBlockJson<'a> {
+    hash: H256,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    size: u64,
+    #[serde(flatten)]
+    header: &'a BlockHeader,
+    transactions: &'a [Box<RawValue>],
+    uncles: &'a [H256],
+    withdrawals: &'a [Withdrawal],
 }
 
 #[derive(Debug, Serialize)]
@@ -81,9 +100,79 @@ impl RpcBlock {
         hash: H256,
         full_transactions: bool,
     ) -> Result<RpcBlock, RpcErr> {
-        let size = Block::new(header.clone(), body.clone()).length();
-        let body_wrapper = if full_transactions {
+        Self::assemble(header, body, hash, full_transactions, false)
+    }
+
+    /// [`Self::build`], recovering a large block's senders and hashes in parallel. Call
+    /// from a blocking context.
+    pub(crate) fn build_in_parallel(
+        header: BlockHeader,
+        body: BlockBody,
+        hash: H256,
+        full_transactions: bool,
+    ) -> Result<RpcBlock, RpcErr> {
+        Self::assemble(header, body, hash, full_transactions, true)
+    }
+
+    /// The block with full transactions serialized, byte for byte as serializing
+    /// [`Self::build`] gives, with each transaction built and serialized in parallel for a
+    /// large block, into a buffer allocated at its exact length. Call from a blocking
+    /// context.
+    pub(crate) fn serialize_hydrated_in_parallel(
+        header: BlockHeader,
+        body: BlockBody,
+        hash: H256,
+    ) -> Result<Vec<u8>, RpcErr> {
+        // The block's RLP length, measured without copying it.
+        let block = Block::new(header, body);
+        let size = block.length();
+        let Block { header, body } = block;
+        let number = header.number;
+        let uncles: Vec<H256> = body.ommers.iter().map(|ommer| ommer.hash()).collect();
+        let withdrawals = body.withdrawals.unwrap_or_default();
+        let transactions = map_in_order(body.transactions, |index, tx| {
+            let tx = RpcTransaction::build(tx, Some(number), Some(hash), Some(index))?;
+            serde_json::value::to_raw_value(&tx)
+                .map_err(|error| RpcErr::Internal(error.to_string()))
+        })?;
+        to_vec_exact(&HydratedBlockJson {
+            hash,
+            size: size as u64,
+            header: &header,
+            transactions: &transactions,
+            uncles: &uncles,
+            withdrawals: &withdrawals,
+        })
+    }
+
+    fn assemble(
+        header: BlockHeader,
+        body: BlockBody,
+        hash: H256,
+        full_transactions: bool,
+        in_parallel: bool,
+    ) -> Result<RpcBlock, RpcErr> {
+        // The block's RLP length, measured without copying it.
+        let block = Block::new(header, body);
+        let size = block.length();
+        let Block { header, body } = block;
+        let body_wrapper = if full_transactions && in_parallel {
+            let number = header.number;
+            BlockBodyWrapper::Full(FullBlockBody {
+                uncles: body.ommers.iter().map(|ommer| ommer.hash()).collect(),
+                withdrawals: body.withdrawals.unwrap_or_default(),
+                transactions: map_in_order(body.transactions, |index, tx| {
+                    RpcTransaction::build(tx, Some(number), Some(hash), Some(index))
+                })?,
+            })
+        } else if full_transactions {
             BlockBodyWrapper::Full(FullBlockBody::from_body(body, header.number, hash)?)
+        } else if in_parallel {
+            BlockBodyWrapper::OnlyHashes(OnlyHashesBlockBody {
+                uncles: body.ommers.iter().map(|ommer| ommer.hash()).collect(),
+                withdrawals: body.withdrawals.unwrap_or_default(),
+                transactions: map_in_order(body.transactions, |_, tx| Ok(tx.hash(&NativeCrypto)))?,
+            })
         } else {
             BlockBodyWrapper::OnlyHashes(OnlyHashesBlockBody {
                 transactions: body
@@ -111,10 +200,11 @@ impl FullBlockBody {
         block_number: BlockNumber,
         block_hash: BlockHash,
     ) -> Result<FullBlockBody, RpcErr> {
-        let mut transactions = Vec::new();
-        for (index, tx) in body.transactions.iter().enumerate() {
+        let uncles = body.ommers.iter().map(|ommer| ommer.hash()).collect();
+        let mut transactions = Vec::with_capacity(body.transactions.len());
+        for (index, tx) in body.transactions.into_iter().enumerate() {
             transactions.push(RpcTransaction::build(
-                tx.clone(),
+                tx,
                 Some(block_number),
                 Some(block_hash),
                 Some(index),
@@ -122,7 +212,7 @@ impl FullBlockBody {
         }
         Ok(FullBlockBody {
             transactions,
-            uncles: body.ommers.iter().map(|ommer| ommer.hash()).collect(),
+            uncles,
             withdrawals: body.withdrawals.unwrap_or_default(),
         })
     }
@@ -247,6 +337,147 @@ mod test {
             assert_eq!(serde_json::json!(format!("{hash:#x}")), expected["hash"]);
             let header = RpcHeader { hash, header };
             assert_eq!(serde_json::to_value(&header).unwrap(), expected);
+        }
+    }
+
+    /// A transaction of each type, by `index`, with its sender already known: the fixture
+    /// carries no signature to recover it from.
+    fn transaction_of_each_type(index: u64) -> Transaction {
+        use ethrex_common::types::{
+            AuthorizationTuple, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
+            LegacyTransaction,
+        };
+        let to = Address::from_low_u64_be(index + 1);
+        let access_list = vec![(to, vec![H256::from_low_u64_be(index)])];
+        let data = Bytes::from(vec![index as u8; (index % 4) as usize]);
+        let transaction = match index % 5 {
+            0 => Transaction::LegacyTransaction(LegacyTransaction {
+                nonce: index,
+                gas_price: U256::from(7),
+                gas: 21_000,
+                to: TxKind::Call(to),
+                value: U256::from(index),
+                data,
+                v: U256::from(0x25),
+                r: U256::from(index + 1),
+                s: U256::from(index + 2),
+                ..Default::default()
+            }),
+            1 => Transaction::EIP2930Transaction(EIP2930Transaction {
+                chain_id: 1,
+                nonce: index,
+                gas_price: U256::from(7),
+                gas_limit: 30_000,
+                to: TxKind::Create,
+                data,
+                access_list,
+                signature_y_parity: U256::one(),
+                ..Default::default()
+            }),
+            2 => Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: index,
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 9,
+                gas_limit: 40_000,
+                to: TxKind::Call(to),
+                value: U256::MAX,
+                data,
+                access_list,
+                ..Default::default()
+            }),
+            3 => Transaction::EIP4844Transaction(EIP4844Transaction {
+                chain_id: 1,
+                nonce: index,
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 9,
+                gas: 50_000,
+                to,
+                data,
+                access_list,
+                max_fee_per_blob_gas: U256::from(3),
+                blob_versioned_hashes: vec![H256::repeat_byte(1), H256::repeat_byte(2)],
+                ..Default::default()
+            }),
+            _ => Transaction::EIP7702Transaction(EIP7702Transaction {
+                chain_id: 1,
+                nonce: index,
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 9,
+                gas_limit: 60_000,
+                to,
+                data,
+                access_list,
+                authorization_list: vec![AuthorizationTuple {
+                    chain_id: U256::one(),
+                    address: to,
+                    nonce: index,
+                    y_parity: U256::one(),
+                    r_signature: U256::from(3),
+                    s_signature: U256::from(4),
+                }],
+                ..Default::default()
+            }),
+        };
+        let sender = Address::from_low_u64_be(0x5e00 + index);
+        let known = match &transaction {
+            Transaction::LegacyTransaction(tx) => tx.sender_cache.set(sender),
+            Transaction::EIP2930Transaction(tx) => tx.sender_cache.set(sender),
+            Transaction::EIP1559Transaction(tx) => tx.sender_cache.set(sender),
+            Transaction::EIP4844Transaction(tx) => tx.sender_cache.set(sender),
+            Transaction::EIP7702Transaction(tx) => tx.sender_cache.set(sender),
+            _ => unreachable!("the fixture builds no other type"),
+        };
+        known.unwrap();
+        transaction
+    }
+
+    /// A block with full transactions serialized in parallel SHALL be byte for byte what
+    /// serializing the built block gives, in a buffer with no spare capacity, for no
+    /// transaction, one, and enough of every type to be built in parallel, with and
+    /// without uncles and withdrawals.
+    #[test]
+    fn hydrated_blocks_serialize_in_parallel_as_built() {
+        use crate::cache::PARALLEL_BUILD_MIN_TXS;
+        let header = BlockHeader {
+            number: 42,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(7),
+            timestamp: 1_700_000_000,
+            ..Default::default()
+        };
+        let uncle = BlockHeader {
+            number: 41,
+            ..Default::default()
+        };
+        let withdrawal = Withdrawal {
+            index: 1,
+            validator_index: 2,
+            address: Address::repeat_byte(3),
+            amount: 4,
+        };
+        for count in [0, 1, PARALLEL_BUILD_MIN_TXS as u64, 23] {
+            for (ommers, withdrawals) in [
+                (vec![], None),
+                (vec![uncle.clone()], Some(vec![withdrawal.clone()])),
+            ] {
+                let body = BlockBody {
+                    transactions: (0..count).map(transaction_of_each_type).collect(),
+                    ommers,
+                    withdrawals,
+                };
+                let hash = header.hash();
+                let built = RpcBlock::build(header.clone(), body.clone(), hash, true).unwrap();
+                let expected = serde_json::to_vec(&built).unwrap();
+                let json =
+                    RpcBlock::serialize_hydrated_in_parallel(header.clone(), body, hash).unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&json),
+                    String::from_utf8_lossy(&expected),
+                    "{count} transactions"
+                );
+                assert_eq!(json.len(), json.capacity(), "{count} transactions");
+            }
         }
     }
 
