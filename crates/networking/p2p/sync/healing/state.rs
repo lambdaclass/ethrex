@@ -549,7 +549,7 @@ mod tests {
     };
 
     async fn peerless_handler(store: Store) -> PeerHandler {
-        let peer_table = PeerTableServer::spawn(H256::random(), TARGET_PEERS, store.clone());
+        let peer_table = PeerTableServer::spawn(TARGET_PEERS);
         let local_node = Node::new(
             "127.0.0.1".parse().expect("valid address"),
             30303,
@@ -570,7 +570,12 @@ mod tests {
             100.0,
         )
         .expect("p2p context");
-        PeerHandler::new(peer_table, RLPxInitiator::spawn_on_thread(context))
+        let discovery = context.discovery.clone();
+        PeerHandler::new(
+            peer_table,
+            RLPxInitiator::spawn_on_thread(context),
+            discovery,
+        )
     }
 
     /// With no peer to heal from, a pass past its deadline must still end, so the sync can
