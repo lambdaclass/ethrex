@@ -532,8 +532,10 @@ fn prepare_execution_privileged(vm: &mut VM<'_>) -> Result<(), crate::errors::VM
     if sender_address != COMMON_BRIDGE_L2_ADDRESS {
         let value = vm.current_call_frame.msg_value;
         vm.decrease_account_balance(sender_address, value)
-            .map_err(|_| {
-                InternalError::Custom("Insufficient funds in privileged transaction".to_string())
+            .map_err(|e| {
+                e.unless_database(InternalError::Custom(
+                    "Insufficient funds in privileged transaction".to_string(),
+                ))
             })?;
     }
 
@@ -629,7 +631,7 @@ fn prepare_execution_fee_token(vm: &mut VM<'_>) -> Result<U256, crate::errors::V
 
     // (7) NONCE_IS_MAX
     vm.increment_account_nonce(sender_address)
-        .map_err(|_| TxValidationError::NonceIsMax)?;
+        .map_err(|e| e.unless_database(TxValidationError::NonceIsMax))?;
 
     // check for nonce mismatch
     if !vm.env.disable_nonce_check && sender_info.nonce != vm.env.tx_nonce {
@@ -687,7 +689,7 @@ pub fn deduct_caller_fee_token(
 
     // First, try to deduct the value sent
     vm.decrease_account_balance(sender_address, value)
-        .map_err(|_| TxValidationError::InsufficientAccountFunds)?;
+        .map_err(|e| e.unless_database(TxValidationError::InsufficientAccountFunds))?;
 
     // Then, deduct the gas cost in the fee token by locking it in the l2 bridge
     lock_fee_token(vm, sender_address, gas_limit_price_product)?;
@@ -987,7 +989,7 @@ fn pay_to_l1_fee_vault(
         pay_fee_token(vm, l1_fee_config.l1_fee_vault, l1_fee)?;
     } else {
         vm.increase_account_balance(l1_fee_config.l1_fee_vault, l1_fee)
-            .map_err(|_| TxValidationError::InsufficientAccountFunds)?;
+            .map_err(|e| e.unless_database(TxValidationError::InsufficientAccountFunds))?;
     }
     Ok(())
 }

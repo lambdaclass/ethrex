@@ -3445,9 +3445,7 @@ impl Blockchain {
             body_check,
         ) {
             Ok(outcome) => outcome,
-            Err(ChainError::EvmError(EvmError::Custom(_) | EvmError::Internal(_)))
-                if fallback_block.is_some() =>
-            {
+            Err(ChainError::EvmError(EvmError::Custom(_))) if fallback_block.is_some() => {
                 let (produced_bal, _, result) = self.add_block_pipeline_inner(
                     fallback_block.expect("fallback block was checked above"),
                     None,

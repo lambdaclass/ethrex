@@ -228,6 +228,16 @@ impl InternalError {
         Self::Custom(msg.to_owned())
     }
 
+    /// `fallback`, the verdict the caller gives a failed balance or nonce update, unless
+    /// `self` is a database failure: that is propagated as itself, never recast as a
+    /// verdict on the transaction.
+    pub fn unless_database(self, fallback: impl Into<VMError>) -> VMError {
+        match self {
+            InternalError::Database(_) => self.into(),
+            _ => fallback.into(),
+        }
+    }
+
     /// `self` with `context` prepended. A database failure stays one, so callers up the
     /// stack can still tell it from a broken invariant.
     pub fn with_context(self, context: &str) -> Self {

@@ -6454,22 +6454,28 @@ impl LEVM {
             ) = match parallel_result {
                 Ok(result) => result,
                 Err(parallel_err) => {
-                    let last_tx_idx =
-                        u32::try_from(block.body.transactions.len()).unwrap_or(u32::MAX);
-                    if Self::seed_db_from_bal(
-                        db,
-                        &bal,
-                        last_tx_idx,
-                        &validation_index.accounts_by_min_index,
-                    )
-                    .is_ok()
-                        && let VMType::L1 = vm_type
-                        && let Err(e @ EvmError::SystemContractCallFailed(_)) =
-                            extract_all_requests_levm(&[], db, &block.header, vm_type, crypto)
-                    {
-                        return Err(e);
-                    }
-                    return Err(parallel_err);
+                    // The recovery runs the request system calls on BAL-seeded state
+                    // before withdrawals, so its verdict is speculative. It may only
+                    // replace an error that already rejects the block: a local failure
+                    // (a failed read) must reach the caller as itself.
+                    return Err(parallel_err.unless_replaced_by(|| {
+                        let last_tx_idx =
+                            u32::try_from(block.body.transactions.len()).unwrap_or(u32::MAX);
+                        if Self::seed_db_from_bal(
+                            db,
+                            &bal,
+                            last_tx_idx,
+                            &validation_index.accounts_by_min_index,
+                        )
+                        .is_ok()
+                            && let VMType::L1 = vm_type
+                            && let Err(e @ EvmError::SystemContractCallFailed(_)) =
+                                extract_all_requests_levm(&[], db, &block.header, vm_type, crypto)
+                        {
+                            return Some(e);
+                        }
+                        None
+                    }));
                 }
             };
 
@@ -7543,7 +7549,7 @@ impl LEVM {
         let bal_accounts = bal.accounts();
         for &(_, acct_idx) in &accounts_by_min_index[..end] {
             seed_one_address_info_from_bal(db, bal, acct_idx, max_idx)
-                .map_err(|e| EvmError::from_internal_with_context("seed_db_from_bal", e))?;
+                .map_err(|e| EvmError::from_bal_internal("withdrawal", "seed_db_from_bal", e))?;
 
             let acct_changes = &bal_accounts[acct_idx];
             if acct_changes.storage_changes.is_empty() {
@@ -7560,11 +7566,11 @@ impl LEVM {
             let addr = acct_changes.address;
             if !db.current_accounts_state.contains_key(&addr) {
                 db.get_account(addr)
-                    .map_err(|e| EvmError::from_internal_with_context("seed storage", e))?;
+                    .map_err(|e| EvmError::from_bal_internal("withdrawal", "seed storage", e))?;
             }
             let acc = db
                 .get_account_mut(addr)
-                .map_err(|e| EvmError::from_internal_with_context("seed storage mut", e))?;
+                .map_err(|e| EvmError::from_bal_internal("withdrawal", "seed storage mut", e))?;
             for sc in &acct_changes.storage_changes {
                 if let Some(value) = post_value_at_or_before(sc, max_idx) {
                     acc.storage
@@ -7787,7 +7793,11 @@ impl LEVM {
                         recorder.record_touched_address(*sender);
                     }
 
-                    let report = LEVM::execute_tx_in_block(
+                    // The transaction runs on state seeded from the supplied BAL, so an
+                    // internal error it hits (a credit overflowing a forged balance, say)
+                    // follows from the BAL and rejects the block as a BAL failure; only a
+                    // database failure stays a local one.
+                    let report = LEVM::run_tx_in_block(
                         tx,
                         *sender,
                         header,
@@ -7804,7 +7814,8 @@ impl LEVM {
                         evm_config,
                         chain_id,
                         stateless_validator,
-                    )?;
+                    )?
+                    .map_err(|err| EvmError::from_bal_tx_execution(tx_idx, err))?;
                     let mut report = report;
 
                     // Block validation builds receipts from `logs` and never reads the
@@ -12021,15 +12032,21 @@ impl LEVM {
             // fail, as `validation_state_unchanged_account_read` requires; without the
             // read the block validates against an incomplete witness.
             if withdrawal.amount == 0 {
-                db.get_account(address).map_err(|_| {
-                    EvmError::DB(format!("Withdrawal account {address} could not be read"))
+                db.get_account(address).map_err(|e| {
+                    EvmError::from_internal_with_context(
+                        format_args!("Withdrawal account {address} could not be read"),
+                        e,
+                    )
                 })?;
                 continue;
             }
             let increment = u128::from(withdrawal.amount) * u128::from(GWEI_TO_WEI);
-            let account = db
-                .get_account_mut(address)
-                .map_err(|_| EvmError::DB(format!("Withdrawal account {address} not found")))?;
+            let account = db.get_account_mut(address).map_err(|e| {
+                EvmError::from_internal_with_context(
+                    format_args!("Withdrawal account {address} not found"),
+                    e,
+                )
+            })?;
 
             let initial_balance = account.info.balance;
             account.info.balance += increment.into();
