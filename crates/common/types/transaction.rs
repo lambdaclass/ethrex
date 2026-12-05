@@ -1980,16 +1980,16 @@ pub enum FrameMode {
     Default = 0,
     Verify = 1,
     Sender = 2,
-    /// EIP-7906 `ASSERT`: a read-only assertion frame. `ASSERT` frames form a
-    /// trailing suffix of the frame list and are the only context in which
-    /// `TXTRACE` and `EVENTDATACOPY` are valid. One that fails reverts
-    /// the execution body without invalidating the transaction.
-    Assert = 3,
     /// `PROOF`: the frame asserts a claim `(verifier, key, msg)` and carries the
     /// proof its verifier checks. Proof frames lead the frame list, run their
     /// verifier in a pure context, and invalidate the transaction when the claim
     /// does not hold.
-    Proof = 4,
+    Proof = 3,
+    /// EIP-7906 `ASSERT`: a read-only assertion frame. `ASSERT` frames form a
+    /// trailing suffix of the frame list and are the only context in which
+    /// `TXTRACE` and `EVENTDATACOPY` are valid. One that fails reverts
+    /// the execution body without invalidating the transaction.
+    Assert = 4,
 }
 
 impl FrameMode {
@@ -2000,8 +2000,8 @@ impl FrameMode {
             0 => Some(FrameMode::Default),
             1 => Some(FrameMode::Verify),
             2 => Some(FrameMode::Sender),
-            3 => Some(FrameMode::Assert),
-            4 => Some(FrameMode::Proof),
+            3 => Some(FrameMode::Proof),
+            4 => Some(FrameMode::Assert),
             _ => None,
         }
     }
@@ -2013,8 +2013,8 @@ impl From<FrameMode> for u8 {
             FrameMode::Default => 0,
             FrameMode::Verify => 1,
             FrameMode::Sender => 2,
-            FrameMode::Assert => 3,
-            FrameMode::Proof => 4,
+            FrameMode::Proof => 3,
+            FrameMode::Assert => 4,
         }
     }
 }
@@ -6513,7 +6513,7 @@ mod tests {
             .as_array()
             .expect("frames serialized as an array");
         assert_eq!(frames.len(), tx.frames.len());
-        assert_eq!(frames[0].get("mode").unwrap(), "0x4");
+        assert_eq!(frames[0].get("mode").unwrap(), "0x3");
         assert_eq!(
             frames[0].get("data").unwrap().as_str().unwrap().len(),
             2 + 2 * tx.frames[0].data.len()
@@ -7294,7 +7294,7 @@ mod tests {
             sender: Address::from_low_u64_be(0xABCD),
             frames: vec![
                 Frame {
-                    mode: 4,
+                    mode: FrameMode::Proof as u8,
                     flags: proof_flags,
                     target: Some(FRAME_TX_SECP256K1_VERIFIER),
                     gas_limit: 3_100,
@@ -7346,7 +7346,7 @@ mod tests {
         // the three frames, and `fees = [max_fee, max_priority_fee_per_gas]`.
         assert_eq!(
             hex::encode(&buf),
-            "f8f701c1800794000000000000000000000000000000000000abcdf8cff8a00480940000000000000000000000000000000000000012c4820c1c8080b881000000000000000000000000000000000000000000000000000000000000abcd00000000000000000000000000000000000000000000000000000000000000000101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101cd010380c7825208831e84808000de0280940000000000000000000000000000000000001234c4829c40808080cb8506fc23ac00843b9aca00c0"
+            "f8f701c1800794000000000000000000000000000000000000abcdf8cff8a00380940000000000000000000000000000000000000012c4820c1c8080b881000000000000000000000000000000000000000000000000000000000000abcd00000000000000000000000000000000000000000000000000000000000000000101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101cd010380c7825208831e84808000de0280940000000000000000000000000000000000001234c4829c40808080cb8506fc23ac00843b9aca00c0"
         );
 
         // Round-trips losslessly.
@@ -7358,7 +7358,7 @@ mod tests {
         // `[claim, len(proof)]`.
         assert_eq!(
             format!("{:#x}", tx.compute_sig_hash()),
-            "0xe1b313810031f80b44727870a534e350b5f79507b403a8dda4b50ecff21e1b56",
+            "0x7773eb9611d99e2f10113df015f18b6763ef10dab4004ec3d36102cd4fddda32",
         );
         // Elision invariant: other proof bytes of the same length, same hash.
         assert_eq!(
@@ -7372,7 +7372,7 @@ mod tests {
                 "{:#x}",
                 golden_frame_tx(0, [0u8; 32], &[0x01u8; 66]).compute_sig_hash()
             ),
-            "0xed4ba6e3b27ce0083ce551c86849ed583d8b5ad8eb932442cb7893130f5ee181",
+            "0x7797b5a8bf0c9509da3c64c57ee6f19c2beb521e19941807422935f9f9be13e5",
         );
         // The flags are covered unchanged.
         assert_eq!(
@@ -7380,7 +7380,7 @@ mod tests {
                 "{:#x}",
                 golden_frame_tx(PROOF_READ_FLAG, [0u8; 32], &[0x01u8; 65]).compute_sig_hash()
             ),
-            "0xcad4a2e9871aec54afb7ab114d9afa2d292448355b5f217e02934fcda66c7679",
+            "0x9414048d003b81fdc21fab7cb2acc567cd1c171be2a7147db6c958f0b0f22748",
         );
         // A committed proof adds its keccak256 digest to the list.
         assert_eq!(
@@ -7388,14 +7388,14 @@ mod tests {
                 "{:#x}",
                 golden_frame_tx(PROOF_COMMIT_FLAG, [0x09u8; 32], &[0x01u8; 65]).compute_sig_hash()
             ),
-            "0xf9fd18ebbac494f80ae3291eadf6776ff5ab662d9dadebd67afe041bac977328",
+            "0x134881e897bbf6b3596fcf0e37ade4325acfd2012a3873bab43950b8b604684f",
         );
         assert_eq!(
             format!(
                 "{:#x}",
                 golden_frame_tx(PROOF_COMMIT_FLAG, [0x09u8; 32], &[0x02u8; 65]).compute_sig_hash()
             ),
-            "0xa2d7751d31ea575d4e0154e578cf0d7cde7b11bfdb071ea5dfa0248b0f17b6fc",
+            "0x85491419534ff4a654a8110b88b5fecdca27905a9edff95e70842cee62c6af27",
         );
     }
 
