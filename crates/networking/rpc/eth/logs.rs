@@ -2352,4 +2352,67 @@ mod tests {
             "{direct:?}"
         );
     }
+
+    /// Collecting a block's logs SHALL hash only the transactions with a matching log of
+    /// a successful receipt, and none when no log matches.
+    #[test]
+    fn only_transactions_with_matching_logs_are_hashed() {
+        use ethrex_common::types::{LegacyTransaction, Log, Receipt, Transaction, TxType};
+
+        let body = BlockBody {
+            transactions: (0..5)
+                .map(|nonce| {
+                    Transaction::LegacyTransaction(LegacyTransaction {
+                        nonce,
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+            ommers: Default::default(),
+            withdrawals: Default::default(),
+        };
+        let log_from = |address: u64| Log {
+            address: addr(address),
+            topics: vec![topic(1)],
+            data: Default::default(),
+        };
+        // Transaction 1 failed with a log from address 1; transaction 3 logged from it.
+        let receipts: Vec<Receipt> = [(true, 2), (false, 1), (true, 2), (true, 1), (true, 2)]
+            .into_iter()
+            .map(|(succeeded, address)| {
+                Receipt::new(TxType::Legacy, succeeded, 21000, vec![log_from(address)])
+            })
+            .collect();
+        let hashed = |body: &BlockBody| -> Vec<bool> {
+            body.transactions
+                .iter()
+                .map(|transaction| match transaction {
+                    Transaction::LegacyTransaction(tx) => tx.inner_hash.get().is_some(),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        let header = BlockHeader::default();
+        let collect = |body: &BlockBody, address: u64| {
+            let wanted = [addr(address)];
+            let addresses = addr_set(&wanted);
+            let mut logs = Vec::new();
+            collect_receipt_logs(&header, body, &receipts, &addresses, &[], &mut logs).unwrap();
+            logs
+        };
+
+        let unmatched = body.clone();
+        assert!(collect(&unmatched, 9).is_empty());
+        assert_eq!(hashed(&unmatched), vec![false; 5]);
+
+        let matched = body.clone();
+        let logs = collect(&matched, 1);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].transaction_index, 3);
+        assert_eq!(hashed(&matched), vec![false, false, false, true, false]);
+        assert_eq!(
+            logs[0].transaction_hash,
+            body.transactions[3].hash(&NativeCrypto)
+        );
+    }
 }
