@@ -3313,7 +3313,9 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut struct_serializer = serializer.serialize_struct("LegacyTransaction", 11)?;
+            let chain_id = derive_legacy_chain_id(self.v);
+            let mut struct_serializer = serializer
+                .serialize_struct("LegacyTransaction", 10 + usize::from(chain_id.is_some()))?;
             struct_serializer.serialize_field("type", &TxType::Legacy)?;
             struct_serializer.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
             struct_serializer.serialize_field("to", &self.to)?;
@@ -3321,10 +3323,9 @@ mod serde_impl {
             struct_serializer.serialize_field("value", &self.value)?;
             struct_serializer.serialize_field("input", &format!("0x{:x}", self.data))?;
             struct_serializer.serialize_field("gasPrice", &format!("{:#x}", self.gas_price))?;
-            struct_serializer.serialize_field(
-                "chainId",
-                &format!("{:#x}", derive_legacy_chain_id(self.v).unwrap_or_default()),
-            )?;
+            if let Some(chain_id) = chain_id {
+                struct_serializer.serialize_field("chainId", &format!("{chain_id:#x}"))?;
+            }
             struct_serializer.serialize_field("v", &self.v)?;
             struct_serializer.serialize_field("r", &self.r)?;
             struct_serializer.serialize_field("s", &self.s)?;
@@ -5127,6 +5128,29 @@ mod tests {
         if let Transaction::EIP1559Transaction(tx) = deserialized_tx {
             assert_eq!(tx, eip1559);
         }
+    }
+
+    #[test]
+    fn legacy_transaction_serializes_chain_id_only_when_v_carries_one() {
+        let serialized = |v: u64| {
+            let tx = LegacyTransaction {
+                v: U256::from(v),
+                ..Default::default()
+            };
+            let json = serde_json::to_value(&tx).expect("Failed to serialize");
+            let deserialized: LegacyTransaction =
+                serde_json::from_value(json.clone()).expect("Failed to deserialize");
+            assert_eq!(deserialized, tx);
+            json
+        };
+        for v in [0u64, 27, 28] {
+            assert!(
+                serialized(v).get("chainId").is_none(),
+                "v={v} must yield no chainId"
+            );
+        }
+        assert_eq!(serialized(37)["chainId"], "0x1");
+        assert_eq!(serialized(38)["chainId"], "0x1");
     }
 
     #[test]
