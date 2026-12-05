@@ -78,6 +78,9 @@ See [tracking.md](tracking.md) for tracking formats.
 | Test PEVM | 10% worse on full block | | | Quick test on server showed regression |
 | Jumpdest with stored bitmaps | Worsened performance | | | Tested multiple times |
 | RLP Double Encoding for Length | Already implemented | | | Length already implemented for all types |
+| Wave 20 bundle (`#7727`: hybrid P-core exclusion/E-core pinning + cold merkle overlap + hot-account coalescing + tighter `take_or_wait` + `OrderedTrie` receipts) | Zero non-outlier live win on `utility` (`trim95(E−NM)` `+1.17 → +1.19 ms`), regressed `E−NM` (`+1.82 → +3.95 ms`) & `p95(E−NM)` (`+9 → +20 ms`), amplified `tokio 1.51.6` KZG stalls 5× (`utility` `getBlobs >=50ms` `0.5% → 2.9%`, `newPayload` stalls `0 → 34 → 5`); reverted in `#7755` | 2026-12-04 | [2026-12-05 postmortem](sessions/2026-12-05-wave20-21-revert-and-tokio-kzg-postmortem.md) | Do not re-land as a bundle or ship hybrid Intel P-core/E-core thread pinning validated only on AMD replay |
+| Wave 21 (`#7748`: `PredictedOverlay` live predicted-write visibility across warmer waves) | Reverted in `#7755` before live deployment; ~0.44 ms warm AMD replay gain was too small to bundle or justify added warmer complexity without an isolated physical-Sigma A/B | 2026-12-04 | [2026-12-05 postmortem](sessions/2026-12-05-wave20-21-revert-and-tokio-kzg-postmortem.md) | Only revisit as a standalone A/B on physical Intel Sigma if needed |
+| Wave 22 `gate8` (raising 12-thread Merkle worker cap `6 → 8`) | Regressed warm 12t full-block p95 (`29.71 → 29.99 ms`, `+0.28 ms`, 1/5 pairs won) because 2 extra Merkle workers slowed Core-0 `exec` by `+1.37..+1.40 ms` on heavy tail blocks | 2026-12-04 | [2026-12-05 postmortem](sessions/2026-12-05-wave20-21-revert-and-tokio-kzg-postmortem.md) | Do not lift the 12-thread 6-worker Merkle cap alone |
 
 ---
 

@@ -12,6 +12,11 @@
 
 ## Perf
 
+### 2026-12-05
+
+- Offload synchronous C-KZG proof verification off Tokio worker threads via a bounded two-level `KzgVerifyLimiter` (`spawn_blocking` + per-peer RLPx mailbox backpressure + atomic mempool blob/sidecar insertion) and isolate Auth-RPC onto its own dedicated 2-worker Tokio runtime (`authrpc-runtime`) with bounded connection/classifier draining before `store.shutdown()`, eliminating the 50–180 ms `engine_newPayload` / `engine_getBlobs` tail stalls triggered after `tokio` 1.51.1 → 1.51.6 (`#7726` / `tokio#8100` unstealable LIFO slots) [#7756](https://github.com/lambdaclass/ethrex/pull/7756)
+- Reverted Wave 20 ([#7727](https://github.com/lambdaclass/ethrex/pull/7727)) and Wave 21 ([#7748](https://github.com/lambdaclass/ethrex/pull/7748)) in [#7755](https://github.com/lambdaclass/ethrex/pull/7755) — **do not re-land Wave 20 as a bundle**: matched live `ethPandaOps` timings across ~4,950 VALID slots (`372f8f2f` → `95cdcff7` → `400112ca`, holding Nethermind `d6d14029` and Reth `0f88b685` fixed) showed Wave 20 yielded zero non-outlier gain on `utility` (`trim95(E − NM)` `+1.17 → +1.19 ms`) while worsening `E − NM` mean (`+1.82 → +3.95 ms`), doubling `p95(E − NM)` (`+9 → +20 ms`), amplifying `engine_getBlobs >= 50 ms` stalls ~5× (`0.5% → 2.9%` on `utility`, `0.4% → 2.0%` on `sigma`), and raising `utility` `>50 ms` stalls (`0/2,395 → 34/1,499 → 5/1,057`). Wave 21 (`PredictedOverlay`) never reached live deployment and its ~0.44 ms warm AMD replay gain was too small to justify bundling. See [2026-12-05 Wave 20/21 revert & Tokio/KZG postmortem](docs/perf/sessions/2026-12-05-wave20-21-revert-and-tokio-kzg-postmortem.md).
+
 ### 2026-12-04
 
 - Bound the RocksDB `io_uring` rings batched reads leave behind under `rocksdb-io-uring`: only a fixed set of long-lived threads runs batched reads, so the process holds at most 113 rings instead of one per short-lived reader thread; flat-table batches, including their trie fallback, read one state that no trie commit can straddle, and fail at a state the disk no longer leads to; and their shards run on persistent threads, 16 keys per shard and at most 16 in flight per batch.
