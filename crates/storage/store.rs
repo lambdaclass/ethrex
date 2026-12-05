@@ -12951,10 +12951,13 @@ mod flat_batch_read_tests {
         H256::from_low_u64_be(n)
     }
 
+    /// An account with storage: an empty storage root would read no slot, whatever the flat
+    /// tables hold for it.
     fn account(n: u64) -> AccountState {
         AccountState {
             nonce: n,
             balance: U256::from(n * 7 + 1),
+            storage_root: H256::repeat_byte(0x5a),
             ..Default::default()
         }
     }
@@ -13072,11 +13075,15 @@ mod flat_batch_read_tests {
                     Nibbles::from_hex(slot_path(a, 50).to_vec()),
                     U256::from(6).encode_to_vec(),
                 ));
+                // Removing an account wipes its storage, as the writers mark it.
                 let hashed = hash_address_fixed(&address(a + 1));
                 changes.push((
                     Nibbles::from_hex(account_leaf_key(&hashed).to_vec()),
                     Vec::new(),
                 ));
+                let mut wipe = slot_path(a + 1, 0)[..66].to_vec();
+                wipe.extend_from_slice(storage_wipe_marker().0.as_ref());
+                changes.push((Nibbles::from_hex(wipe), Vec::new()));
             }
             let mut cache = (**store.trie_cache.read().unwrap()).clone();
             cache.put_batch(base, layer, 1, H256::repeat_byte(1), changes);
