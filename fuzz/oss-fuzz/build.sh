@@ -1,0 +1,30 @@
+#!/bin/bash -eu
+# Draft of projects/ethrex/build.sh for google/oss-fuzz. Not submitted: see README.md.
+#
+# Builds every cargo-fuzz target in fuzz/ and installs it in $OUT with its seed corpus,
+# its dictionary and the options the repository's own CI runs it with.
+
+cd "$SRC/ethrex/fuzz"
+
+# OSS-Fuzz builds with the nightly of its base image; the repository pins its own for
+# local and CI runs, which the image does not have.
+rm -f rust-toolchain.toml
+
+cargo fuzz build -O --debug-assertions
+
+bin_dir=target/x86_64-unknown-linux-gnu/release
+for target in $(cargo fuzz list); do
+  cp "$bin_dir/$target" "$OUT/"
+
+  seeds="seeds/$target"
+  [ "$target" = rlp_roundtrip ] && seeds=seeds/rlp_decode
+  zip -jq "$OUT/${target}_seed_corpus.zip" "$seeds"/*
+
+  dict=rlp.dict
+  [ "$target" = rpc_request ] && dict=rpc.dict
+  cp "$dict" "$OUT/$target.dict"
+
+  # Out-of-memory at 2 GiB and 10 s hangs count as crashes, as in
+  # .github/workflows/pr-daily_fuzz.yaml.
+  printf '[libfuzzer]\nrss_limit_mb = 2048\ntimeout = 10\n' > "$OUT/$target.options"
+done

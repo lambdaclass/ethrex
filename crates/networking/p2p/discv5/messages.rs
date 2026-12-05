@@ -19,8 +19,6 @@ type Aes128Ctr64BE = ctr::Ctr64BE<aes::Aes128>;
 // Used for package validation
 const MIN_PACKET_SIZE: usize = 63;
 const MAX_PACKET_SIZE: usize = 1280;
-/// 32 src-id + 1 sig-size + 1 eph-key-size
-const HANDSHAKE_AUTHDATA_HEAD: usize = 34;
 // protocol data
 const PROTOCOL_ID: &[u8] = b"discv5";
 const PROTOCOL_VERSION: u16 = 0x0001;
@@ -78,13 +76,18 @@ impl Packet {
         // the packet structure is
         // masking-iv || masked-header || message
         // 16 bytes for an u128
-        let masking_iv = &encoded_packet[..IV_MASKING_SIZE];
+        let masking_iv = encoded_packet
+            .get(..IV_MASKING_SIZE)
+            .ok_or(PacketCodecError::InvalidSize)?;
 
         let mut cipher = <Aes128Ctr64BE as KeyIvInit>::new(dest_id[..16].into(), masking_iv.into());
 
         let header = PacketHeader::decode(&mut cipher, encoded_packet)
             .map_err(|_e| PacketCodecError::InvalidHeader)?;
-        let encrypted_message = encoded_packet[header.header_end_offset..].to_vec();
+        let encrypted_message = encoded_packet
+            .get(header.header_end_offset..)
+            .ok_or(PacketCodecError::InvalidSize)?
+            .to_vec();
         Ok(Packet {
             masking_iv: masking_iv.try_into()?,
             header,
@@ -122,8 +125,10 @@ impl PacketHeader {
         encoded_packet: &[u8],
     ) -> Result<PacketHeader, PacketCodecError> {
         // static header
-        let mut static_header: [u8; STATIC_HEADER_SIZE] =
-            encoded_packet[IV_MASKING_SIZE..STATIC_HEADER_END].try_into()?;
+        let mut static_header: [u8; STATIC_HEADER_SIZE] = encoded_packet
+            .get(IV_MASKING_SIZE..STATIC_HEADER_END)
+            .ok_or(PacketCodecError::InvalidSize)?
+            .try_into()?;
 
         cipher.try_apply_keystream(&mut static_header)?;
 
@@ -142,14 +147,12 @@ impl PacketHeader {
 
         let flag = static_header[8];
         let nonce = static_header[9..21].try_into()?;
-        let authdata_size = u16::from_be_bytes(static_header[21..23].try_into()?) as usize;
-        let authdata_end = STATIC_HEADER_END + authdata_size;
-
-        if encoded_packet.len() < authdata_end {
-            return Err(PacketCodecError::InvalidSize);
-        }
-
-        let mut authdata = encoded_packet[STATIC_HEADER_END..authdata_end].to_vec();
+        let authdata_size = usize::from(u16::from_be_bytes(static_header[21..23].try_into()?));
+        let authdata_end = STATIC_HEADER_END.saturating_add(authdata_size);
+        let mut authdata = encoded_packet
+            .get(STATIC_HEADER_END..authdata_end)
+            .ok_or(PacketCodecError::InvalidSize)?
+            .to_vec();
 
         cipher.try_apply_keystream(&mut authdata)?;
 
@@ -162,6 +165,7 @@ impl PacketHeader {
         })
     }
 
+    #[allow(clippy::as_conversions)]
     fn encode<T: StreamCipher>(
         &self,
         buf: &mut dyn BufMut,
@@ -189,6 +193,7 @@ pub trait PacketTrait {
     fn encode_authdata(&self, buf: &mut dyn BufMut) -> Result<(), PacketCodecError>;
     fn get_encoded_message(&self) -> Vec<u8>;
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn build_header(&self, nonce: &[u8; 12]) -> Result<PacketHeader, PacketCodecError> {
         let mut authdata = Vec::new();
         self.encode_authdata(&mut authdata)?;
@@ -219,9 +224,7 @@ pub trait PacketTrait {
         masking_iv: [u8; 16],
         encrypt_key: &[u8],
     ) -> Result<Packet, PacketCodecError> {
-        if encrypt_key.len() < 16 {
-            return Err(PacketCodecError::InvalidSize);
-        }
+        let encrypt_key = encrypt_key.get(..16).ok_or(PacketCodecError::InvalidSize)?;
         let header = self.build_header(nonce)?;
 
         let mut message = self.get_encoded_message();
@@ -229,7 +232,7 @@ pub trait PacketTrait {
         message_ad.extend_from_slice(&header.static_header);
         message_ad.extend_from_slice(&header.authdata);
 
-        let mut cipher = Aes128Gcm::new(encrypt_key[..16].into());
+        let mut cipher = Aes128Gcm::new(encrypt_key.into());
         cipher
             .encrypt_in_place(&header.nonce.into(), &message_ad, &mut message)
             .map_err(|e| PacketCodecError::CipherError(e.to_string()))?;
@@ -297,16 +300,14 @@ pub fn decrypt_message(
     packet: &Packet,
     message: &mut Vec<u8>,
 ) -> Result<(), PacketCodecError> {
-    if key.len() < 16 {
-        return Err(PacketCodecError::InvalidSize);
-    }
+    let key = key.get(..16).ok_or(PacketCodecError::InvalidSize)?;
 
     // message-ad = masking-iv || static-header || authdata
     let mut message_ad = packet.masking_iv.to_vec();
     message_ad.extend_from_slice(&packet.header.static_header);
     message_ad.extend_from_slice(&packet.header.authdata);
 
-    let mut cipher = Aes128Gcm::new(key[..16].into());
+    let mut cipher = Aes128Gcm::new(key.into());
     cipher
         .decrypt_in_place(packet.header.nonce.as_slice().into(), &message_ad, message)
         .map_err(|e| PacketCodecError::CipherError(e.to_string()))?;
@@ -353,12 +354,12 @@ impl WhoAreYou {
         // A peer controls the authdata length. WHOAREYOU authdata is exactly a 16-byte
         // id-nonce followed by an 8-byte enr-seq; reject anything else before slicing so a
         // short authdata can't panic on `authdata[..16]`.
-        let authdata = &packet.header.authdata;
-        if authdata.len() != 24 {
+        let Ok::<[u8; 24], _>(authdata) = packet.header.authdata.as_slice().try_into() else {
             return Err(PacketCodecError::InvalidSize);
-        }
-        let id_nonce = u128::from_be_bytes(authdata[..16].try_into()?);
-        let enr_seq = u64::from_be_bytes(authdata[16..].try_into()?);
+        };
+        let (id_nonce, enr_seq) = authdata.split_at(16);
+        let id_nonce = u128::from_be_bytes(id_nonce.try_into()?);
+        let enr_seq = u64::from_be_bytes(enr_seq.try_into()?);
 
         Ok(WhoAreYou { id_nonce, enr_seq })
     }
@@ -379,34 +380,27 @@ impl HandshakeAuthdata {
     /// This can be called before decryption to extract the ephemeral public key
     /// needed for session key derivation.
     pub fn decode(authdata: &[u8]) -> Result<Self, PacketCodecError> {
-        if authdata.len() < HANDSHAKE_AUTHDATA_HEAD {
+        // authdata-head = src-id || sig-size || eph-key-size, then the signature, the
+        // ephemeral key and, optionally, the record.
+        let (src_id, rest) = authdata
+            .split_at_checked(32)
+            .ok_or(PacketCodecError::InvalidSize)?;
+        let [sig_size, eph_key_size, rest @ ..] = rest else {
             return Err(PacketCodecError::InvalidSize);
-        }
+        };
+        let src_id = H256::from_slice(src_id);
+        let (id_signature, rest) = rest
+            .split_at_checked(usize::from(*sig_size))
+            .ok_or(PacketCodecError::InvalidSize)?;
+        let (eph_pubkey, record_bytes) = rest
+            .split_at_checked(usize::from(*eph_key_size))
+            .ok_or(PacketCodecError::InvalidSize)?;
+        let (id_signature, eph_pubkey) = (id_signature.to_vec(), eph_pubkey.to_vec());
 
-        let src_id = H256::from_slice(&authdata[..32]);
-        let sig_size = authdata[32] as usize;
-        let eph_key_size = authdata[33] as usize;
-
-        let authdata_head = HANDSHAKE_AUTHDATA_HEAD + sig_size + eph_key_size;
-        if authdata.len() < authdata_head {
-            return Err(PacketCodecError::InvalidSize);
-        }
-
-        let id_signature =
-            authdata[HANDSHAKE_AUTHDATA_HEAD..HANDSHAKE_AUTHDATA_HEAD + sig_size].to_vec();
-
-        let eph_key_start = HANDSHAKE_AUTHDATA_HEAD + sig_size;
-        let eph_pubkey = authdata[eph_key_start..authdata_head].to_vec();
-
-        let record = if authdata.len() > authdata_head {
-            let record_bytes = &authdata[authdata_head..];
-            if record_bytes.is_empty() {
-                None
-            } else {
-                Some(NodeRecord::decode(record_bytes)?)
-            }
-        } else {
+        let record = if record_bytes.is_empty() {
             None
+        } else {
+            Some(NodeRecord::decode(record_bytes)?)
         };
 
         Ok(HandshakeAuthdata {
@@ -546,34 +540,35 @@ impl Message {
     }
 
     pub fn decode(message: &[u8]) -> Result<Message, RLPDecodeError> {
-        let &message_type = message.first().ok_or(RLPDecodeError::InvalidLength)?;
+        let (&message_type, message) =
+            message.split_first().ok_or(RLPDecodeError::InvalidLength)?;
         match message_type {
             0x01 => {
-                let ping = PingMessage::decode(&message[1..])?;
+                let ping = PingMessage::decode(message)?;
                 Ok(Message::Ping(ping))
             }
             0x02 => {
-                let pong = PongMessage::decode(&message[1..])?;
+                let pong = PongMessage::decode(message)?;
                 Ok(Message::Pong(pong))
             }
             0x03 => {
-                let find_node_msg = FindNodeMessage::decode(&message[1..])?;
+                let find_node_msg = FindNodeMessage::decode(message)?;
                 Ok(Message::FindNode(find_node_msg))
             }
             0x04 => {
-                let nodes_msg = NodesMessage::decode(&message[1..])?;
+                let nodes_msg = NodesMessage::decode(message)?;
                 Ok(Message::Nodes(nodes_msg))
             }
             0x05 => {
-                let talk_req_msg = TalkReqMessage::decode(&message[1..])?;
+                let talk_req_msg = TalkReqMessage::decode(message)?;
                 Ok(Message::TalkReq(talk_req_msg))
             }
             0x06 => {
-                let enr_response_msg = TalkResMessage::decode(&message[1..])?;
+                let enr_response_msg = TalkResMessage::decode(message)?;
                 Ok(Message::TalkRes(enr_response_msg))
             }
             0x08 => {
-                let ticket_msg = TicketMessage::decode(&message[1..])?;
+                let ticket_msg = TicketMessage::decode(message)?;
                 Ok(Message::Ticket(ticket_msg))
             }
             _ => Err(RLPDecodeError::MalformedData),

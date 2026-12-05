@@ -15,7 +15,7 @@ use secp256k1::{
     SecretKey,
     ecdsa::{RecoverableSignature, RecoveryId},
 };
-use std::{convert::Into, io::ErrorKind};
+use std::io::ErrorKind;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PacketDecodeErr {
@@ -51,20 +51,18 @@ impl Packet {
     pub fn decode(encoded_packet: &[u8]) -> Result<Packet, PacketDecodeErr> {
         // the packet structure is
         // hash || signature || packet-type || packet-data
-        let hash_len = 32;
-        let signature_len = 65;
-        let header_size = hash_len + signature_len; // 97
-
-        if encoded_packet.len() < header_size + 1 {
+        let (hash, signed) = encoded_packet
+            .split_at_checked(32)
+            .ok_or(PacketDecodeErr::InvalidSize)?;
+        let (signature_bytes, encoded_msg) = signed
+            .split_at_checked(65)
+            .ok_or(PacketDecodeErr::InvalidSize)?;
+        let Some((&packet_type, packet_data)) = encoded_msg.split_first() else {
             return Err(PacketDecodeErr::InvalidSize);
         };
+        let hash = H256::from_slice(hash);
 
-        let hash = H256::from_slice(&encoded_packet[..hash_len]);
-        let signature_bytes = &encoded_packet[hash_len..header_size];
-        let packet_type = encoded_packet[header_size];
-        let encoded_msg = &encoded_packet[header_size..];
-
-        let header_hash = keccak(&encoded_packet[hash_len..]);
+        let header_hash = keccak(signed);
 
         if hash != header_hash {
             return Err(PacketDecodeErr::HashMismatch);
@@ -72,22 +70,24 @@ impl Packet {
 
         let digest: [u8; 32] = keccak_hash(encoded_msg);
 
-        let rid = RecoveryId::try_from(Into::<i32>::into(signature_bytes[64]))
+        let (compact, &[recovery_id]) = signature_bytes.split_at(64) else {
+            return Err(PacketDecodeErr::InvalidSignature);
+        };
+        let rid = RecoveryId::try_from(i32::from(recovery_id))
             .map_err(|_| PacketDecodeErr::InvalidSignature)?;
 
         let peer_pk = secp256k1::SECP256K1
             .recover_ecdsa(
                 &secp256k1::Message::from_digest(digest),
-                &RecoverableSignature::from_compact(&signature_bytes[0..64], rid)
+                &RecoverableSignature::from_compact(compact, rid)
                     .map_err(|_| PacketDecodeErr::InvalidSignature)?,
             )
             .map_err(|_| PacketDecodeErr::InvalidSignature)?;
 
-        let encoded = peer_pk.serialize_uncompressed();
-
-        let public_key = H512::from_slice(&encoded[1..]);
+        let [_, public_key @ ..] = peer_pk.serialize_uncompressed();
+        let public_key = H512(public_key);
         let signature = H520::from_slice(signature_bytes);
-        let message = Message::decode_with_type(packet_type, &encoded_msg[1..])
+        let message = Message::decode_with_type(packet_type, packet_data)
             .map_err(PacketDecodeErr::RLPDecodeError)?;
 
         Ok(Self {
@@ -158,24 +158,9 @@ impl Message {
     }
 
     pub fn encode_with_header(&self, buf: &mut dyn BufMut, node_signer: &SecretKey) {
-        let signature_size = 65_usize;
-        let mut data: Vec<u8> = Vec::with_capacity(signature_size.next_power_of_two());
-        data.resize(signature_size, 0);
-
-        self.encode_with_type(&mut data);
-
-        let digest: [u8; 32] = keccak_hash(&data[signature_size..]);
-
-        let (recovery_id, signature) = secp256k1::SECP256K1
-            .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(digest), node_signer)
-            .serialize_compact();
-
-        data[..signature_size - 1].copy_from_slice(&signature);
-        data[signature_size - 1] = Into::<i32>::into(recovery_id) as u8;
-
-        let hash = keccak_hash(&data[..]);
-        buf.put_slice(&hash);
-        buf.put_slice(&data[..]);
+        let mut body = Vec::new();
+        self.encode_with_type(&mut body);
+        seal_packet(&body, node_signer, buf);
     }
 
     fn encode_with_type(&self, buf: &mut dyn BufMut) {
@@ -232,6 +217,25 @@ impl Message {
             Message::ENRResponse(_) => 0x06,
         }
     }
+}
+
+/// Writes the discv4 packet `hash || signature || body` for `body` (`packet-type ||
+/// packet-data`): the signature is over `keccak256(body)`, the hash over everything after it.
+/// [`Packet::decode`] checks both.
+pub(crate) fn seal_packet(body: &[u8], signer: &SecretKey, buf: &mut dyn BufMut) {
+    let digest: [u8; 32] = keccak_hash(body);
+    let (recovery_id, signature) = secp256k1::SECP256K1
+        .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(digest), signer)
+        .serialize_compact();
+
+    let mut data = Vec::with_capacity(body.len().saturating_add(65));
+    data.extend_from_slice(&signature);
+    // A recovery id is 0 to 3.
+    data.push(u8::try_from(i32::from(recovery_id)).unwrap_or_default());
+    data.extend_from_slice(body);
+
+    buf.put_slice(&keccak_hash(&data));
+    buf.put_slice(&data);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

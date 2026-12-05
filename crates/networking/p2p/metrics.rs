@@ -220,6 +220,7 @@ impl Metrics {
         self.update_rate(&mut events, &self.new_connection_attempts_rate);
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     pub async fn record_new_rlpx_conn_established(&self, client_version: &str) {
         let mut events = self.connection_establishments_events.lock().await;
 
@@ -271,6 +272,7 @@ impl Metrics {
         self.update_rate(&mut events, &self.pings_sent_rate);
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     pub async fn record_new_rlpx_conn_disconnection(
         &self,
         client_version: &str,
@@ -308,6 +310,7 @@ impl Metrics {
         self.update_failures_grouped_by_reason(&mut failures_grouped_by_reason, &reason);
     }
 
+    #[allow(clippy::as_conversions)]
     pub fn update_rate(&self, events: &mut VecDeque<SystemTime>, rate_gauge: &Gauge) {
         self.clean_old_events(events);
 
@@ -345,6 +348,7 @@ impl Metrics {
         }
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn update_failures_grouped_by_reason(
         &self,
         failures_grouped_by_reason: &mut BTreeMap<String, u64>,
@@ -579,6 +583,7 @@ impl Metrics {
 }
 
 impl Default for Metrics {
+    #[allow(clippy::expect_used)]
     fn default() -> Self {
         let registry = Registry::new();
 

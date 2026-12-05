@@ -232,8 +232,8 @@ impl Node {
         let ip = socket_address.ip();
         let port = socket_address.port();
 
-        let udp_port = match enode.find("?discport=") {
-            Some(pos) => enode[pos + 10..]
+        let udp_port = match enode.split_once("?discport=") {
+            Some((_, discport)) => discport
                 .parse()
                 .map_err(|_| NodeError::ParseError("Could not parse discport".into()))?,
             None => port,
@@ -243,7 +243,10 @@ impl Node {
     }
 
     pub fn from_enr_url(enr: &str) -> Result<Self, NodeError> {
-        let base64_decoded = ethrex_common::base64::decode(&enr.as_bytes()[4..]);
+        let enr = enr
+            .strip_prefix("enr:")
+            .ok_or_else(|| NodeError::ParseError("Expected enr:<base64 record>".into()))?;
+        let base64_decoded = ethrex_common::base64::decode(enr.as_bytes());
         let record = NodeRecord::decode(&base64_decoded).map_err(NodeError::from)?;
         Node::from_enr(&record)
     }
@@ -627,6 +630,7 @@ impl NodeRecord {
     /// carries the entries [`Self::from_node`] knows how to derive, so anything
     /// the caller added separately is silently lost, and stitching the lost
     /// entries back on afterwards bumps `seq` a second time.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn edit<F>(&mut self, signer: &SecretKey, apply_edit: F) -> Result<(), NodeError>
     where
         F: FnOnce(&mut NodeRecordPairs),
@@ -724,12 +728,22 @@ impl RLPDecode for NodeRecord {
 /// <https://github.com/ethereum/devp2p/blob/master/enr.md#record-structure>
 /// This function returns a vector with (key, value) tuples. Both keys and values are stored as Bytes.
 /// Each value is the actual RLP encoding of the field including its prefix so it can be decoded as T::decode(value)
+///
+/// The spec requires the keys to be sorted and unique, and a record in any other order is
+/// rejected: the signature covers the record as [`NodeRecordPairs::encode_pairs`] re-encodes
+/// it (sorted, one entry per key), so accepting another order or a repeated key would
+/// accept, as validly signed, encodings the signer never produced.
 fn decode_node_record_optional_fields(
     mut pairs: Vec<(Bytes, Bytes)>,
     decoder: Decoder,
 ) -> Result<(Vec<(Bytes, Bytes)>, Decoder), RLPDecodeError> {
     let (key, decoder): (Option<Bytes>, Decoder) = decoder.decode_optional_field();
     if let Some(k) = key {
+        if pairs.last().is_some_and(|(previous, _)| *previous >= k) {
+            return Err(RLPDecodeError::Custom(
+                "Invalid node record, keys not sorted or repeated".into(),
+            ));
+        }
         let (value, decoder): (Vec<u8>, Decoder) = decoder.get_encoded_item()?;
         pairs.push((k, Bytes::from(value)));
         decode_node_record_optional_fields(pairs, decoder)
@@ -773,6 +787,47 @@ mod tests {
         let pubkey = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &signer);
         let encoded = pubkey.serialize_uncompressed();
         H512::from_slice(&encoded[1..])
+    }
+
+    /// A signed record re-encoded with its pairs out of order, or with a key repeated,
+    /// must not decode. The signature covers the sorted, unique encoding, so a decoder
+    /// that accepts either takes, as validly signed, bytes the signer never produced.
+    /// Found by the `enr` fuzz target.
+    #[test]
+    fn node_record_with_unsorted_or_repeated_keys_does_not_decode() {
+        let node = Node::new(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            30303,
+            30303,
+            test_pubkey(),
+        );
+        let record = NodeRecord::from_node(&node, 1, &test_signer()).unwrap();
+        let encode = |pairs: &Vec<(Bytes, Bytes)>| {
+            let mut buf = Vec::new();
+            ethrex_rlp::structs::Encoder::new(&mut buf)
+                .encode_field(&record.signature)
+                .encode_field(&record.seq)
+                .encode_key_value_list::<Bytes>(pairs)
+                .finish();
+            buf
+        };
+        let sorted = record.pairs().encode_pairs();
+        assert_eq!(NodeRecord::decode(&encode(&sorted)).unwrap(), record);
+
+        let mut reversed = sorted.clone();
+        reversed.reverse();
+        assert!(NodeRecord::decode(&encode(&reversed)).is_err());
+
+        let mut repeated = sorted;
+        let udp = repeated
+            .iter()
+            .position(|(k, _)| k.as_ref() == b"udp")
+            .unwrap();
+        repeated.insert(
+            udp,
+            (Bytes::from_static(b"udp"), 1u16.encode_to_vec().into()),
+        );
+        assert!(NodeRecord::decode(&encode(&repeated)).is_err());
     }
 
     /// A NodeRecord built from a Node with an unspecified IP must omit the `ip` key entirely.

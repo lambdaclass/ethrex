@@ -112,6 +112,7 @@ impl NewPooledTransactionHashes {
         }
     }
 
+    #[allow(clippy::as_conversions)]
     pub fn new(
         transactions: Vec<Transaction>,
         blockchain: &Blockchain,
@@ -263,6 +264,7 @@ pub(crate) fn decode_announced_txs(
 }
 
 /// Number of items in the RLP list `rlp`, walking their headers without decoding them.
+#[allow(clippy::arithmetic_side_effects)]
 fn rlp_list_len(rlp: &[u8]) -> Result<usize, RLPDecodeError> {
     let (is_list, mut items, _) = decode_rlp_item(rlp)?;
     if !is_list {
@@ -329,6 +331,7 @@ impl GetPooledTransactions {
     /// Answers the request from the pool. With `elide_blobs`, blob transactions are measured
     /// as an eth/72 answer carries them, without their blobs, so the response limit applies to
     /// what is actually sent.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn handle(
         &self,
         blockchain: &Blockchain,
@@ -417,6 +420,7 @@ impl PooledTransactions {
 
     /// Validates that the received TXs match the request, returning each one's hash with its
     /// size as delivered.
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn validate_requested(
         &self,
         requested: &NewPooledTransactionHashes,

@@ -151,6 +151,7 @@ impl KBucket {
 /// Uses XOR distance: bucket = floor(log2(XOR(local, remote))), i.e. the
 /// position of the highest set bit minus 1.
 /// Returns None for the local node itself (XOR = 0).
+#[allow(clippy::arithmetic_side_effects)]
 fn bucket_index(local_node_id: &H256, node_id: &H256) -> Option<usize> {
     let xor = *local_node_id ^ *node_id;
     let dist = U256::from_big_endian(xor.as_bytes());
@@ -720,7 +721,7 @@ impl PeerTableServer {
             .unwrap_or_default()
             .as_secs();
         self.peers.entry(msg.node_id).and_modify(|peer_data| {
-            peer_data.score = (peer_data.score + 1).min(MAX_SCORE);
+            peer_data.score = peer_data.score.saturating_add(1).min(MAX_SCORE);
             peer_data.last_response_time = Some(now);
         });
     }
@@ -731,9 +732,9 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::RecordFailure,
         _ctx: &Context<Self>,
     ) {
-        self.peers
-            .entry(msg.node_id)
-            .and_modify(|peer_data| peer_data.score = (peer_data.score - 1).max(MIN_SCORE));
+        self.peers.entry(msg.node_id).and_modify(|peer_data| {
+            peer_data.score = peer_data.score.saturating_sub(1).max(MIN_SCORE)
+        });
     }
 
     #[send_handler]
@@ -872,6 +873,7 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    #[allow(clippy::as_conversions)]
     async fn handle_target_peers_completion(
         &mut self,
         _msg: peer_table_server_protocol::TargetPeersCompletion,
@@ -926,6 +928,7 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     async fn handle_get_best_peer(
         &mut self,
         msg: peer_table_server_protocol::GetBestPeer,
@@ -940,6 +943,7 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     async fn handle_get_best_peer_excluding(
         &mut self,
         msg: peer_table_server_protocol::GetBestPeerExcluding,
@@ -954,6 +958,7 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     async fn handle_get_best_n_peers(
         &mut self,
         msg: peer_table_server_protocol::GetBestNPeers,
@@ -1086,6 +1091,7 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     async fn handle_get_random_peer(
         &mut self,
         msg: peer_table_server_protocol::GetRandomPeer,
@@ -1168,18 +1174,21 @@ impl PeerTableServer {
     }
 
     /// Look up a contact by node ID in main or replacement list (O(K) within the bucket).
+    #[allow(clippy::indexing_slicing)]
     fn get_contact(&self, node_id: &H256) -> Option<&Contact> {
         let idx = self.bucket_for(node_id)?;
         self.buckets[idx].get_any(node_id)
     }
 
     /// Look up a mutable reference to a contact by node ID.
+    #[allow(clippy::indexing_slicing)]
     fn get_contact_mut(&mut self, node_id: &H256) -> Option<&mut Contact> {
         let idx = self.bucket_for(node_id)?;
         self.buckets[idx].get_mut(node_id)
     }
 
     /// Check if a contact exists in any bucket (main or replacement list).
+    #[allow(clippy::indexing_slicing)]
     fn contact_exists(&self, node_id: &H256) -> bool {
         let Some(idx) = self.bucket_for(node_id) else {
             return false;
@@ -1190,6 +1199,7 @@ impl PeerTableServer {
     /// Insert a contact into the appropriate k-bucket. Returns true if inserted
     /// into the main list, false if the node went to the replacement list or is
     /// the local node.
+    #[allow(clippy::indexing_slicing)]
     fn insert_contact(&mut self, node_id: H256, contact: Contact) -> bool {
         #[cfg(feature = "metrics")]
         let start = std::time::Instant::now();
@@ -1221,12 +1231,14 @@ impl PeerTableServer {
     }
 
     /// Look up a contact by node ID in either the main or replacement list.
+    #[allow(clippy::indexing_slicing)]
     fn get_contact_or_replacement(&self, node_id: &H256) -> Option<&Contact> {
         let idx = self.bucket_for(node_id)?;
         self.buckets[idx].get_any(node_id)
     }
 
     /// Look up a mutable reference in either the main or replacement list.
+    #[allow(clippy::indexing_slicing)]
     fn get_contact_or_replacement_mut(&mut self, node_id: &H256) -> Option<&mut Contact> {
         let idx = self.bucket_for(node_id)?;
         let bucket = &mut self.buckets[idx];
@@ -1254,10 +1266,12 @@ impl PeerTableServer {
 
     // --- Peer selection ---
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn weight_peer(&self, score: &i64, requests: &i64) -> i64 {
         score * SCORE_WEIGHT - requests * REQUESTS_WEIGHT
     }
 
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     fn can_try_more_requests(&self, score: &i64, requests: &i64) -> bool {
         let score_ratio = (score - MIN_SCORE) as f64 / (MAX_SCORE - MIN_SCORE) as f64;
         let max_requests = (MAX_CONCURRENT_REQUESTS_PER_PEER as f64 * score_ratio).max(1.0);
@@ -1299,6 +1313,7 @@ impl PeerTableServer {
     /// is responsible for incrementing `requests` on each returned peer. The
     /// sort uses a pre-increment snapshot: later picks don't see earlier
     /// picks' bumps, which is fine for small `n`.
+    #[allow(clippy::arithmetic_side_effects)]
     fn do_get_best_n_peers(
         &self,
         capabilities: &[Capability],
@@ -1356,6 +1371,7 @@ impl PeerTableServer {
         }
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn do_get_contact_to_initiate(&mut self) -> Option<Contact> {
         // Draw from the flat connection pool using O(1) random index probing.
         // Pick a random start index and scan forward (wrapping) until we find
@@ -1399,6 +1415,7 @@ impl PeerTableServer {
     }
 
     /// Get the `count` closest nodes from the connection pool, sorted by XOR distance to `target`.
+    #[allow(clippy::indexing_slicing)]
     fn do_get_closest_from_pool(&self, target: H256, count: usize) -> Vec<(H256, Node)> {
         let mut nodes: Vec<(H256, Node, H256)> = Vec::with_capacity(count);
 
@@ -1468,6 +1485,7 @@ impl PeerTableServer {
     }
 
     /// Get closest nodes using raw XOR distance for accurate ordering.
+    #[allow(clippy::indexing_slicing)]
     fn do_get_closest_nodes(&self, node_id: H256) -> Vec<Node> {
         #[cfg(feature = "metrics")]
         let scan_start = std::time::Instant::now();
@@ -1499,6 +1517,7 @@ impl PeerTableServer {
     /// Uses the discv5 spec log-distance: `floor(log2(XOR))` for non-zero XOR.
     /// Distance 0 is reserved for the local node itself (handled by the caller),
     /// so contacts start at distance >= 1.
+    #[allow(clippy::as_conversions)]
     fn do_get_nodes_at_distances(&self, distances: &[u32]) -> Vec<NodeRecord> {
         self.iter_contacts()
             .filter_map(|(contact_id, contact)| {
@@ -1643,6 +1662,11 @@ impl PeerTableServer {
     /// score. Also returns the peer's advertised capabilities so callers can derive
     /// the negotiated protocol version (needed where the wire format differs between
     /// versions, e.g. receipts across eth/69 and eth/70).
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     fn do_get_random_peer(
         &self,
         capabilities: Vec<Capability>,
@@ -1709,7 +1733,7 @@ impl PeerTableServer {
 pub type PeerTable = ActorRef<PeerTableServer>;
 
 /// Whether `record` is validly signed and its `secp256k1` key belongs to `node_id`.
-fn is_signed_record_of(record: &NodeRecord, node_id: H256) -> bool {
+pub(crate) fn is_signed_record_of(record: &NodeRecord, node_id: H256) -> bool {
     let Some(key) = record
         .pairs()
         .secp256k1

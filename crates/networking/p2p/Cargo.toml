@@ -78,8 +78,18 @@ fuzzing = []
 metrics = ["dep:ethrex-metrics"]
 
 [lints.clippy]
-unwrap_used = "deny"
+# Workspace lints, repeated because a crate with its own table cannot inherit them.
 redundant_clone = "warn"
+# LEVM's panic-relevant set (crates/vm/levm/Cargo.toml). This crate decodes bytes from
+# peers, so an index out of range, an overflow, an `unwrap` or a lossy cast is a remote
+# crash or a wrong value. Sites that predate the lints are allowed where they are, and
+# counted in docs/developers/l1/testing/rust.md; new code is held to them.
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+as_conversions = "warn"
 
 [[bench]]
 name = "decode"

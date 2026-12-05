@@ -201,6 +201,7 @@ fn get_block_header(
 
 impl RLPxMessage for GetBlockHeaders {
     const CODE: u8 = 0x03;
+    #[allow(clippy::as_conversions)]
     fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
         let mut encoded_data = vec![];
         let limit = self.limit;
@@ -375,6 +376,7 @@ impl RLPxMessage for BlockBodies {
 /// from 0 and each linked to its parent. For the header-serving tests and the
 /// `block_headers` fuzz target.
 #[cfg(any(test, feature = "fuzzing"))]
+#[allow(clippy::expect_used)]
 pub async fn store_with_header_chain(len: u64) -> Store {
     let store =
         Store::new("", ethrex_storage::EngineType::InMemory).expect("in-memory store opens");

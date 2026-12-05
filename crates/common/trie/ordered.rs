@@ -30,6 +30,7 @@ pub struct OrderedTrie {
 
 impl OrderedTrie {
     /// The shape of the ordered trie holding `len` items.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn new(len: usize) -> Self {
         let mut rlp_buf = Vec::with_capacity(9);
         let keys: Vec<Nibbles> = (0..len)
@@ -78,6 +79,7 @@ impl OrderedTrie {
 
     /// Borrowing variant of [`Self::leaf_hash`] that hashes the RLP-encoded leaf directly
     /// from `value` without cloning the value bytes.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn leaf_hash_ref(
         &self,
         index: usize,
@@ -90,6 +92,7 @@ impl OrderedTrie {
 
     /// Like [`Self::leaf_hash_ref`], reusing caller-provided `buf` to eliminate per-leaf
     /// heap allocations when hashing many leaves sequentially or per Rayon worker.
+    #[allow(clippy::indexing_slicing)]
     pub fn leaf_hash_into(
         &self,
         index: usize,
@@ -118,6 +121,7 @@ impl OrderedTrie {
 
     /// The hash of the subtrie holding the leaves at sorted positions `start..end`, whose
     /// keys share their first `depth` nibbles.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn subtrie_hash(
         &self,
         start: usize,
@@ -143,6 +147,7 @@ impl OrderedTrie {
 
     /// The hash of the branch at nibble `depth` over the leaves at sorted positions
     /// `start..end`.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn branch_hash(
         &self,
         start: usize,

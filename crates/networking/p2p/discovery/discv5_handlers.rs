@@ -11,17 +11,18 @@ use crate::{
         },
         server::{Discv5Message, SessionSource},
         session::{
-            build_challenge_data, create_id_signature, derive_session_keys, verify_id_signature,
+            accept_handshake, build_challenge_data, create_id_signature, derive_session_keys,
+            handshake_record_pubkey,
         },
     },
     metrics::METRICS,
     peer_table::{ContactValidation, DiscoveryProtocol, PeerTableServerProtocol as _},
     rlpx::utils::compress_pubkey,
     types::{Node, NodeRecord},
-    utils::{distance, node_id},
+    utils::distance,
 };
 use bytes::{Bytes, BytesMut};
-use ethrex_common::{H256, H512};
+use ethrex_common::H256;
 use rand::{Rng, rngs::OsRng};
 use secp256k1::{PublicKey, SecretKey, ecdsa::Signature};
 use std::{
@@ -66,6 +67,7 @@ impl DiscoveryServer {
         }
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_handle_ordinary(
         &mut self,
         packet: Packet,
@@ -125,6 +127,7 @@ impl DiscoveryServer {
         self.discv5_handle_message(ordinary, addr, None).await
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_handle_who_are_you(
         &mut self,
         packet: Packet,
@@ -181,6 +184,7 @@ impl DiscoveryServer {
             .await
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_handle_handshake(
         &mut self,
         packet: Packet,
@@ -202,25 +206,11 @@ impl DiscoveryServer {
         let src_pubkey = if let Some(contact) = self.peer_table.get_contact(src_id).await? {
             compress_pubkey(contact.node.public_key)
         } else if let Some(record) = &authdata.record {
-            if !record.verify_signature() {
-                trace!(from = %src_id, "Handshake ENR signature verification failed");
+            let Some(pubkey) = handshake_record_pubkey(record, &src_id) else {
+                trace!(from = %src_id, "Handshake ENR is not a valid record of the sender");
                 return Ok(());
-            }
-            let pairs = record.pairs();
-            let pubkey = pairs
-                .secp256k1
-                .and_then(|pk| PublicKey::from_slice(pk.as_bytes()).ok());
-
-            if let Some(pk) = &pubkey {
-                let uncompressed = pk.serialize_uncompressed();
-                let derived_node_id = node_id(&H512::from_slice(&uncompressed[1..]));
-                if derived_node_id != src_id {
-                    trace!(from = %src_id, "Handshake ENR node_id mismatch");
-                    return Ok(());
-                }
-            }
-
-            pubkey
+            };
+            Some(pubkey)
         } else {
             None
         };
@@ -230,33 +220,23 @@ impl DiscoveryServer {
             return Ok(());
         };
 
-        let signature = Signature::from_compact(&authdata.id_signature).map_err(|_| {
-            DiscoveryServerError::CryptographyError("Invalid signature format".into())
-        })?;
-
-        if !verify_id_signature(
+        let Some(session) = accept_handshake(
+            &authdata,
+            &eph_pubkey,
             &src_pubkey,
             &challenge_data,
-            &authdata.eph_pubkey,
+            &self.signer,
             &self.local_node.node_id(),
-            &signature,
-        ) {
+        )
+        .map_err(|_| DiscoveryServerError::CryptographyError("Invalid signature format".into()))?
+        else {
             trace!(protocol = "discv5", from = %src_id, "Handshake signature verification failed");
             return Ok(());
-        }
+        };
 
         if let Some(record) = &authdata.record {
             self.peer_table.new_contact_records(vec![record.clone()])?;
         }
-
-        let session = derive_session_keys(
-            &self.signer,
-            &eph_pubkey,
-            &src_id,
-            &self.local_node.node_id(),
-            &challenge_data,
-            false,
-        );
 
         self.peer_table.set_session_info(src_id, session.clone())?;
         let discv5 = self.discv5.as_mut().expect("discv5 state must exist");
@@ -290,6 +270,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::expect_used)]
     pub(crate) async fn discv5_lookup(&mut self) -> Result<(), DiscoveryServerError> {
         if self.discv5.is_none() {
             return Ok(());
@@ -380,6 +361,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     fn discv5_build_find_node_for_target(&self, target: H256, node: &Node) -> Message {
         let center_distance = distance(&target, &node.node_id()) as u8;
         let mut distances = Vec::new();
@@ -463,6 +445,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::as_conversions)]
     async fn discv5_handle_find_node(
         &mut self,
         find_node_message: FindNodeMessage,
@@ -588,6 +571,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_send_ordinary(
         &mut self,
         message: Message,
@@ -658,6 +642,7 @@ impl DiscoveryServer {
         }
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_send_ordinary_to(
         &mut self,
         message: Message,
@@ -693,6 +678,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_send_handshake(
         &mut self,
         message: Message,
@@ -748,6 +734,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     pub async fn discv5_send_who_are_you(
         &mut self,
         nonce: [u8; 12],

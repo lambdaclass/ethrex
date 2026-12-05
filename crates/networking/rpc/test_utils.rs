@@ -14,7 +14,7 @@ use crate::{
     },
     utils::RpcNamespace,
 };
-use axum::extract::State;
+use axum::{extract::State, response::IntoResponse};
 use axum_extra::TypedHeader;
 use axum_extra::headers::{Authorization, authorization::Bearer};
 use bytes::Bytes;
@@ -709,6 +709,42 @@ pub async fn call_http(context: &RpcApiContext, body: String) -> Value {
         .await
         .expect("handle_http_request should not return a status code error")
         .0
+}
+
+/// Like [`call_http`], but a request the handler answers with a bare status code (it could
+/// not serialize its response) is `None` instead of a panic.
+pub async fn call_http_body(context: &RpcApiContext, body: String) -> Option<Value> {
+    handle_http_request(State(context.clone()), body)
+        .await
+        .ok()
+        .map(|json| json.0)
+}
+
+/// Drive the Auth-RPC handler on a body that already passed the JWT and body-budget layers,
+/// as [`authrpc_router`] hands it over, and return the response body. With `with_permit` the
+/// request holds a body-budget permit, as every request on the live port does, so
+/// `engine_newPayloadV3`/`V4` take the raw-JSON path; without one they take the generic
+/// dispatch.
+pub async fn call_authrpc_body(
+    context: &RpcApiContext,
+    body: String,
+    with_permit: bool,
+) -> Vec<u8> {
+    let permit = with_permit.then(|| {
+        let budget = Arc::new(tokio::sync::Semaphore::new(body.len().max(1)));
+        crate::rpc::BodyBudgetPermit::reserved(
+            budget
+                .try_acquire_many_owned(u32::try_from(body.len().max(1)).unwrap_or(u32::MAX))
+                .expect("a fresh budget covers the body"),
+        )
+    });
+    let response = crate::rpc::handle_authrpc_request(State(context.clone()), body, permit)
+        .await
+        .map_or_else(|status| status.into_response(), |response| response);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .map(|bytes| bytes.to_vec())
+        .unwrap_or_default()
 }
 
 // ── eth/72 (EIP-8070) internal-fn shims ─────────────────────────────────────

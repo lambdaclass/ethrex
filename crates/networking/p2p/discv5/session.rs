@@ -1,10 +1,12 @@
-use ethrex_common::H256;
+use ethrex_common::{H256, H512};
 use hkdf::Hkdf;
 use secp256k1::{
     Message as SecpMessage, PublicKey, SECP256K1, SecretKey, ecdh::shared_secret_point,
     ecdsa::Signature,
 };
 use sha2::{Digest, Sha256};
+
+use crate::{discv5::messages::HandshakeAuthdata, types::NodeRecord, utils::node_id};
 
 /// A discv5 session
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +16,7 @@ pub struct Session {
 }
 
 /// Builds the challenge-data from a WHOAREYOU packet
+#[allow(clippy::arithmetic_side_effects)]
 pub fn build_challenge_data(masking_iv: &[u8], static_header: &[u8], authdata: &[u8]) -> Vec<u8> {
     let mut data = Vec::with_capacity(masking_iv.len() + static_header.len() + authdata.len());
     data.extend_from_slice(masking_iv);
@@ -29,6 +32,7 @@ pub fn build_challenge_data(masking_iv: &[u8], static_header: &[u8], authdata: &
 /// - `node_id_b`: The recipient's node ID
 /// - `challenge_data`: The challenge data from WHOAREYOU
 /// - `is_initiator`: True if we are the initiator (node A), false if recipient (node B)
+#[allow(clippy::expect_used)]
 pub fn derive_session_keys(
     secret_key: &SecretKey,
     public_key: &PublicKey,
@@ -67,6 +71,7 @@ pub fn derive_session_keys(
 }
 
 /// Signs the id-signature input used in the handshake
+#[allow(clippy::expect_used)]
 pub fn create_id_signature(
     static_key: &SecretKey,
     challenge_data: &[u8],
@@ -115,6 +120,7 @@ pub fn verify_id_signature(
 /// ecdh(pubkey, privkey) from the spec
 ///
 /// https://github.com/ethereum/devp2p/blob/master/discv5/discv5-theory.md#identity-specific-cryptography-in-the-handshake
+#[allow(clippy::indexing_slicing)]
 fn compressed_shared_secret(dest_pubkey: &PublicKey, ephemeral_key: &SecretKey) -> [u8; 33] {
     let xy_point = shared_secret_point(dest_pubkey, ephemeral_key);
     let mut compressed = [0u8; 33];
@@ -122,4 +128,48 @@ fn compressed_shared_secret(dest_pubkey: &PublicKey, ephemeral_key: &SecretKey) 
     compressed[0] = if y[31] & 1 == 0 { 0x02 } else { 0x03 };
     compressed[1..].copy_from_slice(&xy_point[..32]);
     compressed
+}
+
+/// The sender's public key as the record in its handshake states it, for a sender the node
+/// has no contact for. `None` unless the record is validly signed and its `secp256k1` key
+/// hashes to `src_id`: a record naming another node, or one without a usable key, cannot
+/// vouch for the handshake.
+pub fn handshake_record_pubkey(record: &NodeRecord, src_id: &H256) -> Option<PublicKey> {
+    if !record.verify_signature() {
+        return None;
+    }
+    let pubkey = PublicKey::from_slice(record.pairs().secp256k1?.as_bytes()).ok()?;
+    let uncompressed = pubkey.serialize_uncompressed();
+    (node_id(&H512::from_slice(&uncompressed[1..])) == *src_id).then_some(pubkey)
+}
+
+/// The recipient's side of a handshake once the sender's static key is known: checks the
+/// id-signature over the challenge the node sent, then derives the session keys.
+/// `Ok(None)` when the signature does not verify, `Err` when it is not a signature at all.
+pub fn accept_handshake(
+    authdata: &HandshakeAuthdata,
+    eph_pubkey: &PublicKey,
+    src_pubkey: &PublicKey,
+    challenge_data: &[u8],
+    local_key: &SecretKey,
+    local_node_id: &H256,
+) -> Result<Option<Session>, secp256k1::Error> {
+    let signature = Signature::from_compact(&authdata.id_signature)?;
+    if !verify_id_signature(
+        src_pubkey,
+        challenge_data,
+        &authdata.eph_pubkey,
+        local_node_id,
+        &signature,
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(derive_session_keys(
+        local_key,
+        eph_pubkey,
+        &authdata.src_id,
+        local_node_id,
+        challenge_data,
+        false,
+    )))
 }

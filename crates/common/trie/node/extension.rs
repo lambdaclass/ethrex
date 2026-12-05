@@ -40,6 +40,7 @@ impl ExtensionNode {
 
     /// Zero-allocation slice-cursor variant of [`get`](Self::get).
     #[inline]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn get_slice(
         &self,
         db: &dyn TrieDB,
@@ -82,6 +83,7 @@ impl ExtensionNode {
     }
 
     /// Zero-allocation slice-cursor variant of [`insert`](Self::insert).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn insert_slice(
         &mut self,
         db: &dyn TrieDB,
@@ -212,6 +214,7 @@ impl ExtensionNode {
 
     /// Inserts a value into the subtrie originating from this node and returns the new root of the subtrie.
     /// If the new root happens to be `self` (potentially mutated), returns None. Otherwise, returns Some(node).
+    #[allow(clippy::indexing_slicing)]
     pub fn insert(
         &mut self,
         db: &dyn TrieDB,

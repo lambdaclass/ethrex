@@ -17,6 +17,7 @@ pub fn encode<T: RLPEncode>(value: T) -> Vec<u8> {
 
 /// Calculates the encoded length of the given integer bit width (ilog2 value) and lsb
 #[inline(always)]
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 const fn impl_length_integers(bits: u32, lsb: u8) -> usize {
     // bits is the ilog2 0 based result, +8 accounts for the first byte boundary
     let sig_len = (bits + 8) >> 3;
@@ -26,6 +27,7 @@ const fn impl_length_integers(bits: u32, lsb: u8) -> usize {
 
 /// Computes the length needed for a given payload length
 #[inline]
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub const fn list_length(payload_len: usize) -> usize {
     if payload_len < 56 {
         // short prefix
@@ -40,6 +42,7 @@ pub const fn list_length(payload_len: usize) -> usize {
 
 /// Computes the length needed for a given byte-string and first byte
 #[inline]
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub const fn bytes_length(bytes_len: usize, first_byte: u8) -> usize {
     if bytes_len == 1 && first_byte <= 0x7f {
         return 1;
@@ -87,14 +90,17 @@ impl ByteCounter {
 // having initialized them. The overridden `put`, `put_slice` and `put_bytes` (and the
 // provided `put_u8`/`put_uN`, which call `put_slice`) skip the scratch and only count.
 unsafe impl BufMut for ByteCounter {
+    #[allow(clippy::arithmetic_side_effects)]
     fn remaining_mut(&self) -> usize {
         usize::MAX - self.count
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     unsafe fn advance_mut(&mut self, cnt: usize) {
         self.count = self.count.saturating_add(cnt);
     }
 
+    #[allow(clippy::indexing_slicing)]
     fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
         let len = if self.remaining_mut() == 0 {
             0
@@ -104,6 +110,7 @@ unsafe impl BufMut for ByteCounter {
         bytes::buf::UninitSlice::uninit(&mut self.scratch[..len])
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn put<T: bytes::buf::Buf>(&mut self, src: T)
     where
         Self: Sized,
@@ -111,10 +118,12 @@ unsafe impl BufMut for ByteCounter {
         self.count += src.remaining();
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn put_bytes(&mut self, _val: u8, cnt: usize) {
         self.count += cnt;
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn put_slice(&mut self, src: &[u8]) {
         self.count += src.len()
     }
@@ -156,6 +165,11 @@ impl RLPEncode for bool {
 // integer types impls
 
 #[inline]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 fn impl_encode<const N: usize>(value_be: [u8; N], buf: &mut dyn BufMut) {
     // count leading zeros
     let mut i = 0;
@@ -200,6 +214,7 @@ impl RLPEncode for u16 {
         impl_encode(self.to_be_bytes(), buf);
     }
     #[inline]
+    #[allow(clippy::as_conversions)]
     fn length(&self) -> usize {
         impl_length_integers(self.checked_ilog2().unwrap_or(0), (self & 0xff) as u8)
     }
@@ -211,6 +226,7 @@ impl RLPEncode for u32 {
     }
 
     #[inline]
+    #[allow(clippy::as_conversions)]
     fn length(&self) -> usize {
         impl_length_integers(self.checked_ilog2().unwrap_or(0), (self & 0xff) as u8)
     }
@@ -222,6 +238,7 @@ impl RLPEncode for u64 {
     }
 
     #[inline]
+    #[allow(clippy::as_conversions)]
     fn length(&self) -> usize {
         impl_length_integers(self.checked_ilog2().unwrap_or(0), (self & 0xff) as u8)
     }
@@ -233,6 +250,7 @@ impl RLPEncode for usize {
     }
 
     #[inline]
+    #[allow(clippy::as_conversions)]
     fn length(&self) -> usize {
         impl_length_integers(self.checked_ilog2().unwrap_or(0), (self & 0xff) as u8)
     }
@@ -244,6 +262,7 @@ impl RLPEncode for u128 {
     }
 
     #[inline]
+    #[allow(clippy::as_conversions)]
     fn length(&self) -> usize {
         impl_length_integers(self.checked_ilog2().unwrap_or(0), (self & 0xff) as u8)
     }
@@ -261,6 +280,12 @@ impl RLPEncode for () {
 
 impl RLPEncode for [u8] {
     #[inline(always)]
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing,
+        clippy::unwrap_used
+    )]
     fn encode(&self, buf: &mut dyn BufMut) {
         if self.len() == 1 && self[0] < RLP_NULL {
             buf.put_u8(self[0]);
@@ -280,6 +305,7 @@ impl RLPEncode for [u8] {
     }
 
     #[inline]
+    #[allow(clippy::indexing_slicing)]
     fn length(&self) -> usize {
         if self.is_empty() {
             return 1;
@@ -295,6 +321,7 @@ impl<const N: usize> RLPEncode for [u8; N] {
     }
 
     #[inline]
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     fn length(&self) -> usize {
         if N == 1 && self[0] <= 0x7f {
             return 1;
@@ -353,6 +380,7 @@ impl RLPEncode for String {
 
 impl RLPEncode for U256 {
     #[inline]
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     fn encode(&self, buf: &mut dyn BufMut) {
         if self.is_zero() {
             buf.put_u8(RLP_NULL);
@@ -364,6 +392,7 @@ impl RLPEncode for U256 {
     }
 
     #[inline]
+    #[allow(clippy::as_conversions)]
     fn length(&self) -> usize {
         let ilog = self.bits().saturating_sub(1);
         impl_length_integers(ilog as u32, (self.low_u32() & 0xff) as u8)
@@ -387,6 +416,7 @@ impl<T: RLPEncode> RLPEncode for Vec<T> {
     }
 
     #[inline]
+    #[allow(clippy::arithmetic_side_effects)]
     fn length(&self) -> usize {
         if self.is_empty() {
             // 0xc0 (1 byte)
@@ -403,6 +433,11 @@ impl<T: RLPEncode> RLPEncode for Vec<T> {
 }
 
 #[inline]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub fn encode_length(total_len: usize, buf: &mut dyn BufMut) {
     if total_len < 56 {
         buf.put_u8(0xc0 + total_len as u8);
@@ -424,6 +459,7 @@ impl<S: RLPEncode, T: RLPEncode> RLPEncode for (S, T) {
     }
 
     #[inline]
+    #[allow(clippy::arithmetic_side_effects)]
     fn length(&self) -> usize {
         let payload_len = self.0.length() + self.1.length();
         list_length(payload_len)
@@ -440,6 +476,7 @@ impl<S: RLPEncode, T: RLPEncode, U: RLPEncode> RLPEncode for (S, T, U) {
     }
 
     #[inline]
+    #[allow(clippy::arithmetic_side_effects)]
     fn length(&self) -> usize {
         let payload_len = self.0.length() + self.1.length() + self.2.length();
         list_length(payload_len)
@@ -457,6 +494,7 @@ impl<S: RLPEncode, T: RLPEncode, U: RLPEncode, V: RLPEncode> RLPEncode for (S, T
     }
 
     #[inline]
+    #[allow(clippy::arithmetic_side_effects)]
     fn length(&self) -> usize {
         let payload_len = self.0.length() + self.1.length() + self.2.length() + self.3.length();
         list_length(payload_len)
@@ -477,6 +515,7 @@ impl<S: RLPEncode, T: RLPEncode, U: RLPEncode, V: RLPEncode, W: RLPEncode> RLPEn
     }
 
     #[inline]
+    #[allow(clippy::arithmetic_side_effects)]
     fn length(&self) -> usize {
         let payload_len =
             self.0.length() + self.1.length() + self.2.length() + self.3.length() + self.4.length();

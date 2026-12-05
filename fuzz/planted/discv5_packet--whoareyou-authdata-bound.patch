@@ -1,0 +1,27 @@
+Planted bug for the discv5_packet fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Slices a WHOAREYOU packet's authdata as a 16-byte id-nonce and an 8-byte enr-seq
+without checking its length, which the unauthenticated sender chooses: a short one
+panics. The scheduled job applies this and requires a short fuzz run to crash here;
+pull requests only check that it still applies.
+
+Expect: crates/networking/p2p/discv5/messages.rs
+Expect: out of range for slice
+
+--- a/crates/networking/p2p/discv5/messages.rs
++++ b/crates/networking/p2p/discv5/messages.rs
+@@ -354,12 +354,9 @@
+         // A peer controls the authdata length. WHOAREYOU authdata is exactly a 16-byte
+         // id-nonce followed by an 8-byte enr-seq; reject anything else before slicing so a
+         // short authdata can't panic on `authdata[..16]`.
+-        let Ok::<[u8; 24], _>(authdata) = packet.header.authdata.as_slice().try_into() else {
+-            return Err(PacketCodecError::InvalidSize);
+-        };
+-        let (id_nonce, enr_seq) = authdata.split_at(16);
+-        let id_nonce = u128::from_be_bytes(id_nonce.try_into()?);
+-        let enr_seq = u64::from_be_bytes(enr_seq.try_into()?);
++        let authdata = &packet.header.authdata;
++        let id_nonce = u128::from_be_bytes(authdata[..16].try_into()?);
++        let enr_seq = u64::from_be_bytes(authdata[16..].try_into()?);
+ 
+         Ok(WhoAreYou { id_nonce, enr_seq })
+     }

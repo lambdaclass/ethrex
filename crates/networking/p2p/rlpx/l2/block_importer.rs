@@ -71,6 +71,7 @@ impl L2BlockImporter {
 
     /// Imports, in order, the queued blocks that extend the local chain, and drops the ones at
     /// or below its head. Each import runs on a blocking thread, off the async runtime.
+    #[allow(clippy::arithmetic_side_effects)]
     pub async fn import_ready_blocks(
         &self,
         storage: &Store,

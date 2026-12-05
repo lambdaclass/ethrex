@@ -205,6 +205,7 @@ const BAL_AVERAGE_SIZE_BYTES: u64 = 72 * 1024;
 /// Number of block hashes to request in a single `GetBlockAccessLists` batch,
 /// sized so an average-BAL response fits within the soft cap instead of being
 /// truncated on every round trip.
+#[allow(clippy::as_conversions)]
 pub const BAL_REQUEST_BATCH_SIZE: usize =
     (BAL_RESPONSE_SOFT_CAP_BYTES / BAL_AVERAGE_SIZE_BYTES) as usize;
 
@@ -236,6 +237,7 @@ pub const BAL_MAX_REQUEST_HASHES: usize = 1024;
 // a degraded sync by its environment.
 
 #[cfg(feature = "sync-test")]
+#[allow(clippy::panic)]
 fn override_from_env<T: std::str::FromStr>(name: &str, default: T) -> T {
     match std::env::var(name) {
         Ok(value) => value
