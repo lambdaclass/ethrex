@@ -139,8 +139,10 @@ pub struct CallLog {
     pub data: Bytes,
     /// Block-absolute log index, matching geth's `log.Index` (a counter running across
     /// every tx in the block). Seeded per tx from the preceding txs' log count.
+    #[serde(with = "crate::serde_utils::u64::hex_str")]
     pub index: u64,
     /// Position of this log relative to the subcalls of the enclosing frame.
+    #[serde(with = "crate::serde_utils::u64::hex_str")]
     pub position: u64,
 }
 
