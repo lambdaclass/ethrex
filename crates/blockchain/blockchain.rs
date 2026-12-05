@@ -5718,27 +5718,32 @@ fn handle_subtrie(
     let mut storage_to_collect: Vec<(H256, Trie)> = vec![];
 
     loop {
-        // When collecting storages, finalize one trie per iteration so that
-        // incoming StorageShard messages can be processed in between.
+        // When collecting storages, finalize a batch of storage tries per iteration so
+        // `commit_many_sequential` keeps 4/8-way SIMD Keccak saturated across small tries
+        // while still interleaving with incoming StorageShard messages.
         if collecting_storages {
-            if let Some((prefix, trie)) = storage_to_collect.pop() {
+            if !storage_to_collect.is_empty() {
                 let senders = worker_senders
                     .as_ref()
                     .expect("collecting after senders dropped");
-                let (root, mut nodes) = collect_trie(index, trie)?;
-                if let Some(mut pre_nodes) = pre_collected_storage.remove(&prefix) {
-                    pre_nodes.extend(nodes);
-                    nodes = pre_nodes;
+                let batch_n = storage_to_collect.len().min(COLLECT_STORAGE_BATCH_SIZE);
+                let split_at = storage_to_collect.len() - batch_n;
+                let batch = storage_to_collect.drain(split_at..).collect();
+                for (prefix, root, mut nodes) in collect_tries_batch(index, batch)? {
+                    if let Some(mut pre_nodes) = pre_collected_storage.remove(&prefix) {
+                        pre_nodes.extend(nodes);
+                        nodes = pre_nodes;
+                    }
+                    let bucket = prefix.as_fixed_bytes()[0] >> 4;
+                    senders[bucket as usize]
+                        .send(WorkerRequest::StorageShard {
+                            prefix,
+                            index,
+                            subroot: root,
+                            nodes,
+                        })
+                        .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
                 }
-                let bucket = prefix.as_fixed_bytes()[0] >> 4;
-                senders[bucket as usize]
-                    .send(WorkerRequest::StorageShard {
-                        prefix,
-                        index,
-                        subroot: root,
-                        nodes,
-                    })
-                    .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
             } else {
                 // All storage tries finalized
                 worker_senders = None;
@@ -6290,6 +6295,50 @@ fn branchify(node: Node) -> Box<BranchNode> {
             Box::new(BranchNode::new(choices))
         }
     }
+}
+
+/// Maximum number of storage tries committed together per `handle_subtrie` iteration so
+/// cross-trie depth-synchronized 4/8-way SIMD Keccak stays saturated while still interleaving
+/// with incoming `StorageShard` messages.
+const COLLECT_STORAGE_BATCH_SIZE: usize = 16;
+
+type CollectedStorageTrie = (H256, Box<BranchNode>, Vec<TrieNode>);
+
+/// Finalizes a batch of storage tries for shard `index`, pooling dirty nodes at equal depths
+/// across all tries in the batch via [`NodeRef::commit_many_sequential`].
+fn collect_tries_batch(
+    index: u8,
+    tries: Vec<(H256, Trie)>,
+) -> Result<Vec<CollectedStorageTrie>, TrieError> {
+    let mut prepared: Vec<(H256, Box<BranchNode>, Trie)> = Vec::with_capacity(tries.len());
+    for (prefix, mut trie) in tries {
+        let root_node = trie.root_node()?;
+        // Detach `trie.root` BEFORE committing so `Arc::unwrap_or_clone` and `ensure_unique_dirty`
+        // see strong_count == 1 and never copy dirty branch/extension nodes.
+        trie.root = NodeRef::default();
+        let root = branchify(
+            root_node
+                .map(Arc::unwrap_or_clone)
+                .unwrap_or_else(|| Node::Branch(Box::default())),
+        );
+        prepared.push((prefix, root, trie));
+    }
+    let mut all_nodes: Vec<Vec<TrieNode>> = (0..prepared.len()).map(|_| Vec::new()).collect();
+    {
+        let shard_path = Nibbles::from_hex(vec![index]);
+        let mut batch_refs: Vec<(Nibbles, &mut NodeRef)> = prepared
+            .iter_mut()
+            .map(|(_, root, _)| (shard_path.clone(), &mut root.choices[index as usize]))
+            .collect();
+        NodeRef::commit_many_sequential(&mut batch_refs, &mut all_nodes, &NativeCrypto);
+    }
+    let mut results = Vec::with_capacity(prepared.len());
+    for ((prefix, root, mut trie), mut nodes) in prepared.into_iter().zip(all_nodes) {
+        trie.drain_pending_removals_for_shard(index, &mut nodes);
+        defer_drop(trie);
+        results.push((prefix, root, nodes));
+    }
+    Ok(results)
 }
 
 fn collect_trie(index: u8, mut trie: Trie) -> Result<(Box<BranchNode>, Vec<TrieNode>), TrieError> {
