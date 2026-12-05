@@ -7,7 +7,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::Parser;
-use ef_tests_blockchain::test_runner::{RunOptions, SKIPPED_TESTS, run_ef_test, skip_reason};
+use ef_tests_blockchain::test_runner::{
+    RunOptions, SKIPPED_TESTS, StoreMode, run_ef_test, skip_reason,
+};
 use ef_tests_blockchain::types::TestUnit;
 use ef_tests_runners::{
     FixtureResult, RunnerArgs, collect_json_files, install_bal_report, report, run_files,
@@ -28,6 +30,13 @@ struct Cli {
     /// ethrex checks the list it builds against the header.
     #[arg(long)]
     bal_withhold: bool,
+
+    /// Which state read paths the store exercises: `flat` (flat tables complete, as
+    /// on a synced node), `flat-partial` (generator stopped part-way), `flat-commit`
+    /// (complete, and every layer committed to disk a block below the head) or
+    /// `trie` (no flat tables).
+    #[arg(long, default_value_t = StoreMode::default())]
+    store_mode: StoreMode,
 }
 
 fn main() -> ExitCode {
@@ -49,6 +58,7 @@ fn main() -> ExitCode {
         withhold_access_lists: cli.bal_withhold,
         precompile_cache: !cli.runner.no_precompile_cache,
         check_exception_names: false,
+        store_mode: cli.store_mode,
     };
     let outcome = run_files(&files, cli.runner.workers, |file| {
         run_file(file, &cli.runner, &options, &rt)

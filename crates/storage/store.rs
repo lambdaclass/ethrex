@@ -7898,6 +7898,75 @@ impl Store {
         self.pending_trie_roots.clear(root)
     }
 
+    /// Whether reads take the flat-table fast path that complete flat tables enable.
+    /// Unlike [`Self::flatkeyvalue_fully_generated`], which reads the durable marker,
+    /// this is the in-memory flag the read paths check, and the generator sets it only
+    /// after it has published its final frontier. For testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn flatkeyvalue_reads_complete_for_test(&self) -> bool {
+        self.fkv_complete.load(Ordering::Acquire)
+    }
+
+    /// Puts the flat key-value tables back in the state the generator leaves when it
+    /// is stopped with its frontier at `frontier`: the rows up to and including
+    /// `frontier` stay, the rows past it are deleted, and the frontier is recorded on
+    /// disk and in memory. Reads of keys up to the frontier then go through the flat
+    /// tables and reads past it walk the trie, as while the generator runs.
+    ///
+    /// `frontier` is a key the generator writes: an account path (64 nibbles) or a
+    /// storage key (131 nibbles). Generation must have finished, so no generator runs
+    /// concurrently, and no block may have been stored yet. For testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rewind_flatkeyvalue_frontier_for_test(&self, frontier: &[u8]) -> Result<(), StoreError> {
+        if frontier.len() != 64 && frontier.len() != 131 {
+            return Err(StoreError::Custom(format!(
+                "a flat key-value frontier has 64 or 131 nibbles, not {}",
+                frontier.len()
+            )));
+        }
+        if !self.flatkeyvalue_fully_generated()? {
+            return Err(StoreError::Custom(
+                "the flat key-value frontier can only be rewound once generation has finished"
+                    .to_string(),
+            ));
+        }
+        // The smallest key past `frontier`. Nibble paths hold bytes up to 0x11, so every
+        // key sorts below `[0xff]`.
+        let mut past_frontier = frontier.to_vec();
+        past_frontier.push(0);
+        let mut tx = self.backend.begin_write()?;
+        tx.delete_range(ACCOUNT_FLATKEYVALUE, &past_frontier, &[0xff])?;
+        tx.delete_range(STORAGE_FLATKEYVALUE, &past_frontier, &[0xff])?;
+        tx.put(MISC_VALUES, "last_written".as_bytes(), frontier)?;
+        tx.commit()?;
+        *self
+            .last_computed_flatkeyvalue
+            .write()
+            .map_err(|_| StoreError::LockError)? = frontier.to_vec();
+        self.fkv_complete.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Replaces the layer cache with an empty one that commits its layers to disk once
+    /// they are `threshold` blocks below the canonical head, instead of the backend's
+    /// default (128 on RocksDB, 10000 in memory). Lets a test with a few blocks drive
+    /// the commit path. Must be called before any block is stored. For testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_commit_threshold_for_test(&self, threshold: usize) -> Result<(), StoreError> {
+        self.rendezvous_persist_worker("set_commit_threshold_for_test")?;
+        let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
+        if guard.layer_count() != 0 {
+            return Err(StoreError::Custom(
+                "the commit threshold can only be set before any block is stored".to_string(),
+            ));
+        }
+        *guard = Arc::new(TrieLayerCache::new_with_safe_commit(
+            threshold,
+            self.safe_commit_root.clone(),
+        ));
+        Ok(())
+    }
+
     /// Boot-time recovery: clamp `latest_block_header` to the durable head.
     ///
     /// Durable head = `min(flushed_upto, latest)` when the marker is present
