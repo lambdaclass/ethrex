@@ -7096,6 +7096,60 @@ impl StateView {
             self.last_written.clone(),
         )
     }
+
+    /// The storage slots of the account with hash `hashed_address`, by slot hash from
+    /// `starting_slot` on, or `None` if the account does not exist in this state.
+    pub fn iter_storage_from(
+        &self,
+        hashed_address: H256,
+        starting_slot: H256,
+    ) -> Result<Option<impl Iterator<Item = (H256, U256)>>, StoreError> {
+        let Some(storage_trie) = self.storage_trie(hashed_address)? else {
+            return Ok(None);
+        };
+        let mut iter = storage_trie.into_iter();
+        iter.advance(starting_slot.0.to_vec())?;
+        Ok(Some(iter.content().map_while(|(path, value)| {
+            Some((H256::from_slice(&path), U256::decode(&value).ok()?))
+        })))
+    }
+
+    /// The proof of the storage slots of the account with hash `hashed_address` from
+    /// `starting_hash` to `last_hash`, or `None` if the account does not exist in this state.
+    pub fn get_storage_range_proof(
+        &self,
+        hashed_address: H256,
+        starting_hash: H256,
+        last_hash: Option<H256>,
+    ) -> Result<Option<Vec<Vec<u8>>>, StoreError> {
+        let Some(storage_trie) = self.storage_trie(hashed_address)? else {
+            return Ok(None);
+        };
+        let mut proof = storage_trie.get_proof(starting_hash.as_bytes())?;
+        if let Some(last_hash) = last_hash {
+            proof.extend_from_slice(&storage_trie.get_proof(last_hash.as_bytes())?);
+        }
+        Ok(Some(proof))
+    }
+
+    /// The storage trie of the account with hash `hashed_address`, read through the snapshot
+    /// and layer cache of this view, or `None` if the account does not exist in this state.
+    fn storage_trie(&self, hashed_address: H256) -> Result<Option<Trie>, StoreError> {
+        let Some(account_rlp) = self.state_trie.get(hashed_address.as_bytes())? else {
+            return Ok(None);
+        };
+        let storage_root = AccountState::decode(&account_rlp)?.storage_root;
+        self.store
+            .open_storage_trie_shared(
+                hashed_address,
+                self.state_root,
+                storage_root,
+                self.read_view.clone(),
+                self.cache.clone(),
+                self.last_written.clone(),
+            )
+            .map(Some)
+    }
 }
 
 /// Build the trie diff-layer, RCU-swap it into `trie_cache`, then clear the
@@ -11075,6 +11129,95 @@ mod state_view_tests {
     fn state_view_is_pinned_across_a_commit_rocksdb() {
         let dir = tempfile::tempdir().unwrap();
         state_view_is_pinned_across_a_commit(Store::new(dir.path(), EngineType::RocksDB).unwrap());
+    }
+
+    /// Writes `address` with storage slots `1` and `2` holding `value` and `value + 1` into
+    /// the on-disk state trie at `root`, and returns the new root and the storage root of
+    /// the account. Like a commit, it rewrites the path-keyed disk in place.
+    fn write_account_storage(
+        store: &Store,
+        root: H256,
+        address: Address,
+        value: u64,
+    ) -> (H256, H256) {
+        let hashed_address = hash_address_fixed(&address);
+        let mut storage_trie = store
+            .open_direct_storage_trie(hashed_address, EMPTY_TRIE_HASH)
+            .unwrap();
+        for (slot, slot_value) in [(1, value), (2, value + 1)] {
+            storage_trie
+                .insert(
+                    H256::from_low_u64_be(slot).as_bytes().to_vec(),
+                    U256::from(slot_value).encode_to_vec(),
+                )
+                .unwrap();
+        }
+        storage_trie.commit(&NativeCrypto).unwrap();
+        let storage_root = storage_trie.hash_no_commit(&NativeCrypto);
+        let mut state_trie = store.open_direct_state_trie(root).unwrap();
+        let account = AccountState {
+            storage_root,
+            ..Default::default()
+        };
+        state_trie
+            .insert(hashed_address.as_bytes().to_vec(), account.encode_to_vec())
+            .unwrap();
+        state_trie.commit(&NativeCrypto).unwrap();
+        (state_trie.hash_no_commit(&NativeCrypto), storage_root)
+    }
+
+    /// A `StateView` keeps serving the storage slots and the storage range proofs of the
+    /// state it was checked against after a commit rewrites that storage under it.
+    fn state_view_storage_is_pinned_across_a_commit(store: Store) {
+        let address = Address::from_low_u64_be(0xabcd);
+        let hashed_address = hash_address_fixed(&address);
+        let (root, storage_root) = write_account_storage(&store, EMPTY_TRIE_HASH, address, 10);
+        let view = store
+            .state_view(root)
+            .unwrap()
+            .expect("the state was just written");
+
+        let (newer_root, newer_storage_root) = write_account_storage(&store, root, address, 20);
+        assert_ne!(newer_root, root);
+        assert_ne!(newer_storage_root, storage_root);
+        assert!(!store.has_state_root(root).unwrap());
+
+        let slots: Vec<(H256, U256)> = view
+            .iter_storage_from(hashed_address, H256::zero())
+            .unwrap()
+            .expect("the account is in the pinned state")
+            .collect();
+        let keys = [H256::from_low_u64_be(1), H256::from_low_u64_be(2)];
+        assert_eq!(
+            slots,
+            vec![(keys[0], U256::from(10)), (keys[1], U256::from(11))]
+        );
+
+        let proof = view
+            .get_storage_range_proof(hashed_address, H256::zero(), Some(keys[1]))
+            .unwrap()
+            .expect("the account is in the pinned state");
+        let values = [
+            U256::from(10).encode_to_vec(),
+            U256::from(11).encode_to_vec(),
+        ];
+        let more = ethrex_trie::verify_range(storage_root, &H256::zero(), &keys, &values, &proof)
+            .expect("the proof must verify against the pinned storage root");
+        assert!(!more);
+    }
+
+    #[test]
+    fn state_view_storage_is_pinned_across_a_commit_in_memory() {
+        state_view_storage_is_pinned_across_a_commit(Store::new("", EngineType::InMemory).unwrap());
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn state_view_storage_is_pinned_across_a_commit_rocksdb() {
+        let dir = tempfile::tempdir().unwrap();
+        state_view_storage_is_pinned_across_a_commit(
+            Store::new(dir.path(), EngineType::RocksDB).unwrap(),
+        );
     }
 
     #[test]
