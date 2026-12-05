@@ -11,10 +11,21 @@ members = [
   "load_test",
   "loc",
   "migrations",
-  "monitor",
   "reorgs",
 ]
-exclude = ["ef_tests/state"]
+# `history_validator`, `monitor`, `partial` and `repl` belong to the repository's
+# root workspace, which lists them as members and whose crates depend on three
+# of them. They sit under this directory, so cargo's search for their workspace
+# reaches this manifest first, and unless it excludes them it claims them: which
+# workspace they got, and with it their version, then depended on which of the
+# two manifests cargo had read first.
+exclude = [
+  "ef_tests/state",
+  "history_validator",
+  "monitor",
+  "partial",
+  "repl",
+]
 resolver = "2"
 
 [workspace.package]
