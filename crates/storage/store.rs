@@ -28,11 +28,11 @@ use crate::{
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use ethrex_common::{
-    Address, H256, U256,
+    Address, Bytes, H256, U256,
     seeded_hash::{SeededHashMap, SeededHashSet, SeededState},
     types::{
         AccountInfo, AccountState, AccountUpdate, Block, BlockBody, BlockHash, BlockHeader,
-        BlockNumber, ChainConfig, Code, CodeMetadata, ForkId, Genesis, GenesisAccount, Index,
+        BlockNumber, ChainConfig, Code, CodeMetadata, ForkId, Genesis, GenesisAccount, Index, Log,
         Receipt, Transaction,
         block_access_list::BlockAccessList,
         block_execution_witness::{ExecutionWitness, RpcExecutionWitness},
@@ -969,6 +969,71 @@ impl Store {
             return Ok(None);
         };
         self.get_block_header_by_hash(block_hash)
+    }
+
+    /// The headers [`Self::get_block_header`] gives for blocks `first..=last` that `keep`
+    /// accepts, in block order, and the first of those blocks found without a header, where
+    /// the read stops. Every header is read through one read view of the database, with
+    /// no copy of the stored canonical hash or header. Read on the calling thread.
+    pub fn get_block_headers_sync<F>(
+        &self,
+        first: BlockNumber,
+        last: BlockNumber,
+        mut keep: F,
+    ) -> Result<(Vec<BlockHeader>, Option<BlockNumber>), StoreError>
+    where
+        F: FnMut(&BlockHeader) -> bool,
+    {
+        let txn = self.backend.begin_read()?;
+        let mut kept = Vec::new();
+        for block_number in first..=last {
+            let Some(header) = self.block_header_in(txn.as_ref(), block_number)? else {
+                return Ok((kept, Some(block_number)));
+            };
+            if keep(&header) {
+                kept.push(header);
+            }
+        }
+        Ok((kept, None))
+    }
+
+    /// [`Self::get_block_header`], reading the database through `txn`.
+    fn block_header_in(
+        &self,
+        txn: &dyn StorageReadView,
+        block_number: BlockNumber,
+    ) -> Result<Option<BlockHeader>, StoreError> {
+        let latest = self.latest_block_header.get();
+        if block_number == latest.number {
+            return Ok(Some((*latest).clone()));
+        }
+        let mut canonical_hash = None;
+        txn.get_pinned_with(
+            CANONICAL_BLOCK_HASHES,
+            block_number.to_le_bytes().as_slice(),
+            &mut |bytes| canonical_hash = Some(H256::decode(bytes)),
+        )?;
+        let Some(block_hash) = canonical_hash.transpose()? else {
+            return Ok(None);
+        };
+        if block_hash == latest.hash() {
+            return Ok(Some((*latest).clone()));
+        }
+        // Bound on its own so the buffer's read guard is released before the read below.
+        let buffered = self.buffer()?.get_header(&block_hash);
+        if buffered.is_some() {
+            return Ok(buffered);
+        }
+        let mut header = None;
+        txn.get_pinned_with(HEADERS, &block_hash.encode_to_vec(), &mut |bytes| {
+            header = Some(BlockHeader::decode(bytes))
+        })?;
+        let Some(header) = header.transpose()? else {
+            return Ok(None);
+        };
+        // Set the hash so it is not computed again.
+        let _ = header.hash.set(block_hash);
+        Ok(Some(header))
     }
 
     /// Add block body
@@ -2424,6 +2489,74 @@ impl Store {
             None => b.receipts.len(),
         };
         Ok(Some(b.receipts[start..end].to_vec()))
+    }
+
+    /// The number of receipts [`Self::get_receipts_for_block_sync`] reads for block
+    /// `block_hash`, and the logs of its successful ones that `matches` accepts by address
+    /// and topics, in order, each with its receipt's index and its index among the logs of
+    /// the block's successful receipts. Read on the calling thread.
+    ///
+    /// No receipt is built: a stored receipt's logs are read in place, and only the
+    /// matching ones are copied out, so a block none of whose logs match costs no
+    /// allocation per log.
+    pub fn scan_block_logs_sync<F>(
+        &self,
+        block_hash: &BlockHash,
+        mut matches: F,
+    ) -> Result<(usize, Vec<MatchedBlockLog>), StoreError>
+    where
+        F: FnMut(Address, &[H256]) -> bool,
+    {
+        let mut matched = Vec::new();
+        let mut block_log_index = 0_u64;
+        // Bound on its own so the buffer's read guard is released before the scan.
+        let buffered = self.buffer()?.get_buffered_block(block_hash);
+        if let Some(block) = buffered {
+            for (tx_index, receipt) in block.receipts.iter().enumerate() {
+                if !receipt.succeeded {
+                    continue;
+                }
+                for log in &receipt.logs {
+                    if matches(log.address, &log.topics) {
+                        matched.push((tx_index, block_log_index, log.clone()));
+                    }
+                    block_log_index += 1;
+                }
+            }
+            return Ok((block.receipts.len(), matched));
+        }
+        // The key of the block's first receipt, as `read_receipts_from_index` seeks it.
+        let mut seek_key = [0_u8; 40];
+        let (hash_part, index_part) = seek_key.split_at_mut(32);
+        hash_part.copy_from_slice(block_hash.as_bytes());
+        index_part.copy_from_slice(&0_u64.to_be_bytes());
+        let txn = self.backend.begin_read()?;
+        let mut receipt_count = 0;
+        for result in txn.prefix_iterator(RECEIPTS_V2, &seek_key)? {
+            let (key, value) = result?;
+            if !key.starts_with(block_hash.as_bytes()) {
+                break;
+            }
+            if key.len() != 40 {
+                continue;
+            }
+            let tx_index = receipt_count;
+            let first_log_index = block_log_index;
+            let log_count =
+                Receipt::scan_storage_logs(&value, |log_index, address, topics, data| {
+                    if matches(address, topics) {
+                        let log = Log {
+                            address,
+                            topics: topics.to_vec(),
+                            data: Bytes::copy_from_slice(data),
+                        };
+                        matched.push((tx_index, first_log_index + log_index, log));
+                    }
+                })?;
+            block_log_index += log_count;
+            receipt_count += 1;
+        }
+        Ok((receipt_count, matched))
     }
 
     // Snap State methods
@@ -7987,6 +8120,10 @@ pub fn read_chain_id_from_db(path: &Path) -> Option<u64> {
 /// index, each `None` past the last.
 type BlockTransactionsAt = (usize, Vec<Option<Transaction>>);
 
+/// A log [`Store::scan_block_logs_sync`] matched: its receipt's index in the block, its index
+/// among the logs of the block's successful receipts, and the log.
+type MatchedBlockLog = (usize, u64, Log);
+
 /// The receipts stored for block `block_hash` from `start_index` on, at most `max_count` of
 /// them, read with one prefix iteration that seeks straight to the first.
 fn read_receipts_from_index(
@@ -11934,5 +12071,156 @@ mod sync_read_tests {
         }
         assert_eq!(found, 5);
         assert_eq!(store.get_transaction_location_sync(unknown).unwrap(), None);
+    }
+
+    /// Scanning a block's logs SHALL count the receipts reading them counts and report, of
+    /// the successful ones, the logs the filter accepts with their receipt and block log
+    /// indices, as filtering the receipts read whole does: for a block on disk, one still
+    /// buffered, an empty block and a block the store does not hold, with failed receipts
+    /// among them, under filters accepting every log, none, or some.
+    #[tokio::test]
+    async fn scanned_block_logs_match_the_filtered_receipts() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let log = |address: u64, topics: &[u64]| Log {
+            address: Address::from_low_u64_be(address),
+            topics: topics.iter().map(|t| H256::from_low_u64_be(*t)).collect(),
+            data: Bytes::from(vec![address as u8; (address * 29 % 70) as usize]),
+        };
+        let logged_receipts = || {
+            vec![
+                Receipt::new(
+                    TxType::Legacy,
+                    true,
+                    21_000,
+                    vec![log(1, &[1]), log(2, &[1, 2])],
+                ),
+                Receipt::new(TxType::EIP1559, false, 42_000, vec![log(1, &[1])]),
+                Receipt::new(TxType::EIP1559, true, 63_000, vec![]),
+                Receipt::new(
+                    TxType::EIP2930,
+                    true,
+                    84_000,
+                    vec![log(3, &[]), log(1, &[2, 3, 4, 5, 6]), log(2, &[1])],
+                ),
+            ]
+        };
+        let on_disk = block(1, H256::repeat_byte(1), 0..4);
+        let empty = block(2, on_disk.hash(), 0..0);
+        let buffered = block(3, empty.hash(), 10..14);
+        store.add_block(on_disk.clone()).await.unwrap();
+        store
+            .add_receipts(on_disk.hash(), logged_receipts())
+            .await
+            .unwrap();
+        store.add_block(empty.clone()).await.unwrap();
+        store.block_data_buffer.write().unwrap().insert(
+            buffered.clone(),
+            logged_receipts(),
+            vec![],
+        );
+        let unknown = H256::repeat_byte(0x42);
+
+        type LogFilter = dyn Fn(Address, &[H256]) -> bool;
+        let filters: [&LogFilter; 4] = [
+            &|_, _| true,
+            &|_, _| false,
+            &|address, _| address == Address::from_low_u64_be(1),
+            &|_, topics| topics.first() == Some(&H256::from_low_u64_be(1)),
+        ];
+        for hash in [on_disk.hash(), empty.hash(), buffered.hash(), unknown] {
+            let receipts = store.get_receipts_for_block_sync(&hash).unwrap();
+            for (filter_index, filter) in filters.iter().enumerate() {
+                let mut expected = Vec::new();
+                let mut block_log_index = 0;
+                for (tx_index, receipt) in receipts.iter().enumerate() {
+                    if !receipt.succeeded {
+                        continue;
+                    }
+                    for log in &receipt.logs {
+                        if filter(log.address, &log.topics) {
+                            expected.push((tx_index, block_log_index, log.clone()));
+                        }
+                        block_log_index += 1;
+                    }
+                }
+                assert_eq!(
+                    store.scan_block_logs_sync(&hash, filter).unwrap(),
+                    (receipts.len(), expected),
+                    "{hash:#x} filter {filter_index}"
+                );
+            }
+        }
+        for hash in [on_disk.hash(), buffered.hash()] {
+            let (receipt_count, logs) = store.scan_block_logs_sync(&hash, |_, _| true).unwrap();
+            assert_eq!(receipt_count, 4);
+            let positions: Vec<(usize, u64)> = logs
+                .iter()
+                .map(|(tx_index, log_index, _)| (*tx_index, *log_index))
+                .collect();
+            assert_eq!(positions, vec![(0, 0), (0, 1), (3, 2), (3, 3), (3, 4)]);
+        }
+        assert_eq!(
+            store
+                .scan_block_logs_sync(&empty.hash(), |_, _| true)
+                .unwrap(),
+            (0, Vec::new())
+        );
+    }
+
+    /// Reading a range of headers SHALL give each header reading it alone gives, for blocks
+    /// on disk, one still buffered and the head, keep only those the filter accepts, and
+    /// stop at the first block without a header.
+    #[tokio::test]
+    async fn header_ranges_read_as_single_headers() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let mut blocks: Vec<Block> = Vec::new();
+        for number in 1..=5 {
+            let parent_hash = blocks
+                .last()
+                .map_or(H256::repeat_byte(1), |parent| parent.hash());
+            blocks.push(block(number, parent_hash, 0..number));
+        }
+        for on_disk in &blocks[..3] {
+            store.add_block(on_disk.clone()).await.unwrap();
+        }
+        for buffered in &blocks[3..] {
+            store
+                .block_data_buffer
+                .write()
+                .unwrap()
+                .insert(buffered.clone(), vec![], vec![]);
+        }
+        let canonical: Vec<(BlockNumber, BlockHash)> = blocks[..4]
+            .iter()
+            .map(|block| (block.header.number, block.hash()))
+            .collect();
+        store
+            .forkchoice_update(canonical, 4, blocks[3].hash(), None, None)
+            .await
+            .unwrap();
+        // The head is served without a canonical hash on disk.
+        store.latest_block_header.update(blocks[4].header.clone());
+
+        let single = |number: BlockNumber| store.get_block_header(number).unwrap();
+        let (headers, missing) = store.get_block_headers_sync(1, 5, |_| true).unwrap();
+        assert_eq!(missing, None);
+        let expected: Vec<BlockHeader> = (1..=5).map(|n| single(n).unwrap()).collect();
+        assert_eq!(headers, expected);
+        assert_eq!(
+            headers.iter().map(BlockHeader::hash).collect::<Vec<_>>(),
+            blocks.iter().map(Block::hash).collect::<Vec<_>>()
+        );
+
+        let (headers, missing) = store
+            .get_block_headers_sync(2, 8, |header| header.number % 2 == 1)
+            .unwrap();
+        assert_eq!(single(6), None);
+        assert_eq!(missing, Some(6));
+        assert_eq!(headers, vec![single(3).unwrap(), single(5).unwrap()]);
+
+        assert_eq!(
+            store.get_block_headers_sync(0, 3, |_| true).unwrap(),
+            (vec![], Some(0))
+        );
     }
 }
