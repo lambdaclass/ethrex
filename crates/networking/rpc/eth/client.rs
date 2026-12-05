@@ -15,8 +15,8 @@ use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
 use crate::{
-    response::HexQuantity,
-    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
+    response::{HexQuantity, RpcOutput},
+    rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     utils::RpcErr,
 };
 
@@ -141,6 +141,17 @@ impl TypedRpcHandler for Syncing {
             SYNCED_HEAD_TOLERANCE,
         )
         .await
+    }
+}
+
+impl RawRpcHandler for Syncing {
+    /// [`TypedRpcHandler::handle_typed`]'s status serialized: a synced node's `false` is
+    /// answered with static bytes, serializing nothing.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        match self.handle_typed(context).await? {
+            SyncStatus::Synced => Ok(RpcOutput::Raw(bytes::Bytes::from_static(b"false"))),
+            syncing => RpcOutput::serialize(&syncing),
+        }
     }
 }
 
@@ -386,6 +397,45 @@ mod tests {
         for status in futures::future::join_all(polls).await {
             let status = status.unwrap();
             assert!(status.is_ok(), "{status:?}");
+        }
+    }
+
+    /// `eth_syncing`'s serialized answer SHALL parse to what the `Value` path answers,
+    /// syncing or synced, and a synced node's SHALL be `false`.
+    #[tokio::test]
+    async fn serialized_sync_status_matches_the_value() {
+        let (syncing, _) = context_with_syncer().await;
+        let storage = setup_store().await;
+        let peer_handler = dummy_peer_handler(storage.clone()).await;
+        *peer_handler.latest_fcu_head.lock().await = storage.get_latest_block_header().hash();
+        let mut synced = context_without_p2p(storage.clone());
+        let syncer = SyncManager::new(
+            peer_handler,
+            &SyncMode::Full,
+            CancellationToken::new(),
+            synced.blockchain.clone(),
+            storage,
+            ".".into(),
+            BackfillConfig {
+                mode: HistoryChain::Off,
+                tx_index_horizon: 0,
+            },
+            TaskTracker::new(),
+        )
+        .await;
+        synced.syncer = Some(Arc::new(syncer));
+        synced.blockchain.set_synced();
+        for (context, is_synced) in [(&*syncing, false), (&*synced, true)] {
+            let RpcOutput::Raw(raw) = Syncing.handle_raw(context.clone()).await.unwrap() else {
+                panic!("expected a serialized result");
+            };
+            let value = Syncing.handle(context.clone()).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), value);
+            if is_synced {
+                assert_eq!(raw.as_ref(), b"false");
+            } else {
+                assert!(value.is_object(), "{value}");
+            }
         }
     }
 

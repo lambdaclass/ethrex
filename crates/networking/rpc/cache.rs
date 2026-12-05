@@ -1,6 +1,7 @@
-//! Block, receipt and block trace results kept serialized, so a block, a block's receipts
-//! or a block's trace asked for again are answered from memory, for any request id,
-//! without reading, decoding, executing or serializing anything.
+//! Block, receipt, transaction and trace results kept serialized, so a block, a block's
+//! receipts, one of its transactions or a trace asked for again are answered from memory,
+//! for any request id, without reading, decoding, executing or serializing anything; and
+//! each block's fee history fields, so a fee history over blocks seen before reads nothing.
 //!
 //! Entries are keyed by block hash. A hash fixes the block's header and body, and with
 //! them its receipts, so a reorg changes which hash a block number resolves to but never
@@ -10,10 +11,11 @@
 //! backfilled), so a cached result is served exactly when the cold path would serve it.
 //!
 //! A block trace is keyed by the block hash and every tracer option that changes its
-//! output. Re-executing a block from its parent's state with the same tracer always gives
-//! the same result, so only the time a request allows and how far back it lets the state
-//! be rebuilt are left out: a trace kept answers any request for it, however short its
-//! timeout. Only complete traces are kept, never a failed, timed-out or cancelled one.
+//! output, and a transaction trace by those and the transaction's hash. Re-executing a
+//! block from its parent's state with the same tracer always gives the same result, so
+//! only the time a request allows and how far back it lets the state be rebuilt are left
+//! out: a trace kept answers any request for it, however short its timeout. Only complete
+//! traces are kept, never a failed, timed-out or cancelled one.
 //!
 //! Each cache is held to a byte budget split into shards, each evicting its least recently
 //! used results first; a result larger than a shard's part of the budget is served but not
@@ -33,7 +35,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use ethrex_common::types::BlockHash;
+use ethrex_common::{H256, U256, types::BlockHash};
 use lru::LruCache;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -54,21 +56,40 @@ const TRACE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Shards the trace cache is split into: fewer than the others', so a trace of up to an
 /// eighth of the budget can be kept.
 const TRACE_CACHE_SHARDS: usize = 8;
+/// Byte budget of the serialized transaction traces: a shard's share, 4 MiB, holds a
+/// typical `callTracer` or `prestateTracer` trace of one transaction many times over.
+const TX_TRACE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Shards the transaction trace cache is split into, as many as the block trace cache's.
+const TX_TRACE_CACHE_SHARDS: usize = 8;
+/// Byte budget of the serialized transactions: a few hundred bytes each, so this keeps
+/// those of some hundreds of recent blocks.
+const TX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Byte budget of the per-block fee history fields: some tens of bytes per block, and
+/// eight per transaction once its rewards are asked for.
+const FEE_HISTORY_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Bytes charged per entry beyond its result: the key, the LRU node and its table slot.
 const ENTRY_OVERHEAD: usize = 128;
 /// Fewest transactions for which a build recovers senders and builds results in parallel.
 pub(crate) const PARALLEL_BUILD_MIN_TXS: usize = 8;
 
 /// The serialized results of `eth_getBlockByNumber`, `eth_getBlockByHash`,
-/// `eth_getBlockReceipts`, `eth_getTransactionReceipt`, `debug_traceBlockByNumber` and
-/// `debug_traceBlockByHash`. See the module docs.
+/// `eth_getBlockReceipts`, `eth_getTransactionReceipt`, `eth_getTransactionByHash`,
+/// `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`,
+/// `debug_traceBlockByNumber`, `debug_traceBlockByHash` and `debug_traceTransaction`, and
+/// the per-block fields of `eth_feeHistory`. See the module docs.
 pub struct RpcResultCache {
     blocks: ByteBoundedCache<(BlockHash, bool), Bytes>,
     receipts: ByteBoundedCache<BlockHash, Arc<BlockReceiptsJson>>,
     traces: ByteBoundedCache<TraceCacheKey, Bytes>,
+    tx_traces: ByteBoundedCache<TxTraceCacheKey, Bytes>,
+    /// Each transaction serialized as the transaction getters answer it, by its block's
+    /// hash and its index there.
+    transactions: ByteBoundedCache<(BlockHash, usize), Bytes>,
+    fee_history: ByteBoundedCache<BlockHash, Arc<FeeHistoryBlockEntry>>,
     block_builds: SingleFlight<(BlockHash, bool), Outcome<Bytes>>,
     receipt_builds: SingleFlight<BlockHash, Outcome<Arc<BlockReceiptsJson>>>,
     trace_builds: SingleFlight<TraceCacheKey, Bytes>,
+    tx_trace_builds: SingleFlight<TxTraceCacheKey, Bytes>,
     /// Bounds the builds running at once, so a scan over cold blocks cannot take more
     /// threads than the node has cores.
     build_permits: Semaphore,
@@ -93,9 +114,13 @@ impl RpcResultCache {
             blocks: ByteBoundedCache::new(block_bytes),
             receipts: ByteBoundedCache::new(receipt_bytes),
             traces: ByteBoundedCache::with_shards(trace_bytes, TRACE_CACHE_SHARDS),
+            tx_traces: ByteBoundedCache::with_shards(TX_TRACE_CACHE_BYTES, TX_TRACE_CACHE_SHARDS),
+            transactions: ByteBoundedCache::new(TX_CACHE_BYTES),
+            fee_history: ByteBoundedCache::new(FEE_HISTORY_CACHE_BYTES),
             block_builds: SingleFlight::default(),
             receipt_builds: SingleFlight::default(),
             trace_builds: SingleFlight::default(),
+            tx_trace_builds: SingleFlight::default(),
             build_permits: Semaphore::new(cores),
         }
     }
@@ -156,26 +181,74 @@ impl RpcResultCache {
         timed_out: impl FnOnce() -> RpcErr,
         build: impl Future<Output = Result<Bytes, RpcErr>>,
     ) -> Result<Bytes, RpcErr> {
-        if let Some(trace) = self.traces.get(&key) {
-            return Ok(trace);
-        }
-        let building = AtomicBool::new(false);
-        let shared = self.trace_builds.run_sharing_success(key, async {
-            building.store(true, Ordering::Relaxed);
-            // A build that finished between the lookup above and this one kept its trace.
-            if let Some(trace) = self.traces.get(&key) {
-                return Ok(trace);
-            }
-            let trace = build.await?;
-            self.traces.insert(key, trace.clone(), trace.len());
-            Ok(trace)
-        });
-        tokio::pin!(shared);
-        match tokio::time::timeout_at(deadline.into(), &mut shared).await {
-            Ok(trace) => trace,
-            Err(_) if building.load(Ordering::Relaxed) => shared.await,
-            Err(_) => Err(timed_out()),
-        }
+        get_or_build_by_deadline(
+            &self.traces,
+            &self.trace_builds,
+            key,
+            deadline,
+            timed_out,
+            build,
+        )
+        .await
+    }
+
+    /// The serialized transaction trace kept for `key`, if any.
+    pub(crate) fn cached_transaction_trace(&self, key: &TxTraceCacheKey) -> Option<Bytes> {
+        self.tx_traces.get(key)
+    }
+
+    /// The serialized transaction trace for `key`, from the cache or from `build`, kept
+    /// once built, as [`Self::block_trace`] keeps a block trace: only a build that succeeds
+    /// is shared and kept, and a request waiting on another's build gives up at its own
+    /// `deadline`.
+    pub(crate) async fn transaction_trace(
+        &self,
+        key: TxTraceCacheKey,
+        deadline: Instant,
+        timed_out: impl FnOnce() -> RpcErr,
+        build: impl Future<Output = Result<Bytes, RpcErr>>,
+    ) -> Result<Bytes, RpcErr> {
+        get_or_build_by_deadline(
+            &self.tx_traces,
+            &self.tx_trace_builds,
+            key,
+            deadline,
+            timed_out,
+            build,
+        )
+        .await
+    }
+
+    /// The serialized transaction at `index` of block `block_hash`, if kept.
+    pub(crate) fn cached_transaction(&self, block_hash: &BlockHash, index: usize) -> Option<Bytes> {
+        self.transactions.get(&(*block_hash, index))
+    }
+
+    /// How many serialized transactions are kept.
+    #[cfg(test)]
+    pub(crate) fn kept_transactions(&self) -> usize {
+        self.transactions
+            .shards
+            .iter()
+            .map(|shard| shard.lock().map_or(0, |shard| shard.entries.len()))
+            .sum()
+    }
+
+    /// Keeps `json`, the serialized transaction at `index` of block `block_hash`.
+    pub(crate) fn insert_transaction(&self, block_hash: BlockHash, index: usize, json: Bytes) {
+        let size = json.len();
+        self.transactions.insert((block_hash, index), json, size);
+    }
+
+    /// The fee history fields of block `hash`, if kept.
+    pub(crate) fn cached_fee_history(&self, hash: &BlockHash) -> Option<Arc<FeeHistoryBlockEntry>> {
+        self.fee_history.get(hash)
+    }
+
+    /// Keeps `entry`, the fee history fields of block `hash`, in place of any kept before.
+    pub(crate) fn insert_fee_history(&self, hash: BlockHash, entry: Arc<FeeHistoryBlockEntry>) {
+        let size = entry.weight();
+        self.fee_history.insert(hash, entry, size);
     }
 
     /// Waits for a turn to build a result.
@@ -194,6 +267,40 @@ impl RpcResultCache {
 pub(crate) struct TraceCacheKey {
     pub(crate) block: BlockHash,
     pub(crate) tracer: TracerCacheSpec,
+}
+
+/// What a transaction trace's output depends on besides the state it runs on: the block it
+/// is in, whose hash fixes its parent's state and the transactions run before it, the
+/// transaction, and the tracer with every option that changes what it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TxTraceCacheKey {
+    pub(crate) block: BlockHash,
+    pub(crate) tx_hash: H256,
+    pub(crate) tracer: TracerCacheSpec,
+}
+
+/// What `eth_feeHistory` reports of one block, all of it fixed by the block's hash. The
+/// fields projected for the block after the range depend on the node's gas ceiling too,
+/// so they are not kept here.
+#[derive(Debug, Clone)]
+pub(crate) struct FeeHistoryBlockEntry {
+    pub(crate) base_fee_per_gas: u64,
+    pub(crate) base_fee_per_blob_gas: U256,
+    pub(crate) gas_used_ratio: f64,
+    pub(crate) blob_gas_used_ratio: f64,
+    /// The effective priority fees of the block's transactions, sorted, once a fee history
+    /// with rewards has read the block's body.
+    pub(crate) sorted_priority_fees: Option<Arc<[u64]>>,
+}
+
+impl FeeHistoryBlockEntry {
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(
+            self.sorted_priority_fees
+                .as_ref()
+                .map_or(0, |fees| fees.len() * std::mem::size_of::<u64>()),
+        )
+    }
 }
 
 /// A tracer and every one of its options that changes its output.
@@ -379,6 +486,59 @@ where
             pool.install(|| items.par_iter().map(&f).collect())
         }
         _ => items.iter().map(f).collect(),
+    }
+}
+
+/// Runs `a` and `b`, in parallel on the RPC build pool when it can be built, and returns
+/// both results. Call from a blocking context.
+pub(crate) fn join_on_build_pool<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
+where
+    A: FnOnce() -> RA + Send,
+    B: FnOnce() -> RB + Send,
+    RA: Send,
+    RB: Send,
+{
+    match build_pool() {
+        Some(pool) => pool.install(|| rayon::join(a, b)),
+        None => (a(), b()),
+    }
+}
+
+/// The serialized result kept for `key`, or the one `build` makes, kept once built, for a
+/// request that has until `deadline`.
+///
+/// Requests for a result being built wait for that build. Only a build that succeeds is
+/// shared and kept: one that fails, times out or is dropped answers its own request alone,
+/// and a request waiting on it builds the result in its place. A request waiting on
+/// another's build gives up at its deadline with `timed_out`, leaving the build to run on;
+/// a request building the result itself is held to its deadline by `build`.
+async fn get_or_build_by_deadline<K: Hash + Eq + Clone>(
+    cache: &ByteBoundedCache<K, Bytes>,
+    builds: &SingleFlight<K, Bytes>,
+    key: K,
+    deadline: Instant,
+    timed_out: impl FnOnce() -> RpcErr,
+    build: impl Future<Output = Result<Bytes, RpcErr>>,
+) -> Result<Bytes, RpcErr> {
+    if let Some(result) = cache.get(&key) {
+        return Ok(result);
+    }
+    let building = AtomicBool::new(false);
+    let shared = builds.run_sharing_success(key.clone(), async {
+        building.store(true, Ordering::Relaxed);
+        // A build that finished between the lookup above and this one kept its result.
+        if let Some(result) = cache.get(&key) {
+            return Ok(result);
+        }
+        let result = build.await?;
+        cache.insert(key.clone(), result.clone(), result.len());
+        Ok(result)
+    });
+    tokio::pin!(shared);
+    match tokio::time::timeout_at(deadline.into(), &mut shared).await {
+        Ok(result) => result,
+        Err(_) if building.load(Ordering::Relaxed) => shared.await,
+        Err(_) => Err(timed_out()),
     }
 }
 
@@ -1086,6 +1246,159 @@ mod tests {
             assert_eq!(trace.len(), len);
             assert_eq!(cache.cached_trace(&key).is_some(), kept, "{len}");
         }
+    }
+
+    fn tx_trace_key(block: u8, tx: u8, tracer: TracerCacheSpec) -> TxTraceCacheKey {
+        TxTraceCacheKey {
+            block: H256::repeat_byte(block),
+            tx_hash: H256::repeat_byte(tx),
+            tracer,
+        }
+    }
+
+    /// Transaction traces of different blocks, transactions or tracer configurations
+    /// SHALL never answer for one another; a kept one SHALL be answered without building,
+    /// whatever time is left; a failed one SHALL NOT be kept; a request waiting on another's
+    /// build SHALL give up at its own deadline, the build's trace being kept; and a trace
+    /// larger than a shard's share of the budget SHALL be served but not kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transaction_traces_are_kept_per_block_transaction_and_tracer() {
+        let cache = Arc::new(RpcResultCache::default());
+        let keys: Vec<TxTraceCacheKey> = [1, 2]
+            .into_iter()
+            .flat_map(|block| {
+                [1, 2].into_iter().flat_map(move |tx| {
+                    TRACERS
+                        .into_iter()
+                        .map(move |tracer| tx_trace_key(block, tx, tracer))
+                })
+            })
+            .collect();
+        for (index, key) in keys.iter().enumerate() {
+            let built = cache
+                .transaction_trace(*key, later(), timed_out, async {
+                    Ok(Bytes::from(index.to_string()))
+                })
+                .await
+                .unwrap();
+            assert_eq!(built, index.to_string());
+        }
+        for (index, key) in keys.iter().enumerate() {
+            let kept = cache
+                .transaction_trace(*key, Instant::now(), timed_out, async {
+                    Err(RpcErr::Internal("must be kept".to_string()))
+                })
+                .await
+                .unwrap();
+            assert_eq!(kept, index.to_string());
+            assert_eq!(cache.cached_transaction_trace(key).unwrap(), kept);
+        }
+        // Block traces are kept apart.
+        assert!(cache.cached_trace(&trace_key(1, TRACERS[0])).is_none());
+
+        let failed_key = tx_trace_key(3, 3, TRACERS[0]);
+        let failed = cache
+            .transaction_trace(failed_key, later(), timed_out, async {
+                Err(RpcErr::Internal("boom".to_string()))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert!(cache.cached_transaction_trace(&failed_key).is_none());
+
+        let slow_key = tx_trace_key(4, 4, TRACERS[3]);
+        let building = Arc::new(tokio::sync::Notify::new());
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let leader = {
+            let (cache, building) = (cache.clone(), building.clone());
+            tokio::spawn(async move {
+                cache
+                    .transaction_trace(slow_key, later(), timed_out, async move {
+                        building.notify_one();
+                        let _ = released.await;
+                        Ok(Bytes::from("slow"))
+                    })
+                    .await
+            })
+        };
+        building.notified().await;
+        let waiter = cache
+            .transaction_trace(
+                slow_key,
+                Instant::now() + std::time::Duration::from_millis(30),
+                timed_out,
+                async { Err(RpcErr::Internal("the waiter must not build".to_string())) },
+            )
+            .await;
+        assert!(matches!(waiter, Err(RpcErr::Internal(message)) if message == "Tracing Timeout"));
+        release.send(()).unwrap();
+        assert_eq!(leader.await.unwrap().unwrap(), "slow");
+        assert_eq!(cache.cached_transaction_trace(&slow_key).unwrap(), "slow");
+        assert!(cache.tx_trace_builds.in_flight.lock().unwrap().is_empty());
+
+        let fits = TX_TRACE_CACHE_BYTES / TX_TRACE_CACHE_SHARDS - ENTRY_OVERHEAD;
+        for (tx, len, kept) in [(5, fits, true), (6, fits + 1, false)] {
+            let key = tx_trace_key(5, tx, TRACERS[0]);
+            let trace = cache
+                .transaction_trace(key, later(), timed_out, async { Ok(bytes(len, tx)) })
+                .await
+                .unwrap();
+            assert_eq!(trace.len(), len);
+            assert_eq!(
+                cache.cached_transaction_trace(&key).is_some(),
+                kept,
+                "{len}"
+            );
+        }
+    }
+
+    /// Transactions SHALL be kept per block hash and index, and fee history entries per
+    /// block hash, an entry kept again replacing the one before.
+    #[test]
+    fn transactions_and_fee_history_entries_are_kept_per_block() {
+        let cache = RpcResultCache::default();
+        let (a, b) = (H256::repeat_byte(0xa), H256::repeat_byte(0xb));
+        cache.insert_transaction(a, 0, Bytes::from("a0"));
+        cache.insert_transaction(a, 1, Bytes::from("a1"));
+        cache.insert_transaction(b, 0, Bytes::from("b0"));
+        assert_eq!(cache.cached_transaction(&a, 0).unwrap(), "a0");
+        assert_eq!(cache.cached_transaction(&a, 1).unwrap(), "a1");
+        assert_eq!(cache.cached_transaction(&b, 0).unwrap(), "b0");
+        assert!(cache.cached_transaction(&b, 1).is_none());
+
+        let entry = |base_fee_per_gas, fees: Option<Vec<u64>>| {
+            Arc::new(FeeHistoryBlockEntry {
+                base_fee_per_gas,
+                base_fee_per_blob_gas: U256::from(base_fee_per_gas),
+                gas_used_ratio: 0.5,
+                blob_gas_used_ratio: 0.25,
+                sorted_priority_fees: fees.map(Arc::from),
+            })
+        };
+        cache.insert_fee_history(a, entry(1, None));
+        cache.insert_fee_history(b, entry(2, Some(vec![1, 2, 3])));
+        assert!(
+            cache
+                .cached_fee_history(&a)
+                .unwrap()
+                .sorted_priority_fees
+                .is_none()
+        );
+        cache.insert_fee_history(a, entry(1, Some(vec![4])));
+        let upgraded = cache.cached_fee_history(&a).unwrap();
+        assert_eq!(upgraded.sorted_priority_fees.as_deref(), Some(&[4][..]));
+        assert_eq!(cache.cached_fee_history(&b).unwrap().base_fee_per_gas, 2);
+        // An entry is charged for its fees.
+        assert_eq!(
+            entry(0, Some(vec![0; 10])).weight(),
+            entry(0, None).weight() + 10 * std::mem::size_of::<u64>()
+        );
+    }
+
+    /// Joining two calls SHALL give each one's result, in order.
+    #[test]
+    fn joined_calls_give_both_results() {
+        let (a, b) = join_on_build_pool(|| (0..100u64).sum::<u64>(), || "b".to_string());
+        assert_eq!((a, b.as_str()), (4950, "b"));
     }
 
     /// The array SHALL be byte for byte what serializing the slice gives, and each element

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::{
     eth::block,
     response::RpcOutput,
@@ -277,6 +279,60 @@ impl TypedRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
     }
 }
 
+impl RawRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
+    /// [`TypedRpcHandler::handle_typed`]'s transaction serialized, kept by its block's hash
+    /// and its index. A transaction not found by the canonical hash and index is answered
+    /// as `handle_typed` answers it, pruned history included.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        debug!(
+            "Requested transaction at index: {} of block with number: {}",
+            self.transaction_index, self.block,
+        );
+        if let Some(number) = self.block.resolve_block_number(&context.storage).await?
+            && let Some(block_hash) = context.storage.get_canonical_block_hash_sync(number)?
+            && let Some(json) =
+                serialized_transaction(&context, number, block_hash, self.transaction_index).await?
+        {
+            return Ok(RpcOutput::Raw(json));
+        }
+        RpcOutput::serialize(&self.handle_typed(context).await?)
+    }
+}
+
+/// The transaction at `index` of block `block_hash`, number `number`, serialized as the
+/// transaction getters answer it, from the result cache or read, built and kept there;
+/// `None` when the block has no body or no such transaction, which is not kept. On a miss
+/// the body is read, the sender recovered and the result serialized in one hop off the
+/// async workers.
+async fn serialized_transaction(
+    context: &RpcApiContext,
+    number: BlockNumber,
+    block_hash: BlockHash,
+    index: usize,
+) -> Result<Option<Bytes>, RpcErr> {
+    if let Some(json) = context.result_cache.cached_transaction(&block_hash, index) {
+        return Ok(Some(json));
+    }
+    let storage = context.storage.clone();
+    let json = block::run_build(context, false, move || {
+        let Some(transaction) =
+            storage.get_transaction_by_location_sync(block_hash, index as u64)?
+        else {
+            return Ok(None);
+        };
+        let transaction =
+            RpcTransaction::build(transaction, Some(number), Some(block_hash), Some(index))?;
+        block::serialize_result(&transaction).map(Some)
+    })
+    .await?;
+    if let Some(json) = &json {
+        context
+            .result_cache
+            .insert_transaction(block_hash, index, json.clone());
+    }
+    Ok(json)
+}
+
 /// The transaction at `index` of canonical block `number`, with the block's hash, decoding
 /// only that transaction of the body; `None` when there is no such block or transaction.
 ///
@@ -363,6 +419,29 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
     }
 }
 
+impl RawRpcHandler for GetTransactionByBlockHashAndIndexRequest {
+    /// [`TypedRpcHandler::handle_typed`]'s transaction serialized. A hash canonical at its
+    /// height names the block `handle_typed` reads the transaction from, and its result is
+    /// kept by that hash and the index; any other hash, or a transaction not found that
+    /// way, is answered as `handle_typed` answers it, never kept, since that reads the
+    /// canonical block at the hash's height, which a reorg can change.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        debug!(
+            "Requested transaction at index: {} of block with hash: {:#x}",
+            self.transaction_index, self.block,
+        );
+        let storage = &context.storage;
+        if let Some(number) = storage.get_block_number_sync(self.block)?
+            && storage.get_canonical_block_hash_sync(number)? == Some(self.block)
+            && let Some(json) =
+                serialized_transaction(&context, number, self.block, self.transaction_index).await?
+        {
+            return Ok(RpcOutput::Raw(json));
+        }
+        RpcOutput::serialize(&self.handle_typed(context).await?)
+    }
+}
+
 impl RpcHandler for GetTransactionByHashRequest {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<GetTransactionByHashRequest, RpcErr> {
         let params = params
@@ -423,6 +502,35 @@ impl TypedRpcHandler for GetTransactionByHashRequest {
     }
 }
 
+impl RawRpcHandler for GetTransactionByHashRequest {
+    /// [`TypedRpcHandler::handle_typed`]'s transaction serialized: one in a canonical block
+    /// is found without leaving the async worker and answered from the result cache, or
+    /// read, built and kept there; a pending one is answered from the mempool, never kept.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        debug!(
+            "Requested transaction with hash: {:#x}",
+            self.transaction_hash,
+        );
+        let Some((number, block_hash, index)) = context
+            .storage
+            .get_transaction_location_sync(self.transaction_hash)?
+        else {
+            let transaction = context
+                .blockchain
+                .mempool
+                .get_transaction_by_hash(self.transaction_hash)?
+                .map(|tx| RpcTransaction::build(tx, None, None, None))
+                .transpose()?;
+            return RpcOutput::serialize(&transaction);
+        };
+        let json = serialized_transaction(&context, number, block_hash, index as usize).await?;
+        Ok(json.map_or_else(
+            || RpcOutput::Raw(Bytes::from_static(b"null")),
+            RpcOutput::Raw,
+        ))
+    }
+}
+
 impl RpcHandler for GetTransactionReceiptRequest {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<GetTransactionReceiptRequest, RpcErr> {
         let params = params
@@ -471,9 +579,8 @@ impl RawRpcHandler for GetTransactionReceiptRequest {
             "Requested receipt for transaction {:#x}",
             self.transaction_hash,
         );
-        let Some((_block_number, block_hash, index)) = storage
-            .get_transaction_location(self.transaction_hash)
-            .await?
+        let Some((_block_number, block_hash, index)) =
+            storage.get_transaction_location_sync(self.transaction_hash)?
         else {
             return RpcOutput::serialize(&None::<RpcReceipt>);
         };

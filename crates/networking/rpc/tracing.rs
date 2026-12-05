@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ethrex_common::H256;
-use ethrex_common::types::{Block, BlockHash, BlockHeader, ChainConfig, GenericTransaction};
+use ethrex_common::types::{
+    Block, BlockHash, BlockHeader, ChainConfig, GenericTransaction, Transaction,
+};
 use ethrex_common::{
     serde_utils,
     tracing::{
@@ -17,7 +19,8 @@ use serde_json::{Value, value::RawValue};
 
 use crate::{
     cache::{
-        PARALLEL_BUILD_MIN_TXS, TraceCacheKey, TracerCacheSpec, join_json_array, map_each_in_order,
+        PARALLEL_BUILD_MIN_TXS, TraceCacheKey, TracerCacheSpec, TxTraceCacheKey, join_json_array,
+        map_each_in_order,
     },
     eth::{
         RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking_with_timeout,
@@ -283,106 +286,147 @@ impl RpcHandler for TraceTransactionRequest {
 }
 
 impl RawRpcHandler for TraceTransactionRequest {
-    /// [`RpcHandler::handle`]'s trace, run on the bounded RPC EVM pool under one deadline
-    /// counted from the request's arrival, which bounds the wait for an execution slot, the
-    /// re-execution of the ancestors whose state is not stored and of the transactions
-    /// before this one, the trace and its serialization. Once it passes, the work stops
-    /// between transactions or at the next jump.
+    /// [`RpcHandler::handle`]'s trace, from the transaction trace cache or traced afresh and
+    /// kept there then (see [`crate::cache`]). A trace is run on the bounded RPC EVM pool
+    /// under one deadline counted from the request's arrival, which bounds the wait for an
+    /// execution slot, the re-execution of the ancestors whose state is not stored and of
+    /// the transactions before this one, the trace and its serialization. Once it passes,
+    /// the work stops between transactions or at the next jump. A request waiting for the
+    /// same trace being built for another gives up when its own time is up, without
+    /// stopping that build.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let started = Instant::now();
         let tracer = BlockTracer::from_config(&self.trace_config)?;
-        let storage = &context.storage;
-        let Some((_, block_hash, tx_index)) = storage
-            .get_transaction_location(self.tx_hash)
-            .await
+        let Some((_, block_hash, tx_index)) = context
+            .storage
+            .get_transaction_location_sync(self.tx_hash)
             .map_err(store_trace_error)?
         else {
             return Err(trace_error(ChainError::Custom(
                 "Transaction not Found".to_string(),
             )));
         };
-        let tx_index = tx_index as usize;
-        let Some(block) = storage
-            .get_block_by_hash(block_hash)
-            .await
-            .map_err(store_trace_error)?
-        else {
-            return Err(trace_error(ChainError::Custom(
-                "Block not Found".to_string(),
-            )));
+        let key = TxTraceCacheKey {
+            block: block_hash,
+            tx_hash: self.tx_hash,
+            tracer: tracer.cache_spec(),
         };
+        let cache = context.result_cache.clone();
+        if let Some(trace) = cache.cached_transaction_trace(&key) {
+            return Ok(RpcOutput::Raw(trace));
+        }
         let reexec = self.trace_config.reexec.unwrap_or(DEFAULT_REEXEC);
         let timeout = self.trace_config.timeout.unwrap_or(DEFAULT_TIMEOUT);
         let deadline = deadline(started, timeout);
-        let remaining = || deadline.saturating_duration_since(Instant::now());
-        let permit =
-            acquire_rpc_evm_permit(RpcEvmClass::Heavy, Some(remaining()), TRACING_TIMEOUT).await?;
-        let blockchain = context.blockchain.clone();
-        let with_log = matches!(&tracer, BlockTracer::Call(config) if config.with_log);
-        let (parents, log_index_base) = tokio::time::timeout(remaining(), async {
-            let parents = blockchain
-                .trace_parents(block.header.parent_hash, reexec)
-                .await?;
-            let log_index_base = blockchain
-                .log_index_base(block_hash, tx_index, with_log)
-                .await?;
-            Ok::<_, ChainError>((parents, log_index_base))
-        })
-        .await
-        .map_err(|_| RpcErr::Internal(TRACING_TIMEOUT.to_string()))?
-        .map_err(trace_error)?;
-        spawn_rpc_evm_blocking_with_timeout(
-            permit,
-            remaining(),
-            TRACING_TIMEOUT,
-            move |cancelled| {
-                recover_senders(
-                    parents
-                        .blocks_to_replay()
-                        .iter()
-                        .chain(std::iter::once(&block)),
-                );
-                let json = match tracer {
-                    BlockTracer::Call(config) => serialize_call_trace(
-                        blockchain
-                            .trace_transaction_calls_with_cancel(
-                                &block,
-                                tx_index,
-                                parents,
-                                config.only_top_call,
-                                config.with_log,
-                                log_index_base,
-                                &cancelled,
-                            )
-                            .map_err(trace_error)?,
-                    )?,
-                    BlockTracer::Prestate(config) => serialize_prestate_trace(
-                        &blockchain
-                            .trace_transaction_prestate_with_cancel(
-                                &block,
-                                tx_index,
-                                parents,
-                                config.diff_mode,
-                                config.include_empty,
-                                &cancelled,
-                            )
-                            .map_err(trace_error)?,
-                    )?,
-                    BlockTracer::Opcode(cfg) => {
-                        let emit = struct_logger_emit(&cfg);
-                        let result = blockchain
-                            .trace_transaction_opcodes_with_cancel(
-                                &block, tx_index, parents, cfg, &cancelled,
-                            )
-                            .map_err(trace_error)?;
-                        serialize_opcode_trace(&result, emit)?
-                    }
-                };
-                Ok(RpcOutput::Raw(Bytes::from(json)))
-            },
-        )
-        .await
+        let build = trace_transaction(
+            context,
+            block_hash,
+            tx_index as usize,
+            tracer,
+            reexec,
+            deadline,
+        );
+        cache
+            .transaction_trace(
+                key,
+                deadline,
+                || RpcErr::Internal(TRACING_TIMEOUT.to_string()),
+                build,
+            )
+            .await
+            .map(RpcOutput::Raw)
     }
+}
+
+/// Traces the transaction at `tx_index` of block `block_hash` with `tracer`, serialized, as
+/// `debug_traceTransaction` answers, on the bounded RPC EVM pool and within `deadline`
+/// (see [`TraceTransactionRequest::handle_raw`]).
+async fn trace_transaction(
+    context: RpcApiContext,
+    block_hash: BlockHash,
+    tx_index: usize,
+    tracer: BlockTracer,
+    reexec: u32,
+    deadline: Instant,
+) -> Result<Bytes, RpcErr> {
+    let Some(block) = context
+        .storage
+        .get_block_by_hash(block_hash)
+        .await
+        .map_err(store_trace_error)?
+    else {
+        return Err(trace_error(ChainError::Custom(
+            "Block not Found".to_string(),
+        )));
+    };
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let permit =
+        acquire_rpc_evm_permit(RpcEvmClass::Heavy, Some(remaining()), TRACING_TIMEOUT).await?;
+    let blockchain = context.blockchain.clone();
+    let with_log = matches!(&tracer, BlockTracer::Call(config) if config.with_log);
+    let (parents, log_index_base) = tokio::time::timeout(remaining(), async {
+        let parents = blockchain
+            .trace_parents(block.header.parent_hash, reexec)
+            .await?;
+        let log_index_base = blockchain
+            .log_index_base(block_hash, tx_index, with_log)
+            .await?;
+        Ok::<_, ChainError>((parents, log_index_base))
+    })
+    .await
+    .map_err(|_| RpcErr::Internal(TRACING_TIMEOUT.to_string()))?
+    .map_err(trace_error)?;
+    spawn_rpc_evm_blocking_with_timeout(permit, remaining(), TRACING_TIMEOUT, move |cancelled| {
+        // The transactions after the traced one are never run, so their senders are
+        // not needed.
+        recover_transaction_senders(
+            parents
+                .blocks_to_replay()
+                .iter()
+                .map(|parent| parent.body.transactions.as_slice())
+                .chain(std::iter::once(transactions_up_to(&block, tx_index))),
+        );
+        let mut json = match tracer {
+            BlockTracer::Call(config) => serialize_call_trace(
+                blockchain
+                    .trace_transaction_calls_with_cancel(
+                        &block,
+                        tx_index,
+                        parents,
+                        config.only_top_call,
+                        config.with_log,
+                        log_index_base,
+                        &cancelled,
+                    )
+                    .map_err(trace_error)?,
+            )?,
+            BlockTracer::Prestate(config) => serialize_prestate_trace(
+                &blockchain
+                    .trace_transaction_prestate_with_cancel(
+                        &block,
+                        tx_index,
+                        parents,
+                        config.diff_mode,
+                        config.include_empty,
+                        &cancelled,
+                    )
+                    .map_err(trace_error)?,
+            )?,
+            BlockTracer::Opcode(cfg) => {
+                let emit = struct_logger_emit(&cfg);
+                let result = blockchain
+                    .trace_transaction_opcodes_with_cancel(
+                        &block, tx_index, parents, cfg, &cancelled,
+                    )
+                    .map_err(trace_error)?;
+                serialize_opcode_trace(&result, emit)?
+            }
+        };
+        // Kept by the trace cache, which charges it by its length.
+        json.shrink_to_fit();
+        Ok(Bytes::from(json))
+    })
+    .await
 }
 
 impl RpcHandler for TraceBlockByNumberRequest {
@@ -432,8 +476,7 @@ impl RawRpcHandler for TraceBlockByNumberRequest {
             .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
         let block_hash = context
             .storage
-            .get_canonical_block_hash(block_number)
-            .await?
+            .get_canonical_block_hash_sync(block_number)?
             .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
         cached_block_trace(block_hash, &self.trace_config, context, started).await
     }
@@ -734,8 +777,20 @@ async fn cached_block_trace(
 /// in parallel for blocks with many. The trace then finds them known: left to it, it would
 /// recover them on the pool block execution relies on.
 fn recover_senders<'a>(blocks: impl Iterator<Item = &'a Block>) {
-    for block in blocks {
-        let transactions = &block.body.transactions;
+    recover_transaction_senders(blocks.map(|block| block.body.transactions.as_slice()));
+}
+
+/// The transactions of `block` up to and including the one at `tx_index`, the ones a trace
+/// of that transaction runs; all of them for an index past the last, whose trace then
+/// reports it.
+fn transactions_up_to(block: &Block, tx_index: usize) -> &[Transaction] {
+    let transactions = block.body.transactions.as_slice();
+    transactions.get(..=tx_index).unwrap_or(transactions)
+}
+
+/// [`recover_senders`] for each of `groups` of transactions.
+fn recover_transaction_senders<'a>(groups: impl Iterator<Item = &'a [Transaction]>) {
+    for transactions in groups {
         if transactions.len() < PARALLEL_BUILD_MIN_TXS {
             continue;
         }
@@ -980,8 +1035,7 @@ impl RawRpcHandler for TraceCallRequest {
             .await?
             .ok_or_else(not_found)?;
         let block_hash = storage
-            .get_canonical_block_hash(block_number)
-            .await?
+            .get_canonical_block_hash_sync(block_number)?
             .ok_or_else(not_found)?;
         let header = storage
             .get_block_header_by_hash(block_hash)?
@@ -989,7 +1043,7 @@ impl RawRpcHandler for TraceCallRequest {
         let tx_index = self.trace_config.tx_index.map(|i| i as usize);
         let on_stored_state = tx_index.is_none()
             && storage
-                .has_state_root(header.state_root)
+                .has_state_root_memoized(header.state_root)
                 .map_err(store_trace_error)?;
         let base_header = header.clone();
         let block = if on_stored_state {
@@ -2104,5 +2158,173 @@ mod tests {
             matches!(&error, RpcErr::Internal(message) if message == "Block not Found"),
             "{error:?}"
         );
+    }
+
+    /// A transaction trace SHALL be kept per block, transaction and tracer configuration:
+    /// asked for again it SHALL be answered with the bytes traced afresh gave, however
+    /// short its timeout or its re-execution allowance, and never with another
+    /// transaction's or configuration's trace. A failed or timed-out trace SHALL NOT be
+    /// kept.
+    #[tokio::test]
+    async fn transaction_traces_are_answered_from_the_cache_per_configuration() {
+        let (store, first) = store().await;
+        let second = store.get_block_header(2).unwrap().unwrap();
+        let body = store
+            .get_block_body_by_hash(first.hash())
+            .await
+            .unwrap()
+            .unwrap();
+        let hashes: Vec<H256> = body
+            .transactions
+            .iter()
+            .map(|tx| tx.hash(&NativeCrypto))
+            .collect();
+        let looping = store
+            .get_block_body_by_hash(second.hash())
+            .await
+            .unwrap()
+            .unwrap()
+            .transactions[0]
+            .hash(&NativeCrypto);
+        let context = context_without_p2p(store);
+        let configs = &tracer_configs()[..tracer_configs().len() - 1];
+        let key_of = |block: H256, tx_hash: H256, config: &Value| {
+            let trace_config: TraceConfig = serde_json::from_value(config.clone()).unwrap();
+            TxTraceCacheKey {
+                block,
+                tx_hash,
+                tracer: BlockTracer::from_config(&trace_config)
+                    .unwrap()
+                    .cache_spec(),
+            }
+        };
+        let mut keys = std::collections::HashSet::new();
+        for config in configs {
+            for hash in &hashes {
+                let req = request(
+                    "debug_traceTransaction",
+                    json!([format!("{hash:#x}"), config]),
+                );
+                let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, context.clone()).await
+                else {
+                    panic!("{config}: expected a serialized result");
+                };
+                let key = key_of(first.hash(), *hash, config);
+                assert_eq!(
+                    context.result_cache.cached_transaction_trace(&key),
+                    Some(raw.clone()),
+                    "{config}"
+                );
+                keys.insert(key);
+                // Kept: answered as it was, whatever time or re-execution it allows.
+                let limited = request(
+                    "debug_traceTransaction",
+                    json!([
+                        format!("{hash:#x}"),
+                        with(config, json!({"timeout": "1ns", "reexec": 0}))
+                    ]),
+                );
+                let Ok(RpcOutput::Raw(kept)) =
+                    dispatch_public_request(&limited, context.clone()).await
+                else {
+                    panic!("{config}: a kept trace must answer");
+                };
+                assert_eq!(kept, raw, "{config}");
+            }
+        }
+        assert_eq!(keys.len(), configs.len() * hashes.len());
+
+        // A timed-out trace is not kept; one that completes is.
+        let key = key_of(second.hash(), looping, &json!({}));
+        let timed_out = request(
+            "debug_traceTransaction",
+            json!([format!("{looping:#x}"), {"timeout": "1ns"}]),
+        );
+        assert!(
+            dispatch_public_request(&timed_out, context.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            context
+                .result_cache
+                .cached_transaction_trace(&key)
+                .is_none()
+        );
+        let traced = request(
+            "debug_traceTransaction",
+            json!([format!("{looping:#x}"), {}]),
+        );
+        let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&traced, context.clone()).await
+        else {
+            panic!("expected a serialized result");
+        };
+        assert_eq!(
+            context.result_cache.cached_transaction_trace(&key),
+            Some(raw)
+        );
+        // A transaction not found is not kept, and fails every time.
+        let missing = request(
+            "debug_traceTransaction",
+            json!([format!("{:#x}", H256::repeat_byte(0x42)), {}]),
+        );
+        for _ in 0..2 {
+            assert!(
+                dispatch_public_request(&missing, context.clone())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    /// A transaction trace SHALL recover the senders of the transactions up to the traced
+    /// one alone: the ones after it are never run.
+    #[tokio::test]
+    async fn transaction_traces_recover_the_senders_they_run() {
+        let (store, _) = store().await;
+        let second = store.get_block_header(2).unwrap().unwrap();
+        let count = 2 * PARALLEL_BUILD_MIN_TXS;
+        let transfers: Vec<Transaction> = (6..6 + count as u64)
+            .map(|nonce| {
+                signed(
+                    nonce,
+                    TxKind::Call(Address::repeat_byte(0xe2)),
+                    1,
+                    vec![],
+                    21_000,
+                )
+            })
+            .collect();
+        let third = add_block(&store, &second, transfers).await;
+        let block = store
+            .get_block_by_hash(third.hash())
+            .await
+            .unwrap()
+            .unwrap();
+        let traced = PARALLEL_BUILD_MIN_TXS + 2;
+        recover_transaction_senders(std::iter::once(transactions_up_to(&block, traced)));
+        let recovered: Vec<bool> = block
+            .body
+            .transactions
+            .iter()
+            .map(|transaction| {
+                let Transaction::EIP1559Transaction(inner) = transaction else {
+                    panic!("the fixture signs EIP-1559 transactions");
+                };
+                inner.sender_cache.get().is_some()
+            })
+            .collect();
+        let expected: Vec<bool> = (0..count).map(|index| index <= traced).collect();
+        assert_eq!(recovered, expected);
+        // An index past the last transaction leaves the whole block to the trace.
+        assert_eq!(transactions_up_to(&block, count).len(), count);
+        assert_eq!(transactions_up_to(&block, count + 5).len(), count);
+        assert_eq!(transactions_up_to(&block, 0).len(), 1);
+
+        // And the trace answers as the tree path does.
+        let hash = block.body.transactions[traced].hash(&NativeCrypto);
+        let context = context_without_p2p(store);
+        let req = request("debug_traceTransaction", json!([format!("{hash:#x}"), {}]));
+        assert!(assert_matches_tree(&req, &context).await.is_some());
     }
 }

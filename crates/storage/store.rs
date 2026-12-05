@@ -1406,27 +1406,24 @@ impl Store {
         }
         let db = self.backend.clone();
         tokio::task::spawn_blocking(move || {
-            let tx = db.begin_read()?;
-            let mut locations = buffered;
-            if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
-                locations.extend(<Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)?);
-            }
-            for (block_number, block_hash, index) in locations {
-                let canonical_hash = tx
-                    .get(
-                        CANONICAL_BLOCK_HASHES,
-                        block_number.to_le_bytes().as_slice(),
-                    )?
-                    .map(|bytes| H256::decode(bytes.as_slice()))
-                    .transpose()?;
-                if canonical_hash == Some(block_hash) {
-                    return Ok(Some((block_number, block_hash, index)));
-                }
-            }
-            Ok(None)
+            canonical_transaction_location(db.as_ref(), transaction_hash, buffered)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    /// [`Self::get_transaction_location`] on the calling thread, for callers that read the
+    /// store in place: a transaction of a buffered head-chain block is found in memory,
+    /// any other with a read of the transaction index and of the canonical table.
+    pub fn get_transaction_location_sync(
+        &self,
+        transaction_hash: H256,
+    ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
+        let buffered = self.buffer()?.get_tx_locations(&transaction_hash);
+        if let Some(location) = self.location_on_buffered_head_chain(&buffered)? {
+            return Ok(Some(location));
+        }
+        canonical_transaction_location(self.backend.as_ref(), transaction_hash, buffered)
     }
 
     /// The one of `locations` in the head block or in an ancestor of it still buffered,
@@ -1936,6 +1933,23 @@ impl Store {
         Ok(decode_body_transaction(&body, index)?)
     }
 
+    /// [`Self::get_transaction_by_location`] on the calling thread, for callers already off
+    /// the async executor.
+    pub fn get_transaction_by_location_sync(
+        &self,
+        block_hash: H256,
+        index: u64,
+    ) -> Result<Option<Transaction>, StoreError> {
+        let index: usize = index.try_into()?;
+        if let Some(transaction) = self.buffer()?.get_transaction(&block_hash, index) {
+            return Ok(transaction);
+        }
+        let Some(body) = self.read(BODIES, block_hash.encode_to_vec())? else {
+            return Ok(None);
+        };
+        Ok(decode_body_transaction(&body, index)?)
+    }
+
     /// The number of transactions in the body of block `block_hash`, and its transactions
     /// at `indices`, which must be ascending, each `None` past the last transaction. The
     /// body is read once and only those transactions are decoded: the others are skipped
@@ -1945,13 +1959,8 @@ impl Store {
         block_hash: H256,
         indices: Vec<usize>,
     ) -> Result<Option<(usize, Vec<Option<Transaction>>)>, StoreError> {
-        if let Some(block) = self.buffer()?.get_buffered_block(&block_hash) {
-            let transactions = &block.body.transactions;
-            let selected = indices
-                .iter()
-                .map(|&index| transactions.get(index).cloned())
-                .collect();
-            return Ok(Some((transactions.len(), selected)));
+        if let Some(selected) = self.buffered_transactions_at(&block_hash, &indices)? {
+            return Ok(Some(selected));
         }
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
@@ -1963,6 +1972,39 @@ impl Store {
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    /// [`Self::get_block_transactions_at`] on the calling thread, for callers already off
+    /// the async executor.
+    pub fn get_block_transactions_at_sync(
+        &self,
+        block_hash: H256,
+        indices: &[usize],
+    ) -> Result<Option<BlockTransactionsAt>, StoreError> {
+        if let Some(selected) = self.buffered_transactions_at(&block_hash, indices)? {
+            return Ok(Some(selected));
+        }
+        let Some(body) = self.read(BODIES, block_hash.encode_to_vec())? else {
+            return Ok(None);
+        };
+        Ok(Some(decode_body_transactions_at(&body, indices)?))
+    }
+
+    /// [`Self::get_block_transactions_at`] of a block still buffered, `None` for any other.
+    fn buffered_transactions_at(
+        &self,
+        block_hash: &H256,
+        indices: &[usize],
+    ) -> Result<Option<BlockTransactionsAt>, StoreError> {
+        let Some(block) = self.buffer()?.get_buffered_block(block_hash) else {
+            return Ok(None);
+        };
+        let transactions = &block.body.transactions;
+        let selected = indices
+            .iter()
+            .map(|&index| transactions.get(index).cloned())
+            .collect();
+        Ok(Some((transactions.len(), selected)))
     }
 
     pub async fn get_block_by_hash(
@@ -2326,49 +2368,62 @@ impl Store {
         start_index: u64,
         max_count: Option<usize>,
     ) -> Result<Vec<Receipt>, StoreError> {
-        let buffered = self.buffer()?.get_buffered_block(block_hash);
-        if let Some(b) = buffered {
-            let start = usize::try_from(start_index).unwrap_or(usize::MAX);
-            if start >= b.receipts.len() {
-                return Ok(Vec::new());
-            }
-            let end = match max_count {
-                Some(max) => start.saturating_add(max).min(b.receipts.len()),
-                None => b.receipts.len(),
-            };
-            return Ok(b.receipts[start..end].to_vec());
+        if let Some(receipts) = self.buffered_receipts(block_hash, start_index, max_count)? {
+            return Ok(receipts);
         }
         let backend = self.backend.clone();
         let block_hash = *block_hash;
 
         tokio::task::spawn_blocking(move || {
-            let txn = backend.begin_read()?;
-            let prefix = block_hash.as_bytes().to_vec();
-            // Seek directly to block_hash || start_index to avoid O(start_index) scan.
-            // Keys are big-endian u64, so lexicographic order matches numeric order.
-            let mut seek_key = prefix.clone();
-            seek_key.extend_from_slice(&start_index.to_be_bytes());
-            let iter = txn.prefix_iterator(RECEIPTS_V2, &seek_key)?;
-            let mut receipts = Vec::new();
-            for result in iter {
-                let (k, v) = result?;
-                if !k.starts_with(&prefix) {
-                    break;
-                }
-                if k.len() != 40 {
-                    continue;
-                }
-                receipts.push(Receipt::decode_storage(v.as_ref())?);
-                if let Some(max) = max_count
-                    && receipts.len() >= max
-                {
-                    break;
-                }
-            }
-            Ok(receipts)
+            read_receipts_from_index(backend.as_ref(), &block_hash, start_index, max_count)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
+    }
+
+    /// [`Self::get_receipts_for_block`] on the calling thread, for callers already off the
+    /// async executor.
+    pub fn get_receipts_for_block_sync(
+        &self,
+        block_hash: &BlockHash,
+    ) -> Result<Vec<Receipt>, StoreError> {
+        self.get_receipts_for_block_from_index_sync(block_hash, 0, None)
+    }
+
+    /// [`Self::get_receipts_for_block_from_index`] on the calling thread, for callers
+    /// already off the async executor.
+    pub fn get_receipts_for_block_from_index_sync(
+        &self,
+        block_hash: &BlockHash,
+        start_index: u64,
+        max_count: Option<usize>,
+    ) -> Result<Vec<Receipt>, StoreError> {
+        if let Some(receipts) = self.buffered_receipts(block_hash, start_index, max_count)? {
+            return Ok(receipts);
+        }
+        read_receipts_from_index(self.backend.as_ref(), block_hash, start_index, max_count)
+    }
+
+    /// [`Self::get_receipts_for_block_from_index`] of a block still buffered, `None` for
+    /// any other.
+    fn buffered_receipts(
+        &self,
+        block_hash: &BlockHash,
+        start_index: u64,
+        max_count: Option<usize>,
+    ) -> Result<Option<Vec<Receipt>>, StoreError> {
+        let Some(b) = self.buffer()?.get_buffered_block(block_hash) else {
+            return Ok(None);
+        };
+        let start = usize::try_from(start_index).unwrap_or(usize::MAX);
+        if start >= b.receipts.len() {
+            return Ok(Some(Vec::new()));
+        }
+        let end = match max_count {
+            Some(max) => start.saturating_add(max).min(b.receipts.len()),
+            None => b.receipts.len(),
+        };
+        Ok(Some(b.receipts[start..end].to_vec()))
     }
 
     // Snap State methods
@@ -7928,6 +7983,70 @@ pub fn read_chain_id_from_db(path: &Path) -> Option<u64> {
     }
 }
 
+/// The number of transactions in a block's body, and those of its transactions asked for by
+/// index, each `None` past the last.
+type BlockTransactionsAt = (usize, Vec<Option<Transaction>>);
+
+/// The receipts stored for block `block_hash` from `start_index` on, at most `max_count` of
+/// them, read with one prefix iteration that seeks straight to the first.
+fn read_receipts_from_index(
+    backend: &dyn StorageBackend,
+    block_hash: &BlockHash,
+    start_index: u64,
+    max_count: Option<usize>,
+) -> Result<Vec<Receipt>, StoreError> {
+    let txn = backend.begin_read()?;
+    let prefix = block_hash.as_bytes().to_vec();
+    // Seek directly to block_hash || start_index to avoid O(start_index) scan.
+    // Keys are big-endian u64, so lexicographic order matches numeric order.
+    let mut seek_key = prefix.clone();
+    seek_key.extend_from_slice(&start_index.to_be_bytes());
+    let iter = txn.prefix_iterator(RECEIPTS_V2, &seek_key)?;
+    let mut receipts = Vec::new();
+    for result in iter {
+        let (k, v) = result?;
+        if !k.starts_with(&prefix) {
+            break;
+        }
+        if k.len() != 40 {
+            continue;
+        }
+        receipts.push(Receipt::decode_storage(v.as_ref())?);
+        if let Some(max) = max_count
+            && receipts.len() >= max
+        {
+            break;
+        }
+    }
+    Ok(receipts)
+}
+
+/// The first of `locations`, followed by the ones the transaction index holds for
+/// `transaction_hash`, whose block is the canonical one at its height.
+fn canonical_transaction_location(
+    backend: &dyn StorageBackend,
+    transaction_hash: H256,
+    mut locations: Vec<(BlockNumber, BlockHash, Index)>,
+) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
+    let tx = backend.begin_read()?;
+    if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
+        locations.extend(<Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)?);
+    }
+    for (block_number, block_hash, index) in locations {
+        let canonical_hash = tx
+            .get(
+                CANONICAL_BLOCK_HASHES,
+                block_number.to_le_bytes().as_slice(),
+            )?
+            .map(|bytes| H256::decode(bytes.as_slice()))
+            .transpose()?;
+        if canonical_hash == Some(block_hash) {
+            return Ok(Some((block_number, block_hash, index)));
+        }
+    }
+    Ok(None)
+}
+
 /// Decodes only the transaction at `index` of an RLP-encoded block body, or
 /// `None` if the body has fewer transactions. The transactions before it are
 /// skipped over by their RLP length prefix rather than decoded, so reading one
@@ -11687,5 +11806,133 @@ mod buffered_location_tests {
             .latest_block_header
             .update(block(3, H256::repeat_byte(9), 13, vec![]).header);
         assert_eq!(store.get_transaction_location(tx_hash).await.unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod sync_read_tests {
+    use super::*;
+    use ethrex_common::types::{BlockBody, LegacyTransaction, Transaction, TxType};
+
+    fn block(number: BlockNumber, parent_hash: H256, nonces: std::ops::Range<u64>) -> Block {
+        Block::new(
+            BlockHeader {
+                number,
+                parent_hash,
+                timestamp: number * 12,
+                ..Default::default()
+            },
+            BlockBody {
+                transactions: nonces
+                    .map(|nonce| {
+                        Transaction::LegacyTransaction(LegacyTransaction {
+                            nonce,
+                            ..Default::default()
+                        })
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn receipts(count: u64) -> Vec<Receipt> {
+        (1..=count)
+            .map(|gas| Receipt::new(TxType::Legacy, true, gas * 21_000, vec![]))
+            .collect()
+    }
+
+    /// Each read on the calling thread SHALL answer what its async counterpart answers,
+    /// for a block on disk, a block still buffered on the head's chain and a block the
+    /// store does not hold, and for indices within and past a block's transactions and
+    /// receipts.
+    #[tokio::test]
+    async fn sync_reads_answer_as_their_async_counterparts() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let on_disk = block(1, H256::repeat_byte(1), 0..3);
+        let buffered = block(2, on_disk.hash(), 10..12);
+        store.add_block(on_disk.clone()).await.unwrap();
+        store
+            .add_receipts(on_disk.hash(), receipts(3))
+            .await
+            .unwrap();
+        store
+            .forkchoice_update(vec![], 1, on_disk.hash(), None, None)
+            .await
+            .unwrap();
+        store
+            .block_data_buffer
+            .write()
+            .unwrap()
+            .insert(buffered.clone(), receipts(2), vec![]);
+        store.latest_block_header.update(buffered.header.clone());
+        let unknown = H256::repeat_byte(0x42);
+
+        for hash in [on_disk.hash(), buffered.hash(), unknown] {
+            assert_eq!(
+                store.get_receipts_for_block_sync(&hash).unwrap(),
+                store.get_receipts_for_block(&hash).await.unwrap()
+            );
+            for (start, max) in [(0, None), (1, None), (1, Some(1)), (0, Some(0)), (5, None)] {
+                assert_eq!(
+                    store
+                        .get_receipts_for_block_from_index_sync(&hash, start, max)
+                        .unwrap(),
+                    store
+                        .get_receipts_for_block_from_index(&hash, start, max)
+                        .await
+                        .unwrap(),
+                    "{start} {max:?}"
+                );
+            }
+            for indices in [vec![], vec![0], vec![0, 2], vec![1, 1], vec![1, 7]] {
+                assert_eq!(
+                    store
+                        .get_block_transactions_at_sync(hash, &indices)
+                        .unwrap(),
+                    store
+                        .get_block_transactions_at(hash, indices.clone())
+                        .await
+                        .unwrap(),
+                    "{indices:?}"
+                );
+            }
+            for index in 0..4 {
+                assert_eq!(
+                    store.get_transaction_by_location_sync(hash, index).unwrap(),
+                    store
+                        .get_transaction_by_location(hash, index)
+                        .await
+                        .unwrap(),
+                    "{index}"
+                );
+            }
+        }
+        assert_eq!(
+            store.get_receipts_for_block_sync(&on_disk.hash()).unwrap(),
+            receipts(3)
+        );
+        assert_eq!(
+            store.get_receipts_for_block_sync(&buffered.hash()).unwrap(),
+            receipts(2)
+        );
+
+        let mut found = 0;
+        for transaction in on_disk
+            .body
+            .transactions
+            .iter()
+            .chain(&buffered.body.transactions)
+        {
+            let hash = transaction.hash(&NativeCrypto);
+            let location = store.get_transaction_location_sync(hash).unwrap();
+            assert_eq!(
+                location,
+                store.get_transaction_location(hash).await.unwrap()
+            );
+            found += usize::from(location.is_some());
+        }
+        assert_eq!(found, 5);
+        assert_eq!(store.get_transaction_location_sync(unknown).unwrap(), None);
     }
 }

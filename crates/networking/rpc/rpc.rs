@@ -2462,7 +2462,7 @@ pub(crate) async fn dispatch_public_request(
     match req.method.as_str() {
         "eth_chainId" => ChainId::call_direct_unboxed(req, context).await,
         "eth_blockNumber" => BlockNumberRequest::call_direct_unboxed(req, context).await,
-        "eth_syncing" => Syncing::call_direct(req, context).await,
+        "eth_syncing" => Syncing::call_raw(req, context).await,
         "eth_gasPrice" => GasPrice::call_direct(req, context).await,
         "eth_maxPriorityFeePerGas" => {
             eth::max_priority_fee::MaxPriorityFee::call_direct(req, context).await
@@ -2484,12 +2484,12 @@ pub(crate) async fn dispatch_public_request(
         "eth_getStorageAt" => GetStorageAtRequest::call_direct(req, context).await,
         "eth_getStorageValues" => GetStorageValuesRequest::call_direct(req, context).await,
         "eth_getProof" => GetProofRequest::call_raw(req, context).await,
-        "eth_getTransactionByHash" => GetTransactionByHashRequest::call_direct(req, context).await,
+        "eth_getTransactionByHash" => GetTransactionByHashRequest::call_raw(req, context).await,
         "eth_getTransactionByBlockNumberAndIndex" => {
-            GetTransactionByBlockNumberAndIndexRequest::call_direct(req, context).await
+            GetTransactionByBlockNumberAndIndexRequest::call_raw(req, context).await
         }
         "eth_getTransactionByBlockHashAndIndex" => {
-            GetTransactionByBlockHashAndIndexRequest::call_direct(req, context).await
+            GetTransactionByBlockHashAndIndexRequest::call_raw(req, context).await
         }
         "eth_getRawTransactionByHash" => GetRawTransaction::call_direct(req, context).await,
         "eth_getRawTransactionByBlockNumberAndIndex"
@@ -4895,5 +4895,258 @@ mod tests {
                 tokio_tungstenite::tungstenite::Message::Text(format!(r#"{{"n":{n}}}"#).into())
             );
         }
+    }
+
+    /// Asserts that `method` with `params` is answered on the direct path with a serialized
+    /// result that parses to what the `Value` path answers, or with the same error, and
+    /// returns the serialized result or the error.
+    async fn direct_matching_value(
+        context: &RpcApiContext,
+        method: &str,
+        params: &str,
+    ) -> Result<bytes::Bytes, String> {
+        let request = request(method, params, 1);
+        let direct = dispatch_public_request(&request, context.clone()).await;
+        let value = map_http_requests(&request, context.clone()).await;
+        match (direct, value) {
+            (Ok(RpcOutput::Raw(raw)), Ok(value)) => {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&raw).unwrap(),
+                    value,
+                    "{method} {params}"
+                );
+                Ok(raw)
+            }
+            (Ok(RpcOutput::Value(_)), _) => {
+                panic!("{method} must be answered with a serialized result")
+            }
+            (Err(direct), Err(value)) => {
+                assert_eq!(
+                    format!("{direct:?}"),
+                    format!("{value:?}"),
+                    "{method} {params}"
+                );
+                Err(format!("{direct:?}"))
+            }
+            (direct, value) => panic!("{method} {params}: {direct:?} vs {value:?}"),
+        }
+    }
+
+    /// Block receipts and blocks read cold, the body read in the same hop as the receipts
+    /// and as the build, and the transaction getters, answered from the transaction cache
+    /// once built, SHALL answer what the `Value` path answers: for the genesis block, a block
+    /// stored without its body, a block missing a receipt, both again at and below the
+    /// earliest block with history, a block no longer canonical, an index past the last
+    /// transaction and a pending transaction. Only transactions found in canonical blocks
+    /// SHALL be kept.
+    #[tokio::test]
+    async fn cold_receipts_and_cached_transactions_match_value_results() {
+        use ethrex_common::types::{
+            Block, LegacyTransaction, Log, MempoolTransaction, Receipt, Transaction, TxType,
+        };
+        use ethrex_crypto::NativeCrypto;
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 3, 2).await;
+        let hash_at = |number: u64| storage.get_block_header(number).unwrap().unwrap().hash();
+        let three = hash_at(3);
+        let body = storage
+            .get_block_body_by_hash(three)
+            .await
+            .unwrap()
+            .unwrap();
+        let receipts = |count: usize| -> Vec<Receipt> {
+            (0..count)
+                .map(|index| {
+                    let log = Log {
+                        address: H160::from_low_u64_be(index as u64 + 1),
+                        topics: vec![H256::from_low_u64_be(7)],
+                        data: vec![1, 2, 3].into(),
+                    };
+                    Receipt::new(TxType::Legacy, true, 21_000 * (index as u64 + 1), vec![log])
+                })
+                .collect()
+        };
+        for number in 1..=3 {
+            storage
+                .add_receipts(hash_at(number), receipts(2))
+                .await
+                .unwrap();
+        }
+        let header = |number: u64, parent_hash: H256, tag: u8| BlockHeader {
+            number,
+            parent_hash,
+            timestamp: number * 12,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            extra_data: vec![tag].into(),
+            ..Default::default()
+        };
+        // Block 4 is stored without its body, block 5 with one receipt of its two.
+        let four = header(4, three, 4);
+        let five = Block::new(header(5, four.hash(), 5), body.clone());
+        storage.add_block_headers(vec![four.clone()]).await.unwrap();
+        storage.add_block(five.clone()).await.unwrap();
+        storage
+            .add_receipts(five.hash(), receipts(1))
+            .await
+            .unwrap();
+        // A sibling of block 2 the chain left behind.
+        let sibling = Block::new(header(2, hash_at(1), 0xee), body.clone());
+        storage.add_block(sibling.clone()).await.unwrap();
+        storage
+            .forkchoice_update(vec![(4, four.hash())], 5, five.hash(), None, None)
+            .await
+            .unwrap();
+        let two = hash_at(2);
+        let tx_hash = body.transactions[1].hash(&NativeCrypto);
+        // A transaction only the mempool holds.
+        let Transaction::LegacyTransaction(signed) = &body.transactions[0] else {
+            panic!("the fixture holds legacy transactions");
+        };
+        let pending = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 99,
+            gas_price: signed.gas_price,
+            gas: signed.gas,
+            to: signed.to.clone(),
+            value: signed.value,
+            v: signed.v,
+            r: signed.r,
+            s: signed.s,
+            ..Default::default()
+        });
+        let pending_hash = pending.hash(&NativeCrypto);
+        let pending_sender = pending.sender(&NativeCrypto).unwrap();
+        let context = default_context_with_storage(storage.clone()).await;
+        context
+            .blockchain
+            .mempool
+            .add_transaction(
+                pending_hash,
+                pending_sender,
+                MempoolTransaction::new(pending, pending_sender),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hex = |hash: H256| format!("{hash:#x}");
+        let requests = |phase: &str| {
+            let mut requests = vec![
+                ("eth_getBlockReceipts", r#"["0x0"]"#.to_string()),
+                ("eth_getBlockReceipts", r#"["0x1"]"#.to_string()),
+                ("eth_getBlockReceipts", r#"["0x4"]"#.to_string()),
+                ("eth_getBlockReceipts", r#"["0x5"]"#.to_string()),
+                (
+                    "eth_getBlockReceipts",
+                    format!(r#"["{}"]"#, hex(four.hash())),
+                ),
+                (
+                    "eth_getBlockReceipts",
+                    format!(r#"["{}"]"#, hex(sibling.hash())),
+                ),
+                ("eth_getBlockReceipts", r#"["0x99"]"#.to_string()),
+                ("eth_getBlockByNumber", r#"["0x4",true]"#.to_string()),
+                ("eth_getBlockByNumber", r#"["0x4",false]"#.to_string()),
+                ("eth_getBlockByNumber", r#"["0x5",true]"#.to_string()),
+                (
+                    "eth_getBlockByHash",
+                    format!(r#"["{}",false]"#, hex(sibling.hash())),
+                ),
+                (
+                    "eth_getTransactionByHash",
+                    format!(r#"["{}"]"#, hex(tx_hash)),
+                ),
+                (
+                    "eth_getTransactionByHash",
+                    format!(r#"["{}"]"#, hex(pending_hash)),
+                ),
+                (
+                    "eth_getTransactionByHash",
+                    format!(r#"["{}"]"#, hex(H256::repeat_byte(0x42))),
+                ),
+                (
+                    "eth_getTransactionByBlockNumberAndIndex",
+                    r#"["0x2","0x1"]"#.to_string(),
+                ),
+                (
+                    "eth_getTransactionByBlockNumberAndIndex",
+                    r#"["0x4","0x0"]"#.to_string(),
+                ),
+                (
+                    "eth_getTransactionByBlockNumberAndIndex",
+                    r#"["0x2","0x5"]"#.to_string(),
+                ),
+                (
+                    "eth_getTransactionByBlockNumberAndIndex",
+                    r#"["0x99","0x0"]"#.to_string(),
+                ),
+                (
+                    "eth_getTransactionByBlockHashAndIndex",
+                    format!(r#"["{}","0x0"]"#, hex(two)),
+                ),
+                (
+                    "eth_getTransactionByBlockHashAndIndex",
+                    format!(r#"["{}","0x0"]"#, hex(sibling.hash())),
+                ),
+                (
+                    "eth_getTransactionByBlockHashAndIndex",
+                    format!(r#"["{}","0x0"]"#, hex(four.hash())),
+                ),
+                (
+                    "eth_getTransactionByBlockHashAndIndex",
+                    format!(r#"["{}","0x0"]"#, hex(H256::repeat_byte(0x42))),
+                ),
+            ];
+            if phase == "pruned" {
+                requests.retain(|(method, _)| !method.contains("ByHash"));
+            }
+            requests
+        };
+        // Twice: cold, then from the caches.
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let mut round = Vec::new();
+            for (method, params) in requests("kept") {
+                round.push(direct_matching_value(&context, method, &params).await);
+            }
+            answers.push(round);
+        }
+        assert_eq!(answers[0], answers[1]);
+        let errors: Vec<&String> = answers[0].iter().filter_map(|a| a.as_ref().err()).collect();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.contains("Expected 2 receipts, got"))
+        );
+        // The genesis block has no receipts.
+        assert_eq!(answers[0][0].as_ref().unwrap().as_ref(), b"[]");
+
+        let cache = &context.result_cache;
+        assert!(cache.cached_receipts(&hash_at(1)).is_some());
+        assert!(cache.cached_transaction(&two, 1).is_some());
+        assert!(cache.cached_transaction(&two, 0).is_some());
+        assert!(cache.cached_transaction(&sibling.hash(), 0).is_none());
+        assert!(cache.cached_transaction(&four.hash(), 0).is_none());
+        let kept = cache.kept_transactions();
+        // The transactions found by hash, number and index, and canonical hash and index.
+        assert_eq!(kept, 3);
+
+        // Below and at the earliest block with history.
+        storage.update_earliest_block_number(5).await.unwrap();
+        let mut pruned = 0;
+        for (method, params) in requests("pruned") {
+            let answer = direct_matching_value(&context, method, &params).await;
+            pruned += usize::from(
+                answer
+                    .as_ref()
+                    .is_err_and(|error| error.contains("PrunedHistoryUnavailable")),
+            );
+        }
+        // Block 4's receipts by number and by hash, both its block forms and its transaction
+        // by number and by hash; block 5's receipts, missing at the earliest block; and the
+        // receipts of block 2's sibling, missing below it.
+        assert_eq!(pruned, 8);
+        assert_eq!(cache.kept_transactions(), kept);
     }
 }

@@ -6,7 +6,7 @@ use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
 use crate::{
-    cache::{BlockReceiptsJson, map_in_order},
+    cache::{BlockReceiptsJson, join_on_build_pool, map_in_order},
     response::{HexQuantity, RpcOutput},
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
@@ -642,22 +642,41 @@ async fn block_parts(
 }
 
 /// The block `hash` serialized, from the result cache or read and built.
+///
+/// The header is read in place; the body is read where the block is built, off the async
+/// workers, in the same hop. A body not found there is looked for again as
+/// [`block_parts`] looks for it: missing below the earliest block with history it is
+/// pruned history, and backfill may have stored it since.
 async fn serialized_block(
     context: &RpcApiContext,
     hash: BlockHash,
     hydrated: bool,
 ) -> Result<RpcOutput, RpcErr> {
     let build = async {
-        let Some((header, body)) = block_parts(&context.storage, hash).await? else {
+        let storage = &context.storage;
+        let Some(header) = storage.get_block_header_by_hash(hash)? else {
+            return Ok(None);
+        };
+        let number = header.number;
+        let reader = storage.clone();
+        let read_and_built = run_build(context, false, move || {
+            match reader.get_block_body_by_hash_sync(hash)? {
+                Some(body) => serialize_block(header, body, hash, hydrated).map(Ok),
+                None => Ok(Err(header)),
+            }
+        })
+        .await?;
+        let header = match read_and_built {
+            Ok(block) => return Ok(Some(block)),
+            Err(header) => header,
+        };
+        ensure_history_retained(storage, number).await?;
+        let Some(body) = storage.get_block_body_by_hash(hash).await? else {
             return Ok(None);
         };
         let inline = body.transactions.is_empty();
         run_build(context, inline, move || {
-            if hydrated {
-                RpcBlock::serialize_hydrated_in_parallel(header, body, hash).map(Bytes::from)
-            } else {
-                serialize_result(&RpcBlock::build_in_parallel(header, body, hash, false)?)
-            }
+            serialize_block(header, body, hash, hydrated)
         })
         .await
         .map(Some)
@@ -666,39 +685,122 @@ async fn serialized_block(
     Ok(block.map_or_else(null_output, RpcOutput::Raw))
 }
 
+/// Block `hash` serialized as `eth_getBlockByHash` answers it, with full transactions if
+/// `hydrated`. Call from a blocking context.
+fn serialize_block(
+    header: BlockHeader,
+    body: BlockBody,
+    hash: BlockHash,
+    hydrated: bool,
+) -> Result<Bytes, RpcErr> {
+    if hydrated {
+        RpcBlock::serialize_hydrated_in_parallel(header, body, hash).map(Bytes::from)
+    } else {
+        serialize_result(&RpcBlock::build_in_parallel(header, body, hash, false)?)
+    }
+}
+
 /// The receipts of block `hash`, read and built serialized.
+///
+/// The header is read in place. The body and the receipts are read at once, on the build
+/// pool, in the same hop that builds the receipts, and are checked as [`block_parts`] and
+/// [`block_receipts_of`] check them, in the same order: the body first, which, when not
+/// found, is looked for again as [`block_parts`] looks for it, then the genesis block,
+/// which has no receipts, then the receipts' count.
 async fn serialize_block_receipts(
     context: &RpcApiContext,
     hash: BlockHash,
 ) -> Result<Option<Arc<BlockReceiptsJson>>, RpcErr> {
     let storage = &context.storage;
-    let Some((header, body)) = block_parts(storage, hash).await? else {
+    let Some(header) = storage.get_block_header_by_hash(hash)? else {
         return Ok(None);
     };
-    let Some((receipts, blob_base_fee)) =
-        block_receipts_of(&header, body.transactions.len(), storage).await?
-    else {
-        return BlockReceiptsJson::serialize::<RpcReceipt>(&[]).map(|json| Some(Arc::new(json)));
+    let number = header.number;
+    let read_and_build = |header: BlockHeader| {
+        let reader = storage.clone();
+        run_build(context, false, move || {
+            block_receipts_json(&reader, header, hash)
+        })
     };
-    let inline = body.transactions.is_empty();
-    run_build(context, inline, move || {
-        // Each receipt is serialized where it is built, on the build pool for a large block,
-        // and the array is then joined at its exact length.
-        let receipts = build_block_rpc_receipts(
-            header,
-            body.transactions,
-            receipts,
-            blob_base_fee,
-            true,
-            |receipt| {
-                serde_json::to_vec(&receipt).map_err(|error| RpcErr::Internal(error.to_string()))
-            },
-        )?;
-        Ok(Some(Arc::new(BlockReceiptsJson::from_serialized(
-            &receipts,
-        ))))
-    })
-    .await
+    let receipts = match read_and_build(header).await? {
+        BlockReceiptsRead::MissingBody(header) => {
+            ensure_history_retained(storage, number).await?;
+            read_and_build(*header).await?
+        }
+        read => read,
+    };
+    match receipts {
+        BlockReceiptsRead::Built(json) => Ok(Some(json)),
+        BlockReceiptsRead::MissingBody(_) => Ok(None),
+        BlockReceiptsRead::CountMismatch { expected, found } => {
+            ensure_receipts_retained(storage, number).await?;
+            Err(RpcErr::Internal(format!(
+                "Expected {expected} receipts, got {found}"
+            )))
+        }
+    }
+}
+
+/// What [`block_receipts_json`] found of a block.
+enum BlockReceiptsRead {
+    /// The block's receipts, serialized.
+    Built(Arc<BlockReceiptsJson>),
+    /// The block's body is not stored; its header is handed back.
+    MissingBody(Box<BlockHeader>),
+    /// The block's receipts are not as many as its transactions.
+    CountMismatch { expected: usize, found: usize },
+}
+
+/// Reads the body and the receipts of block `hash`, whose header is `header`, at once on
+/// the build pool, and builds its receipts serialized: each receipt is serialized where it
+/// is built, in parallel for a large block, and the array is then joined at its exact
+/// length. Call from a blocking context.
+fn block_receipts_json(
+    storage: &Store,
+    header: BlockHeader,
+    hash: BlockHash,
+) -> Result<BlockReceiptsRead, RpcErr> {
+    let genesis = header.parent_hash.is_zero();
+    let (body, receipts) = join_on_build_pool(
+        || storage.get_block_body_by_hash_sync(hash),
+        || {
+            if genesis {
+                Ok(Vec::new())
+            } else {
+                storage.get_receipts_for_block_sync(&hash)
+            }
+        },
+    );
+    let Some(body) = body? else {
+        return Ok(BlockReceiptsRead::MissingBody(Box::new(header)));
+    };
+    if genesis {
+        return BlockReceiptsJson::serialize::<RpcReceipt>(&[])
+            .map(|json| BlockReceiptsRead::Built(Arc::new(json)));
+    }
+    let blob_base_fee = receipt_blob_base_fee(&header, storage)?;
+    let mut receipts = receipts?;
+    let expected = body.transactions.len();
+    // Only as many receipts count as the block has transactions, as when they were read up
+    // to that count.
+    receipts.truncate(expected);
+    if receipts.len() != expected {
+        return Ok(BlockReceiptsRead::CountMismatch {
+            expected,
+            found: receipts.len(),
+        });
+    }
+    let receipts = build_block_rpc_receipts(
+        header,
+        body.transactions,
+        receipts,
+        blob_base_fee,
+        true,
+        |receipt| serde_json::to_vec(&receipt).map_err(|error| RpcErr::Internal(error.to_string())),
+    )?;
+    Ok(BlockReceiptsRead::Built(Arc::new(
+        BlockReceiptsJson::from_serialized(&receipts),
+    )))
 }
 
 /// Runs a result build on a blocking thread once a build permit is free, or right here when
@@ -718,7 +820,7 @@ pub(crate) async fn run_build<T: Send + 'static>(
 }
 
 /// `value` serialized, without spare capacity: a cache charges results by their length.
-fn serialize_result<T: serde::Serialize>(value: &T) -> Result<Bytes, RpcErr> {
+pub(crate) fn serialize_result<T: serde::Serialize>(value: &T) -> Result<Bytes, RpcErr> {
     let mut json =
         serde_json::to_vec(value).map_err(|error| RpcErr::Internal(error.to_string()))?;
     json.shrink_to_fit();
