@@ -259,14 +259,16 @@ impl RpcHandler for GetTransactionCountRequest {
             .map(|acc| acc.nonce)
             .unwrap_or_default();
 
-        // For `Pending`, the mempool may advance the nonce past the on-chain
-        // value, but it must never report a value below it. Stale txs left in
-        // the pool can otherwise yield a pending nonce lower than `latest`.
+        // For `Pending`, the mempool advances the nonce past the on-chain value
+        // by the sender's transactions with consecutive nonces from it. Stale
+        // txs below it and txs after a nonce gap do not count: a pending block
+        // could not include them.
         let nonce = if self.block == BlockTag::Pending {
-            match context.blockchain.mempool.get_nonce(&self.address)? {
-                Some(mempool_nonce) => mempool_nonce.max(account_nonce),
-                None => account_nonce,
-            }
+            context
+                .blockchain
+                .mempool
+                .get_nonce(&self.address, account_nonce)?
+                .unwrap_or(account_nonce)
         } else {
             account_nonce
         };
