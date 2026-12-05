@@ -466,12 +466,17 @@ impl PooledTransactions {
     }
 
     /// Saves every incoming pooled transaction to the mempool.
+    ///
+    /// Returns the hashes of any blob transactions that could not be verified because the
+    /// local KZG verification queue was full, so the caller can keep/retry their alternate
+    /// announcers instead of discarding them.
     pub async fn handle(
         self,
         node: &Node,
         blockchain: &Blockchain,
         is_l2_mode: bool,
-    ) -> Result<(), MempoolError> {
+    ) -> Result<Vec<H256>, MempoolError> {
+        let mut overloaded = Vec::new();
         for tx in self.pooled_transactions {
             if let P2PTransaction::EIP4844TransactionWithBlobs(itx) = tx {
                 if is_l2_mode {
@@ -481,12 +486,17 @@ impl PooledTransactions {
                     );
                     continue;
                 }
+                let tx_hash = ethrex_common::types::Transaction::EIP4844Transaction(itx.tx.clone())
+                    .hash(&ethrex_crypto::NativeCrypto);
                 if let Err(e) = blockchain
                     .add_blob_transaction_to_pool(itx.tx, itx.blobs_bundle)
                     .await
                 {
                     if matches!(e, MempoolError::BlobsBundleError(_)) {
                         return Err(e);
+                    }
+                    if matches!(e, MempoolError::KzgVerificationOverloaded) {
+                        overloaded.push(tx_hash);
                     }
                     debug!(
                         peer=%node,
@@ -509,7 +519,7 @@ impl PooledTransactions {
                 }
             }
         }
-        Ok(())
+        Ok(overloaded)
     }
 }
 

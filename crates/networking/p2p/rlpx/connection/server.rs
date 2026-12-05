@@ -83,7 +83,7 @@ use std::{
 };
 use tokio::{
     net::TcpStream,
-    sync::{broadcast, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot},
     task::{self, Id},
 };
 use tokio_stream::StreamExt;
@@ -133,11 +133,20 @@ const MAX_ANNOUNCED_HASHES_PER_WINDOW: u64 = 4096 * SERVE_REQUEST_WINDOW.as_secs
 /// was included in a block meanwhile, which devp2p allows) never gets there.
 const MAX_SHORT_TX_ANSWER_STRIKES: u32 = 10;
 
+/// Maximum number of decoded RLPx frames buffered between a peer's socket reader and its
+/// connection actor mailbox. Bounds per-peer unread memory and applies TCP backpressure
+/// while the actor awaits offloaded work (such as KZG verification).
+const MAX_BUFFERED_INCOMING_MESSAGES: usize = 8;
+
 pub(crate) type PeerConnBroadcastSender = broadcast::Sender<(tokio::task::Id, Arc<Message>)>;
 
 #[protocol]
 pub trait PeerConnectionServerProtocol: Send + Sync {
-    fn incoming_message(&self, message: Message) -> Result<(), ActorError>;
+    fn incoming_message(
+        &self,
+        message: Message,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<(), ActorError>;
     fn outgoing_message(&self, message: Message) -> Result<(), ActorError>;
     fn outgoing_request(
         &self,
@@ -676,13 +685,17 @@ impl PeerConnectionServer {
         msg: peer_connection_server_protocol::IncomingMessage,
         ctx: &Context<Self>,
     ) {
+        let peer_connection_server_protocol::IncomingMessage {
+            message,
+            permit: _permit,
+        } = msg;
         if let ConnectionState::Established(ref mut established_state) = self.state {
             trace!(
                 peer=%established_state.node,
-                message=%msg.message,
+                message=%message,
                 "Received incoming message",
             );
-            let result = handle_incoming_message(established_state, msg.message).await;
+            let result = handle_incoming_message(established_state, message).await;
             Self::process_cast_error(&self.state, result, ctx);
         } else {
             debug!("Connection not yet established");
@@ -1153,17 +1166,32 @@ where
     }
 
     let listener = ctx.clone();
-    spawn_listener(
-        ctx.clone(),
-        stream.filter_map(move |result| match result {
-            Ok(msg) => Some(peer_connection_server_protocol::IncomingMessage { message: msg }),
-            Err(e) => {
-                debug!(error=?e, "Error receiving RLPx message; closing connection");
-                listener.stop();
-                None
+    let incoming_permits = Arc::new(Semaphore::new(MAX_BUFFERED_INCOMING_MESSAGES));
+    let bounded_incoming = futures::stream::unfold(
+        (stream, incoming_permits, listener),
+        |(mut stream, permits, listener)| async move {
+            // Acquire a mailbox permit before pulling the next frame off the socket so a
+            // peer cannot flood the unbounded actor mailbox while the actor awaits
+            // offloaded work (such as KZG verification).
+            let permit = Arc::clone(&permits).acquire_owned().await.ok()?;
+            match stream.next().await {
+                Some(Ok(msg)) => Some((
+                    peer_connection_server_protocol::IncomingMessage {
+                        message: msg,
+                        permit,
+                    },
+                    (stream, permits, listener),
+                )),
+                Some(Err(e)) => {
+                    debug!(error=?e, "Error receiving RLPx message; closing connection");
+                    listener.stop();
+                    None
+                }
+                None => None,
             }
-        }),
+        },
     );
+    spawn_listener(ctx.clone(), bounded_incoming);
 
     if state.negotiated_eth_capability.is_some() {
         let stream: BroadcastStream<(Id, Arc<Message>)> =
@@ -2143,34 +2171,47 @@ async fn handle_incoming_message(
 
                 #[cfg(not(feature = "l2"))]
                 let is_l2_mode = false;
-                if let Err(error) = msg.handle(&state.node, &state.blockchain, is_l2_mode).await {
-                    if matches!(
-                        error,
-                        ethrex_blockchain::error::MempoolError::BlobsBundleError(_)
-                    ) {
-                        debug!(
-                            peer=%state.node,
-                            reason=%error,
-                            "Disconnecting peer: invalid pooled transactions response",
-                        );
-                        if let Some((_announced, requested_hashes, _)) = &removed_request {
-                            retry_on_alternates(
-                                &state.blockchain,
-                                &state.peer_table,
-                                requested_hashes,
+                let overloaded = match msg.handle(&state.node, &state.blockchain, is_l2_mode).await
+                {
+                    Ok(overloaded) => overloaded,
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            ethrex_blockchain::error::MempoolError::BlobsBundleError(_)
+                        ) {
+                            debug!(
+                                peer=%state.node,
+                                reason=%error,
+                                "Disconnecting peer: invalid pooled transactions response",
+                            );
+                            if let Some((_announced, requested_hashes, _)) = &removed_request {
+                                retry_on_alternates(
+                                    &state.blockchain,
+                                    &state.peer_table,
+                                    requested_hashes,
+                                )
+                                .await;
+                            }
+                            send_disconnect_message(
+                                state,
+                                Some(DisconnectReason::SubprotocolError),
                             )
                             .await;
+                            return Err(PeerConnectionError::DisconnectSent(
+                                DisconnectReason::SubprotocolError,
+                            ));
                         }
-                        send_disconnect_message(state, Some(DisconnectReason::SubprotocolError))
-                            .await;
-                        return Err(PeerConnectionError::DisconnectSent(
-                            DisconnectReason::SubprotocolError,
-                        ));
+                        return Err(error.into());
                     }
-                    return Err(error.into());
-                }
-                if let Some(delivered) = delivered {
+                };
+                if let Some(mut delivered) = delivered {
+                    for hash in &overloaded {
+                        delivered.remove(hash);
+                    }
                     forget_delivered_alternates(state, delivered);
+                }
+                if !overloaded.is_empty() {
+                    retry_on_alternates(&state.blockchain, &state.peer_table, &overloaded).await;
                 }
             }
         }
@@ -2222,34 +2263,47 @@ async fn handle_incoming_message(
                 let is_l2_mode = state.l2_state.is_supported();
                 #[cfg(not(feature = "l2"))]
                 let is_l2_mode = false;
-                if let Err(error) = msg.handle(&state.node, &state.blockchain, is_l2_mode).await {
-                    if matches!(
-                        error,
-                        ethrex_blockchain::error::MempoolError::BlobsBundleError(_)
-                    ) {
-                        warn!(
-                            peer=%state.node,
-                            reason=%error,
-                            "disconnected from peer (eth/72 blob error)",
-                        );
-                        if let Some((_announced, requested_hashes, _, _)) = &removed_request {
-                            retry_on_alternates(
-                                &state.blockchain,
-                                &state.peer_table,
-                                requested_hashes,
+                let overloaded = match msg.handle(&state.node, &state.blockchain, is_l2_mode).await
+                {
+                    Ok(overloaded) => overloaded,
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            ethrex_blockchain::error::MempoolError::BlobsBundleError(_)
+                        ) {
+                            warn!(
+                                peer=%state.node,
+                                reason=%error,
+                                "disconnected from peer (eth/72 blob error)",
+                            );
+                            if let Some((_announced, requested_hashes, _, _)) = &removed_request {
+                                retry_on_alternates(
+                                    &state.blockchain,
+                                    &state.peer_table,
+                                    requested_hashes,
+                                )
+                                .await;
+                            }
+                            send_disconnect_message(
+                                state,
+                                Some(DisconnectReason::SubprotocolError),
                             )
                             .await;
+                            return Err(PeerConnectionError::DisconnectSent(
+                                DisconnectReason::SubprotocolError,
+                            ));
                         }
-                        send_disconnect_message(state, Some(DisconnectReason::SubprotocolError))
-                            .await;
-                        return Err(PeerConnectionError::DisconnectSent(
-                            DisconnectReason::SubprotocolError,
-                        ));
+                        return Err(error.into());
                     }
-                    return Err(error.into());
-                }
-                if let Some(delivered) = delivered {
+                };
+                if let Some(mut delivered) = delivered {
+                    for hash in &overloaded {
+                        delivered.remove(hash);
+                    }
                     forget_delivered_alternates(state, delivered);
+                }
+                if !overloaded.is_empty() {
+                    retry_on_alternates(&state.blockchain, &state.peer_table, &overloaded).await;
                 }
                 // EIP-8070 sampler: after tx validation, check if we have enough provider
                 // announcements to start fetching cells.
@@ -2384,6 +2438,7 @@ async fn handle_incoming_message(
                     .filter(|bit| (cells_msg.cell_mask >> bit) & 1 == 1)
                     .collect();
 
+                let mut retry_from_idx: Option<usize> = None;
                 'txs: for (tx_idx, tx_hash) in cells_msg.transaction_hashes.iter().enumerate() {
                     let Some(bundle) = mempool.get_blobs_bundle(*tx_hash).unwrap_or(None) else {
                         continue;
@@ -2430,20 +2485,56 @@ async fn handle_incoming_message(
                     if v_cells.is_empty() {
                         continue;
                     }
-                    match verify_cell_kzg_proof_batch_partial(
-                        &v_commitments,
-                        &v_cols,
-                        &v_cells,
-                        &v_proofs,
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) | Err(_) => {
+                    let kzg_result = ethrex_blockchain::kzg_verify_limiter()
+                        .run_blocking(move || {
+                            verify_cell_kzg_proof_batch_partial(
+                                &v_commitments,
+                                &v_cols,
+                                &v_cells,
+                                &v_proofs,
+                            )
+                        })
+                        .await;
+                    match kzg_result {
+                        Ok(Ok(true)) => {}
+                        Ok(Err(err)) if err.is_local_allocation_error() => {
+                            warn!(
+                                peer=%state.node,
+                                error=%err,
+                                "cell KZG verification failed due to local allocation error; rescheduling"
+                            );
+                            retry_from_idx = Some(tx_idx);
+                            break 'txs;
+                        }
+                        Ok(Ok(false)) | Ok(Err(_)) => {
                             verify_failed = true;
-                            break;
+                            break 'txs;
+                        }
+                        Err(err) => {
+                            warn!(
+                                peer=%state.node,
+                                error=%err,
+                                "cell KZG verification skipped due to local capacity/task failure; rescheduling"
+                            );
+                            retry_from_idx = Some(tx_idx);
+                            break 'txs;
                         }
                     }
-                    if let Err(e) = mempool.store_cells(*tx_hash, blob_count, to_store) {
+                    if let Err(e) =
+                        mempool.store_cells_if_bundle_present(*tx_hash, blob_count, to_store)
+                    {
                         warn!(error = %e, "store_cells failed");
+                    }
+                }
+                if !verify_failed && let Some(start_idx) = retry_from_idx {
+                    // Re-queue the exact missing cell columns for a fresh `GetCells`
+                    // request on the next flush tick; `retry_on_alternates` fetches
+                    // transaction bodies and filters out hashes already in the mempool.
+                    let remaining: Vec<H256> = cells_msg.transaction_hashes[start_idx..].to_vec();
+                    if !remaining.is_empty() && cells_msg.cell_mask != 0 {
+                        state
+                            .pending_cell_requests
+                            .push((remaining, cells_msg.cell_mask));
                     }
                 }
             }
