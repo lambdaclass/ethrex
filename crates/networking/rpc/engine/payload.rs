@@ -2032,28 +2032,29 @@ async fn classify_execution(
             )
             .await
         }
-        Err(ChainError::InvalidBlock(error)) => {
+        // Only an error that proves the block breaks a protocol rule may get it recorded
+        // as bad and answered INVALID. Those records outlive the request: a block marked
+        // bad stays INVALID on every retry, so a failure of this node (a database read,
+        // a broken internal invariant) must never reach them.
+        Err(error) if error.is_invalid_block() => {
             warn!(%block_hash, %block_number, "Error executing block: {error}");
             storage
                 .set_latest_valid_ancestor(block_hash, latest_valid_hash)
                 .await?;
             storage.add_bad_block(rebuild_bad_block()?).await?;
+            let validation_error = match error {
+                ChainError::InvalidBlock(error) => error.to_string(),
+                ChainError::EvmError(error) => error.to_string(),
+                other => other.to_string(),
+            };
             Ok(PayloadStatus::invalid_with(
                 latest_valid_hash,
-                error.to_string(),
+                validation_error,
             ))
         }
-        Err(ChainError::EvmError(error)) => {
-            warn!(%block_hash, %block_number, "Error executing block: {error}");
-            storage
-                .set_latest_valid_ancestor(block_hash, latest_valid_hash)
-                .await?;
-            storage.add_bad_block(rebuild_bad_block()?).await?;
-            Ok(PayloadStatus::invalid_with(
-                latest_valid_hash,
-                error.to_string(),
-            ))
-        }
+        // The execution-apis spec: "If any of the above fails due to errors unrelated to
+        // the normal processing flow of the method, client software MUST respond with an
+        // error object." Nothing is recorded, so a retry executes the block again.
         Err(ChainError::StoreError(error)) => {
             warn!(%block_hash, %block_number, "Error storing block: {error}");
             Err(RpcErr::Internal(error.to_string()))
@@ -2843,5 +2844,99 @@ mod tests {
         let claimed = build(payload).await;
         assert_eq!(claimed.claimed_hash, genesis.hash());
         assert_eq!(claimed.lookup.unwrap().unwrap(), Some(genesis));
+    }
+
+    /// Sends `payload` through `engine_newPayloadV4`, returning the handler's error
+    /// instead of panicking on it.
+    async fn try_new_payload_v4(
+        context: &RpcApiContext,
+        payload: &ExecutionPayload,
+    ) -> Result<Value, RpcErr> {
+        let params = Some(vec![
+            serde_json::json!(payload),
+            serde_json::json!(Vec::<H256>::new()),
+            serde_json::json!(H256::zero()),
+            serde_json::json!(Vec::<EncodedRequests>::new()),
+        ]);
+        NewPayloadV4Request::parse(&raw_params(&params))
+            .expect("parse")
+            .handle(context.clone())
+            .await
+    }
+
+    /// A database read that fails while a valid block executes is a failure of this node,
+    /// not proof that the block is invalid. The payload must not be answered INVALID,
+    /// and nothing may be written to the bad-block or latest-valid-ancestor records:
+    /// those outlive the request, so a block recorded there stays INVALID on every
+    /// retry. Retrying the identical payload once the read succeeds must return VALID.
+    ///
+    /// A genuinely invalid payload on the same parent is the control: it is still
+    /// answered INVALID and recorded.
+    #[tokio::test]
+    async fn failed_database_read_does_not_make_a_valid_payload_invalid() {
+        let (block, store) = prague_block_and_store().await;
+        let ctx = default_context_with_storage(store).await;
+        let hash = block.hash();
+        let parent_hash = block.header.parent_hash;
+        let payload = ExecutionPayload::from_block(block.clone(), None);
+
+        // Exactly one read fails: block execution's load of the EIP-4788 beacon-roots
+        // contract, which the pre-block system call always makes. The fault is armed on
+        // the single-account read execution uses, so the best-effort prefetchers cannot
+        // consume it and the first call cannot come back VALID by luck.
+        ctx.storage.fail_next_account_state_read(
+            ethrex_vm::system_contracts::BEACON_ROOTS_ADDRESS.address,
+        );
+        let result = try_new_payload_v4(&ctx, &payload).await;
+        assert!(
+            !ctx.storage.account_state_read_failure_pending(),
+            "the injected read failure never fired, so the test proves nothing"
+        );
+        assert!(
+            matches!(&result, Err(RpcErr::Internal(_))),
+            "a failed database read must be answered with an internal error, got {result:?}"
+        );
+        assert!(
+            ctx.storage.get_bad_blocks().await.unwrap().is_empty(),
+            "a local read failure recorded the block as bad"
+        );
+        assert_eq!(
+            ctx.storage.get_latest_valid_ancestor(hash).await.unwrap(),
+            None,
+            "a local read failure recorded a latest valid ancestor for the block"
+        );
+
+        // The identical payload, with the database healthy again.
+        let response = try_new_payload_v4(&ctx, &payload)
+            .await
+            .expect("retry succeeds");
+        assert_eq!(response["status"], "VALID", "{response:?}");
+        assert_eq!(response["latestValidHash"], serde_json::json!(hash));
+
+        // Control: a block on the same parent whose state root is wrong.
+        let invalid = Block {
+            header: BlockHeader {
+                hash: Default::default(),
+                state_root: H256::repeat_byte(0x42),
+                ..block.header.clone()
+            },
+            body: block.body.clone(),
+        };
+        let invalid_hash = invalid.hash();
+        assert_ne!(invalid_hash, hash);
+        let response = try_new_payload_v4(&ctx, &ExecutionPayload::from_block(invalid, None))
+            .await
+            .expect("an invalid payload is answered, not an error");
+        assert_eq!(response["status"], "INVALID", "{response:?}");
+        assert_eq!(
+            ctx.storage
+                .get_latest_valid_ancestor(invalid_hash)
+                .await
+                .unwrap(),
+            Some(parent_hash)
+        );
+        let bad_blocks = ctx.storage.get_bad_blocks().await.unwrap();
+        assert_eq!(bad_blocks.len(), 1);
+        assert_eq!(bad_blocks[0].hash(), invalid_hash);
     }
 }

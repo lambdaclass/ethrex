@@ -852,10 +852,12 @@ impl Drop for AbortReorgGuard<'_> {
 ///
 /// Infrastructure errors (missing parent block/state, DB/trie/RLP faults) are
 /// NOT a statement about block validity ; they stay `StateNotReachable` so the
-/// FCU is retried rather than the branch wrongly rejected. `EvmError` is treated
-/// as infrastructure here: genuine transaction-level EVM faults are already
-/// reclassified into `ChainError::InvalidBlock` by `From<EvmError>`, so a bare
-/// `EvmError` at this layer is a state/db problem, not an invalid block.
+/// FCU is retried rather than the branch wrongly rejected. Every `EvmError` is
+/// treated as infrastructure here, which is conservative: transaction-level faults
+/// are already reclassified into `ChainError::InvalidBlock` by `From<EvmError>`, and
+/// although some remaining ones do prove the block invalid (see
+/// [`ChainError::is_invalid_block`]), the blocks replayed here were accepted when they
+/// were first executed, so a failure is far more likely to be this node's.
 ///
 /// `last_valid_hash` is the failing block's parent ; the deepest block on the
 /// new chain that replayed successfully.

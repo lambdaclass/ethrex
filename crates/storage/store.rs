@@ -1051,6 +1051,12 @@ pub struct Store {
     sync_status_changed: Arc<tokio::sync::watch::Sender<()>>,
 
     background_threads: Arc<ThreadList>,
+
+    /// Test-only fault injection: the account whose next single-account state read by
+    /// state root fails with a [`StoreError`]. See [`Store::fail_next_account_state_read`].
+    /// Not compiled into production builds.
+    #[cfg(any(test, feature = "testing"))]
+    injected_account_read_failure: Arc<Mutex<Option<Address>>>,
 }
 
 #[derive(Debug, Default)]
@@ -3539,6 +3545,8 @@ impl Store {
             journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
             background_threads: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            injected_account_read_failure: Arc::default(),
         };
         let backend_clone = store.backend.clone();
         let last_computed_fkv = store.last_computed_flatkeyvalue.clone();
@@ -4919,11 +4927,58 @@ impl Store {
         self.get_account_state_from_trie(&state_trie, address)
     }
 
+    /// Makes the next read of `address`'s state through
+    /// [`Store::get_account_state_by_root`] fail with a [`StoreError`], once, as a
+    /// transient database fault would. Only that single-account read is armed, the one
+    /// block execution makes when it loads an account: the batch reads the best-effort
+    /// prefetchers use never consume it. Shared by every clone of this store. For tests
+    /// only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_next_account_state_read(&self, address: Address) {
+        *self
+            .injected_account_read_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(address);
+    }
+
+    /// Whether the failure armed by [`Store::fail_next_account_state_read`] has not
+    /// fired yet.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn account_state_read_failure_pending(&self) -> bool {
+        self.injected_account_read_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Fails if a read failure is armed for `address`, consuming it.
+    #[cfg(any(test, feature = "testing"))]
+    fn injected_account_read_failure(&self, address: Address) -> Result<(), StoreError> {
+        let mut armed = self
+            .injected_account_read_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *armed == Some(address) {
+            *armed = None;
+            return Err(StoreError::Custom(format!(
+                "injected read failure for account {address:#x}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    #[inline(always)]
+    fn injected_account_read_failure(&self, _address: Address) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     pub fn get_account_state_by_root(
         &self,
         state_root: H256,
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
+        self.injected_account_read_failure(address)?;
         // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
         // and no deep-reorg overlay serves `state_root`.
         if self.fkv_complete.load(Ordering::Acquire) {

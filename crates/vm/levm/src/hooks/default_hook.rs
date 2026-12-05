@@ -112,7 +112,7 @@ impl Hook for DefaultHook {
 
         // (7) NONCE_IS_MAX
         vm.increment_account_nonce(sender_address)
-            .map_err(|_| TxValidationError::NonceIsMax)?;
+            .map_err(|e| e.unless_database(TxValidationError::NonceIsMax))?;
 
         // check for nonce mismatch
         if !vm.env.disable_nonce_check && sender_info.nonce != vm.env.tx_nonce {
@@ -913,7 +913,7 @@ pub fn deduct_caller(
     // technically, the sender will not be able to pay it.
 
     vm.decrease_account_balance(sender_address, up_front_cost)
-        .map_err(|_| TxValidationError::InsufficientAccountFunds)?;
+        .map_err(|e| e.unless_database(TxValidationError::InsufficientAccountFunds))?;
 
     Ok(())
 }
