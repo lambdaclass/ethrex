@@ -1568,6 +1568,12 @@ pub struct Store {
     sync_status_changed: Arc<tokio::sync::watch::Sender<()>>,
 
     background_threads: Arc<ThreadList>,
+
+    /// Test-only fault injection: how many of the next account-state reads by state root
+    /// fail with a [`StoreError`]. See [`Store::fail_next_account_state_reads`]. Not
+    /// compiled into production builds.
+    #[cfg(any(test, feature = "testing"))]
+    injected_account_read_failures: Arc<std::sync::atomic::AtomicU32>,
 }
 
 #[derive(Debug, Default)]
@@ -4368,6 +4374,8 @@ impl Store {
             journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
             background_threads: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            injected_account_read_failures: Arc::default(),
         };
         let backend_clone = store.backend.clone();
         let last_computed_fkv = store.last_computed_flatkeyvalue.clone();
@@ -5748,11 +5756,51 @@ impl Store {
         self.get_account_state_from_trie(&state_trie, address)
     }
 
+    /// Makes the next `count` account-state reads by state root (the reads block
+    /// execution makes through `get_account_state_by_root` and its batch forms) fail with
+    /// a [`StoreError`], as a transient database fault would. Shared by every clone of
+    /// this store. For tests only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_next_account_state_reads(&self, count: u32) {
+        self.injected_account_read_failures
+            .store(count, Ordering::SeqCst);
+    }
+
+    /// How many injected read failures armed by
+    /// [`Store::fail_next_account_state_reads`] have not fired yet.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pending_account_state_read_failures(&self) -> u32 {
+        self.injected_account_read_failures.load(Ordering::SeqCst)
+    }
+
+    /// Fails if a read failure is armed, consuming it.
+    #[cfg(any(test, feature = "testing"))]
+    fn injected_account_read_failure(&self) -> Result<(), StoreError> {
+        let consumed = self.injected_account_read_failures.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |left| left.checked_sub(1),
+        );
+        match consumed {
+            Ok(_) => Err(StoreError::Custom(
+                "injected account-state read failure".to_string(),
+            )),
+            Err(_) => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    #[inline(always)]
+    fn injected_account_read_failure(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     pub fn get_account_state_by_root(
         &self,
         state_root: H256,
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
+        self.injected_account_read_failure()?;
         // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
         // and no deep-reorg overlay serves `state_root`.
         if self.fkv_complete.load(Ordering::Acquire) {
@@ -5830,6 +5878,7 @@ impl Store {
         state_root: H256,
         addresses: &[Address],
     ) -> Result<Vec<Option<AccountState>>, StoreError> {
+        self.injected_account_read_failure()?;
         self.get_account_states_batch_by_root_inner(state_root, addresses, false)
             .map(|(states, _)| states)
     }
@@ -5847,6 +5896,7 @@ impl Store {
         ),
         StoreError,
     > {
+        self.injected_account_read_failure()?;
         self.get_account_states_batch_by_root_inner(state_root, addresses, true)
     }
 

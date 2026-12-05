@@ -3445,7 +3445,9 @@ impl Blockchain {
             body_check,
         ) {
             Ok(outcome) => outcome,
-            Err(ChainError::EvmError(EvmError::Custom(_))) if fallback_block.is_some() => {
+            Err(ChainError::EvmError(EvmError::Custom(_) | EvmError::Internal(_)))
+                if fallback_block.is_some() =>
+            {
                 let (produced_bal, _, result) = self.add_block_pipeline_inner(
                     fallback_block.expect("fallback block was checked above"),
                     None,
@@ -3601,7 +3603,7 @@ impl Blockchain {
                 BlockchainType::L2(l2_config) => Evm::new_from_db_for_l2(
                     logger.clone(),
                     *l2_config.fee_config.read().map_err(|_| {
-                        EvmError::Custom("Fee config lock was poisoned".to_string())
+                        EvmError::Internal("Fee config lock was poisoned".to_string())
                     })?,
                     Arc::new(NativeCrypto),
                 ),
@@ -6206,7 +6208,7 @@ pub fn vm_type_for(blockchain_type: &BlockchainType) -> Result<VMType, EvmError>
             *l2_config
                 .fee_config
                 .read()
-                .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?,
+                .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?,
         ),
     })
 }
@@ -6221,7 +6223,7 @@ pub fn new_evm<D: VmDatabase + 'static>(
             let fee_config = *l2_config
                 .fee_config
                 .read()
-                .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?;
+                .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?;
 
             Evm::new_for_l2(vm_db, fee_config, Arc::new(NativeCrypto))?
         }

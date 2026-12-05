@@ -6630,7 +6630,7 @@ impl LEVM {
         // future refactor that reshapes the BAL branch can't silently break the
         // contract and bring down the executor thread.
         let Some(merkleizer) = merkleizer else {
-            return Err(EvmError::Custom(
+            return Err(EvmError::Internal(
                 "sequential execution path called without a merkleizer Sender".to_string(),
             ));
         };
@@ -7134,7 +7134,7 @@ impl LEVM {
         #[cfg(feature = "rayon")]
         let precomputed_receipts_root_and_bloom = if let Some(hasher) = receipts_hasher {
             let (hashed_receipts, root, bloom) = hasher.finish().ok_or_else(|| {
-                EvmError::Custom("streaming receipts hasher worker failed".to_string())
+                EvmError::Internal("streaming receipts hasher worker failed".to_string())
             })?;
             receipts = hashed_receipts;
             Some((root, bloom))
@@ -7212,7 +7212,7 @@ impl LEVM {
             // Load pre-state for unchanged fields (cache hit after prefetch)
             let prestate = store
                 .get_account_state(addr)
-                .map_err(|e| EvmError::Custom(format!("bal_to_account_updates: {e}")))?;
+                .map_err(|e| EvmError::DB(format!("bal_to_account_updates: {e}")))?;
 
             // Final balance: last entry (highest index) or prestate
             let balance = acct_changes
@@ -7543,7 +7543,7 @@ impl LEVM {
         let bal_accounts = bal.accounts();
         for &(_, acct_idx) in &accounts_by_min_index[..end] {
             seed_one_address_info_from_bal(db, bal, acct_idx, max_idx)
-                .map_err(|e| EvmError::Custom(format!("seed_db_from_bal: {e}")))?;
+                .map_err(|e| EvmError::from_internal_with_context("seed_db_from_bal", e))?;
 
             let acct_changes = &bal_accounts[acct_idx];
             if acct_changes.storage_changes.is_empty() {
@@ -7560,11 +7560,11 @@ impl LEVM {
             let addr = acct_changes.address;
             if !db.current_accounts_state.contains_key(&addr) {
                 db.get_account(addr)
-                    .map_err(|e| EvmError::Custom(format!("seed storage: {e}")))?;
+                    .map_err(|e| EvmError::from_internal_with_context("seed storage", e))?;
             }
             let acc = db
                 .get_account_mut(addr)
-                .map_err(|e| EvmError::Custom(format!("seed storage mut: {e}")))?;
+                .map_err(|e| EvmError::from_internal_with_context("seed storage mut", e))?;
             for sc in &acct_changes.storage_changes {
                 if let Some(value) = post_value_at_or_before(sc, max_idx) {
                     acc.storage
@@ -7633,7 +7633,7 @@ impl LEVM {
             let account_updates = Self::bal_to_account_updates(&bal, store.as_ref())?;
             merkleizer
                 .send(account_updates)
-                .map_err(|e| EvmError::Custom(format!("merkleizer send failed: {e}")))?;
+                .map_err(|e| EvmError::Internal(format!("merkleizer send failed: {e}")))?;
             queue_length.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -8931,8 +8931,8 @@ impl LEVM {
                 // from BAL entirely. Compare with pre-state (store) to
                 // distinguish genuine mutations from warm-access artifacts.
                 let pre_state = db.store.get_account_state(*addr).map_err(|e| {
-                    EvmError::Custom(format!(
-                        "BAL validation failed for withdrawal: db error reading \
+                    EvmError::DB(format!(
+                        "BAL validation for withdrawal: db error reading \
                          account {addr:?}: {e}"
                     ))
                 })?;
@@ -8952,8 +8952,8 @@ impl LEVM {
                 // the account should have been in the BAL.
                 return first_failure_by_key(&account.storage, |key_h256, &value| {
                     let pre_value = db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                        EvmError::Custom(format!(
-                            "BAL validation failed for withdrawal: db error reading \
+                        EvmError::DB(format!(
+                            "BAL validation for withdrawal: db error reading \
                                  storage {addr:?}[{}]: {e}",
                             u256_from_big_endian_const(key_h256.0)
                         ))
@@ -8981,8 +8981,8 @@ impl LEVM {
                         db.store
                             .get_account_state(*addr)
                             .map_err(|e| {
-                                EvmError::Custom(format!(
-                                    "BAL validation failed for withdrawal: db error reading \
+                                EvmError::DB(format!(
+                                    "BAL validation for withdrawal: db error reading \
                                  account {addr:?}: {e}"
                                 ))
                             })?
@@ -9007,8 +9007,8 @@ impl LEVM {
                         db.store
                             .get_account_state(*addr)
                             .map_err(|e| {
-                                EvmError::Custom(format!(
-                                    "BAL validation failed for withdrawal: db error reading \
+                                EvmError::DB(format!(
+                                    "BAL validation for withdrawal: db error reading \
                                  account {addr:?}: {e}"
                                 ))
                             })?
@@ -9034,8 +9034,8 @@ impl LEVM {
                         db.store
                             .get_account_state(*addr)
                             .map_err(|e| {
-                                EvmError::Custom(format!(
-                                    "BAL validation failed for withdrawal: db error reading \
+                                EvmError::DB(format!(
+                                    "BAL validation for withdrawal: db error reading \
                                  account {addr:?}: {e}"
                                 ))
                             })?
@@ -9068,8 +9068,8 @@ impl LEVM {
                         let seeded = match sc.slot_changes.last() {
                             Some(c) => c.post_value,
                             None => db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                                EvmError::Custom(format!(
-                                    "BAL validation failed for withdrawal: db error reading \
+                                EvmError::DB(format!(
+                                    "BAL validation for withdrawal: db error reading \
                                      storage {addr:?}[{slot_u256}]: {e}"
                                 ))
                             })?,
@@ -9087,8 +9087,8 @@ impl LEVM {
                     // Slot not in BAL storage_changes at all: verify it
                     // wasn't actually mutated during the withdrawal/request phase.
                     let pre_value = db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                        EvmError::Custom(format!(
-                            "BAL validation failed for withdrawal: db error reading \
+                        EvmError::DB(format!(
+                            "BAL validation for withdrawal: db error reading \
                              storage {addr:?}[{slot_u256}]: {e}"
                         ))
                     })?;
@@ -9139,15 +9139,11 @@ impl LEVM {
         // code_hash); absent accounts default to (0, 0, EMPTY_KECCAK_HASH).
         let pre_account = |addr: Address| -> Result<(U256, u64, H256), EvmError> {
             let s = db.store.get_account_state(addr).map_err(|e| {
-                EvmError::Custom(format!(
-                    // "system_tx" names the pre-execution system-call phase, block
-                    // access index 0. The label is part of the wire contract, not just
-                    // prose: the EEST exception mappers resolve
-                    // BlockException.INVALID_BLOCK_ACCESS_LIST by matching
-                    // "BAL validation failed for (tx N|system_tx|withdrawal)", so a
-                    // phase name outside that set leaves a correct rejection classified
-                    // as some other exception and the conformance test fails.
-                    "BAL validation failed for system_tx: db error reading account {addr:?}: {e}"
+                // A failed read is this node's failure, not a BAL mismatch, so it must
+                // not carry the "BAL validation failed for ..." prefix the EEST
+                // exception mappers resolve to INVALID_BLOCK_ACCESS_LIST.
+                EvmError::DB(format!(
+                    "BAL validation for system_tx: db error reading account {addr:?}: {e}"
                 ))
             })?;
             Ok((s.balance, s.nonce, s.code_hash))
@@ -9266,8 +9262,8 @@ impl LEVM {
                     )));
                 }
                 let pre_value = db.store.get_storage_value(addr, key).map_err(|e| {
-                    EvmError::Custom(format!(
-                        "BAL validation failed for system_tx: db error reading storage {addr:?} \
+                    EvmError::DB(format!(
+                        "BAL validation for system_tx: db error reading storage {addr:?} \
                          slot {}: {e}",
                         sc.slot
                     ))
@@ -11402,7 +11398,7 @@ impl LEVM {
             let addresses: Vec<Address> = chunk.iter().map(|ac| ac.address).collect();
             let (code_hashes, _) = store
                 .prefetch_accounts_batched(&addresses, false)
-                .map_err(|e| EvmError::Custom(format!("prefetch_accounts_batched: {e}")))?;
+                .map_err(|e| EvmError::DB(format!("prefetch_accounts_batched: {e}")))?;
             if !cancelled.load(Ordering::Relaxed) && !code_hashes.is_empty() {
                 let _ = store.prefetch_codes(&code_hashes);
             }
@@ -11450,7 +11446,7 @@ impl LEVM {
         queue_length.fetch_add(1, Ordering::AcqRel);
         if let Err(e) = merkleizer.send(transitions) {
             queue_length.fetch_sub(1, Ordering::Relaxed);
-            return Err(EvmError::Custom(format!("send failed: {e}")));
+            return Err(EvmError::Internal(format!("send failed: {e}")));
         }
         Ok(())
     }

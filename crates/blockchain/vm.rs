@@ -898,7 +898,7 @@ impl StoreVmDatabase {
         if let Some(entry) = self
             .account_state_cache
             .read()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?
             .get(&address)
             .copied()
         {
@@ -918,7 +918,7 @@ impl StoreVmDatabase {
         });
         self.account_state_cache
             .write()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?
             .insert(address, cached);
         Ok(cached)
     }
@@ -951,7 +951,7 @@ impl StoreVmDatabase {
             let cache = self
                 .account_state_cache
                 .read()
-                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
             for (i, addr) in addresses.iter().enumerate() {
                 match cache.get(addr) {
                     Some(Some(entry)) => results[i] = Some(entry.state),
@@ -989,7 +989,7 @@ impl StoreVmDatabase {
         let mut cache = self
             .account_state_cache
             .write()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?;
         for ((slot, addr), state) in miss_idx.iter().zip(miss_addrs.iter()).zip(fetched) {
             let cached = state.map(|state| AccountStateCacheEntry {
                 state,
@@ -1036,7 +1036,7 @@ impl StoreVmDatabase {
             let cache = self
                 .account_state_cache
                 .read()
-                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
             for &(addr, _) in keys {
                 if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(addr) {
                     if let Some(&cached) = cache.get(&addr) {
@@ -1055,7 +1055,7 @@ impl StoreVmDatabase {
             let cache = self
                 .account_state_cache
                 .read()
-                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
             for addr in miss_addrs {
                 if let Some(&cached) = cache.get(&addr) {
                     entries.insert(addr, cached);
@@ -1253,7 +1253,7 @@ impl VmDatabase for StoreVmDatabase {
         let mut block_hash_cache = self
             .block_hash_cache
             .lock()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?;
         // Check if we have it cached
         if let Some(block_hash) = block_hash_cache.get(&block_number) {
             return Ok(*block_hash);
