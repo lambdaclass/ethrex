@@ -980,13 +980,19 @@ impl StorageBackend for RocksDBBackend {
             .cf_handle(table)
             .ok_or_else(|| StoreError::Custom("Column family not found".to_string()))?;
 
-        let mut iter = self.db.iterator_cf(&cf, rocksdb::IteratorMode::Start);
+        // One range tombstone up to the last key, which a range end excludes, and a point
+        // delete for that key: no per-key buffering, whatever the table holds.
+        let last = match self.db.iterator_cf(&cf, rocksdb::IteratorMode::End).next() {
+            None => return Ok(()),
+            Some(entry) => {
+                entry
+                    .map_err(|e| StoreError::Custom(format!("RocksDB iterator error: {e}")))?
+                    .0
+            }
+        };
         let mut batch = WriteBatch::default();
-
-        while let Some(Ok((key, _))) = iter.next() {
-            batch.delete_cf(&cf, key);
-        }
-
+        batch.delete_range_cf(&cf, [].as_slice(), &*last);
+        batch.delete_cf(&cf, &*last);
         self.db
             .write(batch)
             .map_err(|e| StoreError::Custom(format!("RocksDB batch write error: {}", e)))

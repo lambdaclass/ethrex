@@ -7,10 +7,10 @@ use ethrex_common::types::{BlockHash, BlockNumber, Index};
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 
-use crate::api::tables::{RECEIPTS, RECEIPTS_V2, TRANSACTION_LOCATIONS};
+use crate::api::tables::{MISC_VALUES, RECEIPTS, RECEIPTS_V2, TRANSACTION_LOCATIONS};
 use crate::api::{StorageBackend, StorageWriteBatch};
 use crate::error::StoreError;
-use crate::store::receipt_key;
+use crate::store::{FLAT_STORAGE_WIPES_PENDING_KEY, receipt_key};
 use crate::{STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION};
 
 use super::store::StoreMetadata;
@@ -30,7 +30,12 @@ pub type MigrationFn = fn(backend: &dyn StorageBackend) -> Result<(), StoreError
 ///
 /// **Invariant**: `MIGRATIONS.len() == (STORE_SCHEMA_VERSION - 1) as usize`
 /// (empty when `STORE_SCHEMA_VERSION == 1`, one entry when it's 2, etc.)
-pub const MIGRATIONS: &[MigrationFn] = &[migrate_1_to_2, migrate_2_to_3, migrate_3_to_4];
+pub const MIGRATIONS: &[MigrationFn] = &[
+    migrate_1_to_2,
+    migrate_2_to_3,
+    migrate_3_to_4,
+    migrate_4_to_5,
+];
 
 // Compile-time check: the number of migration functions must match the number
 // of version gaps (i.e. STORE_SCHEMA_VERSION - 1).
@@ -55,6 +60,21 @@ fn migration_for_version(version: u64) -> MigrationFn {
 /// fail on the first code read.
 fn migrate_3_to_4(_backend: &dyn StorageBackend) -> Result<(), StoreError> {
     Ok(())
+}
+
+/// v4 → v5: storage wipes delete their accounts' flat storage rows.
+///
+/// A v4 database's flat tables may hold rows that storage wipes left behind. Whether they
+/// have to be regenerated depends on the chain's fork schedule, which only the genesis
+/// file gives, so this records that the decision is pending; `Store::add_initial_state`
+/// makes it once the genesis is validated (see
+/// `Store::regenerate_flat_tables_from_before_wipe_fix`). The bump also fences off a v4
+/// binary: its wipes would leave rows behind again, in a database a later upgrade would
+/// no longer regenerate.
+fn migrate_4_to_5(backend: &dyn StorageBackend) -> Result<(), StoreError> {
+    let mut tx = backend.begin_write()?;
+    tx.put(MISC_VALUES, FLAT_STORAGE_WIPES_PENDING_KEY, &[1])?;
+    tx.commit()
 }
 
 /// Minimum interval between migration progress log lines.
