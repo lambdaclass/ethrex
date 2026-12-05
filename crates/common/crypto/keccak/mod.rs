@@ -1,8 +1,11 @@
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+// Miri cannot execute assembly, so under `cfg(miri)` the portable tiny-keccak
+// implementation at the bottom of this file is used instead. This lets Miri run
+// the trie / RLP / common test suites, which hash through this module.
+#[cfg(all(target_arch = "aarch64", target_os = "linux", not(miri)))]
 core::arch::global_asm!(include_str!("keccak1600-armv8-elf.s"), options(raw));
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
 core::arch::global_asm!(include_str!("keccak1600-armv8-macho.s"), options(raw));
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 core::arch::global_asm!(include_str!("keccak1600-x86_64.s"), options(att_syntax));
 
 pub use imp::*;
@@ -10,12 +13,12 @@ pub use imp::*;
 // Only ever reached through runtime CPU detection (see `imp::backend`), never through
 // compile-time target features: release builds target x86-64-v3 and must keep running on CPUs
 // without AVX-512. Detection needs `std`, so `no_std` builds keep the scalar code only.
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
 mod avx512vl;
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
 mod simd_batch;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
 mod imp {
     pub(super) const BLOCK_SIZE: usize = 136;
 
@@ -578,7 +581,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), miri))]
 mod imp {
     use tiny_keccak::{Hasher, Keccak};
 

@@ -93,7 +93,8 @@ use std::{
     },
 };
 
-use ethrex_trie::{Nibbles, TrieDB, TrieError};
+use ethrex_rlp::decode::RLPDecode;
+use ethrex_trie::{Nibbles, Node, TrieDB, TrieError};
 
 use crate::{
     api::{StorageBackend, tables::STATE_HISTORY},
@@ -930,6 +931,21 @@ impl TrieLayerCache {
         );
     }
 
+    /// Whether `ancestor` is `state_root` or one of the layers below it in this cache.
+    pub(crate) fn chain_passes_through(&self, state_root: H256, ancestor: H256) -> bool {
+        let mut current = state_root;
+        for _ in 0..=self.layers.len() {
+            if current == ancestor {
+                return true;
+            }
+            match self.layers.get(&current) {
+                Some(entry) => current = entry.layer.parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// Whether `state_root` has a diff layer. Not every canonical root does: [`Self::put_batch`]
     /// skips blocks whose state root equals their parent's, and flushed roots are pruned. Callers
     /// holding a root from outside the cache must check this before treating it as committable.
@@ -1132,6 +1148,36 @@ pub fn apply_prefix(prefix: Option<H256>, path: Nibbles) -> Nibbles {
     }
 }
 
+/// Assembles `prefix + key` into a stack buffer (up to 131 bytes, covering every valid
+/// 66-byte storage prefix + 65-byte nibble path) without heap allocation.
+#[inline]
+fn with_prefixed_key<R>(prefix: Option<&Nibbles>, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    let Some(prefix) = prefix else {
+        return f(key);
+    };
+    let prefix_bytes = prefix.as_ref();
+    let total = prefix_bytes.len().saturating_add(key.len());
+    if total <= 131 {
+        let mut buf = [0u8; 131];
+        buf[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+        buf[prefix_bytes.len()..total].copy_from_slice(key);
+        f(&buf[..total])
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(prefix_bytes);
+        buf.extend_from_slice(key);
+        f(&buf)
+    }
+}
+
+#[inline]
+fn decode_node_rlp(rlp: &[u8]) -> Result<Option<Node>, TrieError> {
+    if rlp.is_empty() {
+        return Ok(None);
+    }
+    Node::decode(rlp).map(Some).map_err(TrieError::RLPDecode)
+}
+
 impl TrieDB for TrieWrapper {
     fn supports_flatkeyvalue(&self) -> bool {
         self.db.supports_flatkeyvalue()
@@ -1157,30 +1203,126 @@ impl TrieDB for TrieWrapper {
     }
 
     fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+        let overlay_serves = self.inner.overlay_serves(self.state_root);
+        let in_mem = with_prefixed_key(self.prefix_nibbles.as_ref(), key.as_ref(), |prefixed| {
+            // Read cascade: forward layer cache (new-chain layers above the pivot) ->
+            // overlay (reverse-diff bridge to disk during deep reorgs, if installed) ->
+            // on-disk state. A layer-cache hit pre-empts the overlay because a
+            // side-chain write at this key supersedes the pivot value the overlay holds.
+            // An overlay hit pre-empts disk because disk still reflects the OLD chain's
+            // edge `D`, not the pivot.
+            if let Some(value) = self.inner.get(self.state_root, prefixed) {
+                return Some(Some(value));
+            }
+            // Overlay gate: the overlay reconstructs the pivot's state and the new-chain
+            // layers built on top of it. Only a reader at a consuming root (the pivot or one
+            // of those layer roots) may see it; an eth_call/getProof at the old cache-edge
+            // `D` or an unrelated historical root must fall through to disk, which is
+            // unchanged during the overlay window. See [`TrieLayerCache::overlay_serves`].
+            if overlay_serves && let Some(overlay_result) = self.inner.lookup_overlay(prefixed) {
+                return Some(overlay_result);
+            }
+            None
+        });
+        if let Some(result) = in_mem {
+            return Ok(result);
+        }
         let key = match &self.prefix_nibbles {
             Some(prefix) => prefix.concat(&key),
             None => key,
         };
-        // Read cascade: forward layer cache (new-chain layers above the pivot) ->
-        // overlay (reverse-diff bridge to disk during deep reorgs, if installed) ->
-        // on-disk state. A layer-cache hit pre-empts the overlay because a
-        // side-chain write at this key supersedes the pivot value the overlay holds.
-        // An overlay hit pre-empts disk because disk still reflects the OLD chain's
-        // edge `D`, not the pivot.
-        if let Some(value) = self.inner.get(self.state_root, key.as_ref()) {
-            return Ok(Some(value));
-        }
-        // Overlay gate: the overlay reconstructs the pivot's state and the new-chain
-        // layers built on top of it. Only a reader at a consuming root (the pivot or one
-        // of those layer roots) may see it; an eth_call/getProof at the old cache-edge
-        // `D` or an unrelated historical root must fall through to disk, which is
-        // unchanged during the overlay window. See [`TrieLayerCache::overlay_serves`].
-        if self.inner.overlay_serves(self.state_root)
-            && let Some(overlay_result) = self.inner.lookup_overlay(key.as_ref())
-        {
-            return Ok(overlay_result);
-        }
         self.db.get(key)
+    }
+
+    fn get_decoded(&self, key: &[u8]) -> Result<Option<Node>, TrieError> {
+        let overlay_serves = self.inner.overlay_serves(self.state_root);
+        with_prefixed_key(self.prefix_nibbles.as_ref(), key, |prefixed| {
+            if let Some(decoded) = self
+                .inner
+                .get_with(self.state_root, prefixed, decode_node_rlp)
+            {
+                return decoded;
+            }
+            if overlay_serves && let Some(overlay_result) = self.inner.lookup_overlay(prefixed) {
+                return match overlay_result {
+                    Some(rlp) => decode_node_rlp(&rlp),
+                    None => Ok(None),
+                };
+            }
+            self.db.get_decoded(prefixed)
+        })
+    }
+
+    fn multi_get_decoded(&self, keys: &[Nibbles]) -> Vec<Result<Option<Node>, TrieError>> {
+        let mut results: Vec<Option<Result<Option<Node>, TrieError>>> =
+            (0..keys.len()).map(|_| None).collect();
+        let mut miss_indices = Vec::new();
+        let mut miss_keys = Vec::new();
+        let overlay_serves = self.inner.overlay_serves(self.state_root);
+
+        for (idx, key) in keys.iter().enumerate() {
+            let hit = with_prefixed_key(
+                self.prefix_nibbles.as_ref(),
+                key.as_ref(),
+                |prefixed| -> Option<Result<Option<Node>, TrieError>> {
+                    if let Some(decoded) =
+                        self.inner
+                            .get_with(self.state_root, prefixed, decode_node_rlp)
+                    {
+                        return Some(decoded);
+                    }
+                    if overlay_serves
+                        && let Some(overlay_result) = self.inner.lookup_overlay(prefixed)
+                    {
+                        return Some(match overlay_result {
+                            Some(rlp) => decode_node_rlp(&rlp),
+                            None => Ok(None),
+                        });
+                    }
+                    None
+                },
+            );
+            if let Some(res) = hit {
+                results[idx] = Some(res);
+            } else {
+                let prefixed = match &self.prefix_nibbles {
+                    Some(prefix) => prefix.concat(key),
+                    None => key.clone(),
+                };
+                miss_indices.push(idx);
+                miss_keys.push(prefixed);
+            }
+        }
+
+        if !miss_keys.is_empty() {
+            let miss_count = miss_keys.len();
+            let db_results = self.db.multi_get_decoded(&miss_keys);
+            if db_results.len() != miss_count {
+                let got = db_results.len();
+                for idx in miss_indices {
+                    results[idx] = Some(Err(TrieError::DbError(anyhow::anyhow!(
+                        "Underlying TrieDB::multi_get_decoded returned {got} results for \
+                         {miss_count} keys"
+                    ))));
+                }
+            } else {
+                for (idx, decoded) in miss_indices.into_iter().zip(db_results) {
+                    results[idx] = Some(decoded);
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                r.unwrap_or_else(|| {
+                    Err(TrieError::DbError(anyhow::anyhow!(
+                        "TrieWrapper::multi_get_decoded missing result for index {idx}"
+                    )))
+                })
+            })
+            .collect()
     }
 
     fn multi_get(&self, keys: &[Nibbles]) -> Vec<Result<Option<Vec<u8>>, TrieError>> {
@@ -1744,7 +1886,6 @@ mod overlay_tests {
         let pivot = h(0xaa);
         let new_chain = h(0xbb);
         let unrelated = h(0xcc);
-        let parent = h(0xa9);
 
         let mut cache =
             TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
@@ -1752,9 +1893,9 @@ mod overlay_tests {
         // No overlay installed -> never serves.
         assert!(!cache.overlay_serves(pivot));
 
-        // Register a new-chain layer at `new_chain` (a replay commit).
+        // Register a new-chain layer (simulating a replay commit).
         cache.put_batch(
-            parent,
+            pivot,
             new_chain,
             1,
             h(0xb1),
@@ -2130,6 +2271,28 @@ mod tests {
     /// A dummy trie key, distinct per layer so `put_batch`'s empty-block guard does not skip it.
     fn key(b: u8) -> Nibbles {
         Nibbles::from_bytes(&[b; 32])
+    }
+
+    /// `chain_passes_through` SHALL hold exactly for a root itself and the roots its layers
+    /// descend from, including a parent that is no longer a layer once it was committed.
+    #[test]
+    fn chain_passes_through_a_root_and_its_ancestors() {
+        let mut cache =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let roots = build_chain(&mut cache, 3);
+        let (first, middle, top) = (roots[0], roots[1], roots[2]);
+        assert!(cache.chain_passes_through(top, top));
+        assert!(cache.chain_passes_through(top, middle));
+        assert!(cache.chain_passes_through(top, first));
+        assert!(cache.chain_passes_through(top, H256::zero()));
+        assert!(!cache.chain_passes_through(first, middle));
+        assert!(!cache.chain_passes_through(top, h256(0xee)));
+        assert!(!cache.chain_passes_through(h256(0xee), top));
+
+        cache.commit(middle).expect("middle is a layer");
+        assert!(!cache.has_layer(middle));
+        assert!(cache.chain_passes_through(top, middle));
+        assert!(!cache.chain_passes_through(top, first));
     }
 
     /// Build a linear chain of N layers on top of an on-disk floor (`H256::zero()`),
@@ -3265,5 +3428,140 @@ mod seeded_map_tests {
             .concat(&Nibbles::from_bytes(&slot_hash))
             .into_vec();
         assert_eq!(expected_storage, manual);
+    }
+
+    #[test]
+    fn get_decoded_and_multi_get_decoded_follow_layer_overlay_db_cascade() {
+        use ethrex_trie::{Node, Trie};
+
+        struct MapDb(HashMap<Vec<u8>, Vec<u8>>);
+        impl TrieDB for MapDb {
+            fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                Ok(self.0.get(key.as_ref()).cloned())
+            }
+            fn get_decoded(&self, key: &[u8]) -> Result<Option<Node>, TrieError> {
+                match self.0.get(key) {
+                    Some(rlp) if !rlp.is_empty() => {
+                        Node::decode(rlp).map(Some).map_err(TrieError::RLPDecode)
+                    }
+                    _ => Ok(None),
+                }
+            }
+            fn put_batch(&self, _kv: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                Ok(())
+            }
+        }
+
+        let make_leaf_rlp = |val_byte: u8| {
+            let mut t = Trie::new_temp();
+            t.insert(vec![0x11; 32], vec![val_byte; 40])
+                .expect("insert");
+            t.commit_without_storing_sequential(&ethrex_crypto::NativeCrypto)
+                .into_iter()
+                .find(|(nib, _)| nib.as_ref().is_empty())
+                .expect("root node")
+                .1
+        };
+
+        let rlp_layer = make_leaf_rlp(0xAA);
+        let rlp_overlay = make_leaf_rlp(0xBB);
+        let rlp_disk = make_leaf_rlp(0xCC);
+        let pivot = H256::from_low_u64_be(10);
+        let head = H256::from_low_u64_be(11);
+
+        let mut cache =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let mut overlay = Overlay {
+            serves_root: pivot,
+            ..Overlay::default()
+        };
+        overlay.bloom.insert(&[2u8]);
+        overlay
+            .account_trie
+            .insert(vec![2], Some(rlp_overlay.clone()));
+        overlay.bloom.insert(&[3u8]);
+        overlay.account_trie.insert(vec![3], None);
+        cache.set_overlay(Arc::new(overlay));
+        cache.put_batch(
+            pivot,
+            head,
+            1,
+            H256::from_low_u64_be(1),
+            vec![(Nibbles::from_hex(vec![1]), rlp_layer.clone())],
+        );
+
+        let mut disk = HashMap::new();
+        disk.insert(vec![1], rlp_disk.clone());
+        disk.insert(vec![2], rlp_disk.clone());
+        disk.insert(vec![3], rlp_disk.clone());
+        disk.insert(vec![4], rlp_disk.clone());
+
+        let wrapper = TrieWrapper::new(head, Arc::new(cache), Box::new(MapDb(disk)), None);
+        let expected_layer = Node::decode(&rlp_layer).expect("decode");
+        let expected_overlay = Node::decode(&rlp_overlay).expect("decode");
+        let expected_disk = Node::decode(&rlp_disk).expect("decode");
+
+        assert_eq!(
+            wrapper.get_decoded(&[1]).expect("k1"),
+            Some(expected_layer.clone())
+        );
+        assert_eq!(
+            wrapper.get_decoded(&[2]).expect("k2"),
+            Some(expected_overlay.clone())
+        );
+        assert_eq!(wrapper.get_decoded(&[3]).expect("k3"), None);
+        assert_eq!(
+            wrapper.get_decoded(&[4]).expect("k4"),
+            Some(expected_disk.clone())
+        );
+        assert_eq!(wrapper.get_decoded(&[5]).expect("k5"), None);
+
+        let batch = wrapper.multi_get_decoded(&[
+            Nibbles::from_hex(vec![1]),
+            Nibbles::from_hex(vec![2]),
+            Nibbles::from_hex(vec![3]),
+            Nibbles::from_hex(vec![4]),
+            Nibbles::from_hex(vec![5]),
+        ]);
+        let batch_nodes: Vec<Option<Node>> = batch.into_iter().map(|r| r.expect("ok")).collect();
+        assert_eq!(
+            batch_nodes,
+            vec![
+                Some(expected_layer),
+                Some(expected_overlay),
+                None,
+                Some(expected_disk),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn trie_wrapper_multi_get_decoded_reports_short_backend_as_db_error() {
+        struct ShortBatchDb;
+        impl TrieDB for ShortBatchDb {
+            fn get(&self, _key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                Ok(None)
+            }
+            fn multi_get_decoded(&self, keys: &[Nibbles]) -> Vec<Result<Option<Node>, TrieError>> {
+                // Deliberately omit the last result.
+                (0..keys.len().saturating_sub(1))
+                    .map(|_| Ok(None))
+                    .collect()
+            }
+            fn put_batch(&self, _key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                Ok(())
+            }
+        }
+
+        let cache = TrieLayerCache::new_with_safe_commit(1, Arc::new(RwLock::new(H256::zero())));
+        let wrapper = TrieWrapper::new(H256::zero(), Arc::new(cache), Box::new(ShortBatchDb), None);
+        let res =
+            wrapper.multi_get_decoded(&[Nibbles::from_hex(vec![1]), Nibbles::from_hex(vec![2])]);
+        assert_eq!(res.len(), 2);
+        assert!(
+            res.iter().all(|r| matches!(r, Err(TrieError::DbError(_)))),
+            "short backend response must fail with DbError instead of silent Ok(None)"
+        );
     }
 }

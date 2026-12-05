@@ -26,7 +26,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::engine::in_flight::{self, Role};
 use crate::response::RpcOutput;
-use crate::rpc::{RpcApiContext, RpcHandler};
+use crate::rpc::{AuthRpcClassifierGate, RpcApiContext, RpcHandler};
 use crate::types::payload::{
     BorrowedExecutionPayload, BorrowedExecutionPayloadV5, ExecutionPayload, ExecutionPayloadBody,
     ExecutionPayloadBodyV2, ExecutionPayloadResponse, MIN_TRANSACTIONS_FOR_PAYLOAD_POOL,
@@ -2066,7 +2066,12 @@ async fn try_execute_payload(
                 parent_hash = %block.header.parent_hash,
                 "Parent state not materialized; stashing payload as ACCEPTED"
             );
-            storage.add_block(block).await?;
+            stash_accepted_block(
+                context.block_worker_channel.classifier_gate(),
+                storage,
+                block,
+            )
+            .await?;
             return Ok(PayloadStatus::accepted());
         }
     }
@@ -2082,13 +2087,25 @@ async fn try_execute_payload(
     let in_flight_payloads = context.block_worker_channel.in_flight();
     let mut payload_backup = Some(payload_backup);
     let outcome = match in_flight_payloads.join_or_start(block_hash, || {
-        enqueue_block(context, block, bal, make_witness, parent_header)
+        // Reserve a classifier slot *before* sending the block to `block_executor` so once
+        // Auth-RPC closes its classifier gate on shutdown, no late connection task can
+        // enqueue a new block whose classifier would be dropped during runtime teardown.
+        let (classifier_token, force_cancel) = context
+            .block_worker_channel
+            .try_reserve_classifier()
+            .ok_or_else(|| {
+                ChainError::Custom(
+                    "Auth-RPC server is shutting down; refusing new payload execution".to_string(),
+                )
+            })?;
+        let execution_result = enqueue_block(context, block, bal, make_witness, parent_header)?;
+        Ok::<_, ChainError>((classifier_token, force_cancel, execution_result))
     }) {
         Ok(Role::Follower { outcome }) => outcome,
         Ok(Role::Leader {
             outcome,
             completion,
-            enqueued: execution_result,
+            enqueued: (classifier_token, force_cancel, execution_result),
         }) => {
             debug!(%block_hash, %block_number, "Executing payload");
             let Some(payload) = payload_backup.take() else {
@@ -2108,15 +2125,27 @@ async fn try_execute_payload(
                 requests_hash,
                 block_access_list_hash,
             };
-            // A task of its own, so the block's status, and its bad-block record, is
-            // completed even if every request for it has gone away.
+            // A tracked task of its own, so the block's status and bad-block/sync side
+            // effects are completed even if every request for it has gone away, and
+            // Auth-RPC shutdown drains it before `store.shutdown()`. Only abort while
+            // still waiting on `execution_result`; once `classify_execution` begins, let
+            // it run to completion so `_classifier_token` is held until any DB write
+            // finishes.
             tokio::spawn(async move {
-                let result = match execution_result.await {
-                    Ok(result) => result,
-                    Err(e) => Err(ChainError::Custom(format!(
-                        "failed to receive block execution result: {e}"
-                    ))),
+                let _classifier_token = classifier_token;
+                let result = tokio::select! {
+                    biased;
+                    () = force_cancel.cancelled() => return,
+                    res = execution_result => match res {
+                        Ok(result) => result,
+                        Err(e) => Err(ChainError::Custom(format!(
+                            "failed to receive block execution result: {e}"
+                        ))),
+                    },
                 };
+                if force_cancel.is_cancelled() {
+                    return;
+                }
                 completion.publish(classify_execution(execution, result).await);
             });
             outcome
@@ -2145,6 +2174,29 @@ async fn try_execute_payload(
                 .await?;
     }
     Ok(status)
+}
+
+/// Stores `block` without executing it, for the ACCEPTED path.
+///
+/// The write runs in its own task holding a classifier gate token and ignores
+/// cancellation, so it completes even if the request is cancelled on shutdown, and
+/// Auth-RPC shutdown waits for it before the node's final `store.shutdown()` flush.
+pub(crate) async fn stash_accepted_block(
+    gate: &AuthRpcClassifierGate,
+    storage: &Store,
+    block: Block,
+) -> Result<(), RpcErr> {
+    let (write_token, _force_cancel) = gate.try_reserve().ok_or_else(|| {
+        RpcErr::Internal("Auth-RPC server is shutting down; refusing payload stash".to_string())
+    })?;
+    let stash_storage = storage.clone();
+    tokio::spawn(async move {
+        let _write_token = write_token;
+        stash_storage.add_block(block).await
+    })
+    .await
+    .map_err(|e| RpcErr::Internal(format!("payload stash task failed: {e}")))??;
+    Ok(())
 }
 
 /// What classifying a block's execution needs, owned so it can outlive the requests for

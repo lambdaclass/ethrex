@@ -6,7 +6,7 @@ rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# Host only: the differential fuzzer runs the guest's EVM beside three oracles.
+# Host only: the differential fuzzer runs the guest's EVM and ethrex's LEVM beside two oracles.
 # Nothing in bin/zisk depends on this crate, and its oracle crates are declared for non-zkVM
 # targets only, so no guest build can pull one in.
 [target.'cfg(not(target_os = "zkvm"))'.dependencies]
@@ -23,11 +23,15 @@ ark-ff = "=0.6.0"
 blst = "=0.3.17"
 c-kzg = "=2.1.8"
 p256 = "=0.14.0"
-# Oracle 1: ethrex's LEVM at tag v29.0.0, with the precompile backends an ethrex L1 node builds
-# it with: c-kzg for POINT_EVALUATION and blst for BLS12-381 (ethrex-crypto's workspace entry
-# turns its defaults off; without them both fail every call).
-ethrex-levm = { git = "https://github.com/lambdaclass/ethrex", rev = "c292ba9b260622666bf16db19bb8b5ce6b5a3617", features = ["c-kzg"] }
-ethrex-common = { git = "https://github.com/lambdaclass/ethrex", rev = "c292ba9b260622666bf16db19bb8b5ce6b5a3617" }
-ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex", rev = "c292ba9b260622666bf16db19bb8b5ce6b5a3617", default-features = false, features = ["blst"] }
-# Oracle 2: revm, the version `REVM_VERSION` in src/lib.rs names. Oracle 3, geth's `evm t8n`, is a subprocess.
+# The second subject, beside the guest's EVM: this repository's own LEVM, the one an ethrex
+# node executes blocks with, driven through ethrex-vm's `Evm` as the blockchain crate drives it,
+# with the features the node binary (cmd/ethrex) builds it with: c-kzg for POINT_EVALUATION, and
+# ethrex-crypto's defaults (blst for BLS12-381, secp256k1, aws-lc-rs for P-256), which the
+# workspace entries the other crates use leave off.
+ethrex-vm = { path = "../../vm", features = ["c-kzg"] }
+ethrex-levm = { path = "../../vm/levm", features = ["c-kzg"] }
+ethrex-common = { path = "../../common", features = ["c-kzg"] }
+ethrex-crypto = { path = "../../common/crypto", features = ["c-kzg"] }
+ethrex-rlp = { path = "../../common/rlp" }
+# Oracle 1: revm, the version `REVM_VERSION` in src/lib.rs names. Oracle 2, geth's `evm t8n`, is a subprocess.
 revm = { version = "=43.0.1", default-features = false, features = ["std", "secp256k1", "portable", "c-kzg", "blst"] }

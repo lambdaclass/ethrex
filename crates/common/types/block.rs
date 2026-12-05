@@ -30,9 +30,9 @@ use std::cmp::{Ordering, max};
 pub type BlockNumber = u64;
 pub type BlockHash = H256;
 
-#[cfg(all(feature = "zisk", target_arch = "riscv64"))]
+#[cfg(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk"))]
 use super::unsync_cell::OnceCell;
-#[cfg(not(all(feature = "zisk", target_arch = "riscv64")))]
+#[cfg(not(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk")))]
 use once_cell::sync::OnceCell;
 
 #[derive(

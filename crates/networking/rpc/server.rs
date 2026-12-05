@@ -8,9 +8,9 @@
 //! connection left idle that long; an HTTP/2 connection is pinged and closed when the
 //! peer stops answering.
 //!
-//! The Engine API listener runs on a runtime of its own (see [`serve_on_dedicated_runtime`])
-//! so a burst on the public endpoints cannot delay accepting, reading or answering
-//! `engine_newPayload` and `engine_forkchoiceUpdated`.
+//! The Engine API listener is served the same way, on a runtime of its own (see
+//! `serve_authrpc_isolated` in `rpc.rs`), so a burst on the public endpoints cannot delay
+//! accepting, reading or answering `engine_newPayload` and `engine_forkchoiceUpdated`.
 
 use std::{future::Future, io, time::Duration};
 
@@ -37,11 +37,6 @@ const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Time an HTTP/2 peer has to answer a ping before its connection is closed.
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Worker threads of the runtime the Engine API is served on. Engine calls are few and
-/// mostly wait on the block executor; more than one thread keeps an initial payload
-/// build, which runs on the runtime, from holding up the next call.
-pub const AUTHRPC_WORKER_THREADS: usize = 4;
 
 /// Connection settings of an RPC listener.
 #[derive(Debug, Clone, Copy)]
@@ -152,65 +147,6 @@ async fn serve_connection(
     };
     if let Err(err) = result {
         trace!("RPC connection closed with an error: {err}");
-    }
-}
-
-/// Serves `router` on `listener` like [`serve`], on a multi-threaded runtime of its own
-/// with [`AUTHRPC_WORKER_THREADS`] workers named `thread_name`. The listener is moved to
-/// that runtime, so accepting and serving connections never waits on the caller's
-/// runtime. Returns once the server has stopped, and shuts the runtime down then.
-pub async fn serve_on_dedicated_runtime<F>(
-    listener: TcpListener,
-    router: Router,
-    config: HttpServerConfig,
-    thread_name: &str,
-    shutdown: F,
-) -> io::Result<()>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    let runtime = DedicatedRuntime(Some(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(AUTHRPC_WORKER_THREADS)
-            .thread_name(thread_name)
-            .enable_all()
-            .build()?,
-    ));
-    let listener = listener.into_std()?;
-    let server = runtime.spawn(async move {
-        let listener = TcpListener::from_std(listener)?;
-        serve(listener, router, config, shutdown).await
-    });
-    match server.await {
-        Ok(result) => result,
-        Err(err) => Err(io::Error::other(err)),
-    }
-}
-
-/// A runtime shut down without blocking when dropped, which is what dropping it inside an
-/// async context requires. Tasks the Engine API left running on it (a payload being
-/// built) end with it.
-struct DedicatedRuntime(Option<tokio::runtime::Runtime>);
-
-impl DedicatedRuntime {
-    fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        match &self.0 {
-            Some(runtime) => runtime.spawn(future),
-            // Only `drop` takes the runtime out.
-            None => tokio::spawn(future),
-        }
-    }
-}
-
-impl Drop for DedicatedRuntime {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
     }
 }
 
@@ -345,51 +281,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         stop.cancel();
         assert_eq!(request.await.unwrap(), "done");
-        server.await.unwrap().unwrap();
-    }
-
-    /// With every worker of the caller's runtime busy, a server on a dedicated runtime
-    /// still answers at once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn dedicated_runtime_answers_while_the_main_runtime_is_busy() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = CancellationToken::new();
-        let server = tokio::spawn(serve_on_dedicated_runtime(
-            listener,
-            router(),
-            HttpServerConfig::default(),
-            "authrpc-test",
-            stop.clone().cancelled_owned(),
-        ));
-        let post = move || {
-            let mut stream = std::net::TcpStream::connect(addr).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            stream.write_all(REQUEST).unwrap();
-            let mut buf = [0u8; 1024];
-            let read = stream.read(&mut buf).unwrap();
-            buf[..read].starts_with(b"HTTP/1.1 200")
-        };
-        // Up and serving before the main runtime's only worker gets blocked.
-        assert!(post());
-
-        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
-        let hog = tokio::spawn(async move {
-            blocked_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_secs(2));
-        });
-        blocked_rx.recv().unwrap();
-        let started = std::time::Instant::now();
-        assert!(post());
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "answered after {:?}",
-            started.elapsed()
-        );
-        hog.await.unwrap();
-        stop.cancel();
         server.await.unwrap().unwrap();
     }
 }

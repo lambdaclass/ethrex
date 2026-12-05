@@ -7,6 +7,6 @@ The ethrex project runs several suites of tests to ensure proper protocol implem
 - [Ethereum Foundation Tests](./ef-tests.md)
 - [Hive Tests](./hive.md)
 - [Assertoor](./assertoor.md)
-- [Rust Unit Tests](./rust.md)
+- [Rust Unit Tests and Fuzzing](./rust.md)
 - [Load Tests](./load-tests.md)
 - [RPC Load Tests](./rpc-load-tests.md)

@@ -113,12 +113,12 @@ fn zeroed_bitmap_in(scratch: Option<Arc<[u8]>>, len: usize) -> Arc<[u8]> {
 /// See [`Code::compute_jumpdests`] for why the scan depends on the target.
 fn mark_jumpdests(code: &[u8], bitmap: &mut [u8]) -> bool {
     #[cfg(any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     ))]
     let any = by_block::jumpdests(code, bitmap);
     #[cfg(not(any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     )))]
     let any = jumpdests_by_opcode(code, bitmap);
@@ -341,7 +341,7 @@ const OP_PUSH32: u8 = 0x7F;
 /// of every iteration rather than only the ones that find a destination.
 #[cfg_attr(
     any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     ),
     allow(dead_code)
@@ -388,7 +388,7 @@ fn jumpdests_by_opcode(code: &[u8], bitmap: &mut [u8]) -> bool {
 ///    leaves a group is where it enters the next one, so four dependent loads pick the
 ///    walk of each group, and give where the walk enters the next block.
 #[cfg(any(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "x86_64", target_feature = "ssse3")
 ))]
 mod by_block {
@@ -520,7 +520,7 @@ mod by_block {
         (exits, low_stops, high_stops)
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     mod lanes {
         use core::arch::aarch64::*;
 
@@ -528,59 +528,70 @@ mod by_block {
         #[derive(Clone, Copy)]
         pub(super) struct Lanes(uint8x16_t);
 
-        // SAFETY (every `unsafe` below): NEON is part of the aarch64 baseline, and the
-        // loads and stores go through a reference to exactly 16 bytes, with no alignment
-        // requirement.
+        // SAFETY (every `unsafe` below): NEON is enabled at compile time (this module is
+        // gated on `target_feature = "neon"`, which every aarch64 target except the
+        // soft-float ones has), and the loads and stores go through a reference to
+        // exactly 16 bytes, with no alignment requirement.
         impl Lanes {
             #[inline(always)]
             pub(super) fn load(bytes: &[u8; 16]) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); reads exactly the 16 bytes of `bytes`, unaligned loads allowed.
                 unsafe { Self(vld1q_u8(bytes.as_ptr())) }
             }
 
             #[inline(always)]
             pub(super) fn store(self, out: &mut [u8; 16]) {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); writes exactly the 16 bytes of `out`, unaligned stores allowed.
                 unsafe { vst1q_u8(out.as_mut_ptr(), self.0) }
             }
 
             #[inline(always)]
             pub(super) fn splat(byte: u8) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vdupq_n_u8(byte)) }
             }
 
             #[inline(always)]
             pub(super) fn and(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vandq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn or(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vorrq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn add(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vaddq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn sub(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vsubq_u8(self.0, other.0)) }
             }
 
             /// All ones in the lanes that are equal, zero in the others.
             #[inline(always)]
             pub(super) fn eq(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vceqq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn max(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vmaxq_u8(self.0, other.0)) }
             }
 
             /// Lane `i` of `self` for each lane `i` of `indices` below 16, zero for the rest.
             #[inline(always)]
             pub(super) fn lookup(self, indices: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vqtbl1q_u8(self.0, indices.0)) }
             }
 
@@ -591,6 +602,7 @@ mod by_block {
             /// pack them into one `u64`.
             #[inline(always)]
             pub(super) fn bits(masks: [Self; 4]) -> u64 {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe {
                     let position_bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
                     let [a, b, c, d] = masks.map(|m| vandq_u8(m.0, position_bits));
@@ -615,47 +627,56 @@ mod by_block {
         impl Lanes {
             #[inline(always)]
             pub(super) fn load(bytes: &[u8; 16]) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); reads exactly the 16 bytes of `bytes`, unaligned loads allowed.
                 unsafe { Self(_mm_loadu_si128(bytes.as_ptr().cast())) }
             }
 
             #[inline(always)]
             pub(super) fn store(self, out: &mut [u8; 16]) {
+                // SAFETY: SSE2 (x86_64 baseline); writes exactly the 16 bytes of `out`, unaligned stores allowed.
                 unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), self.0) }
             }
 
             #[inline(always)]
             pub(super) fn splat(byte: u8) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_set1_epi8(byte as i8)) }
             }
 
             #[inline(always)]
             pub(super) fn and(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_and_si128(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn or(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_or_si128(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn add(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_add_epi8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn sub(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_sub_epi8(self.0, other.0)) }
             }
 
             /// All ones in the lanes that are equal, zero in the others.
             #[inline(always)]
             pub(super) fn eq(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_cmpeq_epi8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn max(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_max_epu8(self.0, other.0)) }
             }
 
@@ -666,6 +687,7 @@ mod by_block {
                 // PSHUFB zeroes the lanes whose index has its top bit set and otherwise
                 // uses the index's low 4 bits. Adding 0x70 sets the top bit of 16..=143
                 // and keeps the low 4 bits of 0..=15.
+                // SAFETY: SSSE3 (enabled for this build, see the `cfg` on `by_block`); register-only, no memory access.
                 unsafe {
                     let indices = _mm_add_epi8(indices.0, _mm_set1_epi8(0x70));
                     Self(_mm_shuffle_epi8(self.0, indices))
@@ -676,6 +698,7 @@ mod by_block {
             #[inline(always)]
             pub(super) fn bits(masks: [Self; 4]) -> u64 {
                 masks.iter().enumerate().fold(0, |bits, (i, m)| {
+                    // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                     let lanes = unsafe { _mm_movemask_epi8(m.0) } as u16;
                     bits | (u64::from(lanes) << (16 * i))
                 })
@@ -1174,7 +1197,7 @@ mod test {
     // On these targets `compute_jumpdests` runs `by_block`, so the scan it replaces only
     // runs here, as the reference: both must give the same bitmap.
     #[cfg(any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     ))]
     mod by_block_against_the_scan {
@@ -1192,6 +1215,10 @@ mod test {
         /// groups and 64-byte blocks, so every PUSH below crosses each boundary, and is cut
         /// short by the end of the code.
         #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "about 180,000 codes: too slow under Miri; see miri_sized_boundaries"
+        )]
         fn matches_around_group_and_block_boundaries() {
             // STOP, JUMPDEST, the shortest PUSHes, the ones that fill a group with their
             // immediates or come a byte short or over, and the longest ones.
@@ -1230,9 +1257,38 @@ mod test {
             }
         }
 
+        /// A cut-down `matches_around_group_and_block_boundaries` that Miri can run in
+        /// seconds: every SIMD lane operation (the `unsafe` in `lanes`) still runs on
+        /// codes that end inside a group, on a group boundary, and past a block, with
+        /// PUSHes placed at and around each boundary.
+        #[test]
+        fn miri_sized_boundaries() {
+            const BYTES: [u8; 6] = [
+                0x00,
+                OP_JUMPDEST,
+                OP_PUSH1,
+                OP_PUSH1 + 15,
+                OP_PUSH1 + 16,
+                OP_PUSH32,
+            ];
+            const OFFSETS: [usize; 13] = [0, 1, 14, 15, 16, 17, 31, 32, 47, 63, 64, 65, 128];
+            for filler in [OP_JUMPDEST, OP_PUSH1] {
+                for len in [16, 17, 129] {
+                    for at in OFFSETS.into_iter().filter(|&at| at < len) {
+                        for first in BYTES {
+                            let mut code = vec![filler; len];
+                            code[at] = first;
+                            assert_same_jumpdests(&code);
+                        }
+                    }
+                }
+            }
+        }
+
         /// Random code up to 4 KiB long, over byte mixes that make the scan's branches
         /// unpredictable.
         #[test]
+        #[cfg_attr(miri, ignore = "800 codes of up to 4 KiB: too slow under Miri")]
         fn matches_on_random_code() {
             // xorshift64, so every run checks the same inputs.
             let mut state = 0x9E37_79B9_7F4A_7C15_u64;

@@ -214,6 +214,10 @@ mod tests {
     /// with values large like transactions and small enough that leaves and whole
     /// branches are inlined in their parents.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "builds tries of up to 65537 items: hours under Miri, and ordered.rs is all safe code"
+    )]
     fn root_from_leaf_hashes_matches_the_trie() {
         let small_values = |count: usize| -> Vec<Vec<u8>> {
             (0..count)
@@ -263,6 +267,10 @@ mod tests {
     /// branches are inlined in their parents, and large. The root built from leaf
     /// hashes must match the trie built by inserting every item.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "400 random tries of up to 5600 items: hours under Miri, and ordered.rs is all safe code"
+    )]
     fn root_from_leaf_hashes_matches_the_trie_on_random_items() {
         let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
         for case in 0..400 {

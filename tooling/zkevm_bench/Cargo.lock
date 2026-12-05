@@ -3837,6 +3837,7 @@ dependencies = [
  "hyper 1.11.0",
  "hyper-util",
  "jsonwebtoken",
+ "lru 0.16.4",
  "rand 0.8.7",
  "rayon",
  "reqwest 0.12.28",

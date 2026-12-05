@@ -127,6 +127,16 @@ fn sequential_execution_reason(
     None
 }
 
+/// Returns `true` when LEVM will run sequential execution rather than the BAL parallel
+/// executor for this block configuration.
+pub fn will_run_sequential(
+    has_access_list: bool,
+    is_amsterdam: bool,
+    bal_parallel_exec_enabled: bool,
+) -> bool {
+    sequential_execution_reason(has_access_list, is_amsterdam, bal_parallel_exec_enabled).is_some()
+}
+
 /// Accounts per task in [`LEVM::warm_block_from_bal`]. Small enough that the first
 /// warmed states and code reach the executor within a few point reads, large enough
 /// to keep the per-chunk batch read worthwhile.
@@ -469,6 +479,10 @@ struct WarmUnit<'a> {
     positions: Vec<usize>,
     /// A single transaction taken out of its sender's group, run against the parent state.
     split: bool,
+    /// True when an earlier transaction from `sender` was dispatched in the warm-store head slice,
+    /// so this tail unit captures results only once the head transaction's nonce is committed on
+    /// the overlay (and otherwise warms caches/precompiles unchecked while Wave 2 watches it).
+    prior_head_sender: bool,
 }
 
 #[cfg(feature = "rayon")]
@@ -490,12 +504,21 @@ impl WarmUnit<'_> {
 /// One unit per sender, so nonce/balance changes propagate within a group.
 #[cfg(feature = "rayon")]
 fn group_by_sender<'a>(txs_with_sender: &[(&'a Transaction, Address)]) -> Vec<WarmUnit<'a>> {
+    group_by_sender_offset(txs_with_sender, 0)
+}
+
+/// Like [`group_by_sender`], assigning block positions starting at `base_position`.
+#[cfg(feature = "rayon")]
+fn group_by_sender_offset<'a>(
+    txs_with_sender: &[(&'a Transaction, Address)],
+    base_position: usize,
+) -> Vec<WarmUnit<'a>> {
     let mut sender_groups: FxHashMap<Address, (Vec<&Transaction>, Vec<usize>)> =
         FxHashMap::default();
-    for (position, (tx, sender)) in txs_with_sender.iter().enumerate() {
+    for (idx, (tx, sender)) in txs_with_sender.iter().enumerate() {
         let (txs, positions) = sender_groups.entry(*sender).or_default();
         txs.push(*tx);
-        positions.push(position);
+        positions.push(base_position + idx);
     }
     sender_groups
         .into_iter()
@@ -504,8 +527,33 @@ fn group_by_sender<'a>(txs_with_sender: &[(&'a Transaction, Address)]) -> Vec<Wa
             txs,
             positions,
             split: false,
+            prior_head_sender: false,
         })
         .collect()
+}
+
+/// Recovers transaction senders in parallel; when `fine_grained` is true, uses `with_min_len(1)`
+/// so small head slices fan out across every available Rayon thread immediately.
+#[cfg(feature = "rayon")]
+fn recover_tx_slice_senders<'a>(
+    txs: &'a [Transaction],
+    crypto: &dyn Crypto,
+    fine_grained: bool,
+) -> Result<Vec<(&'a Transaction, Address)>, EvmError> {
+    use rayon::prelude::*;
+    let res: Result<Vec<(&'a Transaction, Address)>, _> = if fine_grained {
+        txs.par_iter()
+            .with_min_len(1)
+            .map(|tx| Ok((tx, tx.sender(crypto)?)))
+            .collect()
+    } else {
+        txs.par_iter()
+            .map(|tx| Ok((tx, tx.sender(crypto)?)))
+            .collect()
+    };
+    res.map_err(|error: ethrex_crypto::CryptoError| {
+        EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
+    })
 }
 
 /// Share of a block's transaction gas limit above which a sender's group is split for warming.
@@ -541,6 +589,52 @@ fn split_heavy_sender_groups(groups: Vec<WarmUnit<'_>>, workers: usize) -> Vec<W
                         txs: vec![tx],
                         positions: vec![position],
                         split: true,
+                        prior_head_sender: group.prior_head_sender,
+                    }),
+            );
+        } else {
+            units.push(group);
+        }
+    }
+    units.sort_by_key(WarmUnit::first_position);
+    units
+}
+
+/// Minimum single-transaction gas limit inside a multi-tx sender group on a warm store above
+/// which the group is split so later transactions still warm caches and precompiles in parallel
+/// instead of stalling behind a single multi-million-gas leader.
+#[cfg(feature = "rayon")]
+const WARM_SPLIT_MONSTER_TX_GAS: u64 = 8_000_000;
+
+/// On a warm store, keeps ordinary heavy sender groups whole so every transaction in the sender's
+/// nonce chain stays capture-eligible for speculative reuse, splitting only extreme multi-tx
+/// groups that exceed half the block's gas limit or contain a `>= 8M` gas transaction (where
+/// sequential warming on one core would stall behind the leader and miss parallel cache/precompile
+/// warming for the remaining transactions).
+#[cfg(feature = "rayon")]
+fn split_warm_monster_sender_groups(
+    groups: Vec<WarmUnit<'_>>,
+    block_gas_limit: u64,
+) -> Vec<WarmUnit<'_>> {
+    let half_block_gas = block_gas_limit / 2;
+    let mut units = Vec::with_capacity(groups.len());
+    for group in groups {
+        let has_monster_tx = group
+            .txs
+            .iter()
+            .any(|tx| tx.gas_limit() >= WARM_SPLIT_MONSTER_TX_GAS);
+        if group.txs.len() > 1 && (group.gas_limit() > half_block_gas || has_monster_tx) {
+            units.extend(
+                group
+                    .txs
+                    .into_iter()
+                    .zip(group.positions)
+                    .map(|(tx, position)| WarmUnit {
+                        sender: group.sender,
+                        txs: vec![tx],
+                        positions: vec![position],
+                        split: true,
+                        prior_head_sender: group.prior_head_sender,
                     }),
             );
         } else {
@@ -743,19 +837,33 @@ struct CoinbaseTouchCheck {
     max_balance_increase: U256,
 }
 
-/// Batched overlay publish buffer threaded through [`WarmedTx::apply`].
+/// Batched non-blocking overlay publish buffer threaded through [`WarmedTx::apply`].
 #[cfg(feature = "rayon")]
 struct OverlayPublishBuf<'a> {
     overlay: &'a CommittedOverlay,
     pending_accounts: &'a mut Vec<(Address, OverlayAccount)>,
+    pending_slots: &'a mut Vec<((Address, H256), U256)>,
+    pending_codes: &'a mut Vec<Code>,
     acct_only_count: &'a mut usize,
+    deferred_count: &'a mut usize,
     published_codes: &'a mut FxHashSet<H256>,
 }
 
-/// Maximum time canonical execution will wait for an already-in-flight warmer worker on the
-/// exact same transaction before falling back to executing it directly. Kept tight (3 ms) so
-/// Core 0 never stalls behind a stale or unreplayable speculative run.
-const IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+/// Maximum number of consecutive contended overlay publishes Core 0 will defer before
+/// falling back to a blocking write so Wave-2 never goes blind under a sustained reader storm.
+#[cfg(feature = "rayon")]
+const OVERLAY_MAX_DEFERRED_PUBLISHES: usize = 8;
+
+/// Maximum buffered deferred slots before Core 0 forces a blocking overlay publish.
+#[cfg(feature = "rayon")]
+const OVERLAY_MAX_DEFERRED_SLOTS: usize = 128;
+
+/// Minimum per-transaction wait cap once a transaction crosses [`IN_FLIGHT_WAIT_MIN_GAS`].
+const IN_FLIGHT_WAIT_MIN_BUDGET: std::time::Duration = std::time::Duration::from_micros(300);
+
+/// Maximum time canonical execution will wait for a single already-in-flight warmer worker on a
+/// multi-million-gas transaction before falling back to executing it directly.
+const IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
 
 /// Cumulative cap across a single block on time Core 0 may spend waiting for in-flight warmer
 /// workers so multiple conflicting or slow speculative runs cannot stack stalls on warm blocks.
@@ -763,7 +871,11 @@ const BLOCK_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::fr
 
 /// Minimum transaction gas limit worth parking Core 0 on a condvar for an in-flight warmer run;
 /// cheaper transactions execute faster directly than waiting on a cross-thread wake.
-const IN_FLIGHT_WAIT_MIN_GAS: u64 = 250_000;
+const IN_FLIGHT_WAIT_MIN_GAS: u64 = 300_000;
+
+/// Minimum worker head-start before Core 0 parks waiting; if a worker just started executing this
+/// slot, running directly on Core 0 avoids conflict risk and wastes less time.
+const IN_FLIGHT_MIN_ELAPSED: std::time::Duration = std::time::Duration::from_micros(300);
 
 /// Block header environment under which a pre-slot mempool transaction was speculatively warmed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1535,21 +1647,26 @@ impl WarmedTx {
             while end < self.slots.len() && self.slots[end].address == address {
                 end += 1;
             }
+            let group = &self.slots[i..end];
             {
                 let account = db.get_account_mut(address)?;
-                for slot in &self.slots[i..end] {
+                if group.len() > 1 {
+                    account.storage.reserve(group.len());
+                }
+                for slot in group {
                     account.storage.insert(slot.key, slot.after);
                 }
             }
-            for slot in &self.slots[i..end] {
-                db.mark_storage_dirty(address, slot.key);
-            }
+            db.mark_storage_dirty_keys(address, group.iter().map(|slot| slot.key));
             // Maintain the `get_state_transitions_tx` diff invariant: every key in
             // `current.storage` must exist in `initial.storage` with its pre-batch baseline.
             // `holds()` verified `slot.before` matches the pre-tx value, so inserting only when
             // absent preserves any earlier pre-batch baseline in `initial`.
             if let Some(init) = db.initial_accounts_state.get_mut(&address) {
-                for slot in &self.slots[i..end] {
+                if group.len() > 1 {
+                    init.storage.reserve(group.len());
+                }
+                for slot in group {
                     init.storage.entry(slot.key).or_insert(slot.before);
                 }
             }
@@ -1579,21 +1696,64 @@ impl WarmedTx {
         }
         #[cfg(feature = "rayon")]
         if let Some(buf) = overlay_state {
-            if !self.slots.is_empty() || !self.codes.is_empty() {
-                buf.overlay.publish_iter(
-                    buf.pending_accounts,
-                    self.slots.iter().map(|s| ((s.address, s.key), s.after)),
-                    &self.codes,
-                );
-                buf.pending_accounts.clear();
-                *buf.acct_only_count = 0;
+            let has_new = !self.slots.is_empty() || !self.codes.is_empty();
+            if has_new || !buf.pending_slots.is_empty() || !buf.pending_codes.is_empty() {
+                if buf.pending_slots.is_empty() && buf.pending_codes.is_empty() {
+                    if buf.overlay.try_publish_iter(
+                        buf.pending_accounts,
+                        self.slots.iter().map(|s| ((s.address, s.key), s.after)),
+                        &self.codes,
+                        false,
+                    ) {
+                        buf.pending_accounts.clear();
+                        *buf.acct_only_count = 0;
+                        *buf.deferred_count = 0;
+                    } else {
+                        buf.pending_slots
+                            .extend(self.slots.iter().map(|s| ((s.address, s.key), s.after)));
+                        buf.pending_codes.extend(self.codes.iter().cloned());
+                        *buf.deferred_count += 1;
+                    }
+                } else {
+                    buf.pending_slots
+                        .extend(self.slots.iter().map(|s| ((s.address, s.key), s.after)));
+                    buf.pending_codes.extend(self.codes.iter().cloned());
+                    let force = *buf.deferred_count >= OVERLAY_MAX_DEFERRED_PUBLISHES
+                        || buf.pending_slots.len() >= OVERLAY_MAX_DEFERRED_SLOTS;
+                    if buf.overlay.try_publish_iter(
+                        buf.pending_accounts,
+                        buf.pending_slots.iter().copied(),
+                        buf.pending_codes,
+                        force,
+                    ) {
+                        buf.pending_accounts.clear();
+                        buf.pending_slots.clear();
+                        buf.pending_codes.clear();
+                        *buf.acct_only_count = 0;
+                        *buf.deferred_count = 0;
+                    } else {
+                        *buf.deferred_count += 1;
+                    }
+                }
             } else {
                 *buf.acct_only_count += 1;
-                if *buf.acct_only_count >= 16 {
-                    buf.overlay
-                        .publish_iter(buf.pending_accounts, std::iter::empty(), &[]);
-                    buf.pending_accounts.clear();
-                    *buf.acct_only_count = 0;
+                if *buf.acct_only_count >= 16
+                    || buf.pending_accounts.len() >= OVERLAY_MAX_DEFERRED_SLOTS
+                {
+                    let force = *buf.deferred_count >= OVERLAY_MAX_DEFERRED_PUBLISHES
+                        || buf.pending_accounts.len() >= OVERLAY_MAX_DEFERRED_SLOTS;
+                    if buf.overlay.try_publish_iter(
+                        buf.pending_accounts,
+                        std::iter::empty(),
+                        &[],
+                        force,
+                    ) {
+                        buf.pending_accounts.clear();
+                        *buf.acct_only_count = 0;
+                        *buf.deferred_count = 0;
+                    } else {
+                        *buf.deferred_count += 1;
+                    }
                 }
             }
         }
@@ -1705,6 +1865,8 @@ impl OverlayLog {
 struct CommittedOverlay {
     log: std::sync::RwLock<OverlayLog>,
     commit_id: AtomicUsize,
+    has_codes: AtomicBool,
+    has_clears: AtomicBool,
     waiters: AtomicUsize,
     notify_lock: Mutex<()>,
     notify_cvar: Condvar,
@@ -1717,6 +1879,8 @@ impl Default for CommittedOverlay {
         Self {
             log: std::sync::RwLock::new(OverlayLog::default()),
             commit_id: AtomicUsize::new(0),
+            has_codes: AtomicBool::new(false),
+            has_clears: AtomicBool::new(false),
             waiters: AtomicUsize::new(0),
             notify_lock: Mutex::new(()),
             notify_cvar: Condvar::new(),
@@ -1733,52 +1897,80 @@ impl CommittedOverlay {
         slots: &[((Address, H256), U256)],
         codes: &[Code],
     ) {
-        self.publish_iter(accounts, slots.iter().copied(), codes);
+        let _ = self.try_publish_iter(accounts, slots.iter().copied(), codes, true);
     }
 
-    fn publish_iter<I>(&self, accounts: &[(Address, OverlayAccount)], slots: I, codes: &[Code])
+    /// Publishes committed state into the overlay. When `block_if_contended` is `false`, uses
+    /// `try_write()` so Core 0 never stalls behind Wave-1/Wave-2 reader storms; returns `true`
+    /// iff the batch was committed (or was empty).
+    fn try_publish_iter<I>(
+        &self,
+        accounts: &[(Address, OverlayAccount)],
+        slots: I,
+        codes: &[Code],
+        block_if_contended: bool,
+    ) -> bool
     where
         I: ExactSizeIterator<Item = ((Address, H256), U256)>,
     {
         let has_slots = slots.len() > 0;
         if accounts.is_empty() && !has_slots && codes.is_empty() {
-            return;
+            return true;
         }
         let has_slot_or_code = has_slots || !codes.is_empty();
-        if let Ok(mut log) = self.log.write() {
-            let cid = log.commit_id + 1;
-            log.commit_id = cid;
-            for &(addr, acct) in accounts {
-                if acct.destroyed {
-                    let clears = log.cleared_storage.entry(addr).or_default();
-                    if clears.last().copied() != Some(cid) {
-                        clears.push(cid);
-                    }
-                }
-                let entry = log.accounts.entry(addr).or_default();
-                if let Some(last) = entry.last_mut()
-                    && last.0 == cid
-                {
-                    last.1 = acct;
-                } else {
-                    entry.push((cid, acct));
+        let mut log = if block_if_contended {
+            match self.log.write() {
+                Ok(guard) => guard,
+                Err(_) => return true,
+            }
+        } else {
+            match self.log.try_write() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+                Err(std::sync::TryLockError::Poisoned(_)) => return true,
+            }
+        };
+        let cid = log.commit_id + 1;
+        log.commit_id = cid;
+        let mut any_clear = false;
+        for &(addr, acct) in accounts {
+            if acct.destroyed {
+                any_clear = true;
+                let clears = log.cleared_storage.entry(addr).or_default();
+                if clears.last().copied() != Some(cid) {
+                    clears.push(cid);
                 }
             }
-            for (key, val) in slots {
-                let entry = log.slots.entry(key).or_default();
-                if let Some(last) = entry.last_mut()
-                    && last.0 == cid
-                {
-                    last.1 = val;
-                } else {
-                    entry.push((cid, val));
-                }
+            let entry = log.accounts.entry(addr).or_default();
+            if let Some(last) = entry.last_mut()
+                && last.0 == cid
+            {
+                last.1 = acct;
+            } else {
+                entry.push((cid, acct));
             }
+        }
+        for (key, val) in slots {
+            let entry = log.slots.entry(key).or_default();
+            if let Some(last) = entry.last_mut()
+                && last.0 == cid
+            {
+                last.1 = val;
+            } else {
+                entry.push((cid, val));
+            }
+        }
+        if !codes.is_empty() {
             for code in codes {
                 log.codes.entry(code.hash).or_insert_with(|| code.clone());
             }
-            self.commit_id.store(cid, Ordering::Release);
+            self.has_codes.store(true, Ordering::Release);
         }
+        if any_clear {
+            self.has_clears.store(true, Ordering::Release);
+        }
+        self.commit_id.store(cid, Ordering::Release);
+        drop(log);
         // Wake sleeping Wave-2 workers only when slots/codes changed (95%+ of conflicts) and
         // at least one worker is waiting, keeping core-0 overhead near zero.
         if has_slot_or_code && self.waiters.load(Ordering::Acquire) > 0 {
@@ -1788,6 +1980,7 @@ impl CommittedOverlay {
                 .unwrap_or_else(PoisonError::into_inner);
             self.notify_cvar.notify_all();
         }
+        true
     }
 
     fn finish(&self) {
@@ -1874,7 +2067,11 @@ impl Database for OverlayDb {
         key: H256,
     ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
         if let Ok(log) = self.overlay.log.read() {
-            let cleared = log.latest_clear(address, self.snap_id);
+            let cleared = if self.overlay.has_clears.load(Ordering::Acquire) {
+                log.latest_clear(address, self.snap_id)
+            } else {
+                None
+            };
             if let Some((slot_cid, val)) = log.latest_slot(address, key, self.snap_id) {
                 return Ok(if cleared.is_none_or(|c| slot_cid >= c) {
                     val
@@ -1909,7 +2106,8 @@ impl Database for OverlayDb {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(Code::default());
         }
-        if let Ok(log) = self.overlay.log.read()
+        if self.overlay.has_codes.load(Ordering::Acquire)
+            && let Ok(log) = self.overlay.log.read()
             && let Some(code) = log.codes.get(&code_hash)
         {
             return Ok(code.clone());
@@ -1922,6 +2120,7 @@ impl Database for OverlayDb {
         code_hash: H256,
     ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError> {
         if code_hash != *EMPTY_KECCAK_HASH
+            && self.overlay.has_codes.load(Ordering::Acquire)
             && let Ok(log) = self.overlay.log.read()
             && let Some(code) = log.codes.get(&code_hash)
         {
@@ -1947,7 +2146,11 @@ impl Database for OverlayDb {
 
     fn cached_storage_value(&self, address: Address, key: H256) -> Option<U256> {
         if let Ok(log) = self.overlay.log.read() {
-            let cleared = log.latest_clear(address, self.snap_id);
+            let cleared = if self.overlay.has_clears.load(Ordering::Acquire) {
+                log.latest_clear(address, self.snap_id)
+            } else {
+                None
+            };
             if let Some((slot_cid, val)) = log.latest_slot(address, key, self.snap_id) {
                 return Some(if cleared.is_none_or(|c| slot_cid >= c) {
                     val
@@ -1963,7 +2166,8 @@ impl Database for OverlayDb {
     }
 
     fn cached_account_code(&self, code_hash: H256) -> Option<Code> {
-        if let Ok(log) = self.overlay.log.read()
+        if self.overlay.has_codes.load(Ordering::Acquire)
+            && let Ok(log) = self.overlay.log.read()
             && let Some(code) = log.codes.get(&code_hash)
         {
             return Some(code.clone());
@@ -1973,6 +2177,7 @@ impl Database for OverlayDb {
 
     fn cached_code_metadata(&self, code_hash: H256) -> Option<ethrex_common::types::CodeMetadata> {
         if code_hash != *EMPTY_KECCAK_HASH
+            && self.overlay.has_codes.load(Ordering::Acquire)
             && let Ok(log) = self.overlay.log.read()
             && let Some(code) = log.codes.get(&code_hash)
         {
@@ -2010,6 +2215,55 @@ const MAX_WAVE1_READ_AHEAD_ROUNDS: usize = 3;
 /// the transaction would buy little.
 #[cfg(feature = "rayon")]
 const READ_AHEAD_MIN_ROUND_MISSES: usize = 4;
+
+/// Most keys of every kind the Core-0 read-aheads of one block fetch; Wave-1's read-aheads get
+/// half. A storage slot, a bytecode and a bytecode length count once each; an account counts
+/// twice, because fetching it also fetches its bytecode when the cache lacks that. Bounds the
+/// logical reads and the memory a block's read-ahead adds, whatever mix of keys its reruns find,
+/// on top of the slot budget ([`MAX_READ_AHEAD_SLOTS`]). The physical reads per key are bounded
+/// separately: a key may take several reads below the cache, and a bytecode length the cache
+/// lacks may read the whole bytecode. Reads a rerun makes outside discovery, such as the block
+/// hashes `BLOCKHASH` looks up, are not counted here.
+#[cfg(feature = "rayon")]
+const MAX_READ_AHEAD_KEYS: usize = 12_288;
+
+/// What a discovery round's second rerun answers for the storage slots the block's cache lacks
+/// (see [`next_slot_answer`]). It sets the low bit of every byte, so any field packed into a
+/// slot that is at least 8 bits wide reads non-zero; a narrower field reads non-zero only if it
+/// covers the low bit of a byte.
+#[cfg(feature = "rayon")]
+const NONZERO_SLOT_ANSWER: [u8; 32] = [0x01; 32];
+
+/// Most reruns one discovery round makes: one per answer of [`next_slot_answer`]'s ladder.
+#[cfg(feature = "rayon")]
+const MAX_DISCOVERY_ROUND_RERUNS: usize = 3;
+
+/// Gas limit above which a warming unit of one transaction is discovered up front, whether or
+/// not the store's reads are cold. A transaction this heavy that reads cold state reads it one
+/// key after another; discovering it as warming starts fetches those keys together long before
+/// execution reaches it. One with its state in memory finds nothing in its first round, which
+/// costs about one run of the transaction. About one transaction a block is above this limit;
+/// lighter cold transactions are left to the read-ahead execution posts when it waits on disk.
+#[cfg(feature = "rayon")]
+const HEAVY_UPFRONT_DISCOVERY_GAS: u64 = 10_000_000;
+
+/// Most discovery rounds an up-front discovery of a heavy transaction runs.
+#[cfg(feature = "rayon")]
+const HEAVY_UPFRONT_DISCOVERY_ROUNDS: usize = 6;
+
+/// Most reruns the up-front discoveries of one block make between them, retries included.
+#[cfg(feature = "rayon")]
+const HEAVY_UPFRONT_DISCOVERY_RERUNS: usize = 10;
+
+/// Keys an up-front discovery fetches per batch. Small enough that a batch in flight when
+/// execution passes the transaction ends quickly instead of holding warming open.
+#[cfg(feature = "rayon")]
+const UPFRONT_FETCH_CHUNK_KEYS: usize = 256;
+
+/// How often a read-ahead for a transaction still being discovered up front checks whether that
+/// discovery has ended.
+#[cfg(feature = "rayon")]
+const UPFRONT_WAIT_RECHECK: std::time::Duration = std::time::Duration::from_micros(200);
 
 /// No transaction.
 #[cfg(feature = "rayon")]
@@ -2114,11 +2368,17 @@ pub(crate) struct ReadAhead {
     /// never cause a Core-0 post to be refused).
     triggers_left: AtomicUsize,
     slots_left: AtomicUsize,
+    keys_left: AtomicUsize,
     gas_left: AtomicU64,
     /// Separate bounded Wave-1 heavy-lane read-ahead budgets.
     wave1_triggers_left: AtomicUsize,
     wave1_slots_left: AtomicUsize,
+    wave1_keys_left: AtomicUsize,
     wave1_gas_left: AtomicU64,
+    /// Reruns the block's up-front discoveries may still start.
+    upfront_reruns_left: AtomicUsize,
+    /// Positions of the transactions being discovered up front.
+    upfront_positions: Mutex<Vec<usize>>,
     /// Wakes the read-ahead threads when a transaction is posted or execution finishes.
     wake_lock: Mutex<()>,
     wake: Condvar,
@@ -2141,14 +2401,36 @@ struct ReadAheadStats {
     pickup_nanos_max: AtomicU64,
     refused_triggers: AtomicU64,
     refused_slots: AtomicU64,
+    refused_keys: AtomicU64,
     refused_gas: AtomicU64,
     gas_used: AtomicU64,
     rounds: AtomicU64,
+    /// Reruns of a read-ahead round after its first (see [`next_slot_answer`]).
+    retries: AtomicU64,
+    /// Up-front discoveries of heavy transactions, counted apart from the read-aheads: rounds
+    /// that found keys, reruns started (retries included) and the retries among them, reruns
+    /// refused by the block's rerun or gas budget, keys and slots fetched, and gas charged.
+    upfront_rounds: AtomicU64,
+    upfront_reruns: AtomicU64,
+    upfront_retries: AtomicU64,
+    upfront_refused: AtomicU64,
+    upfront_keys: AtomicU64,
+    upfront_slots: AtomicU64,
+    upfront_gas_used: AtomicU64,
     slots: AtomicU64,
     accounts: AtomicU64,
     io_nanos: AtomicU64,
     execution_cold_reads: AtomicU64,
+    /// Core-0 backing-store point reads exceeding the classifier's `DISK_READ_NANOS` (120 µs)
+    /// threshold, measured directly at the `Store` backend boundary (excluding in-memory caches).
+    execution_disk_reads: AtomicU64,
+    execution_backend_reads: AtomicU64,
     execution_store_reads: AtomicU64,
+    /// Ordinary Wave-1 backing-store point reads (excluding Tier-3 read-ahead and in-memory
+    /// caches), sampled for the cold-store classifier so cold stores are detected even when
+    /// Wave-1 warms ahead of Core 0 and units exceed `WARM_PROBE_MAX_GAS`.
+    wave1_disk_reads: AtomicU64,
+    wave1_store_reads: AtomicU64,
     late_cold_reads: AtomicU64,
 }
 
@@ -2157,32 +2439,213 @@ fn add_stat(counter: &AtomicU64, n: usize) {
     counter.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
 }
 
-/// Panic-safe guard that accounts for reserved read-ahead gas even if a speculative rerun unwinds.
+/// A gas budget discovery reruns are charged to: one lane of a block's read-ahead, or the block's
+/// discovery gas for up-front discoveries, which also draw on the block's up-front rerun budget.
 #[cfg(feature = "rayon")]
-struct ReadAheadGasGuard<'a> {
-    read_ahead: &'a ReadAhead,
-    is_wave1: bool,
+#[derive(Clone, Copy)]
+enum RerunBudget<'a> {
+    Lane {
+        read_ahead: &'a ReadAhead,
+        is_wave1: bool,
+    },
+    Upfront {
+        read_ahead: &'a ReadAhead,
+        gas: &'a DiscoveryGas,
+    },
+}
+
+#[cfg(feature = "rayon")]
+impl<'a> RerunBudget<'a> {
+    /// Reserves `gas_limit` for one rerun, or refuses when the budget cannot cover it.
+    fn reserve(self, gas_limit: u64) -> Option<RerunCharge<'a>> {
+        let reserved = match self {
+            Self::Lane {
+                read_ahead,
+                is_wave1,
+            } => {
+                let bucket = if is_wave1 {
+                    &read_ahead.wave1_gas_left
+                } else {
+                    &read_ahead.gas_left
+                };
+                // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
+                #[allow(deprecated)]
+                bucket
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                        left.checked_sub(gas_limit)
+                    })
+                    .is_ok()
+            }
+            Self::Upfront { read_ahead, gas } => {
+                // `AtomicUsize::try_update` is not yet stabilized in `rust-toolchain.toml`.
+                #[allow(deprecated)]
+                let rerun = read_ahead
+                    .upfront_reruns_left
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok();
+                let reserved = rerun && gas.claim(gas_limit);
+                if rerun && !reserved {
+                    read_ahead
+                        .upfront_reruns_left
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                if reserved {
+                    read_ahead
+                        .stats
+                        .upfront_reruns
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                reserved
+            }
+        };
+        // Built only once reserved: a charge dropped unsettled is charged in full.
+        reserved.then(|| RerunCharge {
+            budget: self,
+            gas_limit,
+            settled: false,
+        })
+    }
+
+    fn release(self, gas_limit: u64, charged: u64) {
+        match self {
+            Self::Lane {
+                read_ahead,
+                is_wave1,
+            } => read_ahead.settle_gas(is_wave1, gas_limit, charged),
+            Self::Upfront { read_ahead, gas } => {
+                gas.settle(gas_limit, charged);
+                read_ahead
+                    .stats
+                    .upfront_gas_used
+                    .fetch_add(charged.min(gas_limit), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// A rerun's reservation of [`RerunBudget`] gas. Settled with what the rerun is charged, the rest
+/// goes back; dropped unsettled, as when the rerun unwinds, the whole reservation is charged.
+#[cfg(feature = "rayon")]
+struct RerunCharge<'a> {
+    budget: RerunBudget<'a>,
     gas_limit: u64,
     settled: bool,
 }
 
 #[cfg(feature = "rayon")]
-impl<'a> ReadAheadGasGuard<'a> {
-    fn settle(mut self, used: u64) {
+impl RerunCharge<'_> {
+    fn settle(mut self, charged: u64) {
         self.settled = true;
-        self.read_ahead
-            .settle_gas(self.is_wave1, self.gas_limit, used);
+        self.budget.release(self.gas_limit, charged);
     }
 }
 
 #[cfg(feature = "rayon")]
-impl Drop for ReadAheadGasGuard<'_> {
+impl Drop for RerunCharge<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            self.read_ahead
-                .settle_gas(self.is_wave1, self.gas_limit, self.gas_limit);
+            self.budget.release(self.gas_limit, self.gas_limit);
         }
     }
+}
+
+/// An up-front discovery of one transaction in progress (see [`ReadAhead::begin_upfront`]).
+#[cfg(feature = "rayon")]
+struct UpfrontGuard<'a> {
+    read_ahead: &'a ReadAhead,
+    position: usize,
+}
+
+#[cfg(feature = "rayon")]
+impl Drop for UpfrontGuard<'_> {
+    fn drop(&mut self) {
+        let mut positions = self
+            .read_ahead
+            .upfront_positions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        positions.retain(|position| *position != self.position);
+    }
+}
+
+/// How an up-front discovery ended.
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpfrontOutcome {
+    /// It ran its rounds or stopped on a budget or a low yield; the transaction's warming run
+    /// follows.
+    Done,
+    /// Execution reached or passed the transaction, or the block ended: nothing more is run for
+    /// it.
+    Overtaken,
+}
+
+/// Whether an up-front discovery runs another round after its `round`th (from 0) found `found`
+/// new keys, all of which the key and slot budgets granted or not. The first round's keys are
+/// often the accounts and bytecodes a transaction needs before it reaches its storage, so the
+/// discovery goes on whatever that round found; a later round that finds fewer than
+/// [`READ_AHEAD_MIN_ROUND_MISSES`] new keys ends it.
+#[cfg(feature = "rayon")]
+fn upfront_round_continues(round: usize, found: usize, all_granted: bool) -> bool {
+    all_granted && (round == 0 || found >= READ_AHEAD_MIN_ROUND_MISSES)
+}
+
+/// Fetches `misses` through `store` in batches of at most [`UPFRONT_FETCH_CHUNK_KEYS`] keys,
+/// checking `stopped` before each, so a fetch that execution overtakes ends within one small
+/// batch. The fetches do not feed the cold-store classifier. Returns `false` when `stopped` ended
+/// it.
+#[cfg(feature = "rayon")]
+fn fetch_misses_in_chunks(
+    store: &Arc<dyn Database>,
+    misses: WarmMisses,
+    stopped: &dyn Fn() -> bool,
+) -> bool {
+    let mut chunk = WarmMisses::default();
+    let flush = |chunk: &mut WarmMisses| {
+        if stopped() {
+            return false;
+        }
+        fetch_misses(
+            store,
+            std::mem::take(chunk),
+            FetchSampling::LocalOnly,
+            false,
+        );
+        true
+    };
+    let WarmMisses {
+        accounts,
+        slots,
+        codes,
+        code_lengths,
+    } = misses;
+    for account in accounts {
+        chunk.accounts.insert(account);
+        if chunk.len() >= UPFRONT_FETCH_CHUNK_KEYS && !flush(&mut chunk) {
+            return false;
+        }
+    }
+    for code in codes {
+        chunk.codes.insert(code);
+        if chunk.len() >= UPFRONT_FETCH_CHUNK_KEYS && !flush(&mut chunk) {
+            return false;
+        }
+    }
+    for code in code_lengths {
+        chunk.code_lengths.insert(code);
+        if chunk.len() >= UPFRONT_FETCH_CHUNK_KEYS && !flush(&mut chunk) {
+            return false;
+        }
+    }
+    for slot in slots {
+        chunk.slots.insert(slot);
+        if chunk.len() >= UPFRONT_FETCH_CHUNK_KEYS && !flush(&mut chunk) {
+            return false;
+        }
+    }
+    chunk.is_empty() || flush(&mut chunk)
 }
 
 /// Panic-safe guard clearing `wave1_in_flight` and waking a peer if another Wave-1 post arrived.
@@ -2214,10 +2677,14 @@ impl ReadAhead {
             executed: AtomicUsize::new(0),
             triggers_left: AtomicUsize::new(MAX_READ_AHEAD_TXS),
             slots_left: AtomicUsize::new(MAX_READ_AHEAD_SLOTS),
+            keys_left: AtomicUsize::new(MAX_READ_AHEAD_KEYS),
             gas_left: AtomicU64::new(0),
             wave1_triggers_left: AtomicUsize::new(MAX_READ_AHEAD_TXS / 2),
             wave1_slots_left: AtomicUsize::new(MAX_READ_AHEAD_SLOTS / 2),
+            wave1_keys_left: AtomicUsize::new(MAX_READ_AHEAD_KEYS / 2),
             wave1_gas_left: AtomicU64::new(0),
+            upfront_reruns_left: AtomicUsize::new(HEAVY_UPFRONT_DISCOVERY_RERUNS),
+            upfront_positions: Mutex::new(Vec::new()),
             wake_lock: Mutex::new(()),
             wake: Condvar::new(),
             created: std::time::Instant::now(),
@@ -2237,25 +2704,17 @@ impl ReadAhead {
     }
 
     /// Reserves `gas_limit` from either Core-0's or Wave-1's independent read-ahead gas budget.
-    fn take_gas(&self, is_wave1: bool, gas_limit: u64) -> Option<ReadAheadGasGuard<'_>> {
-        let bucket = if is_wave1 {
-            &self.wave1_gas_left
-        } else {
-            &self.gas_left
-        };
-        // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
-        #[allow(deprecated)]
-        let ok = bucket
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
-                left.checked_sub(gas_limit)
-            })
-            .is_ok();
-        ok.then(|| ReadAheadGasGuard {
+    #[cfg(test)]
+    fn take_gas(&self, is_wave1: bool, gas_limit: u64) -> Option<RerunCharge<'_>> {
+        self.lane_gas(is_wave1).reserve(gas_limit)
+    }
+
+    /// The gas budget of Core 0's or Wave 1's read-aheads.
+    fn lane_gas(&self, is_wave1: bool) -> RerunBudget<'_> {
+        RerunBudget::Lane {
             read_ahead: self,
             is_wave1,
-            gas_limit,
-            settled: false,
-        })
+        }
     }
 
     /// Ends a rerun that reserved `gas_limit` and consumed `used`, refunding the remainder.
@@ -2309,8 +2768,10 @@ impl ReadAhead {
     }
 
     /// Whether Core 0 has already completed `position` or is actively executing it itself.
+    /// Reads `armed` before `executed`: [`Self::disarm`] advances `executed` before it clears
+    /// `armed`, so once Core 0 has armed `position` this never answers `false`.
     fn is_core0_active_or_past(&self, position: usize) -> bool {
-        self.executed_past(position) || self.armed.load(Ordering::Acquire) == position
+        self.armed.load(Ordering::Acquire) == position || self.executed_past(position)
     }
 
     fn arm(&self, position: usize) {
@@ -2319,9 +2780,9 @@ impl ReadAhead {
     }
 
     fn disarm(&self, position: usize) {
-        self.armed.store(NO_POSITION, Ordering::Release);
         self.executed
             .store(position.saturating_add(1), Ordering::Release);
+        self.armed.store(NO_POSITION, Ordering::Release);
         if self
             .posted
             .compare_exchange(position, NO_POSITION, Ordering::AcqRel, Ordering::Relaxed)
@@ -2339,12 +2800,38 @@ impl ReadAhead {
         }
     }
 
-    fn count_store_read(&self, cold: bool) {
+    fn count_store_read(&self, cold: bool, _disk: bool, trigger_read_ahead: bool) {
         self.stats
             .execution_store_reads
             .fetch_add(1, Ordering::Relaxed);
-        if cold {
+        if cold && trigger_read_ahead {
             self.count_cold_read();
+        }
+    }
+
+    fn record_execution_backend_reads(&self, disk: u64, total: u64) {
+        if total > 0 {
+            self.stats
+                .execution_backend_reads
+                .fetch_add(total, Ordering::Relaxed);
+        }
+        if disk > 0 {
+            self.stats
+                .execution_disk_reads
+                .fetch_add(disk, Ordering::Relaxed);
+        }
+    }
+
+    fn record_wave1_backend_reads(&self, disk: u64, total: u64) {
+        if total > 0 {
+            self.stats
+                .wave1_store_reads
+                .fetch_add(total, Ordering::Relaxed);
+        }
+        if disk > 0 {
+            self.stats
+                .wave1_disk_reads
+                .fetch_add(disk, Ordering::Relaxed);
         }
     }
 
@@ -2475,16 +2962,179 @@ impl ReadAhead {
         left.min(wanted)
     }
 
+    /// Claims up to `wanted` keys of any kind from either Core-0's or Wave-1's key budget.
+    fn claim_keys(&self, is_wave1: bool, wanted: usize) -> usize {
+        let bucket = if is_wave1 {
+            &self.wave1_keys_left
+        } else {
+            &self.keys_left
+        };
+        // `AtomicUsize::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
+        #[allow(deprecated)]
+        let (Ok(left) | Err(left)) =
+            bucket.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Some(left.saturating_sub(wanted))
+            });
+        left.min(wanted)
+    }
+
+    /// Marks `position` as discovered up front for as long as the returned guard lives, so a
+    /// read-ahead for it waits for that discovery instead of running a second one beside it.
+    /// Refuses when execution already runs the transaction, has run past it, or has posted it.
+    /// The checks run under the registry's lock: when a read-ahead takes the transaction before
+    /// them, the discovery is refused; when it takes it after, it finds the registration and
+    /// waits.
+    fn begin_upfront(&self, position: usize) -> Option<UpfrontGuard<'_>> {
+        let mut positions = self.upfront_positions.lock().ok()?;
+        if self.is_core0_active_or_past(position)
+            || self.posted.load(Ordering::Acquire) == position
+            || self.started_position.load(Ordering::Acquire) == position
+        {
+            return None;
+        }
+        positions.push(position);
+        drop(positions);
+        Some(UpfrontGuard {
+            read_ahead: self,
+            position,
+        })
+    }
+
+    /// Whether the transaction at `position` is being discovered up front.
+    fn upfront_running(&self, position: usize) -> bool {
+        self.upfront_positions
+            .lock()
+            .is_ok_and(|positions| positions.contains(&position))
+    }
+
+    /// Keys the lane may still fetch.
+    fn keys_left(&self, is_wave1: bool) -> usize {
+        if is_wave1 {
+            self.wave1_keys_left.load(Ordering::Relaxed)
+        } else {
+            self.keys_left.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Keeps the part of a round's `misses` the lane's slot and key budgets grant, counting a
+    /// refusal for each budget that fell short, and returns it with whether all were granted.
+    /// Slots are claimed first. An account is charged two keys, itself and the bytecode
+    /// [`fetch_misses`] reads for it when the cache lacks that. When the key budget falls short,
+    /// accounts and bytecodes are kept before slots, and what is dropped goes back to the budgets.
+    fn grant(&self, is_wave1: bool, mut misses: WarmMisses) -> (WarmMisses, bool) {
+        let wanted_slots = misses.slots.len();
+        let granted_slots = self.claim_slots(is_wave1, wanted_slots);
+        if granted_slots < wanted_slots {
+            self.stats.refused_slots.fetch_add(1, Ordering::Relaxed);
+            misses.slots = misses.slots.into_iter().take(granted_slots).collect();
+        }
+        let wanted_keys = misses.charged_keys();
+        let granted_keys = self.claim_keys(is_wave1, wanted_keys);
+        if granted_keys < wanted_keys {
+            self.stats.refused_keys.fetch_add(1, Ordering::Relaxed);
+            let slots_before = misses.slots.len();
+            misses.keep_first(granted_keys);
+            let dropped_slots = slots_before - misses.slots.len();
+            let (slot_bucket, key_bucket) = if is_wave1 {
+                (&self.wave1_slots_left, &self.wave1_keys_left)
+            } else {
+                (&self.slots_left, &self.keys_left)
+            };
+            slot_bucket.fetch_add(dropped_slots, Ordering::Relaxed);
+            key_bucket.fetch_add(granted_keys - misses.charged_keys(), Ordering::Relaxed);
+        }
+        let all_granted = granted_slots == wanted_slots && granted_keys == wanted_keys;
+        (misses, all_granted)
+    }
+
+    /// Runs one discovery round for a transaction with `gas_limit`: `rerun` runs the
+    /// transaction over the view it is given, which answers what the block's cache lacks instead
+    /// of reading it, and returns its report. The keys found are charged to the `is_wave1` lane's
+    /// key budget by [`Self::grant`]; each rerun is charged to `gas` the gas it metered before
+    /// refunds ([`rerun_gas_used`]). Returns the keys found, or `None` when the lane's key
+    /// budget is spent, `gas` refused the round's first rerun, or `stopped` held after a rerun.
+    ///
+    /// A missing slot reads first as 1, so a check that a stored value exists, is positive or
+    /// lies in the past passes and the rerun goes on to the reads behind it; a zero would end it
+    /// at the first such check, one key per round. When that rerun fails after missing a slot,
+    /// the round reruns the transaction with the next answer of [`next_slot_answer`]'s ladder, at
+    /// most [`MAX_DISCOVERY_ROUND_RERUNS`] reruns in all, and keeps the keys every rerun found.
+    /// The answers stay in each rerun's own state: a view stops using the block's precompile
+    /// cache once it has answered a slot with a non-zero value, only the keys found leave it, and
+    /// their values are then read from the store.
+    ///
+    /// The round checks `stopped` (execution passed the transaction, or the block ended) before
+    /// each rerun and ends without starting one once it holds. A rerun that finished is charged
+    /// the gas it metered even when execution passed the transaction meanwhile, and its keys are
+    /// then dropped; one cut short without a report, or that unwinds, is charged its whole
+    /// reservation.
+    fn discovery_round(
+        &self,
+        is_wave1: bool,
+        gas: RerunBudget<'_>,
+        gas_limit: u64,
+        view_base: &dyn Fn() -> Arc<dyn Database>,
+        rerun: &mut dyn FnMut(Arc<DiscoveryDb>) -> RerunReport,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<WarmMisses> {
+        if self.keys_left(is_wave1) == 0 {
+            self.stats.refused_keys.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let upfront = matches!(gas, RerunBudget::Upfront { .. });
+        let mut misses = WarmMisses::default();
+        let mut answer = U256::one();
+        for rerun_index in 0..MAX_DISCOVERY_ROUND_RERUNS {
+            if stopped() {
+                return None;
+            }
+            let Some(charge) = gas.reserve(gas_limit) else {
+                let refused = if upfront {
+                    &self.stats.upfront_refused
+                } else {
+                    &self.stats.refused_gas
+                };
+                refused.fetch_add(1, Ordering::Relaxed);
+                return (rerun_index > 0).then_some(misses);
+            };
+            if rerun_index > 0 {
+                let retries = if upfront {
+                    &self.stats.upfront_retries
+                } else {
+                    &self.stats.retries
+                };
+                retries.fetch_add(1, Ordering::Relaxed);
+            }
+            let view = Arc::new(DiscoveryDb::answering_missing_slots(view_base(), answer));
+            let report = rerun(view.clone());
+            charge.settle(rerun_gas_used(&report, gas_limit));
+            if stopped() {
+                return None;
+            }
+            let found = view.take_misses();
+            let missed_slot = !found.slots.is_empty();
+            misses.extend(found);
+            match next_slot_answer(answer, &report) {
+                Some(next) if missed_slot => answer = next,
+                _ => break,
+            }
+        }
+        Some(misses)
+    }
+
     fn summary(&self) -> String {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let stats = &self.stats;
         format!(
             "tier3_posted={} tier3_wave1_posted={} tier3_inflight_started={} \
              tier3_wave1_started={} tier3_pickup_us={:.1} tier3_withdrawn={} \
-             tier3_refused_triggers={} tier3_refused_slots={} tier3_refused_gas={} \
-             tier3_rounds={} tier3_discovered_slots={} tier3_discovered_accounts={} \
-             tier3_io_ms={:.2} tier3_late_cold_reads={} execution_cold_reads={} \
-             execution_store_reads={} tier3_gas_used={}",
+             tier3_refused_triggers={} tier3_refused_slots={} tier3_refused_keys={} \
+             tier3_refused_gas={} tier3_rounds={} tier3_retries={} tier3_discovered_slots={} \
+             tier3_discovered_accounts={} tier3_io_ms={:.2} tier3_late_cold_reads={} \
+             execution_cold_reads={} execution_store_reads={} tier3_gas_used={} \
+             tier3_upfront_rounds={} tier3_upfront_reruns={} tier3_upfront_retries={} \
+             tier3_upfront_refused={} tier3_upfront_keys={} tier3_upfront_slots={} \
+             tier3_upfront_gas_used={}",
             load(&stats.posted),
             load(&stats.wave1_posted),
             load(&stats.started),
@@ -2493,8 +3143,10 @@ impl ReadAhead {
             load(&stats.withdrawn),
             load(&stats.refused_triggers),
             load(&stats.refused_slots),
+            load(&stats.refused_keys),
             load(&stats.refused_gas),
             load(&stats.rounds),
+            load(&stats.retries),
             load(&stats.slots),
             load(&stats.accounts),
             std::time::Duration::from_nanos(load(&stats.io_nanos)).as_secs_f64() * 1000.0,
@@ -2502,16 +3154,26 @@ impl ReadAhead {
             load(&stats.execution_cold_reads),
             load(&stats.execution_store_reads),
             load(&stats.gas_used),
+            load(&stats.upfront_rounds),
+            load(&stats.upfront_reruns),
+            load(&stats.upfront_retries),
+            load(&stats.upfront_refused),
+            load(&stats.upfront_keys),
+            load(&stats.upfront_slots),
+            load(&stats.upfront_gas_used),
         )
     }
 }
 
 #[cfg(feature = "rayon")]
 enum ReadAheadWatcher {
-    Execution(Arc<ReadAhead>),
+    Execution {
+        read_ahead: Arc<ReadAhead>,
+        trigger_read_ahead: bool,
+    },
     Wave1 {
         read_ahead: Arc<ReadAhead>,
-        position: usize,
+        trigger_position: Option<usize>,
         slow_reads: std::cell::Cell<u32>,
         posted: std::cell::Cell<bool>,
     },
@@ -2534,72 +3196,117 @@ pub(crate) fn timed_store_read<T>(read: impl FnOnce() -> T) -> T {
     }
     let start = std::time::Instant::now();
     let value = read();
-    let cold = start.elapsed().as_nanos() > READ_AHEAD_SLOW_READ_NANOS;
+    let elapsed_nanos = start.elapsed().as_nanos();
+    let cold = elapsed_nanos > READ_AHEAD_SLOW_READ_NANOS;
+    let disk = elapsed_nanos > DISK_READ_NANOS;
     EXECUTION_READ_AHEAD.with_borrow(|watcher| match watcher {
-        Some(ReadAheadWatcher::Execution(read_ahead)) => {
-            read_ahead.count_store_read(cold);
+        Some(ReadAheadWatcher::Execution {
+            read_ahead,
+            trigger_read_ahead,
+        }) => {
+            read_ahead.count_store_read(cold, disk, *trigger_read_ahead);
         }
         Some(ReadAheadWatcher::Wave1 {
             read_ahead,
-            position,
+            trigger_position,
             slow_reads,
             posted,
-        }) if cold && !posted.get() => {
-            let n = slow_reads.get().saturating_add(1);
-            slow_reads.set(n);
-            if n == READ_AHEAD_AFTER_COLD_READS {
-                posted.set(true);
-                read_ahead.post_wave1(*position);
+        }) => {
+            if let Some(position) = *trigger_position
+                && cold
+                && !posted.get()
+            {
+                let n = slow_reads.get().saturating_add(1);
+                slow_reads.set(n);
+                if n == READ_AHEAD_AFTER_COLD_READS {
+                    posted.set(true);
+                    read_ahead.post_wave1(position);
+                }
             }
         }
-        Some(ReadAheadWatcher::Wave1 { .. }) | None => {}
+        None => {}
     });
     value
 }
 
-/// Counts this thread's slow store reads for a block's read-ahead while active.
 #[cfg(feature = "rayon")]
-struct ReadAheadWatch;
+enum BackendReadTarget {
+    Execution(Arc<ReadAhead>),
+    Wave1(Arc<ReadAhead>),
+}
+
+/// Counts this thread's slow store reads for a block's read-ahead and records true
+/// backing-store point reads (measured at `Store`'s backend boundary) for the classifier.
+#[cfg(feature = "rayon")]
+struct ReadAheadWatch {
+    backend_scope: ethrex_common::utils::backend_read_metrics::Scope,
+    target: BackendReadTarget,
+    has_tls_watcher: bool,
+}
 
 #[cfg(feature = "rayon")]
 impl ReadAheadWatch {
-    fn start(results: &WarmedTxs) -> Self {
-        let read_ahead = results.read_ahead.clone();
-        EXECUTION_READ_AHEAD
-            .with_borrow_mut(|watched| *watched = Some(ReadAheadWatcher::Execution(read_ahead)));
-        Self
-    }
-
-    fn start_wave1(results: &WarmedTxs, position: usize) -> Self {
+    fn start(results: &WarmedTxs, trigger_read_ahead: bool) -> Self {
         let read_ahead = results.read_ahead.clone();
         EXECUTION_READ_AHEAD.with_borrow_mut(|watched| {
-            *watched = Some(ReadAheadWatcher::Wave1 {
-                read_ahead,
-                position,
-                slow_reads: std::cell::Cell::new(0),
-                posted: std::cell::Cell::new(false),
+            *watched = Some(ReadAheadWatcher::Execution {
+                read_ahead: read_ahead.clone(),
+                trigger_read_ahead,
             });
         });
-        Self
+        Self {
+            backend_scope: ethrex_common::utils::backend_read_metrics::Scope::enter(),
+            target: BackendReadTarget::Execution(read_ahead),
+            has_tls_watcher: true,
+        }
+    }
+
+    fn start_wave1(results: &WarmedTxs, trigger_position: Option<usize>) -> Self {
+        let read_ahead = results.read_ahead.clone();
+        let has_tls_watcher = trigger_position.is_some();
+        if has_tls_watcher {
+            EXECUTION_READ_AHEAD.with_borrow_mut(|watched| {
+                *watched = Some(ReadAheadWatcher::Wave1 {
+                    read_ahead: read_ahead.clone(),
+                    trigger_position,
+                    slow_reads: std::cell::Cell::new(0),
+                    posted: std::cell::Cell::new(false),
+                });
+            });
+        }
+        Self {
+            backend_scope: ethrex_common::utils::backend_read_metrics::Scope::enter(),
+            target: BackendReadTarget::Wave1(read_ahead),
+            has_tls_watcher,
+        }
     }
 }
 
 #[cfg(feature = "rayon")]
 impl Drop for ReadAheadWatch {
     fn drop(&mut self) {
-        let _ = EXECUTION_READ_AHEAD.try_with(|watched| *watched.borrow_mut() = None);
+        let (disk, total) = self.backend_scope.take();
+        match &self.target {
+            BackendReadTarget::Execution(ra) => ra.record_execution_backend_reads(disk, total),
+            BackendReadTarget::Wave1(ra) => ra.record_wave1_backend_reads(disk, total),
+        }
+        if self.has_tls_watcher {
+            let _ = EXECUTION_READ_AHEAD.try_with(|watched| *watched.borrow_mut() = None);
+        }
     }
 }
 
 /// The store as the block warmer reads it while execution may still take its results. Every read
-/// first checks whether execution is done with the block (or past `until_executed`) and is
-/// refused once it is, so an in-flight warming run or fetch stops promptly without blocking
-/// `warm_handle.join()`. Reads of what is already in memory are not refused.
+/// first checks whether execution is done with the block (or past `until_executed`, or has
+/// reached it when `stop_once_reached`) and is refused once it is, so an in-flight warming run or
+/// fetch stops promptly without blocking `warm_handle.join()`. Reads of what is already in memory
+/// are not refused.
 #[cfg(feature = "rayon")]
 struct WarmingStore {
     inner: Arc<dyn Database>,
     overlay: Arc<CommittedOverlay>,
     until_executed: Option<(Arc<ReadAhead>, usize)>,
+    stop_once_reached: bool,
 }
 
 #[cfg(feature = "rayon")]
@@ -2610,6 +3317,7 @@ impl WarmingStore {
                 inner: store,
                 overlay: results.overlay.clone(),
                 until_executed: None,
+                stop_once_reached: false,
             }),
             None => store,
         }
@@ -2624,7 +3332,27 @@ impl WarmingStore {
             inner: store,
             overlay: results.overlay.clone(),
             until_executed: Some((results.read_ahead.clone(), position)),
+            stop_once_reached: false,
         })
+    }
+
+    /// [`Self::until_executed`] for a warming run that is of no use once execution runs the
+    /// transaction at `position` itself: `None` when execution has already reached it, else a
+    /// store whose reads are refused from the moment it does.
+    fn until_reached(
+        store: Arc<dyn Database>,
+        results: &WarmedTxs,
+        position: usize,
+    ) -> Option<Arc<dyn Database>> {
+        if results.read_ahead.is_core0_active_or_past(position) {
+            return None;
+        }
+        Some(Arc::new(Self {
+            inner: store,
+            overlay: results.overlay.clone(),
+            until_executed: Some((results.read_ahead.clone(), position)),
+            stop_once_reached: true,
+        }))
     }
 
     fn check(&self) -> Result<(), ethrex_levm::errors::DatabaseError> {
@@ -2634,7 +3362,8 @@ impl WarmingStore {
             ));
         }
         if let Some((read_ahead, position)) = &self.until_executed
-            && read_ahead.executed_past(*position)
+            && (read_ahead.executed_past(*position)
+                || (self.stop_once_reached && read_ahead.is_core0_active_or_past(*position)))
         {
             return Err(ethrex_levm::errors::DatabaseError::Custom(
                 "transaction executed: read-ahead stopped".to_string(),
@@ -2777,20 +3506,58 @@ impl Database for WarmingStore {
         self.inner.prefetch_storage(keys)
     }
 
+    fn has_carried_account(&self, address: Address) -> bool {
+        self.inner.has_carried_account(address)
+    }
+
+    fn has_carried_storage(&self, address: Address, key: H256) -> bool {
+        self.inner.has_carried_storage(address, key)
+    }
+
+    fn has_carried_code(&self, code_hash: H256) -> bool {
+        self.inner.has_carried_code(code_hash)
+    }
+
+    fn prefetch_codes_batched(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            u64,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner.prefetch_codes_batched(code_hashes, measure_io)
+    }
+
     fn prefetch_accounts_batched(
         &self,
         addresses: &[Address],
-    ) -> Result<Vec<H256>, ethrex_levm::errors::DatabaseError> {
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
         self.check()?;
-        self.inner.prefetch_accounts_batched(addresses)
+        self.inner.prefetch_accounts_batched(addresses, measure_io)
     }
 
     fn prefetch_storage_batched(
         &self,
         keys: &[(Address, H256)],
-    ) -> Result<(), ethrex_levm::errors::DatabaseError> {
+        measure_io: bool,
+    ) -> Result<
+        ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ethrex_levm::errors::DatabaseError,
+    > {
         self.check()?;
-        self.inner.prefetch_storage_batched(keys)
+        self.inner.prefetch_storage_batched(keys, measure_io)
     }
 }
 
@@ -2810,6 +3577,7 @@ fn coinbase_balance(
 struct WarmedSlot {
     tx: Option<WarmedTx>,
     in_flight: bool,
+    in_flight_started: Option<std::time::Instant>,
     #[cfg(feature = "rayon")]
     generation: u32,
     #[cfg(feature = "rayon")]
@@ -2859,6 +3627,7 @@ impl<'a> InFlightGuard<'a> {
                 return;
             }
             slot.in_flight = false;
+            slot.in_flight_started = None;
             entry.in_flight.store(false, Ordering::Release);
             if let Some(warmed) = warmed {
                 slot.tx = Some(warmed);
@@ -2881,6 +3650,7 @@ impl Drop for InFlightGuard<'_> {
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.generation == self.generation {
                 slot.in_flight = false;
+                slot.in_flight_started = None;
                 entry.in_flight.store(false, Ordering::Release);
                 let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
                     && slot.rewarm_count < MAX_CONFLICT_REWARMS;
@@ -2907,6 +3677,11 @@ pub struct WarmedTxs {
     /// Reading ahead of execution for transactions Core 0 runs itself (see [`ReadAhead`]).
     #[cfg(feature = "rayon")]
     read_ahead: Arc<ReadAhead>,
+    /// Per-block cold-store classifier sampler handed off by [`LEVM::warm_block`] so
+    /// [`Self::finish_cold_classifier`] records Core-0 execution reads and commits the block's
+    /// transition only after both warming and execution have completed.
+    #[cfg(feature = "rayon")]
+    pending_sampler: std::sync::Mutex<Option<BlockReadSampler<'static>>>,
     /// Remaining block-wide wait budget (in nanoseconds) Core 0 may spend in [`Self::take_or_wait`].
     wait_budget_ns_left: AtomicU64,
 }
@@ -2923,12 +3698,38 @@ impl WarmedTxs {
             #[cfg(feature = "rayon")]
             read_ahead: Arc::new(ReadAhead::new(overlay.clone())),
             #[cfg(feature = "rayon")]
+            pending_sampler: std::sync::Mutex::new(None),
+            #[cfg(feature = "rayon")]
             overlay,
             #[cfg(feature = "rayon")]
             parent_store: std::sync::OnceLock::new(),
             wait_budget_ns_left: AtomicU64::new(
                 u64::try_from(BLOCK_IN_FLIGHT_WAIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
             ),
+        }
+    }
+
+    /// Finalizes the per-block cold-store classifier sample after both warming and Core-0
+    /// execution have completed so all ordinary execution store reads are accounted for before
+    /// any deferred cache-hit votes or mode transitions are applied.
+    #[cfg(feature = "rayon")]
+    pub fn finish_cold_classifier(&self) {
+        let sampler = self
+            .pending_sampler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(sampler) = sampler {
+            let stats = &self.read_ahead.stats;
+            sampler.record_execution_reads(
+                stats.execution_disk_reads.load(Ordering::Relaxed),
+                stats.execution_backend_reads.load(Ordering::Relaxed),
+            );
+            sampler.record_wave1_reads(
+                stats.wave1_disk_reads.load(Ordering::Relaxed),
+                stats.wave1_store_reads.load(Ordering::Relaxed),
+            );
+            sampler.finish();
         }
     }
 
@@ -3030,6 +3831,7 @@ impl WarmedTxs {
         }
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
+        slot.in_flight_started = Some(std::time::Instant::now());
         entry.in_flight.store(true, Ordering::Release);
         entry.ready_for_wave2.store(false, Ordering::Release);
         Some(InFlightGuard {
@@ -3094,6 +3896,7 @@ impl WarmedTxs {
             entry.checked_cid.store(cid, Ordering::Release);
             slot.generation = slot.generation.wrapping_add(1);
             slot.in_flight = true;
+            slot.in_flight_started = Some(std::time::Instant::now());
             entry.in_flight.store(true, Ordering::Release);
             slot.rewarm_count = slot.rewarm_count.saturating_add(1);
             entry.ready_for_wave2.store(false, Ordering::Release);
@@ -3116,6 +3919,7 @@ impl WarmedTxs {
         slot.tx = None;
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
+        slot.in_flight_started = Some(std::time::Instant::now());
         entry.in_flight.store(true, Ordering::Release);
         slot.rewarm_count = slot.rewarm_count.saturating_add(1);
         entry.ready_for_wave2.store(false, Ordering::Release);
@@ -3177,8 +3981,8 @@ impl WarmedTxs {
         taken
     }
 
-    /// Computes the per-transaction wait timeout for `tx_gas_limit` under the remaining
-    /// block-wide wait budget, returning `None` when Core 0 should not park waiting.
+    /// Computes the gas-proportional per-transaction wait timeout for `tx_gas_limit` under the
+    /// remaining block-wide wait budget, returning `None` when Core 0 should not park waiting.
     fn wait_timeout_for(&self, tx_gas_limit: u64) -> Option<std::time::Duration> {
         if tx_gas_limit < IN_FLIGHT_WAIT_MIN_GAS {
             return None;
@@ -3187,23 +3991,38 @@ impl WarmedTxs {
         if budget_ns == 0 {
             return None;
         }
-        Some(IN_FLIGHT_WAIT_BUDGET.min(std::time::Duration::from_nanos(budget_ns)))
+        // Scale wait cap linearly with gas (~0.5 µs per 1,000 gas): short waits for 300k–2M txs
+        // that Core 0 can execute quickly, up to 3 ms for 6M–15M monsters so large non-conflicting
+        // transactions can finish without risking multi-millisecond timeout stalls.
+        let gas_cap = std::time::Duration::from_micros(tx_gas_limit / 2_000)
+            .clamp(IN_FLIGHT_WAIT_MIN_BUDGET, IN_FLIGHT_WAIT_MAX_BUDGET);
+        Some(gas_cap.min(std::time::Duration::from_nanos(budget_ns)))
     }
 
-    /// Takes the warmed transaction at `position`, waiting up to [`IN_FLIGHT_WAIT_BUDGET`]
-    /// (bounded by the block-wide [`BLOCK_IN_FLIGHT_WAIT_BUDGET`]) when a warmer worker is
-    /// already executing a heavy transaction directly against the store.
+    /// Takes the warmed transaction at `position`, waiting up to the gas-proportional budget
+    /// (bounded by worker progress and the block-wide [`BLOCK_IN_FLIGHT_WAIT_BUDGET`]) when a
+    /// warmer worker is already well into executing a heavy transaction.
     fn take_or_wait(&self, position: usize, tx_gas_limit: u64) -> Option<WarmedTx> {
         let Some(timeout) = self.wait_timeout_for(tx_gas_limit) else {
             return self.take_now(position);
         };
-        self.take_or_wait_timeout(position, timeout)
+        self.take_or_wait_inner(position, timeout, true)
     }
 
+    #[cfg(test)]
     fn take_or_wait_timeout(
         &self,
         position: usize,
         timeout: std::time::Duration,
+    ) -> Option<WarmedTx> {
+        self.take_or_wait_inner(position, timeout, false)
+    }
+
+    fn take_or_wait_inner(
+        &self,
+        position: usize,
+        timeout: std::time::Duration,
+        respect_progress: bool,
     ) -> Option<WarmedTx> {
         #[cfg(feature = "rayon")]
         if rayon::current_thread_index().is_some() {
@@ -3219,8 +4038,26 @@ impl WarmedTxs {
         let mut deadline: Option<std::time::Instant> = None;
         while slot.tx.is_none() && slot.in_flight {
             let now = std::time::Instant::now();
+            let effective_timeout = if respect_progress {
+                match slot.in_flight_started {
+                    Some(started) => {
+                        let elapsed = now.saturating_duration_since(started);
+                        if elapsed < IN_FLIGHT_MIN_ELAPSED {
+                            break;
+                        }
+                        timeout.min(
+                            elapsed
+                                .saturating_mul(2)
+                                .saturating_add(std::time::Duration::from_micros(500)),
+                        )
+                    }
+                    None => timeout,
+                }
+            } else {
+                timeout
+            };
             let _ = wait_start.get_or_insert(now);
-            let dl = *deadline.get_or_insert(now + timeout);
+            let dl = *deadline.get_or_insert(now + effective_timeout);
             let Some(remaining) = dl.checked_duration_since(now) else {
                 break;
             };
@@ -3284,6 +4121,159 @@ impl WarmMisses {
     fn len(&self) -> usize {
         self.accounts.len() + self.slots.len() + self.codes.len() + self.code_lengths.len()
     }
+
+    /// Adds the keys of `other`.
+    fn extend(&mut self, other: WarmMisses) {
+        self.accounts.extend(other.accounts);
+        self.slots.extend(other.slots);
+        self.codes.extend(other.codes);
+        self.code_lengths.extend(other.code_lengths);
+    }
+
+    /// Drops the keys `seen` holds and adds the others to it.
+    fn retain_unseen(&mut self, seen: &mut WarmMisses) {
+        self.accounts.retain(|key| seen.accounts.insert(*key));
+        self.slots.retain(|key| seen.slots.insert(*key));
+        self.codes.retain(|key| seen.codes.insert(*key));
+        self.code_lengths
+            .retain(|key| seen.code_lengths.insert(*key));
+    }
+
+    /// Keys these misses are charged against a read-ahead's key budget: one per key, and one
+    /// more per account for the bytecode fetching it may read (see [`ReadAhead::grant`]).
+    fn charged_keys(&self) -> usize {
+        self.len() + self.accounts.len()
+    }
+
+    /// Keeps misses charged at most `keep` keys ([`Self::charged_keys`]): accounts first, then
+    /// bytecodes, bytecode lengths and slots.
+    fn keep_first(&mut self, keep: usize) {
+        let mut left = keep;
+        let accounts = self.accounts.len().min(left / 2);
+        left -= accounts * 2;
+        let mut cut = |len: usize| {
+            let kept = len.min(left);
+            left -= kept;
+            kept
+        };
+        let codes = cut(self.codes.len());
+        let code_lengths = cut(self.code_lengths.len());
+        let slots = cut(self.slots.len());
+        if accounts < self.accounts.len() {
+            self.accounts = std::mem::take(&mut self.accounts)
+                .into_iter()
+                .take(accounts)
+                .collect();
+        }
+        if codes < self.codes.len() {
+            self.codes = std::mem::take(&mut self.codes)
+                .into_iter()
+                .take(codes)
+                .collect();
+        }
+        if code_lengths < self.code_lengths.len() {
+            self.code_lengths = std::mem::take(&mut self.code_lengths)
+                .into_iter()
+                .take(code_lengths)
+                .collect();
+        }
+        if slots < self.slots.len() {
+            self.slots = std::mem::take(&mut self.slots)
+                .into_iter()
+                .take(slots)
+                .collect();
+        }
+    }
+}
+
+/// What a discovery rerun of one transaction returns.
+#[cfg(feature = "rayon")]
+type RerunReport = Result<Result<ExecutionReport, VMError>, EvmError>;
+
+/// Reruns a heavy transaction over a discovery view, cancelled when the given check holds.
+#[cfg(feature = "rayon")]
+type HeavyTxRerun<'a> = dyn FnMut(Arc<DiscoveryDb>, &(dyn Fn() -> bool + Sync)) -> RerunReport + 'a;
+
+/// Gas a discovery rerun is charged: the gas it metered before any refund, at most its gas
+/// limit, or its whole limit when it did not finish. Before Amsterdam a report's `gas_used` is
+/// net of refunds, so the refunds the rerun accrued are added back to what it spent: a refund,
+/// such as clearing a slot a retry answered as non-zero, never returns budget to the lane.
+#[cfg(feature = "rayon")]
+fn rerun_gas_used(report: &RerunReport, gas_limit: u64) -> u64 {
+    match report {
+        Ok(Ok(report)) => report
+            .gas_used
+            .max(report.gas_spent.saturating_add(report.gas_refunded))
+            .min(gas_limit),
+        _ => gas_limit,
+    }
+}
+
+/// Whether a rerun's report ends with `InvalidOpcode` at the top level: the `INVALID` instruction
+/// or an undefined opcode in the transaction's own call frame.
+#[cfg(feature = "rayon")]
+fn halted_on_invalid(report: &RerunReport) -> bool {
+    matches!(
+        report,
+        Ok(Ok(ExecutionReport {
+            result: TxResult::Revert(VMError::ExceptionalHalt(
+                ethrex_levm::errors::ExceptionalHalt::InvalidOpcode
+            )),
+            ..
+        }))
+    )
+}
+
+/// Whether a rerun's report ends with a revert carrying Solidity's division-by-zero panic,
+/// `Panic(0x12)`.
+#[cfg(feature = "rayon")]
+fn reverted_on_division_by_zero(report: &RerunReport) -> bool {
+    const PANIC_SELECTOR: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
+    const DIVISION_BY_ZERO: u8 = 0x12;
+    matches!(
+        report,
+        Ok(Ok(ExecutionReport {
+            result: TxResult::Revert(VMError::RevertOpcode),
+            output,
+            ..
+        })) if output.len() == 36
+            && output[..4] == PANIC_SELECTOR
+            && output[4..35].iter().all(|byte| *byte == 0)
+            && output[35] == DIVISION_BY_ZERO
+    )
+}
+
+/// What the next rerun of a discovery round answers for missing slots, after a rerun that
+/// answered `answered` and ended with `report`, or `None` when the round is done. The ladder:
+/// - 1, the first answer, passes checks that a stored value exists, is positive or is a time in
+///   the past.
+/// - After 1, a division by zero (an `InvalidOpcode` halt, as older compilers emit, or a
+///   `Panic(0x12)` revert) is retried with [`NONZERO_SLOT_ANSWER`]: the divisor is a field packed
+///   above the low byte of a slot, which 1 leaves at zero.
+/// - Any other failure, or a failure after [`NONZERO_SLOT_ANSWER`], is retried with 0, which
+///   passes checks that a stored value is still unset, such as a claim made only once.
+///
+/// A rerun that succeeded, or that failed after answering 0, ends the round. Other panics after
+/// 1 go to 0, not to [`NONZERO_SLOT_ANSWER`]: they come from values the answer made up, and a
+/// pass with every byte set runs loops and lengths up to garbage.
+#[cfg(feature = "rayon")]
+fn next_slot_answer(answered: U256, report: &RerunReport) -> Option<U256> {
+    let failed = matches!(
+        report,
+        Ok(Ok(ExecutionReport {
+            result: TxResult::Revert(_),
+            ..
+        }))
+    );
+    if !failed || answered.is_zero() {
+        return None;
+    }
+    if answered == U256::one()
+        && (halted_on_invalid(report) || reverted_on_division_by_zero(report))
+    {
+        return Some(U256::from_big_endian(&NONZERO_SLOT_ANSWER));
+    }
+    Some(U256::zero())
 }
 
 /// A view of the warming cache that never waits on the store. Keys the cache holds are
@@ -3291,11 +4281,23 @@ impl WarmMisses {
 /// zero slot, empty code), so the transaction keeps running and asks for the keys it reads
 /// next instead of stopping for each one. A transaction makes most of its reads one after
 /// another, each waiting on the disk; a pass over this view finds them a few at a time per
-/// dependency step, and the found keys are then fetched together.
+/// dependency step, and the found keys are then fetched together. A read-ahead retry answers
+/// missing slots with a non-zero value instead (see [`ReadAhead::discovery_round`]); the view
+/// never writes an answer into the cache.
 #[cfg(feature = "rayon")]
 struct DiscoveryDb {
     cache: Arc<dyn Database>,
     misses: std::sync::Mutex<WarmMisses>,
+    /// What a storage slot the cache lacks reads as.
+    missing_slot: U256,
+    /// Whether the view has answered anything the cache lacks (a slot, an account, a bytecode or
+    /// its length), after which precompile calls stop using the block's precompile cache: their
+    /// inputs may hold that answer.
+    answered_synthetic: AtomicBool,
+    /// Counts only hits on entries already resident in the pre-block carried cache before this
+    /// block's warming/execution began, so same-block fetches (static prefetch, Tier-3 read-ahead,
+    /// other Wave-1 workers, or Core-0) can never be mistaken for pre-existing warm-cache evidence.
+    observed_reads: AtomicUsize,
 }
 
 #[cfg(feature = "rayon")]
@@ -3304,6 +4306,20 @@ impl DiscoveryDb {
         Self {
             cache,
             misses: std::sync::Mutex::new(WarmMisses::default()),
+            missing_slot: U256::zero(),
+            answered_synthetic: AtomicBool::new(false),
+            observed_reads: AtomicUsize::new(0),
+        }
+    }
+
+    /// A view answering the storage slots the cache lacks with `missing_slot`. Once it has
+    /// answered anything the cache lacks it no longer uses the block's precompile cache, so
+    /// nothing derived from an answer is kept beyond the rerun; until then every value it gave
+    /// was read from the cache, and the precompile cache is shared as usual.
+    fn answering_missing_slots(cache: Arc<dyn Database>, missing_slot: U256) -> Self {
+        Self {
+            missing_slot,
+            ..Self::new(cache)
         }
     }
 
@@ -3326,6 +4342,10 @@ impl DiscoveryDb {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::take(&mut *misses)
     }
+
+    fn observed_reads(&self) -> usize {
+        self.observed_reads.load(Ordering::Relaxed)
+    }
 }
 
 #[cfg(feature = "rayon")]
@@ -3335,11 +4355,15 @@ impl Database for DiscoveryDb {
         address: Address,
     ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError> {
         if let Some(state) = self.cache.cached_account_state(address) {
+            if self.cache.has_carried_account(address) {
+                self.observed_reads.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(state);
         }
         self.record(|misses| {
             misses.accounts.insert(address);
         });
+        self.answered_synthetic.store(true, Ordering::Relaxed);
         Ok(ethrex_common::types::AccountState::default())
     }
 
@@ -3349,12 +4373,16 @@ impl Database for DiscoveryDb {
         key: H256,
     ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
         if let Some(value) = self.cache.cached_storage_value(address, key) {
+            if self.cache.has_carried_storage(address, key) {
+                self.observed_reads.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(value);
         }
         self.record(|misses| {
             misses.slots.insert((address, key));
         });
-        Ok(U256::zero())
+        self.answered_synthetic.store(true, Ordering::Relaxed);
+        Ok(self.missing_slot)
     }
 
     fn get_block_hash(
@@ -3378,11 +4406,15 @@ impl Database for DiscoveryDb {
             return Ok(Code::default());
         }
         if let Some(code) = self.cache.cached_account_code(code_hash) {
+            if self.cache.has_carried_code(code_hash) {
+                self.observed_reads.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(code);
         }
         self.record(|misses| {
             misses.codes.insert(code_hash);
         });
+        self.answered_synthetic.store(true, Ordering::Relaxed);
         Ok(Code::default())
     }
 
@@ -3392,17 +4424,25 @@ impl Database for DiscoveryDb {
     ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError> {
         if code_hash != *EMPTY_KECCAK_HASH {
             if let Some(meta) = self.cache.cached_code_metadata(code_hash) {
+                if self.cache.has_carried_code(code_hash) {
+                    self.observed_reads.fetch_add(1, Ordering::Relaxed);
+                }
                 return Ok(meta);
             }
             self.record(|misses| {
                 misses.code_lengths.insert(code_hash);
             });
+            self.answered_synthetic.store(true, Ordering::Relaxed);
         }
         Ok(ethrex_common::types::CodeMetadata { length: 0 })
     }
 
     fn precompile_cache(&self) -> Option<&ethrex_levm::precompiles::PrecompileCache> {
-        self.cache.precompile_cache()
+        if self.answered_synthetic.load(Ordering::Relaxed) {
+            None
+        } else {
+            self.cache.precompile_cache()
+        }
     }
 }
 
@@ -3427,6 +4467,79 @@ const HEAVY_DISCOVERY_GAS: u64 = 500_000;
 /// Maximum discovery passes for heavy units when the store is cold.
 #[cfg(feature = "rayon")]
 const HEAVY_DISCOVERY_PASSES: usize = 3;
+
+/// Order in which Wave 1's heavy lanes take heavy units, lowest first:
+/// - units discovered up front go first, so their discovery starts as warming does instead of
+///   after execution has reached them;
+/// - then multi-Mgas units (at least [`ULTRA_HEAVY_UNIT_GAS`]) wherever they sit, so they finish
+///   before execution arrives;
+/// - then heavy transactions in the first [`HEAD_PRIORITY_POS`] positions, so top-of-block
+///   bundles are warmed before execution reaches them;
+/// - then the rest; within each tier, heaviest first.
+#[cfg(feature = "rayon")]
+fn heavy_unit_priority(
+    first_position: usize,
+    unit_gas: u64,
+    upfront: bool,
+) -> (bool, u8, std::cmp::Reverse<u64>) {
+    let tier = if unit_gas >= ULTRA_HEAVY_UNIT_GAS {
+        0
+    } else if first_position < HEAD_PRIORITY_POS {
+        1
+    } else {
+        2
+    };
+    (!upfront, tier, std::cmp::Reverse(unit_gas))
+}
+
+/// Positions of the transactions at the top of a block whose heavy units Wave 1 warms before
+/// later ones (see [`heavy_unit_priority`]).
+#[cfg(feature = "rayon")]
+const HEAD_PRIORITY_POS: usize = 32;
+
+/// Gas limit from which Wave 1's heavy lanes take a unit before the top-of-block ones (see
+/// [`heavy_unit_priority`]).
+#[cfg(feature = "rayon")]
+const ULTRA_HEAVY_UNIT_GAS: u64 = 2_000_000;
+
+/// Discovery passes Wave 1 runs for a unit before running it against the store, and whether they
+/// are an up-front discovery of a heavy transaction ([`LEVM::discover_heavy_tx_up_front`]).
+/// `discovery` says whether warming may discover at all, `cold` whether the store's reads are
+/// cold, `single` whether the unit is one transaction execution can take results for, and
+/// `probe_turn` whether it is the unit's turn for a warm-store probe.
+#[cfg(feature = "rayon")]
+fn unit_discovery_passes(
+    discovery: bool,
+    cold: bool,
+    single: bool,
+    unit_gas: u64,
+    probe_turn: bool,
+) -> (usize, bool) {
+    if !discovery {
+        return (0, false);
+    }
+    // A heavy transaction is discovered up front on a cold store and a warm one alike: on a warm
+    // store its own state may still be cold, and execution would otherwise read it one key at a
+    // time until it posts a read-ahead.
+    if single && unit_gas > HEAVY_UPFRONT_DISCOVERY_GAS {
+        return (HEAVY_UPFRONT_DISCOVERY_ROUNDS, true);
+    }
+    // While reads come from memory, discovery passes only burn CPU rerunning warm transactions
+    // (and any genuinely cold heavy tx is caught on-demand by Tier-3 `ReadAhead`). Keep a single
+    // lightweight probe every `DISCOVERY_PROBE_EVERY` units so `DISK_READ_SHARE_PPM` stays current.
+    let passes = if cold {
+        if unit_gas >= HEAVY_DISCOVERY_GAS {
+            HEAVY_DISCOVERY_PASSES
+        } else {
+            DISCOVERY_PASSES
+        }
+    } else if probe_turn && unit_gas < WARM_PROBE_MAX_GAS {
+        1
+    } else {
+        0
+    };
+    (passes, false)
+}
 
 /// Maximum Wave-2 conflict re-warm attempts per transaction slot so pathological chains stay bounded.
 #[cfg(feature = "rayon")]
@@ -3687,36 +4800,227 @@ type WarmIoJob = Box<dyn FnOnce() + Send + 'static>;
 
 /// Maximum queued best-effort background warming jobs before excess jobs are dropped.
 #[cfg(feature = "rayon")]
-const BACKGROUND_IO_QUEUE_CAP: usize = 64;
+const BACKGROUND_IO_QUEUE_CAP: usize = 32;
 
-/// Plain threads sleeping on a bounded queue, rather than a rayon pool: idle rayon workers spin
-/// looking for work and would take cores from execution.
+/// Maximum queued priority background warming jobs (e.g. deferred `CarriedCache` updates)
+/// kept isolated from speculative trie-prefetch bursts so carry is never starved or dropped.
+#[cfg(feature = "rayon")]
+const BACKGROUND_PRIORITY_QUEUE_CAP: usize = 16;
+
+/// Maximum concurrent best-effort jobs (e.g. `prefetch_trie_nodes` sweeps) allowed in flight
+/// across `warm-bg` workers so speculative trie I/O stays bounded without silently discarding
+/// queued batches. Priority jobs (e.g. `CarriedCache`) are never gated by this cap.
+#[cfg(feature = "rayon")]
+const BACKGROUND_IO_MAX_ACTIVE: usize = 2;
+
+#[cfg(feature = "rayon")]
+struct BestEffortJob {
+    job: WarmIoJob,
+    expired: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(feature = "rayon")]
+impl BestEffortJob {
+    fn is_expired(&self) -> bool {
+        self.expired
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+#[cfg(feature = "rayon")]
+struct WarmIoQueues {
+    priority: std::collections::VecDeque<WarmIoJob>,
+    best_effort: std::collections::VecDeque<BestEffortJob>,
+    priority_cap: usize,
+    best_effort_cap: usize,
+    best_effort_active: usize,
+    best_effort_max_active: usize,
+}
+
+#[cfg(feature = "rayon")]
+struct WarmIoChannel {
+    state: std::sync::Mutex<WarmIoQueues>,
+    cvar: std::sync::Condvar,
+}
+
+#[cfg(feature = "rayon")]
+struct BestEffortActiveGuard<'a>(&'a WarmIoChannel);
+
+#[cfg(feature = "rayon")]
+impl Drop for BestEffortActiveGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.0.state.lock() {
+            q.best_effort_active = q.best_effort_active.saturating_sub(1);
+            self.0.cvar.notify_one();
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl WarmIoChannel {
+    fn new(priority_cap: usize, best_effort_cap: usize, best_effort_max_active: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(WarmIoQueues {
+                priority: std::collections::VecDeque::with_capacity(priority_cap),
+                best_effort: std::collections::VecDeque::with_capacity(best_effort_cap),
+                priority_cap,
+                best_effort_cap,
+                best_effort_active: 0,
+                best_effort_max_active,
+            }),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn try_send(&self, job: WarmIoJob, priority: bool) -> bool {
+        self.try_send_with_expiry(job, priority, None)
+    }
+
+    fn try_send_with_expiry(
+        &self,
+        job: WarmIoJob,
+        priority: bool,
+        expired: Option<Arc<AtomicBool>>,
+    ) -> bool {
+        if !priority
+            && expired
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        // Declared before locking `self.state` so expired jobs (which may hold the last `Store`
+        // clone) are always dropped after releasing the queue mutex.
+        let mut dropped_expired: Vec<BestEffortJob> = Vec::new();
+        let Ok(mut q) = self.state.lock() else {
+            return false;
+        };
+        let pushed = if priority {
+            if q.priority.len() < q.priority_cap {
+                q.priority.push_back(job);
+                true
+            } else {
+                false
+            }
+        } else if q.best_effort_max_active == 0 {
+            false
+        } else {
+            // Reclaim obsolete jobs from completed blocks before checking capacity so
+            // stale trie sweeps never crowd out live prefetches.
+            if q.best_effort.len() >= q.best_effort_cap {
+                let mut i = 0;
+                while i < q.best_effort.len() {
+                    if q.best_effort.get(i).is_some_and(BestEffortJob::is_expired) {
+                        if let Some(stale) = q.best_effort.remove(i) {
+                            dropped_expired.push(stale);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if q.best_effort.len() < q.best_effort_cap {
+                q.best_effort.push_back(BestEffortJob { job, expired });
+                true
+            } else {
+                false
+            }
+        };
+        if pushed {
+            self.cvar.notify_one();
+        }
+        drop(q);
+        drop(dropped_expired);
+        pushed
+    }
+
+    fn recv(&self) -> Option<(WarmIoJob, Option<BestEffortActiveGuard<'_>>)> {
+        let mut dropped_expired: Vec<BestEffortJob> = Vec::new();
+        let mut q = self.state.lock().ok()?;
+        loop {
+            if let Some(job) = q.priority.pop_front() {
+                drop(q);
+                drop(dropped_expired);
+                return Some((job, None));
+            }
+            while q.best_effort.front().is_some_and(BestEffortJob::is_expired) {
+                if let Some(stale) = q.best_effort.pop_front() {
+                    dropped_expired.push(stale);
+                }
+            }
+            if q.best_effort_active < q.best_effort_max_active
+                && let Some(entry) = q.best_effort.pop_front()
+            {
+                q.best_effort_active += 1;
+                drop(q);
+                drop(dropped_expired);
+                return Some((entry.job, Some(BestEffortActiveGuard(self))));
+            }
+            if !dropped_expired.is_empty() {
+                // Drop expired jobs outside the lock before sleeping on `cvar`.
+                drop(q);
+                dropped_expired.clear();
+                q = self.state.lock().ok()?;
+                continue;
+            }
+            q = self.cvar.wait(q).ok()?;
+        }
+    }
+}
+
+/// Eagerly initializes the streaming receipts hasher OS thread so it is spawned with the
+/// process's default affinity mask before any per-block P-core affinity guard narrows the
+/// calling thread.
+#[cfg(feature = "rayon")]
+pub fn init_receipts_hasher() {
+    let _ = receipts_hasher_queue();
+}
+
+/// Plain threads sleeping on a bounded two-lane queue (priority before best-effort), rather than
+/// a rayon pool: idle rayon workers spin looking for work and would take cores from execution.
 #[cfg(feature = "rayon")]
 fn spawn_io_threads(
     name: &str,
     count: usize,
-    queue_cap: usize,
-) -> Option<std::sync::mpsc::SyncSender<WarmIoJob>> {
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<WarmIoJob>(queue_cap);
-    let receiver = Arc::new(std::sync::Mutex::new(receiver));
+    priority_cap: usize,
+    best_effort_cap: usize,
+    best_effort_max_active: usize,
+) -> Option<Arc<WarmIoChannel>> {
+    let channel = Arc::new(WarmIoChannel::new(
+        priority_cap,
+        best_effort_cap,
+        best_effort_max_active,
+    ));
+    let mut started = 0usize;
     for i in 0..count {
-        let receiver = receiver.clone();
-        std::thread::Builder::new()
+        let channel = channel.clone();
+        if std::thread::Builder::new()
             .name(format!("{name}-{i}"))
             .spawn(move || {
-                loop {
-                    let job = match receiver.lock() {
-                        Ok(receiver) => receiver.recv(),
-                        Err(_) => return,
-                    };
-                    let Ok(job) = job else { return };
+                while let Some((job, _active_guard)) = channel.recv() {
                     // A failed read only leaves a key cold; keep the thread.
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 }
             })
-            .ok()?;
+            .is_ok()
+        {
+            started += 1;
+        }
     }
-    Some(sender)
+    // Keep the pool even on partial spawn failure so already-started threads stay reachable,
+    // and size `best_effort_max_active` from the workers that actually started so at least one
+    // worker always stays reserved for priority `CarriedCache` jobs (disabling best-effort work
+    // if only a single worker could be spawned).
+    if started == 0 {
+        None
+    } else {
+        let effective_max_active = best_effort_max_active.min(started.saturating_sub(1));
+        if let Ok(mut q) = channel.state.lock() {
+            q.best_effort_max_active = effective_max_active;
+        }
+        Some(channel)
+    }
 }
 
 /// Threads for best-effort background warming (trie paths, deferred carry). Kept minimal since
@@ -3731,34 +5035,85 @@ fn background_io_threads(fast_cpus: usize) -> usize {
 }
 
 #[cfg(feature = "rayon")]
-fn background_io_queue() -> Option<&'static std::sync::mpsc::SyncSender<WarmIoJob>> {
-    static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<WarmIoJob>>> =
-        std::sync::OnceLock::new();
+fn background_io_queue() -> Option<&'static Arc<WarmIoChannel>> {
+    static QUEUE: std::sync::OnceLock<Option<Arc<WarmIoChannel>>> = std::sync::OnceLock::new();
     QUEUE
         .get_or_init(|| {
             let threads = background_io_threads(ethrex_common::utils::effective_fast_cpus());
-            spawn_io_threads("warm-bg", threads, BACKGROUND_IO_QUEUE_CAP)
+            // Reserve at least one `warm-bg` worker for priority `CarriedCache` jobs so
+            // in-flight best-effort trie sweeps cannot occupy every worker on smaller hosts.
+            let best_effort_max_active = BACKGROUND_IO_MAX_ACTIVE
+                .min(threads.saturating_sub(1))
+                .max(1);
+            spawn_io_threads(
+                "warm-bg",
+                threads,
+                BACKGROUND_PRIORITY_QUEUE_CAP,
+                BACKGROUND_IO_QUEUE_CAP,
+                best_effort_max_active,
+            )
         })
         .as_ref()
 }
 
-/// Runs `task` on the bounded background warming I/O threads without waiting for it: for
-/// best-effort cache warming whose result nobody waits on, such as reading the trie paths a
-/// block will write. Returns `false` (dropping `task`) if the queue is saturated so bursts
-/// cannot accumulate unbounded memory.
+/// Runs `task` on the priority lane of the bounded background warming threads (always drained
+/// before best-effort trie-prefetch jobs, with its own dedicated queue capacity). Used for
+/// deferred `CarriedCache` updates so speculative trie-warm bursts never starve or drop carry.
 #[cfg(feature = "rayon")]
-pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) -> bool {
+pub fn spawn_warm_priority(task: impl FnOnce() + Send + 'static) -> bool {
     let job: WarmIoJob = Box::new(task);
     if let Some(queue) = background_io_queue() {
-        queue.try_send(job).is_ok()
+        queue.try_send(job, true)
     } else {
         false
     }
 }
 
-/// Called with the storage slots and accounts a warming unit wrote, as it finishes.
+/// Like [`spawn_warm_io`], attaching an `expired` flag visible to the queue so jobs from
+/// completed blocks are pruned before rejecting new work or occupying a best-effort worker slot.
 #[cfg(feature = "rayon")]
-pub type WarmWritesSink<'a> = &'a (dyn Fn(Vec<(Address, H256)>, Vec<Address>) + Sync);
+pub fn spawn_warm_io_expiring(
+    expired: Arc<AtomicBool>,
+    task: impl FnOnce() + Send + 'static,
+) -> bool {
+    let job: WarmIoJob = Box::new(task);
+    if let Some(queue) = background_io_queue() {
+        queue.try_send_with_expiry(job, false, Some(expired))
+    } else {
+        false
+    }
+}
+
+/// Runs `task` on the best-effort lane of the bounded background warming I/O threads without
+/// waiting for it: for best-effort cache warming whose result nobody waits on, such as reading
+/// the trie paths a block will write. Returns `false` (dropping `task`) if the queue is saturated
+/// so bursts cannot accumulate unbounded memory.
+#[cfg(feature = "rayon")]
+pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) -> bool {
+    let job: WarmIoJob = Box::new(task);
+    if let Some(queue) = background_io_queue() {
+        queue.try_send(job, false)
+    } else {
+        false
+    }
+}
+
+/// Messages sent to [`WarmWritesSink`] during Wave-1 discovery: batched speculative writes
+/// per finished unit, followed by an explicit [`WarmWritesEvent::Flush`] once Wave-1 ends
+/// (before waiting for Tier-3 read-ahead or Wave-2) so partial batches still prefetch ahead of
+/// execution.
+#[cfg(feature = "rayon")]
+pub enum WarmWritesEvent {
+    Batch {
+        slots: Vec<(Address, H256)>,
+        accounts: Vec<Address>,
+    },
+    Flush,
+}
+
+/// Called with the storage slots and accounts a warming unit wrote, and flushed when Wave-1 ends.
+#[cfg(feature = "rayon")]
+pub type WarmWritesSink<'a> = &'a (dyn Fn(WarmWritesEvent) + Sync);
 
 /// The slots and accounts whose values a warming run changed from the parent state.
 #[cfg(feature = "rayon")]
@@ -3788,16 +5143,10 @@ fn speculative_writes(db: &GeneralizedDatabase) -> (Vec<(Address, H256)>, Vec<Ad
     (slots, accounts)
 }
 
-/// Share of recent warming reads that went to the disk, in parts per million: a moving average
-/// that starts at all of them, so a node assumes its store is cold until reads say otherwise.
-#[cfg(feature = "rayon")]
-static DISK_READ_SHARE_PPM: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1_000_000);
-
 /// Read time above which a read is taken to have gone to the disk rather than to memory
-/// for the global cold-store EWMA (`DISK_READ_SHARE_PPM`). Kept at 120 µs so warm page-cache
-/// decompression / lock contention never falsely trips full-block cold discovery; genuinely
-/// cold monster txs on a warm store are caught on-demand by [`ReadAhead`].
+/// for the global cold-store EWMA. Kept at 120 µs so warm page-cache decompression / lock
+/// contention never falsely trips full-block cold discovery; genuinely cold monster txs on a
+/// warm store are caught on-demand by [`ReadAhead`].
 #[cfg(feature = "rayon")]
 const DISK_READ_NANOS: u128 = 120_000;
 
@@ -3812,6 +5161,30 @@ const READ_AHEAD_SLOW_READ_NANOS: u128 = 45_000;
 #[cfg(feature = "rayon")]
 const COLD_STORE_SHARE_PPM: u64 = 250_000;
 
+/// Maximum EWMA steps applied by a single representative batch or zero-miss probe so one
+/// scheduling hiccup or cold batch cannot swing the global classifier in a single shot.
+#[cfg(feature = "rayon")]
+const MAX_CLASSIFIER_STEPS_PER_SAMPLE: usize = 4;
+
+/// Maximum global EWMA steps contributed by any single block so one outlier block cannot
+/// flip the classifier on its own.
+#[cfg(feature = "rayon")]
+const MAX_CLASSIFIER_STEPS_PER_BLOCK: usize = 24;
+
+/// Maximum EWMA steps static prefetch may claim within a block.
+#[cfg(feature = "rayon")]
+const MAX_STATIC_CLASSIFIER_STEPS_PER_BLOCK: usize = 8;
+
+/// Reserved EWMA steps for block-wide Core-0 ordinary execution store reads so cached
+/// lightweight probes cannot veto cold reads on unprobed transactions.
+#[cfg(feature = "rayon")]
+const MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK: usize = 4;
+
+/// Distinct blocks above [`COLD_STORE_SHARE_PPM`] required to re-enter cold discovery after
+/// the node has already warmed up (cold start begins in cold mode directly).
+#[cfg(feature = "rayon")]
+const COLD_REENTRY_BLOCKS: u8 = 2;
+
 /// Keys of one kind a discovery fetch reads in one batched call. Large enough to engage
 /// multi-shard parallel RocksDB `multi_get` (`KEYS_PER_SHARD = 256`, up to 16 shards per
 /// chunk) while still checking [`WarmingStore`] cancellation between chunks so an aborted
@@ -3820,24 +5193,504 @@ const COLD_STORE_SHARE_PPM: u64 = 250_000;
 const FETCH_CHUNK_KEYS: usize = 4096;
 
 #[cfg(feature = "rayon")]
-fn record_read_latency(elapsed: std::time::Duration) {
-    let sample = if elapsed.as_nanos() > DISK_READ_NANOS {
-        1_000_000
-    } else {
-        0
-    };
-    // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
-    #[allow(deprecated)]
-    let _ = DISK_READ_SHARE_PPM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |share| {
-        Some(share - share / 64 + sample / 64)
-    });
+struct ColdModeTransitionState {
+    cold_evidence_blocks: u8,
+    last_evidence_block: u64,
 }
+
+/// Process-wide cold-store classifier deciding whether warming should run full-block discovery
+/// passes + static prefetch (`cold == true`) or warm-store direct execution (`cold == false`).
+///
+/// Starts in cold mode (`disk_share_ppm = 1_000_000`) to preserve fast cold-start warming.
+/// Once warm, only bounded representative probes (including completed zero-miss cache hits, never
+/// Tier-3 outlier read-ahead) vote in the EWMA, and re-entering cold mode requires sustained
+/// evidence across [`COLD_REENTRY_BLOCKS`] distinct blocks.
+#[cfg(feature = "rayon")]
+struct ColdStoreClassifier {
+    disk_share_ppm: std::sync::atomic::AtomicU64,
+    cold_mode: AtomicBool,
+    transition: std::sync::Mutex<ColdModeTransitionState>,
+}
+
+#[cfg(feature = "rayon")]
+impl ColdStoreClassifier {
+    const fn new() -> Self {
+        Self {
+            disk_share_ppm: std::sync::atomic::AtomicU64::new(1_000_000),
+            cold_mode: AtomicBool::new(true),
+            transition: std::sync::Mutex::new(ColdModeTransitionState {
+                cold_evidence_blocks: 0,
+                last_evidence_block: u64::MAX,
+            }),
+        }
+    }
+
+    fn is_cold(&self) -> bool {
+        self.cold_mode.load(Ordering::Relaxed)
+    }
+
+    fn disk_share_ppm(&self) -> u64 {
+        self.disk_share_ppm.load(Ordering::Relaxed)
+    }
+
+    fn block_sampler(&self, block_number: u64) -> BlockReadSampler<'_> {
+        BlockReadSampler {
+            classifier: self,
+            block_number,
+            discovery_disk_weight: AtomicU64::new(0),
+            discovery_warm_weight: AtomicU64::new(0),
+            static_disk_weight: AtomicU64::new(0),
+            static_warm_weight: AtomicU64::new(0),
+            execution_disk_reads: AtomicU64::new(0),
+            execution_total_reads: AtomicU64::new(0),
+            wave1_disk_reads: AtomicU64::new(0),
+            wave1_total_reads: AtomicU64::new(0),
+            saw_disk_read: AtomicBool::new(false),
+            zero_miss_warm_steps: AtomicUsize::new(0),
+            zero_miss_probes: AtomicUsize::new(0),
+        }
+    }
+
+    fn step_ewma(mut share: u64, target_ppm: u64, steps: usize) -> u64 {
+        let target_ppm = target_ppm.min(1_000_000);
+        for _ in 0..steps {
+            // Round every nonzero step toward `target_ppm` so integer truncation never creates
+            // a dead band around `COLD_STORE_SHARE_PPM`.
+            if target_ppm > share {
+                let delta = (target_ppm - share).div_ceil(64);
+                share = (share + delta).min(target_ppm);
+            } else if share > target_ppm {
+                let delta = (share - target_ppm).div_ceil(64);
+                share = share.saturating_sub(delta).max(target_ppm);
+            }
+        }
+        share
+    }
+
+    /// Commits a block's EWMA update and evaluates mode transitions under a single lock so
+    /// concurrent block imports cannot interleave an EWMA bump with another block's transition check.
+    #[cfg(test)]
+    fn commit_block(
+        &self,
+        block_number: u64,
+        target_ppm: u64,
+        total_steps: usize,
+        disk_steps: usize,
+        warm_steps: usize,
+    ) {
+        self.commit_block_with_overrides(
+            block_number,
+            (target_ppm, total_steps),
+            &[],
+            disk_steps,
+            warm_steps,
+        );
+    }
+
+    /// Commits a block's EWMA update under a single lock, taking the pointwise maximum post-update
+    /// share across the combined `primary` candidate and any cold execution/Wave-1 `overrides`.
+    /// Because each candidate is monotone non-decreasing in disk reads, their pointwise maximum
+    /// stays strictly monotonic across the `COLD_STORE_SHARE_PPM` threshold while preventing warm
+    /// discovery samples from diluting or amplifying cold execution overrides.
+    fn commit_block_with_overrides(
+        &self,
+        block_number: u64,
+        primary: (u64, usize),
+        overrides: &[(u64, usize)],
+        disk_steps: usize,
+        warm_steps: usize,
+    ) {
+        if primary.1 == 0 || disk_steps + warm_steps == 0 {
+            return;
+        }
+        let Ok(mut state) = self.transition.lock() else {
+            return;
+        };
+        let prev_share = self.disk_share_ppm.load(Ordering::Relaxed);
+        let mut target_ppm = primary.0.min(1_000_000);
+        let mut share = Self::step_ewma(prev_share, target_ppm, primary.1);
+        for &(cand_target, cand_steps) in overrides {
+            if cand_steps == 0 {
+                continue;
+            }
+            let cand_target = cand_target.min(1_000_000);
+            let cand_share = Self::step_ewma(prev_share, cand_target, cand_steps);
+            if cand_share > share || (cand_share == share && cand_target > target_ppm) {
+                share = cand_share;
+                target_ppm = cand_target;
+            }
+        }
+        self.disk_share_ppm.store(share, Ordering::Relaxed);
+        if self.cold_mode.load(Ordering::Relaxed) {
+            if share <= COLD_STORE_SHARE_PPM {
+                self.cold_mode.store(false, Ordering::Release);
+                state.cold_evidence_blocks = 0;
+                state.last_evidence_block = u64::MAX;
+            }
+        } else if share > COLD_STORE_SHARE_PPM
+            && target_ppm > COLD_STORE_SHARE_PPM
+            && disk_steps > 0
+        {
+            if state.last_evidence_block != block_number {
+                state.last_evidence_block = block_number;
+                state.cold_evidence_blocks = state.cold_evidence_blocks.saturating_add(1);
+                if state.cold_evidence_blocks >= COLD_REENTRY_BLOCKS {
+                    self.cold_mode.store(true, Ordering::Release);
+                }
+            }
+        } else {
+            state.cold_evidence_blocks = 0;
+            state.last_evidence_block = u64::MAX;
+        }
+    }
+}
+
+/// Fixed-point scale for per-batch classifier weights (1,000,000 units per EWMA step) so
+/// capping a batch's step weight to [`MAX_CLASSIFIER_STEPS_PER_SAMPLE`] preserves its exact
+/// fractional disk ratio without integer truncation around `COLD_STORE_SHARE_PPM`.
+#[cfg(feature = "rayon")]
+const CLASSIFIER_WEIGHT_SCALE: u64 = 1_000_000;
+
+/// Public handle for sharing a per-block cold-store classifier sampler between sequential
+/// execution and [`LEVM::warm_block`] when speculative transaction reuse (`WarmedTxs`) is
+/// disabled (e.g. Amsterdam blocks with `--no-bal-prefetch --no-bal-parallel-exec`).
+#[cfg(feature = "rayon")]
+pub struct ColdBlockSampler(BlockReadSampler<'static>);
+
+#[cfg(feature = "rayon")]
+impl ColdBlockSampler {
+    pub fn new(block_number: u64) -> Self {
+        Self(COLD_STORE.block_sampler(block_number))
+    }
+
+    pub fn record_execution_reads(&self, disk_reads: u64, total_reads: u64) {
+        self.0.record_execution_reads(disk_reads, total_reads);
+    }
+
+    pub fn finish(&self) {
+        self.0.finish();
+    }
+}
+
+/// Per-block whole-block sampler feeding representative probe timings, Core-0 store reads,
+/// and cache-hit confirmations into [`ColdStoreClassifier`].
+///
+/// Accumulates clamped per-batch fixed-point weights across the entire block per source
+/// (`discovery`, `static`, `execution`) and commits a single order-independent EWMA update in
+/// [`Self::finish`] so early fast batches cannot exhaust a source's quota and hide later disk reads.
+#[cfg(feature = "rayon")]
+struct BlockReadSampler<'a> {
+    classifier: &'a ColdStoreClassifier,
+    block_number: u64,
+    discovery_disk_weight: AtomicU64,
+    discovery_warm_weight: AtomicU64,
+    static_disk_weight: AtomicU64,
+    static_warm_weight: AtomicU64,
+    execution_disk_reads: AtomicU64,
+    execution_total_reads: AtomicU64,
+    wave1_disk_reads: AtomicU64,
+    wave1_total_reads: AtomicU64,
+    /// Set whenever any timed batch crosses the disk threshold or Core-0 / ordinary Wave-1
+    /// execution records any disk reads, suppressing deferred zero-miss cache-hit votes.
+    saw_disk_read: AtomicBool,
+    /// Deferred warm steps from completed zero-miss discovery probes, applied in [`Self::finish`]
+    /// only when the block observed zero measured disk reads (so later sender groups hitting keys
+    /// just fetched from disk earlier in the same block never override measured disk reads).
+    zero_miss_warm_steps: AtomicUsize,
+    zero_miss_probes: AtomicUsize,
+}
+
+#[cfg(feature = "rayon")]
+impl BlockReadSampler<'_> {
+    fn record_counts_into(
+        &self,
+        disk_counter: &AtomicU64,
+        warm_counter: &AtomicU64,
+        counts: ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+    ) {
+        let total = counts.total();
+        if total == 0 {
+            return;
+        }
+        let weight = total.min(MAX_CLASSIFIER_STEPS_PER_SAMPLE) as u64;
+        let scaled_total = weight.saturating_mul(CLASSIFIER_WEIGHT_SCALE);
+        let disk_weight = if counts.disk == 0 {
+            0
+        } else {
+            self.saw_disk_read.store(true, Ordering::Relaxed);
+            ((counts.disk as u128).saturating_mul(scaled_total as u128) / (total as u128)).max(1)
+                as u64
+        };
+        let warm_weight = scaled_total.saturating_sub(disk_weight);
+        if disk_weight > 0 {
+            disk_counter.fetch_add(disk_weight, Ordering::Relaxed);
+        }
+        if warm_weight > 0 {
+            warm_counter.fetch_add(warm_weight, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    fn record_batch(&self, elapsed: std::time::Duration, count: usize) {
+        self.record_batch_counts(
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(elapsed, count),
+        );
+    }
+
+    fn record_batch_counts(
+        &self,
+        counts: ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+    ) {
+        self.record_counts_into(
+            &self.discovery_disk_weight,
+            &self.discovery_warm_weight,
+            counts,
+        );
+    }
+
+    #[cfg(test)]
+    fn record_static_batch(&self, elapsed: std::time::Duration, count: usize) {
+        self.record_static_counts(
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(elapsed, count),
+        );
+    }
+
+    fn record_static_counts(
+        &self,
+        counts: ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+    ) {
+        self.record_counts_into(&self.static_disk_weight, &self.static_warm_weight, counts);
+    }
+
+    fn record_warm_probe(&self, observed_reads: usize) {
+        if observed_reads == 0 {
+            return;
+        }
+        self.zero_miss_probes.fetch_add(1, Ordering::Relaxed);
+        let add = observed_reads.min(MAX_CLASSIFIER_STEPS_PER_SAMPLE);
+        // Defer applying zero-miss cache-hit votes until `finish()` so same-block cache fills
+        // from earlier sender groups cannot override measured disk reads from the same block.
+        let cap = MAX_CLASSIFIER_STEPS_PER_BLOCK
+            - MAX_STATIC_CLASSIFIER_STEPS_PER_BLOCK
+            - MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK;
+        #[allow(deprecated)]
+        let _ =
+            self.zero_miss_warm_steps
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    let next = cur.saturating_add(add).min(cap);
+                    (next > cur).then_some(next)
+                });
+    }
+
+    /// Block-wide sample from Core-0's ordinary store reads, using its own reserved quota so
+    /// cached lightweight probes cannot veto cold reads occurring on unprobed transactions.
+    fn record_execution_reads(&self, disk_reads: u64, total_reads: u64) {
+        if disk_reads > 0 {
+            self.saw_disk_read.store(true, Ordering::Relaxed);
+        }
+        if total_reads == 0 {
+            return;
+        }
+        self.execution_disk_reads
+            .fetch_add(disk_reads.min(total_reads), Ordering::Relaxed);
+        self.execution_total_reads
+            .fetch_add(total_reads, Ordering::Relaxed);
+    }
+
+    /// Block-wide sample from ordinary Wave-1 backing-store reads (excluding Tier-3 read-ahead),
+    /// ensuring cold storage is still detected when Wave-1 warms ahead of Core 0 and units exceed
+    /// `WARM_PROBE_MAX_GAS`.
+    fn record_wave1_reads(&self, disk_reads: u64, total_reads: u64) {
+        if disk_reads > 0 {
+            self.saw_disk_read.store(true, Ordering::Relaxed);
+        }
+        if total_reads == 0 {
+            return;
+        }
+        self.wave1_disk_reads
+            .fetch_add(disk_reads.min(total_reads), Ordering::Relaxed);
+        self.wave1_total_reads
+            .fetch_add(total_reads, Ordering::Relaxed);
+    }
+
+    /// Summarizes one batch source over the whole block into `(steps, target_ppm, disk_steps)`
+    /// bounded by `max_steps`. Inputs are fixed-point weights scaled by [`CLASSIFIER_WEIGHT_SCALE`].
+    fn summarize_weights(
+        disk_weight: u64,
+        warm_weight: u64,
+        max_steps: usize,
+    ) -> (usize, u64, usize) {
+        let total = (disk_weight as u128).saturating_add(warm_weight as u128);
+        if total == 0 || max_steps == 0 {
+            return (0, 0, 0);
+        }
+        let steps_u128 = total / (CLASSIFIER_WEIGHT_SCALE as u128);
+        let steps = usize::try_from(steps_u128)
+            .unwrap_or(max_steps)
+            .max(1)
+            .min(max_steps);
+        let target_ppm = ((disk_weight as u128).saturating_mul(1_000_000) / total) as u64;
+        // Count the source as cold-block evidence when >25% of its sampled weight hit disk
+        // (matching `COLD_STORE_SHARE_PPM`).
+        let disk_steps = if (disk_weight as u128).saturating_mul(4) > total {
+            ((disk_weight as u128).saturating_mul(steps as u128) / total).max(1) as usize
+        } else {
+            0
+        };
+        (steps, target_ppm, disk_steps)
+    }
+
+    fn finish(&self) {
+        let disc_cap = MAX_CLASSIFIER_STEPS_PER_BLOCK
+            - MAX_STATIC_CLASSIFIER_STEPS_PER_BLOCK
+            - MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK;
+        let saw_disk = self.saw_disk_read.load(Ordering::Relaxed);
+
+        let disc_disk = self.discovery_disk_weight.load(Ordering::Relaxed);
+        let mut disc_warm = self.discovery_warm_weight.load(Ordering::Relaxed);
+        if !saw_disk {
+            let zero_miss_scaled = (self.zero_miss_warm_steps.load(Ordering::Relaxed) as u64)
+                .saturating_mul(CLASSIFIER_WEIGHT_SCALE);
+            disc_warm = disc_warm.saturating_add(zero_miss_scaled);
+        }
+        let (disc_steps, disc_ppm, disc_disk_steps) =
+            Self::summarize_weights(disc_disk, disc_warm, disc_cap);
+
+        let (static_steps, static_ppm, static_disk_steps) = Self::summarize_weights(
+            self.static_disk_weight.load(Ordering::Relaxed),
+            self.static_warm_weight.load(Ordering::Relaxed),
+            MAX_STATIC_CLASSIFIER_STEPS_PER_BLOCK,
+        );
+
+        const MIN_EXECUTION_READS: u64 = 8;
+        let summarize_reads = |disk: u64, total: u64, max_steps: usize| -> (usize, u64, usize) {
+            let disk = disk.min(total);
+            if total < MIN_EXECUTION_READS {
+                return (0, 0, 0);
+            }
+            let steps = usize::try_from(total).unwrap_or(max_steps).min(max_steps);
+            let target_ppm = ((disk as u128).saturating_mul(1_000_000) / (total as u128)) as u64;
+            let disk_steps = if disk.saturating_mul(4) > total {
+                ((disk as u128).saturating_mul(steps as u128) / (total as u128)).max(1) as usize
+            } else {
+                0
+            };
+            (steps, target_ppm, disk_steps)
+        };
+
+        let exec_disk = self.execution_disk_reads.load(Ordering::Relaxed);
+        let exec_total = self.execution_total_reads.load(Ordering::Relaxed);
+        let wave1_disk = self.wave1_disk_reads.load(Ordering::Relaxed);
+        let wave1_total = self.wave1_total_reads.load(Ordering::Relaxed);
+
+        let (exec_steps, exec_ppm, exec_disk_steps) = summarize_reads(
+            exec_disk,
+            exec_total,
+            MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK,
+        );
+        let (wave1_steps, wave1_ppm, wave1_disk_steps) = summarize_reads(
+            wave1_disk,
+            wave1_total,
+            MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK,
+        );
+        // Also evaluate combined Core-0 + Wave-1 point reads against the 8-read minimum so a
+        // block splitting cold reads across both paths (e.g. 4 on Core 0 + 4 on Wave 1) still
+        // updates the classifier.
+        let (combined_steps, combined_ppm, combined_disk_steps) = summarize_reads(
+            exec_disk.saturating_add(wave1_disk),
+            exec_total.saturating_add(wave1_total),
+            MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK,
+        );
+        let (combined_only_steps, combined_only_ppm, combined_only_disk_steps) =
+            if exec_steps == 0 && wave1_steps == 0 {
+                (combined_steps, combined_ppm, combined_disk_steps)
+            } else {
+                (0, 0, 0)
+            };
+
+        let total_steps =
+            disc_steps + static_steps + exec_steps + wave1_steps + combined_only_steps;
+        let disk_steps = disc_disk_steps
+            + static_disk_steps
+            + exec_disk_steps
+            + wave1_disk_steps
+            + combined_only_disk_steps
+            + if combined_only_steps == 0 && exec_disk_steps == 0 && wave1_disk_steps == 0 {
+                combined_disk_steps
+            } else {
+                0
+            };
+        let warm_steps = total_steps.saturating_sub(disk_steps);
+        let primary = if total_steps > 0 {
+            let weighted_ppm = (((disc_steps as u128) * (disc_ppm as u128)
+                + (static_steps as u128) * (static_ppm as u128)
+                + (exec_steps as u128) * (exec_ppm as u128)
+                + (wave1_steps as u128) * (wave1_ppm as u128)
+                + (combined_only_steps as u128) * (combined_only_ppm as u128))
+                / (total_steps as u128)) as u64;
+            (
+                weighted_ppm,
+                total_steps.min(MAX_CLASSIFIER_STEPS_PER_BLOCK),
+            )
+        } else {
+            (0, 0)
+        };
+        // Core-0 and ordinary Wave-1 execution stalls are direct ground truth: evaluate each cold
+        // execution source (and their combination) as monotone override candidates alongside the
+        // full weighted block average so warm discovery batches never dilute or amplify cold
+        // execution evidence and more disk reads never reduce the post-block EWMA.
+        let mut overrides = [(0u64, 0usize); 3];
+        let mut override_len = 0usize;
+        if exec_disk_steps > 0 {
+            overrides[override_len] = (exec_ppm, exec_steps.min(MAX_CLASSIFIER_STEPS_PER_BLOCK));
+            override_len += 1;
+        }
+        if wave1_disk_steps > 0 {
+            overrides[override_len] = (wave1_ppm, wave1_steps.min(MAX_CLASSIFIER_STEPS_PER_BLOCK));
+            override_len += 1;
+        }
+        if exec_disk_steps > 0 && wave1_disk_steps > 0 {
+            let both_steps = exec_steps + wave1_steps;
+            let both_ppm = (((exec_steps as u128) * (exec_ppm as u128)
+                + (wave1_steps as u128) * (wave1_ppm as u128))
+                / (both_steps as u128)) as u64;
+            overrides[override_len] = (both_ppm, both_steps.min(MAX_CLASSIFIER_STEPS_PER_BLOCK));
+            override_len += 1;
+        } else if combined_disk_steps > 0 {
+            overrides[override_len] = (
+                combined_ppm,
+                combined_steps.min(MAX_CLASSIFIER_STEPS_PER_BLOCK),
+            );
+            override_len += 1;
+        }
+        self.classifier.commit_block_with_overrides(
+            self.block_number,
+            primary,
+            &overrides[..override_len],
+            disk_steps,
+            warm_steps,
+        );
+    }
+}
+
+#[cfg(feature = "rayon")]
+static COLD_STORE: ColdStoreClassifier = ColdStoreClassifier::new();
 
 /// Whether warming reads have lately been going to the disk, which is when discovery passes
 /// pay for rerunning transactions.
 #[cfg(feature = "rayon")]
 fn store_reads_are_cold() -> bool {
-    DISK_READ_SHARE_PPM.load(Ordering::Relaxed) > COLD_STORE_SHARE_PPM
+    COLD_STORE.is_cold()
+}
+
+/// Controls whether a [`fetch_misses`] call feeds the global cold-store classifier.
+/// Tier-3 [`ReadAhead`] uses [`FetchSampling::LocalOnly`] so cold outlier transactions
+/// cannot trip full-block cold discovery on subsequent blocks.
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy)]
+enum FetchSampling<'a> {
+    Global(&'a BlockReadSampler<'a>),
+    LocalOnly,
 }
 
 /// Reads every missed key through `store`, which keeps what it reads, using batched sorted
@@ -3845,9 +5698,16 @@ fn store_reads_are_cold() -> bool {
 /// Accounts+codes and storage slots target separate RocksDB CFs, so when both are non-empty
 /// they run concurrently via `rayon::join` (work-stealing on the same pool guarantees no
 /// Rayon <-> I/O wait cycle even when a freshly-initialized store falls back to parallel trie
-/// walks). Errors are dropped: a key that fails here is read again by whoever needs it.
+/// walks). On a pool of one worker they run one after the other on the calling thread: the
+/// store's own parallel reads need that worker, so it must not wait on another thread for them.
+/// Errors are dropped: a key that fails here is read again by whoever needs it.
 #[cfg(feature = "rayon")]
-fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
+fn fetch_misses(
+    store: &Arc<dyn Database>,
+    misses: WarmMisses,
+    sampling: FetchSampling<'_>,
+    in_dedicated_pool: bool,
+) {
     let accounts: Vec<Address> = misses.accounts.into_iter().collect();
     let slots: Vec<(Address, H256)> = misses.slots.into_iter().collect();
     let codes: Vec<H256> = misses.codes.into_iter().collect();
@@ -3859,78 +5719,75 @@ fn fetch_misses(store: &Arc<dyn Database>, misses: WarmMisses) {
         return;
     }
 
-    fn sample_batch(elapsed: std::time::Duration, count: usize) {
-        if count == 0 {
-            return;
+    let measure_io = matches!(sampling, FetchSampling::Global(_));
+    let sample_counts = |counts: ethrex_common::utils::backend_read_metrics::BatchReadCounts| {
+        if let FetchSampling::Global(sampler) = sampling {
+            sampler.record_batch_counts(counts);
         }
-        // A warm RocksDB page-cache batch takes ~2-15 us/key (including LZ4 + RLP decode and
-        // cache insertion), while a cold NVMe batch takes > 120 us for 1 key or > 25 us/key
-        // for larger batches.
-        let threshold_nanos = (DISK_READ_NANOS
-            + (count.saturating_sub(1).min(4) as u128).saturating_mul(25_000))
-        .max((count as u128).saturating_mul(25_000));
-        let sample: u64 = if elapsed.as_nanos() > threshold_nanos {
-            1_000_000
-        } else {
-            0
-        };
-        let steps = count.min(32);
-        // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
-        #[allow(deprecated)]
-        let _ =
-            DISK_READ_SHARE_PPM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |mut share| {
-                for _ in 0..steps {
-                    share = share - share / 64 + sample / 64;
-                }
-                Some(share)
-            });
-    }
+    };
 
-    fn fetch_slots(store: &Arc<dyn Database>, slots: Vec<(Address, H256)>) {
+    let fetch_slots = |store: &Arc<dyn Database>, slots: Vec<(Address, H256)>| {
         for chunk in slots.chunks(FETCH_CHUNK_KEYS) {
-            let start = std::time::Instant::now();
-            if store.prefetch_storage_batched(chunk).is_err() {
-                break;
+            match store.prefetch_storage_batched(chunk, measure_io) {
+                Ok(counts) => sample_counts(counts),
+                Err(_) => break,
             }
-            sample_batch(start.elapsed(), chunk.len());
         }
-    }
+    };
 
     let fetch_accounts_and_codes = |store: &Arc<dyn Database>,
                                     accounts: Vec<Address>,
                                     mut codes: Vec<H256>,
                                     code_lengths: Vec<H256>| {
         for chunk in accounts.chunks(FETCH_CHUNK_KEYS) {
-            let start = std::time::Instant::now();
-            match store.prefetch_accounts_batched(chunk) {
-                Ok(acct_codes) => {
+            match store.prefetch_accounts_batched(chunk, measure_io) {
+                Ok((acct_codes, counts)) => {
                     codes.extend(acct_codes);
-                    sample_batch(start.elapsed(), chunk.len());
+                    sample_counts(counts);
                 }
                 Err(_) => return,
             }
         }
         for chunk in codes.chunks(FETCH_CHUNK_KEYS) {
-            // Bytecode prefetch includes CPU-heavy jumpdest analysis, so do not feed its
-            // duration into the disk-read EWMA.
-            if store.prefetch_codes(chunk).is_err() {
-                return;
+            // Backend bytecode reads are timed strictly before jumpdest decoding so cold code
+            // I/O sets `saw_disk_read` and feeds the classifier without charging CPU decode time.
+            match store.prefetch_codes_batched(chunk, measure_io) {
+                Ok((_, counts)) => sample_counts(counts),
+                Err(_) => return,
             }
         }
         for hash in code_lengths {
-            let start = std::time::Instant::now();
+            if store.cached_code_metadata(hash).is_some() {
+                continue;
+            }
+            // Scope the lookup so metadata LRU hits record 0 reads and legacy fallbacks to
+            // `get_account_code` time only the backend lookup (excluding jumpdest decode).
+            let scope = measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
             if store.get_code_metadata(hash).is_err() {
                 return;
             }
-            record_read_latency(start.elapsed());
+            if let Some(scope) = scope {
+                let (disk, total) = scope.take();
+                sample_counts(
+                    ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_point_reads(
+                        disk, total,
+                    ),
+                );
+            }
         }
     };
 
     if has_acct_or_code && has_slots {
-        if rayon::current_num_threads() <= READ_AHEAD_THREADS {
-            // Inside the 2-thread `read_ahead_pool`, the sibling thread is parked in
-            // `wait_for_post` and cannot steal `rayon::join` work; use a scoped OS thread
-            // so accounts+codes and storage slots still fetch concurrently.
+        if rayon::current_num_threads() <= 1 {
+            // A spawned thread belongs to no pool, so the store's parallel bytecode reads would
+            // queue on the global pool; with one worker, that worker can be this thread, blocked
+            // joining the spawned one.
+            fetch_accounts_and_codes(store, accounts, codes, code_lengths);
+            fetch_slots(store, slots);
+        } else if in_dedicated_pool {
+            // Inside `warm_aux_pool`, sibling threads are dedicated to parked read-ahead / Wave-2
+            // loops and cannot steal `rayon::join` work; use a scoped OS thread so accounts+codes
+            // and storage slots still fetch concurrently.
             std::thread::scope(|s| {
                 s.spawn(|| fetch_accounts_and_codes(store, accounts, codes, code_lengths));
                 fetch_slots(store, slots);
@@ -4523,6 +6380,14 @@ impl LEVM {
 
         #[cfg(feature = "rayon")]
         let _overlay_finish = warmed.map(OverlayFinishGuard);
+        // Counts this thread's store reads for the cold-store classifier whenever the speculative
+        // warmer is active (including `prepare_block` system calls), and also triggers Tier-3
+        // read-ahead once transactions are armed in the loop below.
+        #[cfg(feature = "rayon")]
+        let _read_ahead_watch = warmed.map(|w| {
+            let trigger_read_ahead = !is_amsterdam && !is_lstar && matches!(vm_type, VMType::L1);
+            ReadAheadWatch::start(w, trigger_read_ahead)
+        });
         Self::prepare_block(block, db, vm_type, crypto)?;
         // Publish system-contract writes (EIP-4788 / EIP-2935) into the committed overlay
         // so Wave-2 workers re-warming transactions that read those slots see the updated values.
@@ -4570,12 +6435,6 @@ impl LEVM {
         // The value itself can be safely changed.
         let mut tx_since_last_flush = 2;
         let mut reused_txs = 0_usize;
-        // Counts this thread's slow store reads so heavy un-reused transactions that stall on
-        // cold disk reads are read ahead by a warmer worker (see `ReadAhead`).
-        #[cfg(feature = "rayon")]
-        let _read_ahead_watch = warmed
-            .filter(|_| !is_amsterdam && !is_lstar && matches!(vm_type, VMType::L1))
-            .map(ReadAheadWatch::start);
         #[cfg(feature = "rayon")]
         let same_parent_store = warmed.is_some_and(|w| w.matches_parent_store(&db.store));
         #[cfg(not(feature = "rayon"))]
@@ -4589,6 +6448,8 @@ impl LEVM {
         let mut overlay_accts_buf: Vec<(Address, OverlayAccount)> = Vec::with_capacity(64);
         #[cfg(feature = "rayon")]
         let mut overlay_acct_only_count = 0_usize;
+        #[cfg(feature = "rayon")]
+        let mut overlay_deferred_count = 0_usize;
         #[cfg(feature = "rayon")]
         let mut overlay_slots_buf: Vec<((Address, H256), U256)> = Vec::with_capacity(32);
         #[cfg(feature = "rayon")]
@@ -4671,7 +6532,10 @@ impl LEVM {
                             .map(|w| OverlayPublishBuf {
                                 overlay: w.overlay.as_ref(),
                                 pending_accounts: &mut overlay_accts_buf,
+                                pending_slots: &mut overlay_slots_buf,
+                                pending_codes: &mut overlay_codes_buf,
                                 acct_only_count: &mut overlay_acct_only_count,
+                                deferred_count: &mut overlay_deferred_count,
                                 published_codes: &mut published_overlay_codes,
                             });
                     #[cfg(not(feature = "rayon"))]
@@ -4720,14 +6584,40 @@ impl LEVM {
                     let report = exec_res?;
                     #[cfg(feature = "rayon")]
                     if let Some(warmed) = warmed.filter(|_| publish_overlay) {
-                        overlay_slots_buf.clear();
-                        overlay_codes_buf.clear();
+                        // Track whether earlier deferred slot writes exist before appending this
+                        // tx's updates; a `SELFDESTRUCT` flushes any prior deferred writes first
+                        // in a separate commit ID so `slot_cid < clear_cid` ordering stays exact.
                         let mut any_destroyed = false;
                         // Deduplicate touched accounts and slots: a single contract call often
                         // invokes `get_account_mut` dozens of times on the same address.
                         if touched_buf.accounts.len() > 1 {
                             touched_buf.accounts.sort_unstable();
                             touched_buf.accounts.dedup();
+                        }
+                        let mut tx_has_destroy = false;
+                        for &addr in &touched_buf.accounts {
+                            if let Some(acct) = db.current_accounts_state.get(&addr)
+                                && OverlayAccount::of(acct).destroyed
+                            {
+                                tx_has_destroy = true;
+                                break;
+                            }
+                        }
+                        if tx_has_destroy
+                            && (!overlay_accts_buf.is_empty()
+                                || !overlay_slots_buf.is_empty()
+                                || !overlay_codes_buf.is_empty())
+                        {
+                            warmed.overlay.publish(
+                                &overlay_accts_buf,
+                                &overlay_slots_buf,
+                                &overlay_codes_buf,
+                            );
+                            overlay_accts_buf.clear();
+                            overlay_slots_buf.clear();
+                            overlay_codes_buf.clear();
+                            overlay_acct_only_count = 0;
+                            overlay_deferred_count = 0;
                         }
                         for &addr in &touched_buf.accounts {
                             if let Some(acct) = db.current_accounts_state.get(&addr) {
@@ -4773,19 +6663,43 @@ impl LEVM {
                             || !overlay_codes_buf.is_empty()
                             || any_destroyed
                         {
-                            warmed.overlay.publish(
+                            let force = any_destroyed
+                                || overlay_deferred_count >= OVERLAY_MAX_DEFERRED_PUBLISHES
+                                || overlay_slots_buf.len() >= OVERLAY_MAX_DEFERRED_SLOTS;
+                            if warmed.overlay.try_publish_iter(
                                 &overlay_accts_buf,
-                                &overlay_slots_buf,
+                                overlay_slots_buf.iter().copied(),
                                 &overlay_codes_buf,
-                            );
-                            overlay_accts_buf.clear();
-                            overlay_acct_only_count = 0;
+                                force,
+                            ) {
+                                overlay_accts_buf.clear();
+                                overlay_slots_buf.clear();
+                                overlay_codes_buf.clear();
+                                overlay_acct_only_count = 0;
+                                overlay_deferred_count = 0;
+                            } else {
+                                overlay_deferred_count += 1;
+                            }
                         } else {
                             overlay_acct_only_count += 1;
-                            if overlay_acct_only_count >= 16 {
-                                warmed.overlay.publish(&overlay_accts_buf, &[], &[]);
-                                overlay_accts_buf.clear();
-                                overlay_acct_only_count = 0;
+                            if overlay_acct_only_count >= 16
+                                || overlay_accts_buf.len() >= OVERLAY_MAX_DEFERRED_SLOTS
+                            {
+                                let force = overlay_deferred_count
+                                    >= OVERLAY_MAX_DEFERRED_PUBLISHES
+                                    || overlay_accts_buf.len() >= OVERLAY_MAX_DEFERRED_SLOTS;
+                                if warmed.overlay.try_publish_iter(
+                                    &overlay_accts_buf,
+                                    std::iter::empty(),
+                                    &[],
+                                    force,
+                                ) {
+                                    overlay_accts_buf.clear();
+                                    overlay_acct_only_count = 0;
+                                    overlay_deferred_count = 0;
+                                } else {
+                                    overlay_deferred_count += 1;
+                                }
                             }
                         }
                     }
@@ -7124,164 +9038,571 @@ impl LEVM {
         // Signaled as soon as Wave-1 warming completes so concurrent merkleizers can start
         // flushing storage tries immediately while spare cores run Wave-2 conflict re-warming.
         wave1_done: Option<&AtomicBool>,
+        // Optional caller-owned classifier sampler shared with sequential execution when `results`
+        // is `None` (committed by the caller only after both warming and execution finish).
+        external_sampler: Option<&ColdBlockSampler>,
     ) -> Result<(), EvmError> {
+        const HEAD_PRE_RECOVER_TXS: usize = 32;
+        const HEAD_HEAVY_GAS: u64 = 1_000_000;
         let should_stop = || cancelled.load(Ordering::Relaxed);
-        let txs_with_sender = block
-            .body
-            .get_transactions_with_sender(crypto)
-            .map_err(|error| {
-                EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
-            })?;
-
-        let units = split_heavy_sender_groups(
-            group_by_sender(&txs_with_sender),
-            rayon::current_num_threads(),
-        );
         let cold = store_reads_are_cold();
+        let owned_sampler = external_sampler
+            .is_none()
+            .then(|| COLD_STORE.block_sampler(block.header.number));
+        let sampler: &BlockReadSampler<'static> = match (external_sampler, owned_sampler.as_ref()) {
+            (Some(ext), _) => &ext.0,
+            (None, Some(owned)) => owned,
+            (None, None) => {
+                unreachable!("owned_sampler is constructed when external_sampler is None")
+            }
+        };
         let discovery_gas = DiscoveryGas::new(block.header.gas_limit);
+        let txs = &block.body.transactions;
 
-        let warmed = if cold {
-            // Up-front t=0 batched prefetch of statically-known block keys on a cold store
-            // (senders, recipients, EIP-2930 access-list accounts+slots, EIP-7702 delegation
-            // targets, system contracts, coinbase, withdrawals). Dedup before probing the cache
-            // so hot addresses do not repeat cache reads, and wrap with `WarmingStore` so a
-            // cancelled block stops immediately between chunks.
-            const MAX_STATIC_PREFETCH_ACCOUNTS: usize = 2048;
-            const MAX_STATIC_PREFETCH_SLOTS: usize = 4096;
-            const PREFETCH_ACCOUNT_CHUNK: usize = 64;
-            const PREFETCH_SLOT_CHUNK: usize = 128;
-
-            let prefetch_store = WarmingStore::wrap(store.clone(), results);
-            let mut seen_accounts = ethrex_common::seeded_hash::SeededHashSet::default();
-            let mut seen_slots = ethrex_common::seeded_hash::SeededHashSet::default();
-            let mut prefetch_accounts: Vec<Address> = Vec::new();
-            let mut prefetch_slots: Vec<(Address, H256)> = Vec::new();
-            let mut record_account = |addr: Address| {
-                if prefetch_accounts.len() < MAX_STATIC_PREFETCH_ACCOUNTS
-                    && seen_accounts.insert(addr)
-                    && prefetch_store.cached_account_state(addr).is_none()
-                {
-                    prefetch_accounts.push(addr);
+        // Warm-store fast path: recover the first 32 senders fine-grained (~50 µs across all
+        // workers) so Core 0 hits cached senders immediately, then start warming `0..32` right
+        // away while recovering senders `32..N` concurrently in parallel. Requires >= 2 Rayon
+        // threads so head warming never sits queued behind a single-thread Wave-2 join.
+        let warmed = if !cold
+            && let Some(results) = results
+            && txs.len() > HEAD_PRE_RECOVER_TXS
+            && rayon::current_num_threads() >= 2
+        {
+            let head_with_sender =
+                recover_tx_slice_senders(&txs[..HEAD_PRE_RECOVER_TXS], crypto, true)?;
+            let mut head_units = split_warm_monster_sender_groups(
+                group_by_sender(&head_with_sender),
+                block.header.gas_limit,
+            );
+            let mut head_first_split: FxHashMap<Address, usize> = FxHashMap::default();
+            for unit in head_units.iter().filter(|unit| unit.split) {
+                let first = head_first_split.entry(unit.sender).or_insert(usize::MAX);
+                *first = (*first).min(unit.first_position());
+            }
+            for unit in head_units.iter().filter(|unit| unit.split) {
+                if head_first_split.get(&unit.sender) != Some(&unit.first_position()) {
+                    results.mark_needs_overlay_warm(unit.first_position());
                 }
+            }
+            // A heavy transaction in the head is discovered up front as in the rest of the block,
+            // and its unit is warmed first so the discovery starts before execution reaches it.
+            let head_upfront = |unit: &WarmUnit<'_>| {
+                unit_discovery_passes(
+                    discovery,
+                    false,
+                    unit.txs.len() == 1 && !unit.split,
+                    unit.gas_limit(),
+                    false,
+                )
             };
-            let mut record_slot = |addr: Address, key: H256| {
-                if prefetch_slots.len() < MAX_STATIC_PREFETCH_SLOTS
-                    && seen_slots.insert((addr, key))
-                    && prefetch_store.cached_storage_value(addr, key).is_none()
-                {
-                    prefetch_slots.push((addr, key));
-                }
+            head_units.sort_by_key(|u| {
+                (
+                    !head_upfront(u).1,
+                    u.gas_limit() < HEAD_HEAVY_GAS,
+                    u.first_position(),
+                )
+            });
+            let head_senders: FxHashSet<Address> = head_units.iter().map(|u| u.sender).collect();
+
+            results.set_parent_store(&store);
+            let head_store = WarmingStore::wrap(store.clone(), Some(results));
+            let chain_config = head_store.get_chain_config()?;
+            let evm_config = EVMConfig::new_from_chain_config(&chain_config, &block.header);
+            let chain_id = chain_config.chain_id;
+            let base_blob_fee_per_gas =
+                get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
+            if let Some(done) = wave1_done {
+                done.store(true, Ordering::Release);
+            }
+
+            let head_next = AtomicUsize::new(0);
+            let head_abort = AtomicBool::new(false);
+            let head_stopped = || {
+                should_stop()
+                    || head_abort.load(Ordering::Acquire)
+                    || results.overlay.done.load(Ordering::Acquire)
             };
+            let head_workers = (rayon::current_num_threads() / 3)
+                .clamp(1, 3)
+                .min(head_units.len());
 
-            record_account(block.header.coinbase);
-            for sys_addr in [
-                BEACON_ROOTS_ADDRESS.address,
-                HISTORY_STORAGE_ADDRESS.address,
-                WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address,
-                CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS.address,
-            ] {
-                record_account(sys_addr);
-            }
-
-            for &(tx, sender) in &txs_with_sender {
-                record_account(sender);
-                if let TxKind::Call(to) = tx.to() {
-                    record_account(to);
-                }
-                for (addr, keys) in tx.access_list() {
-                    record_account(*addr);
-                    for &key in keys {
-                        record_slot(*addr, key);
-                    }
-                }
-                if let Some(auth_list) = tx.authorization_list() {
-                    for auth in auth_list {
-                        record_account(auth.address);
-                    }
-                }
-            }
-            for withdrawal in block.body.withdrawals.iter().flatten() {
-                record_account(withdrawal.address);
-            }
-
-            let (_, warmed) = rayon::join(
-                || {
-                    let mut acct_chunks = prefetch_accounts.chunks(PREFETCH_ACCOUNT_CHUNK);
-                    let mut slot_chunks = prefetch_slots.chunks(PREFETCH_SLOT_CHUNK);
-                    loop {
-                        if should_stop() {
-                            break;
-                        }
-                        let accts = acct_chunks.next();
-                        let slots = slot_chunks.next();
-                        if accts.is_none() && slots.is_none() {
-                            break;
-                        }
-                        match (accts, slots) {
-                            (Some(a), Some(s)) => {
-                                rayon::join(
-                                    || {
-                                        let _ = prefetch_store.prefetch_accounts_batched(a);
-                                    },
-                                    || {
-                                        let _ = prefetch_store.prefetch_storage_batched(s);
+            rayon::scope(|outer_scope| -> Result<(), EvmError> {
+                for _ in 0..head_workers {
+                    let head_units_ref = &head_units;
+                    let head_first_split_ref = &head_first_split;
+                    let head_next_ref = &head_next;
+                    let head_stopped_ref = &head_stopped;
+                    let head_store_ref = head_store.clone();
+                    let head_upfront_ref = &head_upfront;
+                    let discovery_gas_ref = &discovery_gas;
+                    outer_scope.spawn(move |_| {
+                        let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+                        let mut memory_pool = Vec::with_capacity(1);
+                        let mut initcode_pool = Vec::new();
+                        let mut substate_pool: Option<Substate> = None;
+                        loop {
+                            let idx = head_next_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some(unit) = head_units_ref.get(idx) else {
+                                break;
+                            };
+                            if head_stopped_ref() || results.passed(unit) {
+                                continue;
+                            }
+                            let exec_pos = results.executed.load(Ordering::Relaxed);
+                            if unit
+                                .positions
+                                .iter()
+                                .all(|&pos| pos < exec_pos || results.has_warmed(pos))
+                            {
+                                continue;
+                            }
+                            let keep_results = !unit.split
+                                || head_first_split_ref.get(&unit.sender)
+                                    == Some(&unit.first_position());
+                            // After an up-front discovery the run neither starts nor keeps
+                            // reading once execution has reached the transaction.
+                            let (rounds, upfront) = head_upfront_ref(unit);
+                            // After an up-front discovery, the warming run stops as soon as
+                            // execution reaches the transaction, even inside a loop over state it
+                            // already holds.
+                            let unit_stopped = || {
+                                head_stopped_ref()
+                                    || (upfront
+                                        && results
+                                            .read_ahead
+                                            .is_core0_active_or_past(unit.first_position()))
+                            };
+                            let run_store = if upfront {
+                                let outcome = Self::discover_heavy_tx_up_front(
+                                    results,
+                                    unit,
+                                    rounds,
+                                    &head_store_ref,
+                                    discovery_gas_ref,
+                                    &|| head_stopped_ref() || results.passed(unit),
+                                    &mut |view: Arc<DiscoveryDb>,
+                                          stopped: &(dyn Fn() -> bool + Sync)| {
+                                        let mut db = GeneralizedDatabase::new(WarmingStore::wrap(
+                                            view,
+                                            Some(results),
+                                        ));
+                                        Self::run_tx_in_block_with_cancel(
+                                            unit.txs[0],
+                                            unit.sender,
+                                            &block.header,
+                                            &mut db,
+                                            vm_type,
+                                            base_blob_fee_per_gas,
+                                            &mut Vec::new(),
+                                            &mut Vec::new(),
+                                            &mut Vec::new(),
+                                            &mut None,
+                                            true,
+                                            true,
+                                            crypto,
+                                            evm_config,
+                                            chain_id,
+                                            None,
+                                            Some(stopped),
+                                        )
                                     },
                                 );
-                            }
-                            (Some(a), None) => {
-                                if prefetch_store.prefetch_accounts_batched(a).is_err() {
+                                let run_store = (outcome == UpfrontOutcome::Done)
+                                    .then(|| {
+                                        WarmingStore::until_reached(
+                                            head_store_ref.clone(),
+                                            results,
+                                            unit.first_position(),
+                                        )
+                                    })
+                                    .flatten();
+                                let Some(run_store) = run_store else {
+                                    continue;
+                                };
+                                run_store
+                            } else {
+                                head_store_ref.clone()
+                            };
+                            let mut db = GeneralizedDatabase::new(run_store);
+                            for (tx_in_unit_idx, (tx, &position)) in
+                                unit.txs.iter().zip(&unit.positions).enumerate()
+                            {
+                                if head_stopped_ref() {
                                     break;
                                 }
-                            }
-                            (None, Some(s)) => {
-                                if prefetch_store.prefetch_storage_batched(s).is_err() {
-                                    break;
+                                let _ = tx.hash(crypto);
+                                if !keep_results {
+                                    let _wave1_unchecked_watch =
+                                        ReadAheadWatch::start_wave1(results, None);
+                                    let _ = Self::run_tx_in_block_with_cancel(
+                                        tx,
+                                        unit.sender,
+                                        &block.header,
+                                        &mut db,
+                                        vm_type,
+                                        base_blob_fee_per_gas,
+                                        &mut stack_pool,
+                                        &mut memory_pool,
+                                        &mut initcode_pool,
+                                        &mut substate_pool,
+                                        true,
+                                        unit.split,
+                                        crypto,
+                                        evm_config,
+                                        chain_id,
+                                        None,
+                                        Some(&unit_stopped),
+                                    );
+                                    continue;
+                                }
+                                let in_flight = results.try_begin_in_flight(position);
+                                let trigger_position = (unit.txs.len() == 1
+                                    && !unit.split
+                                    && tx.gas_limit() >= HEAVY_UNIT_GAS
+                                    && in_flight.is_some())
+                                .then_some(position);
+                                let _wave1_ra_watch =
+                                    ReadAheadWatch::start_wave1(results, trigger_position);
+                                let coinbase_before =
+                                    coinbase_balance(&mut db, block.header.coinbase).ok();
+                                db.tx_reads = Some(TxReads::default());
+                                let result = Self::run_tx_in_block_with_cancel(
+                                    tx,
+                                    unit.sender,
+                                    &block.header,
+                                    &mut db,
+                                    vm_type,
+                                    base_blob_fee_per_gas,
+                                    &mut stack_pool,
+                                    &mut memory_pool,
+                                    &mut initcode_pool,
+                                    &mut substate_pool,
+                                    false,
+                                    false,
+                                    crypto,
+                                    evm_config,
+                                    chain_id,
+                                    None,
+                                    Some(&unit_stopped),
+                                );
+                                match result {
+                                    Ok(Ok(report)) => {
+                                        let base_is_parent_store = tx_in_unit_idx == 0;
+                                        let captured = coinbase_before.and_then(|cb| {
+                                            WarmedTx::capture(
+                                                &mut db,
+                                                report,
+                                                unit.sender,
+                                                block.header.coinbase,
+                                                cb,
+                                                base_is_parent_store,
+                                                None,
+                                                crypto,
+                                            )
+                                        });
+                                        if let Some(guard) = in_flight {
+                                            guard.finish(captured);
+                                        }
+                                        db.tx_reads = None;
+                                    }
+                                    Ok(Err(VMError::TxValidation(err)))
+                                        if matches!(
+                                            err.as_ref(),
+                                            TxValidationError::InsufficientAccountFunds
+                                        ) =>
+                                    {
+                                        drop(in_flight);
+                                        results.mark_needs_overlay_warm(position);
+                                        db.tx_reads = None;
+                                        let _wave1_unchecked_watch =
+                                            ReadAheadWatch::start_wave1(results, None);
+                                        let _ = Self::run_tx_in_block_with_cancel(
+                                            tx,
+                                            unit.sender,
+                                            &block.header,
+                                            &mut db,
+                                            vm_type,
+                                            base_blob_fee_per_gas,
+                                            &mut stack_pool,
+                                            &mut memory_pool,
+                                            &mut initcode_pool,
+                                            &mut substate_pool,
+                                            true,
+                                            unit.split,
+                                            crypto,
+                                            evm_config,
+                                            chain_id,
+                                            None,
+                                            Some(&unit_stopped),
+                                        );
+                                    }
+                                    _ => {
+                                        drop(in_flight);
+                                        db.tx_reads = None;
+                                    }
                                 }
                             }
-                            (None, None) => break,
+                        }
+                    });
+                }
+
+                let tail_with_sender =
+                    match recover_tx_slice_senders(&txs[HEAD_PRE_RECOVER_TXS..], crypto, false) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            head_abort.store(true, Ordering::Release);
+                            return Err(e);
+                        }
+                    };
+                let mut txs_with_sender = Vec::with_capacity(txs.len());
+                txs_with_sender.extend_from_slice(&head_with_sender);
+                txs_with_sender.extend_from_slice(&tail_with_sender);
+
+                let mut raw_tail_units = group_by_sender_offset(
+                    &txs_with_sender[HEAD_PRE_RECOVER_TXS..],
+                    HEAD_PRE_RECOVER_TXS,
+                );
+                for unit in &mut raw_tail_units {
+                    if head_senders.contains(&unit.sender) {
+                        unit.prior_head_sender = true;
+                        for &pos in &unit.positions {
+                            results.mark_needs_overlay_warm(pos);
                         }
                     }
-                },
-                || {
-                    Self::warm_units_discovering(
-                        units,
-                        &txs_with_sender,
-                        &block.header,
-                        store.clone(),
-                        vm_type,
-                        crypto,
-                        &should_stop,
-                        writes,
-                        results,
-                        discovery,
-                        cold,
-                        &discovery_gas,
-                        wave1_done,
-                    )
-                },
-            );
-            warmed
+                }
+                let tail_units =
+                    split_warm_monster_sender_groups(raw_tail_units, block.header.gas_limit);
+
+                Self::warm_units_discovering(
+                    tail_units,
+                    &txs_with_sender,
+                    &block.header,
+                    store.clone(),
+                    vm_type,
+                    crypto,
+                    &should_stop,
+                    writes,
+                    Some(results),
+                    discovery,
+                    false,
+                    sampler,
+                    &discovery_gas,
+                    wave1_done,
+                )
+            })
         } else {
-            // Warm store: launch Wave-1 immediately without serial static-prefetch scan or
-            // write-lock contention against Core 0's TX 0.
-            Self::warm_units_discovering(
-                units,
-                &txs_with_sender,
-                &block.header,
-                store.clone(),
-                vm_type,
-                crypto,
-                &should_stop,
-                writes,
-                results,
-                discovery,
-                cold,
-                &discovery_gas,
-                wave1_done,
-            )
+            let txs_with_sender = if txs.len() > HEAD_PRE_RECOVER_TXS {
+                let mut v = recover_tx_slice_senders(&txs[..HEAD_PRE_RECOVER_TXS], crypto, true)?;
+                let tail = recover_tx_slice_senders(&txs[HEAD_PRE_RECOVER_TXS..], crypto, false)?;
+                v.extend(tail);
+                v
+            } else {
+                block
+                    .body
+                    .get_transactions_with_sender(crypto)
+                    .map_err(|error| {
+                        EvmError::Transaction(format!(
+                            "Couldn't recover addresses with error: {error}"
+                        ))
+                    })?
+            };
+
+            // On a cold store, split heavy sender groups so their storage reads fan out in parallel;
+            // on a warm store, keep ordinary heavy sender groups whole for speculative reuse and
+            // split only extreme monster-tx groups.
+            let units = if cold {
+                split_heavy_sender_groups(
+                    group_by_sender(&txs_with_sender),
+                    rayon::current_num_threads(),
+                )
+            } else {
+                split_warm_monster_sender_groups(
+                    group_by_sender(&txs_with_sender),
+                    block.header.gas_limit,
+                )
+            };
+
+            if cold {
+                // Up-front t=0 batched prefetch of statically-known block keys on a cold store
+                // (senders, recipients, EIP-2930 access-list accounts+slots, EIP-7702 delegation
+                // targets, system contracts, coinbase, withdrawals). Dedup before probing the cache
+                // so hot addresses do not repeat cache reads, and wrap with `WarmingStore` so a
+                // cancelled block stops immediately between chunks.
+                const MAX_STATIC_PREFETCH_ACCOUNTS: usize = 2048;
+                const MAX_STATIC_PREFETCH_SLOTS: usize = 4096;
+                const PREFETCH_ACCOUNT_CHUNK: usize = 64;
+                const PREFETCH_SLOT_CHUNK: usize = 128;
+
+                let prefetch_store = WarmingStore::wrap(store.clone(), results);
+                let mut seen_accounts = ethrex_common::seeded_hash::SeededHashSet::default();
+                let mut seen_slots = ethrex_common::seeded_hash::SeededHashSet::default();
+                let mut prefetch_accounts: Vec<Address> = Vec::new();
+                let mut prefetch_slots: Vec<(Address, H256)> = Vec::new();
+                let mut record_account = |addr: Address| {
+                    if prefetch_accounts.len() < MAX_STATIC_PREFETCH_ACCOUNTS
+                        && seen_accounts.insert(addr)
+                        && prefetch_store.cached_account_state(addr).is_none()
+                    {
+                        prefetch_accounts.push(addr);
+                    }
+                };
+                let mut record_slot = |addr: Address, key: H256| {
+                    if prefetch_slots.len() < MAX_STATIC_PREFETCH_SLOTS
+                        && seen_slots.insert((addr, key))
+                        && prefetch_store.cached_storage_value(addr, key).is_none()
+                    {
+                        prefetch_slots.push((addr, key));
+                    }
+                };
+
+                record_account(block.header.coinbase);
+                for sys_addr in [
+                    BEACON_ROOTS_ADDRESS.address,
+                    HISTORY_STORAGE_ADDRESS.address,
+                    WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address,
+                    CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS.address,
+                ] {
+                    record_account(sys_addr);
+                }
+
+                for &(tx, sender) in &txs_with_sender {
+                    record_account(sender);
+                    if let TxKind::Call(to) = tx.to() {
+                        record_account(to);
+                    }
+                    for (addr, keys) in tx.access_list() {
+                        record_account(*addr);
+                        for &key in keys {
+                            record_slot(*addr, key);
+                        }
+                    }
+                    if let Some(auth_list) = tx.authorization_list() {
+                        for auth in auth_list {
+                            record_account(auth.address);
+                        }
+                    }
+                }
+                for withdrawal in block.body.withdrawals.iter().flatten() {
+                    record_account(withdrawal.address);
+                }
+
+                let (_, warmed) = rayon::join(
+                    || {
+                        let mut acct_chunks = prefetch_accounts.chunks(PREFETCH_ACCOUNT_CHUNK);
+                        let mut slot_chunks = prefetch_slots.chunks(PREFETCH_SLOT_CHUNK);
+                        loop {
+                            if should_stop() {
+                                break;
+                            }
+                            let accts = acct_chunks.next();
+                            let slots = slot_chunks.next();
+                            if accts.is_none() && slots.is_none() {
+                                break;
+                            }
+                            match (accts, slots) {
+                                (Some(a), Some(s)) => {
+                                    rayon::join(
+                                        || {
+                                            if let Ok((_, counts)) =
+                                                prefetch_store.prefetch_accounts_batched(a, true)
+                                            {
+                                                sampler.record_static_counts(counts);
+                                            }
+                                        },
+                                        || {
+                                            if let Ok(counts) =
+                                                prefetch_store.prefetch_storage_batched(s, true)
+                                            {
+                                                sampler.record_static_counts(counts);
+                                            }
+                                        },
+                                    );
+                                }
+                                (Some(a), None) => {
+                                    let Ok((_, counts)) =
+                                        prefetch_store.prefetch_accounts_batched(a, true)
+                                    else {
+                                        break;
+                                    };
+                                    sampler.record_static_counts(counts);
+                                }
+                                (None, Some(s)) => {
+                                    let Ok(counts) =
+                                        prefetch_store.prefetch_storage_batched(s, true)
+                                    else {
+                                        break;
+                                    };
+                                    sampler.record_static_counts(counts);
+                                }
+                                (None, None) => break,
+                            }
+                        }
+                    },
+                    || {
+                        Self::warm_units_discovering(
+                            units,
+                            &txs_with_sender,
+                            &block.header,
+                            store.clone(),
+                            vm_type,
+                            crypto,
+                            &should_stop,
+                            writes,
+                            results,
+                            discovery,
+                            cold,
+                            sampler,
+                            &discovery_gas,
+                            wave1_done,
+                        )
+                    },
+                );
+                warmed
+            } else {
+                // Warm store: launch Wave-1 immediately without serial static-prefetch scan or
+                // write-lock contention against Core 0's TX 0.
+                Self::warm_units_discovering(
+                    units,
+                    &txs_with_sender,
+                    &block.header,
+                    store.clone(),
+                    vm_type,
+                    crypto,
+                    &should_stop,
+                    writes,
+                    results,
+                    discovery,
+                    cold,
+                    sampler,
+                    &discovery_gas,
+                    wave1_done,
+                )
+            }
         };
+        let discovery_disk_weight =
+            sampler.discovery_disk_weight.load(Ordering::Relaxed) / CLASSIFIER_WEIGHT_SCALE;
+        let discovery_warm_weight =
+            sampler.discovery_warm_weight.load(Ordering::Relaxed) / CLASSIFIER_WEIGHT_SCALE;
+        let zero_miss_probes = sampler.zero_miss_probes.load(Ordering::Relaxed);
+        if let Some(owned) = owned_sampler {
+            if let Some(results) = results {
+                // Defer recording Core-0 execution reads and committing the classifier transition
+                // until both warming and execution have completed (`WarmedTxs::finish_cold_classifier`).
+                *results
+                    .pending_sampler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(owned);
+            } else {
+                owned.finish();
+            }
+        }
         ::tracing::debug!(
             block = block.header.number,
+            cold,
+            disk_read_share_ppm = COLD_STORE.disk_share_ppm(),
+            discovery_disk_weight,
+            discovery_warm_weight,
+            zero_miss_probes,
             discovery_passes = discovery_gas.passes.load(Ordering::Relaxed),
             discovery_gas_used = discovery_gas.used.load(Ordering::Relaxed),
             discovery_passes_refused = discovery_gas.refused.load(Ordering::Relaxed),
@@ -7291,6 +9612,7 @@ impl LEVM {
             let read_ahead = &results.read_ahead;
             if read_ahead.stats.posted.load(Ordering::Relaxed) > 0
                 || read_ahead.stats.wave1_posted.load(Ordering::Relaxed) > 0
+                || read_ahead.stats.upfront_rounds.load(Ordering::Relaxed) > 0
             {
                 ::tracing::info!(
                     block = block.header.number,
@@ -7333,6 +9655,7 @@ impl LEVM {
             should_stop,
             should_stop,
             None,
+            None,
         )
     }
 
@@ -7341,6 +9664,8 @@ impl LEVM {
     /// skipping sender groups whose transactions were already captured earlier in the same slot.
     /// `should_stop` is checked at sender-group and transaction boundaries (e.g. deadline +
     /// bytecode budget + cancel), while `vm_should_stop` is passed into the per-JUMP cancel hook.
+    /// When `max_workers` is `Some(n)`, concurrency on the global Rayon pool is capped to `n`
+    /// workers so callers like the mempool prewarmer do not need a dedicated Rayon thread pool.
     #[cfg(feature = "rayon")]
     #[allow(clippy::too_many_arguments)]
     pub fn warm_txs_capturing(
@@ -7352,6 +9677,7 @@ impl LEVM {
         should_stop: &(dyn Fn() -> bool + Sync),
         vm_should_stop: &(dyn Fn() -> bool + Sync),
         captured: Option<&PrewarmedTxMap>,
+        max_workers: Option<usize>,
     ) -> Result<(), EvmError> {
         Self::warm_units(
             group_by_sender(txs_with_sender),
@@ -7362,7 +9688,98 @@ impl LEVM {
             should_stop,
             vm_should_stop,
             captured,
+            max_workers,
         )
+    }
+
+    /// Discovers the reads of a heavy transaction, the only one of `unit`, as warming starts,
+    /// whether or not the store's reads are cold. Runs up to `rounds` discovery rounds
+    /// ([`ReadAhead::discovery_round`]) over the block's cache at the parent state:
+    /// - each rerun, retries included, draws on the block's up-front rerun budget
+    ///   ([`HEAVY_UPFRONT_DISCOVERY_RERUNS`]) and is charged to the block's discovery gas;
+    /// - the keys found are charged to Wave 1's read-ahead key and slot budgets and fetched in
+    ///   small batches ([`fetch_misses_in_chunks`]) that stop once execution passes the
+    ///   transaction, without feeding the cold-store classifier;
+    /// - a round that finds no key an earlier round did not (the transaction's state is in
+    ///   memory, or what is left could not be warmed), a follow-up round with a low yield of new
+    ///   keys ([`upfront_round_continues`]), or a budget falling short ends it.
+    ///
+    /// While it runs, a read-ahead execution posts for the same transaction waits for it
+    /// ([`ReadAhead::begin_upfront`]). Execution reaching the transaction, or `stopped`, cancels
+    /// the rerun in progress and ends the discovery with [`UpfrontOutcome::Overtaken`], which is
+    /// also what it returns when that happened by the time it ends: nothing more should be run
+    /// for the transaction then.
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    fn discover_heavy_tx_up_front(
+        results: &WarmedTxs,
+        unit: &WarmUnit<'_>,
+        rounds: usize,
+        store: &Arc<dyn Database>,
+        discovery_gas: &DiscoveryGas,
+        stopped: &(dyn Fn() -> bool + Sync),
+        rerun: &mut HeavyTxRerun<'_>,
+    ) -> UpfrontOutcome {
+        let read_ahead = &results.read_ahead;
+        let position = unit.first_position();
+        let Some(_running) = read_ahead.begin_upfront(position) else {
+            return UpfrontOutcome::Overtaken;
+        };
+        let overtaken = || stopped() || read_ahead.is_core0_active_or_past(position);
+        // Checked as the discovery ends, so the warming run that follows a `Done` never starts
+        // once execution has reached the transaction.
+        let finish = || {
+            if overtaken() {
+                UpfrontOutcome::Overtaken
+            } else {
+                UpfrontOutcome::Done
+            }
+        };
+        let gas_limit = unit.gas_limit();
+        let fetch_store = WarmingStore::until_executed(store.clone(), results, position);
+        let view_base = || -> Arc<dyn Database> { store.clone() };
+        let mut round_rerun = |view: Arc<DiscoveryDb>| rerun(view, &overtaken);
+        // Keys an earlier round found are missing again only when their fetch failed or the
+        // cache did not keep them: fetching them again would not warm them, and counting them
+        // would keep a discovery going on keys it cannot warm.
+        let mut seen = WarmMisses::default();
+        for round in 0..rounds {
+            if overtaken() {
+                return UpfrontOutcome::Overtaken;
+            }
+            let Some(mut misses) = read_ahead.discovery_round(
+                true,
+                RerunBudget::Upfront {
+                    read_ahead,
+                    gas: discovery_gas,
+                },
+                gas_limit,
+                &view_base,
+                &mut round_rerun,
+                &overtaken,
+            ) else {
+                return finish();
+            };
+            misses.retain_unseen(&mut seen);
+            let found = misses.len();
+            if found == 0 {
+                return finish();
+            }
+            let (misses, all_granted) = read_ahead.grant(true, misses);
+            read_ahead
+                .stats
+                .upfront_rounds
+                .fetch_add(1, Ordering::Relaxed);
+            add_stat(&read_ahead.stats.upfront_keys, misses.len());
+            add_stat(&read_ahead.stats.upfront_slots, misses.slots.len());
+            if !fetch_misses_in_chunks(&fetch_store, misses, &overtaken) {
+                return UpfrontOutcome::Overtaken;
+            }
+            if !upfront_round_continues(round, found, all_granted) {
+                return finish();
+            }
+        }
+        finish()
     }
 
     /// Warms units in parallel, each one finding its reads before it waits on the store.
@@ -7387,6 +9804,7 @@ impl LEVM {
         results: Option<&WarmedTxs>,
         discovery: bool,
         cold: bool,
+        sampler: &BlockReadSampler<'_>,
         discovery_gas: &DiscoveryGas,
         wave1_done: Option<&AtomicBool>,
     ) -> Result<(), EvmError> {
@@ -7420,15 +9838,21 @@ impl LEVM {
         // they were sorted: a parallel iterator would split the list and start halfway in.
         let next = std::sync::atomic::AtomicUsize::new(0);
         // A split-out transaction runs against the parent state, which is the state execution
-        // finds only for its sender's first transaction of the block.
+        // finds only for its sender's first transaction of the block (excluding senders that
+        // already had an earlier transaction in the warm-store head slice).
         let mut first_split: FxHashMap<Address, usize> = FxHashMap::default();
-        for unit in units.iter().filter(|unit| unit.split) {
+        for unit in units
+            .iter()
+            .filter(|unit| unit.split && !unit.prior_head_sender)
+        {
             let first = first_split.entry(unit.sender).or_insert(usize::MAX);
             *first = (*first).min(unit.first_position());
         }
         if let Some(results) = results {
             for unit in units.iter().filter(|unit| unit.split) {
-                if first_split.get(&unit.sender) != Some(&unit.first_position()) {
+                if unit.prior_head_sender
+                    || first_split.get(&unit.sender) != Some(&unit.first_position())
+                {
                     results.mark_needs_overlay_warm(unit.first_position());
                 }
             }
@@ -7439,26 +9863,71 @@ impl LEVM {
                         initcode_pool: &mut Vec<InitcodeBuffer>,
                         substate_pool: &mut Option<Substate>,
                         unit: &WarmUnit<'_>,
-                        passes: usize| {
+                        passes: usize,
+                        upfront: bool| {
+            // Keep the unfiltered block handle for Wave-1 read sampling so later units of a
+            // split heavy sender still feed the cold-store classifier even though their results
+            // are not published for reuse.
+            let block_results = results;
+            // For a tail unit whose sender already appeared in the head slice, capture results
+            // only if Core 0 has already committed that sender's expected starting nonce on the
+            // live overlay; otherwise warm caches/precompiles unchecked and let Wave 2 re-warm.
+            let prior_overlay_cid = if unit.prior_head_sender
+                && let Some(r) = results
+                && let Some(first_tx) = unit.txs.first()
+            {
+                let cid = r.overlay.commit_id.load(Ordering::Acquire);
+                if cid > 0
+                    && r.overlay
+                        .log
+                        .read()
+                        .ok()
+                        .and_then(|log| log.latest_account(unit.sender, cid))
+                        .is_some_and(|a| a.nonce == first_tx.nonce())
+                {
+                    Some(cid)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // A whole sender group runs each transaction after the ones before it, as execution
             // will, so its results are kept for execution to take.
             let results = results.filter(|_| {
-                !unit.split || first_split.get(&unit.sender) == Some(&unit.first_position())
+                if unit.prior_head_sender {
+                    prior_overlay_cid.is_some()
+                } else {
+                    !unit.split || first_split.get(&unit.sender) == Some(&unit.first_position())
+                }
             });
             let keep_results = results.is_some();
             // Without discovery a run reads the store itself, so each result is ready as its
             // transaction ends; a discovery pass only knows at its end whether it read the
             // parent state.
+            // After an up-front discovery, the warming run stops as soon as execution reaches the
+            // transaction, even inside a loop over state it already holds.
+            let run_stopped = || {
+                stopped()
+                    || (upfront
+                        && block_results.is_some_and(|block| {
+                            block
+                                .read_ahead
+                                .is_core0_active_or_past(unit.first_position())
+                        }))
+            };
             let mut run = |db: &mut GeneralizedDatabase,
                            disable_nonce_check: bool,
                            publish: bool,
                            using_parent_store: bool| {
                 let mut warmed = Vec::new();
                 let mut gas_used = 0_u64;
+                let mut completed = true;
                 for (tx_in_unit_idx, (tx, &position)) in
                     unit.txs.iter().zip(&unit.positions).enumerate()
                 {
                     if stopped() {
+                        completed = false;
                         break;
                     }
                     // Pre-populate `tx.hash`'s OnceLock on parallel warmer threads so execution
@@ -7474,20 +9943,39 @@ impl LEVM {
                         } else {
                             None
                         };
-                        // On a warm store (`passes == 0`), arm a Wave-1 read-ahead watch on heavy
-                        // single-tx units so cold monster txs (e.g. bulk ENS/airdrop) trigger
-                        // parallel batched discovery at t ~ 1.5ms instead of stalling Core 0 later.
-                        let _wave1_ra_watch = if passes == 0
+                        // Whenever running against the backing store (`publish == true`, both
+                        // warm-store ordinary Wave-1 and discovery fallbacks), sample Wave-1
+                        // backing-store reads for the cold-store classifier (even when `results`
+                        // is `None`, e.g. Amsterdam `--no-bal-prefetch --no-bal-parallel-exec`),
+                        // and trigger Wave-1 read-ahead on heavy single-tx units when `passes == 0`.
+                        let trigger_position = ((passes == 0 || upfront)
                             && publish
                             && unit.txs.len() == 1
                             && !unit.split
                             && tx.gas_limit() >= HEAVY_UNIT_GAS
-                            && in_flight.is_some()
-                        {
-                            results.map(|r| ReadAheadWatch::start_wave1(r, position))
+                            && in_flight.is_some())
+                        .then_some(position);
+                        let _wave1_ra_watch = if publish {
+                            block_results.map(|r| ReadAheadWatch::start_wave1(r, trigger_position))
                         } else {
                             None
                         };
+                        let _wave1_direct_scope = (publish && block_results.is_none()).then(|| {
+                            struct DirectWave1Scope<'a> {
+                                scope: ethrex_common::utils::backend_read_metrics::Scope,
+                                sampler: &'a BlockReadSampler<'a>,
+                            }
+                            impl Drop for DirectWave1Scope<'_> {
+                                fn drop(&mut self) {
+                                    let (disk, total) = self.scope.take();
+                                    self.sampler.record_wave1_reads(disk, total);
+                                }
+                            }
+                            DirectWave1Scope {
+                                scope: ethrex_common::utils::backend_read_metrics::Scope::enter(),
+                                sampler,
+                            }
+                        });
                         let coinbase_before = coinbase_balance(db, header.coinbase).ok();
                         db.tx_reads = Some(TxReads::default());
                         let result = Self::run_tx_in_block_with_cancel(
@@ -7507,7 +9995,7 @@ impl LEVM {
                             evm_config,
                             chain_id,
                             None,
-                            Some(&stopped),
+                            Some(&run_stopped),
                         );
                         match result {
                             Ok(Ok(report)) => {
@@ -7542,6 +10030,7 @@ impl LEVM {
                                     TxValidationError::InsufficientAccountFunds
                                 ) =>
                             {
+                                completed = false;
                                 drop(in_flight);
                                 if publish && let Some(results) = results {
                                     results.mark_needs_overlay_warm(position);
@@ -7549,6 +10038,7 @@ impl LEVM {
                                 db.tx_reads = None;
                             }
                             _ => {
+                                completed = false;
                                 drop(in_flight);
                                 db.tx_reads = None;
                                 gas_used = gas_used.saturating_add(tx.gas_limit());
@@ -7556,6 +10046,28 @@ impl LEVM {
                             }
                         }
                     }
+                    let _wave1_unchecked_watch = if publish {
+                        block_results.map(|r| ReadAheadWatch::start_wave1(r, None))
+                    } else {
+                        None
+                    };
+                    let _wave1_unchecked_direct_scope =
+                        (publish && block_results.is_none()).then(|| {
+                            struct DirectWave1Scope<'a> {
+                                scope: ethrex_common::utils::backend_read_metrics::Scope,
+                                sampler: &'a BlockReadSampler<'a>,
+                            }
+                            impl Drop for DirectWave1Scope<'_> {
+                                fn drop(&mut self) {
+                                    let (disk, total) = self.scope.take();
+                                    self.sampler.record_wave1_reads(disk, total);
+                                }
+                            }
+                            DirectWave1Scope {
+                                scope: ethrex_common::utils::backend_read_metrics::Scope::enter(),
+                                sampler,
+                            }
+                        });
                     let report = Self::run_tx_in_block_with_cancel(
                         tx,
                         unit.sender,
@@ -7573,17 +10085,61 @@ impl LEVM {
                         evm_config,
                         chain_id,
                         None,
-                        Some(&stopped),
+                        Some(&run_stopped),
                     );
                     gas_used = gas_used.saturating_add(match report {
                         Ok(Ok(r)) => r.gas_used,
-                        _ => tx.gas_limit(),
+                        _ => {
+                            completed = false;
+                            tx.gas_limit()
+                        }
                     });
                 }
-                (warmed, gas_used)
+                (warmed, gas_used, completed)
             };
             let unit_gas = unit.gas_limit();
-            for _ in 0..passes {
+            if upfront && let Some(block) = block_results {
+                let outcome = Self::discover_heavy_tx_up_front(
+                    block,
+                    unit,
+                    passes,
+                    &store,
+                    discovery_gas,
+                    &|| stopped() || passed(unit),
+                    &mut |view: Arc<DiscoveryDb>, stopped: &(dyn Fn() -> bool + Sync)| {
+                        let mut db =
+                            GeneralizedDatabase::new(WarmingStore::wrap(view, block_results));
+                        Self::run_tx_in_block_with_cancel(
+                            unit.txs[0],
+                            unit.sender,
+                            header,
+                            &mut db,
+                            vm_type,
+                            base_blob_fee_per_gas,
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                            &mut None,
+                            true,
+                            true,
+                            crypto,
+                            evm_config,
+                            chain_id,
+                            None,
+                            Some(stopped),
+                        )
+                    },
+                );
+                // Execution got to the transaction first: warming it now would only take cores
+                // and reads from what execution needs next.
+                if outcome == UpfrontOutcome::Overtaken {
+                    return;
+                }
+            }
+            // An up-front discovery replaces the passes below; the run that follows them reads
+            // what it found from the cache.
+            let passes = if upfront { 0 } else { passes };
+            for pass_idx in 0..passes {
                 if stopped() || passed(unit) {
                     return;
                 }
@@ -7591,10 +10147,20 @@ impl LEVM {
                     break;
                 }
                 let pass_start = std::time::Instant::now();
+                let probe_backend_scope =
+                    ethrex_common::utils::backend_read_metrics::Scope::enter();
                 let view = Arc::new(DiscoveryDb::new(store.clone()));
                 let mut db = GeneralizedDatabase::new(WarmingStore::wrap(view.clone(), results));
                 // Absent answers can leave the sender's nonce wrong.
-                let (warmed, pass_gas) = run(&mut db, true, false, true);
+                let (warmed, pass_gas, completed) = run(&mut db, true, false, true);
+                let (probe_disk_reads, probe_total_reads) = probe_backend_scope.take();
+                drop(probe_backend_scope);
+                if probe_total_reads > 0 {
+                    // Uncached `BLOCKHASH` header reads bypass `DiscoveryDb`'s miss sets; record
+                    // both fast and slow reads so slow lookups suppress warm-probe votes while
+                    // fast header reads remain in the Wave-1 denominator.
+                    sampler.record_wave1_reads(probe_disk_reads, probe_total_reads);
+                }
                 discovery_gas.settle(unit_gas, pass_gas);
                 if stopped() {
                     return;
@@ -7602,6 +10168,16 @@ impl LEVM {
                 let pass_elapsed = pass_start.elapsed();
                 let misses = view.take_misses();
                 if misses.is_empty() {
+                    // Count completed first-pass zero-miss hits on pre-block carried-cache keys
+                    // as warm-store evidence (requiring every tx in the unit to finish executing
+                    // with no slow backing-store header reads so validation halts, early aborts,
+                    // or cold `BLOCKHASH` reads never vote warm).
+                    if pass_idx == 0 && completed && probe_disk_reads == 0 {
+                        let observed = view.observed_reads();
+                        if observed > 0 {
+                            sampler.record_warm_probe(observed);
+                        }
+                    }
                     // Only discard a zero-miss parent-state run if an earlier tx actually
                     // invalidated one of its reads in the live overlay (avoid throwing away
                     // non-conflicting transactions just because `prepare_block` set `cid == 1`).
@@ -7627,12 +10203,12 @@ impl LEVM {
                     }
                     if let Some(writes) = writes {
                         let (slots, accounts) = speculative_writes(&db);
-                        writes(slots, accounts);
+                        writes(WarmWritesEvent::Batch { slots, accounts });
                     }
                     return;
                 }
                 let miss_count = misses.len();
-                fetch_misses(&store, misses);
+                fetch_misses(&store, misses, FetchSampling::Global(sampler), false);
                 if pass_elapsed >= std::time::Duration::from_millis(DISCOVERY_SLOW_PASS_MS)
                     && miss_count < DISCOVERY_MIN_SLOW_PASS_MISSES
                 {
@@ -7642,43 +10218,69 @@ impl LEVM {
             // Only read through `OverlayDb` once user transactions have committed (`cid > 1`),
             // avoiding `overlay.log.read()` contention on Core 0 when only `prepare_block`
             // system contracts (`cid == 1`) have published.
-            let mut db = if let Some(results) = results
+            let (base_store, using_parent_store): (Arc<dyn Database>, bool) = if let Some(cid) =
+                prior_overlay_cid
+                && let Some(results) = results
+            {
+                (
+                    Arc::new(OverlayDb::new(store.clone(), results.overlay.clone(), cid)),
+                    false,
+                )
+            } else if let Some(results) = results
                 && unit.txs.len() == 1
                 && !unit.split
             {
                 let cid = results.overlay.commit_id.load(Ordering::Acquire);
                 if cid > 1 {
-                    GeneralizedDatabase::new(Arc::new(OverlayDb::new(
-                        store.clone(),
-                        results.overlay.clone(),
-                        cid,
-                    )))
+                    (
+                        Arc::new(OverlayDb::new(store.clone(), results.overlay.clone(), cid)),
+                        true,
+                    )
                 } else {
-                    GeneralizedDatabase::new(store.clone())
+                    (store.clone(), true)
                 }
             } else {
-                GeneralizedDatabase::new(store.clone())
+                (store.clone(), true)
             };
-            let _ = run(&mut db, unit.split, true, true);
+            // After an up-front discovery the run neither starts nor keeps reading once execution
+            // has reached the transaction, which it may have done since the discovery ended:
+            // execution would be running it beside the run. The guard sits outside the overlay,
+            // so reads the overlay answers stop too.
+            let run_store = match block_results {
+                Some(block) if upfront => {
+                    match WarmingStore::until_reached(base_store, block, unit.first_position()) {
+                        Some(run_store) => run_store,
+                        None => return,
+                    }
+                }
+                _ => base_store,
+            };
+            let mut db = GeneralizedDatabase::new(run_store);
+            let disable_nonce_check =
+                prior_overlay_cid.is_none() && (unit.split || unit.prior_head_sender);
+            let _ = run(&mut db, disable_nonce_check, true, using_parent_store);
             if let Some(writes) = writes
                 && !stopped()
             {
                 let (slots, accounts) = speculative_writes(&db);
-                writes(slots, accounts);
+                writes(WarmWritesEvent::Batch { slots, accounts });
             }
         };
         // Units are taken in block order, except that a subset of lanes start on the heaviest
-        // units — prioritizing heavy transactions in the first 32 positions ahead of late-block
-        // heavy transactions so top-of-block MEV bundles are warmed before Core 0 reaches them.
-        const HEAD_PRIORITY_POS: usize = 32;
+        // units (see [`heavy_unit_priority`]).
         let mut heavy: Vec<usize> = (0..units.len())
             .filter(|&i| units[i].gas_limit() >= HEAVY_UNIT_GAS)
             .collect();
         heavy.sort_by_key(|&i| {
-            (
-                units[i].first_position() >= HEAD_PRIORITY_POS,
-                std::cmp::Reverse(units[i].gas_limit()),
-            )
+            let unit = &units[i];
+            let (_, upfront) = unit_discovery_passes(
+                discovery,
+                discover,
+                results.is_some() && unit.txs.len() == 1 && !unit.split,
+                unit.gas_limit(),
+                false,
+            );
+            heavy_unit_priority(unit.first_position(), unit.gas_limit(), upfront)
         });
         let claimed: Vec<std::sync::atomic::AtomicBool> = units
             .iter()
@@ -7739,27 +10341,27 @@ impl LEVM {
                         && (!results.is_in_flight(position)
                             || read_ahead.is_core0_active_or_past(position)))
             };
-            let fetch_store = WarmingStore::until_executed(store.clone(), results, position);
-            for _ in 0..max_rounds {
+            // An up-front discovery of this transaction may still be running: wait for it rather
+            // than run a second discovery beside it, then read ahead for whatever it left.
+            while read_ahead.upfront_running(position) {
                 if ra_stopped() {
                     return;
                 }
-                let Some(gas_guard) = read_ahead.take_gas(is_wave1, gas_limit) else {
-                    stats.refused_gas.fetch_add(1, Ordering::Relaxed);
-                    return;
-                };
+                std::thread::sleep(UPFRONT_WAIT_RECHECK);
+            }
+            let fetch_store = WarmingStore::until_executed(store.clone(), results, position);
+            let view_base = || -> Arc<dyn Database> {
                 let committed = results.overlay.commit_id.load(Ordering::Acquire);
-                let view = Arc::new(DiscoveryDb::new(Arc::new(OverlayDb::new(
+                Arc::new(OverlayDb::new(
                     store.clone(),
                     results.overlay.clone(),
                     committed,
-                ))));
-                let mut db = GeneralizedDatabase::new(WarmingStore::until_executed(
-                    view.clone(),
-                    results,
-                    position,
-                ));
-                let report = Self::run_tx_in_block_with_cancel(
+                ))
+            };
+            let mut rerun = |view: Arc<DiscoveryDb>| {
+                let mut db =
+                    GeneralizedDatabase::new(WarmingStore::until_executed(view, results, position));
+                Self::run_tx_in_block_with_cancel(
                     tx,
                     sender,
                     header,
@@ -7777,36 +10379,39 @@ impl LEVM {
                     chain_id,
                     None,
                     Some(&ra_stopped),
-                );
-                let used = match report {
-                    Ok(Ok(r)) => r.gas_used,
-                    _ => gas_limit,
-                };
-                gas_guard.settle(used);
+                )
+            };
+            for _ in 0..max_rounds {
                 if ra_stopped() {
                     return;
                 }
-                let mut misses = view.take_misses();
+                let Some(misses) = read_ahead.discovery_round(
+                    is_wave1,
+                    read_ahead.lane_gas(is_wave1),
+                    gas_limit,
+                    &view_base,
+                    &mut rerun,
+                    &ra_stopped,
+                ) else {
+                    return;
+                };
                 let found = misses.len();
                 if found == 0 {
                     return;
                 }
-                let wanted = misses.slots.len();
-                let granted = read_ahead.claim_slots(is_wave1, wanted);
-                if granted < wanted {
-                    stats.refused_slots.fetch_add(1, Ordering::Relaxed);
-                    misses.slots = misses.slots.into_iter().take(granted).collect();
-                }
+                let (misses, all_granted) = read_ahead.grant(is_wave1, misses);
                 stats.rounds.fetch_add(1, Ordering::Relaxed);
-                add_stat(&stats.slots, granted);
+                add_stat(&stats.slots, misses.slots.len());
                 add_stat(&stats.accounts, misses.accounts.len());
                 let start = std::time::Instant::now();
-                fetch_misses(&fetch_store, misses);
+                // Tier-3 only triggers on cold outlier txs; never let it vote in the global
+                // cold-store classifier and trip full-block cold discovery on later blocks.
+                fetch_misses(&fetch_store, misses, FetchSampling::LocalOnly, true);
                 add_stat(
                     &stats.io_nanos,
                     usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX),
                 );
-                if found < READ_AHEAD_MIN_ROUND_MISSES || granted < wanted {
+                if found < READ_AHEAD_MIN_ROUND_MISSES || !all_granted {
                     return;
                 }
             }
@@ -7836,25 +10441,15 @@ impl LEVM {
                         return;
                     }
                 }
-                // While reads come from memory, discovery passes only burn CPU rerunning warm
-                // transactions (and any genuinely cold heavy tx is caught on-demand by Tier-3
-                // `ReadAhead`). Keep a single lightweight probe every `DISCOVERY_PROBE_EVERY`
-                // units so `DISK_READ_SHARE_PPM` stays current.
-                let unit_gas = unit.gas_limit();
-                let passes = if discover {
-                    if unit_gas >= HEAVY_DISCOVERY_GAS {
-                        HEAVY_DISCOVERY_PASSES
-                    } else {
-                        DISCOVERY_PASSES
-                    }
-                } else if discovery
-                    && i.is_multiple_of(DISCOVERY_PROBE_EVERY)
-                    && unit_gas < WARM_PROBE_MAX_GAS
-                {
-                    1
-                } else {
-                    0
-                };
+                // A tail unit whose sender also sent a head transaction is not a warm-store
+                // probe: its run does not read the parent state alone.
+                let (passes, upfront) = unit_discovery_passes(
+                    discovery,
+                    discover,
+                    results.is_some() && unit.txs.len() == 1 && !unit.split,
+                    unit.gas_limit(),
+                    !unit.prior_head_sender && i.is_multiple_of(DISCOVERY_PROBE_EVERY),
+                );
                 warm_one(
                     &mut stack_pool,
                     &mut memory_pool,
@@ -7862,6 +10457,7 @@ impl LEVM {
                     &mut substate_pool,
                     unit,
                     passes,
+                    upfront,
                 );
             };
             if lane < heavy_lane_workers {
@@ -7880,12 +10476,16 @@ impl LEVM {
                 take(i);
             }
             // As soon as half the workers finish Wave 1, all units have been claimed and
-            // spare global Rayon cores are free — release the concurrent merkleizer immediately
-            // rather than waiting on a single straggler heavy transaction.
-            if wave1_finished.fetch_add(1, Ordering::AcqRel) + 1 == wave1_signal_at
-                && let Some(done) = wave1_done
-            {
-                done.store(true, Ordering::Release);
+            // spare global Rayon cores are free — flush any pending speculative trie-warm
+            // batch first, then release the concurrent merkleizer immediately rather than
+            // waiting on a single straggler heavy transaction.
+            if wave1_finished.fetch_add(1, Ordering::AcqRel) + 1 == wave1_signal_at {
+                if let Some(writes) = writes {
+                    writes(WarmWritesEvent::Flush);
+                }
+                if let Some(done) = wave1_done {
+                    done.store(true, Ordering::Release);
+                }
             }
         };
         let run_wave1 = || {
@@ -7895,6 +10495,11 @@ impl LEVM {
                     scope.spawn(move |_| worker(i));
                 }
             });
+            // Flush any partial coalesced speculative trie-warm batch immediately as Wave-1
+            // completes (before joining Tier-3 read-ahead or Wave-2 workers).
+            if let Some(writes) = writes {
+                writes(WarmWritesEvent::Flush);
+            }
             // Release the global Rayon pool immediately for the concurrent merkleizer.
             if let Some(done) = wave1_done {
                 done.store(true, Ordering::Release);
@@ -8103,7 +10708,11 @@ impl LEVM {
         should_stop: &(dyn Fn() -> bool + Sync),
         vm_should_stop: &(dyn Fn() -> bool + Sync),
         captured: Option<&PrewarmedTxMap>,
+        max_workers: Option<usize>,
     ) -> Result<(), EvmError> {
+        if units.is_empty() {
+            return Ok(());
+        }
         // Block-invariant EVM config + chain id, computed once and shared (by copy)
         // across the parallel warming workers.
         let chain_config = store.get_chain_config()?;
@@ -8114,31 +10723,39 @@ impl LEVM {
         let prewarm_env = (evm_config.fork < Fork::Amsterdam && matches!(vm_type, VMType::L1))
             .then(|| PrewarmHeaderEnv::from_header(header, base_blob_fee_per_gas));
 
-        // Parallel across units, sequential within each unit. The stack pool is reused across
-        // all units a worker handles (it is `Send`).
-        units
-            .into_par_iter()
-            .for_each_with(Vec::with_capacity(STACK_LIMIT), |stack_pool, unit| {
+        let next = AtomicUsize::new(0);
+        let rayon_threads = rayon::current_num_threads();
+        // When `max_workers` is set (inter-slot mempool prewarmer), reserve at least one global
+        // Rayon worker for incoming block imports so an in-flight synchronous store read cannot
+        // occupy the entire global pool; if only <= 1 prewarm worker fits, run inline on the
+        // calling coordinator thread (`mempool_prewarmer`) without touching global Rayon.
+        let num_workers = match max_workers {
+            Some(limit) => limit.min(rayon_threads.saturating_sub(1)).min(units.len()),
+            None => rayon_threads.min(units.len()).max(1),
+        };
+        let run_worker = || {
+            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+            let mut memory_pool = Vec::with_capacity(1);
+            let mut initcode_pool = Vec::new();
+            let mut substate_pool: Option<Substate> = None;
+            loop {
                 if should_stop() {
                     return;
                 }
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(unit) = units.get(idx) else {
+                    return;
+                };
                 if let Some(map) = captured
                     && prewarm_env.is_some()
                     && unit.txs.iter().all(|tx| map.contains(&tx.hash(crypto)))
                 {
-                    return;
+                    continue;
                 }
-                // Memory holds an `Rc` (not `Send`), so its pool can't ride the `for_each_with`
-                // init; keep it local to this unit's run, where it still amortizes the buffer
-                // alloc across the unit's txs.
-                let mut memory_pool = Vec::with_capacity(1);
-                // Local to the unit like `memory_pool`, reused across the unit's txs.
-                let mut initcode_pool = Vec::new();
-                let mut substate_pool: Option<Substate> = None;
-                // Each unit gets its own db instance for state propagation
+                // Each unit gets its own db instance for state propagation.
                 let mut group_db = GeneralizedDatabase::new(store.clone());
                 let mut prev_ok = true;
-                for (tx_in_unit_idx, tx) in unit.txs.into_iter().enumerate() {
+                for (tx_in_unit_idx, &tx) in unit.txs.iter().enumerate() {
                     if should_stop() {
                         return;
                     }
@@ -8156,7 +10773,7 @@ impl LEVM {
                             &mut group_db,
                             vm_type,
                             base_blob_fee_per_gas,
-                            stack_pool,
+                            &mut stack_pool,
                             &mut memory_pool,
                             &mut initcode_pool,
                             &mut substate_pool,
@@ -8211,7 +10828,7 @@ impl LEVM {
                         &mut group_db,
                         vm_type,
                         base_blob_fee_per_gas,
-                        stack_pool,
+                        &mut stack_pool,
                         &mut memory_pool,
                         &mut initcode_pool,
                         &mut substate_pool,
@@ -8226,7 +10843,17 @@ impl LEVM {
                         Some(vm_should_stop),
                     );
                 }
+            }
+        };
+        if num_workers <= 1 {
+            run_worker();
+        } else {
+            rayon::scope(|scope| {
+                for _ in 0..num_workers {
+                    scope.spawn(|_| run_worker());
+                }
             });
+        }
         Ok(())
     }
 
@@ -8275,8 +10902,8 @@ impl LEVM {
                 return Ok(());
             }
             let addresses: Vec<Address> = chunk.iter().map(|ac| ac.address).collect();
-            let code_hashes = store
-                .prefetch_accounts_batched(&addresses)
+            let (code_hashes, _) = store
+                .prefetch_accounts_batched(&addresses, false)
                 .map_err(|e| EvmError::Custom(format!("prefetch_accounts_batched: {e}")))?;
             if !cancelled.load(Ordering::Relaxed) && !code_hashes.is_empty() {
                 let _ = store.prefetch_codes(&code_hashes);
@@ -11885,22 +14512,50 @@ mod reuse_tests {
         }
 
         // Case 5: lightweight txs (< IN_FLIGHT_WAIT_MIN_GAS) never park waiting even with a
-        // fresh positive block wait budget, while heavy txs respect both per-tx and block caps.
+        // fresh positive block wait budget, while heavy txs scale linearly with gas and respect
+        // both per-tx and block caps.
         let fresh = WarmedTxs::new(1);
         assert_eq!(fresh.wait_timeout_for(21_000), None);
         assert_eq!(
             fresh.wait_timeout_for(IN_FLIGHT_WAIT_MIN_GAS),
-            Some(IN_FLIGHT_WAIT_BUDGET)
+            Some(IN_FLIGHT_WAIT_MIN_BUDGET)
+        );
+        assert_eq!(
+            fresh.wait_timeout_for(2_000_000),
+            Some(std::time::Duration::from_millis(1))
+        );
+        assert_eq!(
+            fresh.wait_timeout_for(30_000_000),
+            Some(IN_FLIGHT_WAIT_MAX_BUDGET)
         );
         fresh
             .wait_budget_ns_left
             .store(1_000_000, Ordering::Relaxed);
         assert_eq!(
-            fresh.wait_timeout_for(1_000_000),
+            fresh.wait_timeout_for(8_000_000),
             Some(std::time::Duration::from_millis(1))
         );
         fresh.wait_budget_ns_left.store(0, Ordering::Relaxed);
-        assert_eq!(fresh.wait_timeout_for(1_000_000), None);
+        assert_eq!(fresh.wait_timeout_for(8_000_000), None);
+
+        // Case 6: freshly-started in-flight slot (< IN_FLIGHT_MIN_ELAPSED) bails out immediately
+        // without blocking Core 0 or consuming block wait budget. Pin `in_flight_started` ahead
+        // of `Instant::now()` so `saturating_duration_since` is deterministically zero even under
+        // scheduler jitter.
+        let fresh_slots = WarmedTxs::new(1);
+        let _guard_new = fresh_slots.try_begin_in_flight(0).unwrap();
+        {
+            let mut slot = fresh_slots.slots[0].slot.lock().unwrap();
+            slot.in_flight_started =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        }
+        let before_budget = fresh_slots.wait_budget_ns_left.load(Ordering::Relaxed);
+        assert!(fresh_slots.take_or_wait(0, 8_000_000).is_none());
+        assert_eq!(fresh_slots.slots[0].waiters.load(Ordering::Acquire), 0);
+        assert_eq!(
+            fresh_slots.wait_budget_ns_left.load(Ordering::Relaxed),
+            before_budget
+        );
     }
 
     #[cfg(feature = "rayon")]
@@ -12008,7 +14663,7 @@ mod reuse_tests {
         ra.post_wave1(10);
         ra.arm(0);
         for _ in 0..READ_AHEAD_AFTER_COLD_READS {
-            ra.count_store_read(true);
+            ra.count_store_read(true, true, true);
         }
 
         // Core-0 post MUST be drained strictly before Wave-1 post.
@@ -12066,5 +14721,2082 @@ mod reuse_tests {
         assert_eq!(background_io_threads(4), 2);
         assert_eq!(background_io_threads(12), 3);
         assert_eq!(background_io_threads(32), 4);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn cold_store_classifier_recovers_and_resists_single_block_outliers() {
+        let classifier = ColdStoreClassifier::new();
+        // Cold start begins in cold mode.
+        assert!(classifier.is_cold());
+
+        // Cache-only warm probes (zero misses with observed reads) decay cold-start back to warm.
+        for block in 1..=8 {
+            let sampler = classifier.block_sampler(block);
+            for _ in 0..8 {
+                sampler.record_warm_probe(16);
+            }
+            sampler.finish();
+        }
+        assert!(
+            !classifier.is_cold(),
+            "warm cache-hit probes must recover from cold start"
+        );
+        assert!(classifier.disk_share_ppm() <= COLD_STORE_SHARE_PPM);
+
+        // Drain EWMA close to zero, then simulate one noisy outlier block hitting slow batches.
+        for block in 9..=20 {
+            let sampler = classifier.block_sampler(block);
+            for _ in 0..8 {
+                sampler.record_warm_probe(16);
+            }
+            sampler.finish();
+        }
+        let noisy = classifier.block_sampler(21);
+        for _ in 0..10 {
+            noisy.record_batch(std::time::Duration::from_millis(5), 32);
+        }
+        noisy.finish();
+        assert!(
+            !classifier.is_cold(),
+            "a single noisy block must not re-enter cold mode"
+        );
+
+        // A warm-only follow-up block (even with a single 4-step probe leaving EWMA > 250k)
+        // must NOT count as a second cold-evidence block and clears prior single-block evidence.
+        let follow = classifier.block_sampler(22);
+        follow.record_warm_probe(4);
+        follow.finish();
+        assert!(
+            !classifier.is_cold(),
+            "a warm-only follow-up block must not trip cold re-entry"
+        );
+        // Drain back down before testing sustained cold blocks.
+        for block in 23..=30 {
+            let warm_blk = classifier.block_sampler(block);
+            for _ in 0..8 {
+                warm_blk.record_warm_probe(16);
+            }
+            warm_blk.finish();
+        }
+        assert!(!classifier.is_cold());
+
+        // Sustained cold reads across distinct blocks DO re-enter cold mode even when static
+        // prefetch reports fast warm account batches in the same block (separate quotas).
+        for block in 31..=35 {
+            let cold_blk = classifier.block_sampler(block);
+            for _ in 0..8 {
+                cold_blk.record_static_batch(std::time::Duration::from_micros(5), 32);
+            }
+            for _ in 0..10 {
+                cold_blk.record_batch(std::time::Duration::from_millis(5), 32);
+            }
+            cold_blk.finish();
+        }
+        assert!(
+            classifier.is_cold(),
+            "sustained cold reads across distinct blocks must re-enter cold mode"
+        );
+
+        // Even when a lightweight probe hits cache, Core-0's reserved execution-read quota
+        // still records sustained cold execution reads on unprobed transactions.
+        let exec_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = exec_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!exec_cls.is_cold());
+        for block in 21..=45 {
+            let s = exec_cls.block_sampler(block);
+            s.record_warm_probe(2);
+            s.record_execution_reads(16, 16);
+            s.finish();
+        }
+        assert!(
+            exec_cls.is_cold(),
+            "sustained cold Core-0 reads must re-enter cold mode despite cached probes"
+        );
+
+        // Early fast discovery batches cannot exhaust the discovery quota and hide later cold
+        // batches in the same block: whole-block proportional sampling still re-enters cold mode.
+        let late_cold_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = late_cold_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!late_cold_cls.is_cold());
+        for block in 21..=26 {
+            let s = late_cold_cls.block_sampler(block);
+            // 3 fast batches (= 12 weight) followed by 9 slow disk batches (= 36 weight -> 75% disk).
+            for _ in 0..3 {
+                s.record_batch(std::time::Duration::from_micros(5), 16);
+            }
+            for _ in 0..9 {
+                s.record_batch(std::time::Duration::from_millis(5), 16);
+            }
+            s.finish();
+        }
+        assert!(
+            late_cold_cls.is_cold(),
+            "later disk batches after early fast batches must still drive cold re-entry"
+        );
+
+        // Even below `MIN_EXECUTION_READS` (e.g. 7/7 disk reads) or below the 25% execution ratio
+        // (e.g. 2/20 disk reads), any Core-0 disk read suppresses deferred zero-miss cache-hit votes.
+        let low_count_cls = ColdStoreClassifier::new();
+        let start_ppm = low_count_cls.disk_share_ppm();
+        let s = low_count_cls.block_sampler(1);
+        s.record_warm_probe(16);
+        s.record_execution_reads(7, 7);
+        s.finish();
+        assert_eq!(
+            low_count_cls.disk_share_ppm(),
+            start_ppm,
+            "sub-threshold Core-0 disk reads must still suppress deferred zero-miss warm steps"
+        );
+
+        let low_ratio_cls = ColdStoreClassifier::new();
+        let s1 = low_ratio_cls.block_sampler(1);
+        s1.record_execution_reads(2, 20);
+        s1.finish();
+        let exec_only_ppm = low_ratio_cls.disk_share_ppm();
+
+        let low_ratio_with_probe_cls = ColdStoreClassifier::new();
+        let s2 = low_ratio_with_probe_cls.block_sampler(1);
+        s2.record_warm_probe(16);
+        s2.record_execution_reads(2, 20);
+        s2.finish();
+        assert_eq!(
+            low_ratio_with_probe_cls.disk_share_ppm(),
+            exec_only_ppm,
+            "Core-0 disk reads below 25% must still suppress deferred zero-miss warm steps"
+        );
+
+        // Even when fast timed discovery batches fill all 12 discovery steps, sustained cold
+        // Core-0 execution reads must still re-enter cold mode (never trapped at 4 / 16 = 250k ppm)
+        // WITHOUT letting the 12 warm discovery steps amplify the cold update past 4 steps/block.
+        let exec_vs_batches_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = exec_vs_batches_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!exec_vs_batches_cls.is_cold());
+        let exec_only_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = exec_only_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        let s_mixed = exec_vs_batches_cls.block_sampler(21);
+        for _ in 0..4 {
+            s_mixed.record_batch(std::time::Duration::from_micros(5), 16);
+        }
+        s_mixed.record_execution_reads(16, 16);
+        s_mixed.finish();
+        let s_exec = exec_only_cls.block_sampler(21);
+        s_exec.record_execution_reads(16, 16);
+        s_exec.finish();
+        assert_eq!(
+            exec_vs_batches_cls.disk_share_ppm(),
+            exec_only_cls.disk_share_ppm(),
+            "warm discovery samples must not amplify a cold Core-0 execution override beyond its step budget"
+        );
+        for block in 22..=32 {
+            let s = exec_vs_batches_cls.block_sampler(block);
+            for _ in 0..4 {
+                s.record_batch(std::time::Duration::from_micros(5), 16);
+            }
+            s.record_execution_reads(16, 16);
+            s.finish();
+        }
+        assert!(
+            exec_vs_batches_cls.is_cold(),
+            "sustained cold Core-0 reads must re-enter cold mode despite fast timed discovery batches"
+        );
+
+        // Monotonic rounding toward the target must converge cleanly on both sides of the
+        // 250,000 ppm cutoff (no integer-truncation dead band).
+        let boundary_down = ColdStoreClassifier::new();
+        for block in 1..=80 {
+            boundary_down.commit_block(block, COLD_STORE_SHARE_PPM, 12, 0, 12);
+        }
+        assert!(
+            !boundary_down.is_cold(),
+            "sustained 250,000 ppm target from cold must reach <= 250,000 and exit cold mode"
+        );
+
+        let boundary_up = ColdStoreClassifier::new();
+        for block in 1..=30 {
+            boundary_up.commit_block(block, 0, 12, 0, 12);
+        }
+        assert!(!boundary_up.is_cold());
+        for block in 31..=120 {
+            boundary_up.commit_block(block, COLD_STORE_SHARE_PPM + 25, 12, 3, 9);
+        }
+        assert!(
+            boundary_up.is_cold(),
+            "sustained 250,025 ppm target from warm must cross > 250,000 and re-enter cold mode"
+        );
+
+        // Even when Core 0 makes < 8 reads and no discovery batches run (e.g. all units exceed
+        // `WARM_PROBE_MAX_GAS`), sustained cold ordinary Wave-1 reads still re-enter cold mode.
+        let wave1_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = wave1_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!wave1_cls.is_cold());
+        for block in 21..=30 {
+            let s = wave1_cls.block_sampler(block);
+            s.record_execution_reads(0, 3);
+            s.record_wave1_reads(16, 16);
+            s.finish();
+        }
+        assert!(
+            wave1_cls.is_cold(),
+            "sustained cold ordinary Wave-1 reads must re-enter cold mode even when Core 0 has < 8 reads"
+        );
+
+        // A block filling all four sources (12 + 8 + 4 + 4 = 28) must still be capped at
+        // `MAX_CLASSIFIER_STEPS_PER_BLOCK` (24) EWMA steps.
+        let capped_cls = ColdStoreClassifier::new();
+        let s = capped_cls.block_sampler(1);
+        for _ in 0..4 {
+            s.record_batch(std::time::Duration::from_micros(5), 16);
+            s.record_static_batch(std::time::Duration::from_micros(5), 16);
+        }
+        s.record_execution_reads(0, 16);
+        s.record_wave1_reads(0, 16);
+        s.finish();
+
+        let ref_cls = ColdStoreClassifier::new();
+        ref_cls.commit_block(
+            1,
+            0,
+            MAX_CLASSIFIER_STEPS_PER_BLOCK,
+            0,
+            MAX_CLASSIFIER_STEPS_PER_BLOCK,
+        );
+        assert_eq!(
+            capped_cls.disk_share_ppm(),
+            ref_cls.disk_share_ppm(),
+            "combined four-source block update must never exceed MAX_CLASSIFIER_STEPS_PER_BLOCK"
+        );
+
+        // A warm-leaning follow-up block (effective target <= 250k ppm) with one slow discovery
+        // key must NOT advance the cold-reentry streak even if the decaying EWMA is still > 250k.
+        let mixed_follow_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = mixed_follow_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!mixed_follow_cls.is_cold());
+        // Push EWMA above 250k on block 21 (first cold-evidence block).
+        mixed_follow_cls.commit_block(21, 1_000_000, 24, 24, 0);
+        assert!(mixed_follow_cls.disk_share_ppm() > COLD_STORE_SHARE_PPM);
+        assert!(!mixed_follow_cls.is_cold());
+        // Block 22 has 1 slow discovery key (weight 1 -> disc_disk_steps=1) plus 8 warm exec+wave1
+        // steps -> effective target = 1/9 = 111k ppm <= 250k; must NOT re-enter cold mode.
+        let s22 = mixed_follow_cls.block_sampler(22);
+        s22.record_batch(std::time::Duration::from_millis(5), 1);
+        s22.record_execution_reads(0, 16);
+        s22.record_wave1_reads(0, 16);
+        s22.finish();
+        assert!(
+            !mixed_follow_cls.is_cold(),
+            "a warm-leaning follow-up block (target <= 250k ppm) must not trip cold re-entry"
+        );
+
+        // When discovery batches are already cold enough to put `weighted_ppm > 250k`, colder
+        // Core-0 reads must NEVER slow down cold recovery compared to warm Core-0 reads.
+        let both_cold = ColdStoreClassifier::new();
+        let warm_exec = ColdStoreClassifier::new();
+        for cls in [&both_cold, &warm_exec] {
+            for block in 1..=20 {
+                let s = cls.block_sampler(block);
+                for _ in 0..8 {
+                    s.record_warm_probe(16);
+                }
+                s.finish();
+            }
+        }
+        let s_both = both_cold.block_sampler(21);
+        for _ in 0..3 {
+            s_both.record_batch(std::time::Duration::from_millis(5), 16);
+        }
+        s_both.record_batch(std::time::Duration::from_micros(5), 16);
+        s_both.record_execution_reads(16, 16);
+        s_both.finish();
+
+        let s_warm_exec = warm_exec.block_sampler(21);
+        for _ in 0..3 {
+            s_warm_exec.record_batch(std::time::Duration::from_millis(5), 16);
+        }
+        s_warm_exec.record_batch(std::time::Duration::from_micros(5), 16);
+        s_warm_exec.record_execution_reads(0, 16);
+        s_warm_exec.finish();
+
+        assert!(
+            both_cold.disk_share_ppm() > warm_exec.disk_share_ppm(),
+            "colder Core-0 execution reads must never advance EWMA less than warm Core-0 reads"
+        );
+
+        // Sweeping Core-0 disk reads across the 250,000 ppm weighted boundary (e.g. 12/16 vs
+        // 14/16 with 12 discovery steps at 6.25% disk from prior EWMA 240,000 ppm) must be
+        // strictly monotonic non-decreasing with no downward jump.
+        let mut prev_share = 0u64;
+        for exec_disk in 0..=16u64 {
+            let cls = ColdStoreClassifier::new();
+            cls.disk_share_ppm.store(240_000, Ordering::Relaxed);
+            cls.cold_mode.store(false, Ordering::Relaxed);
+            let s = cls.block_sampler(40);
+            s.record_batch(std::time::Duration::from_millis(5), 1);
+            for _ in 0..3 {
+                s.record_batch(std::time::Duration::from_micros(5), 5);
+            }
+            s.record_execution_reads(exec_disk, 16);
+            s.finish();
+            let next_share = cls.disk_share_ppm();
+            assert!(
+                next_share >= prev_share,
+                "EWMA must be monotonic in Core-0 disk reads: {exec_disk}/16 gave {next_share} < {prev_share}"
+            );
+            prev_share = next_share;
+        }
+
+        // Sweeping Wave-1 disk reads while Core 0 is already 16/16 cold must also be monotonic
+        // both below and above the Wave-1 target (no dilution when Wave-1 enters the override set).
+        for initial_share in [200_000u64, 700_000u64] {
+            let mut prev = 0u64;
+            for wave1_disk in 0..=16u64 {
+                let cls = ColdStoreClassifier::new();
+                cls.disk_share_ppm.store(initial_share, Ordering::Relaxed);
+                cls.cold_mode.store(false, Ordering::Relaxed);
+                let s = cls.block_sampler(41);
+                for _ in 0..4 {
+                    s.record_batch(std::time::Duration::from_micros(5), 16);
+                }
+                s.record_execution_reads(16, 16);
+                s.record_wave1_reads(wave1_disk, 16);
+                s.finish();
+                let next = cls.disk_share_ppm();
+                assert!(
+                    next >= prev,
+                    "EWMA must be monotonic in Wave-1 disk reads (init {initial_share}): {wave1_disk}/16 gave {next} < {prev}"
+                );
+                prev = next;
+            }
+        }
+
+        // Fixed-point batch weight scaling must preserve exact fractional ratios across the 25%
+        // cutoff even when each batch is clamped to `MAX_CLASSIFIER_STEPS_PER_SAMPLE` (4):
+        // persistent 2/6 (33.3%) slow trie batches must cross 250,000 ppm and re-enter cold mode.
+        let ratio_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = ratio_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!ratio_cls.is_cold());
+        for block in 21..=60 {
+            let s = ratio_cls.block_sampler(block);
+            for _ in 0..4 {
+                s.record_batch_counts(
+                    ethrex_common::utils::backend_read_metrics::BatchReadCounts {
+                        disk: 2,
+                        warm: 4,
+                    },
+                );
+            }
+            s.finish();
+        }
+        assert!(
+            ratio_cls.is_cold(),
+            "sustained 2/6 (33.3%) slow batches must preserve ratio and re-enter cold mode"
+        );
+
+        // Splitting eight slow point reads across Core 0 (4/4) and Wave 1 (4/4) with no discovery
+        // batches must meet the combined eight-read minimum and re-enter cold mode.
+        let split_cls = ColdStoreClassifier::new();
+        for block in 1..=20 {
+            let s = split_cls.block_sampler(block);
+            for _ in 0..8 {
+                s.record_warm_probe(16);
+            }
+            s.finish();
+        }
+        assert!(!split_cls.is_cold());
+        for block in 21..=35 {
+            let s = split_cls.block_sampler(block);
+            s.record_execution_reads(4, 4);
+            s.record_wave1_reads(4, 4);
+            s.finish();
+        }
+        assert!(
+            split_cls.is_cold(),
+            "4/4 slow Core-0 reads + 4/4 slow Wave-1 reads must meet the combined 8-read minimum"
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn warm_io_channel_drains_priority_before_best_effort() {
+        let ch = WarmIoChannel::new(4, 2, 1);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let push = |label: &'static str, priority: bool| {
+            let order = order.clone();
+            ch.try_send(
+                Box::new(move || order.lock().unwrap().push(label)),
+                priority,
+            )
+        };
+
+        assert!(push("be1", false));
+        assert!(push("be2", false));
+        // Best-effort lane is full (cap=2), but priority lane still accepts carry jobs.
+        assert!(!push("be3", false));
+        assert!(push("prio1", true));
+        assert!(push("prio2", true));
+
+        // Drain priority jobs first; each best-effort guard releases the active slot on drop.
+        for _ in 0..4 {
+            let (job, guard) = ch.recv().unwrap();
+            job();
+            drop(guard);
+        }
+        assert_eq!(*order.lock().unwrap(), vec!["prio1", "prio2", "be1", "be2"]);
+
+        // Expired best-effort jobs occupying a full queue must be reclaimed before rejecting
+        // live jobs for a newer block.
+        let expired = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let ran = ran.clone();
+            assert!(ch.try_send_with_expiry(
+                Box::new(move || {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                }),
+                false,
+                Some(expired.clone()),
+            ));
+        }
+        // Full with live jobs -> rejected.
+        assert!(!ch.try_send_with_expiry(Box::new(|| {}), false, Some(live.clone())));
+        // Once prior block expires, new live job reclaims the stale slots and is accepted.
+        expired.store(true, Ordering::Release);
+        let ran_live = ran.clone();
+        assert!(ch.try_send_with_expiry(
+            Box::new(move || {
+                ran_live.fetch_add(10, Ordering::Relaxed);
+            }),
+            false,
+            Some(live),
+        ));
+        let (job, guard) = ch.recv().unwrap();
+        job();
+        drop(guard);
+        assert_eq!(ran.load(Ordering::Relaxed), 10);
+    }
+}
+
+#[cfg(all(test, feature = "rayon"))]
+#[allow(clippy::unwrap_used)]
+mod read_ahead_retry_tests {
+    use super::*;
+    use ethrex_common::types::{
+        AccountState, ChainConfig, CodeMetadata, EIP1559Transaction, TxKind,
+    };
+    use ethrex_levm::db::CachingDatabase;
+    use ethrex_levm::errors::DatabaseError;
+
+    const SENDER: Address = Address::repeat_byte(1);
+    const COINBASE: Address = Address::repeat_byte(3);
+    /// For each slot `i` from 1 to [`LOOP_SLOTS`], divides the slot's low 72-bit field by the
+    /// 72-bit field above it, stopping on `INVALID` when that field is zero.
+    const PACKED_LOOP: Address = Address::repeat_byte(4);
+    /// Reads slots 1 and 2, then stops on `INVALID` whatever they hold.
+    const ALWAYS_INVALID: Address = Address::repeat_byte(5);
+    /// Reverts unless slot 0 is set.
+    const GUARDED: Address = Address::repeat_byte(6);
+    /// Stops on `INVALID` unless slot 1 is set, then hashes 512 bytes starting with slot 1's
+    /// value with the SHA-256 precompile.
+    const HASHES_SLOT: Address = Address::repeat_byte(7);
+    /// Stops on `INVALID` unless slot 1 is set, then clears slot 1.
+    const CLEARS_SLOT: Address = Address::repeat_byte(8);
+    /// The first of [`DISTINCT_CONTRACTS`] contracts, each with its own bytecode.
+    const FIRST_DISTINCT: u64 = 0x100;
+    const DISTINCT_CONTRACTS: u64 = 8;
+    const LOOP_SLOTS: u64 = 200;
+    /// What slot 1 of [`HASHES_SLOT`] and [`CLEARS_SLOT`] holds in the store.
+    const SLOT_ONE: u64 = 0x1234;
+    /// For each item `i` from 1 to [`ITEMS`], reverts unless slot `2i` is non-zero and slot
+    /// `2i + 1`, a time, is not after the block's: `require(amount > 0 && ts <= now)`.
+    const REQUIRES_LOOP: Address = Address::repeat_byte(9);
+    /// Stops at once when slot 0 is zero, else reads slots 1 to [`ITEMS`]:
+    /// `if (count == 0) return;` before a loop.
+    const EARLY_RETURN: Address = Address::repeat_byte(10);
+    /// For each slot `i` from 1 to [`ITEMS`], reverts when it is already set: a claim that may
+    /// be made only once, `require(claimed[i] == 0)`.
+    const CLAIM_ONCE: Address = Address::repeat_byte(11);
+    /// [`PACKED_LOOP`] reverting with `Panic(0x12)`, as newer compilers do, instead of `INVALID`.
+    const PANIC_DIVISION: Address = Address::repeat_byte(12);
+    /// [`PACKED_LOOP`] reverting with `Panic(0x11)`, an overflow, instead of `INVALID`.
+    const PANIC_OVERFLOW: Address = Address::repeat_byte(13);
+    /// Reads slot 1, then counts down from 400,000 in a loop that reads no state.
+    const LONG_LOOP: Address = Address::repeat_byte(14);
+    const ITEMS: u64 = 100;
+
+    fn packed_loop_code() -> Bytes {
+        packed_loop_code_ending(&[0xfe])
+    }
+
+    /// `revert(Panic(code))`
+    fn panic_revert(code: u8) -> Vec<u8> {
+        vec![
+            0x63, 0x4e, 0x48, 0x7b, 0x71, 0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52, 0x60, code, 0x60,
+            0x04, 0x52, 0x60, 0x24, 0x60, 0x00, 0xfd,
+        ]
+    }
+
+    /// [`PACKED_LOOP`]'s code with `halt` run when a divisor is zero.
+    fn packed_loop_code_ending(halt: &[u8]) -> Bytes {
+        let mask = [0xff; 9];
+        let mut code = vec![0x60, 0x01, 0x5b, 0x80, 0x54, 0x80, 0x60, 0x48, 0x1c, 0x68];
+        // share = (v >> 72) & mask; if share == 0 jump to INVALID
+        code.extend_from_slice(&mask);
+        code.extend_from_slice(&[0x16, 0x80, 0x15, 0x60, 0x32, 0x57, 0x90, 0x68]);
+        // (v & mask) / share; i += 1; loop while i <= LOOP_SLOTS
+        code.extend_from_slice(&mask);
+        code.extend_from_slice(&[
+            0x16, 0x04, 0x50, 0x60, 0x01, 0x01, 0x80, 0x60, 0xc9, 0x11, 0x60, 0x02, 0x57, 0x00,
+            0x5b,
+        ]);
+        code.extend_from_slice(halt);
+        assert_eq!(code[50], 0x5b, "halt jump destination");
+        Bytes::from(code)
+    }
+
+    fn code_of(address: Address) -> Option<Code> {
+        let bytecode = if address == PACKED_LOOP {
+            packed_loop_code()
+        } else if address == ALWAYS_INVALID {
+            // sload(1); sload(2); invalid
+            Bytes::from(vec![0x60, 0x01, 0x54, 0x50, 0x60, 0x02, 0x54, 0x50, 0xfe])
+        } else if address == GUARDED {
+            // if sload(0) == 0 { revert } stop
+            Bytes::from(vec![
+                0x60, 0x00, 0x54, 0x15, 0x60, 0x08, 0x57, 0x00, 0x5b, 0x60, 0x00, 0x80, 0xfd,
+            ])
+        } else if address == HASHES_SLOT {
+            // v = sload(1); if v == 0 { invalid } mstore(0, v);
+            // staticcall(gas, 0x02, 0, 512, 512, 32); stop
+            Bytes::from(vec![
+                0x60, 0x01, 0x54, 0x80, 0x15, 0x60, 0x1b, 0x57, 0x60, 0x00, 0x52, 0x60, 0x20, 0x61,
+                0x02, 0x00, 0x61, 0x02, 0x00, 0x60, 0x00, 0x60, 0x02, 0x5a, 0xfa, 0x50, 0x00, 0x5b,
+                0xfe,
+            ])
+        } else if address == REQUIRES_LOOP {
+            // for i in 1..=ITEMS { if sload(2i) == 0 || now < sload(2i + 1) { revert } }
+            Bytes::from(vec![
+                0x60, 0x01, 0x5b, 0x80, 0x80, 0x01, 0x80, 0x54, 0x15, 0x60, 0x20, 0x57, 0x60, 0x01,
+                0x01, 0x54, 0x42, 0x10, 0x60, 0x20, 0x57, 0x60, 0x01, 0x01, 0x80, 0x60, 0x65, 0x11,
+                0x60, 0x02, 0x57, 0x00, 0x5b, 0x60, 0x00, 0x80, 0xfd,
+            ])
+        } else if address == EARLY_RETURN {
+            // if sload(0) == 0 { stop } for i in 1..=ITEMS { sload(i) }
+            Bytes::from(vec![
+                0x60, 0x00, 0x54, 0x15, 0x60, 0x18, 0x57, 0x60, 0x01, 0x5b, 0x80, 0x54, 0x50, 0x60,
+                0x01, 0x01, 0x80, 0x60, 0x65, 0x11, 0x60, 0x09, 0x57, 0x00, 0x5b, 0x00,
+            ])
+        } else if address == CLAIM_ONCE {
+            // for i in 1..=ITEMS { if sload(i) != 0 { revert } }
+            Bytes::from(vec![
+                0x60, 0x01, 0x5b, 0x80, 0x54, 0x60, 0x13, 0x57, 0x60, 0x01, 0x01, 0x80, 0x60, 0x65,
+                0x11, 0x60, 0x02, 0x57, 0x00, 0x5b, 0x60, 0x00, 0x80, 0xfd,
+            ])
+        } else if address == PANIC_DIVISION {
+            packed_loop_code_ending(&panic_revert(0x12))
+        } else if address == PANIC_OVERFLOW {
+            packed_loop_code_ending(&panic_revert(0x11))
+        } else if address == LONG_LOOP {
+            // sload(1); for (i = 400_000; i != 0; i--) {} stop
+            Bytes::from(vec![
+                0x60, 0x01, 0x54, 0x50, 0x62, 0x06, 0x1a, 0x80, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80,
+                0x60, 0x08, 0x57, 0x00,
+            ])
+        } else if address == CLEARS_SLOT {
+            // if sload(1) == 0 { invalid } sstore(1, 0); stop
+            Bytes::from(vec![
+                0x60, 0x01, 0x54, 0x80, 0x15, 0x60, 0x0f, 0x57, 0x50, 0x60, 0x00, 0x60, 0x01, 0x55,
+                0x00, 0x5b, 0xfe,
+            ])
+        } else if address.as_bytes()[..12] == [0; 12]
+            && (FIRST_DISTINCT..FIRST_DISTINCT + DISTINCT_CONTRACTS)
+                .contains(&address.to_low_u64_be())
+        {
+            // push1 <n>; stop: a different bytecode per contract
+            Bytes::from(vec![0x60, address.as_bytes()[19], 0x00])
+        } else {
+            return None;
+        };
+        Some(Code::from_bytecode(bytecode, &NativeCrypto))
+    }
+
+    /// Slot `i` of the packed loop: share 1 above a payout of `i`.
+    fn packed(i: u64) -> U256 {
+        (U256::one() << 72) | U256::from(i)
+    }
+
+    fn chain_config() -> ChainConfig {
+        ChainConfig {
+            chain_id: 1,
+            homestead_block: Some(0),
+            eip150_block: Some(0),
+            eip155_block: Some(0),
+            eip158_block: Some(0),
+            byzantium_block: Some(0),
+            constantinople_block: Some(0),
+            petersburg_block: Some(0),
+            istanbul_block: Some(0),
+            berlin_block: Some(0),
+            london_block: Some(0),
+            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty_passed: true,
+            shanghai_time: Some(0),
+            cancun_time: Some(0),
+            prague_time: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn header() -> BlockHeader {
+        BlockHeader {
+            coinbase: COINBASE,
+            number: 100,
+            timestamp: 1_700_000_012,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            excess_blob_gas: Some(0),
+            ..Default::default()
+        }
+    }
+
+    /// The state beneath the block's cache: the contracts above, the packed loop's slots `1..=`
+    /// [`LOOP_SLOTS`] holding [`packed`] values, and the guard set.
+    struct Store;
+
+    impl Database for Store {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            Ok(match code_of(address) {
+                Some(code) => AccountState {
+                    nonce: 1,
+                    code_hash: code.hash,
+                    ..Default::default()
+                },
+                None => AccountState {
+                    balance: U256::from(10u64).pow(U256::from(20)),
+                    ..Default::default()
+                },
+            })
+        }
+        fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+            let key = key.to_low_u64_be();
+            Ok(
+                if (address == PACKED_LOOP
+                    || address == PANIC_DIVISION
+                    || address == PANIC_OVERFLOW)
+                    && (1..=LOOP_SLOTS).contains(&key)
+                {
+                    packed(key)
+                } else if address == REQUIRES_LOOP && (2..=2 * ITEMS + 1).contains(&key) {
+                    // amounts at even slots, past times at odd ones
+                    U256::from(if key.is_multiple_of(2) { 5 } else { 1_000 })
+                } else if address == EARLY_RETURN && key <= ITEMS {
+                    U256::from(3)
+                } else if address == GUARDED && key == 0 {
+                    U256::one()
+                } else if address == ALWAYS_INVALID {
+                    U256::from(7)
+                } else if (address == HASHES_SLOT || address == CLEARS_SLOT) && key == 1 {
+                    U256::from(SLOT_ONE)
+                } else {
+                    U256::zero()
+                },
+            )
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(chain_config())
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            Ok([
+                PACKED_LOOP,
+                ALWAYS_INVALID,
+                GUARDED,
+                HASHES_SLOT,
+                CLEARS_SLOT,
+                REQUIRES_LOOP,
+                EARLY_RETURN,
+                CLAIM_ONCE,
+                PANIC_DIVISION,
+                PANIC_OVERFLOW,
+                LONG_LOOP,
+            ]
+            .into_iter()
+            .chain(distinct_contracts())
+            .filter_map(code_of)
+            .find(|code| code.hash == code_hash)
+            .unwrap_or_default())
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata {
+                length: self.get_account_code(code_hash)?.len() as u64,
+            })
+        }
+    }
+
+    fn distinct_contracts() -> impl Iterator<Item = Address> {
+        (FIRST_DISTINCT..FIRST_DISTINCT + DISTINCT_CONTRACTS).map(Address::from_low_u64_be)
+    }
+
+    /// The block's cache as execution leaves it when it posts the transaction: the sender, the
+    /// coinbase and the called contract with its code loaded, none of its storage.
+    fn cache(contract: Address) -> Arc<dyn Database> {
+        cache_with_precompile_cache(contract, false)
+    }
+
+    fn cache_with_precompile_cache(contract: Address, precompile_cache: bool) -> Arc<dyn Database> {
+        cache_over(Arc::new(Store), contract, precompile_cache)
+    }
+
+    /// [`cache`] over `store`.
+    fn cache_over(
+        store: Arc<dyn Database>,
+        contract: Address,
+        precompile_cache: bool,
+    ) -> Arc<dyn Database> {
+        let cache = CachingDatabase::new(store, precompile_cache);
+        for address in [SENDER, COINBASE, contract] {
+            let state = cache.get_account_state(address).unwrap();
+            cache.get_account_code(state.code_hash).unwrap();
+        }
+        Arc::new(cache)
+    }
+
+    /// [`Store`] running a hook before each storage read, which fails the read when the hook
+    /// fails.
+    struct SlotReadHook<F>(F);
+
+    impl<F: Fn() -> Result<(), DatabaseError> + Send + Sync> Database for SlotReadHook<F> {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            Store.get_account_state(address)
+        }
+        fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+            (self.0)()?;
+            Store.get_storage_value(address, key)
+        }
+        fn get_block_hash(&self, number: u64) -> Result<H256, DatabaseError> {
+            Store.get_block_hash(number)
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Store.get_chain_config()
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            Store.get_account_code(code_hash)
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            Store.get_code_metadata(code_hash)
+        }
+    }
+
+    /// A block's read-ahead state with Core 0's gas budget at the 30M floor and Wave 1's at 15M.
+    fn new_read_ahead() -> ReadAhead {
+        let read_ahead = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        read_ahead.set_gas(30_000_000);
+        read_ahead
+    }
+
+    fn call(contract: Address, gas_limit: u64) -> Transaction {
+        Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 2_000_000_000,
+            gas_limit,
+            to: TxKind::Call(contract),
+            ..Default::default()
+        })
+    }
+
+    /// Runs one Core-0 discovery round for `tx` over `cache` the way a read-ahead thread does,
+    /// returning the keys found and the gas each rerun was charged.
+    fn round(
+        read_ahead: &ReadAhead,
+        cache: &Arc<dyn Database>,
+        tx: &Transaction,
+    ) -> (Option<WarmMisses>, Vec<u64>) {
+        let (misses, reports) = round_reports(read_ahead, cache, tx);
+        let charged = reports.iter().map(|(charged, _, _)| *charged).collect();
+        (misses, charged)
+    }
+
+    /// The gas a rerun was charged, with its report's `gas_used`, `gas_spent` and
+    /// `gas_refunded` when it finished, and what it answered for missing slots.
+    type Charge = (u64, Option<(u64, u64, u64)>, U256);
+
+    /// What each rerun of a round answered for missing slots.
+    fn answers(charges: &[Charge]) -> Vec<U256> {
+        charges.iter().map(|(_, _, answer)| *answer).collect()
+    }
+
+    fn every_byte_set() -> U256 {
+        U256::from_big_endian(&NONZERO_SLOT_ANSWER)
+    }
+
+    /// [`round`], returning each rerun's [`Charge`].
+    fn round_reports(
+        read_ahead: &ReadAhead,
+        cache: &Arc<dyn Database>,
+        tx: &Transaction,
+    ) -> (Option<WarmMisses>, Vec<Charge>) {
+        round_reports_until(read_ahead, cache, tx, &|| false)
+    }
+
+    /// [`round_reports`] with `stopped` deciding whether execution passed the transaction.
+    fn round_reports_until(
+        read_ahead: &ReadAhead,
+        cache: &Arc<dyn Database>,
+        tx: &Transaction,
+        stopped: &dyn Fn() -> bool,
+    ) -> (Option<WarmMisses>, Vec<Charge>) {
+        let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
+        let mut charged = Vec::new();
+        let mut rerun = |view: Arc<DiscoveryDb>| {
+            let answer = view.missing_slot;
+            let mut db = GeneralizedDatabase::new(view);
+            let report = LEVM::run_tx_in_block_with_cancel(
+                tx,
+                SENDER,
+                &header(),
+                &mut db,
+                VMType::L1,
+                U256::zero(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut None,
+                true,
+                true,
+                &NativeCrypto,
+                config,
+                1,
+                None,
+                None,
+            );
+            let gas = match &report {
+                Ok(Ok(r)) => Some((r.gas_used, r.gas_spent, r.gas_refunded)),
+                _ => None,
+            };
+            charged.push((rerun_gas_used(&report, tx.gas_limit()), gas, answer));
+            report
+        };
+        let misses = read_ahead.discovery_round(
+            false,
+            read_ahead.lane_gas(false),
+            tx.gas_limit(),
+            &|| cache.clone(),
+            &mut rerun,
+            stopped,
+        );
+        (misses, charged)
+    }
+
+    fn stat(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+
+    /// A divisor packed above a slot's low byte reads as zero with the answer 1, so the first
+    /// rerun SHALL stop on `INVALID` at the loop's first slot and the round SHALL rerun it with
+    /// every byte set, finding every slot of the loop. With them fetched, the next round's
+    /// rerun completes and finds nothing.
+    #[test]
+    fn a_packed_divisor_falls_through_from_one_to_every_byte_set() {
+        let cache = cache(PACKED_LOOP);
+        let tx = call(PACKED_LOOP, 1_000_000);
+        let read_ahead = new_read_ahead();
+
+        let (misses, charges) = round_reports(&read_ahead, &cache, &tx);
+        let charged: Vec<u64> = charges.iter().map(|charge| charge.0).collect();
+        let misses = misses.unwrap();
+        assert_eq!(answers(&charges), vec![U256::one(), every_byte_set()]);
+        assert_eq!(charged[0], 1_000_000, "the INVALID rerun burns its gas");
+        assert_eq!(misses.slots.len(), LOOP_SLOTS as usize);
+        assert_eq!(stat(&read_ahead.stats.retries), 1);
+
+        let (misses, all_granted) = read_ahead.grant(false, misses);
+        assert!(all_granted);
+        fetch_misses(&cache, misses, FetchSampling::LocalOnly, false);
+        let (misses, charged) = round(&read_ahead, &cache, &tx);
+        assert!(misses.unwrap().is_empty());
+        assert_eq!(charged.len(), 1);
+        assert_eq!(stat(&read_ahead.stats.retries), 1);
+    }
+
+    /// A rerun that fails whatever the answer SHALL be rerun at most twice: with every byte set,
+    /// then with 0.
+    #[test]
+    fn a_round_reruns_at_most_three_times() {
+        let read_ahead = new_read_ahead();
+        let (misses, charges) = round_reports(
+            &read_ahead,
+            &cache(ALWAYS_INVALID),
+            &call(ALWAYS_INVALID, 1_000_000),
+        );
+        assert_eq!(
+            answers(&charges),
+            vec![U256::one(), every_byte_set(), U256::zero()]
+        );
+        assert!(charges.iter().all(|charge| charge.0 == 1_000_000));
+        assert_eq!(misses.unwrap().slots.len(), 2);
+        assert_eq!(stat(&read_ahead.stats.retries), 2);
+    }
+
+    /// A rerun that succeeds, or that fails without missing a slot, SHALL end the round: a
+    /// guard that a value is set passes with the answer 1 at once.
+    #[test]
+    fn a_round_ends_when_a_rerun_succeeds_or_misses_no_slot() {
+        let read_ahead = new_read_ahead();
+        let (misses, charged) = round(&read_ahead, &cache(GUARDED), &call(GUARDED, 1_000_000));
+        assert_eq!(charged.len(), 1);
+        assert_eq!(misses.unwrap().slots.len(), 1);
+
+        let cache = cache(ALWAYS_INVALID);
+        cache
+            .get_storage_value(ALWAYS_INVALID, H256::from_low_u64_be(1))
+            .unwrap();
+        cache
+            .get_storage_value(ALWAYS_INVALID, H256::from_low_u64_be(2))
+            .unwrap();
+        let (misses, charged) = round(&read_ahead, &cache, &call(ALWAYS_INVALID, 1_000_000));
+        assert_eq!(charged.len(), 1);
+        assert!(misses.unwrap().is_empty());
+        assert_eq!(stat(&read_ahead.stats.retries), 0);
+    }
+
+    /// The retry SHALL be charged to the lane's gas budget like any rerun, refunded what it did
+    /// not use, and refused when the budget cannot cover the transaction's gas limit.
+    #[test]
+    fn a_retry_is_charged_to_the_lane_gas_budget() {
+        let read_ahead = new_read_ahead();
+        let (_, charged) = round(
+            &read_ahead,
+            &cache(PACKED_LOOP),
+            &call(PACKED_LOOP, 1_000_000),
+        );
+        assert_eq!(charged.len(), 2);
+        assert!(charged[1] < 1_000_000, "the retry finishes the loop");
+        let total: u64 = charged.iter().sum();
+        assert_eq!(
+            read_ahead.gas_left.load(Ordering::Relaxed),
+            30_000_000 - total
+        );
+        assert_eq!(stat(&read_ahead.stats.gas_used), total);
+
+        // A 20M-gas transaction's first rerun leaves 10M of the 30M budget: too little to retry.
+        let read_ahead = new_read_ahead();
+        let tx = call(PACKED_LOOP, 20_000_000);
+        let (misses, charged) = round(&read_ahead, &cache(PACKED_LOOP), &tx);
+        assert_eq!(charged, vec![20_000_000]);
+        assert_eq!(misses.unwrap().slots.len(), 1);
+        assert_eq!(stat(&read_ahead.stats.retries), 0);
+        assert_eq!(stat(&read_ahead.stats.refused_gas), 1);
+        assert_eq!(read_ahead.gas_left.load(Ordering::Relaxed), 10_000_000);
+
+        // With that left, the next round is refused before any rerun.
+        let (misses, charged) = round(&read_ahead, &cache(PACKED_LOOP), &tx);
+        assert!(misses.is_none());
+        assert!(charged.is_empty());
+        assert_eq!(stat(&read_ahead.stats.refused_gas), 2);
+    }
+
+    fn misses(slots: u64, accounts: u64) -> WarmMisses {
+        let mut misses = WarmMisses::default();
+        for i in 0..slots {
+            misses
+                .slots
+                .insert((Address::repeat_byte(9), H256::from_low_u64_be(i)));
+        }
+        for i in 0..accounts {
+            misses.accounts.insert(Address::from_low_u64_be(i + 1));
+        }
+        misses
+    }
+
+    /// The keys a lane fetches SHALL stay within its slot budget and its budget for keys of
+    /// every kind, keeping accounts before slots and returning dropped slots to the slot budget.
+    #[test]
+    fn read_ahead_keys_stay_within_the_lane_slot_and_key_budgets() {
+        let read_ahead = new_read_ahead();
+        // 8,192 slots by the slot budget, then 12,288 keys with each account counted twice:
+        // all 5,000 accounts and 2,288 slots.
+        let (kept, all_granted) = read_ahead.grant(false, misses(9_000, 5_000));
+        assert!(!all_granted);
+        assert_eq!(kept.accounts.len(), 5_000);
+        assert_eq!(kept.slots.len(), MAX_READ_AHEAD_KEYS - 2 * 5_000);
+        assert_eq!(kept.charged_keys(), MAX_READ_AHEAD_KEYS);
+        assert_eq!(read_ahead.keys_left(false), 0);
+        assert_eq!(
+            read_ahead.slots_left.load(Ordering::Relaxed),
+            MAX_READ_AHEAD_SLOTS - (MAX_READ_AHEAD_KEYS - 2 * 5_000)
+        );
+        assert_eq!(stat(&read_ahead.stats.refused_slots), 1);
+        assert_eq!(stat(&read_ahead.stats.refused_keys), 1);
+
+        let (kept, all_granted) = read_ahead.grant(false, misses(10, 10));
+        assert!(kept.is_empty());
+        assert!(!all_granted);
+
+        let (kept, all_granted) = read_ahead.grant(true, misses(5_000, 0));
+        assert_eq!(kept.slots.len(), MAX_READ_AHEAD_SLOTS / 2);
+        assert!(!all_granted);
+        let (kept, all_granted) = read_ahead.grant(true, misses(0, 3_000));
+        assert_eq!(
+            kept.accounts.len(),
+            (MAX_READ_AHEAD_KEYS / 2 - MAX_READ_AHEAD_SLOTS / 2) / 2
+        );
+        assert_eq!(read_ahead.keys_left(true), 0);
+        assert!(!all_granted);
+    }
+
+    /// Fetching a contract account also fetches its bytecode, so accounts SHALL be charged two
+    /// keys each: with a key budget of 10, eight cold contracts with distinct bytecodes are cut
+    /// to five, and fetching them reads five accounts and five bytecodes.
+    #[test]
+    fn cold_contracts_and_their_bytecodes_stay_within_the_key_budget() {
+        let read_ahead = new_read_ahead();
+        read_ahead.keys_left.store(10, Ordering::Relaxed);
+        let mut wanted = WarmMisses::default();
+        wanted.accounts.extend(distinct_contracts());
+        let (kept, all_granted) = read_ahead.grant(false, wanted);
+        assert!(!all_granted);
+        assert_eq!(kept.accounts.len(), 5);
+        assert_eq!(read_ahead.keys_left(false), 0);
+
+        let cache = cache(PACKED_LOOP);
+        fetch_misses(&cache, kept, FetchSampling::LocalOnly, false);
+        let accounts = distinct_contracts()
+            .filter(|address| cache.cached_account_state(*address).is_some())
+            .count();
+        let bytecodes = distinct_contracts()
+            .filter_map(code_of)
+            .filter(|code| cache.cached_account_code(code.hash).is_some())
+            .count();
+        assert_eq!((accounts, bytecodes), (5, 5));
+    }
+
+    /// A lane whose key budget is spent SHALL start no rerun: the round is refused before any
+    /// gas is taken.
+    #[test]
+    fn a_round_is_refused_once_the_lane_key_budget_is_spent() {
+        let read_ahead = new_read_ahead();
+        read_ahead.keys_left.store(0, Ordering::Relaxed);
+        let (misses, charged) = round(
+            &read_ahead,
+            &cache(PACKED_LOOP),
+            &call(PACKED_LOOP, 1_000_000),
+        );
+        assert!(misses.is_none());
+        assert!(charged.is_empty());
+        assert_eq!(stat(&read_ahead.stats.refused_keys), 1);
+        assert_eq!(read_ahead.gas_left.load(Ordering::Relaxed), 30_000_000);
+    }
+
+    /// A rerun that clears a slot it read as non-zero earns a refund; it SHALL still be charged
+    /// the gas it metered before refunds, so the refund returns nothing to the lane's budget.
+    #[test]
+    fn a_rerun_that_clears_a_slot_is_charged_its_gas_before_refunds() {
+        let read_ahead = new_read_ahead();
+        let (misses, charges) = round_reports(
+            &read_ahead,
+            &cache(CLEARS_SLOT),
+            &call(CLEARS_SLOT, 1_000_000),
+        );
+        assert_eq!(misses.unwrap().slots.len(), 1);
+        assert_eq!(answers(&charges), vec![U256::one()]);
+        let (charge, report, _) = charges[0];
+        let (gas_used, gas_spent, gas_refunded) = report.unwrap();
+        assert!(gas_refunded > 0, "clearing the slot earns a refund");
+        assert!(
+            gas_used < gas_spent + gas_refunded,
+            "gas_used is net of the refund"
+        );
+        assert_eq!(charge, gas_spent + gas_refunded);
+        assert_eq!(
+            read_ahead.gas_left.load(Ordering::Relaxed),
+            30_000_000 - (gas_spent + gas_refunded)
+        );
+    }
+
+    /// Once a rerun has answered a slot with a non-zero value, its precompile calls SHALL leave
+    /// the block's precompile cache untouched, even with the cache enabled: their inputs may
+    /// hold the answer. Execution over the same cache, reading the slot's stored value, does use
+    /// it.
+    #[test]
+    fn a_nonzero_answer_never_reaches_the_block_precompile_cache() {
+        let cache = cache_with_precompile_cache(HASHES_SLOT, true);
+        let read_ahead = new_read_ahead();
+        let tx = call(HASHES_SLOT, 1_000_000);
+        let (misses, charged) = round(&read_ahead, &cache, &tx);
+        assert_eq!(charged.len(), 1);
+
+        let input = |first_word: U256| {
+            let mut input = vec![0u8; 512];
+            input[..32].copy_from_slice(&first_word.to_big_endian());
+            input
+        };
+        let sha256 = ethrex_levm::precompiles::SHA2_256.address;
+        let precompiles = cache.precompile_cache().unwrap();
+        let answered = input(U256::one());
+        assert!(precompiles.get(&sha256, &answered).is_none());
+
+        let (misses, _) = read_ahead.grant(false, misses.unwrap());
+        fetch_misses(&cache, misses, FetchSampling::LocalOnly, false);
+        let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
+        let mut db = GeneralizedDatabase::new(cache.clone());
+        let report = LEVM::run_tx_in_block_with_cancel(
+            &tx,
+            SENDER,
+            &header(),
+            &mut db,
+            VMType::L1,
+            U256::zero(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut None,
+            true,
+            true,
+            &NativeCrypto,
+            config,
+            1,
+            None,
+            None,
+        );
+        assert!(matches!(&report, Ok(Ok(r)) if r.is_success()), "{report:?}");
+        assert!(
+            precompiles
+                .get(&sha256, &input(U256::from(SLOT_ONE)))
+                .is_some()
+        );
+        assert!(precompiles.get(&sha256, &answered).is_none());
+    }
+
+    /// The retry's non-zero answers SHALL never reach the block's cache: before the found keys
+    /// are fetched the cache holds none of them, and after, each holds the store's value.
+    #[test]
+    fn nonzero_answers_never_reach_the_cache() {
+        let cache = cache(PACKED_LOOP);
+        let read_ahead = new_read_ahead();
+        let (misses, charged) = round(&read_ahead, &cache, &call(PACKED_LOOP, 1_000_000));
+        assert_eq!(charged.len(), 2);
+        let key = |i: u64| H256::from_low_u64_be(i);
+        for i in 1..=LOOP_SLOTS {
+            assert_eq!(cache.cached_storage_value(PACKED_LOOP, key(i)), None);
+        }
+        let (misses, _) = read_ahead.grant(false, misses.unwrap());
+        fetch_misses(&cache, misses, FetchSampling::LocalOnly, false);
+        for i in 1..=LOOP_SLOTS {
+            let cached = cache.cached_storage_value(PACKED_LOOP, key(i));
+            assert_eq!(cached, Some(packed(i)));
+            assert_ne!(cached, Some(every_byte_set()));
+            assert_ne!(cached, Some(U256::one()));
+        }
+    }
+
+    /// Runs `tx` once over a discovery view answering missing slots with 0, as discovery did
+    /// before answering 1 first, returning whether it succeeded and the slots it missed.
+    fn zero_answered_run(cache: &Arc<dyn Database>, tx: &Transaction) -> (bool, usize) {
+        let view = Arc::new(DiscoveryDb::new(cache.clone()));
+        let mut db = GeneralizedDatabase::new(view.clone());
+        let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
+        let report = LEVM::run_tx_in_block_with_cancel(
+            tx,
+            SENDER,
+            &header(),
+            &mut db,
+            VMType::L1,
+            U256::zero(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut None,
+            true,
+            true,
+            &NativeCrypto,
+            config,
+            1,
+            None,
+            None,
+        );
+        let success = matches!(&report, Ok(Ok(r)) if r.is_success());
+        (success, view.take_misses().slots.len())
+    }
+
+    /// Checks that a stored amount is positive and a stored time is past SHALL pass with the
+    /// answer 1, so one rerun finds every slot of the loop; answering 0 first stops at the first.
+    #[test]
+    fn positive_and_past_checks_pass_with_the_first_answer() {
+        let cache = cache(REQUIRES_LOOP);
+        let tx = call(REQUIRES_LOOP, 1_000_000);
+        assert_eq!(zero_answered_run(&cache, &tx), (false, 1));
+        let read_ahead = new_read_ahead();
+        let (misses, charges) = round_reports(&read_ahead, &cache, &tx);
+        assert_eq!(answers(&charges), vec![U256::one()]);
+        assert_eq!(misses.unwrap().slots.len(), 2 * ITEMS as usize);
+        assert_eq!(stat(&read_ahead.stats.retries), 0);
+    }
+
+    /// A transaction that returns early when a stored count is zero SHALL not end discovery
+    /// there: with the answer 1 the rerun goes on to the loop behind the check.
+    #[test]
+    fn an_early_return_on_zero_does_not_stall_discovery() {
+        let cache = cache(EARLY_RETURN);
+        let tx = call(EARLY_RETURN, 1_000_000);
+        assert_eq!(zero_answered_run(&cache, &tx), (true, 1));
+        let (misses, charges) = round_reports(&new_read_ahead(), &cache, &tx);
+        assert_eq!(answers(&charges), vec![U256::one()]);
+        assert_eq!(misses.unwrap().slots.len(), ITEMS as usize + 1);
+    }
+
+    /// A check that a stored value is still unset fails with the answer 1; the round SHALL
+    /// rerun it with 0 and find every slot of the loop.
+    #[test]
+    fn a_still_unset_check_falls_through_from_one_to_zero() {
+        let cache = cache(CLAIM_ONCE);
+        let (misses, charges) =
+            round_reports(&new_read_ahead(), &cache, &call(CLAIM_ONCE, 1_000_000));
+        assert_eq!(answers(&charges), vec![U256::one(), U256::zero()]);
+        assert_eq!(misses.unwrap().slots.len(), ITEMS as usize);
+    }
+
+    /// A division-by-zero panic after the answer 1 SHALL be rerun with every byte set, as an
+    /// `INVALID` halt is; any other panic SHALL be rerun with 0 instead.
+    #[test]
+    fn only_a_division_by_zero_panic_goes_to_every_byte_set() {
+        let (misses, charges) = round_reports(
+            &new_read_ahead(),
+            &cache(PANIC_DIVISION),
+            &call(PANIC_DIVISION, 1_000_000),
+        );
+        assert_eq!(answers(&charges), vec![U256::one(), every_byte_set()]);
+        assert_eq!(misses.unwrap().slots.len(), LOOP_SLOTS as usize);
+
+        let (misses, charges) = round_reports(
+            &new_read_ahead(),
+            &cache(PANIC_OVERFLOW),
+            &call(PANIC_OVERFLOW, 1_000_000),
+        );
+        assert_eq!(answers(&charges), vec![U256::one(), U256::zero()]);
+        assert_eq!(misses.unwrap().slots.len(), 1);
+    }
+
+    /// A round whose transaction execution has already passed SHALL start no rerun and charge
+    /// nothing.
+    #[test]
+    fn a_rerun_cancelled_before_it_starts_is_not_run_or_charged() {
+        let read_ahead = new_read_ahead();
+        let (misses, charges) = round_reports_until(
+            &read_ahead,
+            &cache(REQUIRES_LOOP),
+            &call(REQUIRES_LOOP, 1_000_000),
+            &|| true,
+        );
+        assert!(misses.is_none());
+        assert!(charges.is_empty());
+        assert_eq!(read_ahead.gas_left.load(Ordering::Relaxed), 30_000_000);
+        assert_eq!(stat(&read_ahead.stats.gas_used), 0);
+    }
+
+    /// A rerun that completes after execution passed its transaction SHALL be charged the gas it
+    /// metered, and its keys SHALL be dropped.
+    #[test]
+    fn a_rerun_overtaken_after_it_completes_is_charged_and_its_keys_dropped() {
+        let read_ahead = new_read_ahead();
+        // Not passed before the rerun starts; passed by the time it returns.
+        let checks = AtomicUsize::new(0);
+        let (misses, charges) = round_reports_until(
+            &read_ahead,
+            &cache(REQUIRES_LOOP),
+            &call(REQUIRES_LOOP, 1_000_000),
+            &|| checks.fetch_add(1, Ordering::Relaxed) >= 1,
+        );
+        assert!(misses.is_none());
+        assert_eq!(charges.len(), 1);
+        let charged = charges[0].0;
+        assert!(charged > 21_000 && charged < 1_000_000, "{charged}");
+        assert_eq!(
+            read_ahead.gas_left.load(Ordering::Relaxed),
+            30_000_000 - charged
+        );
+        assert_eq!(stat(&read_ahead.stats.gas_used), charged);
+    }
+
+    /// A unit of one transaction above [`HEAVY_UPFRONT_DISCOVERY_GAS`] SHALL be discovered up
+    /// front on a warm store and a cold one alike; lighter or grouped units keep their passes.
+    #[test]
+    fn heavy_transactions_are_discovered_up_front_on_any_store() {
+        let heavy = HEAVY_UPFRONT_DISCOVERY_GAS;
+        let up_front = (HEAVY_UPFRONT_DISCOVERY_ROUNDS, true);
+        assert_eq!(
+            unit_discovery_passes(true, false, true, heavy + 1, false),
+            up_front
+        );
+        assert_eq!(
+            unit_discovery_passes(true, true, true, 12_000_000, true),
+            up_front
+        );
+        assert_eq!(
+            unit_discovery_passes(true, false, true, heavy, false),
+            (0, false)
+        );
+        assert_eq!(
+            unit_discovery_passes(true, false, false, 20_000_000, false),
+            (0, false)
+        );
+        assert_eq!(
+            unit_discovery_passes(false, false, true, 20_000_000, false),
+            (0, false)
+        );
+        assert_eq!(
+            unit_discovery_passes(true, true, true, 1_000_000, false),
+            (HEAVY_DISCOVERY_PASSES, false)
+        );
+        assert_eq!(
+            unit_discovery_passes(true, false, true, 100_000, true),
+            (1, false)
+        );
+    }
+
+    /// A block's warming state with Core 0's read-ahead gas at the 30M floor.
+    fn new_results() -> WarmedTxs {
+        let results = WarmedTxs::new(1);
+        results.read_ahead.set_gas(30_000_000);
+        results
+    }
+
+    /// Runs [`LEVM::discover_heavy_tx_up_front`] for `tx` at position 0 over `cache`, returning
+    /// how it ended and how many reruns it made.
+    fn up_front(
+        results: &WarmedTxs,
+        cache: &Arc<dyn Database>,
+        tx: &Transaction,
+    ) -> (UpfrontOutcome, usize) {
+        let (outcome, completed) = up_front_with(results, cache, tx, &|| {});
+        (outcome, completed.len())
+    }
+
+    /// [`up_front`], calling `before_rerun` as each rerun starts, returning how the discovery
+    /// ended and whether each rerun ran to its end.
+    fn up_front_with(
+        results: &WarmedTxs,
+        cache: &Arc<dyn Database>,
+        tx: &Transaction,
+        before_rerun: &dyn Fn(),
+    ) -> (UpfrontOutcome, Vec<bool>) {
+        let unit = WarmUnit {
+            sender: SENDER,
+            txs: vec![tx],
+            positions: vec![0],
+            split: false,
+            prior_head_sender: false,
+        };
+        let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
+        let discovery_gas = DiscoveryGas::new(30_000_000);
+        let mut completed = Vec::new();
+        let outcome = LEVM::discover_heavy_tx_up_front(
+            results,
+            &unit,
+            HEAVY_UPFRONT_DISCOVERY_ROUNDS,
+            cache,
+            &discovery_gas,
+            &|| false,
+            &mut |view: Arc<DiscoveryDb>, stopped: &(dyn Fn() -> bool + Sync)| {
+                before_rerun();
+                let report = LEVM::run_tx_in_block_with_cancel(
+                    tx,
+                    SENDER,
+                    &header(),
+                    &mut GeneralizedDatabase::new(view),
+                    VMType::L1,
+                    U256::zero(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut None,
+                    true,
+                    true,
+                    &NativeCrypto,
+                    config,
+                    1,
+                    None,
+                    Some(stopped),
+                );
+                completed.push(matches!(report, Ok(Ok(_))));
+                report
+            },
+        );
+        (outcome, completed)
+    }
+
+    /// An up-front discovery SHALL fetch a cold heavy transaction's slots in its first round and
+    /// stop after a round that finds nothing; over a warm cache it SHALL stop after one rerun.
+    #[test]
+    fn an_up_front_discovery_fetches_cold_state_and_stops_at_once_when_warm() {
+        let results = new_results();
+        let read_ahead = &results.read_ahead;
+        let cache = cache(REQUIRES_LOOP);
+        let tx = call(REQUIRES_LOOP, 12_000_000);
+        assert_eq!(up_front(&results, &cache, &tx), (UpfrontOutcome::Done, 2));
+        assert_eq!(stat(&read_ahead.stats.upfront_rounds), 1);
+        assert_eq!(stat(&read_ahead.stats.upfront_reruns), 2);
+        assert_eq!(stat(&read_ahead.stats.upfront_slots), 2 * ITEMS);
+        for i in 2..=2 * ITEMS + 1 {
+            assert!(
+                cache
+                    .cached_storage_value(REQUIRES_LOOP, H256::from_low_u64_be(i))
+                    .is_some()
+            );
+        }
+
+        let results = new_results();
+        assert_eq!(up_front(&results, &cache, &tx), (UpfrontOutcome::Done, 1));
+        assert_eq!(stat(&results.read_ahead.stats.upfront_rounds), 0);
+    }
+
+    /// The up-front discoveries of a block SHALL share one rerun budget, retries included, and
+    /// stop once it is spent.
+    #[test]
+    fn up_front_reruns_stay_within_the_block_budget() {
+        let results = new_results();
+        let read_ahead = &results.read_ahead;
+        read_ahead.upfront_reruns_left.store(2, Ordering::Relaxed);
+        let (outcome, reruns) = up_front(
+            &results,
+            &cache(ALWAYS_INVALID),
+            &call(ALWAYS_INVALID, 12_000_000),
+        );
+        assert_eq!(outcome, UpfrontOutcome::Done);
+        assert_eq!(reruns, 2);
+        assert_eq!(stat(&read_ahead.stats.upfront_reruns), 2);
+        assert_eq!(stat(&read_ahead.stats.upfront_retries), 1);
+        // The round's third rerun, then the next round's first, are refused.
+        assert_eq!(stat(&read_ahead.stats.upfront_refused), 2);
+        assert_eq!(read_ahead.upfront_reruns_left.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stat(&read_ahead.stats.gas_used),
+            0,
+            "read-ahead gas untouched"
+        );
+    }
+
+    /// Heavy units discovered up front SHALL be taken first by Wave 1's heavy lanes, ahead of
+    /// multi-Mgas units wherever they sit, then of the heavy units at the top of the block, which
+    /// stay ahead of later ones.
+    #[test]
+    fn up_front_units_head_the_heavy_lanes() {
+        let mut units = [
+            (2, 2_000_000, false),
+            (90, 9_000_000, false),
+            (77, 12_000_000, true),
+            (5, 800_000, false),
+            (40, 1_500_000, false),
+        ];
+        units.sort_by_key(|&(position, gas, upfront)| heavy_unit_priority(position, gas, upfront));
+        let order: Vec<usize> = units.iter().map(|unit| unit.0).collect();
+        assert_eq!(order, vec![77, 90, 2, 5, 40]);
+    }
+
+    /// An up-front discovery SHALL continue after its first round whatever it found, and end
+    /// after a later round that finds fewer than four keys or that a budget cut short.
+    #[test]
+    fn an_up_front_discovery_ends_on_a_low_yield_follow_up_round() {
+        assert!(upfront_round_continues(0, 1, true));
+        assert!(!upfront_round_continues(
+            1,
+            READ_AHEAD_MIN_ROUND_MISSES - 1,
+            true
+        ));
+        assert!(upfront_round_continues(
+            1,
+            READ_AHEAD_MIN_ROUND_MISSES,
+            true
+        ));
+        assert!(!upfront_round_continues(0, 1_000, false));
+    }
+
+    /// An up-front discovery SHALL not start for a transaction execution already runs, SHALL
+    /// return [`UpfrontOutcome::Overtaken`] then, and while one runs a read-ahead for the same
+    /// transaction SHALL see it as running.
+    #[test]
+    fn up_front_and_read_ahead_never_discover_the_same_transaction_at_once() {
+        let results = new_results();
+        let read_ahead = &results.read_ahead;
+        {
+            let _running = read_ahead.begin_upfront(0).unwrap();
+            assert!(read_ahead.upfront_running(0));
+            assert!(!read_ahead.upfront_running(1));
+        }
+        assert!(!read_ahead.upfront_running(0));
+
+        read_ahead.arm(0);
+        assert!(read_ahead.begin_upfront(0).is_none());
+        let (outcome, reruns) = up_front(
+            &results,
+            &cache(REQUIRES_LOOP),
+            &call(REQUIRES_LOOP, 12_000_000),
+        );
+        assert_eq!((outcome, reruns), (UpfrontOutcome::Overtaken, 0));
+    }
+
+    /// An up-front fetch SHALL go in small batches and stop between them once execution passes
+    /// the transaction.
+    #[test]
+    fn an_overtaken_up_front_fetch_stops_after_one_small_batch() {
+        let cache = cache(REQUIRES_LOOP);
+        let mut misses = WarmMisses::default();
+        for i in 0..3 * UPFRONT_FETCH_CHUNK_KEYS as u64 {
+            misses
+                .slots
+                .insert((REQUIRES_LOOP, H256::from_low_u64_be(i)));
+        }
+        let checks = AtomicUsize::new(0);
+        let completed = fetch_misses_in_chunks(&cache, misses, &|| {
+            checks.fetch_add(1, Ordering::Relaxed) >= 1
+        });
+        assert!(!completed);
+        let cached = (0..3 * UPFRONT_FETCH_CHUNK_KEYS as u64)
+            .filter(|i| {
+                cache
+                    .cached_storage_value(REQUIRES_LOOP, H256::from_low_u64_be(*i))
+                    .is_some()
+            })
+            .count();
+        assert_eq!(cached, UPFRONT_FETCH_CHUNK_KEYS);
+    }
+
+    /// A view SHALL stop sharing the block's precompile cache as soon as it answers anything the
+    /// cache lacks: a slot read as zero, an account read as absent, or a bytecode read as empty.
+    #[test]
+    fn any_answer_the_cache_lacks_stops_precompile_cache_sharing() {
+        let cache = cache_with_precompile_cache(HASHES_SLOT, true);
+        let fresh = || DiscoveryDb::new(cache.clone());
+
+        let view = fresh();
+        assert!(view.precompile_cache().is_some());
+        view.get_storage_value(HASHES_SLOT, H256::from_low_u64_be(1))
+            .unwrap();
+        assert!(view.precompile_cache().is_none(), "zero slot answer");
+
+        let view = fresh();
+        view.get_account_state(Address::repeat_byte(0x77)).unwrap();
+        assert!(view.precompile_cache().is_none(), "absent account answer");
+
+        let view = fresh();
+        view.get_account_code(H256::repeat_byte(0x77)).unwrap();
+        assert!(view.precompile_cache().is_none(), "empty bytecode answer");
+
+        let view = fresh();
+        view.get_account_state(SENDER).unwrap();
+        assert!(
+            view.precompile_cache().is_some(),
+            "cached reads keep sharing"
+        );
+    }
+
+    /// A rerun that answered nothing the cache lacks read only stored values, so it SHALL keep
+    /// using the block's precompile cache.
+    #[test]
+    fn a_rerun_over_stored_values_shares_the_block_precompile_cache() {
+        let cache = cache_with_precompile_cache(HASHES_SLOT, true);
+        cache
+            .get_storage_value(HASHES_SLOT, H256::from_low_u64_be(1))
+            .unwrap();
+        cache
+            .get_account_state(ethrex_levm::precompiles::SHA2_256.address)
+            .unwrap();
+        let (misses, charged) = round(&new_read_ahead(), &cache, &call(HASHES_SLOT, 1_000_000));
+        assert!(misses.unwrap().is_empty());
+        assert_eq!(charged.len(), 1);
+        let mut input = vec![0u8; 512];
+        input[..32].copy_from_slice(&U256::from(SLOT_ONE).to_big_endian());
+        let sha256 = ethrex_levm::precompiles::SHA2_256.address;
+        assert!(
+            cache
+                .precompile_cache()
+                .unwrap()
+                .get(&sha256, &input)
+                .is_some()
+        );
+    }
+
+    /// [`Store`] reading bytecodes in parallel on `pool`, as the node's store reads them on the
+    /// global pool, counting the reads of each kind.
+    struct PoolStore {
+        pool: Arc<rayon::ThreadPool>,
+        accounts: AtomicUsize,
+        slots: AtomicUsize,
+        codes: AtomicUsize,
+    }
+
+    impl Database for PoolStore {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            self.accounts.fetch_add(1, Ordering::Relaxed);
+            Store.get_account_state(address)
+        }
+        fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+            self.slots.fetch_add(1, Ordering::Relaxed);
+            Store.get_storage_value(address, key)
+        }
+        fn get_block_hash(&self, number: u64) -> Result<H256, DatabaseError> {
+            Store.get_block_hash(number)
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Store.get_chain_config()
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            Store.get_account_code(code_hash)
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            Store.get_code_metadata(code_hash)
+        }
+        fn prefetch_codes(&self, code_hashes: &[H256]) -> Result<u64, DatabaseError> {
+            self.pool.install(|| {
+                code_hashes.into_par_iter().for_each(|_| {
+                    self.codes.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            Ok(0)
+        }
+    }
+
+    /// A fetch of slots with accounts and bytecodes, run on a pool of one worker that the
+    /// store's parallel bytecode reads also need, SHALL read every key and return.
+    #[test]
+    fn a_mixed_fetch_on_a_one_worker_pool_reads_every_key() {
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let store = Arc::new(PoolStore {
+            pool: pool.clone(),
+            accounts: AtomicUsize::new(0),
+            slots: AtomicUsize::new(0),
+            codes: AtomicUsize::new(0),
+        });
+        let (done, finished) = std::sync::mpsc::channel();
+        let fetch_store: Arc<dyn Database> = store.clone();
+        std::thread::spawn(move || {
+            pool.install(|| {
+                let mut misses = WarmMisses::default();
+                misses.accounts.insert(PACKED_LOOP);
+                misses.codes.insert(code_of(GUARDED).unwrap().hash);
+                for key in 1..=2 {
+                    misses
+                        .slots
+                        .insert((PACKED_LOOP, H256::from_low_u64_be(key)));
+                }
+                fetch_misses(&fetch_store, misses, FetchSampling::LocalOnly, false);
+            });
+            let _ = done.send(());
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok(),
+            "the fetch never returned"
+        );
+        assert!(store.accounts.load(Ordering::Relaxed) >= 1);
+        assert_eq!(store.slots.load(Ordering::Relaxed), 2);
+        // The bytecode asked for and the fetched account's.
+        assert_eq!(store.codes.load(Ordering::Relaxed), 2);
+    }
+
+    /// Once execution enters the transaction, the up-front rerun in progress SHALL stop at once,
+    /// and the discovery SHALL end overtaken without fetching, so no warming run follows it.
+    #[test]
+    fn an_up_front_rerun_stops_as_soon_as_execution_enters_the_transaction() {
+        let results = new_results();
+        let read_ahead = &results.read_ahead;
+        let cache = cache(REQUIRES_LOOP);
+        let (outcome, completed) =
+            up_front_with(&results, &cache, &call(REQUIRES_LOOP, 12_000_000), &|| {
+                read_ahead.arm(0)
+            });
+        assert_eq!(outcome, UpfrontOutcome::Overtaken);
+        assert_eq!(completed, vec![false], "the rerun was cancelled");
+        assert!(!read_ahead.upfront_running(0));
+        assert_eq!(stat(&read_ahead.stats.upfront_rounds), 0);
+        assert!(
+            cache
+                .cached_storage_value(REQUIRES_LOOP, H256::from_low_u64_be(2))
+                .is_none()
+        );
+    }
+
+    /// When execution enters the transaction during the discovery's last fetch, the discovery
+    /// SHALL end overtaken, so the warming run that follows a completed discovery never starts.
+    #[test]
+    fn an_up_front_discovery_overtaken_during_its_last_fetch_skips_the_warming_run() {
+        let results = new_results();
+        let read_ahead = results.read_ahead.clone();
+        let cache = cache_over(
+            Arc::new(SlotReadHook(move || {
+                read_ahead.arm(0);
+                Ok::<(), DatabaseError>(())
+            })),
+            REQUIRES_LOOP,
+            false,
+        );
+        // A slot budget short of what the first round finds makes its fetch the last.
+        results
+            .read_ahead
+            .wave1_slots_left
+            .store(10, Ordering::Relaxed);
+        let (outcome, completed) =
+            up_front_with(&results, &cache, &call(REQUIRES_LOOP, 12_000_000), &|| {});
+        assert_eq!(completed, vec![true]);
+        assert_eq!(stat(&results.read_ahead.stats.upfront_slots), 10);
+        assert_eq!(outcome, UpfrontOutcome::Overtaken);
+    }
+
+    /// A discovery that reaches its admission while execution runs the transaction, and gets
+    /// the registry only after execution ran it, SHALL be refused.
+    #[test]
+    fn an_up_front_discovery_admitted_after_execution_ran_the_transaction_is_refused() {
+        let read_ahead = new_read_ahead();
+        std::thread::scope(|scope| {
+            let registry = read_ahead.upfront_positions.lock().unwrap();
+            let admitted = scope.spawn(|| read_ahead.begin_upfront(0).is_some());
+            // Let the discovery reach its admission while the registry is held.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            read_ahead.arm(0);
+            read_ahead.disarm(0);
+            drop(registry);
+            assert!(!admitted.join().unwrap());
+        });
+        assert!(!read_ahead.upfront_running(0));
+    }
+
+    /// While execution moves from one transaction to the next, admission SHALL see every
+    /// transaction execution has entered as running or run, never as not reached yet.
+    #[test]
+    fn admission_never_misses_a_transaction_execution_has_entered() {
+        const POSITIONS: usize = 200_000;
+        let read_ahead = new_read_ahead();
+        let entered = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for position in 0..POSITIONS {
+                    read_ahead.arm(position);
+                    entered.store(position + 1, Ordering::Release);
+                    read_ahead.disarm(position);
+                }
+            });
+            let mut missed = 0;
+            loop {
+                let entered = entered.load(Ordering::Acquire);
+                if entered > 0 && !read_ahead.is_core0_active_or_past(entered - 1) {
+                    missed += 1;
+                }
+                if entered == POSITIONS {
+                    break;
+                }
+            }
+            assert_eq!(missed, 0);
+        });
+    }
+
+    /// Keys that stay missing after their fetch, because it failed or the cache did not keep
+    /// them, SHALL not count as new: the discovery SHALL end on a round that finds only them.
+    #[test]
+    fn keys_still_missing_after_their_fetch_do_not_keep_an_up_front_discovery_going() {
+        let results = new_results();
+        let read_ahead = &results.read_ahead;
+        let cache = cache_over(
+            Arc::new(SlotReadHook(|| {
+                Err(DatabaseError::Custom("unreadable".to_string()))
+            })),
+            REQUIRES_LOOP,
+            false,
+        );
+        let (outcome, completed) =
+            up_front_with(&results, &cache, &call(REQUIRES_LOOP, 12_000_000), &|| {});
+        assert_eq!(outcome, UpfrontOutcome::Done);
+        assert_eq!(
+            completed.len(),
+            2,
+            "a first round, then one with nothing new"
+        );
+        assert_eq!(stat(&read_ahead.stats.upfront_rounds), 1);
+        assert_eq!(stat(&read_ahead.stats.upfront_slots), 2 * ITEMS);
+    }
+
+    /// When execution reaches the transaction after its up-front discovery ended, the warming
+    /// run that follows SHALL not start, and a run that started before SHALL read nothing more.
+    #[test]
+    fn the_warming_run_after_an_up_front_discovery_reads_nothing_once_execution_reaches_it() {
+        let results = new_results();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let store: Arc<dyn Database> = Arc::new(SlotReadHook(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok::<(), DatabaseError>(())
+        }));
+        let (outcome, _) = up_front(&results, &cache(GUARDED), &call(GUARDED, 12_000_000));
+        assert_eq!(outcome, UpfrontOutcome::Done);
+        let started = WarmingStore::until_reached(store.clone(), &results, 0).unwrap();
+        started.get_storage_value(GUARDED, H256::zero()).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        results.read_ahead.arm(0);
+        assert!(WarmingStore::until_reached(store, &results, 0).is_none());
+        assert!(
+            started
+                .get_storage_value(GUARDED, H256::from_low_u64_be(1))
+                .is_err()
+        );
+        assert!(started.get_account_state(GUARDED).is_err());
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            1,
+            "no read once execution reached it"
+        );
+    }
+
+    /// `call(to, gas_limit)` signed with the private key whose bytes are all `key`.
+    fn signed_call(key: u8, to: Address, gas_limit: u64) -> Transaction {
+        use ethrex_rlp::encode::PayloadRLPEncode;
+        use k256::ecdsa::SigningKey;
+        let Transaction::EIP1559Transaction(tx) = call(to, gas_limit) else {
+            unreachable!("call builds an EIP-1559 transaction")
+        };
+        let mut payload = vec![0x02u8];
+        tx.encode_payload(&mut payload);
+        let signing_key = SigningKey::from_bytes(&[key; 32].into()).unwrap();
+        let (signature, recovery) = signing_key
+            .sign_prehash_recoverable(&ethrex_common::utils::keccak(&payload).0)
+            .unwrap();
+        let bytes = signature.to_bytes();
+        Transaction::EIP1559Transaction(EIP1559Transaction {
+            signature_r: U256::from_big_endian(&bytes[..32]),
+            signature_s: U256::from_big_endian(&bytes[32..]),
+            signature_y_parity: recovery.to_byte().into(),
+            ..tx
+        })
+    }
+
+    /// Runs `f` with the process-wide cold-store classifier in warm mode, one such test at a
+    /// time, and puts the classifier back as it found it.
+    fn on_a_warm_store<R>(f: impl FnOnce() -> R) -> R {
+        static WARM_STORE_TESTS: Mutex<()> = Mutex::new(());
+        struct Restore(bool, u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                COLD_STORE.cold_mode.store(self.0, Ordering::Release);
+                COLD_STORE.disk_share_ppm.store(self.1, Ordering::Relaxed);
+            }
+        }
+        let _one_at_a_time = WARM_STORE_TESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _restore = Restore(
+            COLD_STORE.cold_mode.load(Ordering::Acquire),
+            COLD_STORE.disk_share_ppm.load(Ordering::Relaxed),
+        );
+        COLD_STORE.cold_mode.store(false, Ordering::Release);
+        COLD_STORE.disk_share_ppm.store(0, Ordering::Relaxed);
+        f()
+    }
+
+    /// What became of a heavy transaction's warming run that execution entered while it ran.
+    struct EnteredWhileWarming {
+        /// Whether the warming run was seen in flight before execution entered the transaction.
+        handed_off: bool,
+        /// Up-front discovery rounds that had run by then.
+        rounds_before: u64,
+        /// Whether the warming run was still in flight 10 s after execution entered.
+        still_running: bool,
+        /// Whether the warming run left a result for execution to take.
+        left_a_result: bool,
+    }
+
+    /// Warms a block of `transactions` transfers on a pool of two workers and a warm store, with
+    /// a 12M-gas call to [`LONG_LOOP`] at position `heavy` and `overlay_commits` transactions
+    /// already committed. Once the heavy transaction's warming run is in its loop, execution
+    /// enters that transaction.
+    fn enter_the_heavy_transaction_while_it_warms(
+        transactions: u8,
+        heavy: usize,
+        overlay_commits: u64,
+    ) -> EnteredWhileWarming {
+        let mut block_transactions: Vec<Transaction> = (1..=transactions)
+            .map(|key| signed_call(key, Address::repeat_byte(0x77), 21_000))
+            .collect();
+        block_transactions[heavy] = signed_call(0xa0, LONG_LOOP, 12_000_000);
+        let block = Block::new(
+            header(),
+            ethrex_common::types::BlockBody {
+                transactions: block_transactions,
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        );
+        let results = WarmedTxs::new(block.body.transactions.len());
+        results.read_ahead.set_gas(30_000_000);
+        for key in 0..overlay_commits {
+            results.overlay.publish(
+                &[],
+                &[(
+                    (Address::repeat_byte(0x55), H256::from_low_u64_be(key)),
+                    U256::one(),
+                )],
+                &[],
+            );
+        }
+        let cache = cache(LONG_LOOP);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let wait_while = |condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while condition() && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        };
+        on_a_warm_store(|| {
+            std::thread::scope(|scope| {
+                let warming = scope.spawn(|| {
+                    pool.install(|| {
+                        LEVM::warm_block(
+                            &block,
+                            cache.clone(),
+                            VMType::L1,
+                            &NativeCrypto,
+                            &cancelled,
+                            None,
+                            Some(&results),
+                            true,
+                            None,
+                            None,
+                        )
+                    })
+                });
+                wait_while(&|| !results.is_in_flight(heavy));
+                let handed_off = results.is_in_flight(heavy);
+                let rounds_before = stat(&results.read_ahead.stats.upfront_rounds);
+                // Let the run get past its reads into its loop, which takes milliseconds: a read
+                // after execution entered the transaction would stop the run by itself.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                results.read_ahead.arm(heavy);
+                wait_while(&|| results.is_in_flight(heavy));
+                let still_running = results.is_in_flight(heavy);
+                // Execution is not running: end the block so the warmer returns.
+                results.finish();
+                warming.join().unwrap().unwrap();
+                EnteredWhileWarming {
+                    handed_off,
+                    rounds_before,
+                    still_running,
+                    left_a_result: results.take(heavy).is_some(),
+                }
+            })
+        })
+    }
+
+    /// On a warm store, a heavy transaction among the first of a block, which warming runs as
+    /// soon as the block arrives, SHALL be discovered up front and then warmed; once execution
+    /// enters it, that warming run SHALL stop at once, though it reads no state, and leave no
+    /// result.
+    #[test]
+    fn a_heavy_transaction_at_the_top_of_a_block_is_discovered_up_front_on_a_warm_store() {
+        let entered = enter_the_heavy_transaction_while_it_warms(40, 5, 0);
+        assert!(entered.handed_off, "warming run after the discovery");
+        assert!(entered.rounds_before >= 1, "discovered up front first");
+        assert!(!entered.still_running);
+        assert!(!entered.left_a_result, "stopped once execution entered");
+    }
+
+    /// The warming run that follows an up-front discovery further down a block, over the
+    /// overlay of committed transactions, SHALL stop at once when execution enters the
+    /// transaction, though it reads no state, and leave no result.
+    #[test]
+    fn a_warming_run_after_an_up_front_discovery_stops_once_execution_enters_the_transaction() {
+        let entered = enter_the_heavy_transaction_while_it_warms(3, 1, 2);
+        assert!(entered.handed_off, "warming run after the discovery");
+        assert!(entered.rounds_before >= 1, "discovered up front first");
+        assert!(!entered.still_running);
+        assert!(!entered.left_a_result, "stopped once execution entered");
+    }
+
+    /// Once execution reaches the transaction, a warming run that reads through the overlay of
+    /// committed transactions SHALL read nothing more, whether the overlay holds the key or not.
+    #[test]
+    fn a_warming_run_over_the_overlay_reads_nothing_once_execution_reaches_the_transaction() {
+        let results = new_results();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let store: Arc<dyn Database> = Arc::new(SlotReadHook(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok::<(), DatabaseError>(())
+        }));
+        results
+            .overlay
+            .publish(&[], &[((GUARDED, H256::zero()), U256::from(9))], &[]);
+        let cid = results.overlay.commit_id.load(Ordering::Acquire);
+        let started = WarmingStore::until_reached(
+            Arc::new(OverlayDb::new(store, results.overlay.clone(), cid)),
+            &results,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            started.get_storage_value(GUARDED, H256::zero()).unwrap(),
+            U256::from(9)
+        );
+
+        results.read_ahead.arm(0);
+        assert!(started.get_storage_value(GUARDED, H256::zero()).is_err());
+        assert!(
+            started
+                .get_storage_value(GUARDED, H256::from_low_u64_be(1))
+                .is_err()
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
     }
 }

@@ -106,10 +106,7 @@ impl OpcodeHandler for OpCallHandler {
             code_address,
             is_delegation_7702,
             eip7702_gas_consumed,
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            value_cost,
+            static_cost,
             create_cost,
         );
 
@@ -158,15 +155,19 @@ impl OpcodeHandler for OpCallHandler {
             gas_left
         };
 
-        let (gas_cost, gas_limit) = gas_cost::call(
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            address_is_empty,
-            value,
+        let value_to_empty_account =
+            if address_is_empty && !value.is_zero() && fork < Fork::Amsterdam {
+                gas_cost::CALL_TO_EMPTY_ACCOUNT
+            } else {
+                0
+            };
+        let (gas_cost, gas_limit) = gas_cost::call_from_static_cost(
+            static_cost,
+            value_to_empty_account,
+            value.is_zero(),
             gas,
             gas_left,
-            fork,
+            gas_cost::CALL_POSITIVE_VALUE_STIPEND,
         )?;
 
         // Charge regular gas first (before state gas, per EIPs#11421).
@@ -286,10 +287,7 @@ impl OpcodeHandler for OpCallCodeHandler {
             code_address,
             is_delegation_7702,
             eip7702_gas_consumed,
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            value_cost,
+            static_cost,
             0,
         );
 
@@ -311,14 +309,13 @@ impl OpcodeHandler for OpCallCodeHandler {
         let gas_left = (vm.current_call_frame.gas_remaining as u64)
             .checked_sub(eip7702_gas_consumed)
             .ok_or(ExceptionalHalt::OutOfGas)?;
-        let (gas_cost, gas_limit) = gas_cost::callcode(
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            value,
+        let (gas_cost, gas_limit) = gas_cost::call_from_static_cost(
+            static_cost,
+            0,
+            value.is_zero(),
             gas,
             gas_left,
-            vm.env.config.fork,
+            gas_cost::CALLCODE_POSITIVE_VALUE_STIPEND,
         )?;
         vm.current_call_frame.increase_consumed_gas(
             gas_cost
@@ -414,10 +411,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
             code_address,
             is_delegation_7702,
             eip7702_gas_consumed,
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            0,
+            static_cost,
             0,
         );
 
@@ -439,14 +433,8 @@ impl OpcodeHandler for OpDelegateCallHandler {
         let gas_left = (vm.current_call_frame.gas_remaining as u64)
             .checked_sub(eip7702_gas_consumed)
             .ok_or(ExceptionalHalt::OutOfGas)?;
-        let (gas_cost, gas_limit) = gas_cost::delegatecall(
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            gas,
-            gas_left,
-            vm.env.config.fork,
-        )?;
+        let (gas_cost, gas_limit) =
+            gas_cost::call_from_static_cost(static_cost, 0, true, gas, gas_left, 0)?;
         vm.current_call_frame.increase_consumed_gas(
             gas_cost
                 .checked_add(eip7702_gas_consumed)
@@ -543,10 +531,7 @@ impl OpcodeHandler for OpStaticCallHandler {
             code_address,
             is_delegation_7702,
             eip7702_gas_consumed,
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            0,
+            static_cost,
             0,
         );
 
@@ -568,14 +553,8 @@ impl OpcodeHandler for OpStaticCallHandler {
         let gas_left = (vm.current_call_frame.gas_remaining as u64)
             .checked_sub(eip7702_gas_consumed)
             .ok_or(ExceptionalHalt::OutOfGas)?;
-        let (gas_cost, gas_limit) = gas_cost::staticcall(
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            gas,
-            gas_left,
-            vm.env.config.fork,
-        )?;
+        let (gas_cost, gas_limit) =
+            gas_cost::call_from_static_cost(static_cost, 0, true, gas, gas_left, 0)?;
         vm.current_call_frame.increase_consumed_gas(
             gas_cost
                 .checked_add(eip7702_gas_consumed)
@@ -1173,38 +1152,18 @@ impl<'a> VM<'a> {
 
     /// Record BAL touched addresses for CALL-family opcodes per EIP-7928.
     /// Gated on intermediate gas checks matching the EELS reference.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "matches EIP-7928 EELS reference parameters"
-    )]
     fn record_bal_call_touch(
         &mut self,
         target: Address,
         code_address: Address,
         is_delegation_7702: bool,
         eip7702_gas_consumed: u64,
-        new_memory_size: usize,
-        current_memory_size: usize,
-        address_was_cold: bool,
-        value_cost: u64,
+        basic_cost: u64,
         create_cost: u64,
     ) {
         let Some(recorder) = self.db.bal_recorder.as_mut() else {
             return;
         };
-        // Safe: expansion_cost only fails on usize→u64 overflow, which is infallible
-        // (usize ≤ 64 bits). If it somehow did, u64::MAX makes the gas check fail
-        // conservatively, skipping the BAL touch — a non-consensus recording path.
-        let mem_cost =
-            memory::expansion_cost(new_memory_size, current_memory_size).unwrap_or(u64::MAX);
-        let access_cost = if address_was_cold {
-            gas_cost::cold_account_access_cost(self.env.config.fork)
-        } else {
-            gas_cost::WARM_ADDRESS_ACCESS_COST
-        };
-        let basic_cost = mem_cost
-            .saturating_add(access_cost)
-            .saturating_add(value_cost);
         let gas_remaining = self.current_call_frame.gas_remaining;
 
         if gas_remaining >= i64::try_from(basic_cost).unwrap_or(i64::MAX) {
@@ -1351,6 +1310,26 @@ impl<'a> VM<'a> {
             }
 
             self.tracer.exit_context(&ctx_result, false)?;
+        } else if bytecode.as_ref().is_none_or(Code::is_empty)
+            && (!should_transfer_value || value.is_zero())
+            && !new_account_charged
+            && !self.tracer.active
+            && !self.opcode_tracer.active
+            && !self.validation_observer.active
+        {
+            // Narrow frame elision: a zero-value (or non-transferring) call to empty non-precompile
+            // bytecode immediately succeeds with 0 gas used and empty return data, skipping frame
+            // allocation, stack/memory plumbing, journal/substate checkpoints, and interpreter entry.
+            let returned_gas = i64::try_from(gas_limit).map_err(|_| InternalError::Overflow)?;
+            self.current_call_frame.gas_remaining = self
+                .current_call_frame
+                .gas_remaining
+                .checked_add(returned_gas)
+                .ok_or(InternalError::Overflow)?;
+            self.current_call_frame.stack.push(SUCCESS)?;
+            if self.env.config.fork >= Fork::Amsterdam {
+                self.repay_state_gas_spill()?;
+            }
         } else {
             // Create BAL checkpoint before entering nested call for potential revert per EIP-7928
             let bal_checkpoint = self.db.bal_recorder.as_ref().map(|r| r.checkpoint());

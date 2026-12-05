@@ -73,6 +73,7 @@ hex-literal = "0.4.1"
 hex-literal = "0.4.1"
 tempfile.workspace = true
 tokio-tungstenite = "0.29"
+ethrex-storage = { workspace = true, features = ["testing"] }
 
 [lib]
 path = "./lib.rs"

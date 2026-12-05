@@ -295,11 +295,11 @@ pub struct GeneralizedDatabase {
     pub(crate) dirty_storage: Vec<(Address, H256)>,
     /// Set if a single flush window exceeds `MAX_DIRTY_STORAGE_LOG` distinct mutated slots,
     /// falling back to scanning `new_state_account.storage` for that flush.
-    dirty_storage_overflowed: bool,
+    pub(crate) dirty_storage_overflowed: bool,
     /// Enables `dirty_storage` logging for callers that use streaming `get_state_transitions_tx`
     /// flushes. Non-streaming paths (e.g. payload building, speculative warming, parallel BAL)
     /// leave this disabled so hot-slot writes do not accumulate an unread write log.
-    track_dirty_storage: bool,
+    pub(crate) track_dirty_storage: bool,
     /// Shared read-only base state (pre-block snapshot of system-touched addresses for
     /// parallel groups, captured from `initial_accounts_state` after `prepare_block`).
     /// Checked on `load_account` AFTER the `lazy_bal` hook so the BAL overlay (which
@@ -681,25 +681,73 @@ impl GeneralizedDatabase {
     /// streaming flush so `get_state_transitions_tx` diffs only written slots. Active only when
     /// streaming dirty-slot tracking has been enabled via [`Self::enable_streaming_dirty_storage`].
     #[inline(always)]
+    pub(crate) fn mark_storage_dirty_parts(
+        track_dirty_storage: bool,
+        dirty_storage_overflowed: &mut bool,
+        dirty_storage: &mut Vec<(Address, H256)>,
+        address: Address,
+        key: H256,
+    ) {
+        if !track_dirty_storage || *dirty_storage_overflowed {
+            return;
+        }
+        if dirty_storage.last() == Some(&(address, key)) {
+            return;
+        }
+        if dirty_storage.len() >= Self::MAX_DIRTY_STORAGE_LOG {
+            dirty_storage.sort_unstable();
+            dirty_storage.dedup();
+            // Require reclaiming at least half the log so a flush near capacity cannot repeatedly
+            // compact on every write; otherwise fall back to scanning account storage for this flush.
+            if dirty_storage.len() > Self::MAX_DIRTY_STORAGE_LOG / 2 {
+                dirty_storage.clear();
+                *dirty_storage_overflowed = true;
+                return;
+            }
+        }
+        dirty_storage.push((address, key));
+    }
+
+    #[inline(always)]
     pub fn mark_storage_dirty(&mut self, address: Address, key: H256) {
+        Self::mark_storage_dirty_parts(
+            self.track_dirty_storage,
+            &mut self.dirty_storage_overflowed,
+            &mut self.dirty_storage,
+            address,
+            key,
+        );
+    }
+
+    /// Bulk counterpart to [`Self::mark_storage_dirty`] for applying a pre-grouped set of slot
+    /// writes to one account without repeating tracking/overflow checks on every slot.
+    #[inline]
+    pub fn mark_storage_dirty_keys<I>(&mut self, address: Address, keys: I)
+    where
+        I: ExactSizeIterator<Item = H256>,
+    {
         if !self.track_dirty_storage || self.dirty_storage_overflowed {
             return;
         }
-        if self.dirty_storage.last() == Some(&(address, key)) {
+        let add = keys.len();
+        if add == 0 {
             return;
         }
-        if self.dirty_storage.len() >= Self::MAX_DIRTY_STORAGE_LOG {
+        if self.dirty_storage.len().saturating_add(add) > Self::MAX_DIRTY_STORAGE_LOG {
             self.dirty_storage.sort_unstable();
             self.dirty_storage.dedup();
-            // Require reclaiming at least half the log so a flush near capacity cannot repeatedly
-            // compact on every write; otherwise fall back to scanning account storage for this flush.
-            if self.dirty_storage.len() > Self::MAX_DIRTY_STORAGE_LOG / 2 {
+            if self.dirty_storage.len() > Self::MAX_DIRTY_STORAGE_LOG / 2
+                || self.dirty_storage.len().saturating_add(add) > Self::MAX_DIRTY_STORAGE_LOG
+            {
                 self.dirty_storage.clear();
                 self.dirty_storage_overflowed = true;
                 return;
             }
         }
-        self.dirty_storage.push((address, key));
+        self.dirty_storage.reserve(add);
+        for key in keys {
+            self.dirty_storage.push((address, key));
+        }
     }
 
     /// Inserts an account directly into `current_accounts_state` while keeping dirty

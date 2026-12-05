@@ -33,7 +33,9 @@ members = [
 # which is x86-64-only (nasm + x86 asm) and cannot build on arm/macos. Keeping
 # it out of the root workspace keeps default builds, lint and Docker portable.
 # guest-program-v2 is a standalone workspace too, with its own lockfile.
+# fuzz holds the cargo-fuzz targets, which need nightly; see docs/developers/l1/testing/rust.md.
 exclude = [
+  "fuzz",
   "crates/guest-program-v2",
   "crates/vm/levm/bench/revm_comparison",
   "tooling/zkevm_bench",

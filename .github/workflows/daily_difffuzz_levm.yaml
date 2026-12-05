@@ -1,0 +1,111 @@
+name: Daily differential fuzz of LEVM
+
+# The transaction-level differential fuzzer (crates/guest-program-v2/fuzz-diff, see its README):
+# - `campaign` runs the long mode on a fresh seed each night;
+# - `planted` applies each planted-bug patch and requires the quick run, the one the PR checks
+#   run, to fail on it for the reason the patch's `Expect:` line names
+#   (fuzz-diff/planted/check.sh), so the harness is shown to still catch what it is meant to.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "How long the campaign runs, in seconds"
+        required: false
+        default: "3600"
+      seed:
+        description: "The campaign's seed (default: the run number)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  campaign:
+    name: Long campaign
+    runs-on: ubuntu-22.04
+    # The run stops starting cases at DIFFFUZZ_SECS, and each case is bounded (PER_CASE in
+    # tests/difffuzz_levm.rs), so this is a backstop.
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: crates/guest-program-v2
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Read the fuzzer workspace's toolchain
+        id: toolchain
+        run: |
+          echo "channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Add Rust Cache
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: crates/guest-program-v2
+          save-if: "false"
+
+      - name: Cache the execution spec
+        uses: actions/cache@v5.1.0
+        with:
+          path: ~/fuzz-diff-spec
+          key: fuzz-diff-spec-tests-zkevm-v21.0.7-uv-0.13.9-py3.12-${{ runner.os }}
+
+      - name: Install the execution spec
+        working-directory: .
+        run: .github/scripts/setup-fuzz-diff-spec.sh "$HOME/fuzz-diff-spec"
+
+      - name: Run the long differential fuzz test
+        env:
+          DIFFFUZZ_SECS: ${{ inputs.seconds || '3600' }}
+          DIFFFUZZ_SEED: ${{ inputs.seed || github.run_number }}
+        run: cargo test --release -p fuzz-diff --test difffuzz_levm difffuzz_levm_long -- --ignored --nocapture
+
+  planted:
+    name: Planted bugs are caught
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Read the fuzzer workspace's toolchain
+        id: toolchain
+        run: |
+          echo "channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' crates/guest-program-v2/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Add Rust Cache
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: crates/guest-program-v2
+          save-if: "false"
+
+      - name: Cache the execution spec
+        uses: actions/cache@v5.1.0
+        with:
+          path: ~/fuzz-diff-spec
+          key: fuzz-diff-spec-tests-zkevm-v21.0.7-uv-0.13.9-py3.12-${{ runner.os }}
+
+      - name: Install the execution spec
+        run: .github/scripts/setup-fuzz-diff-spec.sh "$HOME/fuzz-diff-spec"
+
+      # Each patch plants one bug; the quick run must build, fail, and print the patch's
+      # `Expect:` line with it, and pass again without it.
+      - name: Apply each planted bug and require the quick run to catch it
+        run: crates/guest-program-v2/fuzz-diff/planted/check.sh

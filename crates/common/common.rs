@@ -1,3 +1,7 @@
+// Every `unsafe` block in this crate states the invariant it relies on. See
+// `.github/unsafe-inventory.txt` for which of them run under Miri.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub use ethereum_types::*;
 pub mod constants;
 pub mod serde_utils;

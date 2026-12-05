@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       run_tests: ${{ steps.finish.outputs.run_tests }}
+      run_store_tests: ${{ steps.finish.outputs.run_store_tests }}
     steps:
       - uses: actions/checkout@v6.1.0
       - uses: dorny/paths-filter@v4.0.3
@@ -49,6 +50,19 @@ jobs:
               - "crates/networking/rpc/debug/execution_witness.rs"
               - ".github/workflows/pr-main_l2.yaml"
               - "cmd/ethrex/l2/**"
+            # The rollup store's persisted rows (rkyv prover inputs) must stay
+            # readable across storage, type and dependency changes; see
+            # test/tests/l2/storage/prover_input_compat_tests.rs.
+            store_tests:
+              - "crates/l2/storage/**"
+              - "crates/l2/common/**"
+              - "crates/common/**"
+              - "test/tests/l2/storage/**"
+              - "fixtures/rollup_store/**"
+              - "fixtures/cache/**"
+              - "Cargo.lock"
+              - "**/Cargo.toml"
+              - ".github/workflows/pr-main_l2.yaml"
             non_docs:
               - "!docs/**"
             code_changed:
@@ -60,16 +74,22 @@ jobs:
         run: |
           if [[ "${{ steps.filter.outputs.non_docs_count }}" == 0 ]]; then
               echo "run_tests=false" >> "$GITHUB_OUTPUT"
+              echo "run_store_tests=false" >> "$GITHUB_OUTPUT"
           elif [[ "${GITHUB_EVENT_NAME}" == "merge_group" ]]; then
               # In merge queue, only run lint if code files changed
               echo "run_tests=${{ steps.filter.outputs.code_changed }}" >> "$GITHUB_OUTPUT"
+              echo "run_store_tests=${{ steps.filter.outputs.code_changed }}" >> "$GITHUB_OUTPUT"
           elif [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
               echo "run_tests=true" >> "$GITHUB_OUTPUT"
+              echo "run_store_tests=true" >> "$GITHUB_OUTPUT"
           else
               echo "run_tests=${{ steps.filter.outputs.run_tests }}" >> "$GITHUB_OUTPUT"
+              echo "run_store_tests=${{ steps.filter.outputs.store_tests }}" >> "$GITHUB_OUTPUT"
           fi
       - name: Print result
-        run: echo "run_tests=${{ steps.finish.outputs.run_tests }}"
+        run: |
+          echo "run_tests=${{ steps.finish.outputs.run_tests }}"
+          echo "run_store_tests=${{ steps.finish.outputs.run_store_tests }}"
 
   lint:
     # "Lint L2" is a required check, don't change the name
@@ -127,6 +147,30 @@ jobs:
       - name: Run cargo fmt
         run: |
           cargo fmt --all -- --check
+
+  # The L1 suite runs these too, but it is skipped for PRs that only touch
+  # crates/l2/**, and the L2 jobs only compile them. Run them here on storage,
+  # type and dependency changes, so an rkyv bump or a schema change that strands
+  # rows a node already persisted fails on the PR.
+  rollup-store-tests:
+    name: Rollup store tests
+    runs-on: ubuntu-26.04
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.run_store_tests == 'true' }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Setup Rust Environment
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l2
+
+      - name: Run rollup store tests (incl. persisted prover input compatibility)
+        run: cargo test -p ethrex-test --features l2 --test ethrex_tests "l2::storage::"
 
   validate-blobs:
     # Fast validation to catch stale blobs early
