@@ -858,20 +858,17 @@ const OVERLAY_MAX_DEFERRED_PUBLISHES: usize = 8;
 #[cfg(feature = "rayon")]
 const OVERLAY_MAX_DEFERRED_SLOTS: usize = 128;
 
-/// Minimum per-transaction wait cap once a transaction crosses [`IN_FLIGHT_WAIT_MIN_GAS`].
-const IN_FLIGHT_WAIT_MIN_BUDGET: std::time::Duration = std::time::Duration::from_micros(300);
-
 /// Maximum time canonical execution will wait for a single already-in-flight warmer worker on a
 /// multi-million-gas transaction before falling back to executing it directly.
-const IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+const IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Cumulative cap across a single block on time Core 0 may spend waiting for in-flight warmer
 /// workers so multiple conflicting or slow speculative runs cannot stack stalls on warm blocks.
-const BLOCK_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+const BLOCK_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Minimum transaction gas limit worth parking Core 0 on a condvar for an in-flight warmer run;
 /// cheaper transactions execute faster directly than waiting on a cross-thread wake.
-const IN_FLIGHT_WAIT_MIN_GAS: u64 = 300_000;
+const IN_FLIGHT_WAIT_MIN_GAS: u64 = 1_500_000;
 
 /// Minimum worker head-start before Core 0 parks waiting; if a worker just started executing this
 /// slot, running directly on Core 0 avoids conflict risk and wastes less time.
@@ -3991,11 +3988,10 @@ impl WarmedTxs {
         if budget_ns == 0 {
             return None;
         }
-        // Scale wait cap linearly with gas (~0.5 µs per 1,000 gas): short waits for 300k–2M txs
-        // that Core 0 can execute quickly, up to 3 ms for 6M–15M monsters so large non-conflicting
-        // transactions can finish without risking multi-millisecond timeout stalls.
-        let gas_cap = std::time::Duration::from_micros(tx_gas_limit / 2_000)
-            .clamp(IN_FLIGHT_WAIT_MIN_BUDGET, IN_FLIGHT_WAIT_MAX_BUDGET);
+        // At the admission threshold this allows 750 µs. All eligible transactions
+        // share the remaining block budget, including those whose result fails validation.
+        let gas_cap =
+            std::time::Duration::from_micros(tx_gas_limit / 2_000).min(IN_FLIGHT_WAIT_MAX_BUDGET);
         Some(gas_cap.min(std::time::Duration::from_nanos(budget_ns)))
     }
 
@@ -14483,11 +14479,17 @@ mod reuse_tests {
         // Case 5: lightweight txs (< IN_FLIGHT_WAIT_MIN_GAS) never park waiting even with a
         // fresh positive block wait budget, while heavy txs scale linearly with gas and respect
         // both per-tx and block caps.
-        let fresh = WarmedTxs::new(1);
+        let fresh = WarmedTxs::new(2);
+        assert_eq!(
+            fresh.wait_budget_ns_left.load(Ordering::Relaxed),
+            1_000_000,
+            "fresh block wait budget should start at 1 ms"
+        );
         assert_eq!(fresh.wait_timeout_for(21_000), None);
+        assert_eq!(fresh.wait_timeout_for(IN_FLIGHT_WAIT_MIN_GAS - 1), None);
         assert_eq!(
             fresh.wait_timeout_for(IN_FLIGHT_WAIT_MIN_GAS),
-            Some(IN_FLIGHT_WAIT_MIN_BUDGET)
+            Some(std::time::Duration::from_micros(750))
         );
         assert_eq!(
             fresh.wait_timeout_for(2_000_000),
@@ -14497,15 +14499,32 @@ mod reuse_tests {
             fresh.wait_timeout_for(30_000_000),
             Some(IN_FLIGHT_WAIT_MAX_BUDGET)
         );
-        fresh
-            .wait_budget_ns_left
-            .store(1_000_000, Ordering::Relaxed);
+        fresh.wait_budget_ns_left.store(250_000, Ordering::Relaxed);
         assert_eq!(
             fresh.wait_timeout_for(8_000_000),
-            Some(std::time::Duration::from_millis(1))
+            Some(std::time::Duration::from_micros(250))
         );
         fresh.wait_budget_ns_left.store(0, Ordering::Relaxed);
         assert_eq!(fresh.wait_timeout_for(8_000_000), None);
+
+        // Case 5b: a full 1 ms timeout on one slot exhausts the shared 1 ms block budget so a
+        // second eligible slot in the same block never parks on its condvar.
+        let shared = WarmedTxs::new(2);
+        let _guard_s0 = shared.try_begin_in_flight(0).unwrap();
+        let _guard_s1 = shared.try_begin_in_flight(1).unwrap();
+        {
+            let past = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(10))
+                .unwrap_or_else(std::time::Instant::now);
+            shared.slots[0].slot.lock().unwrap().in_flight_started = Some(past);
+            shared.slots[1].slot.lock().unwrap().in_flight_started = Some(past);
+        }
+        assert!(shared.take_or_wait(0, 8_000_000).is_none());
+        assert!(shared.slots[0].waiters.load(Ordering::Acquire) >= 1);
+        assert_eq!(shared.wait_budget_ns_left.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.wait_timeout_for(8_000_000), None);
+        assert!(shared.take_or_wait(1, 8_000_000).is_none());
+        assert_eq!(shared.slots[1].waiters.load(Ordering::Acquire), 0);
 
         // Case 6: freshly-started in-flight slot (< IN_FLIGHT_MIN_ELAPSED) bails out immediately
         // without blocking Core 0 or consuming block wait budget. Pin `in_flight_started` ahead
