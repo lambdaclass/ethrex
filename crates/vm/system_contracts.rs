@@ -98,7 +98,8 @@ pub const EXPIRY_VERIFIER_RUNTIME_BYTECODE: [u8; 26] = [
 
 /// EIP-8250 `NONCE_MANAGER_CODE`: `revert(0, 0)`. Only the protocol writes keyed
 /// nonces; any ordinary call to the contract reverts with empty return data.
-pub const NONCE_MANAGER_RUNTIME_BYTECODE: [u8; 5] = [0x60, 0x00, 0x60, 0x00, 0xfd];
+pub const NONCE_MANAGER_RUNTIME_BYTECODE: [u8; 5] =
+    ethrex_common::types::FRAME_TX_NONCE_MANAGER_CODE;
 
 /// EIP-8272 `RECENT_ROOT_CODE`, as the EIP's Bytecode section pins it (the runtime of
 /// ethereum/sys-asm#53). Calldata of exactly 64 bytes (`salt || root`) writes the

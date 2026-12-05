@@ -637,15 +637,27 @@ async fn setup_hegota_store() -> Store {
             ..Default::default()
         },
         gas_limit: 100_000_000,
-        alloc: [(
-            Address::from_low_u64_be(FRAME_TX_SELF_SENDER),
-            GenesisAccount {
-                code: approve_code(APPROVE_EXECUTION_AND_PAYMENT),
-                storage: BTreeMap::new(),
-                balance: U256::zero(),
-                nonce: 0,
-            },
-        )]
+        alloc: [
+            (
+                Address::from_low_u64_be(FRAME_TX_SELF_SENDER),
+                GenesisAccount {
+                    code: approve_code(APPROVE_EXECUTION_AND_PAYMENT),
+                    storage: BTreeMap::new(),
+                    balance: U256::zero(),
+                    nonce: 0,
+                },
+            ),
+            // EIP-8250 requires the nonce manager in the state at activation.
+            (
+                ethrex_common::types::frame_tx_nonce_manager(),
+                GenesisAccount {
+                    code: Bytes::from_static(&ethrex_common::types::FRAME_TX_NONCE_MANAGER_CODE),
+                    storage: BTreeMap::new(),
+                    balance: U256::zero(),
+                    nonce: 1,
+                },
+            ),
+        ]
         .into_iter()
         .collect(),
         ..Default::default()

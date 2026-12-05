@@ -129,6 +129,15 @@ fn chain(assertion: Bytes) -> GeneralizedDatabase {
     );
     cache.insert(FACTORY, account(0, FACTORY_CODE, FxHashMap::default()));
     cache.insert(ASSERTION, account(0, &assertion, FxHashMap::default()));
+    // EIP-8250 requires the nonce manager in the state at activation.
+    cache.insert(
+        ethrex_common::types::frame_tx_nonce_manager(),
+        account(
+            0,
+            &ethrex_common::types::FRAME_TX_NONCE_MANAGER_CODE,
+            FxHashMap::default(),
+        ),
+    );
     GeneralizedDatabase::new_with_account_state(Arc::new(store), cache)
 }
 
