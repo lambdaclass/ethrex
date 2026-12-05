@@ -21,6 +21,7 @@
 3 crates/common/types/unsync_cell.rs miri ZisK-guest OnceCell (UnsafeCell); compiled for host tests so Miri checks it
 39 crates/common/trie/nibbles.rs miri SIMD nibble expand/pack/prefix kernels and their Vec/array writers
 2 crates/common/trie/node.rs miri no_std OnceLock (UnsafeCell)
+14 crates/guest-program-v2/crates/crypto/src/parts.rs miri guest keccak/sha256 sponge: u64-state byte views, MaybeUninit states, capacity copy (asm on ZisK)
 
 # --- ethrex-crypto: assembly and C libraries ---
 14 crates/common/crypto/benches/bls_single_op.rs exempt FFI: blst (C), benchmark only
@@ -56,7 +57,6 @@
 29 crates/guest-program-v2/crates/crypto/src/kzg.rs exempt FFI: ZisK syscalls
 16 crates/guest-program-v2/crates/crypto/src/modexp384.rs exempt FFI: ZisK arith_mod syscall over raw pointers
 36 crates/guest-program-v2/crates/crypto/src/modexp_long.rs exempt ZisK syscalls plus MaybeUninit tables; pure-Rust parts not yet covered
-14 crates/guest-program-v2/crates/crypto/src/parts.rs exempt pure Rust (slice reinterpretation); guest-program-v2 not yet in the Miri job
 19 crates/guest-program-v2/crates/crypto/src/profile.rs exempt pure Rust (profiling registry); guest-program-v2 not yet in the Miri job
 34 crates/guest-program-v2/crates/crypto/src/secp256k1.rs exempt FFI: ZisK syscalls
 25 crates/guest-program-v2/crates/crypto/src/zisk.rs exempt ZisK guest memory-mapped addresses and syscalls
