@@ -278,10 +278,7 @@ impl KzgVerifyLimiter {
         let task_job = Arc::clone(&job_slot);
         let handle = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tokio::task::spawn_blocking(move || {
-                let Some((_permit, f)) = task_job.lock().unwrap_or_else(|e| e.into_inner()).take()
-                else {
-                    return None;
-                };
+                let (_permit, f) = task_job.lock().unwrap_or_else(|e| e.into_inner()).take()?;
                 Some(f())
             })
         })) {
