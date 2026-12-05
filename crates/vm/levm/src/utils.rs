@@ -514,7 +514,7 @@ impl<'a> VM<'a> {
 
             // 9. Increase the nonce of authority by one.
             self.increment_account_nonce(authority_address)
-                .map_err(|_| TxValidationError::NonceIsMax)?;
+                .map_err(|e| e.unless_database(TxValidationError::NonceIsMax))?;
         }
 
         // Pre-Amsterdam legacy refund channel (Amsterdam+ leaves `refunded_gas` at 0).

@@ -2880,19 +2880,22 @@ mod tests {
         let parent_hash = block.header.parent_hash;
         let payload = ExecutionPayload::from_block(block.clone(), None);
 
-        // Exactly one account-state read fails while the block executes.
-        ctx.storage.fail_next_account_state_reads(1);
+        // Exactly one read fails: block execution's load of the EIP-4788 beacon-roots
+        // contract, which the pre-block system call always makes. The fault is armed on
+        // the single-account read execution uses, so the best-effort prefetchers cannot
+        // consume it and the first call cannot come back VALID by luck.
+        ctx.storage.fail_next_account_state_read(
+            ethrex_vm::system_contracts::BEACON_ROOTS_ADDRESS.address,
+        );
         let result = try_new_payload_v4(&ctx, &payload).await;
-        assert_eq!(
-            ctx.storage.pending_account_state_read_failures(),
-            0,
+        assert!(
+            !ctx.storage.account_state_read_failure_pending(),
             "the injected read failure never fired, so the test proves nothing"
         );
-        match &result {
-            Err(RpcErr::Internal(_)) => {}
-            Ok(response) => assert_ne!(response["status"], "INVALID", "{response:?}"),
-            Err(other) => panic!("expected an internal error, got {other:?}"),
-        }
+        assert!(
+            matches!(&result, Err(RpcErr::Internal(_))),
+            "a failed database read must be answered with an internal error, got {result:?}"
+        );
         assert!(
             ctx.storage.get_bad_blocks().await.unwrap().is_empty(),
             "a local read failure recorded the block as bad"
