@@ -3470,6 +3470,21 @@ impl Store {
         }
     }
 
+    /// Builds a store over a caller-supplied backend, so a test in another crate can wrap
+    /// a backend to observe or stall its writes and flushes. For testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_backend_for_test(
+        backend: Arc<dyn StorageBackend>,
+        db_path: impl AsRef<Path>,
+    ) -> Result<Self, StoreError> {
+        Self::from_backend(
+            backend,
+            db_path.as_ref().to_path_buf(),
+            IN_MEMORY_COMMIT_THRESHOLD,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+    }
+
     fn from_backend(
         backend: Arc<dyn StorageBackend>,
         db_path: PathBuf,

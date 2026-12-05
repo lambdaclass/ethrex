@@ -25,7 +25,7 @@ use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
 use crate::engine::in_flight::{self, Role};
-use crate::rpc::{RpcApiContext, RpcHandler};
+use crate::rpc::{AuthRpcClassifierGate, RpcApiContext, RpcHandler};
 use crate::types::payload::{
     BorrowedExecutionPayload, ExecutionPayload, ExecutionPayloadBody, ExecutionPayloadBodyV2,
     ExecutionPayloadResponse, MIN_TRANSACTIONS_FOR_PAYLOAD_POOL, PayloadStatus,
@@ -1868,25 +1868,12 @@ async fn try_execute_payload(
                 parent_hash = %block.header.parent_hash,
                 "Parent state not materialized; stashing payload as ACCEPTED"
             );
-            // Hold a classifier gate token inside an un-cancellable task for the entire
-            // `add_block` write so even if the HTTP request future is cancelled on
-            // shutdown timeout, Auth-RPC shutdown waits for the DB write to finish
-            // before `store.shutdown()`.
-            let (write_token, _force_cancel) = context
-                .block_worker_channel
-                .try_reserve_classifier()
-                .ok_or_else(|| {
-                    RpcErr::Internal(
-                        "Auth-RPC server is shutting down; refusing payload stash".to_string(),
-                    )
-                })?;
-            let stash_storage = storage.clone();
-            tokio::spawn(async move {
-                let _write_token = write_token;
-                stash_storage.add_block(block).await
-            })
-            .await
-            .map_err(|e| RpcErr::Internal(format!("payload stash task failed: {e}")))??;
+            stash_accepted_block(
+                context.block_worker_channel.classifier_gate(),
+                storage,
+                block,
+            )
+            .await?;
             return Ok(PayloadStatus::accepted());
         }
     }
@@ -1989,6 +1976,29 @@ async fn try_execute_payload(
                 .await?;
     }
     Ok(status)
+}
+
+/// Stores `block` without executing it, for the ACCEPTED path.
+///
+/// The write runs in its own task holding a classifier gate token and ignores
+/// cancellation, so it completes even if the request is cancelled on shutdown, and
+/// Auth-RPC shutdown waits for it before the node's final `store.shutdown()` flush.
+pub(crate) async fn stash_accepted_block(
+    gate: &AuthRpcClassifierGate,
+    storage: &Store,
+    block: Block,
+) -> Result<(), RpcErr> {
+    let (write_token, _force_cancel) = gate.try_reserve().ok_or_else(|| {
+        RpcErr::Internal("Auth-RPC server is shutting down; refusing payload stash".to_string())
+    })?;
+    let stash_storage = storage.clone();
+    tokio::spawn(async move {
+        let _write_token = write_token;
+        stash_storage.add_block(block).await
+    })
+    .await
+    .map_err(|e| RpcErr::Internal(format!("payload stash task failed: {e}")))??;
+    Ok(())
 }
 
 /// What classifying a block's execution needs, owned so it can outlive the requests for

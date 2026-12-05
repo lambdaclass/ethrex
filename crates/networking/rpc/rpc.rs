@@ -115,7 +115,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tower_http::cors::CorsLayer;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, Registry, reload};
 
 // only works on linux
@@ -297,13 +297,48 @@ type BlockWorkerMessage = (
 /// Once [`Self::close_and_drain`] sets `closed = true`, no late connection handler (even
 /// one still alive after the HTTP drain deadline) can reserve a new token and enqueue a
 /// block or write to the store. If any classifier task is still pending when
-/// `drain_timeout` expires (e.g. on the shared-runtime fallback), `force_cancel` aborts
-/// it before returning so it cannot race with `store.shutdown()`.
+/// the drain deadline expires (e.g. on the shared-runtime fallback), `force_cancel` aborts
+/// it. A task that holds an admitted store write (the ACCEPTED payload stash, or a
+/// classifier already past its cancellation check) ignores `force_cancel`, so the drain
+/// keeps waiting for it, bounded, before returning: the node flushes and closes the store
+/// once Auth-RPC reports it is done.
 #[derive(Clone, Default)]
 pub(crate) struct AuthRpcClassifierGate {
     closed: Arc<Mutex<bool>>,
     tasks: TaskTracker,
     force_cancel: CancellationToken,
+    /// Fired when the drain starts waiting for admitted writes, so a test can hold a write
+    /// across every earlier deadline and observe which way shutdown goes.
+    #[cfg(test)]
+    admitted_write_wait_hook: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+/// Deadlines for [`AuthRpcClassifierGate::close_and_drain`].
+#[derive(Clone, Copy, Debug)]
+struct ClassifierDrainTimeouts {
+    /// How long classifier tasks get to finish before they are cancelled.
+    drain: Duration,
+    /// How long cancelled tasks get to observe the cancellation and exit.
+    cancel_grace: Duration,
+    /// How much longer to wait, after the grace period, for tasks holding an admitted
+    /// store write, which run to completion regardless of cancellation.
+    admitted_writes: Duration,
+}
+
+impl ClassifierDrainTimeouts {
+    const DEFAULT: Self = Self {
+        drain: AUTHRPC_CLASSIFIER_DRAIN_TIMEOUT,
+        cancel_grace: AUTHRPC_HANDLER_CANCEL_GRACE,
+        admitted_writes: AUTHRPC_ADMITTED_WRITE_DRAIN_TIMEOUT,
+    };
+
+    #[cfg(test)]
+    fn with_drain(drain: Duration) -> Self {
+        Self {
+            drain,
+            ..Self::DEFAULT
+        }
+    }
 }
 
 impl AuthRpcClassifierGate {
@@ -319,20 +354,53 @@ impl AuthRpcClassifierGate {
         Some((self.tasks.token(), self.force_cancel.clone()))
     }
 
-    async fn close_and_drain(&self, drain_timeout: Duration) {
+    async fn close_and_drain(&self, timeouts: ClassifierDrainTimeouts) {
         {
             let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
             *closed = true;
             self.tasks.close();
         }
-        if timeout(drain_timeout, self.tasks.wait()).await.is_err() {
-            warn!(
+        if timeout(timeouts.drain, self.tasks.wait()).await.is_ok() {
+            return;
+        }
+        warn!(
+            remaining = self.tasks.len(),
+            timeout_secs = timeouts.drain.as_secs(),
+            "Auth-RPC classifier tasks did not finish before deadline; cancelling remaining tasks"
+        );
+        self.force_cancel.cancel();
+        if timeout(timeouts.cancel_grace, self.tasks.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        // What is left holds an admitted store write that ignores cancellation. Returning
+        // now would let the node run its final store flush while that write is still in
+        // flight, and lose it if the process exits first. Keep waiting, bounded.
+        error!(
+            remaining = self.tasks.len(),
+            timeout_secs = timeouts.admitted_writes.as_secs(),
+            "Auth-RPC shutdown is waiting for admitted store writes before the final database flush"
+        );
+        #[cfg(test)]
+        if let Some(hook) = self
+            .admitted_write_wait_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = hook.send(());
+        }
+        if timeout(timeouts.admitted_writes, self.tasks.wait())
+            .await
+            .is_err()
+        {
+            error!(
                 remaining = self.tasks.len(),
-                timeout_secs = drain_timeout.as_secs(),
-                "Auth-RPC classifier tasks did not finish before deadline; cancelling remaining tasks"
+                timeout_secs = timeouts.admitted_writes.as_secs(),
+                "Auth-RPC admitted store writes did not finish before deadline; the final database flush will race them and they may be lost"
             );
-            self.force_cancel.cancel();
-            let _ = timeout(AUTHRPC_HANDLER_CANCEL_GRACE, self.tasks.wait()).await;
         }
     }
 }
@@ -1280,12 +1348,18 @@ const AUTHRPC_HANDLER_CANCEL_GRACE: Duration = Duration::from_secs(1);
 /// finish after HTTP connections have drained.
 const AUTHRPC_CLASSIFIER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum extra time Auth-RPC shutdown waits, after cancelling classifier tasks, for the
+/// ones holding an admitted store write (which ignore cancellation) to land before the
+/// node runs its final database flush.
+const AUTHRPC_ADMITTED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Maximum time the dedicated Auth-RPC runtime waits for in-flight blocking tasks during
 /// shutdown after `axum::serve` and classifier tasks finish draining.
 const AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upper bound on total Auth-RPC shutdown time (connection drain + handler cancel grace +
-/// classifier drain + classifier cancel grace + runtime blocking shutdown + margin). Used
+/// classifier drain + classifier cancel grace + admitted write drain + runtime blocking
+/// shutdown + margin). Used
 /// by node shutdown so the database is not flushed/closed while Auth-RPC classifiers or
 /// handlers are still running.
 pub const AUTHRPC_MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(
@@ -1293,6 +1367,7 @@ pub const AUTHRPC_MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(
         + AUTHRPC_HANDLER_CANCEL_GRACE.as_secs()
         + AUTHRPC_CLASSIFIER_DRAIN_TIMEOUT.as_secs()
         + AUTHRPC_HANDLER_CANCEL_GRACE.as_secs()
+        + AUTHRPC_ADMITTED_WRITE_DRAIN_TIMEOUT.as_secs()
         + AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT.as_secs()
         + 1,
 );
@@ -1391,7 +1466,7 @@ async fn serve_authrpc_fallback(
     cancel_token: CancellationToken,
     classifier_gate: AuthRpcClassifierGate,
     drain_timeout: Duration,
-    classifier_drain_timeout: Duration,
+    classifier_drain_timeouts: ClassifierDrainTimeouts,
 ) -> Result<(), std::io::Error> {
     let listener = TcpListener::from_std(std_listener)?;
     let fallback_shutdown = CancellationToken::new();
@@ -1410,7 +1485,7 @@ async fn serve_authrpc_fallback(
     )
     .await;
     classifier_gate
-        .close_and_drain(classifier_drain_timeout)
+        .close_and_drain(classifier_drain_timeouts)
         .await;
     res
 }
@@ -1433,7 +1508,7 @@ async fn serve_authrpc_isolated(
         cancel_token,
         classifier_gate,
         AUTHRPC_DRAIN_TIMEOUT,
-        AUTHRPC_CLASSIFIER_DRAIN_TIMEOUT,
+        ClassifierDrainTimeouts::DEFAULT,
         AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT,
     )
     .await
@@ -1445,7 +1520,7 @@ async fn serve_authrpc_isolated_with_timeouts(
     cancel_token: CancellationToken,
     classifier_gate: AuthRpcClassifierGate,
     drain_timeout: Duration,
-    classifier_drain_timeout: Duration,
+    classifier_drain_timeouts: ClassifierDrainTimeouts,
     runtime_shutdown_timeout: Duration,
 ) -> Result<(), std::io::Error> {
     let std_listener = authrpc_listener.into_std()?;
@@ -1527,7 +1602,7 @@ async fn serve_authrpc_isolated_with_timeouts(
                 // `engine_newPayload` classifier tasks before tearing down the runtime so
                 // bad-block recording and sync triggers complete cleanly.
                 thread_classifiers
-                    .close_and_drain(classifier_drain_timeout)
+                    .close_and_drain(classifier_drain_timeouts)
                     .await;
                 serve_res
             });
@@ -1588,7 +1663,7 @@ async fn serve_authrpc_isolated_with_timeouts(
                     cancel_token,
                     classifier_gate,
                     drain_timeout,
-                    classifier_drain_timeout,
+                    classifier_drain_timeouts,
                 )
                 .await
             }
@@ -1605,7 +1680,7 @@ async fn serve_authrpc_isolated_with_timeouts(
                         cancel_token,
                         classifier_gate,
                         drain_timeout,
-                        classifier_drain_timeout,
+                        classifier_drain_timeouts,
                     )
                     .await;
                 }
@@ -1631,7 +1706,7 @@ async fn serve_authrpc_isolated_with_timeouts(
                 cancel_token,
                 classifier_gate,
                 drain_timeout,
-                classifier_drain_timeout,
+                classifier_drain_timeouts,
             )
             .await
         }
@@ -4230,7 +4305,7 @@ mod tests {
             cancel.clone(),
             AuthRpcClassifierGate::new(),
             Duration::from_millis(150),
-            Duration::from_millis(150),
+            ClassifierDrainTimeouts::with_drain(Duration::from_millis(150)),
             Duration::from_millis(500),
         ));
 
@@ -4321,7 +4396,7 @@ mod tests {
             cancel.clone(),
             classifier_gate,
             Duration::from_secs(1),
-            Duration::from_secs(2),
+            ClassifierDrainTimeouts::with_drain(Duration::from_secs(2)),
             Duration::from_secs(1),
         ));
 
@@ -4367,5 +4442,313 @@ mod tests {
             classifier_finished.load(Ordering::Acquire),
             "tracked classifier task did not complete before Auth-RPC shutdown"
         );
+    }
+
+    /// Shared state of [`HeldWriteBackend`].
+    #[derive(Default)]
+    struct HeldWrite {
+        /// Key of the `HEADERS` row whose write batch is held at commit.
+        target_header_key: Mutex<Option<Vec<u8>>>,
+        /// Told when the held commit is reached; the commit then waits on the receiver.
+        hold: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        /// Told when the final flush starts.
+        flush_entered: Mutex<Option<oneshot::Sender<()>>>,
+        /// Ordering of the held write landing and the final flush.
+        events: Mutex<Vec<&'static str>>,
+    }
+
+    impl fmt::Debug for HeldWrite {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("HeldWrite")
+        }
+    }
+
+    /// In-memory backend whose write of one chosen block is held at commit until the
+    /// test releases it, and whose `flush` (the last step of `Store::shutdown`) is
+    /// recorded, so a test can order a real store write against the final flush.
+    #[derive(Debug)]
+    struct HeldWriteBackend {
+        inner: ethrex_storage::backend::in_memory::InMemoryBackend,
+        state: Arc<HeldWrite>,
+    }
+
+    struct HeldWriteBatch {
+        inner: Box<dyn ethrex_storage::api::StorageWriteBatch + 'static>,
+        state: Arc<HeldWrite>,
+        writes_target: bool,
+    }
+
+    impl ethrex_storage::api::StorageWriteBatch for HeldWriteBatch {
+        fn put_batch(
+            &mut self,
+            table: &'static str,
+            batch: Vec<(Vec<u8>, Vec<u8>)>,
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            if table == ethrex_storage::api::tables::HEADERS {
+                let target = self.state.target_header_key.lock().unwrap();
+                if let Some(target) = target.as_ref() {
+                    self.writes_target |= batch.iter().any(|(key, _)| key == target);
+                }
+            }
+            self.inner.put_batch(table, batch)
+        }
+
+        fn delete(
+            &mut self,
+            table: &'static str,
+            key: &[u8],
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            self.inner.delete(table, key)
+        }
+
+        fn delete_range(
+            &mut self,
+            table: &'static str,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            self.inner.delete_range(table, start, end)
+        }
+
+        fn merge(
+            &mut self,
+            table: &'static str,
+            key: &[u8],
+            operand: &[u8],
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            self.inner.merge(table, key, operand)
+        }
+
+        fn commit(&mut self) -> Result<(), ethrex_storage::error::StoreError> {
+            if !self.writes_target {
+                return self.inner.commit();
+            }
+            let hold = self.state.hold.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            self.inner.commit()?;
+            self.state.events.lock().unwrap().push("stash write landed");
+            Ok(())
+        }
+    }
+
+    impl ethrex_storage::api::StorageBackend for HeldWriteBackend {
+        fn clear_table(
+            &self,
+            table: &'static str,
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            self.inner.clear_table(table)
+        }
+
+        fn begin_read(
+            &self,
+        ) -> Result<Arc<dyn ethrex_storage::api::StorageReadView>, ethrex_storage::error::StoreError>
+        {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<
+            Box<dyn ethrex_storage::api::StorageWriteBatch + 'static>,
+            ethrex_storage::error::StoreError,
+        > {
+            Ok(Box::new(HeldWriteBatch {
+                inner: self.inner.begin_write()?,
+                state: Arc::clone(&self.state),
+                writes_target: false,
+            }))
+        }
+
+        fn begin_locked(
+            &self,
+            table_name: &'static str,
+        ) -> Result<
+            Box<dyn ethrex_storage::api::StorageLockedView + 'static>,
+            ethrex_storage::error::StoreError,
+        > {
+            self.inner.begin_locked(table_name)
+        }
+
+        fn create_checkpoint(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            self.inner.create_checkpoint(path)
+        }
+
+        fn flush(&self) -> Result<(), ethrex_storage::error::StoreError> {
+            self.state.events.lock().unwrap().push("final flush");
+            if let Some(entered) = self.state.flush_entered.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
+            self.inner.flush()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum AuthRpcRuntimeKind {
+        Dedicated,
+        Fallback,
+    }
+
+    /// Sends one request and reads until the server answers or closes the connection.
+    fn http_post_and_drain(addr: SocketAddr, path: &str) {
+        use std::io::{Read, Write};
+
+        let Ok(mut stream) = std::net::TcpStream::connect(addr) else {
+            return;
+        };
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        if stream.write_all(request.as_bytes()).is_err() {
+            return;
+        }
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+    }
+
+    /// An ACCEPTED payload stash ignores cancellation, so on shutdown its write can still
+    /// be in flight after the classifier drain has hit its deadline and its cancel grace.
+    /// Auth-RPC must not report itself done (which lets the node run its final
+    /// `store.shutdown()` flush) until that admitted write has landed.
+    ///
+    /// The write is held inside the store's backend commit, past every Auth-RPC
+    /// deadline, then exactly one of two things happens first: the final flush starts
+    /// (the bug) or the drain announces it is waiting for admitted writes (the fix).
+    async fn admitted_stash_write_lands_before_final_flush(kind: AuthRpcRuntimeKind) {
+        use ethrex_rlp::encode::RLPEncode;
+
+        let state = Arc::new(HeldWrite::default());
+        let backend = Arc::new(HeldWriteBackend {
+            inner: ethrex_storage::backend::in_memory::InMemoryBackend::open().unwrap(),
+            state: Arc::clone(&state),
+        });
+        let store = Store::from_backend_for_test(backend, "memory").unwrap();
+
+        let block = Block::default();
+        let block_hash = block.hash();
+        let (write_entered_tx, write_entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (flush_entered_tx, flush_entered_rx) = oneshot::channel();
+        *state.target_header_key.lock().unwrap() = Some(block_hash.encode_to_vec());
+        *state.hold.lock().unwrap() = Some((write_entered_tx, release_rx));
+        *state.flush_entered.lock().unwrap() = Some(flush_entered_tx);
+
+        let gate = AuthRpcClassifierGate::new();
+        let (admitted_wait_tx, admitted_wait_rx) = oneshot::channel();
+        *gate.admitted_write_wait_hook.lock().unwrap() = Some(admitted_wait_tx);
+
+        let handler_gate = gate.clone();
+        let handler_store = store.clone();
+        let router = Router::new().route(
+            "/stash",
+            post(move || {
+                let gate = handler_gate.clone();
+                let store = handler_store.clone();
+                let block = block.clone();
+                async move {
+                    match crate::engine::payload::stash_accepted_block(&gate, &store, block).await {
+                        Ok(()) => StatusCode::OK,
+                        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    }
+                }
+            }),
+        );
+
+        // Every Auth-RPC deadline is tiny except the wait for admitted writes, which the
+        // test ends by releasing the write.
+        let timeouts = ClassifierDrainTimeouts {
+            drain: Duration::from_millis(1),
+            cancel_grace: Duration::from_millis(1),
+            admitted_writes: Duration::from_secs(3600),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server = match kind {
+            AuthRpcRuntimeKind::Dedicated => tokio::spawn(serve_authrpc_isolated_with_timeouts(
+                listener,
+                router,
+                cancel.clone(),
+                gate,
+                Duration::from_millis(1),
+                timeouts,
+                Duration::from_millis(1),
+            )),
+            AuthRpcRuntimeKind::Fallback => tokio::spawn(serve_authrpc_fallback(
+                listener.into_std().unwrap(),
+                router,
+                cancel.clone(),
+                gate,
+                Duration::from_millis(1),
+                timeouts,
+            )),
+        };
+        // What `server_shutdown` does: wait for Auth-RPC, then the final store flush.
+        let flush_store = store.clone();
+        let node_shutdown = tokio::spawn(async move {
+            let served = server.await.expect("Auth-RPC server task panicked");
+            flush_store.shutdown().await.expect("final store flush");
+            served
+        });
+
+        let client = tokio::task::spawn_blocking(move || http_post_and_drain(addr, "/stash"));
+        write_entered_rx
+            .await
+            .expect("payload stash never reached the store commit");
+
+        cancel.cancel();
+        let mut flush_entered_rx = flush_entered_rx;
+        let flush_won = tokio::select! {
+            entered = &mut flush_entered_rx => {
+                entered.expect("flush hook dropped");
+                true
+            }
+            waiting = admitted_wait_rx => match waiting {
+                Ok(()) => false,
+                // The drain returned without waiting and dropped the gate with its hook;
+                // the final flush follows.
+                Err(_) => {
+                    flush_entered_rx.await.expect("flush hook dropped");
+                    true
+                }
+            },
+        };
+
+        release_tx.send(()).unwrap();
+        let served = node_shutdown.await.expect("node shutdown task panicked");
+        client.await.unwrap();
+
+        assert!(
+            !flush_won,
+            "{kind:?} Auth-RPC: the final store flush ran while an admitted payload stash write was still outstanding"
+        );
+        assert!(served.is_ok(), "Auth-RPC returned error: {served:?}");
+        assert_eq!(
+            *state.events.lock().unwrap(),
+            ["stash write landed", "final flush"],
+            "{kind:?} Auth-RPC: stash write and final flush out of order"
+        );
+        assert!(
+            store
+                .get_block_header_by_hash(block_hash)
+                .unwrap()
+                .is_some(),
+            "stashed block missing after shutdown"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_stash_write_lands_before_final_flush_on_dedicated_runtime() {
+        admitted_stash_write_lands_before_final_flush(AuthRpcRuntimeKind::Dedicated).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_stash_write_lands_before_final_flush_on_fallback_runtime() {
+        admitted_stash_write_lands_before_final_flush(AuthRpcRuntimeKind::Fallback).await;
     }
 }

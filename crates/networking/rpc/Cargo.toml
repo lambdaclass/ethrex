@@ -59,6 +59,7 @@ hex-literal = "0.4.1"
 
 [dev-dependencies]
 hex-literal = "0.4.1"
+ethrex-storage = { workspace = true, features = ["testing"] }
 
 [lib]
 path = "./lib.rs"
