@@ -157,6 +157,31 @@ impl LEVM {
         vm_type: VMType,
         crypto: &dyn Crypto,
     ) -> Result<PrestateResult, EvmError> {
+        Self::trace_call_prestate_with_cancel(
+            db,
+            block_header,
+            tx,
+            diff_mode,
+            include_empty,
+            vm_type,
+            crypto,
+            None,
+        )
+    }
+
+    /// [`Self::trace_call_prestate`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    #[expect(clippy::too_many_arguments)]
+    pub fn trace_call_prestate_with_cancel(
+        db: &mut GeneralizedDatabase,
+        block_header: &BlockHeader,
+        tx: &GenericTransaction,
+        diff_mode: bool,
+        include_empty: bool,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<PrestateResult, EvmError> {
         let (env, converted) = prepare_call_env(tx, block_header, db, vm_type)?;
         Self::run_prestate_trace(
             db,
@@ -166,7 +191,7 @@ impl LEVM {
             include_empty,
             vm_type,
             crypto,
-            None,
+            cancel,
         )
     }
 
@@ -228,6 +253,20 @@ impl LEVM {
         vm_type: VMType,
         crypto: &dyn Crypto,
     ) -> Result<OpcodeTraceResult, EvmError> {
+        Self::trace_tx_opcodes_with_cancel(db, block_header, tx, cfg, vm_type, crypto, None)
+    }
+
+    /// [`Self::trace_tx_opcodes`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    pub fn trace_tx_opcodes_with_cancel(
+        db: &mut GeneralizedDatabase,
+        block_header: &BlockHeader,
+        tx: &Transaction,
+        cfg: OpcodeTracerConfig,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<OpcodeTraceResult, EvmError> {
         let env = Self::setup_env(
             tx,
             tx.sender(crypto).map_err(|error| {
@@ -237,7 +276,7 @@ impl LEVM {
             db,
             vm_type,
         )?;
-        Self::run_opcode_trace(db, env, tx, cfg, vm_type, crypto, None)
+        Self::run_opcode_trace(db, env, tx, cfg, vm_type, crypto, cancel)
     }
 
     /// `debug_traceCall` counterpart of [`Self::trace_tx_opcodes`].
@@ -249,8 +288,22 @@ impl LEVM {
         vm_type: VMType,
         crypto: &dyn Crypto,
     ) -> Result<OpcodeTraceResult, EvmError> {
+        Self::trace_call_opcodes_with_cancel(db, block_header, tx, cfg, vm_type, crypto, None)
+    }
+
+    /// [`Self::trace_call_opcodes`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    pub fn trace_call_opcodes_with_cancel(
+        db: &mut GeneralizedDatabase,
+        block_header: &BlockHeader,
+        tx: &GenericTransaction,
+        cfg: OpcodeTracerConfig,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<OpcodeTraceResult, EvmError> {
         let (env, converted) = prepare_call_env(tx, block_header, db, vm_type)?;
-        Self::run_opcode_trace(db, env, &converted, cfg, vm_type, crypto, None)
+        Self::run_opcode_trace(db, env, &converted, cfg, vm_type, crypto, cancel)
     }
 
     /// Runs `tx` with the opcode (EIP-3155) tracer over a prepared `env`. Shared by the
@@ -294,6 +347,35 @@ impl LEVM {
         crypto: &dyn Crypto,
         stateless_validator: Option<&dyn StatelessValidator>,
     ) -> Result<CallTrace, EvmError> {
+        Self::trace_tx_calls_with_cancel(
+            db,
+            block_header,
+            tx,
+            only_top_call,
+            with_log,
+            log_index_base,
+            vm_type,
+            crypto,
+            stateless_validator,
+            None,
+        )
+    }
+
+    /// [`Self::trace_tx_calls`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    #[expect(clippy::too_many_arguments)]
+    pub fn trace_tx_calls_with_cancel(
+        db: &mut GeneralizedDatabase,
+        block_header: &BlockHeader,
+        tx: &Transaction,
+        only_top_call: bool,
+        with_log: bool,
+        log_index_base: u64,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<CallTrace, EvmError> {
         let env = Self::setup_env(
             tx,
             tx.sender(crypto).map_err(|error| {
@@ -313,7 +395,7 @@ impl LEVM {
             vm_type,
             crypto,
             stateless_validator,
-            None,
+            cancel,
         )
         .map(|(trace, _)| trace)
     }
@@ -330,6 +412,33 @@ impl LEVM {
         vm_type: VMType,
         crypto: &dyn Crypto,
     ) -> Result<CallTrace, EvmError> {
+        Self::trace_call_calls_with_cancel(
+            db,
+            block_header,
+            tx,
+            only_top_call,
+            with_log,
+            log_index_base,
+            vm_type,
+            crypto,
+            None,
+        )
+    }
+
+    /// [`Self::trace_call_calls`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    #[expect(clippy::too_many_arguments)]
+    pub fn trace_call_calls_with_cancel(
+        db: &mut GeneralizedDatabase,
+        block_header: &BlockHeader,
+        tx: &GenericTransaction,
+        only_top_call: bool,
+        with_log: bool,
+        log_index_base: u64,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<CallTrace, EvmError> {
         let (env, converted) = prepare_call_env(tx, block_header, db, vm_type)?;
         Self::run_call_trace(
             db,
@@ -341,7 +450,7 @@ impl LEVM {
             vm_type,
             crypto,
             None,
-            None,
+            cancel,
         )
         .map(|(trace, _)| trace)
     }

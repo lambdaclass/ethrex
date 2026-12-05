@@ -2478,6 +2478,38 @@ pub(crate) async fn dispatch_public_request(
         "eth_getTransactionReceipt" => GetTransactionReceiptRequest::call_raw(req, context).await,
         "debug_traceBlockByNumber" => TraceBlockByNumberRequest::call_raw(req, context).await,
         "debug_traceBlockByHash" => TraceBlockByHashRequest::call_raw(req, context).await,
+        "debug_traceTransaction" => TraceTransactionRequest::call_raw(req, context).await,
+        "debug_traceCall" => TraceCallRequest::call_raw(req, context).await,
+        "eth_getCode" => GetCodeRequest::call_direct(req, context).await,
+        "eth_getStorageAt" => GetStorageAtRequest::call_direct(req, context).await,
+        "eth_getStorageValues" => GetStorageValuesRequest::call_direct(req, context).await,
+        "eth_getProof" => GetProofRequest::call_raw(req, context).await,
+        "eth_getTransactionByHash" => GetTransactionByHashRequest::call_direct(req, context).await,
+        "eth_getTransactionByBlockNumberAndIndex" => {
+            GetTransactionByBlockNumberAndIndexRequest::call_direct(req, context).await
+        }
+        "eth_getTransactionByBlockHashAndIndex" => {
+            GetTransactionByBlockHashAndIndexRequest::call_direct(req, context).await
+        }
+        "eth_getRawTransactionByHash" => GetRawTransaction::call_direct(req, context).await,
+        "eth_getRawTransactionByBlockNumberAndIndex"
+        | "eth_getRawTransactionByBlockHashAndIndex" => {
+            GetRawTransactionByBlockAndIndex::call_direct(req, context).await
+        }
+        "eth_getHeaderByNumber" => GetHeaderByNumberRequest::call_direct(req, context).await,
+        "eth_getHeaderByHash" => GetHeaderByHashRequest::call_direct(req, context).await,
+        "eth_blobBaseFee" => GetBlobBaseFee::call_direct(req, context).await,
+        "eth_getBlockTransactionCountByNumber" | "eth_getBlockTransactionCountByHash" => {
+            GetBlockTransactionCountRequest::call_direct(req, context).await
+        }
+        "eth_getUncleCountByBlockNumber" | "eth_getUncleCountByBlockHash" => {
+            GetUncleCountRequest::call_direct(req, context).await
+        }
+        "eth_estimateGas" => EstimateGasRequest::call_direct(req, context).await,
+        "eth_createAccessList" => CreateAccessListRequest::call_direct(req, context).await,
+        "eth_feeHistory" => FeeHistoryRequest::call_raw(req, context).await,
+        "eth_getLogs" => LogsFilter::call_raw(req, context).await,
+        "eth_sendRawTransaction" => SendRawTransactionRequest::call_direct(req, context).await,
         _ => map_public_namespace(namespace, req, context)
             .await
             .map(RpcOutput::Value),
@@ -4233,6 +4265,217 @@ mod tests {
                 .unwrap();
             assert!(!value.is_null(), "{method}");
         }
+    }
+
+    /// Every read, simulation, submission and trace answered with a serialized result
+    /// SHALL give the same JSON as its `Value` path, errors and `null`s included, and SHALL
+    /// take the direct path.
+    #[tokio::test]
+    async fn routed_reads_and_simulations_match_value_results() {
+        use ethrex_common::U256;
+        use ethrex_common::types::{LegacyTransaction, Log, Receipt, Transaction, TxType};
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 3, 2).await;
+        let head = storage.get_latest_block_header();
+        let body = storage
+            .get_block_body_by_hash(head.hash())
+            .await
+            .unwrap()
+            .unwrap();
+        for number in 1..=head.number {
+            let header = storage.get_block_header(number).unwrap().unwrap();
+            let receipts = body
+                .transactions
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    let log = Log {
+                        address: H160::from_low_u64_be(index as u64 + 1),
+                        topics: vec![H256::from_low_u64_be(7)],
+                        data: vec![1, 2, 3].into(),
+                    };
+                    Receipt::new(TxType::Legacy, true, 21_000 * (index as u64 + 1), vec![log])
+                })
+                .collect();
+            storage.add_receipts(header.hash(), receipts).await.unwrap();
+        }
+        let tx_hash = format!(
+            "{:#x}",
+            body.transactions[1].hash(&ethrex_crypto::NativeCrypto)
+        );
+        // Signed by no one who can pay for it: the pool rejects it, every time alike.
+        let unpayable = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 3,
+            gas: 21_000,
+            to: ethrex_common::types::TxKind::Call(H160::repeat_byte(5)),
+            v: U256::from(27),
+            r: U256::from(1),
+            s: U256::from(1),
+            ..Default::default()
+        });
+        let unpayable = format!("0x{}", hex::encode(unpayable.encode_canonical_to_vec()));
+        let context = default_context_with_storage(storage).await;
+        let account = "0x0000000000000000000000000000000000000001";
+        let other = "0x0000000000000000000000000000000000000002";
+        let block_hash = format!("{:#x}", head.hash());
+        let unknown = format!("{:#x}", H256::repeat_byte(0x42));
+        // Funded in the genesis state.
+        let funded = "0x3f1eae7d46d88f08fc2f8ed27fcb2ab183eb2d0e";
+        let call = format!(r#"{{"from":"{funded}","to":"{other}","value":"0x1"}}"#);
+        let requests = [
+            ("eth_getCode", format!(r#"["{account}","0x0"]"#)),
+            ("eth_getCode", format!(r#"["{account}","latest"]"#)),
+            ("eth_getStorageAt", format!(r#"["{account}","0x0","0x0"]"#)),
+            ("eth_getStorageAt", format!(r#"["{account}","0x1","0x99"]"#)),
+            (
+                "eth_getStorageValues",
+                format!(r#"[{{"{account}":["0x0","0x1"],"{other}":["0x2"]}},"0x0"]"#),
+            ),
+            (
+                "eth_getProof",
+                format!(r#"["{account}",["0x0","0x01"],"0x0"]"#),
+            ),
+            ("eth_getProof", format!(r#"["{other}",[],"0x0"]"#)),
+            ("eth_getProof", format!(r#"["{account}",[],"0x99"]"#)),
+            ("eth_getTransactionByHash", format!(r#"["{tx_hash}"]"#)),
+            ("eth_getTransactionByHash", format!(r#"["{unknown}"]"#)),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                r#"["latest","0x0"]"#.to_string(),
+            ),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                r#"["0x2","0x1"]"#.to_string(),
+            ),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                r#"["latest","0x2"]"#.to_string(),
+            ),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                r#"["0x99","0x0"]"#.to_string(),
+            ),
+            (
+                "eth_getTransactionByBlockHashAndIndex",
+                format!(r#"["{block_hash}","0x1"]"#),
+            ),
+            (
+                "eth_getTransactionByBlockHashAndIndex",
+                format!(r#"["{block_hash}","0x9"]"#),
+            ),
+            (
+                "eth_getTransactionByBlockHashAndIndex",
+                format!(r#"["{unknown}","0x0"]"#),
+            ),
+            ("eth_getRawTransactionByHash", format!(r#"["{tx_hash}"]"#)),
+            ("eth_getRawTransactionByHash", format!(r#"["{unknown}"]"#)),
+            (
+                "eth_getRawTransactionByBlockNumberAndIndex",
+                r#"["latest","0x1"]"#.to_string(),
+            ),
+            (
+                "eth_getRawTransactionByBlockNumberAndIndex",
+                r#"["latest","0x5"]"#.to_string(),
+            ),
+            (
+                "eth_getRawTransactionByBlockHashAndIndex",
+                format!(r#"["{block_hash}","0x0"]"#),
+            ),
+            ("eth_getHeaderByNumber", r#"["latest"]"#.to_string()),
+            ("eth_getHeaderByNumber", r#"["pending"]"#.to_string()),
+            ("eth_getHeaderByNumber", r#"["0x0"]"#.to_string()),
+            ("eth_getHeaderByNumber", r#"["0x99"]"#.to_string()),
+            ("eth_getHeaderByHash", format!(r#"["{block_hash}"]"#)),
+            ("eth_getHeaderByHash", format!(r#"["{unknown}"]"#)),
+            ("eth_blobBaseFee", "[]".to_string()),
+            (
+                "eth_getBlockTransactionCountByNumber",
+                r#"["latest"]"#.to_string(),
+            ),
+            (
+                "eth_getBlockTransactionCountByNumber",
+                r#"["0x99"]"#.to_string(),
+            ),
+            (
+                "eth_getBlockTransactionCountByHash",
+                format!(r#"["{block_hash}"]"#),
+            ),
+            (
+                "eth_getBlockTransactionCountByHash",
+                format!(r#"["{unknown}"]"#),
+            ),
+            (
+                "eth_getUncleCountByBlockNumber",
+                r#"["latest"]"#.to_string(),
+            ),
+            (
+                "eth_getUncleCountByBlockHash",
+                format!(r#"["{block_hash}"]"#),
+            ),
+            ("eth_getUncleCountByBlockHash", format!(r#"["{unknown}"]"#)),
+            ("eth_estimateGas", format!(r#"[{call},"0x0"]"#)),
+            (
+                "eth_estimateGas",
+                format!(r#"[{call},"0x0",{{"{other}":{{"balance":"0x5"}}}}]"#),
+            ),
+            ("eth_createAccessList", format!(r#"[{call},"0x0"]"#)),
+            (
+                "eth_createAccessList",
+                format!(r#"[{call},"0x0",{{"{other}":{{"code":"0x6001600055"}}}}]"#),
+            ),
+            ("eth_feeHistory", r#"["0x0","latest",[]]"#.to_string()),
+            ("eth_feeHistory", r#"["0x1","0x2",[]]"#.to_string()),
+            ("eth_feeHistory", r#"["0x3","latest",[]]"#.to_string()),
+            (
+                "eth_feeHistory",
+                r#"["0x400","latest",[25.0,50.0,75.0]]"#.to_string(),
+            ),
+            (
+                "eth_getLogs",
+                r#"[{"fromBlock":"0x1","toBlock":"latest"}]"#.to_string(),
+            ),
+            (
+                "eth_getLogs",
+                format!(r#"[{{"blockHash":"{block_hash}","address":"{other}"}}]"#),
+            ),
+            (
+                "eth_getLogs",
+                r#"[{"fromBlock":"0x2","toBlock":"0x1"}]"#.to_string(),
+            ),
+            ("eth_sendRawTransaction", format!(r#"["{unpayable}"]"#)),
+            ("debug_traceTransaction", format!(r#"["{tx_hash}"]"#)),
+            ("debug_traceCall", format!(r#"[{call},"0x0"]"#)),
+            (
+                "debug_traceCall",
+                format!(r#"[{call},"0x0",{{"tracer":"prestateTracer"}}]"#),
+            ),
+        ];
+        let mut answered = 0;
+        for (method, params) in requests {
+            let request = request(method, &params, 1);
+            let direct = dispatch_public_request(&request, context.clone()).await;
+            let value = map_http_requests(&request, context.clone()).await;
+            match (direct, value) {
+                (Ok(RpcOutput::Raw(raw)), Ok(value)) => {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&raw).unwrap(),
+                        value,
+                        "{method} {params}"
+                    );
+                    answered += usize::from(!value.is_null());
+                }
+                (Ok(RpcOutput::Value(_)), _) => {
+                    panic!("{method} must be answered with a serialized result")
+                }
+                (Err(direct), Err(value)) => {
+                    assert_eq!(format!("{direct:?}"), format!("{value:?}"), "{method}")
+                }
+                (direct, value) => panic!("{method} {params}: {direct:?} vs {value:?}"),
+            }
+        }
+        // Every request but the errors and `null`s they are there for is answered with a
+        // real result.
+        assert_eq!(answered, 32);
     }
 
     /// A large result SHALL reach HTTP/1.1 and cleartext HTTP/2 clients of the public

@@ -172,23 +172,31 @@ impl RpcHandler for GetHeaderByNumberRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let header = self.handle_typed(context).await?;
+        serde_json::to_value(header).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for GetHeaderByNumberRequest {
+    type Output = Option<RpcHeader>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcHeader>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested header with number: {}", self.block);
         // Per the spec, the pending tag returns null instead of aliasing latest.
         if matches!(self.block, BlockIdentifier::Tag(BlockTag::Pending)) {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         let block_number = match self.block.resolve_block_number(storage).await? {
             Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         let header = match storage.get_block_header(block_number)? {
             Some(header) => header,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         let hash = header.hash();
-        serde_json::to_value(RpcHeader { hash, header })
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(Some(RpcHeader { hash, header }))
     }
 }
 
@@ -205,16 +213,24 @@ impl RpcHandler for GetHeaderByHashRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let header = self.handle_typed(context).await?;
+        serde_json::to_value(header).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for GetHeaderByHashRequest {
+    type Output = Option<RpcHeader>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcHeader>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested header with hash: {:#x}", self.block);
         let Some(header) = storage.get_block_header_by_hash(self.block)? else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
-        serde_json::to_value(RpcHeader {
+        Ok(Some(RpcHeader {
             hash: self.block,
             header,
-        })
-        .map_err(|error| RpcErr::Internal(error.to_string()))
+        }))
     }
 }
 
@@ -234,22 +250,30 @@ impl RpcHandler for GetBlockTransactionCountRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let count = self.handle_typed(context).await?;
+        Ok(count.map_or(Value::Null, Value::String))
+    }
+}
+
+impl TypedRpcHandler for GetBlockTransactionCountRequest {
+    type Output = Option<String>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<String>, RpcErr> {
         debug!(
             "Requested transaction count for block with number: {}",
             self.block
         );
         let block_number = match self.block.resolve_block_number(&context.storage).await? {
             Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         let block_body = match get_block_body(&context.storage, block_number).await? {
             Some(block_body) => block_body,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         let transaction_count = block_body.transactions.len();
 
-        serde_json::to_value(format!("{transaction_count:#x}"))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(Some(format!("{transaction_count:#x}")))
     }
 }
 
@@ -266,6 +290,15 @@ impl RpcHandler for GetUncleCountRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let count = self.handle_typed(context).await?;
+        Ok(count.map_or(Value::Null, Value::String))
+    }
+}
+
+impl TypedRpcHandler for GetUncleCountRequest {
+    type Output = Option<String>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<String>, RpcErr> {
         debug!("Requested uncle count for block: {}", self.block);
         // Post-merge every canonical block has an empty ommers list, so this is
         // always `0x0` in practice. It is still derived from the stored body
@@ -274,16 +307,15 @@ impl RpcHandler for GetUncleCountRequest {
         // transaction-count getters and the other clients.
         let block_number = match self.block.resolve_block_number(&context.storage).await? {
             Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         let block_body = match get_block_body(&context.storage, block_number).await? {
             Some(block_body) => block_body,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         let uncle_count = block_body.ommers.len();
 
-        serde_json::to_value(format!("{uncle_count:#x}"))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(Some(format!("{uncle_count:#x}")))
     }
 }
 
@@ -471,6 +503,14 @@ impl RpcHandler for GetBlobBaseFee {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.handle_typed(context).await.map(Value::String)
+    }
+}
+
+impl TypedRpcHandler for GetBlobBaseFee {
+    type Output = String;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
         debug!("Requested blob gas price");
         let block_number = context.storage.get_latest_block_number()?;
         let header = match context.storage.get_block_header(block_number)? {
@@ -486,8 +526,7 @@ impl RpcHandler for GetBlobBaseFee {
                 .unwrap_or_default(),
         );
 
-        serde_json::to_value(format!("{blob_base_fee:#x}"))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(format!("{blob_base_fee:#x}"))
     }
 }
 
@@ -664,7 +703,7 @@ async fn serialize_block_receipts(
 
 /// Runs a result build on a blocking thread once a build permit is free, or right here when
 /// `inline`, for a block without transactions, whose build is cheap.
-async fn run_build<T: Send + 'static>(
+pub(crate) async fn run_build<T: Send + 'static>(
     context: &RpcApiContext,
     inline: bool,
     build: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
@@ -1531,6 +1570,86 @@ mod tests {
                 serde_json::from_slice::<Value>(expected).unwrap()
             );
         }
+    }
+
+    /// Every history read of a block without its body, of one without its receipts, of a
+    /// full block and of an unknown one SHALL be answered on the public endpoints as the
+    /// `Value` path answers it, pruned history and `null`s included, wherever the earliest
+    /// block with history is.
+    #[tokio::test]
+    async fn public_history_reads_match_the_value_path() {
+        for body_of_block_one in [false, true] {
+            let store = setup_store().await;
+            let (block_one, block_two, _) =
+                store_with_history_from_block_two(&store, body_of_block_one).await;
+            let context = crate::test_utils::context_without_p2p(store.clone());
+            for earliest in [2, 1, 0] {
+                store.update_earliest_block_number(earliest).await.unwrap();
+                for (number, hash) in [
+                    ("0x1", block_one),
+                    ("0x2", block_two.hash()),
+                    ("0x10", H256::repeat_byte(0xbd)),
+                ] {
+                    for (method, params) in block_history_reads(number, &format!("{hash:#x}")) {
+                        let request: crate::utils::RpcRequest =
+                            serde_json::from_value(serde_json::json!({
+                                "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+                            }))
+                            .unwrap();
+                        let direct =
+                            crate::rpc::dispatch_public_request(&request, context.clone()).await;
+                        let value = dispatch(&context, method, params.clone()).await;
+                        let label = format!(
+                            "body {body_of_block_one} earliest {earliest}: {method} {params}"
+                        );
+                        match (direct, value) {
+                            (Ok(RpcOutput::Raw(raw)), Ok(value)) => assert_eq!(
+                                serde_json::from_slice::<Value>(&raw).unwrap(),
+                                value,
+                                "{label}"
+                            ),
+                            (Ok(RpcOutput::Value(direct)), Ok(value)) => {
+                                assert_eq!(direct, value, "{label}")
+                            }
+                            (Err(direct), Err(value)) => {
+                                assert_eq!(format!("{direct:?}"), format!("{value:?}"), "{label}")
+                            }
+                            (direct, value) => panic!("{label}: {direct:?} vs {value:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A fee history with rewards over a block whose body is not stored, at or above the
+    /// earliest block with history, SHALL fail as it always did on either path, and one
+    /// without rewards SHALL not need the body.
+    #[tokio::test]
+    async fn fee_history_rewards_over_a_missing_body_fail() {
+        use serde_json::json;
+        let store = setup_store().await;
+        store_with_history_from_block_two(&store, false).await;
+        store.update_earliest_block_number(1).await.unwrap();
+        let context = crate::test_utils::context_without_p2p(store);
+        let params = json!(["0x2", "0x2", [50.0]]);
+        for result in [
+            dispatch(&context, "eth_feeHistory", params.clone())
+                .await
+                .map(|_| ()),
+            raw(&context, "eth_feeHistory", params).await.map(|_| ()),
+        ] {
+            assert!(
+                matches!(&result, Err(RpcErr::Internal(message)) if message == "Could not get body for block 1"),
+                "{result:?}"
+            );
+        }
+        let without_rewards = raw(&context, "eth_feeHistory", json!(["0x2", "0x2", []]))
+            .await
+            .unwrap();
+        let without_rewards: Value = serde_json::from_slice(&without_rewards).unwrap();
+        assert_eq!(without_rewards["oldestBlock"], "0x1");
+        assert_eq!(without_rewards["gasUsedRatio"], json!([0.0, 0.0]));
     }
 
     /// The public endpoints SHALL report pruned history and missing receipts as the other

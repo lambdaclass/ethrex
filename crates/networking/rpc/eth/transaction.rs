@@ -20,7 +20,8 @@ use ethrex_common::{
     Address, H256, U256,
     constants::{EMPTY_KECCAK_HASH, GAS_PER_BLOB},
     types::{
-        AccessListEntry, BlockHash, BlockHeader, ChainConfig, Fork, GenericTransaction, TxKind,
+        AccessListEntry, BlockHash, BlockHeader, BlockNumber, ChainConfig, Fork,
+        GenericTransaction, Transaction, TxKind,
     },
 };
 
@@ -243,34 +244,68 @@ impl RpcHandler for GetTransactionByBlockNumberAndIndexRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let tx = self.handle_typed(context).await?;
+        serde_json::to_value(tx).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
+    type Output = Option<RpcTransaction>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcTransaction>, RpcErr> {
         debug!(
             "Requested transaction at index: {} of block with number: {}",
             self.transaction_index, self.block,
         );
         let block_number = match self.block.resolve_block_number(&context.storage).await? {
             Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
-        let block_body = match block::get_block_body(&context.storage, block_number).await? {
-            Some(block_body) => block_body,
-            _ => return Ok(Value::Null),
-        };
-        let block_header = match context.storage.get_block_header(block_number)? {
-            Some(block_body) => block_body,
-            _ => return Ok(Value::Null),
-        };
-        let tx = match block_body.transactions.get(self.transaction_index) {
-            Some(tx) => tx,
-            None => return Ok(Value::Null),
+        let Some((block_hash, tx)) =
+            canonical_transaction_at(&context.storage, block_number, self.transaction_index)
+                .await?
+        else {
+            return Ok(None);
         };
         let tx = RpcTransaction::build(
-            tx.clone(),
+            tx,
             Some(block_number),
-            Some(block_header.hash()),
+            Some(block_hash),
             Some(self.transaction_index),
         )?;
-        serde_json::to_value(tx).map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(Some(tx))
     }
+}
+
+/// The transaction at `index` of canonical block `number`, with the block's hash, decoding
+/// only that transaction of the body; `None` when there is no such block or transaction.
+///
+/// A miss is read again through [`block::get_block_body`], whose whole body tells a
+/// missing body from an index past its last transaction: a body missing below the earliest
+/// block with history is pruned history, as the by-index getters always reported it.
+async fn canonical_transaction_at(
+    storage: &Store,
+    number: BlockNumber,
+    index: usize,
+) -> Result<Option<(BlockHash, Transaction)>, RpcErr> {
+    if let Some(block_hash) = storage.get_canonical_block_hash_sync(number)?
+        && let Some(transaction) = storage
+            .get_transaction_by_location(block_hash, index as u64)
+            .await?
+    {
+        return Ok(Some((block_hash, transaction)));
+    }
+    let Some(body) = block::get_block_body(storage, number).await? else {
+        return Ok(None);
+    };
+    let Some(header) = storage.get_block_header(number)? else {
+        return Ok(None);
+    };
+    Ok(body
+        .transactions
+        .into_iter()
+        .nth(index)
+        .map(|transaction| (header.hash(), transaction)))
 }
 
 impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
@@ -294,29 +329,37 @@ impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let tx = self.handle_typed(context).await?;
+        serde_json::to_value(tx).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
+    type Output = Option<RpcTransaction>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcTransaction>, RpcErr> {
         debug!(
             "Requested transaction at index: {} of block with hash: {:#x}",
             self.transaction_index, self.block,
         );
         let block_number = match context.storage.get_block_number(self.block).await? {
             Some(number) => number,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
-        let block_body = match block::get_block_body(&context.storage, block_number).await? {
-            Some(block_body) => block_body,
-            _ => return Ok(Value::Null),
-        };
-        let tx = match block_body.transactions.get(self.transaction_index) {
-            Some(tx) => tx,
-            None => return Ok(Value::Null),
+        // The transaction is read from the canonical block at the hash's height.
+        let Some((_, tx)) =
+            canonical_transaction_at(&context.storage, block_number, self.transaction_index)
+                .await?
+        else {
+            return Ok(None);
         };
         let tx = RpcTransaction::build(
-            tx.clone(),
+            tx,
             Some(block_number),
             Some(self.block),
             Some(self.transaction_index),
         )?;
-        serde_json::to_value(tx).map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(Some(tx))
     }
 }
 
@@ -336,6 +379,15 @@ impl RpcHandler for GetTransactionByHashRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let transaction = self.handle_typed(context).await?;
+        serde_json::to_value(transaction).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for GetTransactionByHashRequest {
+    type Output = Option<RpcTransaction>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcTransaction>, RpcErr> {
         let storage = &context.storage;
         debug!(
             "Requested transaction with hash: {:#x}",
@@ -349,7 +401,7 @@ impl RpcHandler for GetTransactionByHashRequest {
                 .get_transaction_by_location(block_hash, index)
                 .await?
             else {
-                return Ok(Value::Null);
+                return Ok(None);
             };
             RpcTransaction::build(
                 tx,
@@ -363,11 +415,11 @@ impl RpcHandler for GetTransactionByHashRequest {
                 .mempool
                 .get_transaction_by_hash(self.transaction_hash)?
             else {
-                return Ok(Value::Null);
+                return Ok(None);
             };
             RpcTransaction::build(tx, None, None, None)?
         };
-        serde_json::to_value(transaction).map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(Some(transaction))
     }
 }
 
@@ -470,6 +522,15 @@ impl RpcHandler for CreateAccessListRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let result = self.handle_typed(context).await?;
+        serde_json::to_value(result).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for CreateAccessListRequest {
+    type Output = AccessListResult;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<AccessListResult, RpcErr> {
         let block = self
             .block
             .clone()
@@ -479,31 +540,29 @@ impl RpcHandler for CreateAccessListRequest {
             return Err(block.not_found());
         };
         let chain_config = context.storage.get_chain_config();
-        let state_overrides = convert_state_overrides(
-            self.state_overrides.clone(),
-            &context.blockchain,
-            &chain_config,
-            &header,
-        )?;
         let permit = crate::eth::acquire_rpc_evm_permit(
             crate::eth::RpcEvmClass::Light,
             None,
             "eth_createAccessList queue timeout",
         )
         .await?;
-        // Bounded by the node's RPC gas cap, whatever the request asks for. The EIP-8037
-        // execution cap stays in force (unlike `eth_call`): the reported gas must hold for
-        // the transaction the access list is built for.
+        let state_overrides_req = self.state_overrides.clone();
         let mut transaction = self.transaction.clone();
-        transaction.gas = Some(simulation_gas_limit(
-            transaction.gas,
-            &header,
-            chain_config.fork(header.timestamp),
-            context.rpc_gas_cap,
-        ));
+        let rpc_gas_cap = context.rpc_gas_cap;
         let storage = context.storage.clone();
         let blockchain = context.blockchain.clone();
-        let result = crate::eth::spawn_rpc_evm_blocking(permit, move || {
+        crate::eth::spawn_rpc_evm_blocking(permit, move || {
+            let state_overrides =
+                convert_state_overrides(state_overrides_req, &blockchain, &chain_config, &header)?;
+            // Bounded by the node's RPC gas cap, whatever the request asks for. The EIP-8037
+            // execution cap stays in force (unlike `eth_call`): the reported gas must hold
+            // for the transaction the access list is built for.
+            transaction.gas = Some(simulation_gas_limit(
+                transaction.gas,
+                &header,
+                chain_config.fork(header.timestamp),
+                rpc_gas_cap,
+            ));
             // Build the Evm with optional override wrapper. createAccessList does not
             // accept a Block Override Set, so the header is always the real one.
             let inner = StoreVmDatabase::new_with_state_view(storage, header.clone())?;
@@ -529,8 +588,7 @@ impl RpcHandler for CreateAccessListRequest {
                 gas_used,
             })
         })
-        .await?;
-        serde_json::to_value(result).map_err(|error| RpcErr::Internal(error.to_string()))
+        .await
     }
 }
 
@@ -554,6 +612,15 @@ impl RpcHandler for GetRawTransactionByBlockAndIndex {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let tx = self.handle_typed(context).await?;
+        Ok(tx.map_or(Value::Null, Value::String))
+    }
+}
+
+impl TypedRpcHandler for GetRawTransactionByBlockAndIndex {
+    type Output = Option<String>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<String>, RpcErr> {
         debug!(
             "Requested raw transaction at index {} of block {}",
             self.transaction_index, self.block
@@ -561,18 +628,20 @@ impl RpcHandler for GetRawTransactionByBlockAndIndex {
         // An unknown block, or an index past the end of a known one, both yield
         // `null` rather than an error — same as the decoded by-index getters.
         let Some(block_number) = self.block.resolve_block_number(&context.storage).await? else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
-        let Some(block_body) = block::get_block_body(&context.storage, block_number).await? else {
-            return Ok(Value::Null);
-        };
-        let Some(tx) = block_body.transactions.get(self.transaction_index) else {
-            return Ok(Value::Null);
+        let Some((_, tx)) =
+            canonical_transaction_at(&context.storage, block_number, self.transaction_index)
+                .await?
+        else {
+            return Ok(None);
         };
         // The EIP-2718 envelope (`type || payload` for typed transactions), not the
         // RLP form that wraps it in a byte string: its keccak is the transaction hash.
-        serde_json::to_value(format!("0x{}", &hex::encode(tx.encode_canonical_to_vec())))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(Some(format!(
+            "0x{}",
+            &hex::encode(tx.encode_canonical_to_vec())
+        )))
     }
 }
 
@@ -599,6 +668,15 @@ impl RpcHandler for GetRawTransaction {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let tx = self.handle_typed(context).await?;
+        Ok(tx.map_or(Value::Null, Value::String))
+    }
+}
+
+impl TypedRpcHandler for GetRawTransaction {
+    type Output = Option<String>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<String>, RpcErr> {
         let mut tx = context
             .storage
             .get_transaction_by_hash(self.transaction_hash)
@@ -611,12 +689,14 @@ impl RpcHandler for GetRawTransaction {
         }
         let tx = match tx {
             Some(tx) => tx,
-            _ => return Ok(Value::Null),
+            _ => return Ok(None),
         };
         // The EIP-2718 envelope, as `debug_getRawTransaction` specifies and the
         // `eth_` spellings return elsewhere; see `GetRawTransactionByBlockAndIndex`.
-        serde_json::to_value(format!("0x{}", &hex::encode(tx.encode_canonical_to_vec())))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(Some(format!(
+            "0x{}",
+            &hex::encode(tx.encode_canonical_to_vec())
+        )))
     }
 }
 
@@ -655,6 +735,14 @@ impl RpcHandler for EstimateGasRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.handle_typed(context).await.map(Value::String)
+    }
+}
+
+impl TypedRpcHandler for EstimateGasRequest {
+    type Output = String;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
         let block = self
             .block
             .clone()
@@ -671,15 +759,6 @@ impl RpcHandler for EstimateGasRequest {
             Some(bo) => Some(bo.apply_to(block_header.clone(), &chain_config)?),
             None => None,
         };
-        // Converted once and reused: the balance cap reads it, and the search runs the
-        // simulation up to ~64 times while `into_overrides` hashes every override code blob.
-        // Follows the effective header, which it is validated against.
-        let state_overrides = convert_state_overrides(
-            self.state_overrides.clone(),
-            &context.blockchain,
-            &chain_config,
-            effective_header.as_ref().unwrap_or(&block_header),
-        )?;
         let has_overrides = self.state_overrides.as_ref().is_some_and(|s| !s.is_empty())
             || self.block_overrides.as_ref().is_some_and(|b| !b.is_empty());
         let permit = crate::eth::acquire_rpc_evm_permit(
@@ -688,22 +767,34 @@ impl RpcHandler for EstimateGasRequest {
             "eth_estimateGas queue timeout",
         )
         .await?;
-        let estimate = GasEstimate {
-            transaction: self.transaction.clone(),
-            block_header,
-            effective_header,
-            state_overrides,
-            has_overrides,
-            chain_config,
-            rpc_gas_cap: context.rpc_gas_cap,
-        };
+        let state_overrides_req = self.state_overrides.clone();
+        let transaction = self.transaction.clone();
+        let rpc_gas_cap = context.rpc_gas_cap;
         let storage = context.storage.clone();
         let blockchain = context.blockchain.clone();
-        let gas =
-            crate::eth::spawn_rpc_evm_blocking(permit, move || estimate.run(storage, &blockchain))
-                .await?;
-        serde_json::to_value(format!("{gas:#x}"))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        let gas = crate::eth::spawn_rpc_evm_blocking(permit, move || {
+            // Converted once and reused: the balance cap reads it, and the search runs the
+            // simulation up to ~64 times while `into_overrides` hashes every override code
+            // blob. Follows the effective header, which it is validated against.
+            let state_overrides = convert_state_overrides(
+                state_overrides_req,
+                &blockchain,
+                &chain_config,
+                effective_header.as_ref().unwrap_or(&block_header),
+            )?;
+            let estimate = GasEstimate {
+                transaction,
+                block_header,
+                effective_header,
+                state_overrides,
+                has_overrides,
+                chain_config,
+                rpc_gas_cap,
+            };
+            estimate.run(storage, &blockchain)
+        })
+        .await?;
+        Ok(format!("{gas:#x}"))
     }
 }
 
@@ -1074,6 +1165,14 @@ impl RpcHandler for SendRawTransactionRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.handle_typed(context).await.map(Value::String)
+    }
+}
+
+impl TypedRpcHandler for SendRawTransactionRequest {
+    type Output = String;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
         // RPC submissions go through the *local* entry points so the
         // BlockchainOptions::private_mempool flag controls whether the tx is
         // propagated to peers. P2P-received txs continue to use the
@@ -1092,8 +1191,7 @@ impl RpcHandler for SendRawTransactionRequest {
                 .add_local_transaction_to_pool(self.to_transaction())
                 .await
         }?;
-        serde_json::to_value(format!("{hash:#x}"))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(format!("{hash:#x}"))
     }
 }
 

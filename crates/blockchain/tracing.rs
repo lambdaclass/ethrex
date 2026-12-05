@@ -8,7 +8,7 @@ use ethrex_common::{
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::Store;
 use ethrex_vm::tracing::OpcodeTracerConfig;
-use ethrex_vm::{Evm, EvmError};
+use ethrex_vm::{Evm, EvmError, VmDatabase};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc,
@@ -34,6 +34,30 @@ impl TraceParents {
     /// The ancestors to re-execute before the traced block, newest first.
     pub fn blocks_to_replay(&self) -> &[Block] {
         &self.missing
+    }
+}
+
+/// The state a `debug_traceCall` runs on.
+pub enum TraceCallState {
+    /// The committed state of the block with this header, which the store holds: the call
+    /// runs on top of the block without re-executing anything.
+    Stored(BlockHeader),
+    /// The state `parents` rebuild, with `block` re-executed over it up to (excluding) its
+    /// transaction `tx_index`, or whole with its withdrawals when `tx_index` is `None`.
+    Replayed {
+        block: Box<Block>,
+        tx_index: Option<usize>,
+        parents: TraceParents,
+    },
+}
+
+impl TraceCallState {
+    /// The header of the block the call runs against.
+    fn header(&self) -> &BlockHeader {
+        match self {
+            TraceCallState::Stored(header) => header,
+            TraceCallState::Replayed { block, .. } => &block.header,
+        }
     }
 }
 
@@ -125,7 +149,7 @@ impl Blockchain {
     /// block-absolute log index base for tracing the tx at that offset (geth's cumulative
     /// `logSize`). Returns 0 when logs aren't collected or there is no preceding tx, so the
     /// receipt lookup is skipped on the common `withLog: false` path.
-    async fn log_index_base(
+    pub async fn log_index_base(
         &self,
         block_hash: H256,
         tx_count: usize,
@@ -572,6 +596,209 @@ impl Blockchain {
         let (mut vm, _) = self.replay_parents(parents, cancel)?;
         Ok(vm.trace_block_opcodes_with_cancel(block, cfg, cancel)?)
     }
+
+    /// Traces the transaction at `tx_index` of `block` with the callTracer, after
+    /// re-executing `parents` and the transactions of `block` before it, on the calling
+    /// thread. `log_index_base` is the [`Self::log_index_base`] of those transactions.
+    /// Gives up, between transactions or inside one at its next jump, once `cancelled` is
+    /// set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_transaction_calls_with_cancel(
+        &self,
+        block: &Block,
+        tx_index: usize,
+        parents: TraceParents,
+        only_top_call: bool,
+        with_log: bool,
+        log_index_base: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<CallTrace, ChainError> {
+        let check = cancel_check(cancelled);
+        let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
+        let (mut vm, _) = self.replay_parents(parents, cancel)?;
+        vm.rerun_block_with_cancel(block, Some(tx_index), cancel)?;
+        Ok(vm.trace_tx_calls_with_cancel(
+            block,
+            tx_index,
+            only_top_call,
+            with_log,
+            log_index_base,
+            cancel,
+        )?)
+    }
+
+    /// [`Self::trace_transaction_calls_with_cancel`] with the prestateTracer. The
+    /// transaction runs against a fresh cache over the state the transactions before it
+    /// left, so its trace holds only the accounts and slots it touched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_transaction_prestate_with_cancel(
+        &self,
+        block: &Block,
+        tx_index: usize,
+        parents: TraceParents,
+        diff_mode: bool,
+        include_empty: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<PrestateResult, ChainError> {
+        let check = cancel_check(cancelled);
+        let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
+        let (mut replay, base_db) = self.replay_parents(parents, cancel)?;
+        replay.rerun_block_with_cancel(block, Some(tx_index), cancel)?;
+        let mut vm = self.new_evm(ReplayedVmDatabase::new(
+            base_db,
+            replay.get_state_transitions()?,
+        ))?;
+        drop(replay);
+        Ok(vm.trace_tx_prestate_with_cancel(block, tx_index, diff_mode, include_empty, cancel)?)
+    }
+
+    /// [`Self::trace_transaction_calls_with_cancel`] with the opcode (EIP-3155) tracer.
+    pub fn trace_transaction_opcodes_with_cancel(
+        &self,
+        block: &Block,
+        tx_index: usize,
+        parents: TraceParents,
+        cfg: OpcodeTracerConfig,
+        cancelled: &AtomicBool,
+    ) -> Result<OpcodeTraceResult, ChainError> {
+        let check = cancel_check(cancelled);
+        let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
+        let (mut vm, _) = self.replay_parents(parents, cancel)?;
+        vm.rerun_block_with_cancel(block, Some(tx_index), cancel)?;
+        Ok(vm.trace_tx_opcodes_with_cancel(block, tx_index, cfg, cancel)?)
+    }
+
+    /// Traces a synthetic `eth_call`-shaped request (`debug_traceCall`) with the
+    /// callTracer over `state`, on the calling thread. A [`TraceCallState::Stored`] state
+    /// also fills in a missing nonce of `transaction`, from the state the call runs on.
+    /// `log_index_base` is the [`Self::log_index_base`] of the transactions re-executed
+    /// before the call. Gives up, while re-executing or at the call's next jump, once
+    /// `cancelled` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_call_calls_with_cancel(
+        &self,
+        state: TraceCallState,
+        mut transaction: GenericTransaction,
+        only_top_call: bool,
+        with_log: bool,
+        log_index_base: u64,
+        overrides: TraceCallOverrides,
+        cancelled: &AtomicBool,
+    ) -> Result<CallTrace, ChainError> {
+        let check = cancel_check(cancelled);
+        let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
+        let header = call_env_header(&state, &overrides);
+        let mut vm = self.call_trace_vm(state, &mut transaction, &overrides, cancel)?;
+        Ok(vm.trace_call_calls_with_cancel(
+            &header,
+            &transaction,
+            only_top_call,
+            with_log,
+            log_index_base,
+            cancel,
+        )?)
+    }
+
+    /// [`Self::trace_call_calls_with_cancel`] with the prestateTracer.
+    pub fn trace_call_prestate_with_cancel(
+        &self,
+        state: TraceCallState,
+        mut transaction: GenericTransaction,
+        diff_mode: bool,
+        include_empty: bool,
+        overrides: TraceCallOverrides,
+        cancelled: &AtomicBool,
+    ) -> Result<PrestateResult, ChainError> {
+        let check = cancel_check(cancelled);
+        let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
+        let header = call_env_header(&state, &overrides);
+        let mut vm = self.call_trace_vm(state, &mut transaction, &overrides, cancel)?;
+        Ok(vm.trace_call_prestate_with_cancel(
+            &header,
+            &transaction,
+            diff_mode,
+            include_empty,
+            cancel,
+        )?)
+    }
+
+    /// [`Self::trace_call_calls_with_cancel`] with the opcode (EIP-3155) tracer.
+    pub fn trace_call_opcodes_with_cancel(
+        &self,
+        state: TraceCallState,
+        mut transaction: GenericTransaction,
+        cfg: OpcodeTracerConfig,
+        overrides: TraceCallOverrides,
+        cancelled: &AtomicBool,
+    ) -> Result<OpcodeTraceResult, ChainError> {
+        let check = cancel_check(cancelled);
+        let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
+        let header = call_env_header(&state, &overrides);
+        let mut vm = self.call_trace_vm(state, &mut transaction, &overrides, cancel)?;
+        Ok(vm.trace_call_opcodes_with_cancel(&header, &transaction, cfg, cancel)?)
+    }
+
+    /// The [`Evm`] a `debug_traceCall` runs in over `state`, as [`Self::build_call_trace_vm`]
+    /// builds it, on the calling thread.
+    ///
+    /// A stored state is read through the view its readers share ([`StoreVmDatabase::new_with_state_view`]),
+    /// and a missing nonce of `transaction` is read from it before the EVM's own cache
+    /// exists, so the read leaves no account behind for a prestate trace to report. A
+    /// replayed state is rebuilt giving up between transactions once `cancel` returns
+    /// true, and the state overrides are laid over the replay's result, never under it.
+    fn call_trace_vm(
+        &self,
+        state: TraceCallState,
+        transaction: &mut GenericTransaction,
+        overrides: &TraceCallOverrides,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Evm, ChainError> {
+        match state {
+            TraceCallState::Stored(header) => {
+                let base_block_number = header.number;
+                // Built from the real header even under a Block Override Set, so the state
+                // root resolves; the synthetic header only feeds the EVM environment.
+                let vm_db = StoreVmDatabase::new_with_state_view(self.storage.clone(), header)?;
+                if transaction.nonce.is_none() {
+                    transaction.nonce = vm_db
+                        .get_account_state(transaction.from)?
+                        .map(|account| account.nonce);
+                }
+                if overrides.needs_overlay(base_block_number) {
+                    return Ok(self.new_overlaid_evm(
+                        vm_db,
+                        overrides.state.clone(),
+                        base_block_number,
+                    )?);
+                }
+                Ok(self.new_evm(vm_db)?)
+            }
+            TraceCallState::Replayed {
+                block,
+                tx_index,
+                parents,
+            } => {
+                let (mut vm, base_db) = self.replay_parents(parents, cancel)?;
+                vm.rerun_block_with_cancel(&block, tx_index, cancel)?;
+                if !overrides.needs_overlay(block.header.number) {
+                    return Ok(vm);
+                }
+                // A complete diff of the replay only while `rerun_block_with_cancel` stays a
+                // plain transaction loop; see the same step in `build_call_trace_vm`.
+                let replayed = ReplayedVmDatabase::new(base_db, vm.get_state_transitions()?);
+                Ok(self.new_overlaid_evm(replayed, overrides.state.clone(), block.header.number)?)
+            }
+        }
+    }
+}
+
+/// The header the EVM environment of a `debug_traceCall` over `state` is built from: the
+/// Block Override Set's synthetic one when given, otherwise the block's own.
+fn call_env_header(state: &TraceCallState, overrides: &TraceCallOverrides) -> BlockHeader {
+    overrides
+        .effective_header
+        .clone()
+        .unwrap_or_else(|| state.header().clone())
 }
 
 /// The block's parent state with the changes of the transactions traced so far.
@@ -1037,6 +1264,314 @@ mod tests {
                 .is_err()
         );
         assert_eq!(checks.load(Ordering::Relaxed), 2);
+    }
+
+    /// A call from `from` to `to` with `input`, as `debug_traceCall` takes it.
+    fn call(from: Address, to: TxKind, input: Vec<u8>, nonce: Option<u64>) -> GenericTransaction {
+        GenericTransaction {
+            from,
+            to,
+            input: Bytes::from(input),
+            nonce,
+            gas: Some(1_000_000),
+            ..Default::default()
+        }
+    }
+
+    /// Each transaction traced on its own on the calling thread SHALL give the entry the
+    /// whole-block trace gives it, with every tracer.
+    #[tokio::test]
+    async fn transaction_traces_with_cancel_match_the_block_traces() {
+        let (store, genesis) = store(false).await;
+        let blockchain = Blockchain::default_with_store(store);
+        let block = mixed_block(&genesis, false);
+        let not_cancelled = AtomicBool::new(false);
+        let parents = || async { blockchain.trace_parents(genesis.hash(), 0).await.unwrap() };
+        let calls = blockchain
+            .trace_block_calls_with_cancel(&block, parents().await, false, true, &not_cancelled)
+            .unwrap();
+        let prestates = blockchain
+            .trace_block_prestate_with_cancel(&block, parents().await, true, false, &not_cancelled)
+            .unwrap();
+        let opcodes = blockchain
+            .trace_block_opcodes_with_cancel(
+                &block,
+                parents().await,
+                OpcodeTracerConfig::default(),
+                &not_cancelled,
+            )
+            .unwrap();
+        // Logs emitted before each transaction, for its block-absolute log indices.
+        let mut log_index_base = 0;
+        for index in 0..block.body.transactions.len() {
+            let call = blockchain
+                .trace_transaction_calls_with_cancel(
+                    &block,
+                    index,
+                    parents().await,
+                    false,
+                    true,
+                    log_index_base,
+                    &not_cancelled,
+                )
+                .unwrap();
+            assert_eq!(
+                format!("{call:?}"),
+                format!("{:?}", calls[index].1),
+                "{index}"
+            );
+            log_index_base += call.iter().flat_map(|frame| frame.logs.iter()).count() as u64;
+            let prestate = blockchain
+                .trace_transaction_prestate_with_cancel(
+                    &block,
+                    index,
+                    parents().await,
+                    true,
+                    false,
+                    &not_cancelled,
+                )
+                .unwrap();
+            assert_eq!(render(&prestate), render(&prestates[index].1), "{index}");
+            let opcode = blockchain
+                .trace_transaction_opcodes_with_cancel(
+                    &block,
+                    index,
+                    parents().await,
+                    OpcodeTracerConfig::default(),
+                    &not_cancelled,
+                )
+                .unwrap();
+            assert_eq!(
+                format!("{opcode:?}"),
+                format!("{:?}", opcodes[index].1),
+                "{index}"
+            );
+        }
+    }
+
+    /// A call traced on the calling thread SHALL give what the async entry points give, on
+    /// a stored state and on a replayed one, with and without overrides. On a stored state
+    /// a missing nonce SHALL be the one the state holds for the sender.
+    #[tokio::test]
+    async fn call_traces_with_cancel_match_the_async_traces() {
+        let (store, genesis) = store(false).await;
+        let blockchain = Blockchain::default_with_store(store);
+        let block = mixed_block(&genesis, false);
+        let not_cancelled = AtomicBool::new(false);
+        // A creation from SLOTS, whose nonce in the genesis state is 1.
+        let create = |nonce| call(SLOTS, TxKind::Create, bytes("602a60005560006000f3"), nonce);
+        let read = |nonce| call(SENDER, TxKind::Call(SLOTS), word(1).to_vec(), nonce);
+        let on_genesis = Block::new(genesis.clone(), BlockBody::default());
+        let overrides = TraceCallOverrides {
+            state: Arc::new(BTreeMap::from([(
+                SLOTS,
+                StateOverride {
+                    storage_mode: crate::vm::StorageMode::Diff(BTreeMap::from([(
+                        H256::from_low_u64_be(1),
+                        U256::from(77),
+                    )])),
+                    ..Default::default()
+                },
+            )])),
+            effective_header: None,
+        };
+        for overrides in [TraceCallOverrides::default(), overrides] {
+            let stored = |transaction| {
+                blockchain
+                    .trace_call_calls_with_cancel(
+                        TraceCallState::Stored(genesis.clone()),
+                        transaction,
+                        false,
+                        true,
+                        0,
+                        overrides.clone(),
+                        &not_cancelled,
+                    )
+                    .unwrap()
+            };
+            let filled = stored(create(None));
+            assert_eq!(
+                format!("{filled:?}"),
+                format!("{:?}", stored(create(Some(1))))
+            );
+            for transaction in [create(Some(1)), read(Some(0))] {
+                let expected = blockchain
+                    .trace_call_calls(
+                        on_genesis.clone(),
+                        None,
+                        transaction.clone(),
+                        0,
+                        Duration::from_secs(60),
+                        false,
+                        true,
+                        overrides.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    format!("{:?}", stored(transaction)),
+                    format!("{expected:?}")
+                );
+            }
+            let expected = blockchain
+                .trace_call_prestate(
+                    on_genesis.clone(),
+                    None,
+                    read(Some(0)),
+                    0,
+                    Duration::from_secs(60),
+                    false,
+                    false,
+                    overrides.clone(),
+                )
+                .await
+                .unwrap();
+            let prestate = blockchain
+                .trace_call_prestate_with_cancel(
+                    TraceCallState::Stored(genesis.clone()),
+                    read(None),
+                    false,
+                    false,
+                    overrides.clone(),
+                    &not_cancelled,
+                )
+                .unwrap();
+            assert_eq!(render(&prestate), render(&expected));
+            for tx_index in [None, Some(0), Some(4)] {
+                let expected = blockchain
+                    .trace_call_opcodes(
+                        block.clone(),
+                        tx_index,
+                        read(Some(9)),
+                        0,
+                        Duration::from_secs(60),
+                        OpcodeTracerConfig::default(),
+                        overrides.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let replayed = blockchain
+                    .trace_call_opcodes_with_cancel(
+                        TraceCallState::Replayed {
+                            block: Box::new(block.clone()),
+                            tx_index,
+                            parents: blockchain.trace_parents(genesis.hash(), 0).await.unwrap(),
+                        },
+                        read(Some(9)),
+                        OpcodeTracerConfig::default(),
+                        overrides.clone(),
+                        &not_cancelled,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    format!("{replayed:?}"),
+                    format!("{expected:?}"),
+                    "{tx_index:?}"
+                );
+            }
+        }
+    }
+
+    /// A raised flag SHALL stop a single transaction's trace while it re-executes the
+    /// transactions before it, and a call's trace at its first jump.
+    #[tokio::test]
+    async fn cancelled_transaction_and_call_traces_give_up() {
+        let (store, genesis) = store(false).await;
+        let blockchain = Blockchain::default_with_store(store);
+        let block = mixed_block(&genesis, false);
+        let cancelled = AtomicBool::new(true);
+        let parents = || async { blockchain.trace_parents(genesis.hash(), 0).await.unwrap() };
+        assert!(
+            blockchain
+                .trace_transaction_calls_with_cancel(
+                    &block,
+                    3,
+                    parents().await,
+                    false,
+                    false,
+                    0,
+                    &cancelled
+                )
+                .is_err()
+        );
+        assert!(
+            blockchain
+                .trace_transaction_prestate_with_cancel(
+                    &block,
+                    3,
+                    parents().await,
+                    false,
+                    false,
+                    &cancelled
+                )
+                .is_err()
+        );
+        assert!(
+            blockchain
+                .trace_transaction_opcodes_with_cancel(
+                    &block,
+                    3,
+                    parents().await,
+                    OpcodeTracerConfig::default(),
+                    &cancelled
+                )
+                .is_err()
+        );
+        let looping = || call(SENDER, TxKind::Call(LOOP), vec![], None);
+        assert!(
+            blockchain
+                .trace_call_calls_with_cancel(
+                    TraceCallState::Stored(genesis.clone()),
+                    looping(),
+                    false,
+                    false,
+                    0,
+                    TraceCallOverrides::default(),
+                    &cancelled,
+                )
+                .is_err()
+        );
+        assert!(
+            blockchain
+                .trace_call_prestate_with_cancel(
+                    TraceCallState::Stored(genesis.clone()),
+                    looping(),
+                    false,
+                    false,
+                    TraceCallOverrides::default(),
+                    &cancelled,
+                )
+                .is_err()
+        );
+        assert!(
+            blockchain
+                .trace_call_opcodes_with_cancel(
+                    TraceCallState::Replayed {
+                        block: Box::new(block.clone()),
+                        tx_index: Some(3),
+                        parents: parents().await,
+                    },
+                    looping(),
+                    OpcodeTracerConfig::default(),
+                    TraceCallOverrides::default(),
+                    &cancelled,
+                )
+                .is_err()
+        );
+        // Not cancelled, the looping call runs until its gas runs out.
+        let not_cancelled = AtomicBool::new(false);
+        let trace = blockchain
+            .trace_call_calls_with_cancel(
+                TraceCallState::Stored(genesis.clone()),
+                looping(),
+                false,
+                false,
+                0,
+                TraceCallOverrides::default(),
+                &not_cancelled,
+            )
+            .unwrap();
+        assert_eq!(trace[0].error.as_deref(), Some("out of gas"));
     }
 
     /// The walk back to a stored state SHALL stop at the newest block whose state is

@@ -3,8 +3,9 @@
 // - Go-Ethereum, specifically: https://github.com/ethereum/go-ethereum/blob/368e16f39d6c7e5cce72a92ec289adbfbaed4854/eth/filters/filter.go
 // - Ethereum's reference: https://ethereum.org/en/developers/docs/apis/json-rpc/#eth_newfilter
 use crate::{
-    eth::block::{ensure_history_retained, ensure_receipts_retained},
-    rpc::{RpcApiContext, RpcHandler},
+    eth::block::{ensure_history_retained, ensure_receipts_retained, run_build},
+    response::RpcOutput,
+    rpc::{RawRpcHandler, RpcApiContext, RpcHandler},
     types::{
         block_identifier::{BlockIdentifier, BlockTag},
         receipt::RpcLog,
@@ -14,7 +15,7 @@ use crate::{
 use ethereum_types::{Bloom, BloomInput};
 use ethrex_common::{
     H160, H256,
-    types::{BlockBody, BlockHeader, BlockNumber, Receipt},
+    types::{BlockBody, BlockHeader, BlockNumber, Log, Receipt},
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::Store;
@@ -147,6 +148,29 @@ impl RpcHandler for LogsFilter {
             tracing::error!("Log filtering request failed with: {error}");
             RpcErr::Internal("Failed to filter logs".to_string())
         })
+    }
+}
+
+/// Results with at least this many logs are serialized on a blocking thread rather than
+/// on the async worker that collected them.
+const MIN_OFFLOADED_LOGS: usize = 64;
+
+impl RawRpcHandler for LogsFilter {
+    /// [`RpcHandler::handle`]'s logs serialized straight into the response, with no
+    /// `Value` tree in between.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        let logs = fetch_logs_with_filter(self, context.storage.clone(), &context.log_query_limits)
+            .await?;
+        let inline = logs.len() < MIN_OFFLOADED_LOGS;
+        run_build(&context, inline, move || {
+            serde_json::to_vec(&logs)
+                .map(|json| RpcOutput::Raw(json.into()))
+                .map_err(|error| {
+                    tracing::error!("Log filtering request failed with: {error}");
+                    RpcErr::Internal("Failed to filter logs".to_string())
+                })
+        })
+        .await
     }
 }
 
@@ -409,21 +433,19 @@ pub(crate) async fn fetch_logs_with_filter(
             let _reservation = limits.reserve(&work)?;
             // Before the bloom check, as geth and reth do.
             ensure_history_retained(&storage, block_header.number).await?;
-            if bloom_matcher.matches(&block_header.logs_bloom) {
-                let Some(block_body) = storage.get_block_body_by_hash(block_hash).await? else {
-                    return Err(RpcErr::Internal(format!(
-                        "Could not get body for block {block_hash:#x}"
-                    )));
-                };
-                collect_block_logs(
+            if bloom_matcher.matches(&block_header.logs_bloom)
+                && let BlockLogs::MissingBody = collect_block_logs(
                     &storage,
                     &block_header,
-                    &block_body,
                     &address_filter,
                     &filter.topics,
                     &mut logs,
                 )
-                .await?;
+                .await?
+            {
+                return Err(RpcErr::Internal(format!(
+                    "Could not get body for block {block_hash:#x}"
+                )));
             }
         }
         None => {
@@ -550,27 +572,16 @@ async fn scan_block_range(
         .await?;
         for block_header in headers {
             let block_num = block_header.number;
-            // Take the body of the block, we will use it to access the
-            // transactions. Read it by the header's hash, like the receipts,
-            // not by number: a reorg after the header chunk was read would
-            // otherwise pair another block's transactions with these receipts.
-            let Some(block_body) = storage.get_block_body_by_hash(block_header.hash()).await?
-            else {
+            let logs_before_block = logs.len();
+            if let BlockLogs::MissingBody =
+                collect_block_logs(storage, &block_header, address_filter, topics, &mut logs)
+                    .await?
+            {
                 ensure_history_retained(storage, block_num).await?;
                 return Err(RpcErr::Internal(format!(
                     "Could not get body for block {block_num}"
                 )));
-            };
-            let logs_before_block = logs.len();
-            collect_block_logs(
-                storage,
-                &block_header,
-                &block_body,
-                address_filter,
-                topics,
-                &mut logs,
-            )
-            .await?;
+            }
             if let Some(max) = max_logs
                 && logs.len() > max
             {
@@ -619,32 +630,152 @@ async fn bloom_matching_headers(
     .map_err(|error| RpcErr::Internal(format!("Log scan task failed: {error}")))?
 }
 
-/// Collect every log of one block that matches the filter's addresses and topics into
+/// What [`collect_block_logs`] found of a block.
+enum BlockLogs {
+    /// The block's matching logs, if any, were collected.
+    Collected,
+    /// The block's body was needed and is not stored.
+    MissingBody,
+}
+
+/// Collects every log of one block that matches the filter's addresses and topics into
 /// `logs`, pairing the block's transactions with their receipts by index.
+///
+/// The receipts are read first, in one bulk read by the header's hash. A block none of
+/// whose logs match, which the header bloom let through as a false positive, is done
+/// there without reading its body. Otherwise the body is read once, by the same hash, so
+/// a reorg after the header was read cannot pair another block's transactions with these
+/// receipts, and only the transactions holding matching logs are decoded, for their
+/// hashes. A block without receipts is read body first, as only its body tells an empty
+/// block from one whose receipts are not kept.
 async fn collect_block_logs(
     storage: &Store,
     block_header: &BlockHeader,
-    block_body: &BlockBody,
     address_filter: &HashSet<&H160>,
     topic_filter: &[TopicFilter],
     logs: &mut Vec<RpcLog>,
-) -> Result<(), RpcErr> {
-    // Fetch all of the block's receipts in a single bulk read instead of a
-    // point lookup per transaction (each of which also re-resolved the
-    // canonical block hash). For mainnet blocks with hundreds of txs this
-    // is the dominant cost of eth_getLogs.
-    let receipts = storage.get_receipts_for_block(&block_header.hash()).await?;
-    if receipts.len() < block_body.transactions.len() {
-        ensure_receipts_retained(storage, block_header.number).await?;
+) -> Result<BlockLogs, RpcErr> {
+    let block_hash = block_header.hash();
+    let block_num = block_header.number;
+    let receipts = storage.get_receipts_for_block(&block_hash).await?;
+    if receipts.is_empty() {
+        let Some(block_body) = storage.get_block_body_by_hash(block_hash).await? else {
+            return Ok(BlockLogs::MissingBody);
+        };
+        if !block_body.transactions.is_empty() {
+            ensure_receipts_retained(storage, block_num).await?;
+        }
+        collect_receipt_logs(
+            block_header,
+            &block_body,
+            &receipts,
+            address_filter,
+            topic_filter,
+            logs,
+        )?;
+        return Ok(BlockLogs::Collected);
     }
-    collect_receipt_logs(
-        block_header,
-        block_body,
-        &receipts,
-        address_filter,
-        topic_filter,
-        logs,
-    )
+    let matching = matching_logs(&receipts, address_filter, topic_filter);
+    if matching.is_empty() {
+        return Ok(BlockLogs::Collected);
+    }
+    let mut tx_indices: Vec<usize> = matching.iter().map(|log| log.tx_index).collect();
+    tx_indices.dedup();
+    let Some((tx_count, transactions)) = storage
+        .get_block_transactions_at(block_hash, tx_indices.clone())
+        .await?
+    else {
+        return Ok(BlockLogs::MissingBody);
+    };
+    if receipts.len() < tx_count {
+        ensure_receipts_retained(storage, block_num).await?;
+        return Err(RpcErr::Internal(format!(
+            "Missing receipt for block {block_num} tx {}",
+            receipts.len()
+        )));
+    }
+    // Each matching transaction hashed once, in transaction order.
+    let tx_hashes: Vec<(usize, H256)> = tx_indices
+        .iter()
+        .zip(&transactions)
+        .filter_map(|(&tx_index, transaction)| {
+            Some((tx_index, transaction.as_ref()?.hash(&NativeCrypto)))
+        })
+        .collect();
+    for MatchingLog {
+        tx_index,
+        log_index,
+        log,
+    } in matching
+    {
+        // A receipt past the body's last transaction belongs to none of its transactions.
+        if tx_index >= tx_count {
+            break;
+        }
+        let transaction_hash = tx_hashes
+            .binary_search_by_key(&tx_index, |(index, _)| *index)
+            .ok()
+            .and_then(|position| tx_hashes.get(position))
+            .map(|(_, hash)| *hash)
+            .ok_or_else(|| {
+                RpcErr::Internal(format!(
+                    "Missing transaction for block {block_num} tx {tx_index}"
+                ))
+            })?;
+        logs.push(RpcLog {
+            log: log.clone().into(),
+            log_index,
+            transaction_hash,
+            transaction_index: tx_index as u64,
+            block_number: block_num,
+            block_hash,
+            block_timestamp: block_header.timestamp,
+            removed: false,
+        });
+    }
+    Ok(BlockLogs::Collected)
+}
+
+/// A log of a block's receipts that matches a filter, with where it is in the block.
+struct MatchingLog<'a> {
+    tx_index: usize,
+    /// Block-absolute index.
+    log_index: u64,
+    log: &'a Log,
+}
+
+/// The logs of a block's `receipts` that match the filter's addresses and topics, in
+/// order, with their block-absolute indices. Only the logs of successful transactions
+/// count, for matching and for the indices, as in [`collect_receipt_logs`].
+fn matching_logs<'a>(
+    receipts: &'a [Receipt],
+    address_filter: &HashSet<&H160>,
+    topic_filter: &[TopicFilter],
+) -> Vec<MatchingLog<'a>> {
+    let mut matching = Vec::new();
+    let mut block_log_index = 0_u64;
+    for (tx_index, receipt) in receipts.iter().enumerate() {
+        if !receipt.succeeded {
+            continue;
+        }
+        for log in &receipt.logs {
+            if log_matches(log, address_filter, topic_filter) {
+                matching.push(MatchingLog {
+                    tx_index,
+                    log_index: block_log_index,
+                    log,
+                });
+            }
+            block_log_index += 1;
+        }
+    }
+    matching
+}
+
+/// Whether `log` matches the filter's addresses and topics.
+fn log_matches(log: &Log, address_filter: &HashSet<&H160>, topic_filter: &[TopicFilter]) -> bool {
+    (address_filter.is_empty() || address_filter.contains(&log.address))
+        && matches_topics(&log.topics, topic_filter)
 }
 
 /// [`collect_block_logs`] over receipts the caller already read.
@@ -662,7 +793,6 @@ pub(crate) fn collect_receipt_logs(
 
     // Transactions share indices with their receipts; pair them by index.
     for (tx_index, tx) in block_body.transactions.iter().enumerate() {
-        let tx_hash = tx.hash(&NativeCrypto);
         let Some(receipt) = receipts.get(tx_index) else {
             return Err(RpcErr::Internal(format!(
                 "Missing receipt for block {block_num} tx {tx_index}"
@@ -670,16 +800,16 @@ pub(crate) fn collect_receipt_logs(
         };
 
         if receipt.succeeded {
+            // Hashed once, and only for a transaction with a matching log.
+            let mut tx_hash = None;
             for log in &receipt.logs {
-                if (address_filter.is_empty() || address_filter.contains(&log.address))
-                    && matches_topics(&log.topics, topic_filter)
-                {
+                if log_matches(log, address_filter, topic_filter) {
                     // Some extra data is needed when
                     // forming the RPC response.
                     logs.push(RpcLog {
                         log: log.clone().into(),
                         log_index: block_log_index,
-                        transaction_hash: tx_hash,
+                        transaction_hash: *tx_hash.get_or_insert_with(|| tx.hash(&NativeCrypto)),
                         transaction_index: tx_index as u64,
                         block_number: block_num,
                         block_hash,
@@ -1971,5 +2101,255 @@ mod tests {
         assert_eq!(error.code, -32005);
         drop(held);
         assert_eq!(poll_filter(&context).await.unwrap(), vec![1, 2, 3, 4, 5]);
+    }
+
+    /// The logs of blocks `from..=to` matching `filter`, read the way the scan read them
+    /// before it read receipts first: each block's whole body and receipts, paired by
+    /// index, with no header bloom check.
+    async fn logs_from_whole_bodies(
+        storage: &Store,
+        filter: &LogsFilter,
+        from: BlockNumber,
+        to: BlockNumber,
+    ) -> Vec<RpcLog> {
+        let addresses = filter.address_set();
+        let mut logs = Vec::new();
+        for number in from..=to {
+            let header = storage.get_block_header(number).unwrap().unwrap();
+            let body = storage
+                .get_block_body_by_hash(header.hash())
+                .await
+                .unwrap()
+                .unwrap();
+            let receipts = storage
+                .get_receipts_for_block(&header.hash())
+                .await
+                .unwrap();
+            collect_receipt_logs(
+                &header,
+                &body,
+                &receipts,
+                &addresses,
+                &filter.topics,
+                &mut logs,
+            )
+            .unwrap();
+        }
+        logs
+    }
+
+    /// Reading the receipts first, and decoding only the transactions with matching logs,
+    /// SHALL give the logs reading every body whole gives, transaction hashes and log
+    /// indices included, for blocks of several transactions with failed ones among them.
+    #[tokio::test]
+    async fn receipts_first_logs_match_the_whole_bodies() {
+        let storage = store_with_blocks(&[
+            vec![],
+            vec![
+                (true, vec![(1, vec![1]), (2, vec![2])]),
+                (false, vec![(1, vec![1])]),
+                (true, vec![(3, vec![1, 2])]),
+                (true, vec![]),
+                (true, vec![(2, vec![3]), (1, vec![2, 1])]),
+            ],
+            vec![(true, vec![(4, vec![4])])],
+            vec![
+                (true, vec![(2, vec![2])]),
+                (true, vec![(2, vec![2]), (2, vec![1])]),
+                (true, vec![(1, vec![4])]),
+            ],
+            vec![],
+        ])
+        .await;
+        for filter in [
+            json!({}),
+            json!({"address": format!("{:#x}", addr(1))}),
+            json!({"address": [format!("{:#x}", addr(2)), format!("{:#x}", addr(3))]}),
+            json!({"topics": [format!("{:#x}", topic(1))]}),
+            json!({"topics": [null, format!("{:#x}", topic(2))]}),
+            json!({"address": format!("{:#x}", addr(1)), "topics": [format!("{:#x}", topic(2))]}),
+            json!({"topics": [[format!("{:#x}", topic(3)), format!("{:#x}", topic(4))]]}),
+            json!({"address": format!("{:#x}", addr(9))}),
+        ] {
+            let filter = with_range(filter, 0, 4);
+            let parsed =
+                LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![filter.clone()])))
+                    .unwrap();
+            let logs = fetch_logs_with_filter(&parsed, storage.clone(), &LogQueryLimits::default())
+                .await
+                .unwrap();
+            let expected = logs_from_whole_bodies(&storage, &parsed, 0, 4).await;
+            assert_eq!(
+                serde_json::to_value(&logs).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "{filter}"
+            );
+        }
+        // The unfiltered query sees every successful log of the chain.
+        let everything =
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![with_range(
+                json!({}),
+                0,
+                4,
+            )])))
+            .unwrap();
+        let logs = fetch_logs_with_filter(&everything, storage, &LogQueryLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 10);
+    }
+
+    /// `filter` limited to blocks `from..=to`.
+    fn with_range(mut filter: Value, from: u64, to: u64) -> Value {
+        let fields = filter.as_object_mut().unwrap();
+        fields.insert("fromBlock".to_string(), json!(hex(from)));
+        fields.insert("toBlock".to_string(), json!(hex(to)));
+        filter
+    }
+
+    /// A block whose header bloom lets a filter through but none of whose logs match it
+    /// SHALL be done without its body, while a block with a matching log whose body is not
+    /// stored SHALL still answer the error it always did.
+    #[tokio::test]
+    async fn bloom_false_positives_skip_the_body() {
+        use ethrex_common::types::{Log, Receipt, TxType, bloom_from_logs};
+        use ethrex_storage::EngineType;
+
+        let storage =
+            Store::new("temp.db", EngineType::InMemory).expect("Failed to create test DB");
+        storage.update_earliest_block_number(0).await.unwrap();
+        // Address 1 logs topic 2, address 2 logs topic 1: the bloom holds address 1 and
+        // topic 1, which no single log does.
+        let logs = vec![
+            Log {
+                address: addr(1),
+                topics: vec![topic(2)],
+                data: Default::default(),
+            },
+            Log {
+                address: addr(2),
+                topics: vec![topic(1)],
+                data: Default::default(),
+            },
+        ];
+        let genesis = BlockHeader::default();
+        let block = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: 1,
+            timestamp: 12,
+            logs_bloom: bloom_from_logs(&logs, &NativeCrypto),
+            ..Default::default()
+        };
+        let hash = block.hash();
+        // Headers and receipts alone: neither body is stored.
+        storage
+            .add_block_headers(vec![genesis.clone(), block])
+            .await
+            .unwrap();
+        storage
+            .add_receipts(hash, vec![Receipt::new(TxType::Legacy, true, 21000, logs)])
+            .await
+            .unwrap();
+        storage
+            .forkchoice_update(vec![(0, genesis.hash()), (1, hash)], 1, hash, None, None)
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .get_block_body_by_hash(hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let false_positive = json!({
+            "address": format!("{:#x}", addr(1)),
+            "topics": [format!("{:#x}", topic(1))],
+        });
+        let matching = json!({"address": format!("{:#x}", addr(1))});
+        let by_hash = |filter: &Value| {
+            let mut filter = filter.clone();
+            filter
+                .as_object_mut()
+                .unwrap()
+                .insert("blockHash".to_string(), json!(format!("{hash:#x}")));
+            filter
+        };
+        let fetch = |filter: Value| {
+            let storage = storage.clone();
+            async move {
+                let filter =
+                    LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![filter]))).unwrap();
+                fetch_logs_with_filter(&filter, storage, &LogQueryLimits::default()).await
+            }
+        };
+        for filter in [
+            with_range(false_positive.clone(), 1, 1),
+            by_hash(&false_positive),
+        ] {
+            assert!(fetch(filter.clone()).await.unwrap().is_empty(), "{filter}");
+        }
+        let error = fetch(with_range(matching.clone(), 1, 1)).await.unwrap_err();
+        assert!(
+            matches!(&error, RpcErr::Internal(message) if message == "Could not get body for block 1"),
+            "{error:?}"
+        );
+        let error = fetch(by_hash(&matching)).await.unwrap_err();
+        assert!(
+            matches!(&error, RpcErr::Internal(message) if *message == format!("Could not get body for block {hash:#x}")),
+            "{error:?}"
+        );
+    }
+
+    /// `eth_getLogs` SHALL be answered with its logs serialized as the logs are, byte for
+    /// byte, parsing to what the JSON-tree path answers, for results small enough to be
+    /// serialized in place and large ones, and SHALL give the same error over the results
+    /// limit.
+    #[tokio::test]
+    async fn serialized_logs_match_the_tree_path() {
+        use crate::rpc::{dispatch_public_request, map_http_requests};
+        use crate::test_utils::default_context_with_storage;
+
+        let blocks = 2 * MIN_OFFLOADED_LOGS;
+        let storage = store_with_one_log_per_block(blocks).await;
+        let mut context = default_context_with_storage(storage.clone()).await;
+        let address = format!("{:#x}", addr(1));
+        for to in [3, blocks as u64] {
+            let filter = json!({"fromBlock": "0x1", "toBlock": hex(to), "address": address});
+            let req = rpc_call("eth_getLogs", json!([filter]));
+            let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, context.clone()).await
+            else {
+                panic!("{filter}: expected a serialized result");
+            };
+            let parsed =
+                LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![filter.clone()])))
+                    .unwrap();
+            let logs = fetch_logs_with_filter(&parsed, storage.clone(), &LogQueryLimits::default())
+                .await
+                .unwrap();
+            assert_eq!(logs.len(), to as usize, "{filter}");
+            assert_eq!(raw.as_ref(), serde_json::to_vec(&logs).unwrap().as_slice());
+            let tree = map_http_requests(&req, context.clone()).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), tree);
+        }
+        context.log_query_limits = LogQueryLimits::new(
+            DEFAULT_MAX_BLOCKS_PER_FILTER,
+            5,
+            DEFAULT_MAX_LOG_QUERY_WORK,
+            DEFAULT_LOG_QUERY_WORK_BUDGET,
+        );
+        let req = rpc_call(
+            "eth_getLogs",
+            json!([{"fromBlock": "0x1", "toBlock": "0x9", "address": address}]),
+        );
+        let direct = dispatch_public_request(&req, context.clone())
+            .await
+            .unwrap_err();
+        let tree = map_http_requests(&req, context.clone()).await.unwrap_err();
+        assert_eq!(format!("{direct:?}"), format!("{tree:?}"));
+        assert!(
+            format!("{direct:?}").contains("retry with the range 1-5"),
+            "{direct:?}"
+        );
     }
 }

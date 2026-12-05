@@ -3,8 +3,9 @@ use ethrex_common::{
     U256,
     constants::GAS_PER_BLOB,
     types::{
-        Block, BlockHeader, ELASTICITY_MULTIPLIER, Fork, ForkBlobSchedule, Transaction,
-        calc_excess_blob_gas, calculate_base_fee_per_blob_gas, calculate_base_fee_per_gas,
+        Block, BlockHeader, BlockNumber, ChainConfig, ELASTICITY_MULTIPLIER, Fork,
+        ForkBlobSchedule, Transaction, calc_excess_blob_gas, calculate_base_fee_per_blob_gas,
+        calculate_base_fee_per_gas,
     },
 };
 use serde::Serialize;
@@ -12,8 +13,9 @@ use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
 use crate::{
-    eth::block::{get_block_body, pruned_history},
-    rpc::{RpcApiContext, RpcHandler},
+    eth::block::{get_block_body, pruned_history, run_build},
+    response::RpcOutput,
+    rpc::{RawRpcHandler, RpcApiContext, RpcHandler},
     types::block_identifier::BlockIdentifier,
     utils::{RpcErr, parse_json_hex},
 };
@@ -87,16 +89,38 @@ impl RpcHandler for FeeHistoryRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.fee_history(&context, |response| {
+            serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
+        })
+        .await
+    }
+}
+
+impl RawRpcHandler for FeeHistoryRequest {
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        self.fee_history(&context, |response| RpcOutput::serialize(&response))
+            .await
+    }
+}
+
+impl FeeHistoryRequest {
+    /// The request's fee history, handed to `finish`. A history of more than one block, or
+    /// with rewards, is read, computed and finished on a blocking thread once a build
+    /// permit is free, so its header and body reads, its sorts and its serialization stay
+    /// off the async workers.
+    async fn fee_history<T: Send + 'static>(
+        &self,
+        context: &RpcApiContext,
+        finish: fn(FeeHistoryResponse) -> Result<T, RpcErr>,
+    ) -> Result<T, RpcErr> {
         let storage = &context.storage;
-        let config = storage.get_chain_config();
         debug!(
             "Requested fee history for {} blocks starting from {}",
             self.block_count, self.newest_block
         );
 
         if self.block_count == 0 {
-            return serde_json::to_value(FeeHistoryResponse::default())
-                .map_err(|error| RpcErr::Internal(error.to_string()));
+            return finish(FeeHistoryResponse::default());
         }
 
         let (start_block, end_block) = get_range(
@@ -106,6 +130,56 @@ impl RpcHandler for FeeHistoryRequest {
             !self.reward_percentiles.is_empty(),
         )
         .await?;
+        let inline = start_block == end_block && self.reward_percentiles.is_empty();
+        let mut retried = false;
+        loop {
+            let scan = FeeHistoryScan {
+                storage: storage.clone(),
+                config: storage.get_chain_config(),
+                start_block,
+                end_block,
+                reward_percentiles: self.reward_percentiles.clone(),
+                gas_ceil: context.gas_ceil,
+            };
+            let missing_body =
+                match run_build(context, inline, move || Ok(scan.run()?.map(finish))).await? {
+                    Ok(output) => return output,
+                    Err(block_number) => block_number,
+                };
+            // Read as `get_block_body` reads a body it cannot find: pruned history is an
+            // error, and backfill may have stored it since, which a second scan then sees.
+            if retried || get_block_body(storage, missing_body).await?.is_none() {
+                return Err(RpcErr::Internal(format!(
+                    "Could not get body for block {missing_body}"
+                )));
+            }
+            retried = true;
+        }
+    }
+}
+
+/// The blocks a fee history covers and what it needs to compute it, on any thread.
+struct FeeHistoryScan {
+    storage: Store,
+    config: ChainConfig,
+    start_block: BlockNumber,
+    end_block: BlockNumber,
+    reward_percentiles: Vec<f32>,
+    gas_ceil: u64,
+}
+
+impl FeeHistoryScan {
+    /// The fee history of blocks `start_block..=end_block`, or the first block whose body
+    /// the rewards need and the store does not hold. Reads the store on the calling thread.
+    fn run(self) -> Result<Result<FeeHistoryResponse, BlockNumber>, RpcErr> {
+        let Self {
+            storage,
+            config,
+            start_block,
+            end_block,
+            reward_percentiles,
+            gas_ceil,
+        } = self;
         let oldest_block = start_block;
         let block_count = (end_block - start_block + 1) as usize;
         let mut base_fee_per_gas = vec![0_u64; block_count + 1];
@@ -148,31 +222,28 @@ impl RpcHandler for FeeHistoryRequest {
 
             if block_number == end_block {
                 (base_fee_per_gas[idx + 1], base_fee_per_blob_gas[idx + 1]) =
-                    project_next_block_base_fee_values(
-                        &header,
-                        blob_schedule,
-                        fork,
-                        context.gas_ceil,
-                    )?;
+                    project_next_block_base_fee_values(&header, blob_schedule, fork, gas_ceil)?;
             }
             // Only the rewards need the block's transactions, so its body is read
             // only when percentiles are requested.
-            if !self.reward_percentiles.is_empty() {
-                let body = get_block_body(storage, block_number)
-                    .await?
-                    .ok_or(RpcErr::Internal(format!(
-                        "Could not get body for block {block_number}"
-                    )))?;
+            if !reward_percentiles.is_empty() {
+                let body = match storage.get_canonical_block_hash_sync(block_number)? {
+                    Some(block_hash) => storage.get_block_body_by_hash_sync(block_hash)?,
+                    None => None,
+                };
+                let Some(body) = body else {
+                    return Ok(Err(block_number));
+                };
                 reward.push(calculate_percentiles_for_block(
                     Block::new(header, body),
-                    &self.reward_percentiles,
+                    &reward_percentiles,
                 ));
             }
         }
 
         let u64_to_hex_str = |x: u64| format!("0x{x:x}");
         let u256_to_hex_str = |x: U256| format!("{x:#x}");
-        let response = FeeHistoryResponse {
+        Ok(Ok(FeeHistoryResponse {
             oldest_block: u64_to_hex_str(oldest_block),
             base_fee_per_gas: base_fee_per_gas.into_iter().map(u64_to_hex_str).collect(),
             base_fee_per_blob_gas: base_fee_per_blob_gas
@@ -185,8 +256,7 @@ impl RpcHandler for FeeHistoryRequest {
                 .into_iter()
                 .map(|v| v.into_iter().map(u64_to_hex_str).collect())
                 .collect(),
-        };
-        serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
+        }))
     }
 }
 
@@ -342,5 +412,72 @@ mod tests {
         );
         assert_eq!(without_rewards, with_rewards);
         assert_eq!(without_rewards["gasUsedRatio"].as_array().unwrap().len(), 5);
+    }
+
+    /// A fee history SHALL hold each block's fields as its header has them and its rewards
+    /// as its body gives them, and SHALL be serialized as the response is, byte for byte,
+    /// whether computed in place or on a blocking thread.
+    #[tokio::test]
+    async fn fee_history_matches_the_stored_blocks() {
+        let storage = setup_store().await;
+        add_eip1559_tx_blocks(&storage, 5, 10).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let percentiles = vec![10.0, 50.0, 90.0];
+        for (block_count, reward_percentiles) in [
+            (1, vec![]),
+            (1, percentiles.clone()),
+            (3, vec![]),
+            (5, percentiles.clone()),
+        ] {
+            let request = FeeHistoryRequest {
+                block_count,
+                newest_block: BlockIdentifier::Number(5),
+                reward_percentiles: reward_percentiles.clone(),
+            };
+            let RpcOutput::Raw(raw) = request.handle_raw(context.clone()).await.unwrap() else {
+                panic!("expected a serialized result");
+            };
+            let value = request.handle(context.clone()).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), value);
+            let oldest = 6 - block_count;
+            assert_eq!(value["oldestBlock"], format!("{oldest:#x}"));
+            for (index, number) in (oldest..=5).enumerate() {
+                let header = storage.get_block_header(number).unwrap().unwrap();
+                assert_eq!(
+                    value["baseFeePerGas"][index],
+                    format!("{:#x}", header.base_fee_per_gas.unwrap_or_default())
+                );
+                assert_eq!(
+                    value["gasUsedRatio"][index],
+                    header.gas_used as f64 / header.gas_limit as f64
+                );
+                if !reward_percentiles.is_empty() {
+                    let body = storage.get_block_body(number).await.unwrap().unwrap();
+                    let rewards: Vec<String> = calculate_percentiles_for_block(
+                        Block::new(header, body),
+                        &reward_percentiles,
+                    )
+                    .into_iter()
+                    .map(|reward| format!("{reward:#x}"))
+                    .collect();
+                    assert_eq!(value["reward"][index], serde_json::json!(rewards));
+                }
+            }
+            let response: FeeHistoryResponse = {
+                let scan = FeeHistoryScan {
+                    storage: storage.clone(),
+                    config: storage.get_chain_config(),
+                    start_block: oldest,
+                    end_block: 5,
+                    reward_percentiles,
+                    gas_ceil: context.gas_ceil,
+                };
+                scan.run().unwrap().unwrap()
+            };
+            assert_eq!(
+                raw.as_ref(),
+                serde_json::to_vec(&response).unwrap().as_slice()
+            );
+        }
     }
 }

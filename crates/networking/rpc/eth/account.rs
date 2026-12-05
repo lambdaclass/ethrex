@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
-use crate::response::HexQuantity;
-use crate::rpc::{RpcApiContext, RpcHandler, TypedRpcHandler};
+use crate::eth::block::run_build;
+use crate::response::{HexQuantity, RpcOutput};
+use crate::rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler};
 use crate::types::account_proof::{AccountProof, StorageProof};
 use crate::types::block_identifier::{BlockIdentifierOrHash, BlockTag};
 use crate::utils::RpcErr;
@@ -179,6 +180,14 @@ impl RpcHandler for GetCodeRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.handle_typed(context).await.map(Value::String)
+    }
+}
+
+impl TypedRpcHandler for GetCodeRequest {
+    type Output = String;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
         debug!(
             "Requested code of account {} at block {}",
             self.address, self.block
@@ -194,8 +203,7 @@ impl RpcHandler for GetCodeRequest {
             None => Default::default(),
         };
 
-        serde_json::to_value(format!("0x{code:x}"))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(format!("0x{code:x}"))
     }
 }
 
@@ -220,6 +228,14 @@ impl RpcHandler for GetStorageAtRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.handle_typed(context).await.map(Value::String)
+    }
+}
+
+impl TypedRpcHandler for GetStorageAtRequest {
+    type Output = String;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
         debug!(
             "Requested storage slot {} of account {} at block {}",
             self.storage_slot, self.address, self.block
@@ -230,8 +246,7 @@ impl RpcHandler for GetStorageAtRequest {
             .storage_at(self.address, self.storage_slot)?
             .unwrap_or_default();
         let storage_value = H256::from_uint(&storage_value);
-        serde_json::to_value(format!("{storage_value:#x}"))
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(format!("{storage_value:#x}"))
     }
 }
 
@@ -347,45 +362,74 @@ impl RpcHandler for GetProofRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let storage = &context.storage;
+        self.prove(&context, |account_proof| {
+            serde_json::to_value(account_proof).map_err(|error| RpcErr::Internal(error.to_string()))
+        })
+        .await
+    }
+}
+
+impl RawRpcHandler for GetProofRequest {
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        self.prove(&context, |account_proof| {
+            RpcOutput::serialize(account_proof)
+        })
+        .await
+    }
+}
+
+impl GetProofRequest {
+    /// The requested proofs, handed to `finish`. The trie walks, one per storage key and
+    /// one for the account, each node of which may be a database read, run with `finish`
+    /// on a blocking thread once a build permit is free, never on the async workers.
+    async fn prove<T: Send + 'static>(
+        &self,
+        context: &RpcApiContext,
+        finish: fn(&AccountProof) -> Result<T, RpcErr>,
+    ) -> Result<T, RpcErr> {
         debug!(
             "Requested proof for account {} at block {} with storage keys: {:?}",
             self.address, self.block, self.storage_keys
         );
-        let (header, _) = resolve_state(&context, &self.block).await?;
-        let Some(account_proof) = storage
-            .get_account_proof(header.state_root, self.address, &self.storage_keys)
-            .await?
-        else {
-            return Err(RpcErr::Internal("Could not get account proof".to_owned()));
-        };
-        let storage_proof = account_proof
-            .storage_proof
-            .into_iter()
-            .zip(&self.storage_key_echoes)
-            .map(|(sp, key)| StorageProof {
-                key: key.clone(),
-                value: sp.value,
-                proof: sp.proof,
+        let (header, _) = resolve_state(context, &self.block).await?;
+        let storage = context.storage.clone();
+        let address = self.address;
+        let storage_keys = self.storage_keys.clone();
+        let storage_key_echoes = self.storage_key_echoes.clone();
+        run_build(context, false, move || {
+            let Some(account_proof) =
+                storage.get_account_proof_sync(header.state_root, address, &storage_keys)?
+            else {
+                return Err(RpcErr::Internal("Could not get account proof".to_owned()));
+            };
+            let storage_proof = account_proof
+                .storage_proof
+                .into_iter()
+                .zip(storage_key_echoes)
+                .map(|(slot_proof, key)| StorageProof {
+                    key,
+                    value: slot_proof.value,
+                    proof: slot_proof.proof,
+                })
+                .collect();
+            // The spec reports zero hashes for an absent account.
+            let account = account_proof.account.unwrap_or(AccountState {
+                nonce: 0,
+                balance: U256::zero(),
+                code_hash: H256::zero(),
+                storage_root: H256::zero(),
+            });
+            finish(&AccountProof {
+                account_proof: account_proof.proof,
+                address,
+                balance: account.balance,
+                code_hash: account.code_hash,
+                nonce: account.nonce,
+                storage_hash: account.storage_root,
+                storage_proof,
             })
-            .collect();
-        // The eth_getProof spec reports zero hashes for an absent account.
-        let account = account_proof.account.unwrap_or(AccountState {
-            nonce: 0,
-            balance: U256::zero(),
-            code_hash: H256::zero(),
-            storage_root: H256::zero(),
-        });
-        let account_proof = AccountProof {
-            account_proof: account_proof.proof,
-            address: self.address,
-            balance: account.balance,
-            code_hash: account.code_hash,
-            nonce: account.nonce,
-            storage_hash: account.storage_root,
-            storage_proof,
-        };
-        serde_json::to_value(account_proof).map_err(|error| RpcErr::Internal(error.to_string()))
+        })
+        .await
     }
 }
 
@@ -457,6 +501,19 @@ impl RpcHandler for GetStorageValuesRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let result = self.handle_typed(context).await?;
+        serde_json::to_value(result).map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+}
+
+impl TypedRpcHandler for GetStorageValuesRequest {
+    /// Keyed by address in sorted order, the order a `Value` object writes its keys in.
+    type Output = BTreeMap<String, Vec<String>>;
+
+    async fn handle_typed(
+        &self,
+        context: RpcApiContext,
+    ) -> Result<BTreeMap<String, Vec<String>>, RpcErr> {
         debug!(
             "Requested storage values for {} accounts at block {}",
             self.requests.len(),
@@ -468,7 +525,7 @@ impl RpcHandler for GetStorageValuesRequest {
         // one a hash names, and answer zeros for a block above the head or whose
         // state is not held.
         let (_, state) = resolve_state(&context, &self.block).await?;
-        let mut result: HashMap<String, Vec<String>> = HashMap::with_capacity(self.requests.len());
+        let mut result = BTreeMap::new();
         for (address, slots) in &self.requests {
             let mut values = Vec::with_capacity(slots.len());
             for slot in slots {
@@ -477,7 +534,7 @@ impl RpcHandler for GetStorageValuesRequest {
             }
             result.insert(format!("{address:#x}"), values);
         }
-        serde_json::to_value(result).map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(result)
     }
 }
 
@@ -1160,6 +1217,58 @@ mod tests {
         for (method, params) in state_reads(address, json!("latest")).into_iter().take(6) {
             let result = dispatch(&context, method, params).await;
             assert!(result.is_ok(), "{method} at latest gave {result:?}");
+        }
+    }
+
+    /// `eth_getProof` SHALL answer, serialized, the proofs the store builds for the
+    /// account and each key, with each key echoed as it was asked for, present account or
+    /// absent.
+    #[tokio::test]
+    async fn served_proofs_are_the_stored_ones() {
+        let storage = crate::test_utils::setup_store().await;
+        let genesis = storage.get_block_header(0).unwrap().unwrap();
+        let context = crate::test_utils::context_without_p2p(storage.clone());
+        let funded =
+            Address::from_slice(&hex::decode("3f1eae7d46d88f08fc2f8ed27fcb2ab183eb2d0e").unwrap());
+        for address in [funded, Address::repeat_byte(0x5a)] {
+            let request = proof_request(
+                address,
+                &["0x0", "0x01", &format!("{:#x}", H256::repeat_byte(3))],
+                BlockIdentifierOrHash::Identifier(
+                    crate::types::block_identifier::BlockIdentifier::Number(0),
+                ),
+            );
+            let RpcOutput::Raw(raw) = request.handle_raw(context.clone()).await.unwrap() else {
+                panic!("expected a serialized result");
+            };
+            let served: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(served, request.handle(context.clone()).await.unwrap());
+            let stored = storage
+                .get_account_proof(genesis.state_root, address, &request.storage_keys)
+                .await
+                .unwrap()
+                .unwrap();
+            let hex_nodes = |nodes: &[Vec<u8>]| -> Vec<String> {
+                nodes
+                    .iter()
+                    .map(|node| format!("0x{}", hex::encode(node)))
+                    .collect()
+            };
+            assert_eq!(
+                served["accountProof"],
+                serde_json::json!(hex_nodes(&stored.proof))
+            );
+            let balance = stored
+                .account
+                .map(|account| account.balance)
+                .unwrap_or_default();
+            assert_eq!(served["balance"], serde_json::json!(balance));
+            for (index, slot) in stored.storage_proof.iter().enumerate() {
+                let entry = &served["storageProof"][index];
+                assert_eq!(entry["key"], request.storage_key_echoes[index]);
+                assert_eq!(entry["proof"], serde_json::json!(hex_nodes(&slot.proof)));
+                assert_eq!(entry["value"], serde_json::json!(slot.value));
+            }
         }
     }
 }

@@ -1247,6 +1247,21 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
 
+    /// [`Self::get_block_body_by_hash`] on the calling thread, for callers already off the
+    /// async executor.
+    pub fn get_block_body_by_hash_sync(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<BlockBody>, StoreError> {
+        if let Some(b) = self.buffer()?.get_buffered_block(&block_hash) {
+            return Ok(Some(b.body.clone()));
+        }
+        self.read(BODIES, block_hash.encode_to_vec())?
+            .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
+            .transpose()
+            .map_err(StoreError::from)
+    }
+
     /// Obtain any block body using the hash
     pub async fn get_block_body_by_hash(
         &self,
@@ -1919,6 +1934,35 @@ impl Store {
             return Ok(None);
         };
         Ok(decode_body_transaction(&body, index)?)
+    }
+
+    /// The number of transactions in the body of block `block_hash`, and its transactions
+    /// at `indices`, which must be ascending, each `None` past the last transaction. The
+    /// body is read once and only those transactions are decoded: the others are skipped
+    /// over by their RLP length prefix. `None` when the body is not stored.
+    pub async fn get_block_transactions_at(
+        &self,
+        block_hash: H256,
+        indices: Vec<usize>,
+    ) -> Result<Option<(usize, Vec<Option<Transaction>>)>, StoreError> {
+        if let Some(block) = self.buffer()?.get_buffered_block(&block_hash) {
+            let transactions = &block.body.transactions;
+            let selected = indices
+                .iter()
+                .map(|&index| transactions.get(index).cloned())
+                .collect();
+            return Ok(Some((transactions.len(), selected)));
+        }
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let txn = backend.begin_read()?;
+            let Some(body) = txn.get(BODIES, &block_hash.encode_to_vec())? else {
+                return Ok(None);
+            };
+            Ok(Some(decode_body_transactions_at(&body, &indices)?))
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
 
     pub async fn get_block_by_hash(
@@ -4970,6 +5014,17 @@ impl Store {
         address: Address,
         storage_keys: &[H256],
     ) -> Result<Option<AccountProof>, StoreError> {
+        self.get_account_proof_sync(state_root, address, storage_keys)
+    }
+
+    /// [`Self::get_account_proof`] on the calling thread. Every trie node it walks may be
+    /// a database read, so call it off the async executor.
+    pub fn get_account_proof_sync(
+        &self,
+        state_root: H256,
+        address: Address,
+        storage_keys: &[H256],
+    ) -> Result<Option<AccountProof>, StoreError> {
         // TODO: check state root
         // let Some(state_trie) = self.open_state_trie(state_trie)? else {
         //     return Ok(None);
@@ -7902,6 +7957,43 @@ fn decode_body_transaction(
     Ok(Some(transaction))
 }
 
+/// The number of transactions in an RLP-encoded block body, and its transactions at
+/// `indices` (ascending), each `None` past the last one. Only those transactions are
+/// decoded; the others are skipped over as [`decode_body_transaction`] skips them.
+fn decode_body_transactions_at(
+    body_rlp: &[u8],
+    indices: &[usize],
+) -> Result<(usize, Vec<Option<Transaction>>), RLPDecodeError> {
+    debug_assert!(indices.is_sorted(), "indices must be ascending");
+    let (is_list, body, _) = decode_rlp_item(body_rlp)?;
+    if !is_list {
+        return Err(RLPDecodeError::UnexpectedString);
+    }
+    let (is_list, mut transactions, _) = decode_rlp_item(body)?;
+    if !is_list {
+        return Err(RLPDecodeError::UnexpectedString);
+    }
+    let mut selected = Vec::with_capacity(indices.len());
+    let mut wanted = indices.iter().copied().peekable();
+    let mut count = 0;
+    while !transactions.is_empty() {
+        if wanted.next_if_eq(&count).is_some() {
+            let (transaction, rest) = Transaction::decode_unfinished(transactions)?;
+            // An index asked for more than once gets the same transaction each time.
+            while wanted.next_if_eq(&count).is_some() {
+                selected.push(Some(transaction.clone()));
+            }
+            selected.push(Some(transaction));
+            transactions = rest;
+        } else {
+            (_, _, transactions) = decode_rlp_item(transactions)?;
+        }
+        count += 1;
+    }
+    selected.resize(indices.len(), None);
+    Ok((count, selected))
+}
+
 #[cfg(test)]
 mod body_transaction_tests {
     use super::*;
@@ -7976,6 +8068,105 @@ mod body_transaction_tests {
         let rlp = BlockBody::default().encode_to_vec();
         assert!(decode_body_transaction(&rlp, 0).unwrap().is_none());
         assert!(decode_body_transaction(&rlp, 3).unwrap().is_none());
+    }
+
+    /// Every subset of a body's indices, repeats and indices past the end included, SHALL
+    /// decode to the whole body's transactions at those indices, with the body's count.
+    #[test]
+    fn selected_transactions_match_the_whole_body() {
+        let body = BlockBody {
+            transactions: transactions(),
+            ommers: vec![],
+            withdrawals: None,
+        };
+        let rlp = body.encode_to_vec();
+        let count = body.transactions.len();
+        let encoded = |transaction: &Option<Transaction>| {
+            transaction
+                .as_ref()
+                .map(|transaction| transaction.encode_to_vec())
+        };
+        for indices in [
+            vec![],
+            vec![0],
+            vec![count - 1],
+            vec![1, 3, 4],
+            vec![2, 2, 5],
+            vec![0, 1, 2, 3, 4, 5],
+            vec![4, count, count + 7],
+        ] {
+            let (decoded_count, selected) = decode_body_transactions_at(&rlp, &indices).unwrap();
+            assert_eq!(decoded_count, count, "{indices:?}");
+            let expected: Vec<_> = indices
+                .iter()
+                .map(|&index| body.transactions.get(index).cloned())
+                .collect();
+            assert_eq!(
+                selected.iter().map(encoded).collect::<Vec<_>>(),
+                expected.iter().map(encoded).collect::<Vec<_>>(),
+                "{indices:?}"
+            );
+        }
+        let (empty_count, none) =
+            decode_body_transactions_at(&BlockBody::default().encode_to_vec(), &[0, 2]).unwrap();
+        assert_eq!(empty_count, 0);
+        assert!(none.iter().all(Option::is_none));
+    }
+
+    #[tokio::test]
+    async fn reads_selected_transactions_of_a_stored_body() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                ..Default::default()
+            },
+            BlockBody {
+                transactions: transactions(),
+                ommers: vec![],
+                withdrawals: None,
+            },
+        );
+        let hash = block.hash();
+        let expected = block.body.transactions.clone();
+        store.add_block(block).await.unwrap();
+        let (count, selected) = store
+            .get_block_transactions_at(hash, vec![1, 4, expected.len()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, expected.len());
+        assert_eq!(
+            selected[0].as_ref().unwrap().encode_to_vec(),
+            expected[1].encode_to_vec()
+        );
+        assert_eq!(
+            selected[1].as_ref().unwrap().encode_to_vec(),
+            expected[4].encode_to_vec()
+        );
+        assert!(selected[2].is_none());
+        assert_eq!(
+            store
+                .get_block_body_by_hash_sync(hash)
+                .unwrap()
+                .unwrap()
+                .transactions
+                .len(),
+            expected.len()
+        );
+        assert!(
+            store
+                .get_block_transactions_at(H256::repeat_byte(9), vec![0])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_block_body_by_hash_sync(H256::repeat_byte(9))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
