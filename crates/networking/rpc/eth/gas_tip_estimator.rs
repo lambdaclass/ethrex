@@ -1,4 +1,5 @@
 use ethrex_common::{H256, U256, types::MIN_GAS_TIP};
+use ethrex_crypto::NativeCrypto;
 use ethrex_storage::Store;
 use tracing::error;
 
@@ -9,6 +10,8 @@ use crate::utils::RpcErr;
 const TXS_SAMPLE_SIZE: usize = 3;
 /// How many blocks we'll go back to calculate the estimate.
 const BLOCK_RANGE_LOWER_BOUND_DEC: u64 = 20;
+/// Tips below this are not sampled, like geth's default `--gpo.ignoreprice`.
+const IGNORE_TIP_BELOW: u64 = 2;
 
 #[derive(Debug, Clone)]
 /// Struct in charge of performing gas tip estimations & saving latest results for following estimations
@@ -95,22 +98,37 @@ impl GasTipEstimator {
                 ));
             };
 
-            let base_fee = storage
-                .get_block_header(block_num)
-                .ok()
-                .flatten()
-                .and_then(|header| header.base_fee_per_gas);
+            let header = storage.get_block_header(block_num).ok().flatten();
+            let base_fee = header.as_ref().and_then(|header| header.base_fee_per_gas);
+            let coinbase = header.as_ref().map(|header| header.coinbase);
 
             // Previously we took the gas_price, now we take the effective_gas_tip and add the base_fee in the RPC
             // call if needed.
-            let mut gas_tip_samples = block_body
+            let mut tips = block_body
                 .transactions
                 .into_iter()
-                .filter_map(|tx| tx.effective_gas_tip(base_fee))
-                .collect::<Vec<U256>>();
+                .filter_map(|tx| Some((tx.effective_gas_tip(base_fee)?, tx)))
+                .filter(|(tip, _)| *tip >= U256::from(IGNORE_TIP_BELOW))
+                .collect::<Vec<_>>();
+            tips.sort_by_key(|(tip, _)| *tip);
 
-            gas_tip_samples.sort();
-            results.extend(gas_tip_samples.into_iter().take(TXS_SAMPLE_SIZE));
+            // Like geth, skip the block producer's own transactions: builders pay the
+            // proposer from the coinbase with a zero tip, so the cheapest transactions of
+            // almost every mainnet block would otherwise be those payments. Senders are
+            // recovered lazily, only until the sample is full; a canonical block's senders
+            // always recover.
+            results.extend(
+                tips.into_iter()
+                    .filter(|(_, tx)| {
+                        coinbase.is_none_or(|coinbase| {
+                            tx.sender(&NativeCrypto)
+                                .ok()
+                                .is_none_or(|sender| sender != coinbase)
+                        })
+                    })
+                    .map(|(tip, _)| tip)
+                    .take(TXS_SAMPLE_SIZE),
+            );
         }
         results.sort();
 
@@ -141,9 +159,15 @@ impl Default for GasTipEstimator {
 mod tests {
     use super::*;
     use crate::test_utils::{
-        BASE_PRICE_IN_WEI, add_eip1559_tx_blocks, add_empty_blocks, add_legacy_tx_blocks,
-        add_mixed_tx_blocks, setup_store,
+        BASE_PRICE_IN_WEI, add_blocks_with_coinbase, add_eip1559_tx_blocks, add_empty_blocks,
+        add_legacy_tx_blocks, add_mixed_tx_blocks, setup_store,
     };
+    use ethrex_common::{
+        Address,
+        types::{EIP1559Transaction, Transaction, TxKind},
+    };
+    use ethrex_crypto::Crypto;
+    use secp256k1::SecretKey;
 
     #[tokio::test]
     async fn test_for_legacy_txs() {
@@ -153,7 +177,9 @@ mod tests {
             .estimate_gas_tip(&storage, 0)
             .await
             .unwrap();
-        assert_eq!(gas_tip, BASE_PRICE_IN_WEI);
+        // The first transaction of each block tips 0 and is not sampled, so the
+        // samples are 1, 2 and 3 gwei.
+        assert_eq!(gas_tip, 2 * BASE_PRICE_IN_WEI);
     }
 
     #[tokio::test]
@@ -164,7 +190,9 @@ mod tests {
             .estimate_gas_tip(&storage, 0)
             .await
             .unwrap();
-        assert_eq!(gas_tip, BASE_PRICE_IN_WEI);
+        // The first transaction of each block tips 0 and is not sampled, so the
+        // samples are 1, 2 and 3 gwei.
+        assert_eq!(gas_tip, 2 * BASE_PRICE_IN_WEI);
     }
 
     #[tokio::test]
@@ -175,7 +203,9 @@ mod tests {
             .estimate_gas_tip(&storage, 0)
             .await
             .unwrap();
-        assert_eq!(gas_tip, BASE_PRICE_IN_WEI);
+        // The first transaction of each block tips 0 and is not sampled, so the
+        // samples are 1, 2 and 3 gwei.
+        assert_eq!(gas_tip, 2 * BASE_PRICE_IN_WEI);
     }
 
     #[tokio::test]
@@ -212,6 +242,59 @@ mod tests {
             unfloored, MIN_GAS_TIP,
             "cache must hold the raw estimate, not the previously floored value"
         );
+    }
+
+    fn signed_tx(secret: &SecretKey, nonce: u64, tip: u64) -> Transaction {
+        let mut tx = EIP1559Transaction {
+            chain_id: 1,
+            nonce,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: BASE_PRICE_IN_WEI + tip,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0xaa)),
+            ..Default::default()
+        };
+        let (payload, _) = Transaction::EIP1559Transaction(tx.clone())
+            .signing_payload()
+            .unwrap()
+            .unwrap();
+        let msg = secp256k1::Message::from_digest(NativeCrypto.keccak256(&payload));
+        let (recovery_id, signature) = secp256k1::SECP256K1
+            .sign_ecdsa_recoverable(&msg, secret)
+            .serialize_compact();
+        tx.signature_r = U256::from_big_endian(&signature[..32]);
+        tx.signature_s = U256::from_big_endian(&signature[32..]);
+        tx.signature_y_parity = U256::from(u8::from(i32::from(recovery_id) != 0));
+        Transaction::EIP1559Transaction(tx)
+    }
+
+    /// Builders pay the proposer from the block's coinbase with a zero tip, so those
+    /// payments are among the cheapest transactions of most mainnet blocks. Like geth,
+    /// the estimate skips them and tips below 2 wei instead of sampling them.
+    #[tokio::test]
+    async fn skips_coinbase_payments_and_dust_tips() {
+        let storage = setup_store().await;
+        let builder = SecretKey::from_byte_array(&[0x11; 32]).unwrap();
+        let user = SecretKey::from_byte_array(&[0x22; 32]).unwrap();
+        let coinbase = signed_tx(&builder, 0, 0).sender(&NativeCrypto).unwrap();
+        // Each filter alone still leaves a cheap sample in every block: the builder
+        // payments tip 10 wei, above the dust threshold, and the dust tips 1 wei.
+        let txs = vec![
+            signed_tx(&builder, 0, 10),
+            signed_tx(&builder, 1, 10),
+            signed_tx(&user, 0, 1),
+            signed_tx(&user, 1, 1),
+            signed_tx(&user, 2, BASE_PRICE_IN_WEI),
+            signed_tx(&user, 3, BASE_PRICE_IN_WEI),
+            signed_tx(&user, 4, BASE_PRICE_IN_WEI),
+        ];
+        add_blocks_with_coinbase(&storage, 20, coinbase, txs).await;
+
+        let gas_tip = GasTipEstimator::new()
+            .estimate_gas_tip(&storage, 0)
+            .await
+            .unwrap();
+        assert_eq!(gas_tip, BASE_PRICE_IN_WEI);
     }
 
     #[tokio::test]
