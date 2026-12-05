@@ -46,7 +46,11 @@ unsafe fn expand_bytes_to_nibbles(bytes: &[u8], output: *mut u8) {
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[inline]
-#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 unsafe fn expand_bytes_to_nibbles_x86_64(bytes: &[u8], output: *mut u8) {
     use core::arch::x86_64::*;
 
@@ -202,7 +206,11 @@ unsafe fn pack_nibble_pairs(nibbles: &[u8], output: *mut u8) {
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[inline]
-#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 unsafe fn pack_nibble_pairs_x86_64(nibbles: &[u8], output: *mut u8) {
     let n = nibbles.len(); // always even
     #[cfg_attr(not(target_feature = "ssse3"), allow(unused_mut))]
@@ -279,7 +287,7 @@ unsafe fn pack_nibble_pairs_aarch64(nibbles: &[u8], output: *mut u8) {
 
 #[allow(unsafe_code)]
 #[inline]
-#[allow(clippy::arithmetic_side_effects)]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 unsafe fn pack_nibble_pairs_scalar(nibbles: &[u8], output: *mut u8) {
     for (o, pair) in nibbles.chunks_exact(2).enumerate() {
         // SAFETY: `o < nibbles.len() / 2` and the caller guarantees `output` is

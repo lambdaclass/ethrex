@@ -136,16 +136,16 @@ sites, as clippy counts them, are the backlog:
 
 | Lint | `ethrex-rlp` | `ethrex-trie` | `ethrex-p2p` |
 | --- | ---: | ---: | ---: |
-| `arithmetic_side_effects` | 31 | 128 | 319 |
-| `as_conversions` | 20 | 50 | 122 |
-| `indexing_slicing` | 8 | 186 | 86 |
-| `expect_used` | 0 | 5 | 76 |
+| `arithmetic_side_effects` | 30 | 121 | 323 |
+| `as_conversions` | 20 | 50 | 124 |
+| `indexing_slicing` | 9 | 192 | 90 |
+| `expect_used` | 0 | 5 | 79 |
 | `unwrap_used` | 1 | 8 | 0 |
 | `panic` | 0 | 0 | 1 |
-| total | 60 | 377 | 604 |
+| total | 60 | 376 | 617 |
 
-These are 1,041 sites under 283 `#[allow]` attributes, counted with all of
-`ethrex-p2p`'s features on, out of 1,219 when the lints were added (the 178 fixed are the
+These are 1,053 sites under 287 `#[allow]` attributes, counted with all of
+`ethrex-p2p`'s features on, out of 1,231 when the lints were added (the 178 fixed are the
 decoders above). To count them again, delete those attributes in a scratch copy and run
 `cargo clippy -p ethrex-rlp -p ethrex-trie -p ethrex-p2p` there; a change that fixes
 sites should lower the numbers here.

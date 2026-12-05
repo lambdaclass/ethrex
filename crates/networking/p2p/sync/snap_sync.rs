@@ -1583,6 +1583,7 @@ async fn scan_accounts(
 /// to; accounts absent from it hold no storage and are written through
 /// unchanged.
 #[cfg(feature = "rocksdb")]
+#[allow(clippy::expect_used)]
 async fn insert_accounts(
     store: Store,
     storage_roots: &BTreeMap<H256, H256>,
@@ -1635,6 +1636,12 @@ async fn insert_accounts(
 /// (see [`insert_accounts`]): the served roots come from a spread of pivots and
 /// only the reconstructed ones are consistent with the slots actually held.
 #[cfg(feature = "rocksdb")]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used,
+    clippy::indexing_slicing
+)]
 async fn insert_storages(
     store: Store,
     accounts_with_storage: BTreeSet<H256>,
