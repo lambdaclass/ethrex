@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-969f6e9c.js";
+            window.path_to_searchindex_js = "searchindex-6b93483b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6a3d26a.js"></script>
@@ -11470,66 +11470,145 @@ make load-test-io
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="rpc-load-tests"><a class="header" href="#rpc-load-tests">RPC load tests</a></h1>
-<p>These tests benchmark <strong>read-side JSON-RPC endpoints</strong> (<code>eth_call</code>, <code>eth_getBlockByNumber</code>, <code>eth_getLogs</code>, …) under configurable request rates, and compare ethrex against other execution clients on identical hardware.</p>
+<p><code>tooling/rpc_bench</code> is a standalone Rust tool, <code>ethrex-rpc-bench</code>, that measures how ethrex serves <strong>read-side JSON-RPC and WebSocket traffic</strong> under load, and whether that load slows down block import. Use it to benchmark one build, or to compare a candidate build against a baseline on the same machine.</p>
 <blockquote>
 <p>This is distinct from the <a href="#load-tests">load tests</a> under <code>tooling/load_test</code>, which exercise the <strong>write path</strong> (submitting transactions, measuring gas/s). Use those for execution throughput; use this page for RPC serving performance.</p>
 </blockquote>
-<p>The harness lives in <code>tooling/rpc_bench</code> and drives <a href="https://github.com/tsenart/vegeta"><code>vegeta</code></a> (an HTTP load generator) with workloads sampled from the node under test. It has three pieces:</p>
-<ul>
-<li><code>gen_workload.py</code> — samples a validated workload from the node and writes <code>vegeta</code> target files.</li>
-<li><code>run_bench.sh</code> — runs a <code>vegeta</code> rate-sweep over those targets.</li>
-<li><code>summarize.py</code> — turns the <code>vegeta</code> reports into a latency table (single node or side-by-side).</li>
-</ul>
-<h2 id="methodology"><a class="header" href="#methodology">Methodology</a></h2>
-<p>Getting trustworthy, comparable numbers requires care:</p>
-<ul>
-<li><strong>Sample real, recent data.</strong> Pruned/snap nodes only retain bodies and receipts within a recent window. Sampling old/archive blocks produces “missing body”/“state unavailable” responses that are still HTTP 200, so a naive benchmark measures error fast-paths, not real work. <code>gen_workload.py</code> binary-searches the node’s retention floor and samples within it.</li>
-<li><strong>Validate every call.</strong> Each sampled call is issued once and kept only if it returns a real <code>result</code> (no JSON-RPC error), so the load test contains only genuinely-serviceable requests.</li>
-<li><strong>Same depth, each node at its own head.</strong> Run the generator against each client separately; the sampling parameters (range sizes, contracts, calldata) are fixed and <code>--window-blocks</code> pins the sampling depth, so the comparison is apples-to-apples even though the exact blocks differ per head.</li>
-<li><strong>One client at a time, same hardware.</strong> Benchmark each client by itself on the same machine — never several at once on one box, which distorts every client’s numbers. This removes hardware variance while avoiding co-tenancy contention.</li>
-</ul>
-<p>For meaningful results the node should be <strong>fully synced and settled</strong> (background compaction/state work quiesced, caches warm) before generating the workload.</p>
-<blockquote>
-<p>We evaluated Paradigm’s <a href="https://github.com/paradigmxyz/flood"><code>flood</code></a>, which also wraps <code>vegeta</code>. Its bundled workloads sample fixed archive-era block ranges, which a pruned/snap node can’t serve, so we drive <code>vegeta</code> directly with freshly-sampled, validated targets instead.</p>
-</blockquote>
-<h2 id="install"><a class="header" href="#install">Install</a></h2>
-<p>Only <code>vegeta</code> and Python 3 (standard library — no extra packages) are required:</p>
-<pre><code class="language-bash"># macOS
-brew install vegeta
-# Linux
-go install github.com/tsenart/vegeta/v12@latest
+<h2 id="overview-6"><a class="header" href="#overview-6">Overview</a></h2>
+<pre><code class="language-text"> synced node ──harvest──▶ workload/            (validated requests, one file per target)
+                          workload/cold/       (cold pool: one request per historical block)
+                              │
+            ┌─────────────────┼─────────────┬──────────────────┐
+            ▼                 ▼             ▼                  ▼
+          bench             bench         bench             ws-bench
+       --mode sweep       --mode mix   --mode cold-sweep  (subscriptions)
+            │                 │             │                  │
+            └──────────▶ report.json ◀──────┴──────────────────┘
+                              │
+                 compare base.json candidate.json ──▶ Markdown / JSON table
+</code></pre>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Subcommand</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>harvest</code></td><td>Samples real chain data from a synced node and keeps only requests the node answers with a usable result.</td></tr>
+<tr><td><code>bench</code></td><td>Replays the workload <strong>open-loop</strong> over HTTP/1.1, HTTP/2 (cleartext) or a Unix socket, as a per-target rate sweep, a weighted production mix, or a cold sweep that never reads the same block twice, while watching the node’s Engine API latency.</td></tr>
+<tr><td><code>ws-bench</code></td><td>Measures <code>newHeads</code> / <code>newPendingTransactions</code> fan-out across many WebSocket subscribers, and head-of-line blocking when slow calls share a subscribed connection.</td></tr>
+<tr><td><code>compare</code></td><td>Puts two reports side by side with percentage deltas.</td></tr>
+</tbody>
+</table>
+</div>
+<p>The tool is its own Cargo workspace with its own <code>Cargo.lock</code>; it shares no code with the node and talks to it only over the wire.</p>
+<h2 id="build"><a class="header" href="#build">Build</a></h2>
+<pre><code class="language-bash">cargo build --release --manifest-path tooling/rpc_bench/Cargo.toml
+# binary: tooling/rpc_bench/target/release/ethrex-rpc-bench
 </code></pre>
 <h2 id="running-a-benchmark"><a class="header" href="#running-a-benchmark">Running a benchmark</a></h2>
-<p>Point the tools at a synced, settled node:</p>
-<pre><code class="language-bash">cd tooling/rpc_bench
-
-# 1. Generate a validated workload (one directory of vegeta targets per method).
-python3 gen_workload.py --url http://localhost:8545 --out ./targets/ethrex
-
-#    --window-blocks N caps the sampling depth; use the same value for every
-#    client so the comparison is apples-to-apples, e.g. --window-blocks 44000.
-
-# 2. Run the rate-sweep (default rates: 10 100 500 1000 rps, 30s each).
-./run_bench.sh ./targets/ethrex ./results/ethrex
-
-# 3. Summarize: p50/p90/p99, success rate and throughput per method per rate.
-python3 summarize.py ./results/ethrex
+<p>Start the node with the namespaces and transports you want to measure; tracing needs <code>debug</code>, subscriptions need WebSockets, and the interference monitor needs metrics:</p>
+<pre><code class="language-bash">ethrex --network mainnet ... \
+  --http.api eth,net,web3,debug \
+  --ws.enabled --ws.addr 127.0.0.1 --ws.port 8546 \
+  --metrics --metrics.port 3701
 </code></pre>
-<h2 id="comparing-multiple-clients"><a class="header" href="#comparing-multiple-clients">Comparing multiple clients</a></h2>
-<p>Benchmark each client <strong>one at a time</strong> on the same machine, each synced to its own head, reusing the same <code>--window-blocks</code> depth. Then point <code>summarize.py</code> at all result directories for a side-by-side p50 comparison:</p>
-<pre><code class="language-bash"># Run these sequentially, not concurrently — only one client live at a time.
-python3 gen_workload.py --url http://localhost:8545 --out ./targets/ethrex     --window-blocks 44000
-./run_bench.sh ./targets/ethrex ./results/ethrex
-# ... stop ethrex, bring up geth on the same RPC port, repeat ...
-python3 gen_workload.py --url http://localhost:8545 --out ./targets/geth       --window-blocks 44000
-./run_bench.sh ./targets/geth ./results/geth
+<p>Wait until the node is synced and settled (background compaction quiet, caches warm), then:</p>
+<pre><code class="language-bash">B=tooling/rpc_bench/target/release/ethrex-rpc-bench
 
-python3 summarize.py ./results/ethrex ./results/geth
+# 1. Harvest a validated workload and its cold pool (a few minutes). Use a new
+#    directory: harvest overwrites the one it writes to.
+$B harvest --url http://127.0.0.1:8545 --out ./workload --window-blocks 20000
+
+# 2. Sweep every target through the rates of its class (default 15 s per step).
+$B bench --workload ./workload --mode sweep \
+  --metrics-url http://127.0.0.1:3701/metrics --idle-window 60s \
+  --report ./results/sweep.json
+
+# 3. The builder/relay production mix at 200 and 500 requests/s.
+$B bench --workload ./workload --mode mix --rate 200,500 --duration 60s \
+  --metrics-url http://127.0.0.1:3701/metrics --report ./results/mix.json
+
+# 4. WebSocket fan-out with 50 subscribers, one of them also sending slow calls.
+$B ws-bench --url ws://127.0.0.1:8546 --subscribers 50 --duration 60s \
+  --hol-connections 1 --hol-rate 10 --hol-workload ./workload \
+  --metrics-url http://127.0.0.1:3701/metrics --report ./results/ws.json
 </code></pre>
+<p>For the cold sweep, restart the node first: the harvest reads every cold request once, so the process that served it may hold those results in memory. Then run the cold sweep before anything else:</p>
+<pre><code class="language-bash"># 5. Restart the node, wait until it is synced, then: blocks and receipts that nothing
+#    has read since the node started, each read exactly once.
+$B bench --workload ./workload --mode cold-sweep --rates-cold 20,100 \
+  --metrics-url http://127.0.0.1:3701/metrics --report ./results/cold.json
+</code></pre>
+<p>Each command prints a Markdown summary and writes a JSON report. A sweep step reads like this (latencies in ms, from the intended send time):</p>
+<pre><code class="language-text">| Target | Rate | RPS | OK | RPC err | Other err | Timeout/conn | Unsent | p50 ms | p99 ms | p99.9 ms | max ms | svc p50 | svc p99 | MB/s |
+| **eth_getBlockByNumber** | 500 | 500 | 7500 | 0 | 0 | 0 | 0 | 0.41 | 2.10 | 6.33 | 11.02 | 0.39 | 1.95 | 61.2 |
+|   eth_getBlockByNumber:hashes | 500 | 167 | 2500 | 0 | 0 | 0 | 0 | 0.22 | 0.71 | 1.20 | 3.05 | 0.21 | 0.66 | 1.4 |
+</code></pre>
+<h3 id="comparing-two-builds"><a class="header" href="#comparing-two-builds">Comparing two builds</a></h3>
+<p>Run the same commands against the baseline and the candidate, one node at a time on the same machine and datadir, with the same workload directory, then:</p>
+<pre><code class="language-bash">$B compare --base ./base/sweep.json --candidate ./cand/sweep.json --out sweep-compare.md
+</code></pre>
+<p>For the cold sweep, start each build fresh and run the cold sweep first, as above. The cold pool is not consumed: each run sends its requests in the same order, so both builds read the same blocks. <code>compare</code> refuses two reports of different modes, since a sweep and a cold sweep share target names and rates.</p>
+<p>The table shows p50 / p99 / p99.9, achieved throughput, error rate and the delta of each, plus the Engine API latency of both runs side by side.</p>
+<h2 id="targets"><a class="header" href="#targets">Targets</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Class</th><th>Targets</th><th>Default sweep rates (req/s)</th></tr>
+</thead>
+<tbody>
+<tr><td>cheap</td><td><code>eth_syncing</code>, <code>eth_chainId</code>, <code>eth_blockNumber</code>, <code>eth_gasPrice</code>, <code>eth_getTransactionCount</code>, <code>eth_getBalance</code></td><td>100, 1000, 5000, 10000</td></tr>
+<tr><td>medium</td><td><code>eth_call</code> (token balances and supplies, pair reserves, pool prices), <code>eth_getTransactionReceipt</code>, <code>eth_getBlockByNumber</code> (hash-only, hydrated, <code>latest</code>), <code>eth_getBlockByHash</code> (hash-only, hydrated), <code>eth_getBlockReceipts</code></td><td>50, 500, 2000</td></tr>
+<tr><td>batch</td><td><code>batch10</code>, <code>batch50</code> (balances, nonces, mixed reads)</td><td>20, 100, 500</td></tr>
+<tr><td>heavy</td><td><code>eth_simulateV1</code> (1 and 3 blocks of real recent calls, with a 100 ETH or a 10^27 wei balance on every sender; <code>8block_mutating</code>, see below), <code>eth_callBundle</code>, <code>debug_traceBlockByNumber</code> (<code>callTracer</code>, <code>prestateTracer</code> in diff mode), <code>debug_traceBlockByHash</code></td><td>5, 20, 100</td></tr>
+</tbody>
+</table>
+</div>
+<p>Override rates with <code>--rates-cheap</code>, <code>--rates-medium</code>, <code>--rates-batch</code>, <code>--rates-heavy</code>, and pick targets with <code>--targets</code> or <code>--classes</code>. A target’s variants share its rate equally and are reported on their own rows. In a sweep, <code>--targets eth_simulateV1:8block_mutating</code> sweeps one variant on its own; its steps are labeled <code>target:variant</code>.</p>
+<h3 id="state-mutating-simulations"><a class="header" href="#state-mutating-simulations">State-mutating simulations</a></h3>
+<p><code>eth_simulateV1:8block_mutating</code> simulates 8 blocks of 6 calls each at the latest state. Four senders, drawn from accounts active in the recent blocks, get a 100 ETH balance override, and in the first block each wraps 1 ETH. Every call then moves state: ether to existing and to new accounts, a deposit into a wrapped-ether contract, a transfer of wrapped ether, or a transfer of a token. Every block changes state, so the node computes a new state root for each, over all the changes since the base block.</p>
+<p>Each call depends only on what the request sets up, so the request stays valid as the chain moves on:</p>
+<ul>
+<li>The wrapped-ether contract is the one emitting the most <code>Deposit(address,uint256)</code> logs in the recent blocks, provided a one-block simulation of a deposit and a transfer succeeds.</li>
+<li>Tokens are the most active ones whose balance mapping the harvest locates. The harvest hashes a holder’s key for each slot with <code>web3_sha3</code> and compares the storage at that key with <code>balanceOf</code>. A <code>stateDiff</code> override then gives each sender a balance, and a one-block simulation proves the token accepts the transfer.</li>
+</ul>
+<p>Without <code>web3_sha3</code>, or without a usable token or wrapped-ether contract, the variant still moves ether. Every simulation, including the 1 and 3 block variants, pins its senders’ balances. Calls carry no fee fields, so their value is the only cost; a sender that spends its ether after the harvest therefore cannot turn the request into an insufficient-funds error (-38014).</p>
+<p>Adding the variant changes the shares of an <code>eth_simulateV1</code> sweep and of the default mix, which split the target’s rate across five variants instead of four. Compare <code>eth_simulateV1</code> totals only between reports that used the same workload. Workloads harvested before this variant existed keep their requests unchanged, including simulations without a pinned balance, and replay exactly as before.</p>
+<h3 id="cold-targets"><a class="header" href="#cold-targets">Cold targets</a></h3>
+<p><code>harvest --cold-blocks N</code> (default 2048, <code>0</code> for none) writes a cold pool to <code>&lt;workload&gt;/cold/</code> for <code>eth_getTransactionReceipt</code>, <code>eth_getBlockByNumber</code> (hash-only and hydrated, alternating), <code>eth_getBlockByHash</code> (the same) and <code>eth_getBlockReceipts</code>. Each target gets N blocks drawn across the whole retained window, except the newest 1024 blocks. No block is read by two cold requests, whatever their method or variant, and none is in the warm sample. A node may key cached blocks by hash and answer a transaction’s receipt from its block’s receipts, so any two requests on one block could share a cached result. Harvest stops early if the window cannot hold 4 × N blocks plus the warm sample.</p>
+<p><code>bench --mode cold-sweep</code> steps each cold target through <code>--rates-cold</code> (default 20, 100). It sends the pool’s requests in their stored order, each at most once across all the target’s steps, and refuses, before sending anything, a plan that needs more requests than a pool holds. At 15 s steps the defaults need 1,800 requests per target. The report records each pool’s size and how many requests the run used. The standard sweep and the mix never read the cold pool.</p>
+<p>“Cold” means the node had not served the result since it started. That holds only if the node was restarted after the harvest and runs the cold sweep before any other cold sweep. The operating system’s page cache survives restarts and may still hold the data for both builds.</p>
+<p>The default mix (<code>--mode mix</code>) follows the call volume of a block builder and relay: <code>eth_simulateV1</code> 18%, <code>eth_getTransactionCount</code> 16%, <code>eth_getBalance</code> 15%, <code>eth_callBundle</code> 10%, <code>eth_syncing</code> 9%, <code>eth_getBlockByNumber</code> 7%, <code>eth_chainId</code> 6%, <code>eth_getTransactionReceipt</code> 5%, <code>eth_blockNumber</code> 4%, <code>eth_gasPrice</code> 3%, <code>eth_getBlockByHash</code> 3%, <code>eth_call</code> 2.5%, <code>eth_getBlockReceipts</code> 1%, <code>debug_traceBlockByNumber</code> 0.5%. Pass <code>--weights mix.json</code> with an object such as <code>{"eth_call": 10, "eth_getBlockByNumber:full": 2}</code> to use another one; a key names a target or <code>target:variant</code>.</p>
+<h2 id="methodology"><a class="header" href="#methodology">Methodology</a></h2>
+<ul>
+<li><strong>Real, recent, validated data.</strong> Pruned and snap-synced nodes keep bodies and receipts only for a recent window; requests outside it return errors with HTTP 200, so a naive benchmark measures error paths. <code>harvest</code> binary-searches the oldest block with a body and samples historical reads inside that window (cap it with <code>--window-blocks</code>, and use the same value for both sides of a comparison). Addresses, tokens, pools and call shapes come from the transactions and logs of the last <code>--harvest-blocks</code> blocks. Every candidate is sent once and kept only if the node returns a non-null result without error; calls, simulations and bundles must also execute successfully.</li>
+<li><strong>Open-loop load.</strong> Each request’s send time is fixed in advance (constant spacing, or <code>--arrival poisson</code>), independently of how fast the server answers. Latency is measured from that intended time to the end of the response, so a stall delays every request scheduled during it instead of pausing the client (coordinated omission). The service time, measured from the write, is reported next to it. With HTTP/1.1 and IPC each connection carries one request at a time; requests wait in a queue when all connections are busy, and that wait counts. The scheduler’s own lag is reported so an overloaded generator is visible; keep <code>--threads</code> small when the tool shares a machine with the node.</li>
+<li><strong>Semantic checks on every response.</strong> A response counts as OK only if its top-level members hold a non-null <code>result</code> and no <code>error</code>. Nested <code>error</code> fields inside results (call traces, simulated calls) do not count as errors. HTTP 200 with an <code>error</code> member, null results, malformed bodies, HTTP errors, timeouts, connection failures and requests left unsent at the end are counted apart. Only OK responses enter the latency histograms; timeouts and unsent requests are added to the corrected histogram at the time they had waited, and such rows are marked <code>≥</code> because their upper percentiles are lower bounds.</li>
+<li><strong>Parity.</strong> Blocks, receipts and transactions by number or hash never change, so <code>harvest</code> fingerprints their results (keys sorted, then hashed). <code>bench --verify-parity</code> compares every such response with its fingerprint and reports mismatches.</li>
+<li><strong>Cold reads.</strong> See <a href="#cold-targets">Cold targets</a>: one request per block, each sent at most once, on a freshly started node.</li>
+<li><strong>Head-relative targets.</strong> <code>eth_callBundle</code> replays the first transactions of a recent block on its parent state, and tracing re-executes a block on its parent state. ethrex serves state for about the last 128 blocks, so these requests are pinned to blocks a few dozen below the head and <code>bench</code> re-pins them just before each run, at the same depths and bundle sizes (drawn from the workload seed). Two runs at different heads therefore trace different blocks of the same depth; their results are not parity-checked.</li>
+<li><strong>Engine API interference.</strong> With <code>--metrics-url</code>, every step scrapes the node’s Prometheus endpoint before and after, and reports the <code>engine_newPayload*</code> and <code>engine_forkchoiceUpdated*</code> calls it served meanwhile (count, mean, and p50/p99 interpolated within the node’s histogram buckets), blocks imported, resident memory and RPC errors. <code>--idle-window</code> measures the same numbers with no load first, as a control.</li>
+<li><strong>Health gate.</strong> A step starts only when <code>eth_syncing</code> is false and the latest block is fresh (<code>--max-head-age</code>); otherwise the tool waits up to <code>--health-wait</code> and then skips the step. A target’s higher rates are skipped once a step fails more than <code>--max-error-rate</code> of its requests.</li>
+<li><strong>One node at a time, same hardware.</strong> Compare builds on the same machine, one after the other, each synced to its own head with the same harvest parameters. Running several nodes on one box distorts every result.</li>
+</ul>
+<h3 id="websocket-benchmark"><a class="header" href="#websocket-benchmark">WebSocket benchmark</a></h3>
+<p><code>ws-bench</code> connects <code>--subscribers</code> clients (a list runs once per count, e.g. <code>1,50,200</code>); each subscribes to <code>newHeads</code> and to <code>newPendingTransactions</code> as hashes, full transactions or both (<code>--pending</code>). It reports:</p>
+<ul>
+<li><strong>newHeads fan-out</strong>: per block, the spread between the first and last subscriber to receive it, the first arrival relative to the block timestamp (which includes the block’s propagation to the node and its import), and blocks a subscriber missed;</li>
+<li><strong>pending transactions</strong>: transactions per second, the share each subscriber received, and the lag of each delivery behind the first one;</li>
+<li><strong>head-of-line interference</strong>: the first <code>--hol-connections</code> clients also send slow calls (<code>--hol-targets</code>, by default receipts, simulations and calls from the workload) at <code>--hol-rate</code> per second on their subscribed connection. Their notifications are compared with the other clients’ to show how long a slow call holds notifications back, and how many it drops.</li>
+</ul>
+<h3 id="ipc"><a class="header" href="#ipc">IPC</a></h3>
+<p><code>bench --transport ipc --ipc /path/to/node.ipc</code> sends JSON-RPC over a Unix domain socket: each request is written as JSON text and each response is read back as one complete JSON value. Use it against nodes that expose an IPC endpoint.</p>
 <h2 id="output"><a class="header" href="#output">Output</a></h2>
-<p><code>run_bench.sh</code> writes one <code>vegeta report -type=json</code> per method/rate into the output directory as <code>&lt;method&gt;__&lt;rate&gt;.json</code>, each containing latency percentiles (p50/p90/p99), success rate, throughput and status-code counts. <code>summarize.py</code> reads these.</p>
-<h2 id="coverage"><a class="header" href="#coverage">Coverage</a></h2>
-<p>The generator covers the top read methods by mainnet traffic: <code>eth_call</code>, <code>eth_getBlockByNumber</code>, <code>eth_getBalance</code>, <code>eth_getCode</code>, <code>eth_getTransactionCount</code>, <code>eth_getTransactionByHash</code>, <code>eth_getTransactionReceipt</code>, and <code>eth_getLogs</code> at small/medium/large range sizes (100/1000/10000 blocks). <code>eth_chainId</code> and <code>eth_blockNumber</code> are cached/in-memory and are not included.</p>
+<p><code>bench</code> reports hold the mode (<code>sweep</code>, <code>mix</code> or <code>cold_sweep</code>), and, per step, the counters (<code>scheduled</code>, <code>sent</code>, <code>jsonrpc_ok</code>, <code>jsonrpc_err</code>, <code>jsonrpc_null</code>, <code>malformed</code>, <code>http_err</code>, <code>timeout_err</code>, <code>transport_err</code>, <code>unfinished</code>, <code>parity_mismatch</code>), achieved and OK throughput, bytes per second, corrected and service latency (<code>count</code>, <code>mean</code>, <code>p50</code>, <code>p90</code>, <code>p95</code>, <code>p99</code>, <code>p999</code>, <code>max</code>, in microseconds), scheduler lag, error samples, the pinned block range of head-relative targets, and the Engine API delta. Cold sweeps also list each pool’s size and how many requests they used (<code>cold_pools</code>). <code>ws-bench</code> reports hold the fan-out, pending-transaction and head-of-line sections above. <code>compare --json</code> writes the comparison rows.</p>
+<h2 id="references-7"><a class="header" href="#references-7">References</a></h2>
+<ul>
+<li><a href="https://www.scylladb.com/2021/04/22/on-coordinated-omission/">Coordinated omission</a> and why open-loop load generators record latency from the intended send time.</li>
+<li><a href="https://github.com/HdrHistogram/HdrHistogram_rust">HdrHistogram</a>, used for the latency percentiles.</li>
+<li><a href="https://ethereum.github.io/execution-apis/api-documentation/">Ethereum JSON-RPC specification</a>.</li>
+<li><a href="https://prometheus.io/docs/practices/histograms/#quantiles">Prometheus histogram quantiles</a>, the interpolation used for Engine API percentiles.</li>
+</ul>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="l2-developer-docs"><a class="header" href="#l2-developer-docs">L2 Developer Docs</a></h1>
 <p>Welcome to the ethrex L2 developer documentation!</p>
@@ -13260,7 +13339,7 @@ These proofs allow verifying that a value is included (or its key doesn’t exis
 You can find the solidity code in the <a href="https://github.com/lambdaclass/ethrex/blob/4e0ed9cc3b4ccb818dbc37afb305726cc01cec55/fixtures/contracts/levm_print/Print.sol">fixtures</a> of this repository. It can be tested with the <code>PrintTest</code> contract and it can be imported into another contracts.</p>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="native-rollups"><a class="header" href="#native-rollups">Native Rollups</a></h1>
-<h2 id="overview-6"><a class="header" href="#overview-6">Overview</a></h2>
+<h2 id="overview-7"><a class="header" href="#overview-7">Overview</a></h2>
 <p><a href="https://eips.ethereum.org/EIPS/eip-8079">EIP-8079</a> proposes “native rollups” — a mechanism where L1 verifies L2 state transitions by re-executing them inside the EVM via an <code>EXECUTE</code> precompile. This replaces complex proof systems (zkVM/fraud proofs) with direct execution, leveraging the fact that L1 already has an EVM capable of running the same transactions.</p>
 <p>The spec defines the EXECUTE precompile as a thin wrapper around <code>verify_stateless_new_payload</code> — the same function the L1 ZK-EVM effort uses. Our implementation reuses the stateless-validation infrastructure landed with EIP-8025 (#6427). The EXECUTE precompile code is <strong>always-compiled</strong>; the precompile fires only at runtime when <code>fork &gt;= Fork::LStar &amp;&amp; vm_type == VMType::L1</code>.</p>
 <blockquote>
@@ -15883,7 +15962,7 @@ done
 <li><strong>Two defects found by the first runs are fixed alongside this guide.</strong> The block builder’s blob-space check ignored the framing the committer adds around a block in the batch blob (the 8-byte block count, the RLP list prefixes that grow as the block fills, the header’s <code>gas_used</code>), so under sustained load a block landed a few bytes over the blob within the first twenty-odd blocks and the committer, which cannot split a block, stopped committing for good; the builder now reserves that margin. The committer also counted a block’s transactions and gas toward a batch before checking whether the block fit, so every batch closed by a block that did not fit reported twice its transactions in the <code>batch_tx_count</code> gauge; the counters now move with the block’s acceptance. Older figures derived from that gauge should be treated as suspect.</li>
 <li><strong>Why a fresh L1 per run.</strong> Contract addresses, batch numbers and the L1 block timeline are then comparable across runs, and no batch from a previous run is left for the new prover.</li>
 </ul>
-<h2 id="references-7"><a class="header" href="#references-7">References</a></h2>
+<h2 id="references-8"><a class="header" href="#references-8">References</a></h2>
 <ul>
 <li><a href="https://github.com/lambdaclass/ethrex/blob/main/docs/l2/prover-benchmarking.md">Prover Benchmarking Guide</a> and the <a href="https://github.com/lambdaclass/ethrex/blob/main/docs/workflows/prover_benchmarking.md">agent workflow</a> it comes from, which this guide extends with the sequencer and L1 stages.</li>
 <li><a href="https://github.com/lambdaclass/ethrex/tree/main/tooling/load_test">Load test tool</a> (<code>tooling/load_test/README.md</code>).</li>
@@ -16041,7 +16120,7 @@ done
 </table>
 </div>
 <h1 id="ethrex-trie-optimization-for-zkvm"><a class="header" href="#ethrex-trie-optimization-for-zkvm">ethrex-trie optimization for zkvm</a></h1>
-<h1 id="overview-7"><a class="header" href="#overview-7">Overview</a></h1>
+<h1 id="overview-8"><a class="header" href="#overview-8">Overview</a></h1>
 <p>Using the risc0-trie we get the next perf. gains in cycle count over our ethrex-trie:</p>
 <ul>
 <li><code>rebuild_storage_trie()</code> 218.999 -&gt; 64.435 (x3.4)</li>
