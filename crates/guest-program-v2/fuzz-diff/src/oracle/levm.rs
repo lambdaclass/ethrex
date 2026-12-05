@@ -470,6 +470,7 @@ fn rejection(path: &str, error: EvmError) -> Option<String> {
         EvmError::Transaction(_) => None,
         EvmError::Header(_)
         | EvmError::DB(_)
+        | EvmError::Internal(_)
         | EvmError::Precompile(_)
         | EvmError::InvalidEVM(_)
         | EvmError::Custom(_)

@@ -52,6 +52,30 @@ impl From<EvmError> for ChainError {
     }
 }
 
+impl ChainError {
+    /// Whether the error proves the block invalid, as opposed to a failure of this node
+    /// (its database, an internal invariant, missing data) that says nothing about the
+    /// block. Only an error for which this holds may get a block recorded as bad, its
+    /// descendants marked as having an invalid ancestor, or answered as `INVALID`.
+    ///
+    /// The match is exhaustive on purpose: a new variant has to be classified here
+    /// before it compiles.
+    pub fn is_invalid_block(&self) -> bool {
+        match self {
+            ChainError::InvalidBlock(_) | ChainError::InvalidTransaction(_) => true,
+            ChainError::EvmError(error) => !error.is_local_failure(),
+            ChainError::ParentNotFound
+            | ChainError::ParentStateNotFound
+            | ChainError::StoreError(_)
+            | ChainError::TrieError(_)
+            | ChainError::RLPDecodeError(_)
+            | ChainError::WitnessGeneration(_)
+            | ChainError::Custom(_)
+            | ChainError::UnknownPayload => false,
+        }
+    }
+}
+
 #[cfg(feature = "metrics")]
 impl ChainError {
     pub fn to_metric(&self) -> &str {
@@ -228,4 +252,32 @@ pub enum InvalidForkChoice {
     // TODO(#5564): handle arbitrary reorgs
     #[error("State root of the new head is not reachable from the database")]
     StateNotReachable,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_protocol_violations_prove_a_block_invalid() {
+        let local = [
+            ChainError::from(EvmError::DB("read failed".to_string())),
+            ChainError::from(EvmError::Internal("lock poisoned".to_string())),
+            ChainError::StoreError(StoreError::Custom("read failed".to_string())),
+            ChainError::ParentStateNotFound,
+            ChainError::Custom("execution thread panicked".to_string()),
+        ];
+        for error in local {
+            assert!(!error.is_invalid_block(), "{error:?}");
+        }
+        let invalid = [
+            ChainError::from(EvmError::Transaction("nonce too low".to_string())),
+            ChainError::from(EvmError::Custom("BAL validation failed".to_string())),
+            ChainError::from(EvmError::SystemContractCallFailed(String::new())),
+            ChainError::InvalidBlock(InvalidBlockError::StateRootMismatch),
+        ];
+        for error in invalid {
+            assert!(error.is_invalid_block(), "{error:?}");
+        }
+    }
 }

@@ -227,6 +227,17 @@ impl InternalError {
     pub fn msg(msg: &'static str) -> Self {
         Self::Custom(msg.to_owned())
     }
+
+    /// `self` with `context` prepended. A database failure stays one, so callers up the
+    /// stack can still tell it from a broken invariant.
+    pub fn with_context(self, context: &str) -> Self {
+        match self {
+            InternalError::Database(DatabaseError::Custom(msg)) => {
+                InternalError::Database(DatabaseError::Custom(format!("{context}: {msg}")))
+            }
+            other => InternalError::Custom(format!("{context}: {other}")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
