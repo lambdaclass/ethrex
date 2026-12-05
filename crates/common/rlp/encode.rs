@@ -100,6 +100,7 @@ unsafe impl BufMut for ByteCounter {
         self.count = self.count.saturating_add(cnt);
     }
 
+    #[allow(clippy::indexing_slicing)]
     fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
         let len = if self.remaining_mut() == 0 {
             0
