@@ -6700,4 +6700,88 @@ mod reorg_guard_tests {
             .expect("second permit after first drops");
         drop(second);
     }
+
+    /// Cancelling a caller after its verification job has started on the blocking pool
+    /// must not free the CPU slot: the permit belongs to the job, so a second
+    /// verification starts only once the first has actually returned. Otherwise request
+    /// lifetimes shorter than verification jobs would let more than `active` jobs run.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kzg_verify_limiter_holds_permit_until_cancelled_job_exits() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::oneshot;
+
+        const MAX_PENDING: usize = 4;
+        let limiter = Arc::new(KzgVerifyLimiter::new(1, MAX_PENDING));
+        let first_exited = Arc::new(AtomicBool::new(false));
+
+        // The first job reports that it is running, then blocks until released.
+        let (first_started_tx, first_started_rx) = oneshot::channel::<()>();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel::<()>();
+        let first_caller = tokio::spawn({
+            let limiter = Arc::clone(&limiter);
+            let exited = Arc::clone(&first_exited);
+            async move {
+                limiter
+                    .run_blocking(move || {
+                        let _ = first_started_tx.send(());
+                        let _ = release_first_rx.recv();
+                        exited.store(true, Ordering::Release);
+                    })
+                    .await
+            }
+        });
+        first_started_rx.await.expect("first job never started");
+
+        // Cancel the caller while its job is still running.
+        first_caller.abort();
+        let cancelled = first_caller
+            .await
+            .expect_err("first caller was not cancelled");
+        assert!(cancelled.is_cancelled());
+        assert_eq!(
+            limiter.active.available_permits(),
+            0,
+            "cancelling the caller released the CPU slot while its job is still running"
+        );
+
+        // The second job records whether the first had exited when it started.
+        let queued_before_second = limiter.queued.available_permits();
+        let (second_started_tx, mut second_started_rx) = oneshot::channel::<bool>();
+        let second_caller = tokio::spawn({
+            let limiter = Arc::clone(&limiter);
+            let exited = Arc::clone(&first_exited);
+            async move {
+                limiter
+                    .run_blocking(move || {
+                        let _ = second_started_tx.send(exited.load(Ordering::Acquire));
+                    })
+                    .await
+            }
+        });
+        // Once the second caller holds its queued slot it is waiting for the CPU slot,
+        // which the running first job still owns.
+        while limiter.queued.available_permits() == queued_before_second {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            matches!(
+                second_started_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "second verification started while the first was still running"
+        );
+
+        release_first_tx.send(()).expect("first job gone");
+        let first_had_exited = second_started_rx.await.expect("second job never started");
+        assert!(
+            first_had_exited,
+            "second verification started before the first exited"
+        );
+        second_caller
+            .await
+            .expect("second caller panicked")
+            .expect("second verification failed");
+        assert_eq!(limiter.active.available_permits(), 1);
+    }
 }
