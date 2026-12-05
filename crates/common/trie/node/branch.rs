@@ -11,7 +11,7 @@ use crate::{
     node::NodeRemoveResult, node_hash::NodeHash,
 };
 
-use super::{ExtensionNode, LeafNode, Node, NodeRef, ValueOrHash};
+use super::{ExtensionNode, LeafNode, Node, NodeRef, ValueOrHash, external_ref};
 
 /// Branch Node of an an Ethereum Compatible Patricia Merkle Trie
 /// Contains the node's value and the hash of its children nodes
@@ -231,7 +231,7 @@ impl BranchNode {
                 // Insert external node hash if there are no overrides.
                 (choice_ref, value @ ValueOrHash::Hash(hash)) => {
                     if !choice_ref.is_valid() {
-                        *choice_ref = hash.into();
+                        *choice_ref = external_ref(path, hash);
                     } else if path.is_empty() {
                         return Err(TrieError::Verify(
                             "attempt to override proof node with external hash".to_string(),
@@ -257,8 +257,9 @@ impl BranchNode {
             // Insert into self
             self.update(value);
         } else {
-            // Value in branches don't happen in our use-case.
-            todo!("handle override case (error?)")
+            return Err(TrieError::Verify(
+                "attempt to override proof node with external hash".to_string(),
+            ));
         }
 
         Ok(())
@@ -839,5 +840,67 @@ mod test {
         }
         .into();
         assert_eq!(Node::decode(&node.encode_to_vec()).unwrap(), node)
+    }
+
+    #[test]
+    fn hashes_inserted_below_an_empty_choice_keep_their_nibbles() {
+        let trie = Trie::new_temp();
+        let mut node = pmt_node! { @(trie)
+            branch {
+                0 => leaf { vec![0,16] => vec![0x12, 0x34, 0x56, 0x78] },
+                1 => leaf { vec![0,16] => vec![0x34, 0x56, 0x78, 0x9A] },
+            }
+        };
+        let first = NodeHash::from(H256::repeat_byte(0xAA));
+        let second = NodeHash::from(H256::repeat_byte(0xBB));
+
+        // The first hashed node lies two nibbles below the empty choice, so an extension node
+        // covers them
+        node.insert(
+            trie.db.as_ref(),
+            Nibbles::from_hex(vec![2, 3, 4]),
+            first.into(),
+        )
+        .unwrap();
+        let expected: NodeRef = Node::from(ExtensionNode::new(
+            Nibbles::from_hex(vec![3, 4]),
+            first.into(),
+        ))
+        .into();
+        assert_eq!(node.choices[2], expected);
+
+        // A second hashed node under the same choice splits the extension node where their
+        // paths part
+        node.insert(
+            trie.db.as_ref(),
+            Nibbles::from_hex(vec![2, 3, 5]),
+            second.into(),
+        )
+        .unwrap();
+        let mut choices = BranchNode::EMPTY_CHOICES;
+        choices[4] = first.into();
+        choices[5] = second.into();
+        let expected: NodeRef = Node::from(ExtensionNode::new(
+            Nibbles::from_hex(vec![3]),
+            Node::from(BranchNode::new(choices)).into(),
+        ))
+        .into();
+        assert_eq!(node.choices[2], expected);
+    }
+
+    #[test]
+    fn insert_hash_at_the_branch_path_fails() {
+        let trie = Trie::new_temp();
+        let mut node = pmt_node! { @(trie)
+            branch {
+                0 => leaf { vec![0,16] => vec![0x12, 0x34, 0x56, 0x78] },
+                1 => leaf { vec![0,16] => vec![0x34, 0x56, 0x78, 0x9A] },
+            }
+        };
+        let hash = NodeHash::from(H256::repeat_byte(0xAB));
+        assert!(
+            node.insert(trie.db.as_ref(), Nibbles::default(), hash.into())
+                .is_err()
+        );
     }
 }
