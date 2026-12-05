@@ -5,7 +5,7 @@ These are the official execution spec tests. There are two kinds: `state tests` 
 ### State tests
 
 The state tests are individual transactions not related one to each other that test particular behavior of the EVM. Tests are usually run for multiple forks and the result of execution may vary between forks.
-See [docs](https://steel.ethereum.foundation/docs/execution-specs/running_tests/test_formats/state_test/).
+See [docs](https://specs.ethereum.foundation/docs/execution-specs/running_tests/test_formats/state_test/).
 
 To run the test first:
 
@@ -29,7 +29,7 @@ make run-evm-ef-tests
 
 
 The blockchain tests test block validation and the consensus rules of the Ethereum blockchain. Tests are usually run for multiple forks.
-See [docs](https://steel.ethereum.foundation/docs/execution-specs/running_tests/test_formats/blockchain_test/).
+See [docs](https://specs.ethereum.foundation/docs/execution-specs/running_tests/test_formats/blockchain_test/).
 
 To run the tests first:
 
@@ -43,12 +43,30 @@ then run the tests:
 make test-levm
 ```
 
+#### Store modes
+
+A node reads state through its in-memory layer cache and then the flat key-value tables, which a background generator builds from the trie. Until the generator has reached a key, reads of that key walk the trie. The blockchain tests can set up the store in four ways, chosen with `EF_TESTS_STORE_MODE`:
+
+| Mode | Store before the first block | What it exercises |
+|---|---|---|
+| `flat` (default) | The node's generator has built the flat tables from the genesis state | Layer cache, then flat tables, as on a synced node |
+| `flat-partial` | The generator stopped at the median genesis account | Flat reads below the frontier, trie walks past it |
+| `flat-commit` | As `flat`, and each block's layer is committed to disk once the next block is canonical | Layer cache over the flat rows that commits write |
+| `trie` | No flat tables | Every read walks the trie |
+
+```sh
+EF_TESTS_STORE_MODE=flat-commit cargo test --profile release-fast --test all
+make test-store-modes   # flat-partial and flat-commit, after test-levm
+```
+
+The store is set up with the node's own generator and commit path; the runner only stops the generator early (`flat-partial`) or lowers the commit threshold to one block (`flat-commit`). The runner panics if a mode does not leave the flat tables as the table says, and a unit test in `test_runner.rs` checks each mode's setup and that `flat` is the default.
+
 ### Standalone runners
 
 `blocktest` and `enginetest` run fixtures from any directory and print one result per fixture, which is how EELS `consume direct` calls them. From `tooling/`:
 
 ```sh
-cargo run --profile release-fast -p ef_tests-runners --bin blocktest -- <path>... [--workers N] [--run REGEX] [--json] [--bal-sequential] [--bal-withhold] [--no-precompile-cache] [--bal-report]
+cargo run --profile release-fast -p ef_tests-runners --bin blocktest -- <path>... [--workers N] [--run REGEX] [--json] [--bal-sequential] [--bal-withhold] [--no-precompile-cache] [--bal-report] [--store-mode MODE]
 cargo run --profile release-fast -p ef_tests-runners --bin enginetest -- <path>... [same flags]
 ```
 
@@ -58,6 +76,7 @@ cargo run --profile release-fast -p ef_tests-runners --bin enginetest -- <path>.
 - Each `blocktest` and `enginetest` result lists the blocks or payloads ethrex rejected in `rejections`, `[]` when none: `{"index":0,"hash":"0x…","error":"…"}`, where `index` is the position in `blocks` or `engineNewPayloads` and `error` is ethrex's error as given. A block that does not decode has the decoder's error and no hash; a payload rejected with a JSON-RPC error has `<code>: <message>` (plus `: <data>` when the error has data) and no hash. The runners never compare these errors with the fixture's expected exception: a fixture passes when what it expects to be rejected is rejected, whatever the reason, and a harness reading the results can check the reasons with EEST's mapping. `enginetest` does compare a JSON-RPC error's code with the payload's `errorCode`. `ETHREX_ENGINE_STRICT_EXCEPTIONS` applies to the cargo engine harness only.
 - ethrex's `statetest` is `ef_tests-statev2 statetest` (see `tooling/ef_tests/state_v2`).
 - `--version` prints one line naming the client and the tool, `ethrex-blocktest <version>`, `ethrex-enginetest <version>`, or `ethrex-statetest <version>` for `ef_tests-statev2 statetest --version`, where the version is the tooling workspace's; harnesses identify a runner by it.
+- `blocktest --store-mode` sets up each fixture's store in one of the store modes above (default `flat`).
 - `--bal-sequential` runs every block on the sequential executor, like the node's `--no-bal-parallel-exec`.
 - `--no-precompile-cache` (or `ETHREX_NO_PRECOMPILE_CACHE`) runs every block without the per-block precompile result cache, like the node flag of the same name.
 - `blocktest --bal-withhold` never delivers the fixture's access list, so every block runs without one and ethrex checks the list it builds against the header, as for a block received without its list.
