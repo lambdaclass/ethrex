@@ -1880,6 +1880,17 @@ impl<'a> VM<'a> {
             }
             return Ok(());
         }
+        // Keyed nonces live in the storage of the nonce manager.
+        // A chain whose manager lacks its canonical code cannot hold them.
+        // Such a transaction is invalid.
+        let nonce_manager = ethrex_common::types::frame_tx_nonce_manager();
+        let canonical_hash =
+            ethrex_common::utils::keccak(ethrex_common::types::FRAME_TX_NONCE_MANAGER_CODE);
+        if self.db.get_account(nonce_manager)?.info.code_hash != canonical_hash {
+            return Err(VMError::TxValidation(
+                crate::errors::TxValidationError::NonceManagerMissing,
+            ));
+        }
         let required = if frame_tx.is_single_use() {
             0
         } else {

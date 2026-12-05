@@ -2339,6 +2339,9 @@ pub const FRAME_TX_NONCE_MANAGER: Address = ethereum_types::H160(hex_literal::he
     "8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7"
 ));
 
+/// EIP-8250 `NONCE_MANAGER_CODE`: `revert(0, 0)`, so only the protocol writes keyed nonces.
+pub const FRAME_TX_NONCE_MANAGER_CODE: [u8; 5] = [0x60, 0x00, 0x60, 0x00, 0xfd];
+
 /// Returns the `NONCE_MANAGER` `Address` per EIP-8250.
 pub fn frame_tx_nonce_manager() -> Address {
     FRAME_TX_NONCE_MANAGER

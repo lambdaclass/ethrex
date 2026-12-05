@@ -45,7 +45,20 @@ const NONCE_MANAGER_STUB_CODE: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0xFD];
 
 type SeededAccount = (Address, U256, u64, Bytes);
 
+/// Seeds the accounts plus the canonical nonce manager, which EIP-8250 requires at activation.
 fn seeded_db(accounts: &[SeededAccount]) -> GeneralizedDatabase {
+    let mut accounts = accounts.to_vec();
+    if !accounts
+        .iter()
+        .any(|(address, ..)| *address == frame_tx_nonce_manager())
+    {
+        accounts.push(nonce_manager_account());
+    }
+    seeded_db_exactly(&accounts)
+}
+
+/// Seeds exactly the given accounts.
+fn seeded_db_exactly(accounts: &[SeededAccount]) -> GeneralizedDatabase {
     let in_memory_db = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
     let header = BlockHeader {
         state_root: *EMPTY_TRIE_HASH,
@@ -800,6 +813,41 @@ fn every_selected_key_must_be_at_the_transaction_sequence() {
     execute_on(&mut db, keyed_tx(vec![], 0))
         .expect("the account nonce is unaffected by keyed consumption");
     assert_eq!(nonce_of(&db, FUNDED_SENDER), 1);
+}
+
+#[test]
+fn a_keyed_transaction_requires_the_nonce_manager_code() {
+    // Each manager breaks the EIP-8250 activation requirement in one way:
+    //
+    //     absent     : no account at the manager address
+    //     codeless   : an account with a balance but no code
+    //     other code : an account whose code is not the canonical code
+    let nonce_manager = frame_tx_nonce_manager();
+    let managers: [Option<SeededAccount>; 3] = [
+        None,
+        Some((nonce_manager, U256::one(), 0, Bytes::new())),
+        Some((nonce_manager, U256::zero(), 1, Bytes::from_static(&[0x00]))),
+    ];
+    for manager in managers {
+        let mut accounts = vec![contract_sender()];
+        accounts.extend(manager);
+        let mut db = seeded_db_exactly(&accounts);
+
+        // Key 1 at sequence 0 reads as unused, so only the manager's code can reject it.
+        let result = execute_on(&mut db, keyed_tx(vec![U256::one()], 0));
+        assert!(
+            matches!(
+                result,
+                Err(VMError::TxValidation(
+                    TxValidationError::NonceManagerMissing
+                ))
+            ),
+            "expected a missing nonce manager, got {result:?}"
+        );
+
+        // Without the rejection the write is lost or lands in a foreign account.
+        assert!(storage_slot(&db, nonce_manager, keyed_slot(FUNDED_SENDER, U256::one())).is_zero());
+    }
 }
 
 #[test]
