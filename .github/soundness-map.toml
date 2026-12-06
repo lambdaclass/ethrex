@@ -183,7 +183,7 @@ it does not list is a docs/developers/ci/cargo_deny.md decision, not drift."""
 #             with a planted_only input)
 #   exhaustiveness = test/tests/levm/difffuzz_coverage.rs (precompile coverage)
 #
-# TODO(fuzz-discovery-rpc, split out of #7750): cargo-fuzz for discovery, ENR, JSON-RPC
+# TODO(#7779, split out of #7750): cargo-fuzz for discovery, ENR, JSON-RPC
 #   and raw transactions. Extend [harness.fuzz-decoders]: covers +=
 #   crates/networking/p2p/discovery/**, crates/networking/p2p/discv4/**,
 #   crates/networking/p2p/discv5/**, crates/networking/rpc/rpc.rs; harness +=
