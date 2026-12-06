@@ -26,7 +26,7 @@
 14 crates/common/crypto/benches/bls_single_op.rs exempt FFI: blst (C), benchmark only
 2 crates/common/crypto/blake2f/aarch64.rs exempt NEON intrinsics, aarch64 only; Miri CI runs x86_64
 3 crates/common/crypto/blake2f/x86_64.rs exempt FFI: assembly _blake2b_f
-29 crates/common/crypto/bls_blst.rs exempt FFI: blst (C)
+42 crates/common/crypto/bls_blst.rs exempt FFI: blst (C)
 8 crates/common/crypto/bn254/fields.rs exempt inline asm (x86_64 field arithmetic)
 8 crates/common/crypto/keccak/avx512vl.rs exempt AVX-512 kernel, compiled out under cfg(miri); not yet covered
 17 crates/common/crypto/keccak/mod.rs exempt FFI: global_asm SHA3_absorb/SHA3_squeeze; Miri builds use the tiny-keccak path instead
