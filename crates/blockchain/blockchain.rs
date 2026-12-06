@@ -3569,11 +3569,14 @@ impl Blockchain {
             Some(header) if header.hash() == block.header.parent_hash => header,
             _ => match find_parent_header(&block.header, &self.storage) {
                 Ok(header) => header,
-                Err(_) => {
-                    // If the parent is not present, we store it as pending.
+                // If the parent is not present, we store it as pending.
+                Err(ChainError::ParentNotFound) => {
                     self.storage.add_pending_block(block)?;
                     return Err(ChainError::ParentNotFound);
                 }
+                // A failed read is not a missing parent: reporting it as one would
+                // start a sync (or skip an import file) over a fault of this node.
+                Err(error) => return Err(error),
             },
         };
 

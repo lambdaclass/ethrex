@@ -1135,7 +1135,11 @@ impl Blockchain {
                     // pooled lets it re-occupy the sender's queue head on every
                     // build and starve that sender's other txs indefinitely.
                     // Evict those too.
-                    let evict = if is_frame {
+                    // A failure of this node (a database read) says nothing about
+                    // the transaction either way: keep it for a later build.
+                    let evict = if is_local_failure(&e) {
+                        false
+                    } else if is_frame {
                         !is_nonce_mismatch(&e)
                     } else {
                         is_deterministic_invalid(&e)
@@ -1494,6 +1498,16 @@ impl Blockchain {
 /// pooled instead of evicting them: a nonce gap is transient because the
 /// `TransactionQueue` feeds the lowest pooled nonce without comparing to the
 /// account nonce, so the tx becomes valid once earlier nonces are included.
+/// Whether a tx failed because of this node (its database, its machinery) rather than
+/// anything about the tx. Such a tx is kept pooled: it may execute on the next build.
+fn is_local_failure(e: &ChainError) -> bool {
+    match e {
+        ChainError::StoreError(_) => true,
+        ChainError::EvmError(error) => error.is_local_failure(),
+        _ => false,
+    }
+}
+
 fn is_nonce_mismatch(e: &ChainError) -> bool {
     e.to_string().contains("Nonce mismatch")
 }
@@ -1981,6 +1995,24 @@ mod tests {
             !is_nonce_mismatch(&other),
             "is_nonce_mismatch must not match unrelated errors; got: {other}"
         );
+    }
+
+    /// A tx whose execution hit a failed database read is kept pooled by the builder,
+    /// frame tx or not; one that is invalid is not a local failure.
+    #[test]
+    fn local_failures_are_told_from_tx_failures() {
+        use ethrex_levm::errors::{DatabaseError, TxValidationError, VMError};
+        let read_failed: ChainError = EvmError::from(VMError::from(DatabaseError::Custom(
+            "read failed".to_string(),
+        )))
+        .into();
+        assert!(is_local_failure(&read_failed), "{read_failed:?}");
+        assert!(is_local_failure(&ChainError::StoreError(
+            ethrex_storage::error::StoreError::Custom("read failed".to_string())
+        )));
+        let invalid: ChainError =
+            EvmError::from(VMError::from(TxValidationError::InvalidFrameTransaction)).into();
+        assert!(!is_local_failure(&invalid), "{invalid:?}");
     }
 
     #[test]
