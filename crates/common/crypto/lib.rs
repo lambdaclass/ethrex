@@ -18,7 +18,9 @@ pub mod provider;
 #[cfg(feature = "std")]
 mod safegcd;
 pub mod u256_div;
-pub use native::NativeCrypto;
+#[cfg(feature = "std")]
+pub use native::native_crypto_arc;
+pub use native::{NativeCrypto, native_crypto};
 pub use provider::{Crypto, CryptoError};
 
 /// `true` when `NativeCrypto` routes `secp256r1_verify` through the native

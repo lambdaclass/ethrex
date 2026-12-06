@@ -2769,7 +2769,7 @@ impl Blockchain {
 
             let mut vm = match self.options.r#type {
                 BlockchainType::L1 => {
-                    Evm::new_from_db_for_l1(logger.clone(), Arc::new(NativeCrypto))
+                    Evm::new_from_db_for_l1(logger.clone(), ethrex_crypto::native_crypto_arc())
                 }
                 BlockchainType::L2(_) => {
                     let l2_config = match fee_configs {
@@ -2782,7 +2782,11 @@ impl Blockchain {
                             "L2Config not found for witness generation".to_string(),
                         ))?,
                     };
-                    Evm::new_from_db_for_l2(logger.clone(), *l2_config, Arc::new(NativeCrypto))
+                    Evm::new_from_db_for_l2(
+                        logger.clone(),
+                        *l2_config,
+                        ethrex_crypto::native_crypto_arc(),
+                    )
                 }
             };
             // I2: witness-gen must attach the stateless validator too, so
@@ -3591,14 +3595,14 @@ impl Blockchain {
 
             let mut vm = match self.options.r#type.clone() {
                 BlockchainType::L1 => {
-                    Evm::new_from_db_for_l1(logger.clone(), Arc::new(NativeCrypto))
+                    Evm::new_from_db_for_l1(logger.clone(), ethrex_crypto::native_crypto_arc())
                 }
                 BlockchainType::L2(l2_config) => Evm::new_from_db_for_l2(
                     logger.clone(),
                     *l2_config.fee_config.read().map_err(|_| {
                         EvmError::Custom("Fee config lock was poisoned".to_string())
                     })?,
-                    Arc::new(NativeCrypto),
+                    ethrex_crypto::native_crypto_arc(),
                 ),
             };
             attach_stateless_validator(&mut vm);
@@ -6229,14 +6233,14 @@ pub fn new_evm<D: VmDatabase + 'static>(
     vm_db: D,
 ) -> Result<Evm, EvmError> {
     let mut evm = match blockchain_type {
-        BlockchainType::L1 => Evm::new_for_l1(vm_db, Arc::new(NativeCrypto)),
+        BlockchainType::L1 => Evm::new_for_l1(vm_db, ethrex_crypto::native_crypto_arc()),
         BlockchainType::L2(l2_config) => {
             let fee_config = *l2_config
                 .fee_config
                 .read()
                 .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?;
 
-            Evm::new_for_l2(vm_db, fee_config, Arc::new(NativeCrypto))?
+            Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?
         }
     };
     attach_stateless_validator(&mut evm);
@@ -6268,7 +6272,7 @@ fn unique_code_hashes(accessed: &[H256]) -> Vec<H256> {
 /// the prover backend) also rely on the constructor staying validator-less.
 fn attach_stateless_validator(evm: &mut Evm) {
     evm.stateless_validator = Some(Arc::new(stateless::StatelessExecutor {
-        crypto: Arc::new(NativeCrypto),
+        crypto: ethrex_crypto::native_crypto_arc(),
     }));
 }
 

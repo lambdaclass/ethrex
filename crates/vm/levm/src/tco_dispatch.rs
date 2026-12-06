@@ -41,7 +41,9 @@
 )]
 
 use crate::{
+    account::AccountStatus,
     constants::{STACK_LIMIT, WORD_SIZE_IN_BYTES_USIZE},
+    db::gen_db::{AccountSnapshot, GeneralizedDatabase},
     errors::{ContextResult, ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
     memory::{CallData, calculate_memory_size},
@@ -52,10 +54,11 @@ use crate::{
     utils::{size_offset_to_usize, u256_to_usize},
     vm::VM,
 };
+use bytes::Bytes;
 use ethrex_common::{
     U256,
     types::{BYTECODE_PADDING, Fork},
-    utils::u256_from_big_endian_const,
+    utils::{u256_from_big_endian_const, u256_to_h256},
 };
 use ethrex_crypto::u256_div;
 use std::{
@@ -82,6 +85,8 @@ enum TcoExit {
     Cancelled = 2,
     /// Deferred gas debt became negative at a checkpoint; frame halted with `OutOfGas`.
     OutOfGas = 3,
+    /// `REVERT` opcode executed cleanly; output and register state have been spilled.
+    Revert = 4,
 }
 
 type TcoHandlerFn = extern "rust-preserve-none" fn(
@@ -285,6 +290,14 @@ fn u256_from_20_be(bytes: &[u8; 20]) -> U256 {
     U256([limb0, limb1, limb2, 0])
 }
 
+/// `keccak256("")` as a `U256` (matches `opcode_handlers::keccak::EMPTY_KECCAK_U256`).
+const EMPTY_KECCAK_U256: U256 = U256([
+    0x7bfad8045d85a470,
+    0xe500b653ca82273b,
+    0x927e7db2dcc703c0,
+    0xc5d2460186f7233c,
+]);
+
 /// Spills register state; `ip` is pre-incremented past the current opcode, matching `CallFrame::pc`.
 #[inline(always)]
 unsafe fn spill_regs(
@@ -309,7 +322,10 @@ unsafe fn spill_regs(
 unsafe fn check_cancelled_cold(vm: *mut VM<'_>) -> bool {
     let cancelled = unsafe { (*addr_of!((*vm).cancel_check)).is_some_and(|check| check()) };
     if !cancelled {
-        unsafe { (*addr_of_mut!((*vm).current_call_frame.memory)).refresh_cached_base() };
+        unsafe {
+            (*addr_of_mut!((*vm).current_call_frame.memory)).refresh_cached_base();
+            (*addr_of_mut!((*vm).tco_cache)).clear_slot_pointers();
+        }
     }
     cancelled
 }
@@ -965,7 +981,7 @@ extern "rust-preserve-none" fn op_coinbase(
     table: *const TcoHandler,
 ) -> TcoExit {
     unsafe {
-        if sp_bytes > -STACK_BYTES && (*addr_of!((*vm).db.tx_reads)).is_none() {
+        if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
             let addr = (*addr_of!((*vm).env.coinbase)).0;
             *slot_ptr(stack_end, new_sp) = u256_from_20_be(&addr);
@@ -985,7 +1001,7 @@ extern "rust-preserve-none" fn op_timestamp(
     table: *const TcoHandler,
 ) -> TcoExit {
     unsafe {
-        if sp_bytes > -STACK_BYTES && (*addr_of!((*vm).db.tx_reads)).is_none() {
+        if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
             store_u64(
                 &mut *slot_ptr(stack_end, new_sp),
@@ -1031,7 +1047,7 @@ extern "rust-preserve-none" fn op_prevrandao(
 ) -> TcoExit {
     unsafe {
         if sp_bytes > -STACK_BYTES
-            && (*addr_of!((*vm).db.tx_reads)).is_none()
+            && !*addr_of!((*vm).tco_cache.has_tx_reads)
             && let Some(prev_randao) = *addr_of!((*vm).env.prev_randao)
         {
             let new_sp = sp_bytes - WORD_BYTES;
@@ -1052,7 +1068,7 @@ extern "rust-preserve-none" fn op_gaslimit(
     table: *const TcoHandler,
 ) -> TcoExit {
     unsafe {
-        if sp_bytes > -STACK_BYTES && (*addr_of!((*vm).db.tx_reads)).is_none() {
+        if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
             store_u64(
                 &mut *slot_ptr(stack_end, new_sp),
@@ -2142,6 +2158,554 @@ extern "rust-preserve-none" fn op_swap<const DEPTH: usize>(
 }
 
 // ============================================================================
+// Keccak256 / Storage / Transient Storage / Return & Revert Handlers
+// ============================================================================
+
+#[inline(never)]
+unsafe fn keccak_native_in_bounds(ptr: *const u8, len: usize) -> U256 {
+    let digest = if len == 64 {
+        let input = unsafe { &*ptr.cast::<[u8; 64]>() };
+        crate::hash_memo::keccak64(input, |b| ethrex_crypto::keccak::keccak_hash(b)).0
+    } else {
+        let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+        ethrex_crypto::keccak::keccak_hash(slice)
+    };
+    u256_from_big_endian_const(digest)
+}
+
+extern "rust-preserve-none" fn op_keccak256(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    if sp_bytes < -WORD_BYTES {
+        unsafe {
+            let offset_u256 = *slot_ptr(stack_end, sp_bytes);
+            let len_slot = &mut *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+            let len_u256 = *len_slot;
+            if len_u256.is_zero() {
+                const STATIC_COST: i64 = gas_cost::KECCAK25_STATIC as i64;
+                if gas_rem >= STATIC_COST {
+                    *len_slot = EMPTY_KECCAK_U256;
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip,
+                        gas_rem - STATIC_COST,
+                        sp_bytes + WORD_BYTES,
+                        stack_end,
+                        table
+                    )
+                }
+                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+            }
+            if *addr_of!((*vm).tco_cache.is_native_keccak)
+                && (offset_u256.0[1] | offset_u256.0[2] | offset_u256.0[3]) == 0
+                && (len_u256.0[1] | len_u256.0[2] | len_u256.0[3]) == 0
+            {
+                let off = offset_u256.0[0];
+                let len = len_u256.0[0];
+                let mem = &*addr_of!((*vm).current_call_frame.memory);
+                let mem_len = mem.len() as u64;
+                if off <= u64::from(u32::MAX)
+                    && len <= u64::from(u32::MAX)
+                    && off.checked_add(len).is_some_and(|end| end <= mem_len)
+                {
+                    let words = len.div_ceil(32);
+                    let cost = (gas_cost::KECCAK25_STATIC + gas_cost::KECCAK25_DYNAMIC_BASE * words)
+                        as i64;
+                    if gas_rem >= cost {
+                        *len_slot = keccak_native_in_bounds(
+                            mem.cached_base.add(off as usize),
+                            len as usize,
+                        );
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip,
+                            gas_rem - cost,
+                            sp_bytes + WORD_BYTES,
+                            stack_end,
+                            table
+                        )
+                    }
+                }
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[inline(never)]
+unsafe fn sload_warm_lookup(vm: *mut VM<'_>, slot_u256: U256) -> Option<U256> {
+    unsafe {
+        // SAFETY: Clear cached slot/access pointers before re-borrowing `accessed_storage_slots`
+        // or `account.storage` (see `TcoSlotCache` invariants).
+        (*addr_of_mut!((*vm).tco_cache)).clear_last_slot();
+
+        let to = *addr_of!((*vm).current_call_frame.to);
+        let key = u256_to_h256(slot_u256);
+
+        let access = (*addr_of_mut!((*vm).substate.accessed_storage_slots))
+            .get_mut(&(to, key))
+            .filter(|slot| slot.warm)?;
+        let access_ptr = core::ptr::from_mut(access);
+
+        // SAFETY: `db_ptr` is the sole DB root pointer active during this TCO chain; all DB
+        // accesses project disjoint fields from `db_ptr`.
+        let db_ptr = *addr_of!((*vm).tco_cache.db_ptr);
+        let mut acc_ptr = *addr_of!((*vm).tco_cache.cached_to_account);
+        if acc_ptr.is_null() {
+            let acc = (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to)?;
+            acc_ptr = core::ptr::from_mut(acc);
+            *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
+        }
+
+        let slot_mut = (*addr_of_mut!((*acc_ptr).storage)).get_mut(&key)?;
+        let val = *slot_mut;
+        let slot_ptr = core::ptr::from_mut(slot_mut);
+
+        if let Some(recorder) = (*addr_of_mut!((*db_ptr).bal_recorder)).as_mut() {
+            recorder.record_storage_read(to, slot_u256);
+        }
+        if !*addr_of!((*db_ptr).reads_paused)
+            && let Some(reads) = (*addr_of_mut!((*db_ptr).tx_reads)).as_mut()
+        {
+            reads.slots.entry((to, key)).or_insert(val);
+        }
+
+        (*addr_of_mut!((*vm).tco_cache)).set_last_slot(slot_u256, slot_ptr, access_ptr);
+
+        Some(val)
+    }
+}
+
+extern "rust-preserve-none" fn op_sload(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const COST: i64 = gas_cost::SLOAD_WARM_DYNAMIC as i64;
+    if gas_rem >= COST && sp_bytes < 0 {
+        unsafe {
+            let top = &mut *slot_ptr(stack_end, sp_bytes);
+            let slot_u256 = *top;
+            let last_ptr = *addr_of!((*vm).tco_cache.last_slot_ptr);
+            // SAFETY: Non-null `last_slot_ptr` guarantees the slot was warmed, recorded, and
+            // populated in this uninterrupted TCO chain and remains live & unaliased.
+            if !last_ptr.is_null() && slot_u256 == *addr_of!((*vm).tco_cache.last_slot_u256) {
+                *top = *last_ptr;
+                dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+            }
+            become op_sload_warm_miss(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[inline(never)]
+extern "rust-preserve-none" fn op_sload_warm_miss(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const COST: i64 = gas_cost::SLOAD_WARM_DYNAMIC as i64;
+    unsafe {
+        let top = &mut *slot_ptr(stack_end, sp_bytes);
+        if let Some(val) = sload_warm_lookup(vm, *top) {
+            *top = val;
+            dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[inline(never)]
+unsafe fn sstore_warm_pre_amsterdam(
+    vm: *mut VM<'_>,
+    gas_rem: i64,
+    slot_u256: U256,
+    value: U256,
+) -> i64 {
+    unsafe {
+        let to = *addr_of!((*vm).current_call_frame.to);
+        // SAFETY: `db_ptr` is the sole DB root pointer active during this TCO chain.
+        let db_ptr = *addr_of!((*vm).tco_cache.db_ptr);
+
+        let last_ptr = *addr_of!((*vm).tco_cache.last_slot_ptr);
+        let hit_cache =
+            !last_ptr.is_null() && slot_u256 == *addr_of!((*vm).tco_cache.last_slot_u256);
+
+        // SAFETY: By `TcoSlotCache`'s coupled slot-cache invariant, a non-null `last_slot_ptr`
+        // guarantees `cached_to_account` and `last_access_ptr` are non-null and point to the
+        // matching live entries for `(to, slot_u256)`.
+        let (acc_ptr, slot_ptr, access_ptr, key_opt) = if hit_cache {
+            (
+                *addr_of!((*vm).tco_cache.cached_to_account),
+                last_ptr,
+                *addr_of!((*vm).tco_cache.last_access_ptr),
+                None,
+            )
+        } else {
+            (*addr_of_mut!((*vm).tco_cache)).clear_last_slot();
+
+            let key = u256_to_h256(slot_u256);
+            let Some(access) = (*addr_of_mut!((*vm).substate.accessed_storage_slots))
+                .get_mut(&(to, key))
+                .filter(|slot| slot.warm)
+            else {
+                return -1;
+            };
+            let access_ptr = core::ptr::from_mut(access);
+
+            let mut acc_ptr = *addr_of!((*vm).tco_cache.cached_to_account);
+            if acc_ptr.is_null() {
+                let Some(acc) = (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to)
+                else {
+                    return -1;
+                };
+                acc_ptr = core::ptr::from_mut(acc);
+                *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
+            }
+
+            let Some(slot_mut) = (*addr_of_mut!((*acc_ptr).storage)).get_mut(&key) else {
+                return -1;
+            };
+            (
+                acc_ptr,
+                core::ptr::from_mut(slot_mut),
+                access_ptr,
+                Some(key),
+            )
+        };
+
+        let current_value = *slot_ptr;
+        let original_value = (*access_ptr).original.unwrap_or(current_value);
+
+        // Pre-Amsterdam warm SSTORE gas cost (EIP-2200 + EIP-2929).
+        let cost: i64 = if value == current_value {
+            gas_cost::SSTORE_DEFAULT_DYNAMIC as i64
+        } else if current_value == original_value {
+            if original_value.is_zero() {
+                gas_cost::SSTORE_STORAGE_CREATION as i64
+            } else {
+                gas_cost::SSTORE_STORAGE_MODIFICATION as i64
+            }
+        } else {
+            gas_cost::SSTORE_DEFAULT_DYNAMIC as i64
+        };
+
+        if gas_rem < cost {
+            return -1;
+        }
+
+        // Compute refund before mutating any state so any overflow/underflow bails cleanly.
+        let new_refunded = if value != current_value {
+            const REMOVE_SLOT_COST: i64 = 4800;
+            const RESTORE_EMPTY_SLOT_COST: i64 = 19900;
+            const RESTORE_SLOT_COST: i64 = 2800;
+            let mut delta = 0i64;
+            if current_value == original_value {
+                if !original_value.is_zero() && value.is_zero() {
+                    delta += REMOVE_SLOT_COST;
+                }
+            } else {
+                if !original_value.is_zero() {
+                    if current_value.is_zero() {
+                        delta -= REMOVE_SLOT_COST;
+                    } else if value.is_zero() {
+                        delta += REMOVE_SLOT_COST;
+                    }
+                }
+                if value == original_value {
+                    if original_value.is_zero() {
+                        delta += RESTORE_EMPTY_SLOT_COST;
+                    } else {
+                        delta += RESTORE_SLOT_COST;
+                    }
+                }
+            }
+            let Some(refunded) = (*addr_of!((*vm).substate.refunded_gas)).checked_add_signed(delta)
+            else {
+                return -1;
+            };
+            refunded
+        } else {
+            0
+        };
+
+        // --- Infallible commit phase ---
+        if (*access_ptr).original.is_none() {
+            (*access_ptr).original = Some(original_value);
+        }
+
+        if !hit_cache {
+            let key = key_opt.unwrap_or_else(|| u256_to_h256(slot_u256));
+            if !*addr_of!((*db_ptr).reads_paused)
+                && let Some(reads) = (*addr_of_mut!((*db_ptr).tx_reads)).as_mut()
+            {
+                reads.slots.entry((to, key)).or_insert(current_value);
+            }
+            if let Some(recorder) = (*addr_of_mut!((*db_ptr).bal_recorder)).as_mut() {
+                recorder.record_storage_read(to, slot_u256);
+            }
+            (*addr_of_mut!((*vm).tco_cache)).set_last_slot(slot_u256, slot_ptr, access_ptr);
+        }
+
+        if value != current_value {
+            let key = key_opt.unwrap_or_else(|| u256_to_h256(slot_u256));
+            *addr_of_mut!((*vm).substate.refunded_gas) = new_refunded;
+            (*addr_of_mut!((*vm).state_journal)).record_slot(to, key, current_value);
+
+            if let Some(recorder) = (*addr_of_mut!((*db_ptr).bal_recorder)).as_mut() {
+                recorder.capture_pre_storage(to, slot_u256, current_value);
+                recorder.record_storage_write(to, slot_u256, value);
+            }
+            if let Some(touched) = (*addr_of_mut!((*db_ptr).tx_touched)).as_mut() {
+                if touched.slots.last() != Some(&(to, key)) {
+                    touched.slots.push((to, key));
+                }
+                if touched.accounts.last() != Some(&to) {
+                    touched.accounts.push(to);
+                }
+            }
+            if let Some(tracker) = (*addr_of_mut!((*db_ptr).accessed_accounts)).as_mut() {
+                tracker.insert(to);
+            }
+            let info_ptr = addr_of!((*acc_ptr).info);
+            let status_ptr = addr_of_mut!((*acc_ptr).status);
+            let has_storage = *addr_of!((*acc_ptr).has_storage);
+            let exists_ptr = addr_of_mut!((*acc_ptr).exists);
+            if !*addr_of!((*db_ptr).reads_paused)
+                && let Some(reads) = (*addr_of_mut!((*db_ptr).tx_reads)).as_mut()
+            {
+                reads.accounts.entry(to).or_insert_with(|| AccountSnapshot {
+                    info: (*info_ptr).clone(),
+                    status: (*status_ptr).clone(),
+                    has_storage,
+                    exists: *exists_ptr,
+                });
+            }
+            if *status_ptr == AccountStatus::Unmodified {
+                (*addr_of_mut!((*db_ptr).dirty_accounts)).push(to);
+            }
+            (*addr_of_mut!((*vm).state_journal)).record_account_parts(
+                to,
+                &*info_ptr,
+                &*status_ptr,
+                has_storage,
+                *exists_ptr,
+            );
+            if *status_ptr == AccountStatus::Unmodified {
+                *status_ptr = AccountStatus::Modified;
+            } else if *status_ptr == AccountStatus::Destroyed {
+                *status_ptr = AccountStatus::DestroyedModified;
+            }
+            *exists_ptr = true;
+            *slot_ptr = value;
+            GeneralizedDatabase::mark_storage_dirty_parts(
+                *addr_of!((*db_ptr).track_dirty_storage),
+                &mut *addr_of_mut!((*db_ptr).dirty_storage_overflowed),
+                &mut *addr_of_mut!((*db_ptr).dirty_storage),
+                to,
+                key,
+            );
+        }
+
+        gas_rem - cost
+    }
+}
+
+extern "rust-preserve-none" fn op_sstore(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    if gas_rem > gas_cost::SSTORE_STIPEND && sp_bytes < -WORD_BYTES {
+        unsafe {
+            if !*addr_of!((*vm).current_call_frame.is_static)
+                && *addr_of!((*vm).env.config.fork) < Fork::Amsterdam
+            {
+                let slot_u256 = *slot_ptr(stack_end, sp_bytes);
+                let value = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+                let new_gas = sstore_warm_pre_amsterdam(vm, gas_rem, slot_u256, value);
+                if new_gas >= 0 {
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip,
+                        new_gas,
+                        sp_bytes + 2 * WORD_BYTES,
+                        stack_end,
+                        table
+                    )
+                }
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[inline(never)]
+unsafe fn tload_lookup_nonempty(vm: *mut VM<'_>, key: U256) -> U256 {
+    unsafe {
+        let to = *addr_of!((*vm).current_call_frame.to);
+        (*addr_of!((*vm).substate.transient_storage))
+            .get(&(to, key))
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+extern "rust-preserve-none" fn op_tload(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const COST: i64 = gas_cost::TLOAD as i64;
+    if gas_rem >= COST && sp_bytes < 0 {
+        unsafe {
+            if (*addr_of!((*vm).substate.transient_storage)).is_empty() {
+                store_u64(&mut *slot_ptr(stack_end, sp_bytes), 0);
+                dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+            }
+            become op_tload_lookup(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[inline(never)]
+extern "rust-preserve-none" fn op_tload_lookup(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const COST: i64 = gas_cost::TLOAD as i64;
+    unsafe {
+        let top = &mut *slot_ptr(stack_end, sp_bytes);
+        *top = tload_lookup_nonempty(vm, *top);
+        dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+    }
+}
+
+#[inline(never)]
+unsafe fn tstore_write(vm: *mut VM<'_>, key: U256, value: U256) {
+    unsafe {
+        // SAFETY: Clear cached substate access pointer before taking `&mut substate`.
+        (*addr_of_mut!((*vm).tco_cache)).clear_last_slot();
+        let to = *addr_of!((*vm).current_call_frame.to);
+        (*addr_of_mut!((*vm).substate)).set_transient(&to, &key, value);
+    }
+}
+
+extern "rust-preserve-none" fn op_tstore(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const COST: i64 = gas_cost::TSTORE as i64;
+    if gas_rem >= COST && sp_bytes < -WORD_BYTES {
+        unsafe {
+            if !*addr_of!((*vm).current_call_frame.is_static) {
+                let key = *slot_ptr(stack_end, sp_bytes);
+                let value = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+                tstore_write(vm, key, value);
+                dispatch_next!(
+                    vm,
+                    code_ptr,
+                    ip,
+                    gas_rem - COST,
+                    sp_bytes + 2 * WORD_BYTES,
+                    stack_end,
+                    table
+                )
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[inline(never)]
+extern "rust-preserve-none" fn op_exit_mem<const IS_REVERT: bool>(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    if gas_rem >= 0 && sp_bytes < -WORD_BYTES {
+        unsafe {
+            let offset_u256 = *slot_ptr(stack_end, sp_bytes);
+            let len_u256 = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+            if len_u256.is_zero() {
+                spill_regs(vm, code_ptr, ip, gas_rem, sp_bytes + 2 * WORD_BYTES);
+                return if IS_REVERT {
+                    TcoExit::Revert
+                } else {
+                    TcoExit::Stop
+                };
+            }
+            if (offset_u256.0[1] | offset_u256.0[2] | offset_u256.0[3]) == 0
+                && (len_u256.0[1] | len_u256.0[2] | len_u256.0[3]) == 0
+            {
+                let off = offset_u256.0[0];
+                let len = len_u256.0[0];
+                let mem = &*addr_of!((*vm).current_call_frame.memory);
+                let mem_len = mem.len() as u64;
+                if off <= u64::from(u32::MAX)
+                    && len <= u64::from(u32::MAX)
+                    && off.checked_add(len).is_some_and(|end| end <= mem_len)
+                {
+                    let slice = core::slice::from_raw_parts(
+                        mem.cached_base.add(off as usize),
+                        len as usize,
+                    );
+                    *addr_of_mut!((*vm).current_call_frame.output) = Bytes::copy_from_slice(slice);
+                    spill_regs(vm, code_ptr, ip, gas_rem, sp_bytes + 2 * WORD_BYTES);
+                    return if IS_REVERT {
+                        TcoExit::Revert
+                    } else {
+                        TcoExit::Stop
+                    };
+                }
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+// ============================================================================
 // Compact 2 KiB Fork-Specialized Dispatch Tables (256 entries)
 // ============================================================================
 
@@ -2175,6 +2739,7 @@ const fn build_table<const FORK_TIER: u8, const CHECK_CANCEL: bool>() -> [TcoHan
     if FORK_TIER >= FORK_OSAKA {
         t[0x1E] = TcoHandler(op_clz);
     }
+    t[0x20] = TcoHandler(op_keccak256);
 
     t[0x30] = TcoHandler(op_address);
     t[0x32] = TcoHandler(op_origin);
@@ -2204,6 +2769,8 @@ const fn build_table<const FORK_TIER: u8, const CHECK_CANCEL: bool>() -> [TcoHan
     t[0x51] = TcoHandler(op_mload);
     t[0x52] = TcoHandler(op_mstore);
     t[0x53] = TcoHandler(op_mstore8);
+    t[0x54] = TcoHandler(op_sload);
+    t[0x55] = TcoHandler(op_sstore);
     t[0x56] = TcoHandler(op_jump::<CHECK_CANCEL>);
     t[0x57] = TcoHandler(op_jumpi::<CHECK_CANCEL>);
     t[0x58] = TcoHandler(op_pc);
@@ -2211,6 +2778,8 @@ const fn build_table<const FORK_TIER: u8, const CHECK_CANCEL: bool>() -> [TcoHan
     t[0x5A] = TcoHandler(op_gas);
     t[0x5B] = TcoHandler(op_jumpdest);
     if FORK_TIER >= FORK_CANCUN {
+        t[0x5C] = TcoHandler(op_tload);
+        t[0x5D] = TcoHandler(op_tstore);
         t[0x5E] = TcoHandler(op_mcopy);
     }
     t[0x5F] = TcoHandler(op_push0);
@@ -2282,6 +2851,9 @@ const fn build_table<const FORK_TIER: u8, const CHECK_CANCEL: bool>() -> [TcoHan
     t[0x9E] = TcoHandler(op_swap::<15>);
     t[0x9F] = TcoHandler(op_swap::<16>);
 
+    t[0xF3] = TcoHandler(op_exit_mem::<false>);
+    t[0xFD] = TcoHandler(op_exit_mem::<true>);
+
     t
 }
 
@@ -2315,11 +2887,16 @@ impl VM<'_> {
         let mut error = OnceCell::<VMError>::new();
         let opcode_table = self.opcode_table;
         let tco_table = select_tco_table(self.env.config.fork, self.cancel_check.is_some());
+        self.tco_cache.is_native_keccak = self.crypto.is_native_keccak256();
+        self.tco_cache.clear_pointers();
 
         loop {
-            // Reacquire direct memory base pointer before entering TCO (a child call or slow op
-            // may have reallocated the shared backing Vec<u8>).
+            // Reacquire direct memory base pointer and root DB pointer before entering TCO
+            // (a child call or slow op may have reallocated the shared backing Vec<u8> or
+            // rehashed DB maps). Capture `has_tx_reads` BEFORE creating `db_ptr` so in-chain
+            // env opcodes never touch `VM::db` directly while `db_ptr` is live.
             self.current_call_frame.memory.refresh_cached_base();
+            self.tco_cache.enter_chain(self.db);
 
             let vm_ptr: *mut VM<'_> = self;
             let exit = unsafe {
@@ -2339,6 +2916,9 @@ impl VM<'_> {
                     vm_ptr, code_ptr, first_ip, gas_rem, sp_bytes, stack_end, tco_table,
                 )
             };
+            // Invalidate all per-TCO-chain raw pointers immediately on exit before any slow op,
+            // frame transition, or rollback can mutate/rehash DB or substate maps.
+            self.tco_cache.clear_pointers();
 
             let op_result = match exit {
                 TcoExit::Cancelled => {
@@ -2349,6 +2929,10 @@ impl VM<'_> {
                 TcoExit::Stop => OpcodeResult::Halt,
                 TcoExit::OutOfGas => {
                     let _ = error.set(VMError::ExceptionalHalt(ExceptionalHalt::OutOfGas));
+                    OpcodeResult::Halt
+                }
+                TcoExit::Revert => {
+                    let _ = error.set(VMError::RevertOpcode);
                     OpcodeResult::Halt
                 }
                 TcoExit::SlowOp => {
@@ -2532,7 +3116,7 @@ mod tests {
             &tx,
             crate::tracing::LevmCallTracer::disabled(),
             VMType::L1,
-            &NativeCrypto,
+            ethrex_crypto::native_crypto(),
             None,
         )
         .unwrap();
@@ -2552,11 +3136,12 @@ mod tests {
             &tx,
             crate::tracing::LevmCallTracer::disabled(),
             VMType::L1,
-            &NativeCrypto,
+            ethrex_crypto::native_crypto(),
             None,
         )
         .unwrap();
         vm_ref.opcode_tracer.active = true;
+        vm_ref.opcode_tracer.cfg.disable_storage = true;
         let ref_report = vm_ref.execute().unwrap();
 
         assert_eq!(
@@ -3859,5 +4444,1555 @@ mod tests {
                 "{label}: frame memory must remain all zeros on OOG"
             );
         }
+    }
+
+    #[test]
+    fn tco_matches_canonical_on_keccak256_native_custom_crypto_and_edges() {
+        let target = Address::from_low_u64_be(0x7001);
+
+        // 1. In-bounds KECCAK256: len=0 (with offset=0 and offset=U256::MAX), len=32, len=64
+        //    (twice identical for keccak64 memo hit, plus mutated 64B), len=33, len=140 (>136B).
+        let mut bc = vec![
+            // Pre-grow memory to 0x100 (256B) with deterministic nonzero data
+            0x7F, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
+            0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B,
+            0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x5F, 0x52, // mem[0x00..0x20]
+            0x63, 0xDE, 0xAD, 0xBE, 0xEF, 0x60, 0x20, 0x52, // mem[0x20..0x40]
+            0x63, 0xCA, 0xFE, 0xBA, 0xBE, 0x60, 0xE0, 0x52, // mem[0xE0..0x100] -> len=256
+            // h0 = KECCAK256(0, 0)
+            0x5F, 0x5F, 0x20,
+            // h1 = KECCAK256(U256::MAX, 0) — offset must be ignored when len == 0
+            0x5F, 0x7F,
+        ];
+        bc.extend_from_slice(&[0xFF; 32]);
+        bc.extend_from_slice(&[
+            0x20, // KECCAK256(U256::MAX, 0)
+            // h2 = KECCAK256(0, 32)
+            0x60, 0x20, 0x5F, 0x20, // h3 = KECCAK256(0, 64) (first 64B)
+            0x60, 0x40, 0x5F, 0x20, // h4 = KECCAK256(0, 64) (repeat 64B -> keccak64 memo hit)
+            0x60, 0x40, 0x5F, 0x20, // h5 = KECCAK256(1, 33) (unaligned 2 words)
+            0x60, 0x21, 0x60, 0x01, 0x20, // h6 = KECCAK256(0, 140) (multi-block > 136B)
+            0x60, 0x8C, 0x5F, 0x20, // Mutate mem[0x20] and re-hash 64B -> h7
+            0x60, 0x99, 0x60, 0x20, 0x52, 0x60, 0x40, 0x5F, 0x20,
+            // Out-of-bounds KECCAK256(0x120, 64) -> triggers memory expansion via op_cold_sync
+            0x60, 0x40, 0x61, 0x01, 0x20, 0x20,
+            // Combine all 9 hashes with XOR + ADD and return 32 bytes
+            0x18, 0x01, 0x18, 0x01, 0x18, 0x01, 0x18, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+        ]);
+
+        for fork in [
+            Fork::Shanghai,
+            Fork::Cancun,
+            Fork::Prague,
+            Fork::Osaka,
+            Fork::Amsterdam,
+        ] {
+            let (report, _) =
+                run_both_dispatchers(&[(target, bc.clone())], target, fork, 500_000, &[]);
+            assert!(matches!(report.result, crate::errors::TxResult::Success));
+            assert_eq!(report.output.len(), 32);
+        }
+
+        // 2. Exact OOG boundaries, deferred gas debt, stack underflow, and huge offset/len.
+        let edge_cases: &[Vec<u8>] = &[
+            vec![0x5F, 0x5F, 0x20, 0x00],                         // len=0 OOG sweep
+            vec![0x5F, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0x20, 0x00], // len=32 in-bounds OOG sweep
+            vec![0x5F, 0x60, 0x20, 0x52, 0x60, 0x40, 0x5F, 0x20, 0x00], // len=64 in-bounds OOG sweep
+            vec![0x5F, 0x20],                                           // StackUnderflow
+            vec![
+                0x60, 0x01, 0x67, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x20,
+            ], // overflow
+        ];
+        for case in edge_cases {
+            for gas in 21_000..21_080 {
+                run_both_dispatchers(&[(target, case.clone())], target, Fork::Osaka, gas, &[]);
+            }
+        }
+
+        // 3. Custom Crypto provider (is_native_keccak256() == false): must bail to op_cold_sync
+        //    and invoke custom Crypto::keccak256 for len > 0, while len == 0 returns EMPTY_KECCAK.
+        #[derive(Debug)]
+        struct CountingCrypto {
+            calls: AtomicUsize,
+        }
+        impl ethrex_crypto::Crypto for CountingCrypto {
+            fn keccak256(&self, input: &[u8]) -> [u8; 32] {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let mut h = ethrex_crypto::keccak::keccak_hash(input);
+                h[0] ^= 0xA5; // distinguishable from NativeCrypto
+                h
+            }
+        }
+
+        let custom_bc = vec![
+            0x60, 0x42, 0x5F, 0x52, // MSTORE(0, 0x42)
+            0x60, 0x20, 0x5F, 0x20, // KECCAK256(0, 32) -> calls custom crypto
+            0x5F, 0x5F, 0x20, // KECCAK256(0, 0) -> empty const (no crypto call)
+            0x18, // XOR
+            0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+        ];
+        let sender = Address::from_low_u64_be(0x1001);
+        let code = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(&custom_bc),
+            H256(ethrex_crypto::keccak::keccak_hash(&custom_bc)),
+        );
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: 1,
+            gas_limit: 200_000,
+            to: TxKind::Call(target),
+            ..Default::default()
+        });
+        let make_env = || {
+            let mut env = Environment {
+                origin: sender,
+                gas_limit: 200_000,
+                block_gas_limit: 30_000_000,
+                ..Default::default()
+            };
+            env.config.fork = Fork::Osaka;
+            env
+        };
+
+        let crypto_tco = CountingCrypto {
+            calls: AtomicUsize::new(0),
+        };
+        let mut db_tco = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+            sender,
+            contracts: vec![(target, code.clone())],
+        }));
+        let mut vm_tco = VM::new(
+            make_env(),
+            &mut db_tco,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            &crypto_tco,
+            None,
+        )
+        .unwrap();
+        let rep_tco = vm_tco.execute().unwrap();
+
+        let crypto_ref = CountingCrypto {
+            calls: AtomicUsize::new(0),
+        };
+        let mut db_ref = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+            sender,
+            contracts: vec![(target, code)],
+        }));
+        let mut vm_ref = VM::new(
+            make_env(),
+            &mut db_ref,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            &crypto_ref,
+            None,
+        )
+        .unwrap();
+        vm_ref.opcode_tracer.active = true;
+        let rep_ref = vm_ref.execute().unwrap();
+
+        assert_eq!(rep_tco.result, rep_ref.result);
+        assert_eq!(rep_tco.gas_used, rep_ref.gas_used);
+        assert_eq!(rep_tco.output, rep_ref.output);
+        assert_eq!(crypto_tco.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(crypto_ref.calls.load(Ordering::Relaxed), 1);
+
+        // 4. Provider isolation on 64-byte KECCAK256 (keccak64 thread-local memo):
+        //    Test BOTH orders on the exact same 64-byte input on the same thread:
+        //    (a) CountingCrypto first -> NativeCrypto second (custom digest must NOT poison memo!)
+        //    (b) NativeCrypto first -> CountingCrypto second (native memo must NOT suppress custom hook!)
+        let bc_64 = vec![
+            0x63, 0x12, 0x34, 0x56, 0x78, 0x5F, 0x52, // mem[0x00..0x20]
+            0x63, 0x9A, 0xBC, 0xDE, 0xF0, 0x60, 0x20, 0x52, // mem[0x20..0x40]
+            0x60, 0x40, 0x5F, 0x20, // KECCAK256(0, 64)
+            0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+        ];
+        let code_64 = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(&bc_64),
+            H256(ethrex_crypto::keccak::keccak_hash(&bc_64)),
+        );
+        let mut expected_64_input = [0u8; 64];
+        expected_64_input[28..32].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        expected_64_input[60..64].copy_from_slice(&[0x9A, 0xBC, 0xDE, 0xF0]);
+        let expected_native = ethrex_crypto::keccak::keccak_hash(expected_64_input);
+        let mut expected_custom = expected_native;
+        expected_custom[0] ^= 0xA5;
+
+        let run_64_with = |crypto: &dyn ethrex_crypto::Crypto, traced: bool| {
+            let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code_64.clone())],
+            }));
+            let mut vm = VM::new(
+                make_env(),
+                &mut db,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                crypto,
+                None,
+            )
+            .unwrap();
+            if traced {
+                vm.opcode_tracer.active = true;
+            }
+            vm.execute().unwrap()
+        };
+
+        // Order A: Custom first -> Native singleton second (both TCO and canonical).
+        let native = ethrex_crypto::native_crypto();
+        assert!(native.is_native_keccak256());
+        let custom_a = CountingCrypto {
+            calls: AtomicUsize::new(0),
+        };
+        let rep_custom_a = run_64_with(&custom_a, false);
+        assert_eq!(rep_custom_a.output.as_ref(), &expected_custom[..]);
+        assert_eq!(custom_a.calls.load(Ordering::Relaxed), 1);
+
+        let rep_native_after_custom = run_64_with(native, false);
+        assert_eq!(
+            rep_native_after_custom.output.as_ref(),
+            &expected_native[..],
+            "native_crypto() must never observe a custom provider's 64-byte digest from keccak64 memo"
+        );
+
+        // Order B: Native first (warms keccak64 memo) -> Custom second (both TCO and canonical).
+        let custom_b_tco = CountingCrypto {
+            calls: AtomicUsize::new(0),
+        };
+        let rep_custom_b_tco = run_64_with(&custom_b_tco, false);
+        assert_eq!(rep_custom_b_tco.output.as_ref(), &expected_custom[..]);
+        assert_eq!(
+            custom_b_tco.calls.load(Ordering::Relaxed),
+            1,
+            "keccak64 memo must not suppress custom Crypto hook on TCO path"
+        );
+
+        let custom_b_ref = CountingCrypto {
+            calls: AtomicUsize::new(0),
+        };
+        let rep_custom_b_ref = run_64_with(&custom_b_ref, true);
+        assert_eq!(rep_custom_b_ref.output.as_ref(), &expected_custom[..]);
+        assert_eq!(
+            custom_b_ref.calls.load(Ordering::Relaxed),
+            1,
+            "keccak64 memo must not suppress custom Crypto hook on canonical path"
+        );
+
+        // Wrapper embedding `native_crypto()` with a custom `keccak256` override must bypass TCO
+        // native fast path and match canonical output identically.
+        #[derive(Debug)]
+        struct NativeWrapper(&'static dyn ethrex_crypto::Crypto);
+        impl ethrex_crypto::Crypto for NativeWrapper {
+            fn keccak256(&self, input: &[u8]) -> [u8; 32] {
+                let mut h = self.0.keccak256(input);
+                h[0] ^= 0xA5;
+                h
+            }
+        }
+        let wrapper = NativeWrapper(native);
+        let rep_wrap_tco = run_64_with(&wrapper, false);
+        let rep_wrap_ref = run_64_with(&wrapper, true);
+        assert_eq!(rep_wrap_tco.output.as_ref(), &expected_custom[..]);
+        assert_eq!(rep_wrap_tco.output, rep_wrap_ref.output);
+        assert_eq!(rep_wrap_tco.gas_used, rep_wrap_ref.gas_used);
+    }
+
+    #[test]
+    fn tco_matches_canonical_on_tload_tstore_static_revert_and_forks() {
+        let parent_addr = Address::from_low_u64_be(0x7101);
+        let child_revert_addr = Address::from_low_u64_be(0x7102);
+        let child_commit_addr = Address::from_low_u64_be(0x7103);
+        let child_static_tstore_addr = Address::from_low_u64_be(0x7104);
+        let child_static_tload_addr = Address::from_low_u64_be(0x7105);
+
+        // Child 1: TSTORE(1, 0xBBBB); TSTORE(2, 0xCCCC); REVERT(0, 0)
+        let child_revert = vec![
+            0x61, 0xBB, 0xBB, 0x60, 0x01, 0x5D, // TSTORE(1, 0xBBBB)
+            0x61, 0xCC, 0xCC, 0x60, 0x02, 0x5D, // TSTORE(2, 0xCCCC)
+            0x5F, 0x5F, 0xFD, // REVERT(0, 0)
+        ];
+        // Child 2 (called via DELEGATECALL): TLOAD(1); TSTORE(1, 0xDDDD); RETURN
+        let child_commit = vec![
+            0x60, 0x01, 0x5C, // TLOAD(1)
+            0x61, 0xDD, 0xDD, 0x60, 0x01, 0x5D, // TSTORE(1, 0xDDDD)
+            0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+        ];
+        // Child 3 (called via STATICCALL): executes only TSTORE (no TLOAD) -> must fault in static
+        let child_static_tstore = vec![
+            0x61, 0xDD, 0xDD, 0x60, 0x01, 0x5D, // TSTORE(1, 0xDDDD)
+            0x00,
+        ];
+        // Child 4: if calldatasize != 0 -> TSTORE(1, 0x5555); STOP
+        //          if calldatasize == 0 -> TLOAD(1); MSTORE(0); RETURN(0, 32) (succeeds in STATICCALL)
+        let child_static_tload = vec![
+            0x36, 0x60, 0x0F, 0x57, // CALLDATASIZE; PUSH1 0x0F; JUMPI
+            0x60, 0x01, 0x5C, // TLOAD(1)
+            0x5F, 0x52, // MSTORE(0)
+            0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+            0x00, 0x00, // padding
+            0x5B, // JUMPDEST (0x0F)
+            0x61, 0x55, 0x55, 0x60, 0x01, 0x5D, // TSTORE(1, 0x5555)
+            0x00, // STOP
+        ];
+
+        // Parent:
+        // 1. TLOAD(1) on empty map (fast empty path -> 0)
+        // 2. TSTORE(1, 0xAAAA), TLOAD(1) (non-empty hit -> 0xAAAA), TLOAD(9) (miss -> 0)
+        // 3. DELEGATECALL child_revert (reverts -> rolls back TSTORE(1, 0xBBBB) & TSTORE(2, 0xCCCC))
+        // 4. TLOAD(1) == 0xAAAA, TLOAD(2) == 0
+        // 5. STATICCALL child_static_tstore (TSTORE-only child in static -> fails, ok = 0)
+        // 6. DELEGATECALL child_commit (commits -> TLOAD(1) == 0xDDDD)
+        // 7. CALL child_static_tload with 1B calldata (seeds slot 1 = 0x5555), then
+        //    STATICCALL child_static_tload with 0B calldata (TLOAD-only in static -> ok = 1, ret = 0x5555)
+        let mut parent = vec![
+            0x60, 0x01, 0x5C, 0x5F, 0x52, // mem[0x00] = TLOAD(1) (0)
+            0x61, 0xAA, 0xAA, 0x60, 0x01, 0x5D, // TSTORE(1, 0xAAAA)
+            0x60, 0x01, 0x5C, 0x60, 0x20, 0x52, // mem[0x20] = TLOAD(1) (0xAAAA)
+            0x60, 0x09, 0x5C, 0x60, 0x40, 0x52, // mem[0x40] = TLOAD(9) (0)
+            // DELEGATECALL child_revert
+            0x5F, 0x5F, 0x5F, 0x5F, 0x73,
+        ];
+        parent.extend_from_slice(child_revert_addr.as_bytes());
+        parent.extend_from_slice(&[
+            0x5A, 0xF4, // GAS; DELEGATECALL
+            0x50, // POP ok
+            0x60, 0x01, 0x5C, 0x60, 0x60, 0x52, // mem[0x60] = TLOAD(1) (must still be 0xAAAA)
+            0x60, 0x02, 0x5C, 0x60, 0x80, 0x52, // mem[0x80] = TLOAD(2) (must be 0)
+            // STATICCALL child_static_tstore -> must fail (ok = 0)
+            0x5F, 0x5F, 0x5F, 0x5F, 0x73,
+        ]);
+        parent.extend_from_slice(child_static_tstore_addr.as_bytes());
+        parent.extend_from_slice(&[
+            0x5A, 0xFA, // GAS; STATICCALL
+            0x60, 0xA0, 0x52, // mem[0xA0] = static_tstore_ok (0)
+            // DELEGATECALL child_commit -> must succeed (ok = 1)
+            0x5F, 0x5F, 0x5F, 0x5F, 0x73,
+        ]);
+        parent.extend_from_slice(child_commit_addr.as_bytes());
+        parent.extend_from_slice(&[
+            0x5A, 0xF4, // GAS; DELEGATECALL
+            0x60, 0xC0, 0x52, // mem[0xC0] = commit_ok (1)
+            0x60, 0x01, 0x5C, 0x60, 0xE0, 0x52, // mem[0xE0] = TLOAD(1) (0xDDDD)
+            // CALL child_static_tload(argsSize=1) to seed child's transient slot 1 = 0x5555
+            0x5F, 0x5F, 0x60, 0x01, 0x5F, 0x5F, 0x73,
+        ]);
+        parent.extend_from_slice(child_static_tload_addr.as_bytes());
+        parent.extend_from_slice(&[
+            0x5A, 0xF1, 0x50, // GAS; CALL; POP
+            // STATICCALL child_static_tload(argsSize=0, retOffset=0x100, retSize=0x20) -> ok = 1
+            0x60, 0x20, 0x61, 0x01, 0x00, 0x5F, 0x5F, 0x73,
+        ]);
+        parent.extend_from_slice(child_static_tload_addr.as_bytes());
+        parent.extend_from_slice(&[
+            0x5A, 0xFA, // GAS; STATICCALL
+            0x61, 0x01, 0x20, 0x52, // mem[0x120] = static_tload_ok (1)
+            0x61, 0x01, 0x40, 0x5F, 0xF3, // RETURN(0, 320)
+        ]);
+
+        for fork in [
+            Fork::Shanghai,
+            Fork::Cancun,
+            Fork::Prague,
+            Fork::Osaka,
+            Fork::Amsterdam,
+        ] {
+            let (report, _) = run_both_dispatchers(
+                &[
+                    (parent_addr, parent.clone()),
+                    (child_revert_addr, child_revert.clone()),
+                    (child_commit_addr, child_commit.clone()),
+                    (child_static_tstore_addr, child_static_tstore.clone()),
+                    (child_static_tload_addr, child_static_tload.clone()),
+                ],
+                parent_addr,
+                fork,
+                500_000,
+                &[],
+            );
+            if fork == Fork::Shanghai {
+                assert!(matches!(
+                    report.result,
+                    crate::errors::TxResult::Revert(crate::errors::ExceptionalHalt::InvalidOpcode)
+                ));
+                // Also verify Shanghai gates TSTORE independently (starting directly with TSTORE).
+                let (tstore_only_report, _) = run_both_dispatchers(
+                    &[(child_static_tstore_addr, child_static_tstore.clone())],
+                    child_static_tstore_addr,
+                    Fork::Shanghai,
+                    200_000,
+                    &[],
+                );
+                assert!(matches!(
+                    tstore_only_report.result,
+                    crate::errors::TxResult::Revert(crate::errors::ExceptionalHalt::InvalidOpcode)
+                ));
+            } else {
+                assert!(matches!(report.result, crate::errors::TxResult::Success));
+                assert_eq!(
+                    U256::from_big_endian(&report.output[0x00..0x20]),
+                    U256::zero()
+                );
+                assert_eq!(
+                    U256::from_big_endian(&report.output[0x20..0x40]),
+                    U256::from(0xAAAA)
+                );
+                assert_eq!(
+                    U256::from_big_endian(&report.output[0x40..0x60]),
+                    U256::zero()
+                );
+                assert_eq!(
+                    U256::from_big_endian(&report.output[0x60..0x80]),
+                    U256::from(0xAAAA)
+                );
+                assert_eq!(
+                    U256::from_big_endian(&report.output[0x80..0xA0]),
+                    U256::zero()
+                );
+                assert_eq!(
+                    U256::from_big_endian(&report.output[0xA0..0xC0]),
+                    U256::zero()
+                );
+                assert_eq!(
+                    U256::from_big_endian(&report.output[0xC0..0xE0]),
+                    U256::one()
+                );
+                assert_eq!(
+                    U256::from_big_endian(&report.output[0xE0..0x100]),
+                    U256::from(0xDDDD)
+                );
+                assert_eq!(
+                    U256::from_big_endian(&report.output[0x100..0x120]),
+                    U256::from(0x5555)
+                );
+                assert_eq!(
+                    U256::from_big_endian(&report.output[0x120..0x140]),
+                    U256::one()
+                );
+            }
+        }
+
+        // Exact OOG sweeps & underflow for TLOAD/TSTORE.
+        for bc in [
+            vec![0x5F, 0x5C, 0x00],
+            vec![0x60, 0x01, 0x5F, 0x5D, 0x5F, 0x5C, 0x00],
+            vec![0x5C],
+            vec![0x5F, 0x5D],
+        ] {
+            for gas in 21_000..21_220 {
+                run_both_dispatchers(
+                    &[(parent_addr, bc.clone())],
+                    parent_addr,
+                    Fork::Osaka,
+                    gas,
+                    &[],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tco_matches_canonical_on_warm_sload_sstore_refunds_bal_tx_reads_and_reverts() {
+        struct SeededStorageDb {
+            sender: Address,
+            contracts: Vec<(Address, Code)>,
+            storage: BTreeMap<(Address, H256), U256>,
+        }
+        impl Database for SeededStorageDb {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                if addr == self.sender {
+                    return Ok(AccountState {
+                        nonce: 0,
+                        balance: U256::from(10u64.pow(18)),
+                        storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                        code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                    });
+                }
+                for (c_addr, code) in &self.contracts {
+                    if *c_addr == addr {
+                        return Ok(AccountState {
+                            nonce: 1,
+                            balance: U256::zero(),
+                            storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                            code_hash: code.hash,
+                        });
+                    }
+                }
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(&self, addr: Address, key: H256) -> Result<U256, DatabaseError> {
+                Ok(self.storage.get(&(addr, key)).copied().unwrap_or_default())
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                for (_, code) in &self.contracts {
+                    if code.hash == code_hash {
+                        return Ok(code.clone());
+                    }
+                }
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                for (_, code) in &self.contracts {
+                    if code.hash == code_hash {
+                        return Ok(CodeMetadata {
+                            length: code.len() as u64,
+                        });
+                    }
+                }
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        let sender = Address::from_low_u64_be(0x1001);
+        let parent_addr = Address::from_low_u64_be(0x7201);
+        let child_addr = Address::from_low_u64_be(0x7202);
+
+        // Pre-seed parent slots:
+        // slot 1 = 0 (empty)
+        // slot 2 = 0x1111 (nonzero)
+        // slot 3 = 0x2222 (nonzero)
+        // slot 4 = 0x3333 (nonzero)
+        // slot 5 = 0x4444 (nonzero — will be pre-warmed via EIP-2930 access list!)
+        let mut initial_storage = BTreeMap::new();
+        initial_storage.insert((parent_addr, H256::from_low_u64_be(2)), U256::from(0x1111));
+        initial_storage.insert((parent_addr, H256::from_low_u64_be(3)), U256::from(0x2222));
+        initial_storage.insert((parent_addr, H256::from_low_u64_be(4)), U256::from(0x3333));
+        initial_storage.insert((parent_addr, H256::from_low_u64_be(5)), U256::from(0x4444));
+
+        // Child (called via DELEGATECALL then reverts):
+        // Overwrites parent's warm slot 2 -> 0 (refund), writes cold slot 9 -> 0x9999, then REVERT(0, 32)
+        let child_bc = vec![
+            0x5F, 0x60, 0x02, 0x55, // SSTORE(2, 0) — warm clear
+            0x61, 0x99, 0x99, 0x60, 0x09, 0x55, // SSTORE(9, 0x9999) — cold creation
+            0x61, 0xFA, 0x11, 0x5F, 0x52, // MSTORE(0, 0xFA11)
+            0x60, 0x20, 0x5F, 0xFD, // REVERT(0, 32)
+        ];
+
+        // Parent exercises EVERY warm SLOAD/SSTORE transition, 0-lookup repeat hits,
+        // interleaved TSTORE/TLOAD, EIP-2930 pre-warmed slot 5, nested revert rollback, and staticcall.
+        let mut parent_bc = vec![
+            // Warm up slots 1..4 via cold SLOADs
+            0x60, 0x01, 0x54, 0x50, // SLOAD(1) -> 0
+            0x60, 0x02, 0x54, 0x50, // SLOAD(2) -> 0x1111
+            0x60, 0x03, 0x54, 0x50, // SLOAD(3) -> 0x2222
+            0x60, 0x04, 0x54, 0x50, // cold SLOAD(4) -> canonical warms slot 4 (0x3333)
+            0x60, 0x04, 0x54,
+            0x50, // warm SLOAD(4) -> TCO warm lookup populates last_slot_ptr
+            // Third SLOAD(4) in the same TCO chain -> hits 0-hash-lookup last_slot_ptr populated by SLOAD!
+            0x60, 0x04, 0x54, 0x60, 0xA0, 0x52, // mem[0xA0] = 0x3333
+            // Slot 1: 0 -> 0 (noop) -> 0xAA (create 20k) -> 0xBB (dirty 100) -> 0 (restore empty +19900)
+            0x5F, 0x60, 0x01, 0x55, 0x60, 0xAA, 0x60, 0x01, 0x55, 0x60, 0x01, 0x54,
+            0x50, // warm SLOAD(1) after SSTORE -> 0xAA
+            0x60, 0xBB, 0x60, 0x01, 0x55, 0x5F, 0x60, 0x01, 0x55,
+            // Slot 2: 0x1111 -> 0x1111 (noop 100) -> 0x5555 (modify 2900) -> 0x1111 (restore +2800)
+            0x61, 0x11, 0x11, 0x60, 0x02, 0x55, 0x61, 0x55, 0x55, 0x60, 0x02, 0x55, 0x61, 0x11,
+            0x11, 0x60, 0x02, 0x55,
+            // Slot 3: 0x2222 -> 0 (clear +4800) -> 0x7777 (reverse clear -4800) -> 0 (clear again +4800)
+            0x5F, 0x60, 0x03, 0x55, 0x61, 0x77, 0x77, 0x60, 0x03, 0x55, 0x5F, 0x60, 0x03, 0x55,
+            // Slot 4: 0x3333 -> 0 (clear +4800) -> 0x3333 (reverse clear + restore = -4800 + 2800)
+            0x5F, 0x60, 0x04, 0x55, 0x61, 0x33, 0x33, 0x60, 0x04, 0x55,
+            // Pre-warmed EIP-2930 slot 5: first SLOAD bails to load from DB, second hits TCO warm path
+            0x60, 0x05, 0x54, 0x60, 0x05, 0x54, 0x01, 0x5F, 0x52, // mem[0] = 0x8888
+            0x61, 0x55, 0x00, 0x60, 0x05, 0x55, // warm SSTORE(5, 0x5500)
+            // DELEGATECALL child_addr (reverts -> rolls back slot 2 clear & slot 9)
+            0x5F, 0x5F, 0x5F, 0x5F, 0x73,
+        ];
+        parent_bc.extend_from_slice(child_addr.as_bytes());
+        parent_bc.extend_from_slice(&[
+            0x5A, 0xF4, 0x50, // GAS; DELEGATECALL; POP
+            // Re-read slot 2 (must still be 0x1111) and slot 9 (must be cold & 0!)
+            0x60, 0x02, 0x54, 0x60, 0x20, 0x52, 0x60, 0x09, 0x54, 0x60, 0x40, 0x52,
+            // Also verify slot 5 = 0x5500 and child revert data was 0xFA11
+            0x60, 0x05, 0x54, 0x60, 0x60, 0x52, 0x60, 0x20, 0x5F, 0x60, 0x80,
+            0x3E, // RETURNDATACOPY(0x80, 0, 32)
+            0x60, 0xC0, 0x5F, 0xF3, // RETURN(0, 192)
+        ]);
+
+        let parent_code = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(&parent_bc),
+            H256(ethrex_crypto::keccak::keccak_hash(&parent_bc)),
+        );
+        let child_code = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(&child_bc),
+            H256(ethrex_crypto::keccak::keccak_hash(&child_bc)),
+        );
+
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: 1,
+            gas_limit: 2_000_000,
+            to: TxKind::Call(parent_addr),
+            access_list: vec![(parent_addr, vec![H256::from_low_u64_be(5)])],
+            ..Default::default()
+        });
+
+        for fork in [
+            Fork::Shanghai,
+            Fork::Cancun,
+            Fork::Prague,
+            Fork::Osaka,
+            Fork::Amsterdam,
+        ] {
+            let make_db = |enable_bal: bool, enable_reads: bool| {
+                let mut db = GeneralizedDatabase::new(Arc::new(SeededStorageDb {
+                    sender,
+                    contracts: vec![
+                        (parent_addr, parent_code.clone()),
+                        (child_addr, child_code.clone()),
+                    ],
+                    storage: initial_storage.clone(),
+                }));
+                if enable_bal {
+                    db.enable_bal_recording();
+                    db.set_bal_index(1);
+                }
+                if enable_reads {
+                    db.tx_reads = Some(Default::default());
+                    db.tx_touched = Some(Default::default());
+                    db.accessed_accounts = Some(Default::default());
+                    db.track_dirty_storage = true;
+                }
+                db
+            };
+            let make_env = || {
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit: 2_000_000,
+                    block_gas_limit: 30_000_000,
+                    ..Default::default()
+                };
+                env.config.fork = fork;
+                env
+            };
+
+            for (bal, reads) in [(false, false), (true, true)] {
+                let mut db_tco = make_db(bal, reads);
+                let mut vm_tco = VM::new(
+                    make_env(),
+                    &mut db_tco,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    &NativeCrypto,
+                    None,
+                )
+                .unwrap();
+                let rep_tco = vm_tco.execute().unwrap();
+
+                let mut db_ref = make_db(bal, reads);
+                let mut vm_ref = VM::new(
+                    make_env(),
+                    &mut db_ref,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    &NativeCrypto,
+                    None,
+                )
+                .unwrap();
+                vm_ref.opcode_tracer.active = true;
+                vm_ref.opcode_tracer.cfg.disable_storage = true;
+                let rep_ref = vm_ref.execute().unwrap();
+
+                assert_eq!(rep_tco.result, rep_ref.result, "fork={fork:?} bal={bal}");
+                assert_eq!(
+                    rep_tco.gas_used, rep_ref.gas_used,
+                    "fork={fork:?} bal={bal}"
+                );
+                assert_eq!(
+                    rep_tco.gas_refunded, rep_ref.gas_refunded,
+                    "fork={fork:?} bal={bal}"
+                );
+                assert_eq!(
+                    rep_tco.state_gas_used, rep_ref.state_gas_used,
+                    "fork={fork:?} bal={bal}"
+                );
+                assert_eq!(rep_tco.output, rep_ref.output, "fork={fork:?} bal={bal}");
+                assert!(matches!(rep_tco.result, crate::errors::TxResult::Success));
+                assert_eq!(
+                    U256::from_big_endian(&rep_tco.output[0x00..0x20]),
+                    U256::from(0x8888)
+                );
+                assert_eq!(
+                    U256::from_big_endian(&rep_tco.output[0x20..0x40]),
+                    U256::from(0x1111)
+                );
+                assert_eq!(
+                    U256::from_big_endian(&rep_tco.output[0x40..0x60]),
+                    U256::zero()
+                );
+                assert_eq!(
+                    U256::from_big_endian(&rep_tco.output[0x60..0x80]),
+                    U256::from(0x5500)
+                );
+                assert_eq!(
+                    U256::from_big_endian(&rep_tco.output[0x80..0xA0]),
+                    U256::from(0xFA11)
+                );
+                assert_eq!(
+                    U256::from_big_endian(&rep_tco.output[0xA0..0xC0]),
+                    U256::from(0x3333)
+                );
+
+                if bal {
+                    assert_eq!(
+                        db_tco.take_bal(),
+                        db_ref.take_bal(),
+                        "BAL mismatch (fork={fork:?})"
+                    );
+                }
+                if reads {
+                    let r_tco = db_tco.tx_reads.as_ref().unwrap();
+                    let r_ref = db_ref.tx_reads.as_ref().unwrap();
+                    let slots_tco: BTreeMap<_, _> = r_tco.slots.iter().collect();
+                    let slots_ref: BTreeMap<_, _> = r_ref.slots.iter().collect();
+                    assert_eq!(slots_tco, slots_ref, "tx_reads.slots mismatch");
+                    let accts_tco: BTreeMap<_, _> = r_tco.accounts.iter().collect();
+                    let accts_ref: BTreeMap<_, _> = r_ref.accounts.iter().collect();
+                    assert_eq!(accts_tco, accts_ref, "tx_reads.accounts mismatch");
+                    let t_tco = db_tco.tx_touched.as_ref().unwrap();
+                    let t_ref = db_ref.tx_touched.as_ref().unwrap();
+                    assert_eq!(t_tco.slots, t_ref.slots, "tx_touched.slots mismatch");
+                    assert_eq!(
+                        t_tco.accounts, t_ref.accounts,
+                        "tx_touched.accounts mismatch"
+                    );
+                    let acc_tco: std::collections::BTreeSet<_> = db_tco
+                        .accessed_accounts
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .copied()
+                        .collect();
+                    let acc_ref: std::collections::BTreeSet<_> = db_ref
+                        .accessed_accounts
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .copied()
+                        .collect();
+                    assert_eq!(acc_tco, acc_ref, "accessed_accounts mismatch");
+                    assert_eq!(
+                        db_tco.dirty_accounts, db_ref.dirty_accounts,
+                        "dirty_accounts mismatch"
+                    );
+                    assert_eq!(
+                        db_tco.dirty_storage, db_ref.dirty_storage,
+                        "dirty_storage mismatch"
+                    );
+                    for addr in [parent_addr, child_addr] {
+                        let st_tco = db_tco
+                            .current_accounts_state
+                            .get(&addr)
+                            .map(|a| (a.status.clone(), a.exists));
+                        let st_ref = db_ref
+                            .current_accounts_state
+                            .get(&addr)
+                            .map(|a| (a.status.clone(), a.exists));
+                        assert_eq!(
+                            st_tco, st_ref,
+                            "account status/exists mismatch for {addr:?}"
+                        );
+                    }
+                    let mut upd_tco = db_tco.get_state_transitions_tx().unwrap();
+                    let mut upd_ref = db_ref.get_state_transitions_tx().unwrap();
+                    upd_tco.sort_by_key(|u| u.address);
+                    upd_ref.sort_by_key(|u| u.address);
+                    assert_eq!(upd_tco, upd_ref, "streamed state transitions mismatch");
+                }
+            }
+        }
+
+        // Exact warm no-op SSTORE stipend check (costs 100 gas, so 2300 MUST OOG and 2301 MUST succeed).
+        // Prefix gas before SSTORE: 21000 (tx) + 3 (PUSH1) + 2100 (cold SLOAD) + 2 (POP) + 2 (PUSH0) + 3 (PUSH1) = 23110.
+        let sstore_noop_stipend_bc = vec![
+            0x60, 0x01, 0x54, 0x50, // warm slot 1 (val == 0)
+            0x5F, 0x60, 0x01,
+            0x55, // warm no-op SSTORE(1, 0) -> 100 gas, requires gas_rem > 2300
+            0x00,
+        ];
+        let (rep_2300, _) = run_both_dispatchers(
+            &[(parent_addr, sstore_noop_stipend_bc.clone())],
+            parent_addr,
+            Fork::Osaka,
+            23_110 + 2_300,
+            &[],
+        );
+        assert!(
+            matches!(
+                rep_2300.result,
+                crate::errors::TxResult::Revert(VMError::ExceptionalHalt(
+                    ExceptionalHalt::OutOfGas
+                ))
+            ),
+            "warm no-op SSTORE with exactly 2300 gas remaining must OOG, got {:?}",
+            rep_2300.result
+        );
+        let (rep_2301, _) = run_both_dispatchers(
+            &[(parent_addr, sstore_noop_stipend_bc)],
+            parent_addr,
+            Fork::Osaka,
+            23_110 + 2_301,
+            &[],
+        );
+        assert!(
+            matches!(rep_2301.result, crate::errors::TxResult::Success),
+            "warm no-op SSTORE with 2301 gas remaining must succeed, got {:?}",
+            rep_2301.result
+        );
+
+        // Resident Destroyed account transitioning to DestroyedModified on warm SSTORE.
+        {
+            let destroyed_bc = vec![
+                0x60, 0x01, 0x54, 0x50, // cold SLOAD(1) -> warms slot 1
+                0x60, 0x42, 0x60, 0x01,
+                0x55, // warm SSTORE(1, 0x42) -> Destroyed -> DestroyedModified
+                0x60, 0x01, 0x54, // warm SLOAD(1) == 0x42
+                0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+            ];
+            let destroyed_code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&destroyed_bc),
+                H256(ethrex_crypto::keccak::keccak_hash(&destroyed_bc)),
+            );
+            let make_destroyed_db = || {
+                let mut db = GeneralizedDatabase::new(Arc::new(SeededStorageDb {
+                    sender,
+                    contracts: vec![(parent_addr, destroyed_code.clone())],
+                    storage: BTreeMap::new(),
+                }));
+                db.tx_reads = Some(Default::default());
+                db.tx_touched = Some(Default::default());
+                db.accessed_accounts = Some(Default::default());
+                db.track_dirty_storage = true;
+                db.get_account(parent_addr).unwrap();
+                let acc = db.current_accounts_state.get_mut(&parent_addr).unwrap();
+                acc.status = AccountStatus::Destroyed;
+                acc.exists = false;
+                acc.storage.insert(H256::from_low_u64_be(1), U256::zero());
+                db
+            };
+            let destroyed_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: 500_000,
+                to: TxKind::Call(parent_addr),
+                ..Default::default()
+            });
+            let make_destroyed_env = || {
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit: 500_000,
+                    block_gas_limit: 30_000_000,
+                    ..Default::default()
+                };
+                env.config.fork = Fork::Osaka;
+                env
+            };
+
+            let mut db_tco = make_destroyed_db();
+            let mut vm_tco = VM::new(
+                make_destroyed_env(),
+                &mut db_tco,
+                &destroyed_tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                &NativeCrypto,
+                None,
+            )
+            .unwrap();
+            let rep_tco = vm_tco.execute().unwrap();
+
+            let mut db_ref = make_destroyed_db();
+            let mut vm_ref = VM::new(
+                make_destroyed_env(),
+                &mut db_ref,
+                &destroyed_tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                &NativeCrypto,
+                None,
+            )
+            .unwrap();
+            vm_ref.opcode_tracer.active = true;
+            vm_ref.opcode_tracer.cfg.disable_storage = true;
+            let rep_ref = vm_ref.execute().unwrap();
+
+            assert_eq!(rep_tco.result, rep_ref.result);
+            assert_eq!(rep_tco.gas_used, rep_ref.gas_used);
+            assert_eq!(rep_tco.output, rep_ref.output);
+            assert_eq!(U256::from_big_endian(&rep_tco.output), U256::from(0x42));
+            let acc_tco = db_tco.current_accounts_state.get(&parent_addr).unwrap();
+            let acc_ref = db_ref.current_accounts_state.get(&parent_addr).unwrap();
+            assert_eq!(acc_tco.status, AccountStatus::DestroyedModified);
+            assert_eq!(acc_tco.status, acc_ref.status);
+            assert_eq!(acc_tco.exists, acc_ref.exists);
+            assert_eq!(db_tco.dirty_storage, db_ref.dirty_storage);
+            let accts_tco: BTreeMap<_, _> =
+                db_tco.tx_reads.as_ref().unwrap().accounts.iter().collect();
+            let accts_ref: BTreeMap<_, _> =
+                db_ref.tx_reads.as_ref().unwrap().accounts.iter().collect();
+            assert_eq!(accts_tco, accts_ref);
+            let mut upd_tco = db_tco.get_state_transitions_tx().unwrap();
+            let mut upd_ref = db_ref.get_state_transitions_tx().unwrap();
+            upd_tco.sort_by_key(|u| u.address);
+            upd_ref.sort_by_key(|u| u.address);
+            assert_eq!(upd_tco, upd_ref);
+        }
+
+        // Warm, resident SLOAD at 99 vs 100 gas AND warm, resident SSTORE passing stipend (5000 gas)
+        // but failing its 20,000 write charge — pre-seeded as resident in `current_accounts_state`
+        // with EMPTY BAL and `tx_reads` before opcode entry so TCO genuinely enters the warm
+        // resident fast paths (and no prior SLOAD hides a missing BAL/tx_reads read!).
+        {
+            let run_tco_vs_fast_storage_oog =
+                |bc: &[u8],
+                 gas_limit: u64,
+                 access_list: Vec<(Address, Vec<H256>)>,
+                 resident_slots: &[(H256, U256)]| {
+                    let code = Code::from_bytecode_unchecked(
+                        Bytes::copy_from_slice(bc),
+                        H256(ethrex_crypto::keccak::keccak_hash(bc)),
+                    );
+                    let tx_oog = Transaction::EIP1559Transaction(EIP1559Transaction {
+                        chain_id: 1,
+                        nonce: 0,
+                        max_priority_fee_per_gas: 0,
+                        max_fee_per_gas: 1,
+                        gas_limit,
+                        to: TxKind::Call(parent_addr),
+                        access_list,
+                        ..Default::default()
+                    });
+                    let make_oog_db = || {
+                        let mut db = GeneralizedDatabase::new(Arc::new(SeededStorageDb {
+                            sender,
+                            contracts: vec![(parent_addr, code.clone())],
+                            storage: initial_storage.clone(),
+                        }));
+                        // Pre-populate parent_addr with resident storage slots BEFORE enabling
+                        // BAL and tx_reads so both trackers start completely empty.
+                        db.get_account(parent_addr).unwrap();
+                        let acc = db.current_accounts_state.get_mut(&parent_addr).unwrap();
+                        for &(k, v) in resident_slots {
+                            acc.storage.insert(k, v);
+                        }
+                        db.enable_bal_recording();
+                        db.set_bal_index(1);
+                        db.tx_reads = Some(Default::default());
+                        db
+                    };
+                    let make_oog_env = || {
+                        let mut env = Environment {
+                            origin: sender,
+                            gas_limit,
+                            block_gas_limit: 30_000_000,
+                            ..Default::default()
+                        };
+                        env.config.fork = Fork::Osaka;
+                        env
+                    };
+
+                    let mut db_tco = make_oog_db();
+                    let mut vm_tco = VM::new(
+                        make_oog_env(),
+                        &mut db_tco,
+                        &tx_oog,
+                        crate::tracing::LevmCallTracer::disabled(),
+                        VMType::L1,
+                        &NativeCrypto,
+                        None,
+                    )
+                    .unwrap();
+                    vm_tco.prepare_execution().unwrap();
+                    let res_tco = vm_tco.run_dispatch_tco().unwrap();
+
+                    let mut db_fast = make_oog_db();
+                    let mut vm_fast = VM::new(
+                        make_oog_env(),
+                        &mut db_fast,
+                        &tx_oog,
+                        crate::tracing::LevmCallTracer::disabled(),
+                        VMType::L1,
+                        &NativeCrypto,
+                        None,
+                    )
+                    .unwrap();
+                    vm_fast.prepare_execution().unwrap();
+                    let res_fast = vm_fast.run_dispatch_fast().unwrap();
+
+                    assert_eq!(res_tco, res_fast);
+                    let bal_tco = db_tco.take_bal().unwrap();
+                    let bal_fast = db_fast.take_bal().unwrap();
+                    assert_eq!(bal_tco, bal_fast, "BAL mismatch at gas_limit={gas_limit}");
+                    let bal_reads: Vec<U256> = bal_tco
+                        .accounts()
+                        .iter()
+                        .find(|a| a.address == parent_addr)
+                        .map(|a| a.storage_reads.clone())
+                        .unwrap_or_default();
+                    let slots_tco: BTreeMap<_, _> = db_tco
+                        .tx_reads
+                        .as_ref()
+                        .unwrap()
+                        .slots
+                        .iter()
+                        .map(|(&k, &v)| (k, v))
+                        .collect();
+                    let slots_fast: BTreeMap<_, _> = db_fast
+                        .tx_reads
+                        .as_ref()
+                        .unwrap()
+                        .slots
+                        .iter()
+                        .map(|(&k, &v)| (k, v))
+                        .collect();
+                    assert_eq!(
+                        slots_tco, slots_fast,
+                        "tx_reads.slots mismatch at gas_limit={gas_limit}"
+                    );
+                    (res_tco, bal_reads, slots_tco)
+                };
+
+            // Warm, resident slot 5 (0x4444): tx intrinsic = 21000 + 2400 + 1900 = 25300.
+            // PUSH1 5 (3) + SLOAD (100) + STOP (0) -> 99 gas at SLOAD = 25402, 100 gas = 25403.
+            let slot5 = H256::from_low_u64_be(5);
+            let warm_sload_bc = [0x60u8, 0x05, 0x54, 0x00];
+            let al5 = vec![(parent_addr, vec![slot5])];
+            let (res_99, bal_reads_99, slots_99) = run_tco_vs_fast_storage_oog(
+                &warm_sload_bc,
+                25_300 + 3 + 99,
+                al5.clone(),
+                &[(slot5, U256::from(0x4444))],
+            );
+            assert!(matches!(
+                res_99.result,
+                crate::errors::TxResult::Revert(VMError::ExceptionalHalt(
+                    ExceptionalHalt::OutOfGas
+                ))
+            ));
+            assert!(
+                !bal_reads_99.contains(&U256::from(5)),
+                "99-gas warm resident SLOAD OOG must NOT record slot 5 in BAL"
+            );
+            assert!(
+                !slots_99.contains_key(&(parent_addr, slot5)),
+                "99-gas warm resident SLOAD OOG must NOT record slot 5 in tx_reads"
+            );
+
+            let (res_100, bal_reads_100, slots_100) = run_tco_vs_fast_storage_oog(
+                &warm_sload_bc,
+                25_300 + 3 + 100,
+                al5,
+                &[(slot5, U256::from(0x4444))],
+            );
+            assert!(matches!(res_100.result, crate::errors::TxResult::Success));
+            assert_eq!(bal_reads_100, vec![U256::from(5)]);
+            assert_eq!(
+                slots_100.get(&(parent_addr, slot5)),
+                Some(&U256::from(0x4444))
+            );
+
+            // Warm, resident slot 1 (val == 0) with NO preceding SLOAD:
+            // SSTORE(1, 0x99) enters `sstore_warm_pre_amsterdam` with 5000 gas (> 2300 stipend,
+            // < 20000 write cost), bails to canonical `OpSStoreHandler`, and MUST record the
+            // implicit read in BOTH BAL and `tx_reads.slots` despite halting with OutOfGas.
+            let slot1 = H256::from_low_u64_be(1);
+            let sstore_fail_write_bc = [0x60u8, 0x99, 0x60, 0x01, 0x55, 0x00];
+            let al1 = vec![(parent_addr, vec![slot1])];
+            let (res_ss, bal_reads_ss, slots_ss) = run_tco_vs_fast_storage_oog(
+                &sstore_fail_write_bc,
+                25_300 + 6 + 5_000,
+                al1,
+                &[(slot1, U256::zero())],
+            );
+            assert!(matches!(
+                res_ss.result,
+                crate::errors::TxResult::Revert(VMError::ExceptionalHalt(
+                    ExceptionalHalt::OutOfGas
+                ))
+            ));
+            assert_eq!(bal_reads_ss, vec![U256::from(1)]);
+            assert_eq!(slots_ss.get(&(parent_addr, slot1)), Some(&U256::zero()));
+        }
+
+        // Interleaved env opcodes (COINBASE/TIMESTAMP/PREVRANDAO/GASLIMIT) + warm SLOAD in one TCO
+        // chain, tested with BOTH tx_reads=None (TCO fast path) and tx_reads=Some (bails to record
+        // BlockEnvReads flags), with nonzero coinbase/timestamp/prev_randao/gaslimit.
+        {
+            let env_before_warm_sload = vec![
+                0x60, 0x02, 0x54,
+                0x50, // cold SLOAD(2); POP -> warms & populates slot 2 (0x1111)
+                0x41, 0x5F, 0x52, // COINBASE -> mem[0x00]
+                0x42, 0x60, 0x20, 0x52, // TIMESTAMP -> mem[0x20]
+                0x44, 0x60, 0x40, 0x52, // PREVRANDAO -> mem[0x40]
+                0x45, 0x60, 0x60, 0x52, // GASLIMIT -> mem[0x60]
+                0x60, 0x02, 0x54, 0x60, 0x80, 0x52, // warm SLOAD(2) -> mem[0x80]
+                0x60, 0xA0, 0x5F, 0xF3, // RETURN(0, 160)
+            ];
+            let env_code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&env_before_warm_sload),
+                H256(ethrex_crypto::keccak::keccak_hash(&env_before_warm_sload)),
+            );
+            let env_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: 500_000,
+                to: TxKind::Call(parent_addr),
+                ..Default::default()
+            });
+            let coinbase = Address::from_low_u64_be(0xC01B);
+            let timestamp = 1_750_000_123u64;
+            let prev_randao_nonuniform = H256::from(core::array::from_fn(|i| {
+                (i as u8).wrapping_mul(7).wrapping_add(1)
+            }));
+            let block_gas_limit = 36_000_000u64;
+
+            for prev_randao_opt in [Some(prev_randao_nonuniform), None] {
+                let make_header_env = || {
+                    let mut env = Environment {
+                        origin: sender,
+                        coinbase,
+                        timestamp,
+                        prev_randao: prev_randao_opt,
+                        block_gas_limit,
+                        gas_limit: 500_000,
+                        ..Default::default()
+                    };
+                    env.config.fork = Fork::Osaka;
+                    env
+                };
+
+                for enable_tx_reads in [false, true] {
+                    let make_env_db = || {
+                        let mut db = GeneralizedDatabase::new(Arc::new(SeededStorageDb {
+                            sender,
+                            contracts: vec![(parent_addr, env_code.clone())],
+                            storage: initial_storage.clone(),
+                        }));
+                        if enable_tx_reads {
+                            db.tx_reads = Some(Default::default());
+                        }
+                        db
+                    };
+
+                    let mut db_tco = make_env_db();
+                    let mut vm_tco = VM::new(
+                        make_header_env(),
+                        &mut db_tco,
+                        &env_tx,
+                        crate::tracing::LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                    )
+                    .unwrap();
+                    vm_tco.prepare_execution().unwrap();
+                    let res_tco = vm_tco.run_dispatch_tco().unwrap();
+
+                    let mut db_fast = make_env_db();
+                    let mut vm_fast = VM::new(
+                        make_header_env(),
+                        &mut db_fast,
+                        &env_tx,
+                        crate::tracing::LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                    )
+                    .unwrap();
+                    vm_fast.prepare_execution().unwrap();
+                    let res_fast = vm_fast.run_dispatch_fast().unwrap();
+
+                    assert_eq!(
+                        res_tco, res_fast,
+                        "prev_randao={prev_randao_opt:?} enable_tx_reads={enable_tx_reads}"
+                    );
+                    assert_eq!(
+                        U256::from_big_endian(&res_tco.output[0x00..0x20]),
+                        u256_from_20_be(&coinbase.0)
+                    );
+                    assert_eq!(
+                        U256::from_big_endian(&res_tco.output[0x20..0x40]),
+                        U256::from(timestamp)
+                    );
+                    let expected_randao_bytes = prev_randao_opt.map_or([0u8; 32], |h| h.0);
+                    assert_eq!(
+                        &res_tco.output[0x40..0x60],
+                        &expected_randao_bytes[..],
+                        "PREVRANDAO raw big-endian bytes mismatch"
+                    );
+                    assert_eq!(
+                        U256::from_big_endian(&res_tco.output[0x60..0x80]),
+                        U256::from(block_gas_limit)
+                    );
+                    assert_eq!(
+                        U256::from_big_endian(&res_tco.output[0x80..0xA0]),
+                        U256::from(0x1111)
+                    );
+                    if enable_tx_reads {
+                        let expected_env = crate::db::gen_db::BlockEnvReads {
+                            used_coinbase: true,
+                            used_timestamp: true,
+                            used_prevrandao: true,
+                            used_gaslimit: true,
+                        };
+                        assert_eq!(db_tco.tx_reads.as_ref().unwrap().env, expected_env);
+                        assert_eq!(db_fast.tx_reads.as_ref().unwrap().env, expected_env);
+                    }
+                }
+            }
+        }
+
+        // Exact OOG / stipend / staticcall / underflow boundaries for warm SLOAD & SSTORE.
+        let sstore_stipend_bc = vec![
+            0x60, 0x01, 0x54, 0x50, // warm slot 1 (2100 + 3 + 2 = 2105)
+            0x60, 0x01, 0x60, 0x01, 0x55, // warm SSTORE(1, 1) (20000 gas, stipend 2300)
+            0x00,
+        ];
+        // Sweep around stipend (21000 + 2105 + 6 + 2300 = 25411) and full cost (21000 + 2111 + 20000 = 43111)
+        for gas in (25_405..25_420).chain(43_105..43_120) {
+            run_both_dispatchers(
+                &[(parent_addr, sstore_stipend_bc.clone())],
+                parent_addr,
+                Fork::Osaka,
+                gas,
+                &[],
+            );
+        }
+        // Static SSTORE after warm SLOAD must fault OpcodeNotAllowedInStaticContext.
+        let static_sstore_callee = vec![
+            0x60, 0x01, 0x54, 0x50, // SLOAD(1) (warm)
+            0x60, 0x01, 0x60, 0x01, 0x55, // SSTORE(1, 1) -> static fault
+        ];
+        let mut static_caller = vec![0x5F, 0x5F, 0x5F, 0x5F, 0x73];
+        static_caller.extend_from_slice(child_addr.as_bytes());
+        static_caller.extend_from_slice(&[0x5A, 0xFA, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3]);
+        let (rep, _) = run_both_dispatchers(
+            &[
+                (parent_addr, static_caller),
+                (child_addr, static_sstore_callee),
+            ],
+            parent_addr,
+            Fork::Osaka,
+            500_000,
+            &[],
+        );
+        assert_eq!(U256::from_big_endian(&rep.output), U256::zero());
+
+        // Interleaved SLOAD + TSTORE + TLOAD + SSTORE (exercises cache invalidation on TSTORE).
+        let interleaved = vec![
+            0x60, 0x01, 0x54, 0x50, // warm slot 1
+            0x60, 0x01, 0x54, // warm SLOAD(1) -> populates last_slot_ptr
+            0x60, 0x77, 0x60, 0x01, 0x5D, // TSTORE(1, 0x77)
+            0x60, 0x01, 0x5C, // TLOAD(1) == 0x77
+            0x01, // add
+            0x60, 0x01, 0x55, // warm SSTORE(1, 0x77)
+            0x60, 0x01, 0x54, // warm SLOAD(1) == 0x77
+            0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+        ];
+        let (rep, _) = run_both_dispatchers(
+            &[(parent_addr, interleaved)],
+            parent_addr,
+            Fork::Osaka,
+            500_000,
+            &[],
+        );
+        assert_eq!(U256::from_big_endian(&rep.output), U256::from(0x77));
+    }
+
+    #[test]
+    fn tco_matches_canonical_on_return_and_revert_edges_and_create() {
+        let target = Address::from_low_u64_be(0x7301);
+
+        // 1. RETURN(U256::MAX, 0) and REVERT(U256::MAX, 0): len=0 ignores offset.
+        let mut ret_zero_max_off = vec![0x5F, 0x7F];
+        ret_zero_max_off.extend_from_slice(&[0xFF; 32]);
+        ret_zero_max_off.push(0xF3);
+
+        let mut rev_zero_max_off = vec![0x5F, 0x7F];
+        rev_zero_max_off.extend_from_slice(&[0xFF; 32]);
+        rev_zero_max_off.push(0xFD);
+
+        // 2. In-bounds unaligned RETURN(3, 17) & REVERT(3, 17) over 32 distinct nonzero bytes
+        //    (both top-level and inside a child frame with nonzero memory base), plus OOB & underflow.
+        let distinct_word: [u8; 32] = core::array::from_fn(|i| (i as u8) + 1);
+        let expected_unaligned: Vec<u8> = distinct_word[3..20].to_vec();
+
+        let mut ret_inbounds = vec![0x7F];
+        ret_inbounds.extend_from_slice(&distinct_word);
+        ret_inbounds.extend_from_slice(&[0x5F, 0x52, 0x60, 0x11, 0x60, 0x03, 0xF3]);
+
+        let mut rev_inbounds = vec![0x7F];
+        rev_inbounds.extend_from_slice(&distinct_word);
+        rev_inbounds.extend_from_slice(&[0x5F, 0x52, 0x60, 0x11, 0x60, 0x03, 0xFD]);
+
+        let ret_oob = vec![0x60, 0x40, 0x60, 0x20, 0xF3];
+        let rev_oob = vec![0x60, 0x40, 0x60, 0x20, 0xFD];
+        let ret_underflow = vec![0x5F, 0xF3];
+        let rev_underflow = vec![0x5F, 0xFD];
+
+        for fork in [Fork::Shanghai, Fork::Cancun, Fork::Osaka, Fork::Amsterdam] {
+            let (ret_rep, _) = run_both_dispatchers(
+                &[(target, ret_inbounds.clone())],
+                target,
+                fork,
+                200_000,
+                &[],
+            );
+            assert!(matches!(ret_rep.result, crate::errors::TxResult::Success));
+            assert_eq!(ret_rep.output.as_ref(), expected_unaligned.as_slice());
+
+            let (rev_rep, _) = run_both_dispatchers(
+                &[(target, rev_inbounds.clone())],
+                target,
+                fork,
+                200_000,
+                &[],
+            );
+            assert!(matches!(
+                rev_rep.result,
+                crate::errors::TxResult::Revert(VMError::RevertOpcode)
+            ));
+            assert_eq!(rev_rep.output.as_ref(), expected_unaligned.as_slice());
+
+            for bc in [
+                &ret_zero_max_off,
+                &rev_zero_max_off,
+                &ret_oob,
+                &rev_oob,
+                &ret_underflow,
+                &rev_underflow,
+            ] {
+                run_both_dispatchers(&[(target, bc.clone())], target, fork, 200_000, &[]);
+            }
+        }
+
+        // Child-frame nonzero memory base: parent grows memory to 0x80 first, then STATICCALLs
+        // child running unaligned RETURN(3, 17) and child running unaligned REVERT(3, 17),
+        // returning both 17-byte payloads concatenated (34 bytes).
+        let child_ret_addr = Address::from_low_u64_be(0x7302);
+        let child_rev_addr = Address::from_low_u64_be(0x7303);
+        let mut parent_child_exit = vec![
+            0x60, 0xAA, 0x60, 0x60,
+            0x52, // grow parent memory to 0x80 -> child current_base >= 128
+            0x60, 0x11, 0x5F, 0x5F, 0x5F, 0x73,
+        ];
+        parent_child_exit.extend_from_slice(child_ret_addr.as_bytes());
+        parent_child_exit.extend_from_slice(&[
+            0x5A, 0xFA, 0x50, // STATICCALL child_ret -> mem[0..17]
+            0x60, 0x11, 0x60, 0x11, 0x5F, 0x5F, 0x73,
+        ]);
+        parent_child_exit.extend_from_slice(child_rev_addr.as_bytes());
+        parent_child_exit.extend_from_slice(&[
+            0x5A, 0xFA, 0x50, // STATICCALL child_rev -> mem[17..34]
+            0x60, 0x22, 0x5F, 0xF3, // RETURN(0, 34)
+        ]);
+        let (child_rep, _) = run_both_dispatchers(
+            &[
+                (target, parent_child_exit),
+                (child_ret_addr, ret_inbounds),
+                (child_rev_addr, rev_inbounds),
+            ],
+            target,
+            Fork::Osaka,
+            500_000,
+            &[],
+        );
+        assert!(matches!(child_rep.result, crate::errors::TxResult::Success));
+        assert_eq!(&child_rep.output[0..17], expected_unaligned.as_slice());
+        assert_eq!(&child_rep.output[17..34], expected_unaligned.as_slice());
+
+        // 3. Deferred gas debt right before RETURN(0, 0) / REVERT(0, 0) must yield OutOfGas!
+        for op in [0xF3u8, 0xFDu8] {
+            let bc = vec![0x5F, 0x5F, op]; // PUSH0 (2) + PUSH0 (2) + RETURN/REVERT (0) = 4 gas
+            for gas in 21_000..21_010 {
+                run_both_dispatchers(&[(target, bc.clone())], target, Fork::Osaka, gas, &[]);
+            }
+        }
+
+        // 4. CREATE deploying runtime code via in-TCO RETURN(0, 3) (valid vs 0xEF invalid prefix).
+        let create_valid = vec![
+            // Initcode: PUSH3 0x600100; PUSH0; MSTORE; PUSH1 3; PUSH1 29; RETURN
+            // Bytes: 62 60 01 00 5F 52 60 03 60 1D F3 (11 bytes)
+            0x6A, 0x62, 0x60, 0x01, 0x00, 0x5F, 0x52, 0x60, 0x03, 0x60, 0x1D, 0xF3, 0x60, 0xA8,
+            0x1B, // SHL 168 (21*8)
+            0x5F, 0x52, // MSTORE(0, initcode)
+            0x60, 0x0B, 0x5F, 0x5F, 0xF0, // CREATE(0, 0, 11)
+            0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+        ];
+        let create_ef_prefix = vec![
+            // Initcode returning 0xEF0000 -> InvalidContractPrefix via handle_opcode_result
+            0x6A, 0x62, 0xEF, 0x00, 0x00, 0x5F, 0x52, 0x60, 0x03, 0x60, 0x1D, 0xF3, 0x60, 0xA8,
+            0x1B, 0x5F, 0x52, 0x60, 0x0B, 0x5F, 0x5F, 0xF0, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+        ];
+        for fork in [Fork::Prague, Fork::Osaka, Fork::Amsterdam] {
+            let (rep_ok, _) = run_both_dispatchers(
+                &[(target, create_valid.clone())],
+                target,
+                fork,
+                1_000_000,
+                &[],
+            );
+            assert_ne!(U256::from_big_endian(&rep_ok.output), U256::zero());
+
+            let (rep_ef, _) = run_both_dispatchers(
+                &[(target, create_ef_prefix.clone())],
+                target,
+                fork,
+                1_000_000,
+                &[],
+            );
+            assert_eq!(U256::from_big_endian(&rep_ef.output), U256::zero());
+        }
+
+        // 5. Offsets > u32::MAX (0x1_0000_0000) for KECCAK256 / RETURN / REVERT must bail to
+        //    canonical VeryLargeNumber even for nonzero lengths.
+        for op in [0x20u8, 0xF3u8, 0xFDu8] {
+            let bc = vec![0x60, 0x01, 0x64, 0x01, 0x00, 0x00, 0x00, 0x00, op];
+            run_both_dispatchers(&[(target, bc)], target, Fork::Osaka, 200_000, &[]);
+        }
+    }
+
+    #[test]
+    fn tco_refreshes_cached_base_after_cancel_callback_before_keccak_and_return() {
+        let sender = Address::from_low_u64_be(0x1001);
+        let target = Address::from_low_u64_be(0x7401);
+
+        // Pre-populated memory [0..64], then taken JUMP (polls cancel_check which grows a retained
+        // Memory clone to force Vec reallocation while returning false), then immediately in-bounds
+        // native KECCAK256(0, 64) + MSTORE(0, hash) + RETURN(0, 32).
+        let bc = vec![
+            0x60, 0x03, 0x56, // PUSH1 3; JUMP (taken jump -> check_cancelled_cold)
+            0x5B, // JUMPDEST (pc = 3)
+            0x60, 0x40, 0x5F, 0x20, // KECCAK256(0, 64) — immediately reads cached_base!
+            0x5F, 0x52, // MSTORE(0, hash)
+            0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32) — immediately reads cached_base!
+        ];
+        let code = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(&bc),
+            H256(ethrex_crypto::keccak::keccak_hash(&bc)),
+        );
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: 1,
+            gas_limit: 500_000,
+            to: TxKind::Call(target),
+            ..Default::default()
+        });
+        let make_env = || {
+            let mut env = Environment {
+                origin: sender,
+                gas_limit: 500_000,
+                block_gas_limit: 30_000_000,
+                ..Default::default()
+            };
+            env.config.fork = Fork::Osaka;
+            env
+        };
+
+        // Run TCO path with cancel_check that reallocates the shared memory Vec<u8> via a retained clone.
+        let mut db_tco = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+            sender,
+            contracts: vec![(target, code.clone())],
+        }));
+        let mut vm_tco = VM::new(
+            make_env(),
+            &mut db_tco,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_tco.prepare_execution().unwrap();
+        let initial_bytes: [u8; 64] =
+            core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
+        let replacement_bytes: [u8; 64] =
+            core::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(9));
+        vm_tco
+            .current_call_frame
+            .memory
+            .store_data(0, &initial_bytes)
+            .unwrap();
+        let addr_before = vm_tco.current_call_frame.memory.buffer_addr();
+        thread_local! {
+            static RETAINED_MEM: std::cell::RefCell<Option<crate::memory::Memory>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        RETAINED_MEM.with(|cell| {
+            *cell.borrow_mut() = Some(vm_tco.current_call_frame.memory.clone());
+        });
+        let realloc_cb = || {
+            RETAINED_MEM.with(|cell| {
+                if let Some(m) = cell.borrow_mut().as_mut() {
+                    // Allocate a fresh Vec<u8> while the old buffer is still live so the
+                    // replacement is guaranteed to sit at a distinct address on every allocator,
+                    // then swap it in with distinct bytes to prove cached_base is refreshed.
+                    let replacement = replacement_bytes.to_vec();
+                    let old_buf = std::mem::replace(&mut *m.buffer.borrow_mut(), replacement);
+                    assert_ne!(old_buf.as_ptr().addr(), m.buffer.borrow().as_ptr().addr());
+                    drop(old_buf);
+                }
+            });
+            false
+        };
+        vm_tco.cancel_check = Some(&realloc_cb);
+        let res_tco = vm_tco.run_dispatch_tco().unwrap();
+        RETAINED_MEM.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        let addr_after = vm_tco.current_call_frame.memory.buffer_addr();
+        assert_ne!(
+            addr_before, addr_after,
+            "test must swap in a distinct backing Vec<u8> inside cancel_check"
+        );
+
+        // Run canonical run_dispatch_fast on the replacement memory contents for exact gas/output parity.
+        let mut db_fast = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+            sender,
+            contracts: vec![(target, code)],
+        }));
+        let mut vm_fast = VM::new(
+            make_env(),
+            &mut db_fast,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_fast.prepare_execution().unwrap();
+        vm_fast
+            .current_call_frame
+            .memory
+            .store_data(0, &replacement_bytes)
+            .unwrap();
+        let res_fast = vm_fast.run_dispatch_fast().unwrap();
+
+        assert_eq!(res_tco, res_fast);
+        assert_eq!(
+            res_tco.output.as_ref(),
+            &ethrex_crypto::keccak::keccak_hash(replacement_bytes)[..]
+        );
     }
 }
