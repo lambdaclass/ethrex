@@ -397,7 +397,6 @@ fn long_item_header(
 ///
 /// The short forms, which almost every item uses, take one bounds-checked split each;
 /// no length is computed with arithmetic that could overflow, and nothing indexes.
-#[inline(always)]
 pub fn decode_rlp_item(data: &[u8]) -> Result<(bool, &[u8], &[u8]), RLPDecodeError> {
     let (first, rest) = data.split_first().ok_or(RLPDecodeError::InvalidLength)?;
     let first_byte = *first;
@@ -442,7 +441,6 @@ pub fn decode_rlp_item(data: &[u8]) -> Result<(bool, &[u8], &[u8]), RLPDecodeErr
 /// It returns a 2-element tuple with the following elements:
 /// - The payload of the item, including its prefix.
 /// - The remaining bytes after the item.
-#[inline(always)]
 pub fn get_item_with_prefix(data: &[u8]) -> Result<(&[u8], &[u8]), RLPDecodeError> {
     let (&first_byte, rest) = data.split_first().ok_or(RLPDecodeError::InvalidLength)?;
     // The length of the whole item, prefix included. In the short forms it follows from
