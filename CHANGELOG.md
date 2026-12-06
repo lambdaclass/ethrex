@@ -14,6 +14,8 @@
 
 ### 2026-12-06
 
+- Use RocksDB hybrid Ribbon filters on the bottommost level (`L6`, `bloom_before_level = 6`, 10-bit Bloom equivalent) with `optimize_filters_for_memory = true` for `account_trie_nodes`, `storage_trie_nodes`, `account_flatkeyvalue`, and `storage_flatkeyvalue` (opt-out back to plain Bloom via `ETHREX_ROCKSDB_RIBBON_FILTER=0`), trimming L6 filter memory by ~28.6% (~1.5 GiB freed inside the bounded HyperClockCache on 32 GiB mainnet nodes) while keeping L0–L5 and steady-state L0→base drain on fast Bloom and preserving bidirectional Bloom/Ribbon SST compatibility.
+
 - On Linux, lower CPU (`nice +19`) and I/O (`IOPRIO_CLASS_IDLE`) priority on RocksDB's process-wide default `Env` `LOW` background compaction thread pool after opening the database (leaving the `HIGH` memtable-flush pool at normal priority; process-wide opt-out at startup via `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY=0`), so background compactions yield to foreground `newPayload` bursts and cut tail latency across both high-core and low-core hosts.
 
 - Recover a long EIP-7702 authorization list's authorities in parallel before Amsterdam (which charges each authorization's gas as it is applied, so its lists stay recovered one at a time): execution recovers 64 or more on up to eight threads that it works alongside, claiming 16 at a time so a busy host is never slower than one recovery at a time, and a warming run on the rayon pool splits 8 or more over the pool; each authorization is then applied in order exactly as before. The block warmer pre-recovers up to 768 authorizations per block (was 256), a batch of 8 or more in parallel on its pool, and an authorization's signed message is encoded on the stack.
