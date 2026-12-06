@@ -8112,26 +8112,6 @@ impl Store {
     /// - Any orphaned diff layer whose base was overwritten on disk is rejected (matching
     ///   [`Self::has_state_root`] and [`Self::pin_state`]).
     pub fn open_trie_read_context(&self, state_root: H256) -> Result<TrieReadContext, StoreError> {
-        if state_root == EMPTY_TRIE_HASH {
-            let cache = self.gated_snapshot(state_root)?;
-            let disk = self.backend.begin_snapshot_read()?;
-            let commit_generation = self.trie_commits.generation();
-            let read_view: Arc<dyn StorageReadView> =
-                if disk_state_root(disk.as_ref())? == EMPTY_TRIE_HASH {
-                    disk
-                } else {
-                    Arc::new(EmptyReadView)
-                };
-            return Ok(TrieReadContext {
-                store: self.clone(),
-                state_root,
-                read_view,
-                cache,
-                last_written: Vec::new(),
-                commit_generation,
-                live_reads_safe: false,
-            });
-        }
         self.pending_trie_roots.wait_until_ready(state_root)?;
         let mut attempts = 0u32;
         loop {
@@ -8158,6 +8138,29 @@ impl Store {
                 continue;
             }
             let disk_root = disk_state_root(disk.as_ref())?;
+            // Check empty-root ancestry FIRST: both `EMPTY_TRIE_HASH` itself and any in-memory
+            // branch descending from `EMPTY_TRIE_HASH` must disable flat-KV and live-read cache
+            // reuse (even when `disk_root == EMPTY_TRIE_HASH`, so stale disk flat-KV rows from a
+            // previously-emptied state never leak into recreated accounts). When `disk_root ==
+            // EMPTY_TRIE_HASH`, preserve the commit-checked `disk` snapshot so pre-seeded storage
+            // tries on an empty-account store remain readable; when `disk_root != EMPTY_TRIE_HASH`,
+            // isolate with `EmptyReadView`.
+            if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
+                let read_view: Arc<dyn StorageReadView> = if disk_root == EMPTY_TRIE_HASH {
+                    disk
+                } else {
+                    Arc::new(EmptyReadView)
+                };
+                return Ok(TrieReadContext {
+                    store: self.clone(),
+                    state_root,
+                    read_view,
+                    cache: trie_cache,
+                    last_written: Vec::new(),
+                    commit_generation: start.generation,
+                    live_reads_safe: false,
+                });
+            }
             let reaches_disk_root = trie_cache.chain_passes_through(state_root, disk_root);
             let reaches_overlay_pivot = trie_cache.overlay().is_some_and(|overlay| {
                 trie_cache.overlay_serves(state_root)
@@ -8166,31 +8169,31 @@ impl Store {
             #[cfg(test)]
             let reaches_disk_root = reaches_disk_root || FLAT_READ_CHECKS_OFF.get();
             if reaches_disk_root || reaches_overlay_pivot {
+                // For an uncached overlay pivot (`!reaches_disk_root && !trie_cache.contains(state_root)`),
+                // verify that the overlay actually reconstructs `state_root` (matching
+                // `has_state_root` and `pin_state`).
+                if !reaches_disk_root && !trie_cache.contains(state_root) {
+                    let check_trie = self.open_state_trie_shared(
+                        state_root,
+                        disk.clone(),
+                        trie_cache.clone(),
+                        Vec::new(),
+                    )?;
+                    if !trie_holds_root(&check_trie, state_root)? {
+                        return Err(StoreError::Custom(format!(
+                            "cannot read state {state_root:#x}: overlay does not reconstruct root"
+                        )));
+                    }
+                }
+                let live_reads_safe = reaches_disk_root && trie_cache.overlay().is_none();
                 return Ok(TrieReadContext {
                     store: self.clone(),
                     state_root,
                     read_view: disk,
-                    cache: trie_cache.clone(),
+                    cache: trie_cache,
                     last_written,
                     commit_generation: start.generation,
-                    // Live flat-KV point reads are only safe to trust when `state_root` reaches
-                    // `disk_root` directly and NO deep-reorg overlay is installed (since
-                    // `TrieWrapper` consults an installed overlay for every cached layer root).
-                    live_reads_safe: reaches_disk_root && trie_cache.overlay().is_none(),
-                });
-            }
-            // Self-contained in-memory layer chain terminating at `EMPTY_TRIE_HASH` on a store
-            // whose disk holds an unrelated non-empty root: serve strictly from memory with no
-            // disk/flat-KV fallthrough.
-            if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
-                return Ok(TrieReadContext {
-                    store: self.clone(),
-                    state_root,
-                    read_view: Arc::new(EmptyReadView),
-                    cache: trie_cache,
-                    last_written: Vec::new(),
-                    commit_generation: start.generation,
-                    live_reads_safe: false,
+                    live_reads_safe,
                 });
             }
             return Err(StoreError::Custom(format!(
@@ -8439,8 +8442,46 @@ impl Store {
             disk: read_view,
         }) = self.try_bind_flat_reads(state_root)?
         else {
-            return Ok(None);
+            // Self-contained in-memory layer chain descending from `EMPTY_TRIE_HASH` on a store
+            // whose disk holds an unrelated non-empty root: pin strictly against the in-memory
+            // layers with `EmptyReadView` and flat-KV disabled so VM execution and merkleization
+            // (`open_trie_read_context`) read the exact same isolated state.
+            let cache = self.gated_snapshot(state_root)?;
+            if !cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
+                return Ok(None);
+            }
+            let read_view: Arc<dyn StorageReadView> = Arc::new(EmptyReadView);
+            let last_written = Vec::new();
+            let state_trie = self.open_state_trie_shared(
+                state_root,
+                read_view.clone(),
+                cache.clone(),
+                last_written.clone(),
+            )?;
+            if !trie_holds_root(&state_trie, state_root)? {
+                return Ok(None);
+            }
+            return Ok(Some(PinnedState {
+                id: NEXT_PINNED_STATE_ID.fetch_add(1, Ordering::Relaxed),
+                state_root,
+                read_view,
+                cache,
+                last_written,
+                flat_bound: false,
+                fkv_complete: false,
+                state_trie,
+                reads: None,
+            }));
         };
+        // Even when `disk_root == EMPTY_TRIE_HASH`, an in-memory descendant of `EMPTY_TRIE_HASH`
+        // must disable flat-KV so stale flat-KV rows from a previously-emptied disk state never
+        // leak into recreated accounts.
+        let (last_written, flat_bound, fkv_complete) =
+            if cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
+                (Vec::new(), false, false)
+            } else {
+                (last_written, true, fkv_complete)
+            };
         let state_trie = self.open_state_trie_shared(
             state_root,
             read_view.clone(),
@@ -8456,7 +8497,7 @@ impl Store {
             read_view,
             cache,
             last_written,
-            flat_bound: true,
+            flat_bound,
             fkv_complete,
             state_trie,
             reads: None,
@@ -19343,6 +19384,18 @@ mod sync_read_tests {
             !c1_ctx.live_reads_consistent_since(c1_gen),
             "EMPTY_TRIE_HASH-rooted in-memory branch must not trust live disk flat-KV reads"
         );
+        // `unshared_state_view` (VM execution) MUST pin the exact same isolated `c1_root` state
+        // as `open_trie_read_context` (merkleization), reading `branch_addr` and hiding disk rows.
+        let c1_view = store
+            .unshared_state_view(c1_root)
+            .unwrap()
+            .expect("unshared_state_view must pin EMPTY_TRIE_HASH-rooted branch");
+        assert!(c1_view.account_state(branch_addr).unwrap().is_some());
+        assert_eq!(
+            c1_view.account_state(sentinel_addr).unwrap(),
+            None,
+            "VM state view on EMPTY_TRIE_HASH-rooted branch must never read unrelated disk flat-KV"
+        );
         let mut c1_trie = c1_ctx.open_state_trie().unwrap();
         assert!(c1_trie.get(&branch_hashed_addr).unwrap().is_some());
         assert_eq!(
@@ -19450,15 +19503,41 @@ mod sync_read_tests {
             "abort_reorg must invalidate live_reads_consistent_since"
         );
 
-        // 7. Active deep-reorg overlay: BOTH a pivot-rooted context AND any layer extending the
-        // old disk root while an overlay is installed MUST report `live_reads_consistent_since ==
-        // false` (matching `TrieWrapper`'s overlay routing), both before and after `abort_reorg()`.
-        let pivot_root = H256::repeat_byte(0x77);
+        // 7. Active deep-reorg overlay:
+        // (a) A fabricated pivot with no reverse diff MUST fail BOTH `has_state_root` and
+        // `open_trie_read_context`.
+        // (b) A real overlay pivot carrying its reverse root node MUST pass BOTH `has_state_root`
+        // and `open_trie_read_context`, and BOTH the pivot context AND any disk-rooted context
+        // while an overlay is installed MUST report `live_reads_consistent_since == false`.
+        let fake_pivot = H256::repeat_byte(0x76);
+        {
+            let entry = crate::journal::JournalEntry {
+                block_hash: H256::repeat_byte(0x19),
+                parent_state_root: fake_pivot,
+                account_trie_diff: vec![],
+                storage_trie_diff: vec![],
+                account_flat_diff: vec![],
+                storage_flat_diff: vec![],
+            };
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(STATE_HISTORY, &19u64.to_be_bytes(), &entry.encode())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        store.install_overlay_for_reorg(19, 19, |_| None).unwrap();
+        assert!(!store.has_state_root(fake_pivot).unwrap());
+        assert!(
+            store.open_trie_read_context(fake_pivot).is_err(),
+            "uncached overlay pivot whose root cannot be reconstructed must be rejected"
+        );
+        store.abort_reorg().unwrap();
+
+        let (pivot_root, pivot_root_node) = super::trie_commit_tests::state_root_node(0x77);
         {
             let entry = crate::journal::JournalEntry {
                 block_hash: H256::repeat_byte(0x20),
                 parent_state_root: pivot_root,
-                account_trie_diff: vec![],
+                account_trie_diff: vec![(vec![], Some(pivot_root_node))],
                 storage_trie_diff: vec![],
                 account_flat_diff: vec![],
                 storage_flat_diff: vec![],
@@ -19469,6 +19548,7 @@ mod sync_read_tests {
             tx.commit().unwrap();
         }
         store.install_overlay_for_reorg(20, 20, |_| None).unwrap();
+        assert!(store.has_state_root(pivot_root).unwrap());
         let ov_gen = store.trie_commit_generation();
         let ov_ctx = store.open_trie_read_context(pivot_root).unwrap();
         assert!(

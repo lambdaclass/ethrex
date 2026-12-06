@@ -2057,9 +2057,7 @@ async fn try_execute_payload(
     let parent_header = storage.get_block_header_by_hash(block.header.parent_hash)?;
     if let Some(parent_header) = &parent_header {
         let parent_state = parent_header.state_root;
-        let in_cache = storage.is_state_in_layer_cache(parent_state)?;
-        let on_disk = !in_cache && storage.has_state_root(parent_state)?;
-        if !in_cache && !on_disk {
+        if !storage.has_state_root(parent_state)? {
             debug!(
                 %block_hash,
                 %block_number,

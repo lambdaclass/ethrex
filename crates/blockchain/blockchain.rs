@@ -8452,10 +8452,15 @@ mod tests {
         let seed_batch = store
             .apply_account_updates_from_trie_batch(&mut seed_trie, &seed_updates)
             .expect("seed batch");
-        let mut parent_header = genesis_header.clone();
-        parent_header.parent_hash = genesis_header.hash();
-        parent_header.number = 1;
-        parent_header.state_root = seed_batch.state_trie_hash;
+        let parent_header = BlockHeader {
+            parent_hash: genesis_header.hash(),
+            number: 1,
+            state_root: seed_batch.state_trie_hash,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(parent_header.hash(), genesis_header.hash());
         let parent_block = Block::new(parent_header.clone(), Default::default());
         store
             .store_block_updates_with_parent_state_root(
@@ -9083,10 +9088,15 @@ mod tests {
         let seed_batch = store
             .apply_account_updates_from_trie_batch(&mut seed_trie, &seed_updates)
             .expect("seed batch");
-        let mut parent_header = genesis_header.clone();
-        parent_header.parent_hash = genesis_header.hash();
-        parent_header.number = 1;
-        parent_header.state_root = seed_batch.state_trie_hash;
+        let parent_header = BlockHeader {
+            parent_hash: genesis_header.hash(),
+            number: 1,
+            state_root: seed_batch.state_trie_hash,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(parent_header.hash(), genesis_header.hash());
         let parent_block = Block::new(parent_header.clone(), Default::default());
         store
             .store_block_updates_with_parent_state_root(
@@ -9700,10 +9710,15 @@ mod tests {
         let seed_batch = store
             .apply_account_updates_from_trie_batch(&mut seed_trie, &seed_updates)
             .expect("seed batch");
-        let mut parent_header = genesis_header.clone();
-        parent_header.parent_hash = genesis_header.hash();
-        parent_header.number = 1;
-        parent_header.state_root = seed_batch.state_trie_hash;
+        let parent_header = BlockHeader {
+            parent_hash: genesis_header.hash(),
+            number: 1,
+            state_root: seed_batch.state_trie_hash,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(parent_header.hash(), genesis_header.hash());
         let parent_block = Block::new(parent_header.clone(), Default::default());
         store
             .store_block_updates_with_parent_state_root(
