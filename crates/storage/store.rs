@@ -9427,7 +9427,7 @@ fn flatkeyvalue_generator(
             Box::new(BackendTrieDB::new_for_accounts_with_view(
                 backend.clone(),
                 read_tx.clone(),
-                last_written,
+                last_written.clone(),
             )?),
             state_root,
         )
