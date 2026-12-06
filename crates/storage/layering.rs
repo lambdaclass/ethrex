@@ -572,6 +572,12 @@ pub struct TrieLayerCache {
     /// Number of layers after which we should commit to the database.
     pub(crate) commit_threshold: usize,
     layers: FxHashMap<H256, LayerEntry>,
+    /// Blocks that passed full execution + header-commitment validation against an in-memory
+    /// or currently-pinned state (`block_hash -> state_root`). Keyed by `block_hash` (not
+    /// `state_root`) so multiple validated blocks sharing a state root and root-preserving
+    /// blocks are each remembered independently, while unvalidated `ACCEPTED`-stashed blocks
+    /// and witness-only replays are never recorded here.
+    validated_blocks: FxHashMap<H256, H256>,
     /// Optional in-memory overlay bridging on-disk state at the cache edge `D` to the
     /// virtual state at a deep-reorg pivot. When installed, reads that miss the layer
     /// chain consult the overlay before falling through to disk. `None` in steady state.
@@ -612,6 +618,7 @@ impl TrieLayerCache {
         Self {
             index: Arc::new(FlatIndex::new()),
             layers: Default::default(),
+            validated_blocks: Default::default(),
             commit_threshold,
             overlay: None,
             safe_commit_root,
@@ -673,12 +680,14 @@ impl TrieLayerCache {
         self.layers.contains_key(&state_root)
     }
 
-    /// Returns true if a layer at `state_root` is present in this cache and was
-    /// produced by executing `block_hash`.
-    pub fn has_layer_for_block(&self, state_root: H256, block_hash: H256) -> bool {
-        self.layers
-            .get(&state_root)
-            .is_some_and(|entry| entry.layer.block_hash == block_hash)
+    /// Records that `block_hash` passed full validation and produced `state_root`.
+    pub fn mark_block_validated(&mut self, block_hash: H256, state_root: H256) {
+        self.validated_blocks.insert(block_hash, state_root);
+    }
+
+    /// Returns true if `block_hash` was explicitly recorded as validated at `state_root`.
+    pub fn has_validated_block(&self, block_hash: H256, state_root: H256) -> bool {
+        self.validated_blocks.get(&block_hash) == Some(&state_root)
     }
 
     /// Returns this cache's commit threshold. Used by the deep-reorg path so a
@@ -1026,6 +1035,8 @@ impl TrieLayerCache {
             }
             keep
         });
+        self.validated_blocks
+            .retain(|_, root| *root == state_root || self.layers.contains_key(root));
         // Snapshots taken before this commit, including the one still published while this
         // clone writes to disk, keep the removed layers: retiring them makes their lookups
         // probe those layers directly once the index no longer names them.

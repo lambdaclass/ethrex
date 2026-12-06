@@ -1996,11 +1996,11 @@ async fn try_execute_payload(
     if let Some(known_header) = claimed_header.into_header(block_hash, storage)? {
         let is_canonical = block_number <= storage.get_latest_block_number()?
             && storage.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
-        let validated_materialized = if is_canonical {
-            storage.can_pin_state(known_header.state_root)?
-        } else {
-            storage.can_pin_validated_block_state(block_hash, known_header.state_root)?
-        };
+        let validated_materialized = storage.is_block_validated_and_pinnable(
+            block_hash,
+            block_number,
+            known_header.state_root,
+        )?;
         if validated_materialized {
             return payload_status_for_existing_block(
                 &block,
@@ -2012,7 +2012,11 @@ async fn try_execute_payload(
         }
         if is_canonical {
             let parent_reachable = match &parent_header {
-                Some(parent) => storage.can_pin_state(parent.state_root)?,
+                Some(parent) => storage.is_block_validated_and_pinnable(
+                    block.header.parent_hash,
+                    parent.number,
+                    parent.state_root,
+                )?,
                 None => false,
             };
             if !parent_reachable {
@@ -2059,7 +2063,11 @@ async fn try_execute_payload(
     // below as `SYNCING`, preserving existing behavior.
     if !reexecuting_canonical_block
         && let Some(parent_header) = &parent_header
-        && !storage.can_pin_state(parent_header.state_root)?
+        && !storage.is_block_validated_and_pinnable(
+            block.header.parent_hash,
+            parent_header.number,
+            parent_header.state_root,
+        )?
     {
         debug!(
             %block_hash,

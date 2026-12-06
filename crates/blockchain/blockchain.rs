@@ -3565,8 +3565,9 @@ impl Blockchain {
 
             // We cannot ensure that the users of this function have the necessary
             // state stored, so in order for it to not assume anything, we update
-            // the storage with the new state after re-execution
-            self.store_block(block.clone(), account_updates_list, execution_result)?;
+            // the storage with the new state after re-execution without marking the
+            // block as Engine-validated (full header/receipt/BAL validation did not run).
+            self.store_block_for_witness(block.clone(), account_updates_list, execution_result)?;
 
             for (address, (witness, _storage_trie)) in storage_tries_after_update {
                 let mut witness = witness.lock().map_err(|_| {
@@ -4000,6 +4001,27 @@ impl Blockchain {
         self.store_block_with_depth(block, account_updates_list, execution_result, None)
     }
 
+    fn store_block_for_witness(
+        &self,
+        block: Block,
+        account_updates_list: AccountUpdatesList,
+        execution_result: BlockExecutionResult,
+    ) -> Result<(), ChainError> {
+        validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
+        let update_batch = UpdateBatch {
+            account_updates: account_updates_list.state_updates,
+            storage_updates: account_updates_list.storage_updates,
+            receipts: vec![(block.hash(), execution_result.receipts)],
+            blocks: vec![block],
+            code_updates: account_updates_list.code_updates,
+            commit_depth: None,
+            wait_for_flush: false,
+        };
+        self.storage
+            .store_block_updates_unvalidated(update_batch)
+            .map_err(|e| e.into())
+    }
+
     /// Like [`Self::store_block`] but with an explicit trie-layer commit strategy.
     ///
     /// `commit_depth`:
@@ -4287,7 +4309,7 @@ impl Blockchain {
                     return Err(ChainError::ParentNotFound);
                 }
                 Err(err) => {
-                    clear_prewarmed_handoff(false);
+                    clear_prewarmed_handoff(true);
                     return Err(err);
                 }
             },
@@ -6583,13 +6605,13 @@ fn append_wiped_storage_tombstones(
     let Some(wiped) = wiped_storage_tombstones.remove(&prefix) else {
         return;
     };
-    let present: FxHashSet<Nibbles> = nodes
+    let mut present: FxHashSet<Nibbles> = nodes
         .iter()
         .filter(|(path, _)| path.is_leaf())
         .map(|(path, _)| path.clone())
         .collect();
     for nib in wiped {
-        if !present.contains(&nib) {
+        if present.insert(nib.clone()) {
             nodes.push((nib, Vec::new()));
         }
     }
@@ -6751,10 +6773,13 @@ fn handle_subtrie_inner(
     let mut local_accounts: FxHashMap<H256, LocalStorageAccount> = Default::default();
     // Subset of `local_accounts` with unapplied slots pending idle flush (O(dirty) flush).
     let mut dirty_local_accounts: FxHashSet<H256> = Default::default();
-    // Pre-wipe leaf keys collected fallibly from the parent storage trie when an existing
-    // non-empty storage trie is wiped (`removed` or `removed_storage`), so final `storage_nodes`
-    // emits flat-KV tombstones for every untouched wiped slot. Empty on post-Cancun mainnet.
+    // Pre-wipe leaf keys collected fallibly from the parent storage trie (and any orphaned
+    // disk `STORAGE_FLATKEYVALUE` rows from pre-upgrade wipes) so final `storage_nodes` emits
+    // flat-KV tombstones for every untouched wiped/orphaned slot.
     let mut wiped_storage_tombstones: FxHashMap<H256, Vec<Nibbles>> = Default::default();
+    // Tracks accounts whose disk `STORAGE_FLATKEYVALUE` prefix has already been scanned in
+    // this block so we scan at most once per account.
+    let mut flat_orphan_scanned: FxHashSet<H256> = Default::default();
 
     // Held until collection finishes to keep cross-worker channels open.
     let mut worker_senders: Option<Vec<cb::Sender<WorkerRequest>>> = Some(worker_senders);
@@ -7004,19 +7029,37 @@ fn handle_subtrie_inner(
                     if report_storage_roots && recorded_prior_roots.insert(prefix) {
                         prior_storage_roots.push((prefix, prev_storage_root));
                     }
+                    let mut wiped_nibs = if flat_orphan_scanned.insert(prefix) {
+                        trie_ctx.collect_flat_storage_leaf_nibbles(prefix)?
+                    } else {
+                        Vec::new()
+                    };
                     if prev_storage_root != *EMPTY_TRIE_HASH {
                         let old_trie = trie_ctx.open_storage_trie(prefix, prev_storage_root)?;
                         let wiped_paths = old_trie
                             .into_iter()
                             .try_collect_content_paths()
                             .map_err(StoreError::Trie)?;
-                        if !wiped_paths.is_empty() {
-                            let wiped_nibs = wiped_paths
-                                .into_iter()
-                                .map(|p| Nibbles::from_bytes(&p))
-                                .collect();
-                            wiped_storage_tombstones.insert(prefix, wiped_nibs);
+                        if wiped_nibs.is_empty() {
+                            wiped_nibs.extend(
+                                wiped_paths.into_iter().map(|p| Nibbles::from_bytes(&p)),
+                            );
+                        } else {
+                            let mut seen: FxHashSet<Nibbles> =
+                                wiped_nibs.iter().cloned().collect();
+                            for p in wiped_paths {
+                                let nib = Nibbles::from_bytes(&p);
+                                if seen.insert(nib.clone()) {
+                                    wiped_nibs.push(nib);
+                                }
+                            }
                         }
+                    }
+                    if !wiped_nibs.is_empty() {
+                        wiped_storage_tombstones
+                            .entry(prefix)
+                            .or_default()
+                            .extend(wiped_nibs);
                     }
                     acct.storage_root = *EMPTY_TRIE_HASH;
                     if let Entry::Occupied(mut e) = expected_shards.entry(prefix) {
@@ -7061,6 +7104,15 @@ fn handle_subtrie_inner(
                         .get(&prefix)
                         .map(|a| a.storage_root)
                         .unwrap_or(*EMPTY_TRIE_HASH);
+                    if storage_root == *EMPTY_TRIE_HASH && flat_orphan_scanned.insert(prefix) {
+                        let orphan_nibs = trie_ctx.collect_flat_storage_leaf_nibbles(prefix)?;
+                        if !orphan_nibs.is_empty() {
+                            wiped_storage_tombstones
+                                .entry(prefix)
+                                .or_default()
+                                .extend(orphan_nibs);
+                        }
+                    }
 
                     let mut hashed_slots: Vec<(H256, U256)> =
                         Vec::with_capacity(account_storage.len());

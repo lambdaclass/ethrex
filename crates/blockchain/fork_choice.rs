@@ -281,10 +281,15 @@ async fn apply_fork_choice_with_hook(
         &read_link_header
     };
 
-    // If the state can't be constructed from the DB, the caller starts a sync
-    // toward the head instead of ignoring the FCU.
+    // If the link block was not validated or its state can't be pinned from the DB,
+    // return StateNotReachable so deep-reorg replay validates and materializes the branch
+    // (or the caller starts a sync toward the head).
     // TODO(#5564): handle arbitrary reorgs
-    if !store.has_state_root_memoized(link_header.state_root)? {
+    if !store.is_block_validated_and_pinnable(
+        link_block_hash,
+        link_header.number,
+        link_header.state_root,
+    )? {
         warn!(
             link_block=%link_block_hash,
             link_number=%link_header.number,

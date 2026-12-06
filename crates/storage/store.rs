@@ -4852,7 +4852,17 @@ impl Store {
     }
 
     pub fn store_block_updates(&self, update_batch: UpdateBatch) -> Result<(), StoreError> {
-        self.apply_updates(update_batch, None)
+        self.apply_updates(update_batch, None, true)
+    }
+
+    /// Variant of [`Self::store_block_updates`] for witness re-execution paths that persist
+    /// a block's state diff without running full header/receipts/gas/BAL validation, so the
+    /// block is NOT recorded in `TrieLayerCache::validated_blocks`.
+    pub fn store_block_updates_unvalidated(
+        &self,
+        update_batch: UpdateBatch,
+    ) -> Result<(), StoreError> {
+        self.apply_updates(update_batch, None, false)
     }
 
     /// Variant of [`Self::store_block_updates`] when the caller already holds the first
@@ -4863,7 +4873,7 @@ impl Store {
         update_batch: UpdateBatch,
         parent_state_root: H256,
     ) -> Result<(), StoreError> {
-        self.apply_updates(update_batch, Some(parent_state_root))
+        self.apply_updates(update_batch, Some(parent_state_root), true)
     }
 
     /// Compute `(parent_state_root, last_state_root, last_block_number,
@@ -4920,9 +4930,20 @@ impl Store {
         &self,
         update_batch: UpdateBatch,
         parent_state_root_hint: Option<H256>,
+        mark_validated: bool,
     ) -> Result<(), StoreError> {
         let (parent_state_root, last_state_root, last_block_number, last_block_hash) =
             self.batch_state_roots(&update_batch, parent_state_root_hint)?;
+
+        let validated_blocks: Vec<(BlockHash, H256)> = if mark_validated {
+            update_batch
+                .blocks
+                .iter()
+                .map(|b| (b.hash(), b.header.state_root))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let UpdateBatch {
             account_updates,
@@ -5002,6 +5023,7 @@ impl Store {
                 wait_for_flush: false,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
+                validated_blocks,
                 ack: None,
             }))) {
                 let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
@@ -5035,6 +5057,7 @@ impl Store {
                 wait_for_flush: true,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
+                validated_blocks,
                 ack: Some(ack_tx),
             }))) {
                 self.pending_trie_roots.clear(last_state_root);
@@ -5339,6 +5362,7 @@ impl Store {
                             bp.block_hash,
                             bp.account_updates,
                             bp.storage_updates,
+                            bp.validated_blocks,
                         ) {
                             error!("persist worker trie phase-1 failed: {err}");
                             if let Some(ack) = bp.ack {
@@ -5439,6 +5463,7 @@ impl Store {
                                         bp.block_hash,
                                         bp.account_updates,
                                         bp.storage_updates,
+                                        bp.validated_blocks,
                                     ) {
                                         if let Some(block_ack) = bp.ack {
                                             let _ = block_ack.send(Err(err));
@@ -5668,12 +5693,11 @@ impl Store {
             for update in updates {
                 let hashed_address = hash_address_fixed(&update.address);
                 if update.removed {
-                    if let Some(encoded_state) = state_trie.remove(hashed_address.as_bytes())? {
-                        let prev_storage_root = AccountState::decode(&encoded_state)?.storage_root;
-                        if prev_storage_root != EMPTY_TRIE_HASH {
-                            removed_storage_work.push((hashed_address, prev_storage_root));
-                        }
-                    }
+                    let prev_storage_root = match state_trie.remove(hashed_address.as_bytes())? {
+                        Some(encoded_state) => AccountState::decode(&encoded_state)?.storage_root,
+                        None => EMPTY_TRIE_HASH,
+                    };
+                    removed_storage_work.push((hashed_address, prev_storage_root));
                     continue;
                 }
                 let mut account_state = match state_trie.get(hashed_address.as_bytes())? {
@@ -5692,15 +5716,12 @@ impl Store {
                         code_updates.push((info.code_hash, code.clone()));
                     }
                 }
-                let wipe_parent_root = update
-                    .removed_storage
-                    .then_some(prev_storage_root)
-                    .filter(|r| *r != EMPTY_TRIE_HASH);
-                if !update.added_storage.is_empty() || wipe_parent_root.is_some() {
+                if !update.added_storage.is_empty() || update.removed_storage {
                     storage_work.push((
                         hashed_address,
                         account_state,
-                        wipe_parent_root,
+                        prev_storage_root,
+                        update.removed_storage,
                         &update.added_storage,
                     ));
                 } else {
@@ -5719,47 +5740,65 @@ impl Store {
             let last_written = self.last_written()?;
 
             for (hashed_address, prev_storage_root) in removed_storage_work {
-                let old_trie = self.open_storage_trie_shared(
-                    hashed_address,
-                    state_root,
-                    prev_storage_root,
-                    read_view.clone(),
-                    cache.clone(),
-                    last_written.clone(),
-                )?;
-                let wiped_paths = old_trie
-                    .into_iter()
-                    .try_collect_content_paths()
-                    .map_err(StoreError::Trie)?;
-                let mut tombstones = Vec::with_capacity(wiped_paths.len() + 1);
-                tombstones.push((Nibbles::default(), vec![RLP_NULL]));
-                for path in wiped_paths {
-                    tombstones.push((Nibbles::from_bytes(&path), Vec::new()));
+                let mut wiped_nibs =
+                    collect_flat_storage_leaf_nibbles(read_view.as_ref(), hashed_address)?;
+                if prev_storage_root != EMPTY_TRIE_HASH {
+                    let old_trie = self.open_storage_trie_shared(
+                        hashed_address,
+                        state_root,
+                        prev_storage_root,
+                        read_view.clone(),
+                        cache.clone(),
+                        last_written.clone(),
+                    )?;
+                    let trie_paths = old_trie
+                        .into_iter()
+                        .try_collect_content_paths()
+                        .map_err(StoreError::Trie)?;
+                    extend_unique_leaf_nibbles(&mut wiped_nibs, trie_paths);
                 }
-                ret_storage_updates.push((hashed_address, tombstones));
+                if !wiped_nibs.is_empty() || prev_storage_root != EMPTY_TRIE_HASH {
+                    let mut tombstones = Vec::with_capacity(wiped_nibs.len() + 1);
+                    tombstones.push((Nibbles::default(), vec![RLP_NULL]));
+                    for nib in wiped_nibs {
+                        tombstones.push((nib, Vec::new()));
+                    }
+                    ret_storage_updates.push((hashed_address, tombstones));
+                }
             }
 
             let computed = storage_work
                 .into_par_iter()
                 .map(
-                    |(hashed_address, mut account_state, wipe_parent_root, added_storage)| {
-                        let wiped_paths = match wipe_parent_root {
-                            Some(prev_root) => {
-                                let old_trie = self.open_storage_trie_shared(
-                                    hashed_address,
-                                    state_root,
-                                    prev_root,
-                                    read_view.clone(),
-                                    cache.clone(),
-                                    last_written.clone(),
-                                )?;
-                                old_trie
-                                    .into_iter()
-                                    .try_collect_content_paths()
-                                    .map_err(StoreError::Trie)?
-                            }
-                            None => Vec::new(),
+                    |(
+                        hashed_address,
+                        mut account_state,
+                        prev_storage_root,
+                        removed_storage,
+                        added_storage,
+                    )| {
+                        let mut wiped_nibs = if removed_storage
+                            || (prev_storage_root == EMPTY_TRIE_HASH && !added_storage.is_empty())
+                        {
+                            collect_flat_storage_leaf_nibbles(read_view.as_ref(), hashed_address)?
+                        } else {
+                            Vec::new()
                         };
+                        if removed_storage && prev_storage_root != EMPTY_TRIE_HASH {
+                            let old_trie = self.open_storage_trie_shared(
+                                hashed_address,
+                                state_root,
+                                prev_storage_root,
+                                read_view.clone(),
+                                cache.clone(),
+                                last_written.clone(),
+                            )?;
+                            let trie_paths = old_trie
+                                .into_iter()
+                                .try_collect_content_paths()
+                                .map_err(StoreError::Trie)?;
+                            extend_unique_leaf_nibbles(&mut wiped_nibs, trie_paths);
+                        }
                         let mut storage_trie = self.open_storage_trie_shared(
                             hashed_address,
                             state_root,
@@ -5768,8 +5807,8 @@ impl Store {
                             cache.clone(),
                             last_written.clone(),
                         )?;
-                        for wiped_key in &wiped_paths {
-                            storage_trie.record_pending_removal(wiped_key);
+                        for wiped_nib in wiped_nibs {
+                            storage_trie.record_pending_removal_nibbles(wiped_nib);
                         }
                         for (storage_key, storage_value) in added_storage {
                             let hashed_key = hash_key_fixed(storage_key);
@@ -5797,10 +5836,12 @@ impl Store {
             }
         } else {
             let mut parent_storage_roots: SeededHashMap<H256, H256> = Default::default();
-            let mut wiped_parent_paths: SeededHashMap<H256, Vec<Vec<u8>>> = Default::default();
+            let mut wiped_parent_nibs: SeededHashMap<H256, Vec<Nibbles>> = Default::default();
+            let mut flat_orphan_scanned: SeededHashSet<H256> = Default::default();
             let mut working_storage_tries: SeededHashMap<H256, Trie> = Default::default();
             let mut final_storage_updates: SeededHashMap<H256, Vec<TrieNode>> = Default::default();
             let mut storage_update_order: Vec<H256> = Vec::new();
+            let flat_read_view = self.backend.begin_read()?;
 
             for update in updates {
                 let hashed_address = hash_address_fixed(&update.address);
@@ -5820,40 +5861,43 @@ impl Store {
                             *e.insert(root)
                         }
                     };
-                    if orig_parent_root != EMPTY_TRIE_HASH {
-                        let wiped_paths = match wiped_parent_paths.entry(hashed_address) {
-                            Entry::Occupied(e) => e.get().clone(),
-                            Entry::Vacant(e) => {
+                    let wiped_nibs = match wiped_parent_nibs.entry(hashed_address) {
+                        Entry::Occupied(e) => e.get().clone(),
+                        Entry::Vacant(e) => {
+                            let mut nibs = collect_flat_storage_leaf_nibbles(
+                                flat_read_view.as_ref(),
+                                hashed_address,
+                            )?;
+                            flat_orphan_scanned.insert(hashed_address);
+                            if orig_parent_root != EMPTY_TRIE_HASH {
                                 let old_trie = self.open_storage_trie(
                                     hashed_address,
                                     state_root,
                                     orig_parent_root,
                                 )?;
-                                let paths = old_trie
+                                let trie_paths = old_trie
                                     .into_iter()
                                     .try_collect_content_paths()
                                     .map_err(StoreError::Trie)?;
-                                e.insert(paths).clone()
+                                extend_unique_leaf_nibbles(&mut nibs, trie_paths);
                             }
-                        };
-                        let mut tombstones = Vec::with_capacity(wiped_paths.len() + 1);
+                            e.insert(nibs).clone()
+                        }
+                    };
+                    if !wiped_nibs.is_empty()
+                        || orig_parent_root != EMPTY_TRIE_HASH
+                        || final_storage_updates.contains_key(&hashed_address)
+                    {
+                        let mut tombstones = Vec::with_capacity(wiped_nibs.len() + 1);
                         tombstones.push((Nibbles::default(), vec![RLP_NULL]));
-                        for path in wiped_paths {
-                            tombstones.push((Nibbles::from_bytes(&path), Vec::new()));
+                        for nib in wiped_nibs {
+                            tombstones.push((nib, Vec::new()));
                         }
                         record_storage_updates(
                             &mut final_storage_updates,
                             &mut storage_update_order,
                             hashed_address,
                             tombstones,
-                            true,
-                        );
-                    } else if final_storage_updates.contains_key(&hashed_address) {
-                        record_storage_updates(
-                            &mut final_storage_updates,
-                            &mut storage_update_order,
-                            hashed_address,
-                            vec![(Nibbles::default(), vec![RLP_NULL])],
                             true,
                         );
                     }
@@ -5881,28 +5925,40 @@ impl Store {
                         code_updates.push((info.code_hash, code.clone()));
                     }
                 }
-                let wiped_leaf_keys: Vec<Vec<u8>> =
-                    if update.removed_storage && orig_parent_root != EMPTY_TRIE_HASH {
-                        match wiped_parent_paths.entry(hashed_address) {
-                            Entry::Occupied(e) => e.get().clone(),
-                            Entry::Vacant(e) => {
+                let wiped_leaf_nibs: Vec<Nibbles> = if update.removed_storage {
+                    match wiped_parent_nibs.entry(hashed_address) {
+                        Entry::Occupied(e) => e.get().clone(),
+                        Entry::Vacant(e) => {
+                            let mut nibs = collect_flat_storage_leaf_nibbles(
+                                flat_read_view.as_ref(),
+                                hashed_address,
+                            )?;
+                            flat_orphan_scanned.insert(hashed_address);
+                            if orig_parent_root != EMPTY_TRIE_HASH {
                                 let old_trie = self.open_storage_trie(
                                     hashed_address,
                                     state_root,
                                     orig_parent_root,
                                 )?;
-                                let paths = old_trie
+                                let trie_paths = old_trie
                                     .into_iter()
                                     .try_collect_content_paths()
                                     .map_err(StoreError::Trie)?;
-                                e.insert(paths).clone()
+                                extend_unique_leaf_nibbles(&mut nibs, trie_paths);
                             }
+                            e.insert(nibs).clone()
                         }
-                    } else {
-                        Vec::new()
-                    };
+                    }
+                } else if orig_parent_root == EMPTY_TRIE_HASH
+                    && !update.added_storage.is_empty()
+                    && flat_orphan_scanned.insert(hashed_address)
+                {
+                    collect_flat_storage_leaf_nibbles(flat_read_view.as_ref(), hashed_address)?
+                } else {
+                    Vec::new()
+                };
                 // Store the added storage in the account's storage trie and compute its new root
-                if !update.added_storage.is_empty() || !wiped_leaf_keys.is_empty() {
+                if !update.added_storage.is_empty() || !wiped_leaf_nibs.is_empty() {
                     let storage_trie = match working_storage_tries.entry(hashed_address) {
                         Entry::Occupied(e) => e.into_mut(),
                         Entry::Vacant(e) => e.insert(self.open_storage_trie(
@@ -5911,8 +5967,8 @@ impl Store {
                             account_state.storage_root,
                         )?),
                     };
-                    for wiped_key in &wiped_leaf_keys {
-                        storage_trie.record_pending_removal(wiped_key);
+                    for wiped_nib in wiped_leaf_nibs {
+                        storage_trie.record_pending_removal_nibbles(wiped_nib);
                     }
                     for (storage_key, storage_value) in &update.added_storage {
                         let hashed_key = hash_key_fixed(storage_key);
@@ -6052,9 +6108,15 @@ impl Store {
         ordered.sort_by_key(|update| update.address);
 
         let mut parent_storage_roots: SeededHashMap<H256, H256> = Default::default();
-        let mut wiped_parent_paths: SeededHashMap<H256, Vec<Vec<u8>>> = Default::default();
+        let mut wiped_parent_nibs: SeededHashMap<H256, Vec<Nibbles>> = Default::default();
+        let mut flat_orphan_scanned: SeededHashSet<H256> = Default::default();
         let mut final_storage_updates: SeededHashMap<H256, Vec<TrieNode>> = Default::default();
         let mut storage_update_order: Vec<H256> = Vec::new();
+        let flat_read_view = if collect_wiped_storage_tombstones && state_view.is_none() {
+            Some(self.backend.begin_read()?)
+        } else {
+            None
+        };
 
         for update in ordered {
             let hashed_address = hash_address(&update.address);
@@ -6082,10 +6144,22 @@ impl Store {
                     }
                 };
                 if collect_wiped_storage_tombstones {
-                    if orig_parent_root != EMPTY_TRIE_HASH {
-                        let wiped_paths = match wiped_parent_paths.entry(hashed_addr_h256) {
-                            Entry::Occupied(e) => e.get().clone(),
-                            Entry::Vacant(e) => {
+                    let wiped_nibs = match wiped_parent_nibs.entry(hashed_addr_h256) {
+                        Entry::Occupied(e) => e.get().clone(),
+                        Entry::Vacant(e) => {
+                            let mut nibs = match state_view {
+                                Some(view) => {
+                                    view.collect_flat_storage_leaf_nibbles(hashed_addr_h256)?
+                                }
+                                None => collect_flat_storage_leaf_nibbles(
+                                    flat_read_view
+                                        .as_deref()
+                                        .expect("flat_read_view opened when state_view is None"),
+                                    hashed_addr_h256,
+                                )?,
+                            };
+                            flat_orphan_scanned.insert(hashed_addr_h256);
+                            if orig_parent_root != EMPTY_TRIE_HASH {
                                 let old_trie = match state_view {
                                     Some(view) => view.open_working_storage_trie(
                                         hashed_addr_h256,
@@ -6097,31 +6171,29 @@ impl Store {
                                         orig_parent_root,
                                     )?,
                                 };
-                                let paths = old_trie
+                                let trie_paths = old_trie
                                     .into_iter()
                                     .try_collect_content_paths()
                                     .map_err(StoreError::Trie)?;
-                                e.insert(paths).clone()
+                                extend_unique_leaf_nibbles(&mut nibs, trie_paths);
                             }
-                        };
-                        let mut tombstones = Vec::with_capacity(wiped_paths.len() + 1);
+                            e.insert(nibs).clone()
+                        }
+                    };
+                    if !wiped_nibs.is_empty()
+                        || orig_parent_root != EMPTY_TRIE_HASH
+                        || final_storage_updates.contains_key(&hashed_addr_h256)
+                    {
+                        let mut tombstones = Vec::with_capacity(wiped_nibs.len() + 1);
                         tombstones.push((Nibbles::default(), vec![RLP_NULL]));
-                        for path in wiped_paths {
-                            tombstones.push((Nibbles::from_bytes(&path), Vec::new()));
+                        for nib in wiped_nibs {
+                            tombstones.push((nib, Vec::new()));
                         }
                         record_storage_updates(
                             &mut final_storage_updates,
                             &mut storage_update_order,
                             hashed_addr_h256,
                             tombstones,
-                            true,
-                        );
-                    } else if final_storage_updates.contains_key(&hashed_addr_h256) {
-                        record_storage_updates(
-                            &mut final_storage_updates,
-                            &mut storage_update_order,
-                            hashed_addr_h256,
-                            vec![(Nibbles::default(), vec![RLP_NULL])],
                             true,
                         );
                     }
@@ -6163,42 +6235,72 @@ impl Store {
                 }
             }
 
-            // When storage was wiped on an account that previously had non-empty parent storage,
-            // collect every pre-wipe leaf key from an unlogged parent storage trie (always using
-            // `orig_parent_root`, never an unpersisted intermediate root from an earlier update)
-            // so `storage_updates` emits flat-KV tombstones for all wiped slots not overwritten
-            // below (without adding unaccessed nodes to the witness). Skipped for witness-only
-            // callers that discard `AccountUpdatesList`.
-            let wiped_leaf_keys: Vec<Vec<u8>> = if collect_wiped_storage_tombstones
-                && update.removed_storage
-                && orig_parent_root != EMPTY_TRIE_HASH
-            {
-                match wiped_parent_paths.entry(hashed_addr_h256) {
-                    Entry::Occupied(e) => e.get().clone(),
-                    Entry::Vacant(e) => {
-                        let old_trie = match state_view {
-                            Some(view) => {
-                                view.open_working_storage_trie(hashed_addr_h256, orig_parent_root)?
+            // When storage was wiped or an empty storage account acquires new slots, collect
+            // pre-wipe trie leaves (using `orig_parent_root`, never an unpersisted intermediate
+            // root) and any orphaned disk `STORAGE_FLATKEYVALUE` rows (e.g. left behind by a
+            // pre-upgrade wipe) so `storage_updates` emits flat-KV tombstones for every slot not
+            // overwritten below (without adding unaccessed nodes to the witness). Skipped for
+            // witness-only callers that discard `AccountUpdatesList`.
+            let wiped_leaf_nibs: Vec<Nibbles> = if collect_wiped_storage_tombstones {
+                if update.removed_storage {
+                    match wiped_parent_nibs.entry(hashed_addr_h256) {
+                        Entry::Occupied(e) => e.get().clone(),
+                        Entry::Vacant(e) => {
+                            let mut nibs = match state_view {
+                                Some(view) => {
+                                    view.collect_flat_storage_leaf_nibbles(hashed_addr_h256)?
+                                }
+                                None => collect_flat_storage_leaf_nibbles(
+                                    flat_read_view
+                                        .as_deref()
+                                        .expect("flat_read_view opened when state_view is None"),
+                                    hashed_addr_h256,
+                                )?,
+                            };
+                            flat_orphan_scanned.insert(hashed_addr_h256);
+                            if orig_parent_root != EMPTY_TRIE_HASH {
+                                let old_trie = match state_view {
+                                    Some(view) => view.open_working_storage_trie(
+                                        hashed_addr_h256,
+                                        orig_parent_root,
+                                    )?,
+                                    None => self.open_storage_trie(
+                                        hashed_addr_h256,
+                                        state_root,
+                                        orig_parent_root,
+                                    )?,
+                                };
+                                let trie_paths = old_trie
+                                    .into_iter()
+                                    .try_collect_content_paths()
+                                    .map_err(StoreError::Trie)?;
+                                extend_unique_leaf_nibbles(&mut nibs, trie_paths);
                             }
-                            None => self.open_storage_trie(
-                                hashed_addr_h256,
-                                state_root,
-                                orig_parent_root,
-                            )?,
-                        };
-                        let paths = old_trie
-                            .into_iter()
-                            .try_collect_content_paths()
-                            .map_err(StoreError::Trie)?;
-                        e.insert(paths).clone()
+                            e.insert(nibs).clone()
+                        }
                     }
+                } else if orig_parent_root == EMPTY_TRIE_HASH
+                    && !update.added_storage.is_empty()
+                    && flat_orphan_scanned.insert(hashed_addr_h256)
+                {
+                    match state_view {
+                        Some(view) => view.collect_flat_storage_leaf_nibbles(hashed_addr_h256)?,
+                        None => collect_flat_storage_leaf_nibbles(
+                            flat_read_view
+                                .as_deref()
+                                .expect("flat_read_view opened when state_view is None"),
+                            hashed_addr_h256,
+                        )?,
+                    }
+                } else {
+                    Vec::new()
                 }
             } else {
                 Vec::new()
             };
 
             // Store the added storage in the account's storage trie and compute its new root
-            if !update.added_storage.is_empty() || !wiped_leaf_keys.is_empty() {
+            if !update.added_storage.is_empty() || !wiped_leaf_nibs.is_empty() {
                 let (_witness, storage_trie) = match storage_tries.entry(update.address) {
                     Entry::Occupied(value) => value.into_mut(),
                     Entry::Vacant(vacant) => {
@@ -6217,8 +6319,8 @@ impl Store {
                     }
                 };
 
-                for wiped_key in &wiped_leaf_keys {
-                    storage_trie.record_pending_removal(wiped_key);
+                for wiped_nib in wiped_leaf_nibs {
+                    storage_trie.record_pending_removal_nibbles(wiped_nib);
                 }
 
                 for (storage_key, storage_value) in &update.added_storage {
@@ -8690,21 +8792,29 @@ impl Store {
         Ok(self.pin_state_inner(state_root, true, &|| false)?.is_some())
     }
 
-    /// Returns whether `state_root` is reachable for pinned reads AND the pinned in-memory layer
-    /// cache specifically contains a layer produced by executing `block_hash`.
-    ///
-    /// Used by the Engine API to verify that a non-canonical known header was actually executed
-    /// and validated (preventing an unvalidated `ACCEPTED`-stashed header that advertises an
-    /// unrelated reachable state root from short-circuiting to `VALID`).
-    pub fn can_pin_validated_block_state(
+    /// Returns whether `block_hash` (at `block_number`, claiming `state_root`) was fully
+    /// validated AND its state is currently pinnable from this store:
+    /// - If `block_hash` is on the canonical chain (`<= latest_block_number`), returns
+    ///   [`Self::can_pin_state`].
+    /// - Otherwise, pins `state_root` and checks that `block_hash` was explicitly recorded in
+    ///   `TrieLayerCache::validated_blocks` at `state_root` (rejecting unvalidated `ACCEPTED`
+    ///   blocks and witness-only replays, while supporting multiple validated blocks sharing a
+    ///   state root and root-preserving blocks).
+    pub fn is_block_validated_and_pinnable(
         &self,
         block_hash: BlockHash,
+        block_number: BlockNumber,
         state_root: H256,
     ) -> Result<bool, StoreError> {
+        let is_canonical = block_number <= self.get_latest_block_number()?
+            && self.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
+        if is_canonical {
+            return self.can_pin_state(state_root);
+        }
         let Some(pinned) = self.pin_state_inner(state_root, true, &|| false)? else {
             return Ok(false);
         };
-        Ok(pinned.cache.has_layer_for_block(state_root, block_hash))
+        Ok(pinned.cache.has_validated_block(block_hash, state_root))
     }
 
     /// Waits until `state_root` is no longer in-flight in `pending_trie_roots`, polling
@@ -9775,6 +9885,9 @@ struct BlockPersist {
     block_number: BlockNumber,
     /// Hash of the block whose layer this update represents (see `block_number`).
     block_hash: H256,
+    /// `(block_hash, state_root)` pairs in this batch that passed full block validation
+    /// (empty for witness-only re-execution writes).
+    validated_blocks: Vec<(BlockHash, H256)>,
     ack: Option<std::sync::mpsc::SyncSender<Result<(), StoreError>>>,
 }
 
@@ -9992,6 +10105,52 @@ impl PendingTrieRoots {
     }
 }
 
+/// Scans `STORAGE_FLATKEYVALUE` on `read_view` for any live flat rows under `hashed_address`
+/// (e.g. orphaned rows left behind by a pre-upgrade storage wipe) and returns their unprefixed
+/// 65-nibble storage leaf keys so writers can emit tombstones for any slot not overwritten.
+fn collect_flat_storage_leaf_nibbles(
+    read_view: &dyn StorageReadView,
+    hashed_address: H256,
+) -> Result<Vec<Nibbles>, StoreError> {
+    let mut prefix = [0u8; 66];
+    for (i, &b) in hashed_address.as_bytes().iter().enumerate() {
+        prefix[i * 2] = b >> 4;
+        prefix[i * 2 + 1] = b & 0x0f;
+    }
+    prefix[64] = 16;
+    prefix[65] = 17;
+    let mut out = Vec::new();
+    for item in read_view.prefix_iterator(STORAGE_FLATKEYVALUE, &prefix)? {
+        let (key, value) = item?;
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        if !value.is_empty() && key.len() > prefix.len() {
+            let slot_nibs = Nibbles::from_hex(key[prefix.len()..].to_vec());
+            if slot_nibs.is_leaf() {
+                out.push(slot_nibs);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Extends `dst` with `Nibbles::from_bytes(&path)` for each `path` in `paths`, deduplicating
+/// against entries already present in `dst`.
+fn extend_unique_leaf_nibbles(dst: &mut Vec<Nibbles>, paths: Vec<Vec<u8>>) {
+    if dst.is_empty() {
+        dst.extend(paths.into_iter().map(|p| Nibbles::from_bytes(&p)));
+        return;
+    }
+    let mut seen: SeededHashSet<Nibbles> = dst.iter().cloned().collect();
+    for path in paths {
+        let nib = Nibbles::from_bytes(&path);
+        if seen.insert(nib.clone()) {
+            dst.push(nib);
+        }
+    }
+}
+
 fn record_storage_updates(
     final_storage_updates: &mut SeededHashMap<H256, Vec<TrieNode>>,
     storage_update_order: &mut Vec<H256>,
@@ -10175,6 +10334,15 @@ impl TrieReadContext {
             last_written,
         )
     }
+
+    /// Collects any live `STORAGE_FLATKEYVALUE` leaf keys under `account_hash` from this
+    /// context's pinned `read_view` so writers can tombstone pre-upgrade orphaned flat rows.
+    pub fn collect_flat_storage_leaf_nibbles(
+        &self,
+        account_hash: H256,
+    ) -> Result<Vec<Nibbles>, StoreError> {
+        collect_flat_storage_leaf_nibbles(self.read_view.as_ref(), account_hash)
+    }
 }
 
 /// One block's state, read from a database snapshot and trie layer cache taken
@@ -10357,6 +10525,15 @@ impl StateView {
             pinned.cache.clone(),
             last_written,
         )
+    }
+
+    /// Collects any live `STORAGE_FLATKEYVALUE` leaf keys under `hashed_address` from this
+    /// view's pinned snapshot so writers can tombstone pre-upgrade orphaned flat rows.
+    pub fn collect_flat_storage_leaf_nibbles(
+        &self,
+        hashed_address: H256,
+    ) -> Result<Vec<Nibbles>, StoreError> {
+        collect_flat_storage_leaf_nibbles(self.pinned.read_view.as_ref(), hashed_address)
     }
 
     /// The value of `address`'s storage slot `storage_key`, for a caller that already
@@ -10729,6 +10906,7 @@ fn apply_trie_phase1(
     block_hash: H256,
     account_updates: TrieNodesUpdate,
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
+    validated_blocks: Vec<(BlockHash, H256)>,
 ) -> Result<(), StoreError> {
     let build: Result<(), StoreError> = (|| {
         let total_nodes = account_updates.len().saturating_add(
@@ -10761,6 +10939,9 @@ fn apply_trie_phase1(
             block_hash,
             new_layer,
         );
+        for (validated_hash, validated_root) in validated_blocks {
+            trie_mut.mark_block_validated(validated_hash, validated_root);
+        }
         *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
         Ok(())
     })();
@@ -15899,28 +16080,37 @@ mod state_view_tests {
         );
         assert!(store.unshared_state_view(fork_a2).unwrap().is_none());
         assert!(store.can_pin_state(canon_1).unwrap());
-        // `can_pin_validated_block_state` must require the layer's `block_hash` to match
-        // (preventing an unvalidated `ACCEPTED`-stashed block from piggybacking on another
-        // block's reachable `state_root`).
+        // `is_block_validated_and_pinnable` must only accept blocks explicitly recorded as
+        // validated at their state root (rejecting unvalidated `ACCEPTED` blocks and
+        // witness-only layers, while supporting multiple validated blocks sharing one root).
         let (fork_b1, b1_nodes) = make_layer(canon_1, Address::from_low_u64_be(0x4001), 9);
         let fork_b1_hash = H256::from_low_u64_be(41);
+        let fork_b2_hash = H256::from_low_u64_be(42);
         let unrelated_hash = H256::from_low_u64_be(999);
         {
             let mut guard = store.trie_cache.write().unwrap();
             let mut updated = (**guard).clone();
             updated.put_batch(canon_1, fork_b1, 3, fork_b1_hash, b1_nodes);
+            updated.mark_block_validated(fork_b1_hash, fork_b1);
+            updated.mark_block_validated(fork_b2_hash, fork_b1);
             *guard = Arc::new(updated);
         }
         assert!(
             store
-                .can_pin_validated_block_state(fork_b1_hash, fork_b1)
+                .is_block_validated_and_pinnable(fork_b1_hash, 3, fork_b1)
                 .unwrap()
         );
         assert!(
-            !store
-                .can_pin_validated_block_state(unrelated_hash, fork_b1)
+            store
+                .is_block_validated_and_pinnable(fork_b2_hash, 3, fork_b1)
                 .unwrap(),
-            "unrelated block_hash must not match another block's layer"
+            "second validated block sharing the same state root must also be recognized"
+        );
+        assert!(
+            !store
+                .is_block_validated_and_pinnable(unrelated_hash, 3, fork_b1)
+                .unwrap(),
+            "unvalidated block_hash must not match another block's layer"
         );
     }
 
@@ -16101,6 +16291,140 @@ mod state_view_tests {
             out_trie.hash_no_commit(&NativeCrypto),
             EMPTY_TRIE_HASH,
             "witness-only wipe with no new slots must reset the returned working trie to empty"
+        );
+    }
+
+    #[test]
+    fn pre_upgrade_orphaned_flat_storage_rows_are_tombstoned_when_storage_becomes_non_empty() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let addr = Address::from_low_u64_be(0xabcd);
+        let hashed_addr = hash_address_fixed(&addr);
+        let slot_orphan = H256::from_low_u64_be(0x11);
+        let slot_new = H256::from_low_u64_be(0x22);
+
+        // Seed an account on disk whose storage_root is EMPTY_TRIE_HASH, simulating an upgraded
+        // store where a prior wipe emptied the trie without deleting `STORAGE_FLATKEYVALUE`.
+        let init_update = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 1,
+                balance: U256::from(100),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: Default::default(),
+            removed_storage: false,
+        };
+        let mut init_trie = store.open_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let init_list = store
+            .apply_account_updates_from_trie_batch(&mut init_trie, std::iter::once(&init_update))
+            .unwrap();
+        let parent_root = init_list.state_trie_hash;
+        {
+            let mut write_txn = store.backend.begin_write().unwrap();
+            for (path, node) in &init_list.state_updates {
+                if path.is_leaf() {
+                    write_txn
+                        .put(ACCOUNT_FLATKEYVALUE, path.as_ref(), node)
+                        .unwrap();
+                } else {
+                    write_txn
+                        .put(ACCOUNT_TRIE_NODES, path.as_ref(), node)
+                        .unwrap();
+                }
+            }
+            // Plant an orphaned flat-KV storage row under `hashed_addr` while storage_root is empty.
+            let orphan_key = prefixed_storage_leaf_key(&hashed_addr, &hash_key_fixed(&slot_orphan));
+            write_txn
+                .put(
+                    STORAGE_FLATKEYVALUE,
+                    &orphan_key,
+                    &U256::from(777u64).encode_to_vec(),
+                )
+                .unwrap();
+            write_txn
+                .put(MISC_VALUES, b"last_written", &[0xff])
+                .unwrap();
+            write_txn.commit().unwrap();
+        }
+        *store.last_computed_flatkeyvalue.write().unwrap() = vec![0xff];
+        store.fkv_complete.store(true, Ordering::Release);
+
+        // Now write a new slot (`slot_new = 42`) without `removed_storage` (ordinary transition
+        // from EMPTY_TRIE_HASH -> non-empty). Both batch and witness writers must emit a tombstone
+        // for `slot_orphan` so it never resurfaces once the account has a non-empty storage root.
+        let mut added = ethrex_common::seeded_hash::SeededHashMap::default();
+        added.insert(slot_new, U256::from(42));
+        let write_update = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: None,
+            code: None,
+            added_storage: added,
+            removed_storage: false,
+        };
+        let parent_view = store.unshared_state_view(parent_root).unwrap().unwrap();
+        let (_tries, witness_list) = store
+            .apply_account_updates_from_trie_with_witness_in_view(
+                parent_view.open_working_state_trie().unwrap(),
+                std::slice::from_ref(&write_update),
+                StorageTries::new(),
+                Some(&parent_view),
+            )
+            .unwrap();
+        let mut batch_trie = store.open_state_trie(parent_root).unwrap();
+        let batch_list = store
+            .apply_account_updates_from_trie_batch(&mut batch_trie, std::iter::once(&write_update))
+            .unwrap();
+        assert_eq!(witness_list.state_trie_hash, batch_list.state_trie_hash);
+        assert!(
+            batch_list
+                .storage_updates
+                .iter()
+                .any(|(h, nodes)| *h == hashed_addr && nodes.iter().any(|(_, v)| v.is_empty())),
+            "batch writer must also emit a tombstone for the orphaned pre-upgrade flat-KV slot"
+        );
+
+        let post_root = witness_list.state_trie_hash;
+        let post_layer: Vec<(Nibbles, Vec<u8>)> = witness_list
+            .storage_updates
+            .into_iter()
+            .flat_map(|(account_hash, nodes)| {
+                nodes
+                    .into_iter()
+                    .map(move |(path, node)| (apply_prefix(Some(account_hash), path), node))
+            })
+            .chain(witness_list.state_updates)
+            .collect();
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                parent_root,
+                post_root,
+                2,
+                H256::from_low_u64_be(2),
+                post_layer,
+            );
+            *guard = Arc::new(updated);
+        }
+
+        let post_view = store.unshared_state_view(post_root).unwrap().unwrap();
+        let post_acct = post_view.account_state(addr).unwrap().unwrap();
+        assert_ne!(post_acct.storage_root, EMPTY_TRIE_HASH);
+        assert_eq!(
+            post_view
+                .storage_at_with_root(addr, hashed_addr, post_acct.storage_root, slot_orphan)
+                .unwrap(),
+            None,
+            "orphaned pre-upgrade flat-KV slot must be tombstoned when storage becomes non-empty"
+        );
+        assert_eq!(
+            post_view
+                .storage_at_with_root(addr, hashed_addr, post_acct.storage_root, slot_new)
+                .unwrap(),
+            Some(U256::from(42))
         );
     }
 

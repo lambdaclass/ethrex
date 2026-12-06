@@ -664,6 +664,11 @@ impl Trie {
         self.pending_removal.insert(Nibbles::from_bytes(path));
     }
 
+    /// Record a flat-KV leaf removal tombstone directly from a leaf [`Nibbles`] key.
+    pub fn record_pending_removal_nibbles(&mut self, nib: Nibbles) {
+        self.pending_removal.insert(nib);
+    }
+
     /// Drains all `pending_removal` tombstones into `acc` as `(nib, vec![])`.
     pub fn drain_pending_removals(&mut self, acc: &mut Vec<TrieNode>) {
         acc.extend(self.pending_removal.drain().map(|nib| (nib, Vec::new())));

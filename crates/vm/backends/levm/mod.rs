@@ -8361,18 +8361,31 @@ impl LEVM {
                     }
                     let last_tx_idx =
                         u32::try_from(block.body.transactions.len()).unwrap_or(u32::MAX);
-                    if Self::seed_db_from_bal(
+                    match Self::seed_db_from_bal(
                         db,
                         &bal,
                         last_tx_idx,
                         &validation_index.accounts_by_min_index,
-                    )
-                    .is_ok()
-                        && let VMType::L1 = vm_type
-                        && let Err(e @ EvmError::SystemContractCallFailed(_)) =
-                            extract_all_requests_levm(&[], db, &block.header, vm_type, crypto)
-                    {
-                        return Err(e);
+                    ) {
+                        Err(e @ EvmError::DB(_)) => return Err(e),
+                        Ok(()) => {
+                            if let VMType::L1 = vm_type {
+                                match extract_all_requests_levm(
+                                    &[],
+                                    db,
+                                    &block.header,
+                                    vm_type,
+                                    crypto,
+                                ) {
+                                    Err(e @ EvmError::DB(_)) => return Err(e),
+                                    Err(e @ EvmError::SystemContractCallFailed(_)) => {
+                                        return Err(e);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(_) => {}
                     }
                     return Err(parallel_err);
                 }
@@ -10593,16 +10606,17 @@ impl LEVM {
                 // Account is Modified but absent from BAL. Could be a warm-access
                 // artifact (get_account_mut without value changes) or a genuine
                 // missing entry. Compare with pre-execution state to distinguish.
-                let pre = system_seed
-                    .get(addr)
-                    .map(|a| (a.info.balance, a.info.nonce, a.info.code_hash))
-                    .or_else(|| {
-                        store
-                            .get_account_state(*addr)
-                            .ok()
-                            .map(|a| (a.balance, a.nonce, a.code_hash))
-                    })
-                    .unwrap_or_default();
+                let pre = match system_seed.get(addr) {
+                    Some(a) => (a.info.balance, a.info.nonce, a.info.code_hash),
+                    None => {
+                        let a = store.get_account_state(*addr).map_err(|e| {
+                            BalValidationError::Database(format!(
+                                "DB error reading account state for {addr:?}: {e}"
+                            ))
+                        })?;
+                        (a.balance, a.nonce, a.code_hash)
+                    }
+                };
                 let post = (
                     account.info.balance,
                     account.info.nonce,

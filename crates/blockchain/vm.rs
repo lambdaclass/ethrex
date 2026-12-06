@@ -614,7 +614,21 @@ pub(crate) fn merge_cumulative_update(entry: &mut AccountUpdate, update: Account
         entry.info = Some(info);
     }
     if let Some(code) = update.code {
+        if entry.removed {
+            entry.removed = false;
+            entry.removed_storage = true;
+            entry.added_storage.clear();
+            cleared = true;
+        }
         entry.code = Some(code);
+    }
+    if !update.added_storage.is_empty() && entry.removed {
+        // Storage-only update after deletion: clear the tombstone so witness replay
+        // applies the new slots to a fresh account (matching the ordered batch writer).
+        entry.removed = false;
+        entry.removed_storage = true;
+        entry.added_storage.clear();
+        cleared = true;
     }
     entry.added_storage.extend(update.added_storage);
     cleared
@@ -3071,5 +3085,47 @@ mod rooted_read_tests {
         let missing = StoreVmDatabase::new_with_unshared_state_view(store, header)
             .expect("missing root lookup succeeds");
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn merge_cumulative_update_clears_tombstone_on_storage_or_code_only_update() {
+        let addr = Address::repeat_byte(0x77);
+        let slot = H256::from_low_u64_be(5);
+
+        // Storage-only update after a deletion must clear `removed` and preserve the new slot.
+        let mut entry = AccountUpdate::removed(addr);
+        let mut added_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+        added_storage.insert(slot, U256::from(99));
+        let storage_only = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: None,
+            code: None,
+            added_storage,
+            removed_storage: false,
+        };
+        assert!(merge_cumulative_update(&mut entry, storage_only));
+        assert!(!entry.removed);
+        assert!(entry.removed_storage);
+        assert_eq!(entry.added_storage.get(&slot), Some(&U256::from(99)));
+
+        // Code-only update after a deletion must also clear `removed` and preserve the code.
+        let mut entry2 = AccountUpdate::removed(addr);
+        let code = Code::from_bytecode(
+            ethrex_common::Bytes::from_static(&[0x60, 0x00]),
+            &ethrex_crypto::NativeCrypto,
+        );
+        let code_only = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: None,
+            code: Some(code.clone()),
+            added_storage: Default::default(),
+            removed_storage: false,
+        };
+        assert!(merge_cumulative_update(&mut entry2, code_only));
+        assert!(!entry2.removed);
+        assert!(entry2.removed_storage);
+        assert_eq!(entry2.code.as_ref().map(|c| c.hash), Some(code.hash));
     }
 }
