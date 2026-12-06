@@ -1,10 +1,21 @@
-//! `statetest` subcommand: single-fixture runner for goevmlab differential fuzzing.
+//! Single-fixture state-test execution for differential fuzzing (goevmlab).
 //!
-//! Takes one EF state-test JSON file and runs every `(fork, post-index)` case through
-//! LEVM. For each case, emits EIP-3155 JSONL steps and a final `stateRoot` line to
-//! **stderr** (stdout is reserved for crash diagnostics, matching geth/revm convention).
+//! [`execute_case`] runs one `(fork, post-index)` case of a state test through
+//! LEVM's transaction entry points (`VM::new` + `execute`, as block execution
+//! calls them for each transaction), and returns the per-opcode trace, the
+//! execution outcome and the post-state root. It is a state test, not a block:
+//! BLOCKHASH answers the state-test convention instead of real ancestors, and
+//! there are no system calls, withdrawals or block-level gas and blob
+//! accounting. The fork's blob schedule comes from its chain config, as block
+//! execution derives it. Two front ends use it:
 //!
-//! Exit status:
+//! - the `ef_tests-statev2 statetest` subcommand ([`run`] below), which takes
+//!   one fixture with `--json`/`--json-outcome` and prints EIP-3155 steps plus a
+//!   `stateRoot` line to **stderr**;
+//! - `ethrex-evm statetest` (`tooling/ethrex-evm`), the geth `evm statetest`
+//!   compatible command that goevmlab drives.
+//!
+//! Exit status of the subcommand here:
 //! - `0`: all cases produced the expected post-state root
 //! - `1`: at least one case had a post-state root mismatch (tolerated by goevmlab)
 //! - other: actual crash (panic, parse error, etc.)
@@ -13,13 +24,19 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Args;
-use ethrex_common::tracing::Eip3155Step;
+use ethrex_common::{
+    H256,
+    tracing::{Eip3155Step, OpcodeStep},
+    types::{Fork, Transaction},
+};
 use ethrex_crypto::NativeCrypto;
 use ethrex_levm::{
+    errors::{ExecutionReport, VMError},
     opcode_tracer::{LevmOpcodeTracer, OpcodeTracerConfig},
     tracing::LevmCallTracer,
     vm::{VM, VMType},
 };
+use ethrex_storage::Store;
 use ethrex_vm::backends;
 
 use crate::modules::{
@@ -27,8 +44,120 @@ use crate::modules::{
     parser::parse_file,
     result_check::post_state_root,
     runner::{get_tx_from_test_case, get_vm_env_for_test},
+    types::{Test, TestCase},
     utils::load_initial_state,
 };
+
+/// What running one `(fork, post-index)` case produced.
+#[derive(Debug)]
+pub struct CaseExecution {
+    /// Per-opcode steps, in execution order. Empty when tracing was off or the
+    /// transaction was rejected before running.
+    pub steps: Vec<OpcodeStep>,
+    /// `Ok` when the transaction was included (whether it succeeded, reverted
+    /// or halted); `Err` with the reason when it was rejected as invalid. A
+    /// rejected transaction leaves the pre-state untouched, as in geth.
+    pub outcome: Result<ExecutionReport, String>,
+    /// State root after the transaction.
+    pub state_root: H256,
+}
+
+/// Runs one state-test case through LEVM, optionally recording an opcode trace
+/// with `tracer`.
+///
+/// The transaction is built from the fixture (signed with `secretKey`) or, for
+/// fixtures that only carry the signed `txbytes`, decoded from them. Like geth's
+/// state-test runner, a transaction that fails validation (a bad signature, a
+/// wrong chain id, too little balance, an intrinsic gas above the limit, ...)
+/// is not an error: it is reported in [`CaseExecution::outcome`] and the state
+/// root is the pre-state root. Only harness failures and LEVM internal errors
+/// are returned as `Err`.
+pub async fn execute_case(
+    test: &Test,
+    test_case: &TestCase,
+    tracer: Option<OpcodeTracerConfig>,
+) -> Result<CaseExecution, RunnerError> {
+    let (mut db, initial_block_hash, storage, _genesis) =
+        load_initial_state(test, &test_case.fork, true).await;
+
+    let rejected = |reason: String, storage: Store| CaseExecution {
+        steps: Vec::new(),
+        outcome: Err(reason),
+        state_root: post_state_root(&[], initial_block_hash, storage),
+    };
+
+    // geth recovers the sender from `txbytes` when present and rejects the
+    // transaction if that fails; the VM itself takes the sender pre-resolved.
+    if let Err(reason) = check_tx_bytes(test_case) {
+        return Ok(rejected(reason, storage));
+    }
+    let tx = match get_tx_from_test_case(test_case).await {
+        Ok(tx) => tx,
+        Err(err) => return Ok(rejected(format!("{err:?}"), storage)),
+    };
+    let env = get_vm_env_for_test(test.env, test_case)?;
+
+    let mut vm = match VM::new(
+        env,
+        &mut db,
+        &tx,
+        LevmCallTracer::disabled(),
+        VMType::L1,
+        &NativeCrypto,
+        None,
+    ) {
+        Ok(vm) => vm,
+        Err(VMError::TxValidation(err)) => return Ok(rejected(err.to_string(), storage)),
+        Err(err) => return Err(RunnerError::VMError(err)),
+    };
+    if let Some(cfg) = tracer {
+        vm.opcode_tracer = LevmOpcodeTracer::new(cfg);
+    }
+
+    let report = match vm.execute() {
+        Ok(report) => report,
+        Err(VMError::TxValidation(err)) => return Ok(rejected(err.to_string(), storage)),
+        Err(err) => return Err(RunnerError::VMError(err)),
+    };
+    let steps = std::mem::take(&mut vm.opcode_tracer.logs);
+
+    let account_updates = backends::levm::LEVM::get_state_transitions(&mut vm.db.clone())
+        .map_err(|e| RunnerError::FailedToGetAccountsUpdates(e.to_string()))?;
+    let state_root = post_state_root(&account_updates, initial_block_hash, storage);
+
+    Ok(CaseExecution {
+        steps,
+        outcome: Ok(report),
+        state_root,
+    })
+}
+
+/// Rejects a case whose signed `txbytes` do not decode, whose signature does
+/// not recover a sender, or whose chain id is not 1, as geth's state-test
+/// runner does before executing.
+fn check_tx_bytes(test_case: &TestCase) -> Result<(), String> {
+    if test_case.tx_bytes.is_empty() {
+        return Ok(());
+    }
+    let tx = Transaction::decode_canonical(&test_case.tx_bytes)
+        .map_err(|e| format!("invalid txbytes: {e:?}"))?;
+    tx.sender(&NativeCrypto)
+        .map_err(|e| format!("invalid transaction signature: {e:?}"))?;
+    if let Some(chain_id) = tx.chain_id()
+        && chain_id != 1
+    {
+        return Err(format!("invalid chain id: have {chain_id}, want 1"));
+    }
+    Ok(())
+}
+
+/// The fork's name as state-test fixtures spell it (`Merge` for Paris).
+pub fn fork_name(fork: Fork) -> String {
+    match fork {
+        Fork::Paris => "Merge".to_string(),
+        other => format!("{other:?}"),
+    }
+}
 
 #[derive(Args, Debug)]
 #[group(required = true, multiple = false)]
@@ -85,61 +214,29 @@ pub async fn run(opts: StatetestOptions) -> Result<ExitCode, RunnerError> {
 /// `emit_trace` is true, then emits the final `stateRoot` line. Returns `true`
 /// when the computed root differs from the fixture's expected root.
 async fn run_case(
-    test: &crate::modules::types::Test,
-    test_case: &crate::modules::types::TestCase,
+    test: &Test,
+    test_case: &TestCase,
     emit_trace: bool,
 ) -> Result<bool, RunnerError> {
-    let (mut db, initial_block_hash, storage, _genesis) =
-        load_initial_state(test, &test_case.fork, true).await;
+    let tracer = emit_trace.then(|| OpcodeTracerConfig {
+        disable_storage: true,
+        ..Default::default()
+    });
+    let execution = execute_case(test, test_case, tracer).await?;
 
-    // `statetest` is a root-diff differential harness (for goevmlab) with no notion of expected
-    // exceptions, so it can't assess transaction-validation fixtures. Those omit `secretKey` and
-    // carry a deliberately invalid signature only in `tx_bytes`; the bulk runner covers them.
-    if test_case.secret_key.is_none() {
-        return Ok(false);
+    // Wrap each step in `Eip3155Step` so the serializer emits the strict
+    // EIP-3155 wire shape (numeric `op` + separate `opName`, hex `gas`/`gasCost`,
+    // `stack: []` when disabled) — what goevmlab's opLog unmarshaler expects,
+    // not the geth-RPC structLogger shape.
+    for step in &execution.steps {
+        let line = serde_json::to_string(&Eip3155Step(step))
+            .map_err(|e| RunnerError::Custom(format!("failed to serialize trace step: {e}")))?;
+        eprintln!("{line}");
     }
 
-    let env = get_vm_env_for_test(test.env, test_case)?;
-    let tx = get_tx_from_test_case(test_case).await?;
+    eprintln!("{}", stateroot_line(&execution.state_root));
 
-    let mut vm = VM::new(
-        env,
-        &mut db,
-        &tx,
-        LevmCallTracer::disabled(),
-        VMType::L1,
-        &NativeCrypto,
-        None,
-    )
-    .map_err(RunnerError::VMError)?;
-
-    if emit_trace {
-        vm.opcode_tracer = LevmOpcodeTracer::new(OpcodeTracerConfig::default());
-    }
-
-    // Execution errors here are not necessarily fatal — a state test can expect
-    // a tx to fail. The post-state root check is what determines pass/fail.
-    let _ = vm.execute();
-
-    if emit_trace {
-        // Wrap each step in `Eip3155Step` so the serializer emits the strict
-        // EIP-3155 wire shape (numeric `op` + separate `opName`, hex
-        // `gas`/`gasCost`/`refund`, `stack: []` when disabled) — what goevmlab's
-        // opLog unmarshaler expects, not the geth-RPC structLogger shape.
-        for step in &vm.opcode_tracer.logs {
-            let line = serde_json::to_string(&Eip3155Step(step))
-                .map_err(|e| RunnerError::Custom(format!("failed to serialize trace step: {e}")))?;
-            eprintln!("{line}");
-        }
-    }
-
-    let account_updates = backends::levm::LEVM::get_state_transitions(&mut vm.db.clone())
-        .map_err(|e| RunnerError::FailedToGetAccountsUpdates(e.to_string()))?;
-    let computed_root = post_state_root(&account_updates, initial_block_hash, storage);
-
-    eprintln!("{}", stateroot_line(&computed_root));
-
-    Ok(computed_root != test_case.post.hash)
+    Ok(execution.state_root != test_case.post.hash)
 }
 
 /// Formats a state root as the literal line goevmlab's adapter scans for in
@@ -149,7 +246,7 @@ async fn run_case(
 /// reaching into `eprintln!`. Surrounding JSON shape is flexible per the goevmlab
 /// spec — only the literal substring matters — but emitting it as a valid one-key
 /// JSON object keeps the line parseable too.
-fn stateroot_line(root: &ethrex_common::H256) -> String {
+fn stateroot_line(root: &H256) -> String {
     format!("{{\"stateRoot\":\"0x{root:x}\"}}")
 }
 
@@ -212,6 +309,13 @@ mod tests {
         );
         let gas_cost = v["gasCost"].as_str().expect("gasCost must be a hex string");
         assert!(gas_cost.starts_with("0x"));
+
+        // EIP-3155 types `refund` as a plain Number, and geth prints one.
+        assert_eq!(
+            v["refund"].as_u64(),
+            Some(0),
+            "refund must be a JSON number"
+        );
 
         // EIP-3155: `stack` MUST be `[]`, never null.
         assert!(v["stack"].is_array(), "stack must be an array, never null");

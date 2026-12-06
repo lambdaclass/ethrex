@@ -3434,6 +3434,7 @@ version = "4.0.0"
 dependencies = [
  "bytes",
  "clap 4.6.0",
+ "ef_tests-statev2",
  "ethrex-blockchain",
  "ethrex-common 33.0.0",
  "ethrex-crypto",

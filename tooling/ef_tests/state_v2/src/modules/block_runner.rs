@@ -3,8 +3,8 @@ use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::get_total_blob_gas;
 use ethrex_common::constants::DEFAULT_REQUESTS_HASH;
 use ethrex_common::types::{
-    Block, BlockBody, BlockHeader, Fork, Receipt, Transaction, compute_receipts_root,
-    compute_transactions_root,
+    Block, BlockBody, BlockHeader, Fork, Receipt, Transaction, bloom_from_logs,
+    compute_receipts_root, compute_transactions_root,
 };
 use ethrex_common::{H256, U256};
 use ethrex_crypto::NativeCrypto;
@@ -112,12 +112,25 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
 
     let transactions = vec![tx.clone()];
     let computed_tx_root = compute_transactions_root(&transactions, &ethrex_crypto::NativeCrypto);
+    let fork = test_case.fork;
+    // Withdrawals start at Shanghai (EIP-4895): a pre-Shanghai block has neither
+    // withdrawals nor a withdrawals root; from Shanghai on it has an empty list,
+    // whose root is the empty trie's.
+    let shanghai = fork >= Fork::Shanghai;
     let body = BlockBody {
         transactions,
+        withdrawals: shanghai.then(Vec::new),
         ..Default::default()
     };
-
-    let fork = test_case.fork;
+    let withdrawals_root = shanghai.then(|| {
+        H256::from_str("0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421")
+            .unwrap()
+    });
+    let logs: Vec<_> = receipts
+        .iter()
+        .flat_map(|r| r.logs.iter().cloned())
+        .collect();
+    let logs_bloom = bloom_from_logs(&logs, &ethrex_crypto::NativeCrypto);
     // These variables are Some or None depending on the fork.
     // So they could be specified in the test but if the fork is e.g. Paris we should set them to None despite that.
     // Otherwise it will fail block header validations
@@ -164,7 +177,7 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
         state_root: test_case.post.hash,
         transactions_root: computed_tx_root,
         receipts_root: compute_receipts_root(&receipts, &ethrex_crypto::NativeCrypto),
-        logs_bloom: Default::default(),
+        logs_bloom,
         difficulty: U256::zero(),
         number: 1, // In Ethereum state tests, the block being constructed is always the first block after genesis, which has block number 1.
         gas_limit: test.env.current_gas_limit,
@@ -174,10 +187,7 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
         prev_randao: test.env.current_random.unwrap_or_default(),
         nonce: 0,
         base_fee_per_gas: test.env.current_base_fee.map(|f| f.try_into().unwrap()),
-        withdrawals_root: Some(
-            H256::from_str("0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421")
-                .unwrap(),
-        ),
+        withdrawals_root,
         blob_gas_used,
         excess_blob_gas,
         parent_beacon_block_root,
@@ -194,10 +204,12 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
 
     let result = blockchain.add_block_pipeline(block, None);
 
-    if result.is_err() && test_case.post.expected_exceptions.is_none() {
-        return Err(RunnerError::Custom(
-            "Execution failed but test didn't expect any error.".to_string(),
-        ));
+    if let Err(err) = &result
+        && test_case.post.expected_exceptions.is_none()
+    {
+        return Err(RunnerError::Custom(format!(
+            "Execution failed but test didn't expect any error: {err}"
+        )));
     }
     if test_case.post.expected_exceptions.is_some() && result.is_ok() {
         return Err(RunnerError::Custom(
