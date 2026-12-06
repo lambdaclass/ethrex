@@ -2854,6 +2854,72 @@ impl OverlayDb {
             .collect::<Result<Vec<_>, _>>()?;
         Ok((values, counts))
     }
+
+    fn get_account_codes_batch_inner(
+        &self,
+        code_hashes: &[H256],
+        counted: bool,
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        let mut results: Vec<Option<Code>> = vec![None; code_hashes.len()];
+        let mut miss_idx = Vec::new();
+        let mut miss_hashes = Vec::new();
+        let has_codes = self.overlay.has_codes.load(Ordering::Acquire);
+        if has_codes && let Ok(log) = self.overlay.log.read() {
+            for (i, &code_hash) in code_hashes.iter().enumerate() {
+                if code_hash == *EMPTY_KECCAK_HASH {
+                    results[i] = Some(Code::default());
+                } else if let Some(code) = log.codes.get(&code_hash) {
+                    results[i] = Some(code.clone());
+                } else {
+                    miss_idx.push(i);
+                    miss_hashes.push(code_hash);
+                }
+            }
+        } else {
+            for (i, &code_hash) in code_hashes.iter().enumerate() {
+                if code_hash == *EMPTY_KECCAK_HASH {
+                    results[i] = Some(Code::default());
+                } else {
+                    miss_idx.push(i);
+                    miss_hashes.push(code_hash);
+                }
+            }
+        }
+
+        let counts = if miss_hashes.is_empty() {
+            BatchReadCounts::ZERO
+        } else {
+            let (fetched, counts) = if counted {
+                self.base.get_account_codes_batch_counted(&miss_hashes)?
+            } else {
+                (
+                    self.base.get_account_codes_batch(&miss_hashes)?,
+                    BatchReadCounts::ZERO,
+                )
+            };
+            if fetched.len() != miss_hashes.len() {
+                return Err(ethrex_levm::errors::DatabaseError::Custom(format!(
+                    "overlay base code batch length mismatch: expected {}, got {}",
+                    miss_hashes.len(),
+                    fetched.len()
+                )));
+            }
+            for (idx, code) in miss_idx.into_iter().zip(fetched) {
+                results[idx] = code;
+            }
+            counts
+        };
+
+        Ok((results, counts))
+    }
 }
 
 #[cfg(feature = "rayon")]
@@ -3043,6 +3109,27 @@ impl Database for OverlayDb {
             return Ok(code.clone());
         }
         self.base.get_account_code(code_hash)
+    }
+
+    fn get_account_codes_batch(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<Vec<Option<Code>>, ethrex_levm::errors::DatabaseError> {
+        self.get_account_codes_batch_inner(code_hashes, false)
+            .map(|(codes, _)| codes)
+    }
+
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.get_account_codes_batch_inner(code_hashes, true)
     }
 
     fn get_code_metadata(
@@ -9360,11 +9447,15 @@ impl LEVM {
         max_idx: u32,
         accounts_by_min_index: &[(u32, usize)],
     ) -> Result<(), EvmError> {
+        let map_seed_err = |ctx: &str, err: InternalError| match err {
+            InternalError::Database(db_err) => EvmError::DB(format!("{ctx}: {db_err}")),
+            other => EvmError::Custom(format!("{ctx}: {other}")),
+        };
         let end = accounts_by_min_index.partition_point(|(min_idx, _)| *min_idx <= max_idx);
         let bal_accounts = bal.accounts();
         for &(_, acct_idx) in &accounts_by_min_index[..end] {
             seed_one_address_info_from_bal(db, bal, acct_idx, max_idx)
-                .map_err(|e| EvmError::Custom(format!("seed_db_from_bal: {e}")))?;
+                .map_err(|e| map_seed_err("seed_db_from_bal", e))?;
 
             let acct_changes = &bal_accounts[acct_idx];
             if acct_changes.storage_changes.is_empty() {
@@ -9381,11 +9472,11 @@ impl LEVM {
             let addr = acct_changes.address;
             if !db.current_accounts_state.contains_key(&addr) {
                 db.get_account(addr)
-                    .map_err(|e| EvmError::Custom(format!("seed storage: {e}")))?;
+                    .map_err(|e| map_seed_err("seed storage", e))?;
             }
             let acc = db
                 .get_account_mut(addr)
-                .map_err(|e| EvmError::Custom(format!("seed storage mut: {e}")))?;
+                .map_err(|e| map_seed_err("seed storage mut", e))?;
             for sc in &acct_changes.storage_changes {
                 if let Some(value) = post_value_at_or_before(sc, max_idx) {
                     acc.storage

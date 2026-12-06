@@ -840,6 +840,12 @@ pub(crate) struct PrewarmedEntry {
     /// Trie-layer disk commit generation captured before `cache` served any reads, so
     /// merkleization only trusts live-read cache hits when no disk commit overlapped.
     pub(crate) commit_generation: u64,
+    /// Cancel signal for the prewarmer pass that produced this handoff.
+    pub(crate) cancel: Arc<crate::prewarm::PrewarmCancel>,
+    /// Signaled once the prewarmer pass has dropped all of its own `CachingDatabase` /
+    /// `StateView` references, so execution can ensure no prewarmer snapshot survives into
+    /// post-execution writes.
+    pub(crate) done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     #[cfg(feature = "rayon")]
     pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
 }
@@ -1519,6 +1525,7 @@ impl Blockchain {
         skip_all,
         fields(namespace = "block_execution")
     )]
+    #[allow(clippy::too_many_arguments)]
     fn execute_block_pipeline(
         &self,
         block: &Block,
@@ -1527,13 +1534,19 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
         collect_witness: bool,
         body_check: BodyCheck,
+        parent_state_view: Option<&ethrex_storage::StateView>,
     ) -> Result<BlockExecutionPipelineResult, ChainError> {
         let start_instant = Instant::now();
 
-        // Always drain any published prewarm handoff right at entry so pre-execution validation
-        // errors, witness collection, or mismatched blocks never leave an unused `CachingDatabase`
-        // (and its pinned RocksDB snapshot) parked in `self.prewarmed`.
+        // Always drain any published prewarm handoff right at entry and signal its cancellation
+        // so pre-execution validation errors, witness collection, or mismatched blocks never
+        // leave an unused `CachingDatabase` (and its pinned RocksDB snapshot) parked in
+        // `self.prewarmed` or active in the prewarmer worker.
         let prewarmed_handoff = self.prewarmed.0.lock().ok().and_then(|mut slot| slot.take());
+        let prewarmed_done = prewarmed_handoff.as_ref().map(|entry| {
+            entry.cancel.cancel();
+            entry.done.clone()
+        });
 
         let chain_config = self.storage.get_chain_config();
 
@@ -2110,16 +2123,19 @@ impl Blockchain {
                                     "optimistic updates are present when the streaming channel is absent",
                                 );
                                 let (list, storage_roots) = self
-                                    .handle_merkleization_bal_from_updates(
+                                    .handle_merkleization_bal_from_updates_inner(
                                         prepared,
                                         parent_header_ref,
                                         flat_state_active,
                                         block_cache_ref,
                                         cache_commit_gen,
+                                        parent_state_view,
+                                        #[cfg(test)]
+                                        None,
                                     )?;
                                 (list, None, storage_roots, Vec::new(), Vec::new())
                             }
-                            Some(rx) => self.handle_merkleization(
+                            Some(rx) => self.handle_merkleization_inner(
                                 rx,
                                 parent_header_ref,
                                 queue_length_ref,
@@ -2129,6 +2145,9 @@ impl Blockchain {
                                 flat_state_active,
                                 block_cache_ref,
                                 cache_commit_gen,
+                                parent_state_view,
+                                #[cfg(test)]
+                                None,
                             )?,
                         };
                         let merkle_end_instant = Instant::now();
@@ -2340,6 +2359,19 @@ impl Blockchain {
             Ok(owned) => defer_drop(owned.into_caches_for_drop()),
             Err(shared) => drop(shared),
         }
+        // Ensure a cancelled prewarmer pass has finished dropping its own `CachingDatabase` and
+        // pinned `StateView` before post-execution writes run. In the common case the worker
+        // exited while execution ran so `*finished` is already `true` (no wait).
+        if let Some(done) = prewarmed_done
+            && let Ok(mut finished) = done.0.lock()
+        {
+            while !*finished {
+                match done.1.wait(finished) {
+                    Ok(guard) => finished = guard,
+                    Err(_) => break,
+                }
+            }
+        }
 
         // Witness collection forces the streaming merkleizer (synthesized
         // updates are disabled above), so the streaming witness is the only
@@ -2368,12 +2400,7 @@ impl Blockchain {
         ))
     }
 
-    #[instrument(
-        level = "trace",
-        name = "Trie update",
-        skip_all,
-        fields(namespace = "block_execution")
-    )]
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn handle_merkleization(
         &self,
@@ -2397,11 +2424,17 @@ impl Blockchain {
             report_storage_roots,
             block_cache,
             cache_commit_gen,
-            #[cfg(test)]
+            None,
             None,
         )
     }
 
+    #[instrument(
+        level = "trace",
+        name = "Trie update",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
     #[allow(clippy::too_many_arguments)]
     fn handle_merkleization_inner(
         &self,
@@ -2414,10 +2447,14 @@ impl Blockchain {
         report_storage_roots: bool,
         block_cache: &CachingDatabase,
         cache_commit_gen: u64,
+        parent_state_view: Option<&ethrex_storage::StateView>,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Result<StreamingMerkleOutput, StoreError> {
         let parent_state_root = parent_header.state_root;
-        let trie_ctx = self.storage.open_trie_read_context(parent_state_root)?;
+        let trie_ctx = match parent_state_view {
+            Some(view) => view.trie_read_context(),
+            None => self.storage.open_trie_read_context(parent_state_root)?,
+        };
 
         // Create 16 worker channels (crossbeam for select! support)
         let mut workers_tx = Vec::with_capacity(16);
@@ -2828,12 +2865,7 @@ impl Blockchain {
     /// directly in the execution thread; the sequential path runs the same gate against the
     /// rebuilt BAL. On any mismatch the optimistic merkle output is discarded via `?` on the
     /// execution thread's join result.
-    #[instrument(
-        level = "trace",
-        name = "Trie update (BAL)",
-        skip_all,
-        fields(namespace = "block_execution")
-    )]
+    #[cfg(test)]
     fn handle_merkleization_bal_from_updates(
         &self,
         prepared: SeededHashMap<Address, BalSynthesisItem>,
@@ -2848,11 +2880,18 @@ impl Blockchain {
             report_storage_roots,
             block_cache,
             cache_commit_gen,
-            #[cfg(test)]
+            None,
             None,
         )
     }
 
+    #[instrument(
+        level = "trace",
+        name = "Trie update (BAL)",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    #[allow(clippy::too_many_arguments)]
     fn handle_merkleization_bal_from_updates_inner(
         &self,
         prepared: SeededHashMap<Address, BalSynthesisItem>,
@@ -2860,6 +2899,7 @@ impl Blockchain {
         report_storage_roots: bool,
         block_cache: &CachingDatabase,
         cache_commit_gen: u64,
+        parent_state_view: Option<&ethrex_storage::StateView>,
         #[cfg(test)] test_counters: Option<&BalCacheTestCounters>,
     ) -> Result<(AccountUpdatesList, Vec<(H256, H256)>), StoreError> {
         const NUM_WORKERS: usize = 16;
@@ -2869,7 +2909,10 @@ impl Blockchain {
         // is unchanged.
         const STORAGE_SHARD_THRESHOLD: usize = 2048;
         let parent_state_root = parent_header.state_root;
-        let trie_ctx = self.storage.open_trie_read_context(parent_state_root)?;
+        let trie_ctx = match parent_state_view {
+            Some(view) => view.trie_read_context(),
+            None => self.storage.open_trie_read_context(parent_state_root)?,
+        };
 
         // Batch-hash addresses via SIMD Keccak-256. Bytecode updates are collected in
         // Stage C from the shard workers' existing parent state-trie reads so no extra
@@ -4152,8 +4195,10 @@ impl Blockchain {
         body_check: BodyCheck,
     ) -> Result<AddBlockPipelineInnerResult, ChainError> {
         let clear_prewarmed_handoff = || {
-            if let Ok(mut slot) = self.prewarmed.0.lock() {
-                slot.take();
+            if let Ok(mut slot) = self.prewarmed.0.lock()
+                && let Some(entry) = slot.take()
+            {
+                entry.cancel.cancel();
             }
         };
 
@@ -4165,11 +4210,15 @@ impl Blockchain {
             Some(header) if header.hash() == block.header.parent_hash => header,
             _ => match find_parent_header(&block.header, &self.storage) {
                 Ok(header) => header,
-                Err(_) => {
+                Err(ChainError::ParentNotFound) => {
                     clear_prewarmed_handoff();
                     // If the parent is not present, we store it as pending.
                     self.storage.add_pending_block(block)?;
                     return Err(ChainError::ParentNotFound);
+                }
+                Err(err) => {
+                    clear_prewarmed_handoff();
+                    return Err(err);
                 }
             },
         };
@@ -4205,12 +4254,12 @@ impl Blockchain {
             }
         };
 
-        let (mut vm, logger, witness_state_view) = if collect_witness {
+        let (mut vm, logger, parent_state_view) = if collect_witness {
             // If witness pre-generation is enabled, we wrap the db with a logger
             // to track state access (block hashes, storage keys, codes) during execution
             // avoiding the need to re-execute the block later.
             let vm_db = open_pinned_vm_db()?;
-            let witness_state_view = vm_db.state_view().cloned();
+            let parent_state_view = vm_db.state_view().cloned();
             let vm_db: DynVmDatabase = Box::new(vm_db);
 
             let logger = Arc::new(DatabaseLogger::new(Arc::new(vm_db)));
@@ -4229,13 +4278,14 @@ impl Blockchain {
                 ),
             };
             attach_stateless_validator(&mut vm);
-            (vm, Some(logger), witness_state_view)
+            (vm, Some(logger), parent_state_view)
         } else {
             let vm_db = open_pinned_vm_db()?;
+            let parent_state_view = vm_db.state_view().cloned();
             let vm = self.new_evm(vm_db).inspect_err(|_| {
                 clear_prewarmed_handoff();
             })?;
-            (vm, None, None)
+            (vm, None, parent_state_view)
         };
 
         // Keep a copy of the input BAL Arc for the post-execution BAL store call below.
@@ -4258,6 +4308,7 @@ impl Blockchain {
                 bal,
                 collect_witness,
                 body_check,
+                parent_state_view.as_deref(),
             )?
         };
 
@@ -4282,14 +4333,14 @@ impl Blockchain {
                     &block,
                     parent_header,
                     &logger,
-                    witness_state_view.as_deref(),
+                    parent_state_view.as_deref(),
                 )?),
                 None => None,
             };
-            // Drop `logger` and `witness_state_view` (and their pinned `StateView`) before
+            // Drop `logger` and `parent_state_view` (and their pinned `StateView`) before
             // persisting the witness or any post-execution writes.
             drop(logger);
-            drop(witness_state_view);
+            drop(parent_state_view);
             if let Some(generated_witness) = generated_witness {
                 match (should_store_witness, force_witness) {
                     (true, true) => {
@@ -4308,7 +4359,7 @@ impl Blockchain {
                 }
             }
         } else {
-            drop(witness_state_view);
+            drop(parent_state_view);
         }
 
         // Store the block's BAL so peers can request it later without re-execution.
@@ -8816,6 +8867,7 @@ mod tests {
                 true,
                 &block_cache,
                 cache_commit_gen,
+                None,
                 Some(&subtrie_counters),
             )
             .expect("streaming merkleization");
@@ -9793,6 +9845,7 @@ mod tests {
                 true,
                 &block_cache,
                 cache_commit_gen,
+                None,
                 Some(&bal_counters),
             )
             .expect("BAL merkleization");
@@ -9812,6 +9865,7 @@ mod tests {
                 false,
                 &block_cache,
                 cache_commit_gen + 1,
+                None,
                 Some(&fallback_counters),
             )
             .expect("BAL merkleization with stale commit generation");

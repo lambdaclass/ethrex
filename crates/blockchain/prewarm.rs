@@ -264,7 +264,7 @@ fn cap_sender_depth(
     txs_by_sender
 }
 
-struct PrewarmCancel {
+pub(crate) struct PrewarmCancel {
     cancelled: Arc<AtomicBool>,
     wait_mu: Mutex<()>,
     cvar: Condvar,
@@ -290,7 +290,7 @@ impl PrewarmCancel {
         self.cancelled.clone()
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         let _guard = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.cvar.notify_all();
@@ -473,6 +473,19 @@ impl MempoolPrewarmer {
 }
 
 #[cfg(feature = "rayon")]
+struct PassDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+#[cfg(feature = "rayon")]
+impl Drop for PassDoneGuard {
+    fn drop(&mut self) {
+        if let Ok(mut done) = self.0.0.lock() {
+            *done = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
 fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     use crate::mempool::PendingTxFilter;
     use crate::vm::StoreVmDatabase;
@@ -483,6 +496,11 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     use ethrex_vm::backends::VMType;
     use ethrex_vm::backends::levm::LEVM;
     use tracing::debug;
+
+    // Declared BEFORE `vm_db` / `cache` so Rust drops every `CachingDatabase` / `StateView`
+    // reference in this pass before `_pass_done_guard` notifies any waiting executor.
+    let pass_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let _pass_done_guard = PassDoneGuard(pass_done.clone());
 
     if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
         if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
@@ -599,6 +617,8 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             cache: cache.clone(),
             flat_view,
             commit_generation,
+            cancel: req.cancel.clone(),
+            done: pass_done,
             #[cfg(feature = "rayon")]
             prewarmed_txs: prewarmed_txs.clone(),
         });

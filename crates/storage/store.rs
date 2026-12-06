@@ -177,8 +177,8 @@ struct FlatReadView {
 }
 
 enum PinnedReadBinding {
-    Flat(FlatReadView),
-    EmptyRooted(Arc<TrieLayerCache>),
+    Flat(FlatReadView, u64),
+    EmptyRooted(Arc<TrieLayerCache>, u64),
 }
 
 #[cfg(test)]
@@ -8411,6 +8411,7 @@ impl Store {
         if state_root == EMPTY_TRIE_HASH {
             let read_view = self.backend.begin_snapshot_read()?;
             let cache = self.gated_snapshot(state_root)?;
+            let commit_generation = self.trie_commits.generation();
             let last_written = Vec::new();
             let state_trie = self.open_state_trie_shared(
                 state_root,
@@ -8424,6 +8425,7 @@ impl Store {
                 read_view,
                 cache,
                 last_written,
+                commit_generation,
                 flat_bound: false,
                 fkv_complete: false,
                 state_trie,
@@ -8439,17 +8441,21 @@ impl Store {
         // the SAME captured `trie_cache` so a concurrent flush cannot split the check — a
         // self-contained in-memory layer chain rooted at `EMPTY_TRIE_HASH` (mirroring
         // `open_trie_read_context`).
-        let (last_written, cache, read_view, flat_bound) =
+        let (last_written, cache, read_view, commit_generation, flat_bound) =
             match self.try_bind_pinned_reads(state_root)? {
-                Some(PinnedReadBinding::Flat(FlatReadView {
-                    last_written,
-                    trie_cache,
-                    disk,
-                })) => (last_written, trie_cache, disk, true),
-                Some(PinnedReadBinding::EmptyRooted(trie_cache)) => (
+                Some(PinnedReadBinding::Flat(
+                    FlatReadView {
+                        last_written,
+                        trie_cache,
+                        disk,
+                    },
+                    commit_generation,
+                )) => (last_written, trie_cache, disk, commit_generation, true),
+                Some(PinnedReadBinding::EmptyRooted(trie_cache, commit_generation)) => (
                     Vec::new(),
                     trie_cache,
                     Arc::new(EmptyReadView) as Arc<dyn StorageReadView>,
+                    commit_generation,
                     false,
                 ),
                 None => return Ok(None),
@@ -8469,6 +8475,7 @@ impl Store {
             read_view,
             cache,
             last_written,
+            commit_generation,
             flat_bound,
             fkv_complete: flat_bound && fkv_complete,
             state_trie,
@@ -8916,7 +8923,7 @@ impl Store {
     /// both kinds of key in one batch come from the same state.
     fn bind_flat_reads(&self, state_root: H256) -> Result<FlatReadView, StoreError> {
         match self.try_bind_flat_reads_inner(state_root, true, false)? {
-            Some(PinnedReadBinding::Flat(view)) => Ok(view),
+            Some(PinnedReadBinding::Flat(view, _)) => Ok(view),
             _ => Err(StoreError::Custom(format!(
                 "cannot read state {state_root:#x}: its layers do not lead to the disk root"
             ))),
@@ -8977,7 +8984,10 @@ impl Store {
                 if allow_empty_rooted
                     && trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH)
                 {
-                    return Ok(Some(PinnedReadBinding::EmptyRooted(trie_cache)));
+                    return Ok(Some(PinnedReadBinding::EmptyRooted(
+                        trie_cache,
+                        start.generation,
+                    )));
                 }
                 if err_on_unreachable {
                     return Err(StoreError::Custom(format!(
@@ -8989,11 +8999,14 @@ impl Store {
             }
             #[cfg(test)]
             flat_read_view_bound();
-            return Ok(Some(PinnedReadBinding::Flat(FlatReadView {
-                last_written,
-                trie_cache,
-                disk,
-            })));
+            return Ok(Some(PinnedReadBinding::Flat(
+                FlatReadView {
+                    last_written,
+                    trie_cache,
+                    disk,
+                },
+                start.generation,
+            )));
         }
     }
 
@@ -9663,6 +9676,8 @@ struct PinnedState {
     read_view: Arc<dyn StorageReadView>,
     cache: Arc<TrieLayerCache>,
     last_written: Vec<u8>,
+    /// Disk commit generation captured when this pinned snapshot was bound.
+    commit_generation: u64,
     /// Whether `(read_view, cache, last_written)` was bound via `bind_flat_reads` and is
     /// therefore proven consistent for direct flat-KV reads (both point and batch).
     flat_bound: bool,
@@ -9678,6 +9693,21 @@ impl StateView {
     /// The state root this view reads.
     pub fn state_root(&self) -> H256 {
         self.pinned.state_root
+    }
+
+    /// Derives a [`TrieReadContext`] backed by this view's already-pinned snapshot and trie
+    /// layer cache without re-binding against the live store.
+    pub fn trie_read_context(&self) -> TrieReadContext {
+        let pinned = &self.pinned;
+        TrieReadContext {
+            store: self.store.clone(),
+            state_root: pinned.state_root,
+            read_view: pinned.read_view.clone(),
+            cache: pinned.cache.clone(),
+            last_written: pinned.last_written.clone(),
+            commit_generation: pinned.commit_generation,
+            reaches_disk: pinned.flat_bound,
+        }
     }
 
     /// Identifies the pinned state this view shares, the head's or a recent head's: views
@@ -14902,6 +14932,140 @@ mod state_view_tests {
 
         assert_eq!(par_res.state_trie_hash, seq_root);
         assert_eq!(par_res.storage_updates.len(), 24);
+    }
+
+    #[test]
+    fn witness_storage_wipe_preserves_pre_wipe_nodes_and_excludes_old_slots() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let addr = Address::from_low_u64_be(0x7777);
+        let slot_old = H256::from_low_u64_be(1);
+        let slot_new = H256::from_low_u64_be(2);
+
+        // Seed parent state with `addr` holding `slot_old = 42`.
+        let mut init_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+        init_storage.insert(slot_old, U256::from(42));
+        let init_update = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 1,
+                balance: U256::from(100),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: init_storage,
+            removed_storage: false,
+        };
+        let mut init_trie = store.open_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let init_list = store
+            .apply_account_updates_from_trie_batch(&mut init_trie, std::iter::once(&init_update))
+            .unwrap();
+        let parent_root = init_list.state_trie_hash;
+        let init_layer: Vec<(Nibbles, Vec<u8>)> = init_list
+            .storage_updates
+            .into_iter()
+            .flat_map(|(account_hash, nodes)| {
+                nodes
+                    .into_iter()
+                    .map(move |(path, node)| (apply_prefix(Some(account_hash), path), node))
+            })
+            .chain(init_list.state_updates)
+            .collect();
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                EMPTY_TRIE_HASH,
+                parent_root,
+                1,
+                H256::from_low_u64_be(1),
+                init_layer,
+            );
+            *guard = Arc::new(updated);
+        }
+
+        let view = store
+            .unshared_state_view(parent_root)
+            .unwrap()
+            .expect("parent state pins");
+        let parent_account = view
+            .account_state(addr)
+            .unwrap()
+            .expect("account exists in parent");
+        assert_ne!(parent_account.storage_root, EMPTY_TRIE_HASH);
+
+        // Simulate witness collection: read `slot_old` from the parent storage trie so
+        // `storage_tries` already has an `Occupied` entry holding the pre-wipe witness nodes.
+        let hashed_addr = hash_address_fixed(&addr);
+        let parent_storage_trie = view
+            .open_working_storage_trie(hashed_addr, parent_account.storage_root)
+            .unwrap();
+        let (pre_wipe_witness, pre_wipe_trie) = TrieLogger::open_trie(parent_storage_trie);
+        assert!(pre_wipe_trie.get(&hash_key(&slot_old)).unwrap().is_some());
+        let pre_wipe_node_hashes: std::collections::BTreeSet<_> =
+            pre_wipe_witness.lock().unwrap().keys().copied().collect();
+        assert!(!pre_wipe_node_hashes.is_empty());
+
+        let mut storage_tries = StorageTries::new();
+        storage_tries.insert(addr, (pre_wipe_witness, pre_wipe_trie));
+
+        // Now apply a wipe (`removed_storage = true`) + new slot write (`slot_new = 99`).
+        let mut post_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+        post_storage.insert(slot_new, U256::from(99));
+        let wipe_update = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 2,
+                balance: U256::from(100),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: post_storage.clone(),
+            removed_storage: true,
+        };
+        let working_state_trie = view.open_working_state_trie().unwrap();
+        let (out_storage_tries, out_list) = store
+            .apply_account_updates_from_trie_with_witness_in_view(
+                working_state_trie,
+                &[wipe_update],
+                storage_tries,
+                Some(&view),
+            )
+            .unwrap();
+
+        // Pre-wipe witness nodes must still be preserved in the returned witness map.
+        let (out_witness, _) = out_storage_tries
+            .get(&addr)
+            .expect("storage trie entry retained");
+        let out_node_hashes: std::collections::BTreeSet<_> =
+            out_witness.lock().unwrap().keys().copied().collect();
+        assert!(
+            pre_wipe_node_hashes.is_subset(&out_node_hashes),
+            "pre-wipe witness nodes must be preserved across removed_storage"
+        );
+
+        // Compute the expected clean post-state root containing ONLY `slot_new = 99` (no `slot_old`).
+        let clean_update = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 2,
+                balance: U256::from(100),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: post_storage,
+            removed_storage: false,
+        };
+        let mut clean_trie = Trie::new_temp();
+        let clean_list = store
+            .apply_account_updates_from_trie_batch(&mut clean_trie, std::iter::once(&clean_update))
+            .unwrap();
+        assert_eq!(
+            out_list.state_trie_hash, clean_list.state_trie_hash,
+            "post-wipe state root must exclude pre-wipe slots"
+        );
     }
 
     #[test]

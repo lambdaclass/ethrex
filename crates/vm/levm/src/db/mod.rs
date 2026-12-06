@@ -1828,6 +1828,71 @@ impl CachingDatabase {
         Ok((values, read_counts))
     }
 
+    fn get_account_codes_batch_impl(
+        &self,
+        code_hashes: &[H256],
+        counted: bool,
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        let mut found: SeededHashMap<H256, Option<Code>> = Default::default();
+        let mut seen: SeededHashSet<H256> = Default::default();
+        let mut missing = Vec::new();
+        {
+            let cache = self.read_code()?;
+            for &hash in code_hashes {
+                if !seen.insert(hash) {
+                    continue;
+                }
+                if hash == *EMPTY_KECCAK_HASH {
+                    found.insert(hash, Some(Code::default()));
+                } else if let Some(code) = cache.get(&hash) {
+                    found.insert(hash, Some(code.clone()));
+                } else {
+                    missing.push(hash);
+                }
+            }
+        }
+        let read_counts = if missing.is_empty() {
+            BatchReadCounts::ZERO
+        } else {
+            let (codes, counts) = if counted {
+                self.inner.get_account_codes_batch_counted(&missing)?
+            } else {
+                (
+                    self.inner.get_account_codes_batch(&missing)?,
+                    BatchReadCounts::ZERO,
+                )
+            };
+            if codes.len() != missing.len() {
+                return Err(DatabaseError::Custom(format!(
+                    "code batch length mismatch: expected {}, got {}",
+                    missing.len(),
+                    codes.len()
+                )));
+            }
+            let mut cache = self.write_code()?;
+            for (hash, code) in missing.into_iter().zip(codes) {
+                if let Some(ref c) = code {
+                    self.keep_code(&mut cache, hash, c.clone());
+                }
+                found.insert(hash, code);
+            }
+            counts
+        };
+        let out = code_hashes
+            .iter()
+            .map(|h| found.get(h).cloned().flatten())
+            .collect();
+        Ok((out, read_counts))
+    }
+
     fn get_account_states_batch_impl<const DIRECT_FLAT: bool>(
         &self,
         addresses: &[Address],
@@ -2211,6 +2276,27 @@ impl Database for CachingDatabase {
         self.get_account_states_batch_counted_with_root_hints_impl::<false>(addresses)
     }
 
+    fn get_account_codes_batch(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<Vec<Option<Code>>, DatabaseError> {
+        self.get_account_codes_batch_impl(code_hashes, false)
+            .map(|(codes, _)| codes)
+    }
+
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.get_account_codes_batch_impl(code_hashes, true)
+    }
+
     fn get_storage_values_batch(
         &self,
         keys: &[(Address, H256)],
@@ -2492,6 +2578,28 @@ impl Database for DirectFlatView {
     > {
         self.cache
             .get_account_states_batch_counted_with_root_hints_impl::<true>(addresses)
+    }
+
+    fn get_account_codes_batch(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<Vec<Option<Code>>, DatabaseError> {
+        self.cache
+            .get_account_codes_batch_impl(code_hashes, false)
+            .map(|(codes, _)| codes)
+    }
+
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.cache.get_account_codes_batch_impl(code_hashes, true)
     }
 
     fn get_storage_values_batch(
@@ -4179,6 +4287,13 @@ mod rooted_read_tests {
             fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
                 Ok(Code::default())
             }
+            fn get_account_codes_batch(
+                &self,
+                code_hashes: &[H256],
+            ) -> Result<Vec<Option<Code>>, DatabaseError> {
+                let target_len = code_hashes.len().checked_add_signed(self.delta).unwrap();
+                Ok((0..target_len).map(|_| Some(Code::default())).collect())
+            }
             fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
                 Ok(CodeMetadata { length: 0 })
             }
@@ -4290,6 +4405,24 @@ mod rooted_read_tests {
             assert_eq!(vals, vec![flat_val]);
             assert_eq!(
                 counts,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO
+            );
+
+            // Direct code-batch mismatches must error without mutating the code cache.
+            let h1 = H256::repeat_byte(0x11);
+            let h2 = H256::repeat_byte(0x22);
+            assert!(cache.get_account_codes_batch(&[h1, h2]).is_err());
+            assert!(direct.get_account_codes_batch_counted(&[h1, h2]).is_err());
+            assert!(cache.cached_account_code(h1).is_none());
+            assert!(cache.cached_account_code(h2).is_none());
+            // All-cache-hit counted code batch (EMPTY_KECCAK_HASH) reports ZERO reads.
+            let (codes, code_counts) = direct
+                .get_account_codes_batch_counted(&[*EMPTY_KECCAK_HASH])
+                .unwrap();
+            assert_eq!(codes.len(), 1);
+            assert!(codes[0].is_some());
+            assert_eq!(
+                code_counts,
                 ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO
             );
         }
