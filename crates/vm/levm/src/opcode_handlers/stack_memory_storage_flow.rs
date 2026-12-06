@@ -29,8 +29,8 @@ use crate::{
     utils::{size_offset_to_usize, u256_to_usize},
     vm::VM,
 };
-use ethrex_common::{H256, U256, types::Fork};
-use std::{mem, slice};
+use ethrex_common::{types::Fork, utils::u256_to_h256};
+use std::slice;
 
 /// Implementation for the `POP` opcode.
 pub struct OpPopHandler;
@@ -263,14 +263,7 @@ impl OpcodeHandler for OpSLoadHandler {
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let storage_slot_key = *vm.current_call_frame.stack.top_mut()?;
         let address = vm.current_call_frame.to;
-        let key = {
-            #[expect(unsafe_code)]
-            unsafe {
-                let mut hash = mem::transmute::<U256, H256>(storage_slot_key);
-                hash.0.reverse();
-                hash
-            }
-        };
+        let key = u256_to_h256(storage_slot_key);
 
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::sload(
@@ -312,12 +305,7 @@ impl OpcodeHandler for OpSStoreHandler {
 
         let [storage_slot_key, value] = *vm.current_call_frame.stack.pop()?;
         let to = vm.current_call_frame.to;
-        #[expect(unsafe_code)]
-        let key = unsafe {
-            let mut hash = mem::transmute::<U256, H256>(storage_slot_key);
-            hash.0.reverse();
-            hash
-        };
+        let key = u256_to_h256(storage_slot_key);
 
         if fork >= Fork::Amsterdam {
             // EIP-8038 prices the cold storage access independently of the 2300
