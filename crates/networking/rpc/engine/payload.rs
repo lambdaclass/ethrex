@@ -2111,7 +2111,8 @@ async fn try_execute_payload(
     // Execute and store the block, unless a request for it is already doing so: a
     // consensus client re-sends a slow payload, and the copy must wait for the running
     // execution instead of queueing the block behind it again.
-    let (parent_beacon_block_root, requests_hash, block_access_list_hash) = (
+    let (parent_hash, parent_beacon_block_root, requests_hash, block_access_list_hash) = (
+        block.header.parent_hash,
         block.header.parent_beacon_block_root,
         block.header.requests_hash,
         block.header.block_access_list_hash,
@@ -2193,39 +2194,50 @@ async fn try_execute_payload(
         status.witness = None;
     } else if status.status == PayloadValidationStatus::Valid && status.witness.is_none() {
         // Either a follower joined a non-witness execution, or a witness leader hit a canonical
-        // re-execution whose parent state disappeared mid-flight. Rebuild from the backup if we
-        // still hold it, or load the already-stored canonical block from storage; if witness
-        // regeneration still fails because the parent state is unavailable, report SYNCING
-        // rather than an internal RPC error.
-        let block = match payload_backup.as_ref() {
-            Some(backup) => backup.rebuild_block(
-                parent_beacon_block_root,
-                requests_hash,
-                block_access_list_hash,
-            )?,
-            None => context
-                .storage
-                .get_block_by_hash(block_hash)
-                .await?
-                .ok_or_else(|| RpcErr::Internal("missing block for witness".to_string()))?,
-        };
-        match witness_for_existing_block(&block, &context.storage, &context.blockchain).await {
-            Ok(witness) => status.witness = Some(witness),
-            Err(err) => {
-                // Check parent header's state root availability before reporting SYNCING.
-                let parent_available = context
-                    .storage
-                    .get_block_header_by_hash(block.header.parent_hash)?
-                    .is_some_and(|p| {
-                        context
-                            .storage
-                            .has_state_root(p.state_root)
-                            .unwrap_or(false)
-                    });
+        // re-execution whose parent state disappeared mid-flight. First serve any cached witness
+        // directly (propagating DB/decode failures); otherwise rebuild from the backup or stored
+        // body and generate a witness, returning SYNCING only when parent state is genuinely
+        // unavailable.
+        if let Some(json_bytes) = context
+            .storage
+            .get_witness_json_bytes(block_number, block_hash)?
+        {
+            let rpc_witness = serde_json::from_slice(&json_bytes).map_err(|error| {
+                RpcErr::Internal(format!("Failed to parse cached witness: {error}"))
+            })?;
+            status.witness = Some(encode_rpc_witness_for_engine_rpc(rpc_witness)?);
+        } else {
+            let block = match payload_backup.as_ref() {
+                Some(backup) => Some(backup.rebuild_block(
+                    parent_beacon_block_root,
+                    requests_hash,
+                    block_access_list_hash,
+                )?),
+                None => context.storage.get_block_by_hash(block_hash).await?,
+            };
+            let Some(block) = block else {
+                let parent_available =
+                    match context.storage.get_block_header_by_hash(parent_hash)? {
+                        Some(p) => context.storage.has_state_root(p.state_root)?,
+                        None => false,
+                    };
                 if !parent_available {
                     return Ok(PayloadStatus::syncing());
                 }
-                return Err(err);
+                return Err(RpcErr::Internal("missing block for witness".to_string()));
+            };
+            match context
+                .blockchain
+                .generate_witness_for_blocks(std::slice::from_ref(&block))
+                .await
+            {
+                Ok(witness) => status.witness = Some(encode_witness_for_engine_rpc(witness)?),
+                Err(ChainError::ParentStateNotFound) => return Ok(PayloadStatus::syncing()),
+                Err(error) => {
+                    return Err(RpcErr::Internal(format!(
+                        "Failed to build execution witness: {error}"
+                    )));
+                }
             }
         }
     }

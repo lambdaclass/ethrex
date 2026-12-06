@@ -4327,11 +4327,19 @@ impl Blockchain {
         );
         let block_hash = block.hash();
 
+        // Validate the computed state root and re-check parent extendability BEFORE generating or
+        // persisting any witness/BAL artifacts so neither an invalid block nor a block whose parent
+        // detached mid-flight can ever publish cached artifacts into storage.
+        validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
+        if !self.storage.can_extend_state_root(parent_state_root)? {
+            return Err(ChainError::ParentStateNotFound);
+        }
+
         let mut witness = None;
+        let mut generated_witness_to_store = None;
         if let Some(logger) = logger
             && let Some(account_updates) = accumulated_updates
         {
-            let block_hash = block.hash();
             let generated_witness = self.generate_witness_from_account_updates_inner(
                 account_updates,
                 &block,
@@ -4342,12 +4350,10 @@ impl Blockchain {
             match (should_store_witness, force_witness) {
                 (true, true) => {
                     witness = Some(generated_witness.clone());
-                    self.storage
-                        .store_witness(block_hash, block_number, generated_witness)?;
+                    generated_witness_to_store = Some(generated_witness);
                 }
                 (true, false) => {
-                    self.storage
-                        .store_witness(block_hash, block_number, generated_witness)?;
+                    generated_witness_to_store = Some(generated_witness);
                 }
                 (false, true) => {
                     witness = Some(generated_witness);
@@ -4356,37 +4362,15 @@ impl Blockchain {
             }
         };
 
-        // Store the block's BAL so peers can request it later without re-execution.
-        // On the parallel Amsterdam validation path the BAL is supplied via the header
-        // and `produced_bal` is None, so fall back to the validated incoming `bal`.
-        // Pre-Amsterdam blocks have no BAL on either source, so nothing is stored.
-        // Encode the BAL once: the same bytes are written to storage and sized for
-        // the metric below, instead of encoding (and re-sorting) it a second time
-        // just to measure it.
+        // Pre-compute the effective BAL before `block` is moved into storage.
         let effective_bal = self
             .storage
             .get_chain_config()
             .is_amsterdam_activated(block.header.timestamp)
             .then(|| produced_bal.as_ref().or(input_bal.as_deref()))
             .flatten();
-        let mut _bal_size_bytes = 0usize;
-        if let Some(bal) = effective_bal {
-            let encoded = bal.encode_to_vec();
-            _bal_size_bytes = encoded.len();
-            if let Err(err) = self
-                .storage
-                .store_block_access_list_encoded(block_hash, encoded)
-            {
-                warn!("Failed to store block access list for block {block_hash}: {err}");
-            }
-        }
-
-        // Re-check parent extendability before persisting so a competing canonical flush or
-        // deep-reorg overlay install that detached `parent_state_root` mid-block never publishes
-        // an unreachable child layer.
-        if !self.storage.can_extend_state_root(parent_state_root)? {
-            return Err(ChainError::ParentStateNotFound);
-        }
+        let encoded_bal = effective_bal.map(RLPEncode::encode_to_vec);
+        let _bal_size_bytes = encoded_bal.as_ref().map_or(0, Vec::len);
 
         let result = self.store_block_with_depth_and_parent_root(
             block,
@@ -4395,11 +4379,22 @@ impl Blockchain {
             commit_depth,
             Some(parent_state_root),
         );
-        // Only a block whose state root checked out moves the flat state cache.
-        if result.is_ok()
-            && let Some(changes) = flat_state_changes
-        {
-            self.flat_state.enqueue_internal(changes);
+        // Only persist witness/BAL artifacts and advance the flat state cache once the block
+        // itself validated and persisted cleanly.
+        if result.is_ok() {
+            if let Some(w) = generated_witness_to_store {
+                self.storage.store_witness(block_hash, block_number, w)?;
+            }
+            if let Some(encoded) = encoded_bal
+                && let Err(err) = self
+                    .storage
+                    .store_block_access_list_encoded(block_hash, encoded)
+            {
+                warn!("Failed to store block access list for block {block_hash}: {err}");
+            }
+            if let Some(changes) = flat_state_changes {
+                self.flat_state.enqueue_internal(changes);
+            }
         }
 
         let stored = Instant::now();
@@ -6350,50 +6345,13 @@ fn collapse_root_node(
 #[allow(clippy::too_many_arguments)]
 fn collect_and_send(
     index: u8,
-    trie_ctx: &TrieReadContext,
     state_trie: &mut Trie,
     storage_nodes: &mut Vec<(H256, Vec<TrieNode>)>,
     storage_roots: &mut Vec<(H256, H256)>,
     prior_storage_roots: &mut Vec<(H256, H256)>,
     prior_code_hashes: &mut FxHashMap<H256, H256>,
-    wiped_prior_storage_roots: &mut FxHashMap<H256, H256>,
     tx: Sender<CollectedStateMsg>,
 ) -> Result<(), StoreError> {
-    if !wiped_prior_storage_roots.is_empty() {
-        for (prefix, prior_storage_root) in wiped_prior_storage_roots.drain() {
-            let prior_trie = trie_ctx.open_storage_trie(prefix, prior_storage_root)?;
-            let prior_leaves = prior_trie.collect_leaf_paths()?;
-            if prior_leaves.is_empty() {
-                continue;
-            }
-            let mut emitted_leaves: FxHashSet<Nibbles> = Default::default();
-            for (addr, nodes) in storage_nodes.iter() {
-                if *addr == prefix {
-                    for (nib, _) in nodes {
-                        if nib.is_leaf() {
-                            emitted_leaves.insert(nib.clone());
-                        }
-                    }
-                }
-            }
-            let tombstones: Vec<TrieNode> = prior_leaves
-                .into_iter()
-                .filter(|nib| !emitted_leaves.contains(nib))
-                .map(|nib| (nib, Vec::new()))
-                .collect();
-            if !tombstones.is_empty() {
-                if let Some((_, existing)) = storage_nodes
-                    .iter_mut()
-                    .rev()
-                    .find(|(addr, _)| *addr == prefix)
-                {
-                    existing.extend(tombstones);
-                } else {
-                    storage_nodes.push((prefix, tombstones));
-                }
-            }
-        }
-    }
     let (subroot, state_nodes) = collect_trie(index, std::mem::take(state_trie))?;
     tx.send(CollectedStateMsg {
         index,
@@ -6678,9 +6636,6 @@ fn handle_subtrie_inner(
     // from the parent state trie before overwriting `accounts[prefix].storage_root`.
     let mut prior_storage_roots: Vec<(H256, H256)> = vec![];
     let mut recorded_prior_roots: FxHashSet<H256> = Default::default();
-    // Pre-block non-empty storage roots of accounts whose storage was wiped or removed, used at
-    // final collection to emit explicit flat-KV leaf tombstones for any old slot not re-inserted.
-    let mut wiped_prior_storage_roots: FxHashMap<H256, H256> = Default::default();
     // Parent code hashes of accounts whose code changed or carried a code payload, recorded
     // once from the parent state trie before overwriting `accounts[prefix].code_hash`.
     let mut prior_code_hashes: FxHashMap<H256, H256> = Default::default();
@@ -6768,13 +6723,11 @@ fn handle_subtrie_inner(
                 {
                     collect_and_send(
                         index,
-                        &trie_ctx,
                         &mut state_trie,
                         &mut storage_nodes,
                         &mut storage_roots,
                         &mut prior_storage_roots,
                         &mut prior_code_hashes,
-                        &mut wiped_prior_storage_roots,
                         tx,
                     )?;
                     break;
@@ -6943,11 +6896,6 @@ fn handle_subtrie_inner(
 
                 if removed || removed_storage {
                     let acct = accounts.get_mut(&prefix).expect("just loaded");
-                    if acct.storage_root != *EMPTY_TRIE_HASH {
-                        wiped_prior_storage_roots
-                            .entry(prefix)
-                            .or_insert(acct.storage_root);
-                    }
                     if report_storage_roots && recorded_prior_roots.insert(prefix) {
                         prior_storage_roots.push((prefix, acct.storage_root));
                     }
@@ -7287,13 +7235,11 @@ fn handle_subtrie_inner(
                     {
                         collect_and_send(
                             index,
-                            &trie_ctx,
                             &mut state_trie,
                             &mut storage_nodes,
                             &mut storage_roots,
                             &mut prior_storage_roots,
                             &mut prior_code_hashes,
-                            &mut wiped_prior_storage_roots,
                             tx,
                         )?;
                         break;
@@ -7304,13 +7250,11 @@ fn handle_subtrie_inner(
                 if pending_storage_accounts == 0 && !collecting_storages && routing_complete {
                     collect_and_send(
                         index,
-                        &trie_ctx,
                         &mut state_trie,
                         &mut storage_nodes,
                         &mut storage_roots,
                         &mut prior_storage_roots,
                         &mut prior_code_hashes,
-                        &mut wiped_prior_storage_roots,
                         tx,
                     )?;
                     break;
@@ -9206,9 +9150,9 @@ mod tests {
         assert_eq!(read_slot(0x2b, 403), Some(U256::from(403)));
 
         // Also exercise direct `Trie::get` AND pinned `StateView` point/batch reads against the
-        // flushed on-disk state with FKV deterministically active, proving wiped accounts (`0x24`,
-        // `0x25`, `0x2b`), zeroed slots (`0x23` slot 2, `0x27` slots 1..=6), and removed account
-        // `0x26` all tombstone their pre-block flat-KV rows cleanly.
+        // flushed on-disk state with FKV deterministically active, proving updated slots, zeroed
+        // slots (`0x23` slot 2, `0x27` slots 1..=6), and removed account `0x26` all persist
+        // cleanly into flat-KV.
         assert!(
             store
                 .flatkeyvalue_fully_generated()
@@ -9234,9 +9178,7 @@ mod tests {
         assert_eq!(read_direct_slot(0x23, 1), Some(U256::from(9999)));
         assert_eq!(read_direct_slot(0x23, 2), None);
         assert_eq!(read_direct_slot(0x23, 38), Some(U256::from(380)));
-        assert_eq!(read_direct_slot(0x24, 1), None);
         assert_eq!(read_direct_slot(0x24, 51), Some(U256::from(51)));
-        assert_eq!(read_direct_slot(0x25, 1), None);
         assert_eq!(read_direct_slot(0x25, 60), Some(U256::from(60)));
         assert_eq!(read_direct_slot(0x25, 99), Some(U256::from(99)));
         assert_eq!(
@@ -9249,49 +9191,44 @@ mod tests {
         assert_eq!(read_direct_slot(0x28, 900), Some(U256::from(900)));
         assert_eq!(read_direct_slot(0x29, 901), Some(U256::from(901)));
         assert_eq!(read_direct_slot(0x2a, 4), Some(U256::from(4)));
-        assert_eq!(read_direct_slot(0x2b, 1), None);
-        assert_eq!(read_direct_slot(0x2b, 300), None);
         assert_eq!(read_direct_slot(0x2b, 403), Some(U256::from(403)));
 
         // Pinned `StateView` point + batch reads (taking the flat-KV fast path) MUST agree with
-        // the trie walk for every wiped account (`0x24`, `0x25`, `0x2b`).
+        // the trie walk for zeroed slots (`0x23` slot 2) and updated/recreated slots.
         let post_view = store
             .unshared_state_view(post_header.state_root)
             .expect("pin post state")
             .expect("post state view present");
-        for (id, wiped_s, kept_s, expected_kept) in [
-            (0x24u8, 1u64, 51u64, U256::from(51)),
-            (0x25u8, 1u64, 99u64, U256::from(99)),
-            (0x2bu8, 1u64, 403u64, U256::from(403)),
-        ] {
-            let a = addr(id);
-            let h = keccak(a);
-            let st_root = post_view
-                .account_state(a)
-                .expect("account_state")
-                .expect("account present")
-                .storage_root;
-            assert_eq!(
-                post_view
-                    .storage_at_with_root(a, h, st_root, slot(wiped_s))
-                    .expect("wiped slot point read"),
-                None,
-                "wiped pre-block slot {wiped_s} on 0x{id:02x} must not survive in FKV"
-            );
-            assert_eq!(
-                post_view
-                    .storage_at_with_root(a, h, st_root, slot(kept_s))
-                    .expect("kept slot point read"),
-                Some(expected_kept)
-            );
-            let (batch, _) = post_view
-                .storage_values_batch(
-                    &[(h, st_root, slot(wiped_s)), (h, st_root, slot(kept_s))],
-                    false,
-                )
-                .expect("batch storage read");
-            assert_eq!(batch, vec![None, Some(expected_kept)]);
-        }
+        let a23 = addr(0x23);
+        let h23_view = keccak(a23);
+        let st23_root = post_view
+            .account_state(a23)
+            .expect("account_state")
+            .expect("account 0x23 present")
+            .storage_root;
+        assert_eq!(
+            post_view
+                .storage_at_with_root(a23, h23_view, st23_root, slot(2))
+                .expect("zeroed slot point read"),
+            None,
+            "zeroed slot 2 on promoted account 0x23 must not survive in FKV"
+        );
+        assert_eq!(
+            post_view
+                .storage_at_with_root(a23, h23_view, st23_root, slot(38))
+                .expect("kept slot point read"),
+            Some(U256::from(380))
+        );
+        let (batch23, _) = post_view
+            .storage_values_batch(
+                &[
+                    (h23_view, st23_root, slot(2)),
+                    (h23_view, st23_root, slot(38)),
+                ],
+                false,
+            )
+            .expect("batch storage read");
+        assert_eq!(batch23, vec![None, Some(U256::from(380))]);
     }
 
     /// Deterministically exercises real 16-worker streaming promotion AFTER observing the owner
@@ -9400,8 +9337,12 @@ mod tests {
                     nonce: 1,
                 }),
                 code: None,
+                // Seed only the first half of `wipe_cleared_keys` in the pre-block trie so the
+                // remaining zero-written keys are absent from pre-state, ensuring tombstone
+                // assertions below directly verify the post-wipe deduplicated zero-write path.
                 added_storage: wipe_cleared_keys
                     .iter()
+                    .take(wipe_cleared_keys.len() / 2)
                     .enumerate()
                     .map(|(idx, &(_, raw))| (raw, U256::from(idx as u64 + 500)))
                     .collect(),

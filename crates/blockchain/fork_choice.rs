@@ -663,13 +663,118 @@ async fn reorg_apply_deep(
         METRICS_REORG.reorg_depth_hist.observe(reorg_depth as f64);
     );
 
+    // Execute side-chain blocks in chain order (oldest first), including head.
+    // `find_link_with_canonical_chain` returns the branch in descending order
+    // and EXCLUDES head; we reverse the branch and append head so replay
+    // covers `[pivot+1 .. head]`.
+    //
+    // Skip the replay entirely only when head is already canonical (case 1
+    // above). For case 2 (parent canonical, head not), branch is empty but we
+    // still need to replay head.
+    let replay_iter: Vec<(BlockNumber, H256)> = if head_is_canonical {
+        Vec::new()
+    } else {
+        new_canonical_blocks
+            .iter()
+            .rev()
+            .copied()
+            .chain(std::iter::once((head.number, head_hash)))
+            .collect()
+    };
+
     // Overlay range is `[pivot+1, edge]` where `edge` is the highest committed
     // block (= highest journal entry).
-    let edge = store
-        .highest_state_history_block_number()?
-        .ok_or(InvalidForkChoice::StateNotReachable)?;
+    let edge_opt = store.highest_state_history_block_number()?;
     let to_block = pivot_number.saturating_add(1);
-    if edge < to_block {
+    if edge_opt.is_none_or(|edge| edge < to_block) {
+        // No committed block sits above the pivot, so no journal overlay is needed.
+        // If this branch was rejected only because it contains stashed `ACCEPTED` block(s)
+        // whose canonical pivot state IS now extendable (and all side-chain bodies are present),
+        // execute the stashed branch directly and advance forkchoice instead of getting stuck
+        // in `SYNCING`.
+        let pivot_extendable = if !head_is_canonical
+            && replay_iter
+                .iter()
+                .any(|&(_, h)| store.is_block_stashed_accepted(h))
+        {
+            match store.get_canonical_block_hash_sync(pivot_number)? {
+                Some(pivot_hash) => match store.get_block_header_by_hash(pivot_hash)? {
+                    Some(pivot_header) => store.can_extend_state_root(pivot_header.state_root)?,
+                    None => false,
+                },
+                None => false,
+            }
+        } else {
+            false
+        };
+        let mut all_bodies_present = pivot_extendable;
+        if all_bodies_present {
+            for &(_, h) in &replay_iter {
+                if store.get_block_by_hash(h).await?.is_none() {
+                    all_bodies_present = false;
+                    break;
+                }
+            }
+        }
+        if all_bodies_present {
+            info!(
+                %head_hash,
+                pivot_number,
+                side_chain_len = replay_iter.len(),
+                "replaying stashed ACCEPTED branch directly from extendable pivot"
+            );
+            let handle = tokio::runtime::Handle::current();
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("stashed-branch-replay".to_string())
+                    .stack_size(DEEP_REORG_REPLAY_STACK_SIZE)
+                    .spawn_scoped(scope, move || {
+                        run_reorg_replay(&handle, blockchain, store, replay_iter)
+                    })
+                    .map_err(|e| {
+                        error!(error = %e, "stashed-branch: failed to spawn replay thread");
+                        InvalidForkChoice::Syncing
+                    })?
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            })?;
+
+            let safe_res = if !safe_hash.is_zero() {
+                store.get_block_header_by_hash(safe_hash)?
+            } else {
+                None
+            };
+            let finalized_res = if !finalized_hash.is_zero() {
+                store.get_block_header_by_hash(finalized_hash)?
+            } else {
+                None
+            };
+            let (saved_gen, saved_pending) =
+                blockchain.invalidate_fcu_pool_maintenance_returning_pending();
+            if let Err(err) = store
+                .forkchoice_update_locked_with_marker(
+                    &fcu_guard,
+                    new_canonical_blocks,
+                    head.number,
+                    head_hash,
+                    safe_res.map(|h| h.number),
+                    finalized_res.map(|h| h.number),
+                    None,
+                )
+                .await
+            {
+                if let Some(prev_work) = saved_pending {
+                    blockchain.restore_fcu_pool_maintenance_if_unchanged(saved_gen, prev_work);
+                }
+                return Err(err.into());
+            }
+            metrics!(
+                use ethrex_metrics::blocks::METRICS_BLOCKS;
+                METRICS_BLOCKS.set_head_height(head.number);
+            );
+            return Ok(head);
+        }
+
         // The overlay range [pivot+1, edge] is empty: no committed block sits above the
         // pivot, so no overlay can make the head's state readable again. We only reach here
         // after the shallow path already failed with an unreachable head state, so that
@@ -677,11 +782,12 @@ async fn reorg_apply_deep(
         // dropped — rather than merely shadowed by newer commits. Nothing local recovers
         // it, so report it and let the caller sync.
         warn!(
-            edge,
+            edge = ?edge_opt,
             to_block, "deep-reorg path entered but pivot is above cache edge"
         );
         return Err(InvalidForkChoice::StateNotReachable);
     }
+    let edge = edge_opt.expect("edge_opt is Some after is_none_or check");
 
     // Pre-build the OLD canonical chain's hash lookup for journal verification.
     // This must reflect the chain BEFORE we update CANONICAL_BLOCK_HASHES below.
@@ -716,25 +822,6 @@ async fn reorg_apply_deep(
     // leak into subsequent FCU evaluations. The guard fires `abort_reorg`
     // on drop unless `disarm()` is called below after success.
     let mut abort_guard = AbortReorgGuard::new(store, blockchain);
-
-    // Execute side-chain blocks in chain order (oldest first), including head.
-    // `find_link_with_canonical_chain` returns the branch in descending order
-    // and EXCLUDES head; we reverse the branch and append head so reorg replay
-    // covers `[pivot+1 .. head]`.
-    //
-    // Skip the replay entirely only when head is already canonical (case 1
-    // above). For case 2 (parent canonical, head not), branch is empty but we
-    // still need to replay head.
-    let replay_iter: Vec<(BlockNumber, H256)> = if head_is_canonical {
-        Vec::new()
-    } else {
-        new_canonical_blocks
-            .iter()
-            .rev()
-            .copied()
-            .chain(std::iter::once((head.number, head_hash)))
-            .collect()
-    };
 
     // Run the replay on a dedicated large-stack thread: block execution (EVM +
     // trie merkleization) recurses deeply, and tokio worker threads have small

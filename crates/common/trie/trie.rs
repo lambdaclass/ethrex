@@ -608,73 +608,6 @@ impl Trie {
         Ok(())
     }
 
-    /// Walks this trie from its root and collects the full leaf-path [`Nibbles`] (ending in the
-    /// leaf flag `16`) of every stored leaf value (including values stored directly on branch
-    /// nodes), returning `Err` on any missing or corrupt node.
-    pub fn collect_leaf_paths(&self) -> Result<Vec<Nibbles>, TrieError> {
-        if !self.root.is_valid() {
-            return Ok(Vec::new());
-        }
-        let mut leaves = Vec::new();
-        let mut stack = vec![(Nibbles::default(), self.root.clone())];
-        while let Some((mut path, node_ref)) = stack.pop() {
-            let node = if path.is_empty()
-                && let NodeRef::Hash(NodeHash::Hashed(expected)) = node_ref
-            {
-                // A reopened root node whose RLP is shorter than 32 bytes has an inline
-                // `NodeHash`, whereas `Trie::open` stores its finalized `keccak256` hash.
-                let Some(rlp) = self
-                    .db
-                    .get(Nibbles::default())?
-                    .filter(|rlp| !rlp.is_empty())
-                else {
-                    return Err(TrieError::InconsistentTree(Box::new(
-                        InconsistentTreeError::RootNotFound(expected),
-                    )));
-                };
-                let decoded = Node::decode(&rlp)?;
-                if decoded.compute_hash(&NativeCrypto).finalize(&NativeCrypto) != expected {
-                    return Err(TrieError::InconsistentTree(Box::new(
-                        InconsistentTreeError::RootNotFound(expected),
-                    )));
-                }
-                Arc::new(decoded)
-            } else {
-                let Some(node) = node_ref.get_node_checked(self.db.as_ref(), path.clone())? else {
-                    let err = match node_ref {
-                        NodeRef::Hash(NodeHash::Hashed(hash)) => {
-                            InconsistentTreeError::RootNotFound(hash)
-                        }
-                        _ => InconsistentTreeError::RootNotFoundNoHash,
-                    };
-                    return Err(TrieError::InconsistentTree(Box::new(err)));
-                };
-                node
-            };
-            match node.as_ref() {
-                Node::Branch(branch) => {
-                    if !branch.value.is_empty() {
-                        leaves.push(path.append_new(16));
-                    }
-                    for (choice, child) in branch.choices.iter().enumerate().rev() {
-                        if child.is_valid() {
-                            stack.push((path.append_new(choice as u8), child.clone()));
-                        }
-                    }
-                }
-                Node::Extension(ext) => {
-                    path.extend(&ext.prefix);
-                    stack.push((path, ext.child.clone()));
-                }
-                Node::Leaf(leaf) => {
-                    path.extend(&leaf.partial);
-                    leaves.push(path);
-                }
-            }
-        }
-        Ok(leaves)
-    }
-
     /// Computes the nodes that would be added if updating the trie.
     /// Nodes are given with their hash pre-calculated.
     pub fn commit_without_storing(&mut self, crypto: &(impl Crypto + ?Sized)) -> Vec<TrieNode> {
@@ -1805,36 +1738,5 @@ mod tests {
             reopened.get(&[0x12, 0x34, 0x56]).unwrap(),
             Some(vec![0xBB; 40])
         );
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn collect_leaf_paths_handles_short_inline_root_and_branch_values() {
-        // 1. Short `< 32`-byte root RLP reopened from DB.
-        let short_map = Default::default();
-        let mut short_trie = Trie::new(Box::new(InMemoryTrieDB::new(Arc::clone(&short_map))));
-        short_trie.insert(vec![0x01], vec![0x02]).unwrap();
-        let short_root = short_trie.hash(&NativeCrypto).unwrap();
-        let reopened_short = Trie::open(Box::new(InMemoryTrieDB::new(short_map)), short_root);
-        let short_leaves = reopened_short.collect_leaf_paths().unwrap();
-        assert_eq!(short_leaves, vec![Nibbles::from_bytes(&[0x01])]);
-
-        // 2. Prefix key stored directly on a BranchNode plus a longer child leaf.
-        let branch_map = Default::default();
-        let mut branch_trie = Trie::new(Box::new(InMemoryTrieDB::new(Arc::clone(&branch_map))));
-        branch_trie.insert(vec![0x12], vec![0xAA; 40]).unwrap();
-        branch_trie
-            .insert(vec![0x12, 0x34, 0x56], vec![0xBB; 40])
-            .unwrap();
-        let branch_root = branch_trie.hash(&NativeCrypto).unwrap();
-        let reopened_branch = Trie::open(Box::new(InMemoryTrieDB::new(branch_map)), branch_root);
-        let mut branch_leaves = reopened_branch.collect_leaf_paths().unwrap();
-        branch_leaves.sort();
-        let mut expected = vec![
-            Nibbles::from_bytes(&[0x12]),
-            Nibbles::from_bytes(&[0x12, 0x34, 0x56]),
-        ];
-        expected.sort();
-        assert_eq!(branch_leaves, expected);
     }
 }
