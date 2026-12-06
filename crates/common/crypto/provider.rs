@@ -672,7 +672,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
 
 impl dyn Crypto + '_ {
     /// Returns `true` iff this trait object refers to one of the process-wide native singletons
-    /// returned by [`crate::native_crypto`] or [`crate::native_crypto_arc`].
+    /// returned by [`crate::native_crypto`] or (with `std`) `native_crypto_arc`.
     ///
     /// Compares only the thin data pointer against private, non-zero-sized, interior-mutable
     /// singleton allocations, so this check runs no user code, does not require `Crypto: 'static`

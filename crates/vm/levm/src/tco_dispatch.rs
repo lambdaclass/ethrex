@@ -5891,20 +5891,29 @@ mod tests {
         let sender = Address::from_low_u64_be(0x1001);
         let target = Address::from_low_u64_be(0x7401);
 
-        // Pre-populated memory [0..64], then taken JUMP (polls cancel_check which grows a retained
-        // Memory clone to force Vec reallocation while returning false), then immediately in-bounds
-        // native KECCAK256(0, 64) + MSTORE(0, hash) + RETURN(0, 32).
+        // Pre-populated memory [0..64] + warm storage slot 1 (0xCAFE):
+        // 1. Cold SSTORE(1, 0xCAFE) -> warms slot 1 and writes 0xCAFE.
+        // 2. Warm SLOAD(1); POP -> populates cached_to_account, last_slot_ptr, last_access_ptr.
+        // 3. Taken JUMP -> polls check_cancelled_cold while all 3 slot pointers are non-null.
+        // 4. Immediately reads refreshed cached_base via native KECCAK256(0, 64), performs another
+        //    warm SLOAD(1) after slot pointers were cleared, and returns (hash || slot1).
         let bc = vec![
-            0x60, 0x03, 0x56, // PUSH1 3; JUMP (taken jump -> check_cancelled_cold)
-            0x5B, // JUMPDEST (pc = 3)
+            0x61, 0xCA, 0xFE, 0x60, 0x01, 0x55, // cold SSTORE(1, 0xCAFE) -> warms slot 1
+            0x60, 0x01, 0x54, 0x50, // warm SLOAD(1); POP -> populates TcoSlotCache pointers
+            0x60, 0x0D, 0x56, // PUSH1 13; JUMP (taken jump -> check_cancelled_cold)
+            0x5B, // JUMPDEST (pc = 13)
             0x60, 0x40, 0x5F, 0x20, // KECCAK256(0, 64) — immediately reads cached_base!
             0x5F, 0x52, // MSTORE(0, hash)
-            0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32) — immediately reads cached_base!
+            0x60, 0x01,
+            0x54, // warm SLOAD(1) after check_cancelled_cold cleared slot pointers
+            0x60, 0x20, 0x52, // MSTORE(0x20, 0xCAFE)
+            0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64) — immediately reads cached_base!
         ];
         let code = Code::from_bytecode_unchecked(
             Bytes::copy_from_slice(&bc),
             H256(ethrex_crypto::keccak::keccak_hash(&bc)),
         );
+
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
@@ -6008,12 +6017,17 @@ mod tests {
 
         assert_eq!(res_tco, res_fast);
         assert_eq!(
-            res_tco.output.as_ref(),
+            &res_tco.output[0..32],
             &ethrex_crypto::keccak::keccak_hash(replacement_bytes)[..]
+        );
+        assert_eq!(
+            U256::from_big_endian(&res_tco.output[32..64]),
+            U256::from(0xCAFE)
         );
 
         // Also verify `cancel_check` returning `true` OR panicking after `reset_for_reuse()` on a
-        // retained `Memory` clone still restores the backing buffer and clears `tco_cache` pointers.
+        // retained `Memory` clone leaves the live frame memory intact and clears all populated
+        // `tco_cache` pointers (cached_to_account, last_slot_ptr, last_access_ptr, db_ptr).
         for should_panic in [false, true] {
             let mut db_cb = GeneralizedDatabase::new(Arc::new(MultiContractDb {
                 sender,
@@ -6068,7 +6082,7 @@ mod tests {
             assert!(vm_cb.tco_cache.last_slot_ptr.is_null());
             assert!(vm_cb.tco_cache.last_access_ptr.is_null());
             let recovered = vm_cb.current_call_frame.memory.load_range(0, 64).unwrap();
-            assert_eq!(recovered.as_ref(), &[0u8; 64]);
+            assert_eq!(recovered.as_ref(), &initial_bytes[..]);
         }
     }
 }

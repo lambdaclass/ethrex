@@ -81,9 +81,10 @@ impl OpcodeHandler for OpKeccak256Handler {
         // singletons, the zero-copy `with_range` branch executes pure native hashing without
         // invoking user code while holding a slice into `Memory`'s shared buffer. Custom
         // providers (including zkVM guest providers) copy the input into a stack buffer for
-        // `len <= 128` (zero heap allocations) or reuse `vm.keccak_scratch` for larger inputs
-        // (bounding bump-allocator growth), and an RAII drop guard runs `refresh_cached_base()`
-        // on both normal return and unwind in case the callback mutated a retained `Memory` clone.
+        // `len <= 128` (zero heap allocations) or reuse `vm.substate.keccak_scratch` (pooled
+        // across transactions via `Substate`) for larger inputs, and an RAII drop guard runs
+        // `refresh_cached_base()` on both normal return and unwind in case the callback mutated
+        // a retained `Memory` clone.
         let crypto = vm.crypto;
         let digest = if crypto.is_native_keccak256() {
             vm.current_call_frame
@@ -122,8 +123,8 @@ impl OpcodeHandler for OpKeccak256Handler {
                     }
                 }
                 let mut scratch = ScratchRestore {
-                    buf: core::mem::take(&mut vm.keccak_scratch),
-                    slot: &mut vm.keccak_scratch,
+                    buf: core::mem::take(&mut vm.substate.keccak_scratch),
+                    slot: &mut vm.substate.keccak_scratch,
                 };
                 scratch.buf.clear();
                 vm.current_call_frame
@@ -437,14 +438,18 @@ mod tests {
         RESET_TARGET.with(|cell| {
             *cell.borrow_mut() = None;
         });
-        assert_eq!(
-            reset_res.output.as_ref(),
-            &ethrex_crypto::keccak::keccak_hash(word)[..]
-        );
+        let expected_reset_xor = {
+            let mut h = ethrex_crypto::keccak::keccak_hash(word);
+            for (b, w) in h.iter_mut().zip(word.iter()) {
+                *b ^= *w;
+            }
+            h
+        };
+        assert_eq!(reset_res.output.as_ref(), &expected_reset_xor[..]);
 
         // Unwind safety: if a custom `Crypto::keccak256` calls `reset_for_reuse()` on a retained
-        // `Memory` clone and then panics, the RAII guard must still restore the backing buffer
-        // so catching the panic leaves `Memory::load_range` valid and memory-safe.
+        // `Memory` clone and then panics, `reset_for_reuse` detaches without corrupting the live
+        // frame and the RAII guard restores `cached_base`, leaving `Memory::load_range` intact.
         let mut panic_db = GeneralizedDatabase::new(Arc::new(SingleContractDb {
             sender,
             target,
@@ -479,57 +484,110 @@ mod tests {
             *cell.borrow_mut() = None;
         });
         assert!(caught.is_err(), "expected simulated crypto panic");
-        // Logical length is still 32; backing buffer must have been restored during unwind.
         let recovered = panic_vm
             .current_call_frame
             .memory
             .load_range(0, 32)
             .unwrap();
-        assert_eq!(recovered.as_ref(), &[0u8; 32]);
+        assert_eq!(recovered.as_ref(), &word[..]);
 
-        // Large (>128B) custom-provider KECCAK256 reuses `vm.keccak_scratch` without extra
-        // allocations on repeated calls, and preserves exact output.
+        // Large (>128B) custom-provider KECCAK256 reuses `substate.keccak_scratch` across BOTH
+        // repeated hashes within a tx and across pooled transactions, verifying exact digests and
+        // exact backing-allocation reuse (same ptr and capacity).
         let large_bc = vec![
-            0x61, 0x01, 0x00, 0x5F, 0x20, // KECCAK256(0, 256)
-            0x61, 0x01, 0x00, 0x5F,
-            0x20, // KECCAK256(0, 256) again -> reuses scratch capacity
-            0x18, // XOR (0)
-            0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+            0x60, 0x00, 0x35, 0x5F, 0x52, // mem[0x00..0x20] = CALLDATALOAD(0)
+            0x61, 0x01, 0x00, 0x5F, 0x20, // d1 = KECCAK256(0, 256)
+            0x60, 0x20, 0x35, 0x60, 0x20, 0x52, // mem[0x20..0x40] = CALLDATALOAD(32)
+            0x61, 0x01, 0x00, 0x5F, 0x20, // d2 = KECCAK256(0, 256) (reuses scratch in-tx)
+            0x60, 0x20, 0x52, // mem[0x20..0x40] = d2
+            0x5F, 0x52, // mem[0x00..0x20] = d1
+            0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64)
         ];
         let large_code = Code::from_bytecode_unchecked(
             Bytes::copy_from_slice(&large_bc),
             H256(ethrex_crypto::keccak::keccak_hash(&large_bc)),
         );
-        let mut large_db = GeneralizedDatabase::new(Arc::new(SingleContractDb {
-            sender,
-            target,
-            code: large_code,
-        }));
-        let large_custom = CustomCrypto {
-            calls: AtomicUsize::new(0),
+        let mut stack_pool = Vec::new();
+        let mut memory_pool = Vec::new();
+        let mut initcode_pool = Vec::new();
+        let mut substate_pool = None;
+
+        let mut run_large_pooled = |w0: u8, w1: u8| {
+            let mut calldata = [0u8; 64];
+            calldata[31] = w0;
+            calldata[63] = w1;
+            let large_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: 200_000,
+                to: TxKind::Call(target),
+                data: Bytes::copy_from_slice(&calldata),
+                ..Default::default()
+            });
+            let mut large_db = GeneralizedDatabase::new(Arc::new(SingleContractDb {
+                sender,
+                target,
+                code: large_code.clone(),
+            }));
+            let large_custom = CustomCrypto {
+                calls: AtomicUsize::new(0),
+            };
+            let mut large_env = Environment {
+                origin: sender,
+                gas_limit: 200_000,
+                block_gas_limit: 30_000_000,
+                ..Default::default()
+            };
+            large_env.config.fork = Fork::Osaka;
+            let mut large_vm = VM::new_pooled_with_substate(
+                large_env,
+                &mut large_db,
+                &large_tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                &large_custom,
+                None,
+                &mut stack_pool,
+                &mut memory_pool,
+                &mut initcode_pool,
+                Some(&mut substate_pool),
+            )
+            .unwrap();
+            large_vm.opcode_tracer.active = true;
+            large_vm.opcode_tracer.cfg.disable_storage = true;
+            let res = large_vm.execute().unwrap();
+            assert_eq!(large_custom.calls.load(Ordering::Relaxed), 2);
+            large_vm.reclaim_into_with_substate(
+                &mut stack_pool,
+                &mut memory_pool,
+                &mut initcode_pool,
+                Some(&mut substate_pool),
+            );
+
+            let mut buf1 = [0u8; 256];
+            buf1[31] = w0;
+            let mut expected1 = ethrex_crypto::keccak::keccak_hash(buf1);
+            expected1[0] ^= 0x5A;
+            let mut buf2 = buf1;
+            buf2[63] = w1;
+            let mut expected2 = ethrex_crypto::keccak::keccak_hash(buf2);
+            expected2[0] ^= 0x5A;
+            assert_eq!(res.output.get(0..32), Some(&expected1[..]));
+            assert_eq!(res.output.get(32..64), Some(&expected2[..]));
+
+            let scratch = &substate_pool.as_ref().unwrap().keccak_scratch;
+            (scratch.as_ptr().addr(), scratch.capacity())
         };
-        let mut large_env = Environment {
-            origin: sender,
-            gas_limit: 200_000,
-            block_gas_limit: 30_000_000,
-            ..Default::default()
-        };
-        large_env.config.fork = Fork::Osaka;
-        let mut large_vm = VM::new(
-            large_env,
-            &mut large_db,
-            &tx,
-            crate::tracing::LevmCallTracer::disabled(),
-            VMType::L1,
-            &large_custom,
-            None,
-        )
-        .unwrap();
-        large_vm.opcode_tracer.active = true;
-        large_vm.opcode_tracer.cfg.disable_storage = true;
-        let large_res = large_vm.execute().unwrap();
-        assert_eq!(large_custom.calls.load(Ordering::Relaxed), 2);
-        assert_eq!(large_res.output.as_ref(), &[0u8; 32]);
-        assert!(large_vm.keccak_scratch.capacity() >= 256);
+
+        let (ptr1, cap1) = run_large_pooled(0x11, 0x22);
+        assert!(cap1 >= 256);
+        let (ptr2, cap2) = run_large_pooled(0x33, 0x44);
+        assert_eq!(
+            (ptr2, cap2),
+            (ptr1, cap1),
+            "pooled keccak_scratch must reuse the same allocation across transactions"
+        );
     }
 }

@@ -138,6 +138,10 @@ pub struct Substate {
     pub(crate) transient_storage: TransientStorage,
     /// Event logs emitted during execution.
     logs: Vec<Log>,
+    /// Reusable scratch buffer for large (>128B) custom-`Crypto` `KECCAK256` snapshots.
+    /// Lives on `Substate` so `VM::new_pooled_with_substate` / `reclaim_into_with_substate`
+    /// reuses its capacity across transactions on bump-allocated zkVM guests.
+    pub(crate) keccak_scratch: Vec<u8>,
 }
 
 impl Substate {
@@ -167,6 +171,7 @@ impl Substate {
             refunded_gas: 0,
             transient_storage: TransientStorage::default(),
             logs: Vec::new(),
+            keccak_scratch: Vec::new(),
         }
     }
 
@@ -831,10 +836,6 @@ pub struct VM<'a> {
     /// generation, the stateless validator itself) — those paths can't supply
     /// one without a dependency cycle or recursion.
     pub stateless_validator: Option<&'a dyn crate::StatelessValidator>,
-    /// Reusable scratch buffer for large (>128B) custom-`Crypto` `KECCAK256` snapshots, keeping
-    /// repeated hashes bounded on bump-allocated zkVM guests while isolating `Memory` from
-    /// re-entrant custom `Crypto` callbacks.
-    pub(crate) keccak_scratch: Vec<u8>,
     /// Per-TCO-chain warm-storage & crypto fast-path cache (invalidated on TCO exit).
     #[cfg(all(
         feature = "nightly-tco",
@@ -1303,7 +1304,6 @@ impl<'a> VM<'a> {
             opcode_table: VM::build_opcode_table(fork),
             crypto,
             stateless_validator,
-            keccak_scratch: Vec::new(),
             #[cfg(all(
                 feature = "nightly-tco",
                 not(feature = "perf_opcode_timings"),
@@ -4442,6 +4442,9 @@ impl Substate {
         if self.logs.capacity() > 64 {
             self.logs.shrink_to(0);
         }
+        // Keep `keccak_scratch` capacity across transactions in the block so bump-allocated
+        // zkVM guests reuse the single buffer instead of re-allocating per transaction.
+        self.keccak_scratch.clear();
     }
 
     /// Resets a pooled `Substate` to the exact initial state produced by [`Substate::initialize`].
@@ -4559,7 +4562,6 @@ impl<'a> VM<'a> {
             validation_observer: ValidationObserver::disabled(),
             frame_tx_context: None,
             cancel_check: None,
-            keccak_scratch: Vec::new(),
             #[cfg(all(
                 feature = "nightly-tco",
                 not(feature = "perf_opcode_timings"),

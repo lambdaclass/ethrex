@@ -141,8 +141,9 @@ pub fn native_crypto_arc() -> std::sync::Arc<dyn Crypto> {
 }
 
 /// Returns `true` iff `crypto` is non-zero-sized with the exact layout of `NativeCryptoHandle`
-/// and its data pointer matches one of the process-wide native singletons returned by
-/// [`native_crypto`] or [`native_crypto_arc`].
+/// and its data pointer matches one of the process-wide native singletons backed by an
+/// interior-mutable allocation (never an immutable `.rodata` static whose storage could overlap
+/// constants).
 ///
 /// Checking `size_of_val` / `align_of_val` first rejects all zero-sized types (including
 /// over-aligned ZSTs whose dangling alignment address could numerically equal a heap address)
@@ -155,10 +156,13 @@ pub(crate) fn is_native_crypto_ref(crypto: &dyn Crypto) -> bool {
         return false;
     }
     let data = core::ptr::from_ref(crypto).cast::<()>();
+    #[cfg(target_has_atomic = "8")]
     let matches_static = core::ptr::addr_eq(
         data,
         core::ptr::from_ref(&NATIVE_CRYPTO_BOX.inner).cast::<()>(),
     );
+    #[cfg(not(target_has_atomic = "8"))]
+    let matches_static = false;
     #[cfg(feature = "std")]
     let matches_arc = NATIVE_CRYPTO_ARC.get().is_some_and(|arc| {
         core::ptr::addr_eq(data, core::ptr::from_ref(arc.as_ref()).cast::<()>())

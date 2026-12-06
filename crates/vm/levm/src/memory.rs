@@ -199,7 +199,13 @@ impl Memory {
     /// consensus bug). Capacity is kept so the grown allocation is reused.
     #[inline]
     pub fn reset_for_reuse(&mut self) {
-        self.buf_mut().clear();
+        if let Some(buf) = Rc::get_mut(&mut self.buffer) {
+            buf.get_mut().clear();
+        } else {
+            // Another `Memory` handle still shares the old backing buffer (e.g. an active or
+            // suspended call frame); detach instead of clearing the shared `Vec<u8>` under it.
+            self.buffer = Rc::new(RefCell::new(Vec::new()));
+        }
         self.len = 0;
         self.current_base = 0;
         self.cached_base = core::ptr::null_mut();
@@ -961,23 +967,34 @@ mod tests {
         let child_after_truncate = unsafe { child_view.try_as_slice() };
         assert_eq!(child_after_truncate, None);
 
-        // Resetting parent for reuse clears buffer; retained parent view must return None.
+        // Resetting parent while a view still shares its Rc detaches parent without corrupting
+        // the live view; clearing the underlying buffer directly still returns None.
+        let shared_buf = Rc::clone(&parent.buffer);
         parent.reset_for_reuse();
         #[expect(
             unsafe_code,
-            reason = "single-threaded test; checking stale view bounds"
+            reason = "single-threaded test; checking detached view stays valid then stale bounds"
         )]
-        let parent_after_reset = unsafe { view.try_as_slice() };
-        assert_eq!(parent_after_reset, None);
+        let (parent_after_reset, parent_after_clear) = unsafe {
+            let after_reset = view.try_as_slice().map(<[u8]>::to_vec);
+            shared_buf.borrow_mut().clear();
+            let after_clear = view.try_as_slice().map(<[u8]>::to_vec);
+            (after_reset, after_clear)
+        };
+        assert_eq!(
+            parent_after_reset.as_deref(),
+            Some(&[0x11, 0x22, 0x33, 0x44][..])
+        );
+        assert_eq!(parent_after_clear, None);
     }
 
     #[test]
     fn refresh_cached_base_restores_buffer_if_clone_cleared_it() {
         let mut frame_mem = Memory::new();
         frame_mem.store_data(0, &[0x42; 32]).unwrap();
-        let mut retained_clone = frame_mem.clone();
-        // Simulate a host callback clearing the shared Vec via a retained clone (base == 0).
-        retained_clone.reset_for_reuse();
+        let retained_clone = frame_mem.clone();
+        // Simulate internal truncation of the shared Vec (base == 0).
+        retained_clone.buffer.borrow_mut().clear();
         assert_eq!(frame_mem.buffer.borrow().len(), 0);
         assert_eq!(frame_mem.len(), 32);
 
@@ -998,8 +1015,8 @@ mod tests {
         let child_base = child.current_base;
         assert!(child_base >= 64);
         child.store_data(0, &[0x99; 32]).unwrap();
-        let mut child_clone = child.clone();
-        child_clone.reset_for_reuse();
+        let child_clone = child.clone();
+        child_clone.buffer.borrow_mut().clear();
         assert_eq!(child.buffer.borrow().len(), 0);
 
         child.refresh_cached_base();
@@ -1010,5 +1027,29 @@ mod tests {
         )]
         let child_loaded = unsafe { child.load_word_cached(0) };
         assert_eq!(child_loaded, U256::zero());
+    }
+
+    #[test]
+    fn reset_for_reuse_detaches_when_shared_and_reuses_when_unique() {
+        // Unique owner: clears in place and preserves allocation address/capacity.
+        let mut unique = Memory::new();
+        unique.store_data(0, &[0x55; 64]).unwrap();
+        let addr_before = unique.buffer_addr();
+        unique.reset_for_reuse();
+        assert_eq!(unique.len(), 0);
+        assert_eq!(unique.buffer_addr(), addr_before);
+
+        // Shared with a suspended parent and an empty child frame: calling `reset_for_reuse()`
+        // on a retained clone detaches instead of clearing the shared buffer.
+        let mut parent = Memory::new();
+        parent.store_data(0, &[0xAB; 64]).unwrap();
+        let mut empty_child = parent.next_memory();
+        let mut retained = empty_child.clone();
+        retained.reset_for_reuse();
+        assert_eq!(retained.len(), 0);
+        // Refreshing the empty child must not leave parent's buffer truncated.
+        empty_child.refresh_cached_base();
+        let parent_bytes = parent.load_range(0, 64).unwrap();
+        assert_eq!(parent_bytes.as_ref(), &[0xAB; 64]);
     }
 }
