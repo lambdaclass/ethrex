@@ -1552,7 +1552,12 @@ mod integration_tests {
         format!("0x6000600060006000600173{}612710f200", &target[2..])
     }
 
-    /// A traceTransfers request calling FRESH_A, which `overrides` sets up to CALLCODE
+    /// The same as [`callcode_to`], with CALL (0xf1) in place of CALLCODE (0xf2).
+    fn call_to(target: &str) -> String {
+        format!("0x6000600060006000600173{}612710f100", &target[2..])
+    }
+
+    /// A traceTransfers request calling FRESH_A, which `overrides` sets up to call
     /// another account with value.
     fn callcode_request(overrides: Value) -> Value {
         json!([{
@@ -1569,7 +1574,28 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn callcode_trace_log_names_the_callee() {
+    async fn call_with_value_logs_a_transfer_to_the_callee() {
+        let result = simulate(callcode_request(json!({
+            FRESH_A: {"code": call_to(FRESH_B), "balance": "0xde0b6b3a7640000"},
+        })))
+        .await
+        .unwrap();
+        let call = &result[0]["calls"][0];
+        assert_eq!(call["status"], json!("0x1"));
+        let logs = call["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(
+            logs[0]["address"],
+            json!("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+        );
+        assert_eq!(logs[0]["topics"][1], padded(FRESH_A));
+        assert_eq!(logs[0]["topics"][2], padded(FRESH_B));
+    }
+
+    #[tokio::test]
+    async fn callcode_logs_no_transfer() {
+        // CALLCODE runs the callee's code in the caller's context, so the value stays
+        // with the caller and no ether moves: the call has no transfer log.
         let result = simulate(callcode_request(json!({
             FRESH_A: {"code": callcode_to(FRESH_B), "balance": "0xde0b6b3a7640000"},
         })))
@@ -1577,22 +1603,14 @@ mod integration_tests {
         .unwrap();
         let call = &result[0]["calls"][0];
         assert_eq!(call["status"], json!("0x1"));
-        let log = &call["logs"][0];
-        assert_eq!(
-            log["address"],
-            json!("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
-        );
-        // geth's OnEnter hook excludes DELEGATECALL and nothing else, and names the
-        // callee it entered rather than the caller the value stays with.
-        assert_eq!(log["topics"][1], padded(FRESH_A));
-        assert_eq!(log["topics"][2], padded(FRESH_B));
+        assert_eq!(call["logs"], json!([]));
     }
 
     #[tokio::test]
-    async fn callcode_trace_log_names_the_callee_when_the_callee_delegates() {
-        // The call kind used to be inferred from `to == msg_sender && code_address != to`,
+    async fn callcode_logs_no_transfer_when_the_callee_delegates() {
+        // The call kind cannot be inferred from `to == msg_sender && code_address != to`,
         // a condition an EIP-7702 delegation on the target falsifies. Resolving the
-        // delegation must not change which address the log names.
+        // delegation must not make the CALLCODE log a transfer.
         const DELEGATE: &str = "0xc200000000000000000000000000000000000000";
         let result = simulate(callcode_request(json!({
             FRESH_A: {"code": callcode_to(FRESH_B), "balance": "0xde0b6b3a7640000"},
@@ -1602,9 +1620,7 @@ mod integration_tests {
         .unwrap();
         let call = &result[0]["calls"][0];
         assert_eq!(call["status"], json!("0x1"));
-        let log = &call["logs"][0];
-        assert_eq!(log["topics"][1], padded(FRESH_A));
-        assert_eq!(log["topics"][2], padded(FRESH_B));
+        assert_eq!(call["logs"], json!([]));
     }
 
     #[tokio::test]

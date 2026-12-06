@@ -224,7 +224,7 @@ impl OpcodeHandler for OpCallHandler {
             bytecode,
             is_delegation_7702,
             needs_state_gas,
-            None,
+            false,
         )
     }
 }
@@ -361,7 +361,7 @@ impl OpcodeHandler for OpCallCodeHandler {
             bytecode,
             is_delegation_7702,
             false,
-            Some(address),
+            true,
         )
     }
 }
@@ -481,7 +481,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
             bytecode,
             is_delegation_7702,
             false,
-            None,
+            false,
         )
     }
 }
@@ -599,7 +599,7 @@ impl OpcodeHandler for OpStaticCallHandler {
             bytecode,
             is_delegation_7702,
             false,
-            None,
+            false,
         )
     }
 }
@@ -1184,11 +1184,11 @@ impl<'a> VM<'a> {
     /// U256. This is because we have to use the values that are
     /// pushed to the stack.
     ///
-    /// `callcode_target` is `Some` only when the caller is [`OpCallCodeHandler`], and
-    /// carries the raw address CALLCODE was given. The call kind cannot be inferred from
-    /// the other arguments: `to == msg_sender && code_address != to` also holds for a CALL
-    /// to a 7702-delegated self, and fails to hold for a CALLCODE whose target delegates.
-    /// Only the traceTransfers log reads it; see [`VM::add_call_eth_transfer_logs`].
+    /// `is_callcode` is set only when the caller is [`OpCallCodeHandler`]. The call kind
+    /// cannot be inferred from the other arguments: `to == msg_sender && code_address != to`
+    /// also holds for a CALL to a 7702-delegated self, and fails to hold for a CALLCODE
+    /// whose target delegates. Only the traceTransfers log reads it; see
+    /// [`VM::add_call_eth_transfer_logs`].
     ///
     // Force inline, due to lot of arguments, inlining must be forced, and it is actually beneficial
     // because passing so much data is costly. Verified with samply.
@@ -1212,7 +1212,7 @@ impl<'a> VM<'a> {
         bytecode: Option<Code>,
         is_delegation_7702: bool,
         new_account_charged: bool,
-        callcode_target: Option<Address>,
+        is_callcode: bool,
     ) -> Result<OpcodeResult, VMError> {
         // Clear callframe subreturn data
         self.current_call_frame.sub_return_data.clear();
@@ -1306,7 +1306,7 @@ impl<'a> VM<'a> {
                 self.transfer(msg_sender, to, value)?;
 
                 // EIP-7708 / traceTransfers: emit transfer logs for a nonzero-value call.
-                self.add_call_eth_transfer_logs(msg_sender, to, callcode_target, value);
+                self.add_call_eth_transfer_logs(msg_sender, to, is_callcode, value);
             }
 
             self.tracer.exit_context(&ctx_result, false)?;
@@ -1373,7 +1373,7 @@ impl<'a> VM<'a> {
             // EIP-7708 / traceTransfers: emit transfer logs for a nonzero-value call.
             // Must be after push_backup() so they revert if the child context reverts.
             if should_transfer_value {
-                self.add_call_eth_transfer_logs(msg_sender, to, callcode_target, value);
+                self.add_call_eth_transfer_logs(msg_sender, to, is_callcode, value);
             }
         }
 
