@@ -149,32 +149,48 @@ const BAL_WARM_CHUNK_ACCOUNTS: usize = 64;
 const BAL_WARM_INLINE_ACCOUNTS: usize = 2 * BAL_WARM_CHUNK_ACCOUNTS;
 
 /// Bounds the lazy Amsterdam BAL warmer pool so it keeps high NVMe queue depth without spawning
-/// 64+ idle Rayon spin-wait threads on hybrid NUCs or high-core servers.
+/// 24-32+ idle Rayon spin-wait threads on hybrid NUCs or high-core servers (`prefetch_accounts_batched`
+/// already fans out across the shared `shard-read` pool, while BAL-sized `prefetch_codes` chunks
+/// of `<= 64` hashes run via the Rayon point-read path).
 #[cfg(feature = "rayon")]
 fn bal_warm_pool_threads(fast_cpus: usize) -> usize {
-    fast_cpus.saturating_mul(2).clamp(8, 32)
+    fast_cpus.clamp(4, 16)
+}
+
+#[cfg(feature = "rayon")]
+fn warn_contained(msg: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(msg)) {
+        dispose_panic_payload(payload);
+    }
 }
 
 /// Thread pool for [`LEVM::warm_block_from_bal`].
 ///
-/// Warming is a stream of point reads that block on storage, not on CPU. On the
-/// global pool (one thread per core) it kept at most one read in flight per core
-/// and competed with the parallel transaction execution for those same threads,
-/// so a block touching tens of thousands of cold accounts was bound by read
-/// latency at a queue depth of a handful. A dedicated pool wider than the core
-/// count keeps enough reads in flight to use the device's parallelism; when the
-/// data is already cached the chunks finish in microseconds either way.
+/// Warming is a stream of batched account/code reads that block on storage rather than CPU.
+/// Running it on a dedicated pool isolated from global Rayon avoids competing with parallel
+/// transaction execution, while bounding the pool to `fast_cpus.clamp(4, 16)` avoids excess
+/// idle Rayon spin-wait threads since `prefetch_accounts_batched` fans out across the shared
+/// `shard-read` pool and BAL-sized `prefetch_codes` chunks (`<= 64` hashes) run on Rayon.
 #[cfg(feature = "rayon")]
-fn bal_warm_pool() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+fn bal_warm_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let threads = bal_warm_pool_threads(ethrex_common::utils::effective_fast_cpus());
-        rayon::ThreadPoolBuilder::new()
+        match rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("bal-warmer-{i}"))
             .build()
-            .expect("Failed to create BAL warmer thread pool")
+        {
+            Ok(pool) => Some(pool),
+            Err(err) => {
+                warn_contained(|| {
+                    ::tracing::warn!("Failed to create BAL warmer thread pool: {err}");
+                });
+                None
+            }
+        }
     })
+    .as_ref()
 }
 
 /// EIP-7928 `block_access_index` of the pre-block system calls.
@@ -541,19 +557,25 @@ fn recover_tx_slice_senders<'a>(
     fine_grained: bool,
 ) -> Result<Vec<(&'a Transaction, Address)>, EvmError> {
     use rayon::prelude::*;
-    let res: Result<Vec<(&'a Transaction, Address)>, _> = if fine_grained {
-        txs.par_iter()
-            .with_min_len(1)
-            .map(|tx| Ok((tx, tx.sender(crypto)?)))
-            .collect()
-    } else {
-        txs.par_iter()
-            .map(|tx| Ok((tx, tx.sender(crypto)?)))
-            .collect()
+    let recover_one = |tx: &'a Transaction| -> Result<(&'a Transaction, Address), EvmError> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.sender(crypto))) {
+            Ok(Ok(sender)) => Ok((tx, sender)),
+            Ok(Err(error)) => Err(EvmError::Transaction(format!(
+                "Couldn't recover addresses with error: {error}"
+            ))),
+            Err(payload) => {
+                dispose_panic_payload(payload);
+                Err(EvmError::Transaction(
+                    "Couldn't recover addresses: crypto panicked".to_string(),
+                ))
+            }
+        }
     };
-    res.map_err(|error: ethrex_crypto::CryptoError| {
-        EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
-    })
+    if fine_grained {
+        txs.par_iter().with_min_len(1).map(recover_one).collect()
+    } else {
+        txs.par_iter().map(recover_one).collect()
+    }
 }
 
 /// Share of a block's transaction gas limit above which a sender's group is split for warming.
@@ -1982,6 +2004,10 @@ impl CommittedOverlay {
 
     fn finish(&self) {
         self.done.store(true, Ordering::Release);
+        self.wake_waiters();
+    }
+
+    fn wake_waiters(&self) {
         let _guard = self
             .notify_lock
             .lock()
@@ -2311,7 +2337,9 @@ fn read_ahead_pool() -> Option<&'static rayon::ThreadPool> {
         {
             Ok(pool) => Some(pool),
             Err(err) => {
-                ::tracing::warn!("Failed to create the read-ahead thread pool: {err}");
+                warn_contained(|| {
+                    ::tracing::warn!("Failed to create the read-ahead thread pool: {err}");
+                });
                 None
             }
         }
@@ -4625,6 +4653,90 @@ fn wave2_pool_threads(fast_cpus: usize) -> usize {
     }
 }
 
+/// Disposes a panic payload safely without letting a panicking destructor (or chain of panicking
+/// destructors) unwind across a Rayon scope or block-pipeline join boundary.
+pub fn dispose_panic_payload(mut payload: Box<dyn std::any::Any + Send + 'static>) {
+    for _ in 0..8 {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload))) {
+            Ok(()) => return,
+            Err(next) => payload = next,
+        }
+    }
+    std::mem::forget(payload);
+}
+
+/// Runs `lanes` helper closures on `pool` concurrently with `body` on the calling thread via
+/// `pool.in_place_scope`, containing all panics inside each task before they reach Rayon's
+/// `ScopeBase::job_panicked` (where a second panic with a panicking destructor could unwind
+/// before the completion latch drains). If `body` panics, `on_body_panic` wakes helper loops so
+/// all lanes finish joining before `body`'s panic is resumed.
+#[cfg(feature = "rayon")]
+fn run_in_place_scope_contained<L, B, C>(
+    pool: &rayon::ThreadPool,
+    lanes: usize,
+    lane_fn: L,
+    body: B,
+    on_body_panic: C,
+) where
+    L: Fn(usize) + Sync,
+    B: FnOnce(),
+    C: FnOnce(),
+{
+    let mut body_panic: Option<Box<dyn std::any::Any + Send + 'static>> = None;
+    let lane_fn_ref = &lane_fn;
+    pool.in_place_scope(|scope| {
+        for lane in 0..lanes {
+            scope.spawn(move |_| {
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lane_fn_ref(lane)))
+                {
+                    dispose_panic_payload(payload);
+                }
+            });
+        }
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+            if let Err(hook_payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_body_panic))
+            {
+                dispose_panic_payload(hook_payload);
+            }
+            body_panic = Some(payload);
+        }
+    });
+    if let Some(payload) = body_panic {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[cfg(feature = "rayon")]
+static WAVE2_REWARM_POOL_LEASE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "rayon")]
+struct Wave2RewarmPoolLease(&'static AtomicBool);
+
+#[cfg(feature = "rayon")]
+impl Drop for Wave2RewarmPoolLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "rayon")]
+fn try_acquire_wave2_lease(lease_flag: &'static AtomicBool) -> Option<Wave2RewarmPoolLease> {
+    lease_flag
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| Wave2RewarmPoolLease(lease_flag))
+}
+
+#[cfg(all(test, feature = "rayon"))]
+fn try_acquire_pool_lease(
+    lease_flag: &'static AtomicBool,
+    pool: &'static rayon::ThreadPool,
+) -> Option<(&'static rayon::ThreadPool, Wave2RewarmPoolLease)> {
+    try_acquire_wave2_lease(lease_flag).map(|lease| (pool, lease))
+}
+
 /// Dedicated small thread pool for Wave-2 conflict re-warming so waiting/scanning never
 /// occupies global Rayon workers needed by the concurrent merkleizer.
 #[cfg(feature = "rayon")]
@@ -4639,12 +4751,23 @@ fn wave2_rewarm_pool() -> Option<&'static rayon::ThreadPool> {
         {
             Ok(pool) => Some(pool),
             Err(err) => {
-                ::tracing::warn!("Failed to create Wave-2 re-warm thread pool: {err}");
+                warn_contained(|| {
+                    ::tracing::warn!("Failed to create Wave-2 re-warm thread pool: {err}");
+                });
                 None
             }
         }
     })
     .as_ref()
+}
+
+/// Acquires exclusive ownership of [`wave2_rewarm_pool`] for one block's warming lifecycle so
+/// concurrent block imports / parallel tests never stall inside `in_place_scope`.
+#[cfg(feature = "rayon")]
+fn try_acquire_wave2_rewarm_pool() -> Option<(&'static rayon::ThreadPool, Wave2RewarmPoolLease)> {
+    let lease = try_acquire_wave2_lease(&WAVE2_REWARM_POOL_LEASE)?;
+    let pool = wave2_rewarm_pool()?;
+    Some((pool, lease))
 }
 
 /// Single plain OS thread for streaming receipt trie & logs-bloom hashing during block execution.
@@ -4665,12 +4788,18 @@ fn receipts_hasher_queue() -> Option<&'static std::sync::mpsc::SyncSender<Receip
                 .name("receipts-hasher".to_string())
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        {
+                            dispose_panic_payload(payload);
+                        }
                     }
                 }) {
                 Ok(_) => Some(tx),
                 Err(err) => {
-                    ::tracing::warn!("Failed to spawn streaming receipts hasher thread: {err}");
+                    warn_contained(|| {
+                        ::tracing::warn!("Failed to spawn streaming receipts hasher thread: {err}");
+                    });
                     None
                 }
             }
@@ -4942,6 +5071,14 @@ impl WarmIoChannel {
         self.try_send_with_expiry(job, priority, None)
     }
 
+    fn drop_job_contained(job: WarmIoJob) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            drop(job);
+        })) {
+            dispose_panic_payload(payload);
+        }
+    }
+
     fn try_send_with_expiry(
         &self,
         job: WarmIoJob,
@@ -4953,23 +5090,25 @@ impl WarmIoChannel {
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
         {
+            Self::drop_job_contained(job);
             return false;
         }
         // Declared before locking `self.state` so expired jobs (which may hold the last `Store`
         // clone) are always dropped after releasing the queue mutex.
         let mut dropped_expired: Vec<BestEffortJob> = Vec::new();
         let Ok(mut q) = self.state.lock() else {
+            Self::drop_job_contained(job);
             return false;
         };
-        let pushed = if priority {
+        let rejected_job: Option<WarmIoJob> = if priority {
             if q.priority.len() < q.priority_cap {
                 q.priority.push_back(job);
-                true
+                None
             } else {
-                false
+                Some(job)
             }
         } else if q.best_effort_max_active == 0 {
-            false
+            Some(job)
         } else {
             // Reclaim obsolete jobs from completed blocks before checking capacity so
             // stale trie sweeps never crowd out live prefetches.
@@ -4987,17 +5126,33 @@ impl WarmIoChannel {
             }
             if q.best_effort.len() < q.best_effort_cap {
                 q.best_effort.push_back(BestEffortJob { job, expired });
-                true
+                None
             } else {
-                false
+                Some(job)
             }
         };
+        let pushed = rejected_job.is_none();
         if pushed {
             self.cvar.notify_one();
         }
         drop(q);
-        drop(dropped_expired);
+        if let Some(job) = rejected_job {
+            Self::drop_job_contained(job);
+        }
+        Self::drop_expired_jobs(&mut dropped_expired);
         pushed
+    }
+
+    fn drop_expired_jobs(jobs: &mut Vec<BestEffortJob>) {
+        for stale in jobs.drain(..) {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    drop(stale);
+                }))
+            {
+                dispose_panic_payload(payload);
+            }
+        }
     }
 
     fn recv(&self) -> Option<(WarmIoJob, Option<BestEffortActiveGuard<'_>>)> {
@@ -5006,7 +5161,7 @@ impl WarmIoChannel {
         loop {
             if let Some(job) = q.priority.pop_front() {
                 drop(q);
-                drop(dropped_expired);
+                Self::drop_expired_jobs(&mut dropped_expired);
                 return Some((job, None));
             }
             while q.best_effort.front().is_some_and(BestEffortJob::is_expired) {
@@ -5018,14 +5173,17 @@ impl WarmIoChannel {
                 && let Some(entry) = q.best_effort.pop_front()
             {
                 q.best_effort_active += 1;
+                // Construct the active-slot guard before dropping expired closures so even an
+                // unexpected unwind could never leak a `best_effort_active` slot.
+                let active_guard = BestEffortActiveGuard(self);
                 drop(q);
-                drop(dropped_expired);
-                return Some((entry.job, Some(BestEffortActiveGuard(self))));
+                Self::drop_expired_jobs(&mut dropped_expired);
+                return Some((entry.job, Some(active_guard)));
             }
             if !dropped_expired.is_empty() {
                 // Drop expired jobs outside the lock before sleeping on `cvar`.
                 drop(q);
-                dropped_expired.clear();
+                Self::drop_expired_jobs(&mut dropped_expired);
                 q = self.state.lock().ok()?;
                 continue;
             }
@@ -5064,8 +5222,13 @@ fn spawn_io_threads(
             .name(format!("{name}-{i}"))
             .spawn(move || {
                 while let Some((job, _active_guard)) = channel.recv() {
-                    // A failed read only leaves a key cold; keep the thread.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    // A failed read only leaves a key cold; contain any panic payload (including
+                    // panicking destructors) so the worker thread stays alive.
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    {
+                        dispose_panic_payload(payload);
+                    }
                 }
             })
             .is_ok()
@@ -5090,7 +5253,7 @@ fn spawn_io_threads(
 
 /// Threads for best-effort background warming (trie paths, deferred carry). Kept minimal since
 /// deferred carry runs at most one worker per block and trie-path batches dispatch directly onto
-/// `TRIE_WARM_POOL` with RocksDB `io_uring`.
+/// the shared `shard-read` pool (which registers for RocksDB `io_uring` when enabled).
 #[cfg(feature = "rayon")]
 const BACKGROUND_IO_THREADS: usize = 4;
 
@@ -5130,6 +5293,7 @@ pub fn spawn_warm_priority(task: impl FnOnce() + Send + 'static) -> bool {
     if let Some(queue) = background_io_queue() {
         queue.try_send(job, true)
     } else {
+        WarmIoChannel::drop_job_contained(job);
         false
     }
 }
@@ -5145,6 +5309,7 @@ pub fn spawn_warm_io_expiring(
     if let Some(queue) = background_io_queue() {
         queue.try_send_with_expiry(job, false, Some(expired))
     } else {
+        WarmIoChannel::drop_job_contained(job);
         false
     }
 }
@@ -5159,6 +5324,7 @@ pub fn spawn_warm_io(task: impl FnOnce() + Send + 'static) -> bool {
     if let Some(queue) = background_io_queue() {
         queue.try_send(job, false)
     } else {
+        WarmIoChannel::drop_job_contained(job);
         false
     }
 }
@@ -5850,17 +6016,45 @@ fn fetch_misses(
             fetch_accounts_and_codes(store, accounts, codes, code_lengths);
             fetch_slots(store, slots);
         } else if in_dedicated_pool {
-            // Inside `warm_aux_pool`, sibling threads are dedicated to parked read-ahead / Wave-2
-            // loops and cannot steal `rayon::join` work; use a scoped OS thread so accounts+codes
-            // and storage slots still fetch concurrently.
+            // Inside `read_ahead_pool` / `wave2_rewarm_pool`, sibling threads are dedicated to
+            // parked loops and cannot steal `rayon::join` work; use a scoped OS thread so
+            // accounts+codes and storage slots still fetch concurrently while containing panics.
             std::thread::scope(|s| {
-                s.spawn(|| fetch_accounts_and_codes(store, accounts, codes, code_lengths));
-                fetch_slots(store, slots);
+                s.spawn(|| {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            fetch_accounts_and_codes(store, accounts, codes, code_lengths)
+                        }))
+                    {
+                        dispose_panic_payload(payload);
+                    }
+                });
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fetch_slots(store, slots)
+                })) {
+                    dispose_panic_payload(payload);
+                }
             });
         } else {
             rayon::join(
-                || fetch_accounts_and_codes(store, accounts, codes, code_lengths),
-                || fetch_slots(store, slots),
+                || {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            fetch_accounts_and_codes(store, accounts, codes, code_lengths)
+                        }))
+                    {
+                        dispose_panic_payload(payload);
+                    }
+                },
+                || {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            fetch_slots(store, slots)
+                        }))
+                    {
+                        dispose_panic_payload(payload);
+                    }
+                },
             );
         }
     } else if has_acct_or_code {
@@ -9430,7 +9624,8 @@ impl LEVM {
                     }
                 };
 
-            rayon::scope(|outer_scope| -> Result<(), EvmError> {
+            let mut head_body_panic: Option<Box<dyn std::any::Any + Send + 'static>> = None;
+            let scope_result = rayon::scope(|outer_scope| -> Result<(), EvmError> {
                 // Start head workers first so `0..32` warming begins immediately with zero delay.
                 for _ in 0..head_workers {
                     let head_units_ref = &head_units;
@@ -9439,134 +9634,164 @@ impl LEVM {
                     let head_store_ref = head_store.clone();
                     let warm_fn = &warm_prelaunch_unit;
                     outer_scope.spawn(move |_| {
-                        let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-                        let mut memory_pool = Vec::with_capacity(1);
-                        let mut initcode_pool = Vec::new();
-                        let mut substate_pool: Option<Substate> = None;
-                        loop {
-                            let idx = head_next_ref.fetch_add(1, Ordering::Relaxed);
-                            let Some(unit) = head_units_ref.get(idx) else {
-                                break;
-                            };
-                            let keep_results = !unit.split
-                                || head_first_split_ref.get(&unit.sender)
-                                    == Some(&unit.first_position());
-                            warm_fn(
-                                unit,
-                                keep_results,
-                                true,
-                                None,
-                                &head_store_ref,
-                                &mut stack_pool,
-                                &mut memory_pool,
-                                &mut initcode_pool,
-                                &mut substate_pool,
-                            );
+                        let run_head = std::panic::AssertUnwindSafe(|| {
+                            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+                            let mut memory_pool = Vec::with_capacity(1);
+                            let mut initcode_pool = Vec::new();
+                            let mut substate_pool: Option<Substate> = None;
+                            loop {
+                                let idx = head_next_ref.fetch_add(1, Ordering::Relaxed);
+                                let Some(unit) = head_units_ref.get(idx) else {
+                                    break;
+                                };
+                                let keep_results = !unit.split
+                                    || head_first_split_ref.get(&unit.sender)
+                                        == Some(&unit.first_position());
+                                warm_fn(
+                                    unit,
+                                    keep_results,
+                                    true,
+                                    None,
+                                    &head_store_ref,
+                                    &mut stack_pool,
+                                    &mut memory_pool,
+                                    &mut initcode_pool,
+                                    &mut substate_pool,
+                                );
+                            }
+                        });
+                        if let Err(payload) = std::panic::catch_unwind(run_head) {
+                            dispose_panic_payload(payload);
                         }
                     });
                 }
 
-                // Dedicate one independent worker to pre-launch the largest multi-Mgas tail
-                // monster alongside `head_workers` + full-tail sender recovery so it finishes
-                // warming before Core 0 reaches it without displacing `0..32` head transactions
-                // or queuing other tail monsters behind it.
-                let tail_monster = if rayon::current_num_threads() >= 4 {
-                    select_tail_monster_prelaunch(
-                        &txs[HEAD_PRE_RECOVER_TXS..],
-                        HEAD_PRE_RECOVER_TXS,
-                        &head_senders,
-                        crypto,
-                        &head_stopped,
-                    )
-                } else {
-                    None
-                };
-                let prelaunch_pos = tail_monster.as_ref().map(WarmUnit::first_position);
-                if let Some(unit) = tail_monster {
-                    let head_store_ref = head_store.clone();
-                    let warm_fn = &warm_prelaunch_unit;
-                    let abort_ref = &tail_monster_abort;
-                    outer_scope.spawn(move |_| {
-                        let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-                        let mut memory_pool = Vec::with_capacity(1);
-                        let mut initcode_pool = Vec::new();
-                        let mut substate_pool: Option<Substate> = None;
-                        warm_fn(
-                            &unit,
-                            true,
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> Result<(), EvmError> {
+                        // Dedicate one independent worker to pre-launch the largest multi-Mgas tail
+                        // monster alongside `head_workers` + full-tail sender recovery so it finishes
+                        // warming before Core 0 reaches it without displacing `0..32` head transactions
+                        // or queuing other tail monsters behind it.
+                        let tail_monster = if rayon::current_num_threads() >= 4 {
+                            select_tail_monster_prelaunch(
+                                &txs[HEAD_PRE_RECOVER_TXS..],
+                                HEAD_PRE_RECOVER_TXS,
+                                &head_senders,
+                                crypto,
+                                &head_stopped,
+                            )
+                        } else {
+                            None
+                        };
+                        let prelaunch_pos = tail_monster.as_ref().map(WarmUnit::first_position);
+                        if let Some(unit) = tail_monster {
+                            let head_store_ref = head_store.clone();
+                            let warm_fn = &warm_prelaunch_unit;
+                            let abort_ref = &tail_monster_abort;
+                            outer_scope.spawn(move |_| {
+                                let run_monster = std::panic::AssertUnwindSafe(|| {
+                                    let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+                                    let mut memory_pool = Vec::with_capacity(1);
+                                    let mut initcode_pool = Vec::new();
+                                    let mut substate_pool: Option<Substate> = None;
+                                    warm_fn(
+                                        &unit,
+                                        true,
+                                        false,
+                                        Some(abort_ref),
+                                        &head_store_ref,
+                                        &mut stack_pool,
+                                        &mut memory_pool,
+                                        &mut initcode_pool,
+                                        &mut substate_pool,
+                                    );
+                                });
+                                if let Err(payload) = std::panic::catch_unwind(run_monster) {
+                                    dispose_panic_payload(payload);
+                                }
+                            });
+                        }
+
+                        let tail_with_sender = match recover_tx_slice_senders(
+                            &txs[HEAD_PRE_RECOVER_TXS..],
+                            crypto,
                             false,
-                            Some(abort_ref),
-                            &head_store_ref,
-                            &mut stack_pool,
-                            &mut memory_pool,
-                            &mut initcode_pool,
-                            &mut substate_pool,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                head_abort.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                        };
+                        let mut txs_with_sender = Vec::with_capacity(txs.len());
+                        txs_with_sender.extend_from_slice(&head_with_sender);
+                        txs_with_sender.extend_from_slice(&tail_with_sender);
+
+                        let mut raw_tail_units = group_by_sender_offset(
+                            &txs_with_sender[HEAD_PRE_RECOVER_TXS..],
+                            HEAD_PRE_RECOVER_TXS,
                         );
-                    });
+                        // Coordinate exclusive ownership with Wave-1:
+                        // - A singleton pre-launched monster is removed from `raw_tail_units` so Wave-1
+                        //   never duplicates its up-front discovery or execution.
+                        // - If its sender turns out to have multiple tail transactions, abort the
+                        //   pre-launch worker so Wave-1 owns the whole sender group in strict nonce order
+                        //   and mark the pre-launched position for Wave-2 overlay re-warming in case
+                        //   Wave-1 observes the in-flight claim during the abort handoff.
+                        raw_tail_units.retain_mut(|unit| {
+                            if head_senders.contains(&unit.sender) {
+                                unit.prior_head_sender = true;
+                                for &pos in &unit.positions {
+                                    results.mark_needs_overlay_warm(pos);
+                                }
+                                return true;
+                            }
+                            if let Some(mpos) = prelaunch_pos {
+                                if unit.positions.len() == 1 && unit.positions[0] == mpos {
+                                    return false;
+                                }
+                                if unit.positions.contains(&mpos) {
+                                    tail_monster_abort.store(true, Ordering::Release);
+                                    results.mark_needs_overlay_warm(mpos);
+                                }
+                            }
+                            true
+                        });
+                        let tail_units = split_warm_monster_sender_groups(
+                            raw_tail_units,
+                            block.header.gas_limit,
+                        );
+
+                        Self::warm_units_discovering(
+                            tail_units,
+                            &txs_with_sender,
+                            &block.header,
+                            store.clone(),
+                            vm_type,
+                            crypto,
+                            &should_stop,
+                            writes,
+                            Some(results),
+                            discovery,
+                            false,
+                            sampler,
+                            &discovery_gas,
+                            wave1_done,
+                        )
+                    },
+                )) {
+                    Ok(res) => res,
+                    Err(payload) => {
+                        head_abort.store(true, Ordering::Release);
+                        head_body_panic = Some(payload);
+                        Ok(())
+                    }
                 }
-
-                let tail_with_sender =
-                    match recover_tx_slice_senders(&txs[HEAD_PRE_RECOVER_TXS..], crypto, false) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            head_abort.store(true, Ordering::Release);
-                            return Err(e);
-                        }
-                    };
-                let mut txs_with_sender = Vec::with_capacity(txs.len());
-                txs_with_sender.extend_from_slice(&head_with_sender);
-                txs_with_sender.extend_from_slice(&tail_with_sender);
-
-                let mut raw_tail_units = group_by_sender_offset(
-                    &txs_with_sender[HEAD_PRE_RECOVER_TXS..],
-                    HEAD_PRE_RECOVER_TXS,
-                );
-                // Coordinate exclusive ownership with Wave-1:
-                // - A singleton pre-launched monster is removed from `raw_tail_units` so Wave-1
-                //   never duplicates its up-front discovery or execution.
-                // - If its sender turns out to have multiple tail transactions, abort the
-                //   pre-launch worker so Wave-1 owns the whole sender group in strict nonce order
-                //   and mark the pre-launched position for Wave-2 overlay re-warming in case
-                //   Wave-1 observes the in-flight claim during the abort handoff.
-                raw_tail_units.retain_mut(|unit| {
-                    if head_senders.contains(&unit.sender) {
-                        unit.prior_head_sender = true;
-                        for &pos in &unit.positions {
-                            results.mark_needs_overlay_warm(pos);
-                        }
-                        return true;
-                    }
-                    if let Some(mpos) = prelaunch_pos {
-                        if unit.positions.len() == 1 && unit.positions[0] == mpos {
-                            return false;
-                        }
-                        if unit.positions.contains(&mpos) {
-                            tail_monster_abort.store(true, Ordering::Release);
-                            results.mark_needs_overlay_warm(mpos);
-                        }
-                    }
-                    true
-                });
-                let tail_units =
-                    split_warm_monster_sender_groups(raw_tail_units, block.header.gas_limit);
-
-                Self::warm_units_discovering(
-                    tail_units,
-                    &txs_with_sender,
-                    &block.header,
-                    store.clone(),
-                    vm_type,
-                    crypto,
-                    &should_stop,
-                    writes,
-                    Some(results),
-                    discovery,
-                    false,
-                    sampler,
-                    &discovery_gas,
-                    wave1_done,
-                )
-            })
+            });
+            if let Some(payload) = head_body_panic {
+                std::panic::resume_unwind(payload);
+            }
+            scope_result
         } else {
             let txs_with_sender = if txs.len() > HEAD_PRE_RECOVER_TXS {
                 let mut v = recover_tx_slice_senders(&txs[..HEAD_PRE_RECOVER_TXS], crypto, true)?;
@@ -9574,14 +9799,7 @@ impl LEVM {
                 v.extend(tail);
                 v
             } else {
-                block
-                    .body
-                    .get_transactions_with_sender(crypto)
-                    .map_err(|error| {
-                        EvmError::Transaction(format!(
-                            "Couldn't recover addresses with error: {error}"
-                        ))
-                    })?
+                recover_tx_slice_senders(txs, crypto, false)?
             };
 
             // On a cold store, split heavy sender groups so their storage reads fan out in parallel;
@@ -9665,57 +9883,78 @@ impl LEVM {
 
                 let (_, warmed) = rayon::join(
                     || {
-                        let mut acct_chunks = prefetch_accounts.chunks(PREFETCH_ACCOUNT_CHUNK);
-                        let mut slot_chunks = prefetch_slots.chunks(PREFETCH_SLOT_CHUNK);
-                        loop {
-                            if should_stop() {
-                                break;
-                            }
-                            let accts = acct_chunks.next();
-                            let slots = slot_chunks.next();
-                            if accts.is_none() && slots.is_none() {
-                                break;
-                            }
-                            match (accts, slots) {
-                                (Some(a), Some(s)) => {
-                                    rayon::join(
-                                        || {
-                                            if let Ok((_, counts)) =
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let mut acct_chunks =
+                                    prefetch_accounts.chunks(PREFETCH_ACCOUNT_CHUNK);
+                                let mut slot_chunks = prefetch_slots.chunks(PREFETCH_SLOT_CHUNK);
+                                loop {
+                                    if should_stop() {
+                                        break;
+                                    }
+                                    let accts = acct_chunks.next();
+                                    let slots = slot_chunks.next();
+                                    if accts.is_none() && slots.is_none() {
+                                        break;
+                                    }
+                                    match (accts, slots) {
+                                        (Some(a), Some(s)) => {
+                                            rayon::join(
+                                                || {
+                                                    if let Err(payload) = std::panic::catch_unwind(
+                                                        std::panic::AssertUnwindSafe(|| {
+                                                            if let Ok((_, counts)) = prefetch_store
+                                                                .prefetch_accounts_batched(a, true)
+                                                            {
+                                                                sampler
+                                                                    .record_static_counts(counts);
+                                                            }
+                                                        }),
+                                                    ) {
+                                                        dispose_panic_payload(payload);
+                                                    }
+                                                },
+                                                || {
+                                                    if let Err(payload) = std::panic::catch_unwind(
+                                                        std::panic::AssertUnwindSafe(|| {
+                                                            if let Ok(counts) = prefetch_store
+                                                                .prefetch_storage_batched(s, true)
+                                                            {
+                                                                sampler
+                                                                    .record_static_counts(counts);
+                                                            }
+                                                        }),
+                                                    ) {
+                                                        dispose_panic_payload(payload);
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        (Some(a), None) => {
+                                            let Ok((_, counts)) =
                                                 prefetch_store.prefetch_accounts_batched(a, true)
-                                            {
-                                                sampler.record_static_counts(counts);
-                                            }
-                                        },
-                                        || {
-                                            if let Ok(counts) =
+                                            else {
+                                                break;
+                                            };
+                                            sampler.record_static_counts(counts);
+                                        }
+                                        (None, Some(s)) => {
+                                            let Ok(counts) =
                                                 prefetch_store.prefetch_storage_batched(s, true)
-                                            {
-                                                sampler.record_static_counts(counts);
-                                            }
-                                        },
-                                    );
+                                            else {
+                                                break;
+                                            };
+                                            sampler.record_static_counts(counts);
+                                        }
+                                        (None, None) => break,
+                                    }
                                 }
-                                (Some(a), None) => {
-                                    let Ok((_, counts)) =
-                                        prefetch_store.prefetch_accounts_batched(a, true)
-                                    else {
-                                        break;
-                                    };
-                                    sampler.record_static_counts(counts);
-                                }
-                                (None, Some(s)) => {
-                                    let Ok(counts) =
-                                        prefetch_store.prefetch_storage_batched(s, true)
-                                    else {
-                                        break;
-                                    };
-                                    sampler.record_static_counts(counts);
-                                }
-                                (None, None) => break,
-                            }
+                            }))
+                        {
+                            dispose_panic_payload(payload);
                         }
                     },
-                    || {
+                    || match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         Self::warm_units_discovering(
                             units,
                             &txs_with_sender,
@@ -9732,6 +9971,14 @@ impl LEVM {
                             &discovery_gas,
                             wave1_done,
                         )
+                    })) {
+                        Ok(res) => res,
+                        Err(payload) => {
+                            dispose_panic_payload(payload);
+                            Err(EvmError::Custom(
+                                "warm_units_discovering panicked".to_string(),
+                            ))
+                        }
                     },
                 );
                 warmed
@@ -9991,8 +10238,10 @@ impl LEVM {
         // Once execution finishes, refuse all store reads so in-flight warming and fetches stop
         // immediately rather than delaying `warm_handle.join()`.
         let store = WarmingStore::wrap(store, results);
+        let local_abort = AtomicBool::new(false);
         let stopped = || {
-            should_stop()
+            local_abort.load(Ordering::Acquire)
+                || should_stop()
                 || results.is_some_and(|results| results.overlay.done.load(Ordering::Acquire))
         };
         let chain_config = store.get_chain_config()?;
@@ -10466,13 +10715,19 @@ impl LEVM {
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
         // Run Wave-2 conflict re-warming concurrently on its dedicated pool on >= 8-fast-CPU hosts
         // when `n_txs > 4` (Tier-3 read-ahead runs on its own dedicated 2-thread pool for all block
-        // sizes, so Wave-2 never needs to park idle workers on small blocks).
-        let concurrent_wave2 = results.is_some() && txs_with_sender.len() > 4 && fast_cpus >= 8;
-        let wave2_reserve = if concurrent_wave2 {
-            wave2_pool_threads(fast_cpus)
+        // sizes, so Wave-2 never needs to park idle workers on small blocks). Acquire the Wave-2
+        // lease BEFORE sizing `wave1_budget` so a contending block that skips Wave-2 does not
+        // unnecessarily surrender Wave-1 workers.
+        let concurrent_wave2 =
+            results.is_some() && txs_with_sender.len() > 4 && fast_cpus >= 8 && !stopped();
+        let mut concurrent_wave2_lease = if concurrent_wave2 {
+            try_acquire_wave2_rewarm_pool()
         } else {
-            0
+            None
         };
+        let wave2_reserve = concurrent_wave2_lease
+            .as_ref()
+            .map_or(0, |(pool, _)| pool.current_num_threads());
         let wave1_budget = if fast_cpus <= 4 {
             fast_cpus.saturating_sub(1).max(1)
         } else if fast_cpus <= 16 {
@@ -10669,7 +10924,13 @@ impl LEVM {
             rayon::scope(|scope| {
                 for i in 0..num_workers {
                     let worker = &worker;
-                    scope.spawn(move |_| worker(i));
+                    scope.spawn(move |_| {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(i)))
+                        {
+                            dispose_panic_payload(payload);
+                        }
+                    });
                 }
             });
             // Flush any partial coalesced speculative trie-warm batch immediately as Wave-1
@@ -10682,135 +10943,171 @@ impl LEVM {
                 done.store(true, Ordering::Release);
             }
         };
-        let run_wave2 = |results: &WarmedTxs| {
-            let Some(pool) = wave2_rewarm_pool() else {
-                return;
-            };
-            let wave2_workers = pool.current_num_threads();
-            pool.scope(|scope| {
-                for lane in 0..wave2_workers {
-                    let store = store.clone();
-                    scope.spawn(move |_| {
-                        let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-                        let mut memory_pool = Vec::with_capacity(1);
-                        let mut initcode_pool = Vec::new();
-                        let mut substate_pool: Option<Substate> = None;
-                        loop {
-                            if stopped() {
-                                return;
-                            }
-                            let exec_pos = results.executed.load(Ordering::Acquire);
-                            if exec_pos + 1 >= n_txs {
-                                return;
-                            }
-                            let cid = results.overlay.commit_id.load(Ordering::Acquire);
-                            if cid == 0 {
-                                results.overlay.wait_for_update(0, &stopped);
-                                continue;
-                            }
-                            let mut did_work = false;
-                            // Start 2 positions ahead of Core 0 so Wave-2 never races Core 0
-                            // on `exec_pos + 1` and induces `take_or_wait` stalls.
-                            let start_pos = (exec_pos + 2).min(n_txs);
-                            let end_pos = (start_pos + WAVE2_LOOKAHEAD_WINDOW).min(n_txs);
-                            let span = end_pos.saturating_sub(start_pos);
-                            let stride = wave2_workers.min(span).max(1);
-                            let mut pos = start_pos + (lane % stride);
-                            while pos < end_pos {
-                                if stopped() {
-                                    return;
-                                }
-                                if results.executed.load(Ordering::Acquire) + 1 >= pos {
-                                    pos += stride;
-                                    continue;
-                                }
-                                let cur_cid = results.overlay.commit_id.load(Ordering::Acquire);
-                                let (tx, tx_sender) = txs_with_sender[pos];
-                                if let Some(guard) = results.try_claim_stale(
-                                    pos,
-                                    cur_cid,
-                                    tx_sender,
-                                    tx.nonce(),
-                                    store.as_ref(),
-                                    header.coinbase,
-                                    MAX_CONFLICT_REWARMS,
-                                ) {
-                                    did_work = true;
-                                    let overlay_db: Arc<dyn Database> = Arc::new(OverlayDb::new(
-                                        store.clone(),
-                                        results.overlay.clone(),
-                                        cur_cid,
-                                    ));
-                                    let mut db = GeneralizedDatabase::new(overlay_db);
-                                    let coinbase_before =
-                                        coinbase_balance(&mut db, header.coinbase).ok();
-                                    db.tx_reads = Some(TxReads::default());
-                                    let result = Self::run_tx_in_block_with_cancel(
-                                        tx,
-                                        tx_sender,
-                                        header,
-                                        &mut db,
-                                        vm_type,
-                                        base_blob_fee_per_gas,
-                                        &mut stack_pool,
-                                        &mut memory_pool,
-                                        &mut initcode_pool,
-                                        &mut substate_pool,
-                                        false,
-                                        false,
-                                        crypto,
-                                        evm_config,
-                                        chain_id,
-                                        None,
-                                        Some(&stopped),
-                                    );
-                                    let captured = match result {
-                                        Ok(Ok(report)) => coinbase_before.and_then(|cb| {
-                                            WarmedTx::capture(
-                                                &mut db,
-                                                report,
-                                                tx_sender,
-                                                header.coinbase,
-                                                cb,
-                                                true,
-                                                None,
-                                                crypto,
-                                            )
-                                        }),
-                                        _ => None,
-                                    };
-                                    db.tx_reads = None;
-                                    guard.finish(captured);
-                                }
-                                pos += stride;
-                            }
-                            if !did_work {
-                                results.overlay.wait_for_update(cid, &stopped);
-                            }
-                        }
-                    });
+        let run_wave2_lane = |results: &WarmedTxs, lane: usize, wave2_workers: usize| {
+            let store = store.clone();
+            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+            let mut memory_pool = Vec::with_capacity(1);
+            let mut initcode_pool = Vec::new();
+            let mut substate_pool: Option<Substate> = None;
+            loop {
+                if stopped() {
+                    return;
                 }
-            });
+                let exec_pos = results.executed.load(Ordering::Acquire);
+                if exec_pos + 1 >= n_txs {
+                    return;
+                }
+                let cid = results.overlay.commit_id.load(Ordering::Acquire);
+                if cid == 0 {
+                    results.overlay.wait_for_update(0, &stopped);
+                    continue;
+                }
+                let mut did_work = false;
+                // Start 2 positions ahead of Core 0 so Wave-2 never races Core 0
+                // on `exec_pos + 1` and induces `take_or_wait` stalls.
+                let start_pos = (exec_pos + 2).min(n_txs);
+                let end_pos = (start_pos + WAVE2_LOOKAHEAD_WINDOW).min(n_txs);
+                let span = end_pos.saturating_sub(start_pos);
+                let stride = wave2_workers.min(span).max(1);
+                let mut pos = start_pos + (lane % stride);
+                while pos < end_pos {
+                    if stopped() {
+                        return;
+                    }
+                    if results.executed.load(Ordering::Acquire) + 1 >= pos {
+                        pos += stride;
+                        continue;
+                    }
+                    let cur_cid = results.overlay.commit_id.load(Ordering::Acquire);
+                    let (tx, tx_sender) = txs_with_sender[pos];
+                    if let Some(guard) = results.try_claim_stale(
+                        pos,
+                        cur_cid,
+                        tx_sender,
+                        tx.nonce(),
+                        store.as_ref(),
+                        header.coinbase,
+                        MAX_CONFLICT_REWARMS,
+                    ) {
+                        did_work = true;
+                        let overlay_db: Arc<dyn Database> = Arc::new(OverlayDb::new(
+                            store.clone(),
+                            results.overlay.clone(),
+                            cur_cid,
+                        ));
+                        let mut db = GeneralizedDatabase::new(overlay_db);
+                        let coinbase_before = coinbase_balance(&mut db, header.coinbase).ok();
+                        db.tx_reads = Some(TxReads::default());
+                        let result = Self::run_tx_in_block_with_cancel(
+                            tx,
+                            tx_sender,
+                            header,
+                            &mut db,
+                            vm_type,
+                            base_blob_fee_per_gas,
+                            &mut stack_pool,
+                            &mut memory_pool,
+                            &mut initcode_pool,
+                            &mut substate_pool,
+                            false,
+                            false,
+                            crypto,
+                            evm_config,
+                            chain_id,
+                            None,
+                            Some(&stopped),
+                        );
+                        let captured = match result {
+                            Ok(Ok(report)) => coinbase_before.and_then(|cb| {
+                                WarmedTx::capture(
+                                    &mut db,
+                                    report,
+                                    tx_sender,
+                                    header.coinbase,
+                                    cb,
+                                    true,
+                                    None,
+                                    crypto,
+                                )
+                            }),
+                            _ => None,
+                        };
+                        db.tx_reads = None;
+                        guard.finish(captured);
+                    }
+                    pos += stride;
+                }
+                if !did_work {
+                    results.overlay.wait_for_update(cid, &stopped);
+                }
+            }
         };
-        let run_waves = || {
+        let mut run_waves = || {
+            let wave2_lease = concurrent_wave2_lease.take();
             if let Some(results) = results
                 && n_txs > 4
                 && !stopped()
             {
                 if concurrent_wave2 {
-                    std::thread::scope(|scope| {
-                        let _ = std::thread::Builder::new()
-                            .name("warm-wave2-coord".to_string())
-                            .spawn_scoped(scope, || run_wave2(results));
+                    if let Some((pool, _lease)) = wave2_lease {
+                        let wave2_workers = pool.current_num_threads();
+                        // Run Wave-1 on the calling thread (`block_executor_warmer`) while
+                        // Wave-2 lanes run on `wave2_rewarm_pool`, avoiding a per-block
+                        // `warm-wave2-coord` OS thread spawn and containing panics before they
+                        // reach Rayon's scope latch.
+                        run_in_place_scope_contained(
+                            pool,
+                            wave2_workers,
+                            |lane| run_wave2_lane(results, lane, wave2_workers),
+                            run_wave1,
+                            || {
+                                local_abort.store(true, Ordering::Release);
+                                results.overlay.wake_waiters();
+                            },
+                        );
+                    } else {
                         run_wave1();
-                    });
+                    }
                 } else {
+                    drop(wave2_lease);
                     run_wave1();
                     if !stopped() {
-                        run_wave2(results);
+                        if wave2_pool_threads(fast_cpus) <= 1
+                            && rayon::current_thread_index().is_none()
+                        {
+                            // Low-core hosts (`<= 7` fast CPUs) run the single sequential Wave-2
+                            // lane inline on `block_executor_warmer`, avoiding spawning an extra
+                            // persistent `warm-rewarm-0` Rayon thread. Acquire the shared Wave-2
+                            // lease so concurrent imports cannot run multiple inline scanners or
+                            // overlap with a pooled fallback, and never run inline on a Rayon
+                            // worker thread so `wait_for_update` cannot park a global Rayon worker.
+                            if let Some(lease) = try_acquire_wave2_lease(&WAVE2_REWARM_POOL_LEASE) {
+                                if let Err(payload) =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        run_wave2_lane(results, 0, 1)
+                                    }))
+                                {
+                                    dispose_panic_payload(payload);
+                                }
+                                drop(lease);
+                            }
+                        } else if let Some((pool, _lease)) = try_acquire_wave2_rewarm_pool() {
+                            let wave2_workers = pool.current_num_threads();
+                            run_in_place_scope_contained(
+                                pool,
+                                wave2_workers,
+                                |lane| run_wave2_lane(results, lane, wave2_workers),
+                                || (),
+                                || {
+                                    local_abort.store(true, Ordering::Release);
+                                    results.overlay.wake_waiters();
+                                },
+                            );
+                        }
                     }
                 }
             } else {
+                drop(wave2_lease);
                 run_wave1();
             }
         };
@@ -10850,7 +11147,9 @@ impl LEVM {
                         &mut substate_pool,
                     )
                 });
-                let _ = std::panic::catch_unwind(reading);
+                if let Err(payload) = std::panic::catch_unwind(reading) {
+                    dispose_panic_payload(payload);
+                }
                 drop(wave1_guard);
                 read_ahead_state.stats.ended.fetch_add(1, Ordering::Release);
             }
@@ -10858,12 +11157,17 @@ impl LEVM {
         match results.zip(try_acquire_read_ahead_pool()) {
             Some((results, (pool, _lease))) if !stopped() => {
                 results.read_ahead.set_gas(header.gas_limit);
-                pool.in_place_scope(|scope| {
-                    for _ in 0..pool.current_num_threads() {
-                        scope.spawn(|_| serve_read_aheads(results));
-                    }
-                    run_waves();
-                });
+                run_in_place_scope_contained(
+                    pool,
+                    pool.current_num_threads(),
+                    |_| serve_read_aheads(results),
+                    run_waves,
+                    || {
+                        local_abort.store(true, Ordering::Release);
+                        results.read_ahead.wake_all();
+                        results.overlay.wake_waiters();
+                    },
+                );
             }
             _ => run_waves(),
         }
@@ -11023,11 +11327,20 @@ impl LEVM {
             }
         };
         if num_workers <= 1 {
-            run_worker();
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_worker))
+            {
+                dispose_panic_payload(payload);
+            }
         } else {
             rayon::scope(|scope| {
                 for _ in 0..num_workers {
-                    scope.spawn(|_| run_worker());
+                    scope.spawn(|_| {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(&run_worker))
+                        {
+                            dispose_panic_payload(payload);
+                        }
+                    });
                 }
             });
         }
@@ -11095,10 +11408,25 @@ impl LEVM {
                 .chunks(BAL_WARM_CHUNK_ACCOUNTS)
                 .try_for_each(warm_chunk);
         }
-        bal_warm_pool().install(|| {
+        let Some(pool) = bal_warm_pool() else {
+            return accounts
+                .chunks(BAL_WARM_CHUNK_ACCOUNTS)
+                .try_for_each(warm_chunk);
+        };
+        pool.install(|| {
             accounts
                 .par_chunks(BAL_WARM_CHUNK_ACCOUNTS)
-                .try_for_each(warm_chunk)
+                .try_for_each(|chunk| {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        warm_chunk(chunk)
+                    })) {
+                        Ok(res) => res,
+                        Err(payload) => {
+                            dispose_panic_payload(payload);
+                            Err(EvmError::Custom("BAL warm chunk panicked".to_string()))
+                        }
+                    }
+                })
         })
     }
 
@@ -14910,9 +15238,9 @@ mod reuse_tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn warming_pool_thread_budgets_are_bounded() {
-        assert_eq!(bal_warm_pool_threads(2), 8);
-        assert_eq!(bal_warm_pool_threads(12), 24);
-        assert_eq!(bal_warm_pool_threads(32), 32);
+        assert_eq!(bal_warm_pool_threads(2), 4);
+        assert_eq!(bal_warm_pool_threads(12), 12);
+        assert_eq!(bal_warm_pool_threads(32), 16);
 
         assert_eq!(wave2_pool_threads(4), 1);
         assert_eq!(wave2_pool_threads(12), 2);
@@ -14921,6 +15249,239 @@ mod reuse_tests {
         assert_eq!(background_io_threads(4), 2);
         assert_eq!(background_io_threads(12), 3);
         assert_eq!(background_io_threads(32), 4);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn nested_in_place_scope_keeps_global_rayon_pool() {
+        let small = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .thread_name(|i| format!("test-wave2-small-{i}"))
+            .build()
+            .expect("small pool");
+        let caller_tid = std::thread::current().id();
+        let small_worker_tid: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+        let small_worker_name: Mutex<Option<String>> = Mutex::new(None);
+        let global_worker_tid: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+        let global_worker_name: Mutex<Option<String>> = Mutex::new(None);
+        let global_pool_threads = AtomicUsize::new(0);
+        let expected_global = rayon::current_num_threads();
+
+        small.in_place_scope(|scope| {
+            let small_tid_ref = &small_worker_tid;
+            let small_name_ref = &small_worker_name;
+            scope.spawn(move |_| {
+                *small_tid_ref.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(std::thread::current().id());
+                *small_name_ref
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) =
+                    std::thread::current().name().map(str::to_owned);
+            });
+            // Inside `in_place_scope`, the calling thread is NOT a worker of `small`, so
+            // `rayon::scope` must still dispatch onto the global Rayon pool (distinct thread/pool).
+            assert_eq!(std::thread::current().id(), caller_tid);
+            assert!(small.current_thread_index().is_none());
+            let global_tid_ref = &global_worker_tid;
+            let global_name_ref = &global_worker_name;
+            let global_threads_ref = &global_pool_threads;
+            rayon::scope(|gscope| {
+                gscope.spawn(move |_| {
+                    assert!(rayon::current_thread_index().is_some());
+                    global_threads_ref.store(rayon::current_num_threads(), Ordering::Release);
+                    *global_tid_ref
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) =
+                        Some(std::thread::current().id());
+                    *global_name_ref
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) =
+                        std::thread::current().name().map(str::to_owned);
+                });
+            });
+        });
+
+        let small_tid = small_worker_tid
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .expect("small pool worker ran");
+        let small_name = small_worker_name
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_default();
+        let global_tid = global_worker_tid
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .expect("global pool worker ran");
+        let global_name = global_worker_name
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_default();
+
+        assert_eq!(small_name, "test-wave2-small-0");
+        assert_ne!(small_tid, caller_tid);
+        assert_ne!(global_tid, small_tid);
+        assert_ne!(global_name, small_name);
+        assert_eq!(global_pool_threads.load(Ordering::Acquire), expected_global);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn wave2_rewarm_pool_lease_enforces_exclusivity_and_contains_double_panics() {
+        // Bounded one-shot signal so a regression in lane startup or cancellation fails fast
+        // instead of hanging CI on an unbounded barrier.
+        struct BoundedSignal {
+            ready: Mutex<bool>,
+            cvar: std::sync::Condvar,
+        }
+        impl BoundedSignal {
+            fn new() -> Self {
+                Self {
+                    ready: Mutex::new(false),
+                    cvar: std::sync::Condvar::new(),
+                }
+            }
+            fn signal(&self) {
+                let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                *ready = true;
+                self.cvar.notify_all();
+            }
+            fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+                let deadline = std::time::Instant::now() + timeout;
+                let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*ready {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return false;
+                    };
+                    let (guard, _) = self
+                        .cvar
+                        .wait_timeout(ready, rem)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    ready = guard;
+                }
+                true
+            }
+        }
+
+        // Isolated lease flag and dedicated pool eliminate races with parallel tests.
+        static TEST_LEASE: AtomicBool = AtomicBool::new(false);
+        static TEST_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        let pool = TEST_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .thread_name(|i| format!("test-wave2-lease-{i}"))
+                .build()
+                .expect("test wave2 pool")
+        });
+
+        #[derive(Debug)]
+        struct ExpectedWave1Panic;
+
+        struct ChainedPanickingDrop(u8);
+        impl Drop for ChainedPanickingDrop {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    std::panic::panic_any(ChainedPanickingDrop(self.0 - 1));
+                }
+            }
+        }
+
+        let timeout = std::time::Duration::from_secs(5);
+
+        // 1. Exclusivity while a lane is actively held (all waits bounded).
+        let lane_entered = BoundedSignal::new();
+        let release_lane = BoundedSignal::new();
+        let lane_entered_ok = AtomicBool::new(false);
+        let lane_done = AtomicBool::new(false);
+        let second_rejected = AtomicBool::new(false);
+        let (p, lease) = try_acquire_pool_lease(&TEST_LEASE, pool).expect("initial lease");
+        assert!(try_acquire_pool_lease(&TEST_LEASE, pool).is_none());
+        run_in_place_scope_contained(
+            p,
+            1,
+            |_| {
+                lane_entered.signal();
+                lane_done.store(release_lane.wait_timeout(timeout), Ordering::Release);
+            },
+            || {
+                lane_entered_ok.store(lane_entered.wait_timeout(timeout), Ordering::Release);
+                second_rejected.store(
+                    try_acquire_pool_lease(&TEST_LEASE, pool).is_none(),
+                    Ordering::Release,
+                );
+                release_lane.signal();
+            },
+            || release_lane.signal(),
+        );
+        assert!(lane_entered_ok.load(Ordering::Acquire));
+        assert!(second_rejected.load(Ordering::Acquire));
+        assert!(lane_done.load(Ordering::Acquire));
+        drop(lease);
+
+        // 2. Simultaneous Wave-2 panicking-drop payload + Wave-1 panic (all waits bounded):
+        //    - Lane 0 panics with a chained panicking-drop payload.
+        //    - Lane 1 waits until cancellation from `on_body_panic` and records completion.
+        //    - Body panics with `ExpectedWave1Panic`.
+        //    All lanes MUST finish joining before unwind escapes and before the lease releases,
+        //    and the caller MUST observe the exact `ExpectedWave1Panic` payload.
+        let lane0_ready = BoundedSignal::new();
+        let lane1_ready = BoundedSignal::new();
+        let cancel_signal = BoundedSignal::new();
+        let lane1_saw_cancel = AtomicBool::new(false);
+        let lane1_finished = AtomicBool::new(false);
+        let lease_held_when_lane1_finished = AtomicBool::new(false);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (p, _lease) =
+                try_acquire_pool_lease(&TEST_LEASE, pool).expect("lease before panic");
+            assert!(try_acquire_pool_lease(&TEST_LEASE, pool).is_none());
+            run_in_place_scope_contained(
+                p,
+                2,
+                |lane| {
+                    if lane == 0 {
+                        lane0_ready.signal();
+                        std::panic::panic_any(ChainedPanickingDrop(3));
+                    } else {
+                        lane1_ready.signal();
+                        lane1_saw_cancel
+                            .store(cancel_signal.wait_timeout(timeout), Ordering::Release);
+                        lease_held_when_lane1_finished
+                            .store(TEST_LEASE.load(Ordering::Acquire), Ordering::Release);
+                        lane1_finished.store(true, Ordering::Release);
+                    }
+                },
+                || {
+                    assert!(lane0_ready.wait_timeout(timeout), "lane 0 did not start");
+                    assert!(lane1_ready.wait_timeout(timeout), "lane 1 did not start");
+                    std::panic::panic_any(ExpectedWave1Panic);
+                },
+                || cancel_signal.signal(),
+            );
+        }));
+
+        let payload = result.expect_err("ExpectedWave1Panic should propagate");
+        assert!(
+            payload.downcast_ref::<ExpectedWave1Panic>().is_some(),
+            "wrong panic payload propagated"
+        );
+        assert!(
+            lane1_saw_cancel.load(Ordering::Acquire),
+            "on_body_panic did not signal cancellation to lane 1"
+        );
+        assert!(
+            lane1_finished.load(Ordering::Acquire),
+            "scope returned before lane 1 finished"
+        );
+        assert!(
+            lease_held_when_lane1_finished.load(Ordering::Acquire),
+            "lease released before lane 1 finished"
+        );
+        // Lease must be cleanly re-acquirable after unwind.
+        let (_p, lease_after) =
+            try_acquire_pool_lease(&TEST_LEASE, pool).expect("reacquire after unwind");
+        drop(lease_after);
     }
 
     #[cfg(feature = "rayon")]

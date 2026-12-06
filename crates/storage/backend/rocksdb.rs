@@ -212,8 +212,9 @@ pub(crate) mod batched_reads {
     pub(crate) const READ_THREADS: usize = 32;
 
     /// Threads that live as long as the process and register to run batched reads themselves:
-    /// the store's 64 shard-read threads and its up to 16 trie-warming threads.
-    pub(crate) const REGISTERED_THREADS: usize = 80;
+    /// the store's up to 32 persistent `shard-read` threads (shared by flat-KV batch reads and
+    /// speculative trie-node warming).
+    pub(crate) const REGISTERED_THREADS: usize = 32;
 
     /// Most keys a batched read on any other thread reads with point reads, on that thread.
     /// Point reads read uncached keys one after another, while a batched read reads the blocks
@@ -2110,6 +2111,7 @@ pub(crate) mod tests {
     fn batched_reads_return_each_value_in_input_order() {
         use crate::api::tables::STORAGE_FLATKEYVALUE;
 
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, 4, 32);
         let mut keys: Vec<[u8; 16]> = (0..4)
@@ -2145,6 +2147,7 @@ pub(crate) mod tests {
     fn point_read_fallback_returns_what_the_batched_read_returns() {
         use crate::api::tables::STORAGE_FLATKEYVALUE;
 
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, 4, 32);
         let mut keys: Vec<[u8; 16]> = (0..4)
