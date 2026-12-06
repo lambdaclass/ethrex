@@ -1,0 +1,21 @@
+Planted bug for the raw_transaction fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Stops rejecting fields after the last one of an EIP-7702 transaction, so
+eth_sendRawTransaction accepts an encoding that is not the canonical one: the
+transaction's hash is no longer the hash of the bytes the client sent. The scheduled
+job applies this and requires a short fuzz run to crash here; pull requests only check
+that it still applies.
+
+Expect: fuzz/src/rpc.rs
+Expect: eth_sendRawTransaction accepted a non-canonical encoding
+
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -1243,7 +1243,7 @@
+             sender_cache,
+             cached_canonical,
+         };
+-        Ok((tx, decoder.finish()?))
++        Ok((tx, decoder.finish_unchecked()))
+     }
+ }
+ 

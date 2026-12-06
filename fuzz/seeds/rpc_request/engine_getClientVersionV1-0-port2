@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"engine_getClientVersionV1","params":[{"code":"LH","name":"Lighthouse","version":"v8.0.0","commit":"0xfa4ff922"}]}
