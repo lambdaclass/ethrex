@@ -855,8 +855,16 @@ impl CachingDatabase {
         self.code_bytes.load(Ordering::Relaxed)
     }
 
-    /// Attaches `flat` below this cache. Returns `false` if one is attached already.
+    /// Attaches `flat` below this cache.
+    ///
+    /// Returns `false` if a flat layer is attached already OR if the underlying database is
+    /// synthetic or does not certify storage roots (`!can_fill_flat()`), so a shared base-state
+    /// flat layer can neither shadow synthetic/override accounts nor be polluted by uncertified
+    /// roots.
     pub fn attach_flat_state(&self, flat: Arc<dyn FlatStateLayer>) -> bool {
+        if !self.can_fill_flat() {
+            return false;
+        }
         self.flat.set(flat).is_ok()
     }
 
@@ -3914,9 +3922,9 @@ mod rooted_read_tests {
         let sentinel = H256::repeat_byte(1);
         let real = H256::repeat_byte(0x7a);
         // Test both `has_synthetic_accounts = true` (like `OverlayDb`) and
-        // `has_synthetic_accounts = false` (legacy uncertified backend): neither may fill a
-        // shared flat layer (`can_fill_flat()` requires `certifies_storage_roots()`) nor promote
-        // uncertified roots into trusted hints.
+        // `has_synthetic_accounts = false` (legacy uncertified backend): `attach_flat_state`
+        // refuses attachment so a shared base-state flat layer can neither shadow synthetic/override
+        // values nor be polluted by uncertified roots.
         for synthetic in [true, false] {
             let overlay = Arc::new(SyntheticOverlayDb {
                 synthetic,
@@ -3927,7 +3935,7 @@ mod rooted_read_tests {
             });
             let cache = Arc::new(CachingDatabase::new(overlay.clone(), false));
             let flat = Arc::new(FillingFlat::new());
-            assert!(cache.attach_flat_state(flat.clone()));
+            assert!(!cache.attach_flat_state(flat.clone()));
             let direct = Arc::new(cache.direct_flat_view());
 
             let (state, hint) = cache.get_account_state_with_root_hint(address(1)).unwrap();
@@ -3954,7 +3962,7 @@ mod rooted_read_tests {
                 direct.get_storage_value(address(2), key(6)).unwrap(),
                 value(key(6), real)
             );
-            // GeneralizedDatabase over DirectFlatView(CachingDatabase(db) + Flat).
+            // GeneralizedDatabase over DirectFlatView(CachingDatabase(db)).
             let mut gen_db = super::gen_db::GeneralizedDatabase::new(direct);
             gen_db.get_account(address(3)).unwrap();
             assert!(flat.account(address(3)).is_none());
@@ -3975,15 +3983,16 @@ mod rooted_read_tests {
             assert_eq!(cs.storage_root, root_of(address(1)));
             assert_eq!(ch.map(|(r, _)| r), Some(root_of(address(1))));
 
-            // Even when `flat` holds a populated account, an uncertified reader sharing `flat`
-            // still never certifies a flat hit (`certifies_storage_roots() == false`).
+            // Even after `flat` holds a populated account for `address(1)`, an uncertified or
+            // synthetic reader refuses attachment so the flat entry neither shadows `overlay`'s
+            // own account state nor fabricates a root hint.
             let cache2 = Arc::new(CachingDatabase::new(overlay.clone(), false));
-            assert!(cache2.attach_flat_state(flat));
+            assert!(!cache2.attach_flat_state(flat));
             let direct2 = Arc::new(cache2.direct_flat_view());
             let (s2, h2) = direct2
                 .get_account_state_with_root_hint(address(1))
                 .unwrap();
-            assert_eq!(s2.storage_root, root_of(address(1)));
+            assert_eq!(s2.storage_root, sentinel);
             assert!(h2.is_none());
             assert_eq!(
                 direct2.get_storage_value(address(1), key(8)).unwrap(),
@@ -3992,7 +4001,9 @@ mod rooted_read_tests {
             let (counted, _) = direct2
                 .get_account_states_batch_counted_with_root_hints(&[address(1), address(4)])
                 .unwrap();
+            assert_eq!(counted[0].0.storage_root, sentinel);
             assert!(counted[0].1.is_none());
+            assert_eq!(counted[1].0.storage_root, sentinel);
             assert!(counted[1].1.is_none());
 
             assert_eq!(overlay.rooted_slot_reads.load(Ordering::Relaxed), 0);

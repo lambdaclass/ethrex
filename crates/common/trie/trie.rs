@@ -145,6 +145,21 @@ impl Trie {
         self.db.as_ref()
     }
 
+    /// Drops the backing [`TrieDB`] synchronously (releasing any pinned storage snapshot) and
+    /// returns the in-memory trie allocations so a caller can offload their deallocation off the
+    /// critical path without retaining a database snapshot.
+    #[cfg(feature = "std")]
+    pub fn into_in_memory_for_drop(self) -> impl Send + 'static {
+        let Self {
+            db,
+            root,
+            pending_removal,
+            dirty,
+        } = self;
+        drop(db);
+        (root, pending_removal, dirty)
+    }
+
     /// Retrieve an RLP-encoded value from the trie given its RLP-encoded path.
     pub fn get(&self, pathrlp: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
         if self.db.supports_flatkeyvalue() {

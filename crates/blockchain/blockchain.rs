@@ -6475,7 +6475,7 @@ fn collect_local_storage_tries_batch(
             nodes.push((Nibbles::default(), vec![RLP_NULL]));
         }
         trie.drain_pending_removals(&mut nodes);
-        defer_drop(trie);
+        defer_drop(trie.into_in_memory_for_drop());
         results.push((prefix, root_hash, nodes));
     }
     results
@@ -6855,7 +6855,7 @@ fn handle_subtrie_inner(
                         // Already promoted to sharded: wipe locally and broadcast DeleteStorage.
                         storage_buffer.remove(&prefix);
                         if let Some(prev) = storage_tries.insert(prefix, Trie::new_temp()) {
-                            defer_drop(prev);
+                            defer_drop(prev.into_in_memory_for_drop());
                         }
                         for (i, tx) in senders.iter().enumerate() {
                             if i as u8 != index {
@@ -6878,7 +6878,7 @@ fn handle_subtrie_inner(
                             },
                         ) && let Some(prev_trie) = prev.trie
                         {
-                            defer_drop(prev_trie);
+                            defer_drop(prev_trie.into_in_memory_for_drop());
                         }
                     }
                     if removed {
@@ -6947,14 +6947,14 @@ fn handle_subtrie_inner(
                             dirty_local_accounts.remove(&prefix);
                             if let Some(local) = local_accounts.remove(&prefix) {
                                 if let Some(prev_trie) = local.trie {
-                                    defer_drop(prev_trie);
+                                    defer_drop(prev_trie.into_in_memory_for_drop());
                                 }
                                 if local.wiped {
                                     storage_buffer.remove(&prefix);
                                     if let Some(prev) =
                                         storage_tries.insert(prefix, Trie::new_temp())
                                     {
-                                        defer_drop(prev);
+                                        defer_drop(prev.into_in_memory_for_drop());
                                     }
                                     for (i, tx) in senders.iter().enumerate() {
                                         if i as u8 != index {
@@ -7065,7 +7065,7 @@ fn handle_subtrie_inner(
                 // Reset wipes any buffered slots for this trie (see ProcessAccount).
                 storage_buffer.remove(&prefix);
                 if let Some(prev) = storage_tries.insert(prefix, Trie::new_temp()) {
-                    defer_drop(prev);
+                    defer_drop(prev.into_in_memory_for_drop());
                 }
             }
             WorkerRequest::FinishRouting => {
@@ -7387,7 +7387,7 @@ fn collect_tries_batch(
     let mut results = Vec::with_capacity(prepared.len());
     for ((prefix, root, mut trie), mut nodes) in prepared.into_iter().zip(all_nodes) {
         trie.drain_pending_removals_for_shard(index, &mut nodes);
-        defer_drop(trie);
+        defer_drop(trie.into_in_memory_for_drop());
         results.push((prefix, root, nodes));
     }
     Ok(results)
@@ -7413,8 +7413,9 @@ fn collect_trie(index: u8, mut trie: Trie) -> Result<(Box<BranchNode>, Vec<TrieN
         &NativeCrypto,
     );
     trie.drain_pending_removals_for_shard(index, &mut nodes);
-    // Offload dropping the `Trie` (dirty set, DB wrapper) off `merkle_drain`.
-    defer_drop(trie);
+    // Drop the trie's backing DB synchronously (releasing any pinned snapshot) while still
+    // offloading the in-memory dirty set and nodes off `merkle_drain`.
+    defer_drop(trie.into_in_memory_for_drop());
     Ok((root, nodes))
 }
 

@@ -2293,6 +2293,10 @@ async fn classify_execution(
                 error.to_string(),
             ))
         }
+        Err(ChainError::EvmError(ethrex_vm::EvmError::DB(error))) => {
+            warn!(%block_hash, %block_number, "Database error executing block: {error}");
+            Err(RpcErr::Internal(error))
+        }
         Err(ChainError::EvmError(error)) => {
             warn!(%block_hash, %block_number, "Error executing block: {error}");
             storage

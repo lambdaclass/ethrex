@@ -245,6 +245,52 @@ impl LevmDatabase for DatabaseLogger {
         self.store.as_ref().get_account_code(code_hash)
     }
 
+    fn get_account_codes_batch(
+        &self,
+        code_hashes: &[CoreH256],
+    ) -> Result<Vec<Option<Code>>, DatabaseError> {
+        {
+            let mut code_accessed = self
+                .code_accessed
+                .lock()
+                .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+            code_accessed.extend(
+                code_hashes
+                    .iter()
+                    .filter(|h| **h != *EMPTY_KECCAK_HASH)
+                    .copied(),
+            );
+        }
+        self.store.as_ref().get_account_codes_batch(code_hashes)
+    }
+
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[CoreH256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        {
+            let mut code_accessed = self
+                .code_accessed
+                .lock()
+                .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+            code_accessed.extend(
+                code_hashes
+                    .iter()
+                    .filter(|h| **h != *EMPTY_KECCAK_HASH)
+                    .copied(),
+            );
+        }
+        self.store
+            .as_ref()
+            .get_account_codes_batch_counted(code_hashes)
+    }
+
     fn code_cache_budget_bytes(&self) -> u64 {
         self.store.as_ref().code_cache_budget_bytes()
     }

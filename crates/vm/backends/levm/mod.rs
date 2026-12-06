@@ -4648,6 +4648,20 @@ impl Database for WarmingStore {
         self.inner.get_account_codes_batch(code_hashes)
     }
 
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner.get_account_codes_batch_counted(code_hashes)
+    }
+
     fn get_storage_values_batch(
         &self,
         keys: &[(Address, H256)],

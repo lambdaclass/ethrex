@@ -176,6 +176,11 @@ struct FlatReadView {
     disk: Arc<dyn StorageReadView>,
 }
 
+enum PinnedReadBinding {
+    Flat(FlatReadView),
+    EmptyRooted(Arc<TrieLayerCache>),
+}
+
 #[cfg(test)]
 thread_local! {
     /// Makes this test thread find no trie-warming pool, as if it could not be started.
@@ -5870,7 +5875,16 @@ impl Store {
             // Store the added storage in the account's storage trie and compute its new root
             if !update.added_storage.is_empty() {
                 let (_witness, storage_trie) = match storage_tries.entry(update.address) {
-                    Entry::Occupied(value) => value.into_mut(),
+                    Entry::Occupied(value) => {
+                        let entry = value.into_mut();
+                        if update.removed_storage {
+                            // Keep the pre-wipe witness nodes recorded in `entry.0`, but reset the
+                            // working storage trie to empty so pre-wipe slots cannot survive into
+                            // post-wipe storage roots or updates.
+                            entry.1 = Trie::new_temp();
+                        }
+                        entry
+                    }
                     Entry::Vacant(vacant) => {
                         let trie = match state_view {
                             Some(view) => view.open_working_storage_trie(
@@ -8421,35 +8435,24 @@ impl Store {
         // keys absent from `read_view`.
         let fkv_complete = self.fkv_complete.load(Ordering::Acquire);
         // Require a compatible `(disk, trie_cache, last_written)` binding whose layer chain
-        // reaches the snapshot's disk root (or active deep-reorg overlay): because both trie
-        // and flat-KV tables are path-keyed, an incompatible snapshot would read unchanged
-        // keys from a different chain's disk state. Also mirror `open_trie_read_context` for
-        // non-empty in-memory layer chains rooted at `EMPTY_TRIE_HASH`, which are self-contained
-        // and read against `EmptyReadView` even when disk holds an unrelated root.
+        // reaches the snapshot's disk root (or active deep-reorg overlay), or — evaluated against
+        // the SAME captured `trie_cache` so a concurrent flush cannot split the check — a
+        // self-contained in-memory layer chain rooted at `EMPTY_TRIE_HASH` (mirroring
+        // `open_trie_read_context`).
         let (last_written, cache, read_view, flat_bound) =
-            match self.try_bind_flat_reads(state_root)? {
-                Some(FlatReadView {
+            match self.try_bind_pinned_reads(state_root)? {
+                Some(PinnedReadBinding::Flat(FlatReadView {
                     last_written,
                     trie_cache,
                     disk,
-                }) => (last_written, trie_cache, disk, true),
-                None => {
-                    let trie_cache = self
-                        .trie_cache
-                        .read()
-                        .map_err(|_| StoreError::LockError)?
-                        .clone();
-                    if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
-                        (
-                            Vec::new(),
-                            trie_cache,
-                            Arc::new(EmptyReadView) as Arc<dyn StorageReadView>,
-                            false,
-                        )
-                    } else {
-                        return Ok(None);
-                    }
-                }
+                })) => (last_written, trie_cache, disk, true),
+                Some(PinnedReadBinding::EmptyRooted(trie_cache)) => (
+                    Vec::new(),
+                    trie_cache,
+                    Arc::new(EmptyReadView) as Arc<dyn StorageReadView>,
+                    false,
+                ),
+                None => return Ok(None),
             };
         let state_trie = self.open_state_trie_shared(
             state_root,
@@ -8912,23 +8915,27 @@ impl Store {
     /// Keys the flat tables cannot answer are read from the trie through the same view, so
     /// both kinds of key in one batch come from the same state.
     fn bind_flat_reads(&self, state_root: H256) -> Result<FlatReadView, StoreError> {
-        self.try_bind_flat_reads_inner(state_root, true)?
-            .ok_or_else(|| {
-                StoreError::Custom(format!(
-                    "cannot read state {state_root:#x}: its layers do not lead to the disk root"
-                ))
-            })
+        match self.try_bind_flat_reads_inner(state_root, true, false)? {
+            Some(PinnedReadBinding::Flat(view)) => Ok(view),
+            _ => Err(StoreError::Custom(format!(
+                "cannot read state {state_root:#x}: its layers do not lead to the disk root"
+            ))),
+        }
     }
 
-    fn try_bind_flat_reads(&self, state_root: H256) -> Result<Option<FlatReadView>, StoreError> {
-        self.try_bind_flat_reads_inner(state_root, false)
+    fn try_bind_pinned_reads(
+        &self,
+        state_root: H256,
+    ) -> Result<Option<PinnedReadBinding>, StoreError> {
+        self.try_bind_flat_reads_inner(state_root, false, true)
     }
 
     fn try_bind_flat_reads_inner(
         &self,
         state_root: H256,
         err_on_unreachable: bool,
-    ) -> Result<Option<FlatReadView>, StoreError> {
+        allow_empty_rooted: bool,
+    ) -> Result<Option<PinnedReadBinding>, StoreError> {
         // A root whose layer is still being built is read once the layer is in the cache.
         self.pending_trie_roots.wait_until_ready(state_root)?;
         let mut attempts = 0u32;
@@ -8967,6 +8974,11 @@ impl Store {
             #[cfg(test)]
             let reaches_disk = reaches_disk || FLAT_READ_CHECKS_OFF.get();
             if !reaches_disk {
+                if allow_empty_rooted
+                    && trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH)
+                {
+                    return Ok(Some(PinnedReadBinding::EmptyRooted(trie_cache)));
+                }
                 if err_on_unreachable {
                     return Err(StoreError::Custom(format!(
                         "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
@@ -8977,11 +8989,11 @@ impl Store {
             }
             #[cfg(test)]
             flat_read_view_bound();
-            return Ok(Some(FlatReadView {
+            return Ok(Some(PinnedReadBinding::Flat(FlatReadView {
                 last_written,
                 trie_cache,
                 disk,
-            }));
+            })));
         }
     }
 
