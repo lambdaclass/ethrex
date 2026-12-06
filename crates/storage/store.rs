@@ -923,19 +923,28 @@ struct TrieCommits(Mutex<TrieCommitMarker>, LastJournaled);
 /// costs one canonical-hash read instead of two header reads (see [`commit_to_disk`]).
 /// Only the persist worker takes the lock.
 #[derive(Debug, Default)]
-struct LastJournaled(Mutex<Option<(BlockNumber, H256)>>);
+struct LastJournaled {
+    last: Mutex<Option<(BlockNumber, H256)>>,
+    /// Set for good once a layer was built from several blocks: such a layer is named after
+    /// its last block, which may have left the state unchanged, so no layer is taken as
+    /// proof that the block it names changed the state.
+    multi_block_layers: AtomicBool,
+}
 
 impl LastJournaled {
     fn get(&self) -> Option<(BlockNumber, H256)> {
+        if self.multi_block_layers.load(Ordering::Acquire) {
+            return None;
+        }
         *self
-            .0
+            .last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn set(&self, journaled: Option<(BlockNumber, H256)>) {
         *self
-            .0
+            .last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = journaled;
     }
@@ -1118,6 +1127,10 @@ pub struct Store {
     /// waits for this to reach zero before it writes: a cancelled update (which no longer
     /// holds the forkchoice lock) cannot commit, unaware of the marker, after it.
     unguarded_writes: Arc<AtomicUsize>,
+    /// Overlay installs under way. A forkchoice update leaves `overlay_installed` set while
+    /// one is: an install made without the forkchoice lock (startup recovery) may not have
+    /// published its overlay yet.
+    overlay_installs: Arc<AtomicUsize>,
 
     /// Signalled when an input of the node's sync status may have changed: the
     /// canonical head, the sync target, the executed head or the synced flag.
@@ -3426,6 +3439,16 @@ impl Store {
             wait_for_flush,
         } = update_batch;
 
+        // A layer built from several blocks is named after the last, which need not have
+        // changed the state itself: the journal's shortcut then no longer holds (see
+        // `LastJournaled`). Set before the layer reaches the persist worker.
+        if blocks.len() > 1 {
+            self.trie_commits
+                .1
+                .multi_block_layers
+                .store(true, Ordering::Release);
+        }
+
         // Pair blocks with receipts. Single-block fast path avoids a HashMap
         // allocation; full-sync batch joins by hash.
         let blocks_with_receipts: Vec<(Block, Vec<Receipt>)> = if blocks.len() == 1 {
@@ -3741,6 +3764,7 @@ impl Store {
             marker_may_exist: Arc::new(AtomicBool::new(initial_marker_may_exist)),
             marker_write: Arc::new(Mutex::new(())),
             unguarded_writes: Arc::new(AtomicUsize::new(0)),
+            overlay_installs: Arc::new(AtomicUsize::new(0)),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
             background_threads: Default::default(),
         };
@@ -4999,10 +5023,11 @@ impl Store {
                 .map_err(|_| StoreError::LockError)?
                 .overlay()
                 .cloned();
-            if overlay.is_none() {
-                // The reconciliation commit removed it. With the forkchoice lock and the
-                // gate held, nothing can install another before the flag clears.
-                self.overlay_installed.store(false, Ordering::Release);
+            if overlay.is_none() && self.overlay_installs.load(Ordering::SeqCst) == 0 {
+                // The reconciliation commit removed it. With the gate held and no install
+                // under way, none can publish another before the flag clears; one that
+                // starts later sets the flag again before its rendezvous.
+                self.overlay_installed.store(false, Ordering::SeqCst);
             }
             let held_here = overlay.as_ref().is_some_and(|o| o.is_reconcilable());
             if let Some(overlay) = overlay.as_ref().filter(|_| held_here) {
@@ -6464,6 +6489,7 @@ impl Store {
         // [`Self::rendezvous_persist_worker`] and `persist_gate`).
         // From here every message the worker starts takes the gate: the flag is set before
         // the rendezvous, which waits for the messages started without it.
+        let _installing = OverlayInstall::enter(&self.overlay_installs);
         self.overlay_installed.store(true, Ordering::SeqCst);
         self.rendezvous_persist_worker("install_overlay_for_reorg")?;
         let _gate = self.lock_persist_gate();
@@ -7425,6 +7451,22 @@ fn collect_state_trie_changes(state_trie: &mut Trie) -> (H256, Vec<TrieNode>) {
 /// empty-trie root when there is no row or an empty state wrote its `RLP_NULL` there, and
 /// otherwise the hash of the root node the row holds.
 /// The canonical block at `number`, if it has state root `state_root`.
+/// One overlay install counted in `Store::overlay_installs` until dropped.
+struct OverlayInstall<'a>(&'a AtomicUsize);
+
+impl<'a> OverlayInstall<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for OverlayInstall<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One forkchoice-update write counted in `Store::unguarded_writes` until dropped.
 struct UnguardedWrite<'a>(&'a AtomicUsize);
 
