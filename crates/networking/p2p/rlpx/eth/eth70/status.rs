@@ -1,6 +1,6 @@
 use crate::rlpx::{
     error::PeerConnectionError,
-    eth::status::StatusMessage,
+    eth::{status::StatusMessage, update::BlockRangeUpdate},
     message::RLPxMessage,
     utils::{snappy_compress, snappy_decompress},
 };
@@ -127,5 +127,13 @@ impl StatusMessage for StatusMessage70 {
 
     fn get_genesis(&self) -> BlockHash {
         self.genesis
+    }
+
+    fn get_block_range(&self) -> Option<BlockRangeUpdate> {
+        Some(BlockRangeUpdate {
+            earliest_block: self.earliest_block,
+            latest_block: self.latest_block,
+            latest_block_hash: self.latest_block_hash,
+        })
     }
 }
