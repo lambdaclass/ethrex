@@ -743,23 +743,22 @@ impl TrieLayerCache {
 
     fn record_validated_block(&mut self, block_hash: H256, state_root: H256) {
         const MAX_VALIDATED_BLOCKS: usize = 8192;
-        if self
-            .validated_blocks
-            .insert(block_hash, state_root)
-            .is_none()
-        {
-            self.validated_blocks_order.push_back(block_hash);
+        if let Some(existing) = self.validated_blocks.get_mut(&block_hash) {
+            *existing = state_root;
+            return;
         }
-        if self.validated_blocks.len() > MAX_VALIDATED_BLOCKS {
+        // Evict BEFORE inserting the newly validated block so the block just validated is
+        // never discarded at rollover (even for root-preserving blocks on the current disk root).
+        if self.validated_blocks.len() >= MAX_VALIDATED_BLOCKS {
             let layers = &self.layers;
             // First drop entries whose state_root is no longer cached.
             self.validated_blocks
                 .retain(|_, root| layers.contains_key(root));
             self.validated_blocks_order
                 .retain(|h| self.validated_blocks.contains_key(h));
-            // If still over cap (e.g. many root-preserving blocks on a live root), evict only
+            // If still at cap (e.g. many root-preserving blocks on a live root), evict only
             // the oldest entries FIFO so recently-validated blocks are never wiped at rollover.
-            while self.validated_blocks.len() > MAX_VALIDATED_BLOCKS {
+            while self.validated_blocks.len() >= MAX_VALIDATED_BLOCKS {
                 if let Some(oldest) = self.validated_blocks_order.pop_front() {
                     self.validated_blocks.remove(&oldest);
                 } else {
@@ -767,6 +766,8 @@ impl TrieLayerCache {
                 }
             }
         }
+        self.validated_blocks.insert(block_hash, state_root);
+        self.validated_blocks_order.push_back(block_hash);
     }
 
     /// Returns this cache's commit threshold. Used by the deep-reorg path so a

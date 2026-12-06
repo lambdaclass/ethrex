@@ -2122,12 +2122,20 @@ impl TrieCommitMarker {
 /// `Store` is `Clone` and thread-safe; all clones share the same backend and
 /// caches via `Arc`. Reads consult an in-memory block-data buffer before disk
 /// so not-yet-flushed blocks are always visible.
+/// Bounded in-memory cache of unexecuted `ACCEPTED` block hashes, paired with an overflow flag.
+/// When `overflowed` is `false` (steady state), `is_block_stashed_accepted` is a pure O(1) memory
+/// lookup; if more than `MAX_STASHED_TRACKED` distinct unexecuted hashes are ever stashed, evicted
+/// hashes remain durable in `MISC_VALUES` and `is_block_stashed_accepted` falls back to disk on
+/// memory misses so no unexecuted block marker is ever lost.
 type StashedAcceptedBlocks = Arc<
     RwLock<(
         SeededHashSet<BlockHash>,
         std::collections::VecDeque<BlockHash>,
+        bool,
     )>,
 >;
+
+const MAX_STASHED_TRACKED: usize = 16_384;
 
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -5247,7 +5255,7 @@ impl Store {
             fkv_is_complete,
             initial_flushed_upto,
             initial_has_invalid_chains,
-            initial_stashed_accepted,
+            raw_stashed_hashes,
         ) = {
             let tx = backend.begin_read()?;
             let last_written = tx
@@ -5264,29 +5272,14 @@ impl Store {
                 None => 0,
             };
             let initial_has_invalid_chains = tx.last_key(INVALID_CHAINS)?.is_some();
-            let mut stashed_set: SeededHashSet<BlockHash> = SeededHashSet::default();
-            let mut stashed_order: std::collections::VecDeque<BlockHash> =
-                std::collections::VecDeque::new();
+            let mut raw_stashed_hashes = Vec::new();
             for item in tx.prefix_iterator(MISC_VALUES, STASHED_ACCEPTED_PREFIX)? {
                 let (key, _) = item?;
                 if !key.starts_with(STASHED_ACCEPTED_PREFIX) {
                     break;
                 }
                 if key.len() == 49 {
-                    let hash = BlockHash::from_slice(&key[17..]);
-                    // Ignore any stale marker for a block that already became canonical.
-                    let is_canonical = match tx.get(BLOCK_NUMBERS, hash.as_bytes())? {
-                        Some(num_bytes) => {
-                            let num = BlockNumber::decode(&num_bytes)?;
-                            tx.get(CANONICAL_BLOCK_HASHES, &num.to_be_bytes())?
-                                .as_deref()
-                                == Some(hash.as_bytes())
-                        }
-                        None => false,
-                    };
-                    if !is_canonical && stashed_set.insert(hash) {
-                        stashed_order.push_back(hash);
-                    }
+                    raw_stashed_hashes.push(BlockHash::from_slice(&key[17..]));
                 }
             }
             (
@@ -5294,7 +5287,7 @@ impl Store {
                 fkv_is_complete,
                 initial_flushed_upto,
                 initial_has_invalid_chains,
-                (stashed_set, stashed_order),
+                raw_stashed_hashes,
             )
         };
         let mut initial_buffer = BlockDataBuffer::new();
@@ -5323,7 +5316,11 @@ impl Store {
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
                 initial_has_invalid_chains,
             )),
-            stashed_accepted_blocks: Arc::new(RwLock::new(initial_stashed_accepted)),
+            stashed_accepted_blocks: Arc::new(RwLock::new((
+                SeededHashSet::default(),
+                std::collections::VecDeque::new(),
+                false,
+            ))),
             account_code_cache: Arc::new(ShardedCodeCache::new(CODE_CACHE_MAX_SIZE)),
             flat_state_cache_budget: FlatStateCacheBudget::default(),
             code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
@@ -5334,6 +5331,26 @@ impl Store {
             canonical: Arc::default(),
             background_threads: Default::default(),
         };
+        // Hydrate durable `ACCEPTED` markers using `Store::is_canonical_sync` (so canonical-chain
+        // key/value encodings match `Store` exactly). Cap in-memory entries at `MAX_STASHED_TRACKED`
+        // and flip `overflowed` if more durable markers exist on disk.
+        if !raw_stashed_hashes.is_empty()
+            && let Ok(mut guard) = store.stashed_accepted_blocks.write()
+        {
+            let (set, order, overflowed) = &mut *guard;
+            for hash in raw_stashed_hashes {
+                if store.is_canonical_sync(hash)? {
+                    continue;
+                }
+                if set.len() >= MAX_STASHED_TRACKED {
+                    *overflowed = true;
+                    break;
+                }
+                if set.insert(hash) {
+                    order.push_back(hash);
+                }
+            }
+        }
         let backend_clone = store.backend.clone();
         let last_computed_fkv = store.last_computed_flatkeyvalue.clone();
         let fkv_complete_clone = store.fkv_complete.clone();
@@ -5692,13 +5709,18 @@ impl Store {
         block_hash: BlockHash,
         account_updates: &[AccountUpdate],
     ) -> Result<Option<AccountUpdatesList>, StoreError> {
-        let Some(mut state_trie) = self.state_trie(block_hash)? else {
+        let Some(header) = self.get_block_header_by_hash(block_hash)? else {
             return Ok(None);
         };
-
-        Ok(Some(self.apply_account_updates_from_trie_batch(
+        let Some(view) = self.extendable_state_view(header.state_root)? else {
+            return Ok(None);
+        };
+        let ctx = view.trie_read_context();
+        let mut state_trie = ctx.open_state_trie()?;
+        Ok(Some(self.apply_account_updates_from_trie_batch_with_ctx(
             &mut state_trie,
             account_updates,
+            Some(&ctx),
         )?))
     }
 
@@ -5706,6 +5728,15 @@ impl Store {
         &self,
         state_trie: &mut Trie,
         account_updates: impl IntoIterator<Item = &'a AccountUpdate>,
+    ) -> Result<AccountUpdatesList, StoreError> {
+        self.apply_account_updates_from_trie_batch_with_ctx(state_trie, account_updates, None)
+    }
+
+    fn apply_account_updates_from_trie_batch_with_ctx<'a>(
+        &self,
+        state_trie: &mut Trie,
+        account_updates: impl IntoIterator<Item = &'a AccountUpdate>,
+        trie_ctx: Option<&TrieReadContext>,
     ) -> Result<AccountUpdatesList, StoreError> {
         let updates: Vec<&'a AccountUpdate> = account_updates.into_iter().collect();
         let state_root = state_trie.hash_no_commit(&NativeCrypto);
@@ -5730,53 +5761,48 @@ impl Store {
         let mut ret_storage_updates: Vec<(H256, Vec<ethrex_trie::TrieNode>)> =
             Vec::with_capacity(storage_accounts);
         let mut code_updates = Vec::new();
-        // Acquire ONE commit-synchronized snapshot BEFORE mutating `state_trie` so an error never
-        // leaves `state_trie` partially modified and no disk commit can land between capturing the
-        // layer cache and opening the disk read view. Use the checked `TrieReadContext` whenever
-        // `state_root` is bound in storage, falling back to an epoch-consistent snapshot only for
-        // unpublished in-memory working tries.
-        let batch_ctx = self.open_trie_read_context(state_root).ok();
-        let fallback_view = if batch_ctx.is_none() {
-            let mut attempts = 0u32;
-            let (cache, read_view) = loop {
-                let start = self.trie_commits.marker();
-                let cache = self.gated_snapshot(state_root)?;
-                let read_view = self.backend.begin_snapshot_read()?;
-                let consistent = start.binds_one_state(self.trie_commits.marker(), |_| false);
-                #[cfg(test)]
-                let consistent = consistent || FLAT_READ_CHECKS_OFF.get();
-                if consistent {
-                    break (cache, read_view);
+        // When no caller-provided `TrieReadContext` was supplied, check read-only BEFORE mutating
+        // `state_trie` whether any update needs to open a non-empty pre-existing storage trie.
+        // If so, require a checked `TrieReadContext` (propagating errors cleanly without mutating
+        // `state_trie` or silently falling back to a different fork's disk state). Updates whose
+        // accounts all start at `EMPTY_TRIE_HASH` need no DB snapshot at all.
+        let owned_ctx = if trie_ctx.is_none() {
+            let mut needs_db_storage = false;
+            let mut wiped_or_removed: SeededHashSet<H256> = SeededHashSet::default();
+            for update in &updates {
+                let hashed_address = hash_address_fixed(&update.address);
+                if update.removed || update.removed_storage {
+                    wiped_or_removed.insert(hashed_address);
+                    continue;
                 }
-                attempts += 1;
-                if attempts <= 3 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_micros(100));
+                if !update.added_storage.is_empty() && !wiped_or_removed.contains(&hashed_address) {
+                    if let Some(encoded) = state_trie.get(hashed_address.as_bytes())?
+                        && AccountState::decode(&encoded)?.storage_root != EMPTY_TRIE_HASH
+                    {
+                        needs_db_storage = true;
+                        break;
+                    }
+                    // Subsequent updates to this same address reuse the working trie.
+                    wiped_or_removed.insert(hashed_address);
                 }
-            };
-            let last_written = self.last_written()?;
-            Some((cache, read_view, last_written))
+            }
+            if needs_db_storage {
+                Some(self.open_trie_read_context(state_root)?)
+            } else {
+                None
+            }
         } else {
             None
         };
+        let active_ctx = trie_ctx.or(owned_ctx.as_ref());
         let open_storage_for_batch =
             |hashed_address: H256, storage_root: H256| -> Result<Trie, StoreError> {
                 if storage_root == EMPTY_TRIE_HASH {
                     Ok(Trie::new_temp())
-                } else if let Some(ctx) = batch_ctx.as_ref() {
-                    ctx.open_storage_trie(hashed_address, storage_root)
                 } else {
-                    let (cache, read_view, last_written) =
-                        fallback_view.as_ref().expect("set when batch_ctx is None");
-                    self.open_storage_trie_shared(
-                        hashed_address,
-                        state_root,
-                        storage_root,
-                        read_view.clone(),
-                        cache.clone(),
-                        last_written.clone(),
-                    )
+                    active_ctx
+                        .expect("active TrieReadContext for non-empty storage")
+                        .open_storage_trie(hashed_address, storage_root)
                 }
             };
 
@@ -8772,10 +8798,9 @@ impl Store {
         let _ = self.mark_block_stashed_accepted_inner(block_hash);
     }
 
-    fn mark_block_stashed_accepted_inner(&self, block_hash: BlockHash) -> (bool, Vec<BlockHash>) {
-        let mut evicted = Vec::new();
+    fn mark_block_stashed_accepted_inner(&self, block_hash: BlockHash) -> bool {
         let Ok(mut guard) = self.stashed_accepted_blocks.write() else {
-            return (false, evicted);
+            return false;
         };
         // Never mark an already-validated or already-canonical block as unexecuted even if
         // a delayed stash races with concurrent execution (`apply_trie_phase1` publishes
@@ -8787,10 +8812,9 @@ impl Store {
                 .read()
                 .is_ok_and(|t| t.has_validated_block(block_hash))
         {
-            return (false, evicted);
+            return false;
         }
-        const MAX_STASHED_TRACKED: usize = 16_384;
-        let (set, order) = &mut *guard;
+        let (set, order, overflowed) = &mut *guard;
         if set.insert(block_hash) {
             order.push_back(block_hash);
             // Compact already-executed hashes from `order` BEFORE checking eviction so stale
@@ -8801,14 +8825,17 @@ impl Store {
             while set.len() > MAX_STASHED_TRACKED {
                 if let Some(oldest) = order.pop_front() {
                     if set.remove(&oldest) {
-                        evicted.push(oldest);
+                        // Keep the durable marker on disk in `MISC_VALUES` and record overflow so
+                        // `is_block_stashed_accepted` checks disk on misses instead of losing
+                        // evidence of an unexecuted block.
+                        *overflowed = true;
                     }
                 } else {
                     break;
                 }
             }
         }
-        (true, evicted)
+        true
     }
 
     /// Atomically persists an unexecuted `ACCEPTED` block (`HEADERS`, `BODIES`, `BLOCK_NUMBERS`)
@@ -8816,10 +8843,16 @@ impl Store {
     /// never treat an unexecuted stashed block as validated before execution flushes it.
     pub async fn stash_accepted_block(&self, block: Block) -> Result<(), StoreError> {
         let block_hash = block.hash();
-        let (marked, evicted) = self.mark_block_stashed_accepted_inner(block_hash);
+        let marked = self.mark_block_stashed_accepted_inner(block_hash);
         let db = self.backend.clone();
         let stashed = self.stashed_accepted_blocks.clone();
         tokio::task::spawn_blocking(move || {
+            // Hold `stashed.read()` across checking membership and committing the batch so
+            // `apply_trie_phase1` (which acquires `stashed.write()` BEFORE `flush_block_data`
+            // deletes the durable key) strictly orders either before this check (causing us to
+            // skip writing the marker) or after our commit (causing `flush_block_data` to delete
+            // the marker).
+            let guard = stashed.read().map_err(|_| StoreError::LockError)?;
             let mut tx = db.begin_write()?;
             write_block_data(
                 tx.as_mut(),
@@ -8828,13 +8861,8 @@ impl Store {
                 &block.header,
                 &block.body,
             )?;
-            // Re-check under the in-memory set so a concurrent execution that already cleared
-            // `block_hash` before this write runs cannot leave a stale durable marker behind.
-            if marked && stashed.read().is_ok_and(|g| g.0.contains(&block_hash)) {
+            if marked && guard.0.contains(&block_hash) {
                 tx.put(MISC_VALUES, &stashed_accepted_key(block_hash), &[1])?;
-            }
-            for old in evicted {
-                tx.delete(MISC_VALUES, &stashed_accepted_key(old))?;
             }
             tx.commit()
         })
@@ -8844,9 +8872,28 @@ impl Store {
 
     /// Returns `true` iff `block_hash` was stashed as `ACCEPTED` and has not since been executed.
     pub fn is_block_stashed_accepted(&self, block_hash: BlockHash) -> bool {
-        self.stashed_accepted_blocks
-            .read()
-            .is_ok_and(|guard| guard.0.contains(&block_hash))
+        let (in_mem, overflowed) = match self.stashed_accepted_blocks.read() {
+            Ok(guard) => (guard.0.contains(&block_hash), guard.2),
+            Err(_) => (false, true),
+        };
+        if in_mem {
+            return true;
+        }
+        if !overflowed {
+            return false;
+        }
+        if self.is_canonical_sync(block_hash).unwrap_or(false)
+            || self
+                .trie_cache
+                .read()
+                .is_ok_and(|t| t.has_validated_block(block_hash))
+        {
+            return false;
+        }
+        self.backend
+            .begin_read()
+            .and_then(|tx| tx.get(MISC_VALUES, &stashed_accepted_key(block_hash)))
+            .is_ok_and(|v| v.is_some())
     }
 
     /// Returns `true` iff `(block_number, block_hash, state_root)` has been validated (either
@@ -10628,7 +10675,7 @@ fn apply_trie_phase1(
         );
         *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
         if let Ok(mut stashed) = stashed_accepted_blocks.write() {
-            let (set, order) = &mut *stashed;
+            let (set, order, _) = &mut *stashed;
             if set.remove(&block_hash)
                 && order.len() > set.len().saturating_mul(2).saturating_add(256)
             {
