@@ -5066,8 +5066,11 @@ impl Store {
             }
         };
         // Only an installed overlay has anything to let go or drop. (`Written` comes with
-        // one: a deep reorg installs its overlay before its forkchoice update.)
-        if overlay.is_some() {
+        // one: a deep reorg installs its overlay before its forkchoice update.) The flag is
+        // read again for one published since the snapshot above by an install without the
+        // forkchoice lock (startup recovery); without one it is the one load of the steady
+        // state.
+        if overlay.is_some() || self.overlay_installed.load(Ordering::Acquire) {
             match fate {
                 // The chain the overlay serves is durably canonical, with its marker: the
                 // overlay may fold.
