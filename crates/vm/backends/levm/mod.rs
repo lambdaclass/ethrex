@@ -1943,6 +1943,10 @@ impl OverlayDb {
 
 #[cfg(feature = "rayon")]
 impl Database for OverlayDb {
+    fn has_synthetic_accounts(&self) -> bool {
+        true
+    }
+
     fn get_account_state(
         &self,
         address: Address,
@@ -3371,6 +3375,10 @@ impl WarmingStore {
 
 #[cfg(feature = "rayon")]
 impl Database for WarmingStore {
+    fn has_synthetic_accounts(&self) -> bool {
+        self.inner.has_synthetic_accounts()
+    }
+
     fn get_account_state(
         &self,
         address: Address,

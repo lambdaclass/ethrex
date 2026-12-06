@@ -315,59 +315,63 @@ fn changes_bytes(changes: &InternalBlockStateChanges) -> usize {
             .saturating_add(batches.iter().fold(0usize, |total, updates| {
                 total.saturating_add(batched_slice_bytes(updates))
             })),
-        InternalStateChanges::AccessList(bal) => bal.accounts().iter().fold(
-            bal.accounts_capacity()
-                .saturating_mul(size_of::<AccountChanges>()),
-            |total, account| {
-                let slot_changes: usize = account
-                    .storage_changes
-                    .iter()
-                    .map(|slot| {
-                        slot.slot_changes
-                            .capacity()
-                            .saturating_mul(size_of::<StorageChange>())
-                    })
-                    .fold(0, usize::saturating_add);
-                let code: usize = account
-                    .code_changes
-                    .iter()
-                    .map(|change| change.new_code.len())
-                    .fold(0, usize::saturating_add);
-                total
-                    .saturating_add(
-                        account
+        InternalStateChanges::AccessList(bal) => ARC_HEADER_BYTES
+            .saturating_add(size_of::<BlockAccessList>())
+            .saturating_add(
+                bal.accounts().iter().fold(
+                    bal.accounts_capacity()
+                        .saturating_mul(size_of::<AccountChanges>()),
+                    |total, account| {
+                        let slot_changes: usize = account
                             .storage_changes
-                            .capacity()
-                            .saturating_mul(size_of::<SlotChange>()),
-                    )
-                    .saturating_add(slot_changes)
-                    .saturating_add(
-                        account
-                            .storage_reads
-                            .capacity()
-                            .saturating_mul(size_of::<U256>()),
-                    )
-                    .saturating_add(
-                        account
-                            .balance_changes
-                            .capacity()
-                            .saturating_mul(size_of::<BalanceChange>()),
-                    )
-                    .saturating_add(
-                        account
-                            .nonce_changes
-                            .capacity()
-                            .saturating_mul(size_of::<NonceChange>()),
-                    )
-                    .saturating_add(
-                        account
+                            .iter()
+                            .map(|slot| {
+                                slot.slot_changes
+                                    .capacity()
+                                    .saturating_mul(size_of::<StorageChange>())
+                            })
+                            .fold(0, usize::saturating_add);
+                        let code: usize = account
                             .code_changes
-                            .capacity()
-                            .saturating_mul(size_of::<CodeChange>()),
-                    )
-                    .saturating_add(code)
-            },
-        ),
+                            .iter()
+                            .map(|change| change.new_code.len())
+                            .fold(0, usize::saturating_add);
+                        total
+                            .saturating_add(
+                                account
+                                    .storage_changes
+                                    .capacity()
+                                    .saturating_mul(size_of::<SlotChange>()),
+                            )
+                            .saturating_add(slot_changes)
+                            .saturating_add(
+                                account
+                                    .storage_reads
+                                    .capacity()
+                                    .saturating_mul(size_of::<U256>()),
+                            )
+                            .saturating_add(
+                                account
+                                    .balance_changes
+                                    .capacity()
+                                    .saturating_mul(size_of::<BalanceChange>()),
+                            )
+                            .saturating_add(
+                                account
+                                    .nonce_changes
+                                    .capacity()
+                                    .saturating_mul(size_of::<NonceChange>()),
+                            )
+                            .saturating_add(
+                                account
+                                    .code_changes
+                                    .capacity()
+                                    .saturating_mul(size_of::<CodeChange>()),
+                            )
+                            .saturating_add(code)
+                    },
+                ),
+            ),
     };
     // Include the outer `Arc<InternalBlockStateChanges>` refcount header and its pointer slot
     // inside `Control::queue` / `Control::known`.

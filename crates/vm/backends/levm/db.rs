@@ -31,6 +31,10 @@ impl DatabaseLogger {
 }
 
 impl LevmDatabase for DatabaseLogger {
+    fn has_synthetic_accounts(&self) -> bool {
+        self.store.as_ref().has_synthetic_accounts()
+    }
+
     fn get_account_state(&self, address: CoreAddress) -> Result<AccountState, DatabaseError> {
         self.state_accessed
             .lock()
@@ -173,11 +177,11 @@ impl LevmDatabase for DynVmDatabase {
         &self,
         address: CoreAddress,
     ) -> Result<AccountStateWithHint, DatabaseError> {
-        let (state, hashed_address) =
-            store_read(|| <dyn VmDatabase>::get_account_state_with_hash(self.as_ref(), address))
-                .map_err(|e| DatabaseError::Custom(e.to_string()))?
-                .unwrap_or_else(|| (AccountState::default(), None));
-        Ok((state, Some((state.storage_root, hashed_address))))
+        let (state_opt, root_hint) = store_read(|| {
+            <dyn VmDatabase>::get_account_state_with_root_hint(self.as_ref(), address)
+        })
+        .map_err(|e| DatabaseError::Custom(e.to_string()))?;
+        Ok((state_opt.unwrap_or_default(), root_hint))
     }
 
     fn get_account_states_batch(
@@ -197,15 +201,11 @@ impl LevmDatabase for DynVmDatabase {
         addresses: &[CoreAddress],
     ) -> Result<Vec<AccountStateWithHint>, DatabaseError> {
         let states =
-            <dyn VmDatabase>::get_account_states_batch_with_hashes(self.as_ref(), addresses)
+            <dyn VmDatabase>::get_account_states_batch_with_root_hints(self.as_ref(), addresses)
                 .map_err(|e| DatabaseError::Custom(e.to_string()))?;
         Ok(states
             .into_iter()
-            .map(|opt| {
-                let (state, hashed_address) =
-                    opt.unwrap_or_else(|| (AccountState::default(), None));
-                (state, Some((state.storage_root, hashed_address)))
-            })
+            .map(|(state_opt, root_hint)| (state_opt.unwrap_or_default(), root_hint))
             .collect())
     }
 
@@ -241,19 +241,16 @@ impl LevmDatabase for DynVmDatabase {
         ),
         DatabaseError,
     > {
-        let (states, read_counts) = <dyn VmDatabase>::get_account_states_batch_counted_with_hashes(
-            self.as_ref(),
-            addresses,
-        )
-        .map_err(|e| DatabaseError::Custom(e.to_string()))?;
+        let (states, read_counts) =
+            <dyn VmDatabase>::get_account_states_batch_counted_with_root_hints(
+                self.as_ref(),
+                addresses,
+            )
+            .map_err(|e| DatabaseError::Custom(e.to_string()))?;
         Ok((
             states
                 .into_iter()
-                .map(|opt| {
-                    let (state, hashed_address) =
-                        opt.unwrap_or_else(|| (AccountState::default(), None));
-                    (state, Some((state.storage_root, hashed_address)))
-                })
+                .map(|(state_opt, root_hint)| (state_opt.unwrap_or_default(), root_hint))
                 .collect(),
             read_counts,
         ))

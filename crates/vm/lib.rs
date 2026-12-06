@@ -17,7 +17,7 @@ pub use backends::{
     BlockExecutionResult, Evm, SimTxConfig, TxGasBreakdown, TxStatus, compute_burned_fees,
     log_gas_used_mismatch,
 };
-pub use db::{DynVmDatabase, VmAccountStateWithHash, VmDatabase};
+pub use db::{DynVmDatabase, VmAccountStateWithRootHint, VmDatabase, VmStorageRootHint};
 pub use errors::{EvmError, SimulationTxError};
 pub use ethrex_levm::StatelessValidator;
 /// Sentinel emitter address for `eth_simulateV1` traceTransfers logs,

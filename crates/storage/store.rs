@@ -6452,8 +6452,8 @@ impl Store {
     > {
         use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
 
-        if addresses.is_empty() {
-            return Ok((Vec::new(), BatchReadCounts::ZERO));
+        if addresses.is_empty() || state_root == EMPTY_TRIE_HASH {
+            return Ok((vec![None; addresses.len()], BatchReadCounts::ZERO));
         }
 
         let FlatReadView {
@@ -6492,8 +6492,8 @@ impl Store {
     > {
         use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
 
-        if addresses.is_empty() {
-            return Ok((Vec::new(), BatchReadCounts::ZERO));
+        if addresses.is_empty() || state_root == EMPTY_TRIE_HASH {
+            return Ok((vec![None; addresses.len()], BatchReadCounts::ZERO));
         }
 
         let mut results: Vec<Option<AccountState>> = vec![None; addresses.len()];
@@ -7694,30 +7694,45 @@ impl Store {
     /// The database snapshot and trie layers that read `state_root`, or `None` when the
     /// node does not hold that state.
     fn pin_state(&self, state_root: H256) -> Result<Option<PinnedState>, StoreError> {
+        // The empty state holds no accounts or slots; never consult the flat-KV tables or
+        // disk layers for it (disk may hold a newer, non-empty state).
+        if state_root == EMPTY_TRIE_HASH {
+            let read_view = self.backend.begin_snapshot_read()?;
+            let cache = self.gated_snapshot(state_root)?;
+            let last_written = Vec::new();
+            let state_trie = self.open_state_trie_shared(
+                state_root,
+                read_view.clone(),
+                cache.clone(),
+                last_written.clone(),
+            )?;
+            return Ok(Some(PinnedState {
+                id: NEXT_PINNED_STATE_ID.fetch_add(1, Ordering::Relaxed),
+                state_root,
+                read_view,
+                cache,
+                last_written,
+                flat_bound: false,
+                fkv_complete: false,
+                state_trie,
+                reads: None,
+            }));
+        }
         // Snapshot `fkv_complete` BEFORE taking the RocksDB snapshot so a generator that
         // finishes after the snapshot was opened never causes reads to assume flat-KV covers
         // keys absent from `read_view`.
         let fkv_complete = self.fkv_complete.load(Ordering::Acquire);
-        // Prefer `bind_flat_reads` so the snapshot and trie cache are proven consistent for
-        // direct flat-KV reads (point and batch) as well as trie reads. Fall back to the
-        // historical trie-only pin when `state_root` is empty or does not reach the current
-        // disk root (e.g. an archive root).
-        let (last_written, read_view, cache, flat_bound) = if state_root != EMPTY_TRIE_HASH
-            && let Ok(view) = self.bind_flat_reads(state_root)
-        {
-            (view.last_written, view.disk, view.trie_cache, true)
-        } else {
-            // The order matters. The flat-key-value frontier only moves forward while
-            // it is generated, so reading it before the snapshot never has reads skip
-            // the trie for keys the snapshot has no flat value for yet. A commit
-            // writes the disk before it drops the committed layer from the cache, so
-            // taking the snapshot before the cache can pair an older disk with a newer
-            // cache, where the root then reads as not held, but never a newer disk with
-            // layers it has already absorbed, which would answer with newer state.
-            let last_written = self.last_written()?;
-            let read_view = self.backend.begin_snapshot_read()?;
-            let cache = self.gated_snapshot(state_root)?;
-            (last_written, read_view, cache, false)
+        // Require a compatible `(disk, trie_cache, last_written)` binding whose layer chain
+        // reaches the snapshot's disk root (or active deep-reorg overlay): because both trie
+        // and flat-KV tables are path-keyed, an incompatible snapshot would read unchanged
+        // keys from a different chain's disk state.
+        let Some(FlatReadView {
+            last_written,
+            trie_cache: cache,
+            disk: read_view,
+        }) = self.try_bind_flat_reads(state_root)?
+        else {
+            return Ok(None);
         };
         let state_trie = self.open_state_trie_shared(
             state_root,
@@ -7725,7 +7740,7 @@ impl Store {
             cache.clone(),
             last_written.clone(),
         )?;
-        if state_root != EMPTY_TRIE_HASH && !trie_holds_root(&state_trie, state_root)? {
+        if !trie_holds_root(&state_trie, state_root)? {
             return Ok(None);
         }
         Ok(Some(PinnedState {
@@ -7734,7 +7749,7 @@ impl Store {
             read_view,
             cache,
             last_written,
-            flat_bound,
+            flat_bound: true,
             fkv_complete,
             state_trie,
             reads: None,
@@ -8180,6 +8195,23 @@ impl Store {
     /// Keys the flat tables cannot answer are read from the trie through the same view, so
     /// both kinds of key in one batch come from the same state.
     fn bind_flat_reads(&self, state_root: H256) -> Result<FlatReadView, StoreError> {
+        self.try_bind_flat_reads_inner(state_root, true)?
+            .ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "cannot read state {state_root:#x}: its layers do not lead to the disk root"
+                ))
+            })
+    }
+
+    fn try_bind_flat_reads(&self, state_root: H256) -> Result<Option<FlatReadView>, StoreError> {
+        self.try_bind_flat_reads_inner(state_root, false)
+    }
+
+    fn try_bind_flat_reads_inner(
+        &self,
+        state_root: H256,
+        err_on_unreachable: bool,
+    ) -> Result<Option<FlatReadView>, StoreError> {
         // A root whose layer is still being built is read once the layer is in the cache.
         self.pending_trie_roots.wait_until_ready(state_root)?;
         let mut attempts = 0u32;
@@ -8218,18 +8250,21 @@ impl Store {
             #[cfg(test)]
             let reaches_disk = reaches_disk || FLAT_READ_CHECKS_OFF.get();
             if !reaches_disk {
-                return Err(StoreError::Custom(format!(
-                    "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
-                     which its layers do not lead to"
-                )));
+                if err_on_unreachable {
+                    return Err(StoreError::Custom(format!(
+                        "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
+                         which its layers do not lead to"
+                    )));
+                }
+                return Ok(None);
             }
             #[cfg(test)]
             flat_read_view_bound();
-            return Ok(FlatReadView {
+            return Ok(Some(FlatReadView {
                 last_written,
                 trie_cache,
                 disk,
-            });
+            }));
         }
     }
 
@@ -8804,11 +8839,14 @@ impl StateView {
 
     /// The account at `address`, or `None` if it does not exist in this state.
     pub fn account_state(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
-        let reads = self.pinned.reads.as_ref();
+        let pinned = &self.pinned;
+        if pinned.state_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let reads = pinned.reads.as_ref();
         if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
             return Ok(account);
         }
-        let pinned = &self.pinned;
         let account = if pinned.flat_bound
             && pinned.fkv_complete
             && !pinned.cache.overlay_serves(pinned.state_root)
@@ -8928,14 +8966,14 @@ impl StateView {
         storage_root: H256,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
-        if storage_root == EMPTY_TRIE_HASH {
+        let pinned = &self.pinned;
+        if pinned.state_root == EMPTY_TRIE_HASH || storage_root == EMPTY_TRIE_HASH {
             return Ok(None);
         }
-        let reads = self.pinned.reads.as_ref();
+        let reads = pinned.reads.as_ref();
         if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
             return Ok(value);
         }
-        let pinned = &self.pinned;
         let value = if pinned.flat_bound
             && pinned.fkv_complete
             && !pinned.cache.overlay_serves(pinned.state_root)

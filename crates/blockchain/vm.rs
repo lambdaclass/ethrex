@@ -1216,13 +1216,17 @@ impl VmDatabase for StoreVmDatabase {
             .map(|entry| entry.state))
     }
 
-    fn get_account_state_with_hash(
+    fn get_account_state_with_root_hint(
         &self,
         address: Address,
-    ) -> Result<Option<ethrex_vm::VmAccountStateWithHash>, EvmError> {
-        Ok(self
-            .get_cached_account_state_entry(address)?
-            .map(|entry| (entry.state, Some(entry.hashed_address))))
+    ) -> Result<ethrex_vm::VmAccountStateWithRootHint, EvmError> {
+        Ok(match self.get_cached_account_state_entry(address)? {
+            Some(entry) => (
+                Some(entry.state),
+                Some((entry.state.storage_root, Some(entry.hashed_address))),
+            ),
+            None => (None, Some((*EMPTY_TRIE_HASH, None))),
+        })
     }
 
     fn get_account_states_batch(
@@ -1233,15 +1237,21 @@ impl VmDatabase for StoreVmDatabase {
             .map(|(entries, _)| entries.into_iter().map(|e| e.map(|x| x.state)).collect())
     }
 
-    fn get_account_states_batch_with_hashes(
+    fn get_account_states_batch_with_root_hints(
         &self,
         addresses: &[Address],
-    ) -> Result<Vec<Option<ethrex_vm::VmAccountStateWithHash>>, EvmError> {
+    ) -> Result<Vec<ethrex_vm::VmAccountStateWithRootHint>, EvmError> {
         self.get_account_states_batch_inner(addresses, false)
             .map(|(entries, _)| {
                 entries
                     .into_iter()
-                    .map(|e| e.map(|x| (x.state, Some(x.hashed_address))))
+                    .map(|e| match e {
+                        Some(x) => (
+                            Some(x.state),
+                            Some((x.state.storage_root, Some(x.hashed_address))),
+                        ),
+                        None => (None, Some((*EMPTY_TRIE_HASH, None))),
+                    })
                     .collect()
             })
     }
@@ -1265,12 +1275,12 @@ impl VmDatabase for StoreVmDatabase {
             })
     }
 
-    fn get_account_states_batch_counted_with_hashes(
+    fn get_account_states_batch_counted_with_root_hints(
         &self,
         addresses: &[Address],
     ) -> Result<
         (
-            Vec<Option<ethrex_vm::VmAccountStateWithHash>>,
+            Vec<ethrex_vm::VmAccountStateWithRootHint>,
             ethrex_common::utils::backend_read_metrics::BatchReadCounts,
         ),
         EvmError,
@@ -1280,7 +1290,13 @@ impl VmDatabase for StoreVmDatabase {
                 (
                     entries
                         .into_iter()
-                        .map(|e| e.map(|x| (x.state, Some(x.hashed_address))))
+                        .map(|e| match e {
+                            Some(x) => (
+                                Some(x.state),
+                                Some((x.state.storage_root, Some(x.hashed_address))),
+                            ),
+                            None => (None, Some((*EMPTY_TRIE_HASH, None))),
+                        })
                         .collect(),
                     counts,
                 )

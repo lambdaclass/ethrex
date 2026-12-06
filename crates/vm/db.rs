@@ -5,19 +5,26 @@ use ethrex_common::{
     types::{AccountState, ChainConfig, Code, CodeMetadata},
 };
 
-/// An [`AccountState`] paired with its optional precomputed `keccak(address)`.
-pub type VmAccountStateWithHash = (AccountState, Option<H256>);
+/// Backing-state `(storage_root, optional keccak(address))` hint certified by a [`VmDatabase`]
+/// for [`VmDatabase::get_storage_slot_with_root`].
+pub type VmStorageRootHint = (H256, Option<H256>);
+
+/// An optional [`AccountState`] paired with its optional certified [`VmStorageRootHint`].
+pub type VmAccountStateWithRootHint = (Option<AccountState>, Option<VmStorageRootHint>);
 
 pub trait VmDatabase: Send + Sync + DynClone {
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError>;
-    /// Like [`Self::get_account_state`], also returning `keccak(address)` when already computed
-    /// by this backend so callers can pass it to [`Self::get_storage_slot_with_root`] without
-    /// rehashing `address`. Default: delegates to [`Self::get_account_state`] with `None`.
-    fn get_account_state_with_hash(
+    /// Like [`Self::get_account_state`], also returning an optional [`VmStorageRootHint`]
+    /// certified valid for [`Self::get_storage_slot_with_root`] at this database's state.
+    ///
+    /// Default returns `None` for the hint so overlay/override wrappers that synthesize
+    /// `AccountState` values (e.g. `OverlaidVmDatabase`, `ReplayedVmDatabase`,
+    /// `SimulationVmDatabase`) never pass synthetic storage roots into rooted storage lookups.
+    fn get_account_state_with_root_hint(
         &self,
         address: Address,
-    ) -> Result<Option<VmAccountStateWithHash>, EvmError> {
-        Ok(self.get_account_state(address)?.map(|state| (state, None)))
+    ) -> Result<VmAccountStateWithRootHint, EvmError> {
+        Ok((self.get_account_state(address)?, None))
     }
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError>;
     /// Reads a slot of an account whose storage root at this database's state the caller
@@ -87,40 +94,35 @@ pub trait VmDatabase: Send + Sync + DynClone {
         ))
     }
 
-    /// Like [`Self::get_account_states_batch`], also returning `keccak(address)` when already
-    /// computed by this backend. Default delegates to [`Self::get_account_states_batch`] with
-    /// `None` hashes so backends overriding only the plain batch method keep batch I/O.
-    fn get_account_states_batch_with_hashes(
+    /// Like [`Self::get_account_states_batch`], also returning each account's optional certified
+    /// [`VmStorageRootHint`]. Default delegates to [`Self::get_account_states_batch`] with `None`
+    /// hints so backends overriding only the plain batch method keep batch I/O and never certify
+    /// synthetic storage roots.
+    fn get_account_states_batch_with_root_hints(
         &self,
         addresses: &[Address],
-    ) -> Result<Vec<Option<VmAccountStateWithHash>>, EvmError> {
+    ) -> Result<Vec<VmAccountStateWithRootHint>, EvmError> {
         Ok(self
             .get_account_states_batch(addresses)?
             .into_iter()
-            .map(|opt| opt.map(|state| (state, None)))
+            .map(|opt| (opt, None))
             .collect())
     }
 
-    /// Like [`Self::get_account_states_batch_counted`], also returning `keccak(address)` when
-    /// already computed by this backend.
-    fn get_account_states_batch_counted_with_hashes(
+    /// Like [`Self::get_account_states_batch_counted`], also returning each account's optional
+    /// certified [`VmStorageRootHint`].
+    fn get_account_states_batch_counted_with_root_hints(
         &self,
         addresses: &[Address],
     ) -> Result<
         (
-            Vec<Option<VmAccountStateWithHash>>,
+            Vec<VmAccountStateWithRootHint>,
             ethrex_common::utils::backend_read_metrics::BatchReadCounts,
         ),
         EvmError,
     > {
         let (states, counts) = self.get_account_states_batch_counted(addresses)?;
-        Ok((
-            states
-                .into_iter()
-                .map(|opt| opt.map(|state| (state, None)))
-                .collect(),
-            counts,
-        ))
+        Ok((states.into_iter().map(|opt| (opt, None)).collect(), counts))
     }
 
     /// Batch bytecode lookup, aligned to `code_hashes`. `None` means the hash is absent
