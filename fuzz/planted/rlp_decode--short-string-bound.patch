@@ -1,5 +1,5 @@
 Planted bug for the rlp_decode fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
-Drops the bound check on RLP items, so a truncated item such as `0x85 0x01` splits
+Drops the bound check on short RLP strings, so a truncated item such as `0x85 0x01` splits
 past the end of the input and panics. The scheduled job applies this and requires a
 short fuzz run to crash; pull requests only check that it still applies.
 
@@ -8,12 +8,14 @@ Expect: mid > len
 
 --- a/crates/common/rlp/decode.rs
 +++ b/crates/common/rlp/decode.rs
-@@ -407,7 +407,7 @@
- ) -> Result<(&[u8], &[u8]), RLPDecodeError> {
-     header_len
-         .checked_add(payload_len)
--        .and_then(|item_len| data.split_at_checked(item_len))
-+        .map(|item_len| data.split_at(item_len))
-         .ok_or(RLPDecodeError::InvalidLength)
- }
- 
+@@ -405,9 +405,7 @@
+         // A single byte below 0x80 is its own payload.
+         0..=0x7F => Ok((false, core::slice::from_ref(first), rest)),
+         0x80..=0xB7 => {
+-            let (payload, rest) = rest
+-                .split_at_checked(usize::from(first_byte.wrapping_sub(RLP_NULL)))
+-                .ok_or(RLPDecodeError::InvalidLength)?;
++            let (payload, rest) = rest.split_at(usize::from(first_byte.wrapping_sub(RLP_NULL)));
+             // Canonical RLP: a single byte in 0x00..=0x7f is its own encoding, so it must
+             // never be wrapped in a 1-byte string (e.g. `0x81 0x01` instead of `0x01`).
+             if let [byte] = payload
