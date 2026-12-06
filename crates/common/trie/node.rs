@@ -590,6 +590,176 @@ impl NodeRef {
         root_hash.get().copied().unwrap_or_default()
     }
 
+    /// Commits a batch of independent dirty subtrees sequentially on one thread,
+    /// pooling dirty nodes across all trees at the same depth so 4/8-way SIMD
+    /// `keccak256_batch` stays saturated even when each individual tree has only
+    /// 1-2 dirty leaves.
+    pub fn commit_many_sequential(
+        roots: &mut [(Nibbles, &mut NodeRef)],
+        accs: &mut [Vec<(Nibbles, Vec<u8>)>],
+        crypto: &(impl Crypto + ?Sized),
+    ) {
+        assert_eq!(
+            roots.len(),
+            accs.len(),
+            "roots and accumulators must have equal length"
+        );
+        if roots.is_empty() {
+            return;
+        }
+        for (_, root_ref) in roots.iter_mut() {
+            root_ref.ensure_unique_dirty();
+        }
+        let mut collected: Vec<(usize, usize, Nibbles, &Node, &OnceLock<NodeHash>)> =
+            Vec::with_capacity(roots.len() * 4);
+        let mut stack: Vec<(usize, Nibbles, &Node, &OnceLock<NodeHash>)> = Vec::with_capacity(32);
+        let mut depth_counts = [0usize; 67];
+        let mut max_depth = 0usize;
+
+        for (trie_idx, (path, root_ref)) in roots.iter().enumerate() {
+            let NodeRef::Node(root_node, root_hash) = &**root_ref else {
+                continue;
+            };
+            if root_hash.get().is_some() {
+                continue;
+            }
+            stack.push((0usize, path.clone(), root_node.as_ref(), root_hash));
+            while let Some((depth, node_path, node, hash_lock)) = stack.pop() {
+                if depth > max_depth {
+                    max_depth = depth;
+                }
+                if depth < depth_counts.len() {
+                    depth_counts[depth] += 1;
+                }
+                let next_depth = depth + 1;
+                match node {
+                    Node::Branch(b) => {
+                        for (choice, child) in b.choices.iter().enumerate() {
+                            if let NodeRef::Node(cn, ch) = child
+                                && ch.get().is_none()
+                            {
+                                stack.push((
+                                    next_depth,
+                                    node_path.append_new(choice as u8),
+                                    cn.as_ref(),
+                                    ch,
+                                ));
+                            }
+                        }
+                    }
+                    Node::Extension(e) => {
+                        if let NodeRef::Node(cn, ch) = &e.child
+                            && ch.get().is_none()
+                        {
+                            stack.push((next_depth, node_path.concat(&e.prefix), cn.as_ref(), ch));
+                        }
+                    }
+                    Node::Leaf(_) => {}
+                }
+                collected.push((trie_idx, depth, node_path, node, hash_lock));
+            }
+        }
+
+        if collected.is_empty() {
+            return;
+        }
+
+        if collected.len() <= 2 || max_depth >= depth_counts.len() {
+            collected.sort_unstable_by_key(|a| core::cmp::Reverse(a.1));
+            for (trie_idx, _, node_path, node, hash_lock) in collected {
+                let mut buf = Vec::new();
+                node.encode_into_vec(&mut buf);
+                let hash = NodeHash::from_encoded(&buf, crypto);
+                let acc = &mut accs[trie_idx];
+                if let Node::Leaf(leaf) = node {
+                    acc.push((node_path.concat(&leaf.partial), leaf.value.clone()));
+                }
+                acc.push((node_path, buf));
+                let _ = hash_lock.set(hash);
+            }
+            return;
+        }
+
+        let mut offsets = [0usize; 67];
+        let mut total = 0usize;
+        for d in (0..=max_depth).rev() {
+            offsets[d] = total;
+            total += depth_counts[d];
+        }
+        let mut cursors = offsets;
+        let mut ordered: Vec<Option<OrderedCommitNode<'_>>> = alloc::vec![None; total];
+        for (trie_idx, depth, node_path, node, hash_lock) in collected {
+            ordered[cursors[depth]] = Some(OrderedCommitNode {
+                trie_idx,
+                path: node_path,
+                node,
+                hash_lock,
+            });
+            cursors[depth] += 1;
+        }
+
+        for d in (0..=max_depth).rev() {
+            let start_idx = offsets[d];
+            let end_idx = start_idx + depth_counts[d];
+            let level = &mut ordered[start_idx..end_idx];
+            for chunk in level.chunks_mut(8) {
+                let mut encoded: [Vec<u8>; 8] = Default::default();
+                let mut computed_hashes: [Option<NodeHash>; 8] = [None; 8];
+                let mut batch_indices = [0usize; 8];
+                let mut batch_len = 0usize;
+
+                for (j, slot) in chunk.iter().enumerate() {
+                    if let Some(entry) = slot {
+                        let mut buf = Vec::new();
+                        entry.node.encode_into_vec(&mut buf);
+                        if buf.len() < 32 {
+                            computed_hashes[j] = Some(NodeHash::from_slice(&buf));
+                        } else {
+                            batch_indices[batch_len] = j;
+                            batch_len += 1;
+                        }
+                        encoded[j] = buf;
+                    }
+                }
+
+                if batch_len == 1 {
+                    let j = batch_indices[0];
+                    let digest = crypto.keccak256(&encoded[j]);
+                    computed_hashes[j] = Some(NodeHash::Hashed(H256(digest)));
+                } else if batch_len > 1 {
+                    let mut slices: [&[u8]; 8] = [&[]; 8];
+                    for (slice, &j) in slices[..batch_len]
+                        .iter_mut()
+                        .zip(&batch_indices[..batch_len])
+                    {
+                        *slice = &encoded[j];
+                    }
+                    let mut digests = [[0u8; 32]; 8];
+                    crypto.keccak256_batch(&slices[..batch_len], &mut digests[..batch_len]);
+                    for (&j, digest) in batch_indices[..batch_len].iter().zip(&digests[..batch_len])
+                    {
+                        computed_hashes[j] = Some(NodeHash::Hashed(H256(*digest)));
+                    }
+                }
+
+                // Append records before publishing cached hashes so a caught panic in `crypto`
+                // above can never leave a node cached with an unpopulated accumulator.
+                for (j, slot) in chunk.iter_mut().enumerate() {
+                    if let Some(entry) = slot.take() {
+                        let acc = &mut accs[entry.trie_idx];
+                        if let Node::Leaf(leaf) = entry.node {
+                            acc.push((entry.path.concat(&leaf.partial), leaf.value.clone()));
+                        }
+                        acc.push((entry.path, core::mem::take(&mut encoded[j])));
+                        if let Some(hash) = computed_hashes[j] {
+                            let _ = entry.hash_lock.set(hash);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn compute_hash(&self, crypto: &(impl Crypto + ?Sized)) -> NodeHash {
         *self.compute_hash_ref(crypto)
     }
@@ -1098,6 +1268,15 @@ impl Node {
     }
 }
 
+/// Depth-ordered entry tracked by [`NodeRef::commit_many_sequential`].
+#[derive(Clone)]
+struct OrderedCommitNode<'a> {
+    trie_idx: usize,
+    path: Nibbles,
+    node: &'a Node,
+    hash_lock: &'a OnceLock<NodeHash>,
+}
+
 /// Used as return type for `Node` remove operations that may resolve into either:
 /// - a mutation of the `Node`
 /// - a new `Node`
@@ -1145,5 +1324,188 @@ mod once_lock_tests {
             String::from("outer")
         });
         assert_eq!(inner.map(String::as_str), Some("inner"));
+    }
+}
+
+#[cfg(test)]
+mod commit_many_tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use alloc::vec;
+    use ethrex_crypto::NativeCrypto;
+
+    fn make_trie_node_ref(seed: u8, entries: usize) -> NodeRef {
+        let mut trie = crate::Trie::new_temp();
+        for i in 0..entries {
+            let mut key = [0u8; 32];
+            key[0] = seed.wrapping_add((i & 0x0f) as u8);
+            key[1] = (i >> 4) as u8;
+            key[2] = seed.wrapping_mul(31).wrapping_add(i as u8);
+            key[31] = (i as u8).wrapping_mul(7);
+            let value = if i % 5 == 0 {
+                // Short value that may produce an inline (< 32B) leaf RLP.
+                vec![(seed ^ i as u8).max(1)]
+            } else {
+                vec![seed.wrapping_add(i as u8); 40]
+            };
+            trie.insert(key.to_vec(), value).unwrap();
+        }
+        trie.root
+    }
+
+    #[test]
+    fn commit_many_sequential_matches_commit_sequential() {
+        // Test across 0, 1, 2, 16, and 25 tries mixing empty, single-leaf, inline,
+        // deep branch/extension, pre-cached, and shared-Arc roots.
+        for count in [0usize, 1, 2, 16, 25] {
+            let mut single_roots: Vec<NodeRef> = Vec::with_capacity(count);
+            let mut batch_roots: Vec<NodeRef> = Vec::with_capacity(count);
+            let mut shared_holders: Vec<NodeRef> = Vec::new();
+            let mut paths: Vec<Nibbles> = Vec::with_capacity(count);
+
+            for i in 0..count {
+                let entries = match i % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    3 => 7,
+                    _ => 19,
+                };
+                let mut r_single = make_trie_node_ref(i as u8, entries);
+                let mut r_batch = make_trie_node_ref(i as u8, entries);
+                if i % 7 == 3 {
+                    // Pre-cache hashes on both to test cached-node skipping.
+                    let mut tmp = Vec::new();
+                    r_single.commit_sequential(
+                        Nibbles::from_hex(vec![(i % 16) as u8]),
+                        &mut tmp,
+                        &NativeCrypto,
+                    );
+                    tmp.clear();
+                    r_batch.commit_sequential(
+                        Nibbles::from_hex(vec![(i % 16) as u8]),
+                        &mut tmp,
+                        &NativeCrypto,
+                    );
+                } else if i % 7 == 4 {
+                    // Hold an extra Arc reference so `ensure_unique_dirty` must split.
+                    shared_holders.push(r_batch.clone());
+                }
+                single_roots.push(r_single);
+                batch_roots.push(r_batch);
+                paths.push(Nibbles::from_hex(vec![(i % 16) as u8]));
+            }
+
+            let mut expected_accs: Vec<Vec<(Nibbles, Vec<u8>)>> = vec![Vec::new(); count];
+            let mut expected_hashes: Vec<NodeHash> = Vec::with_capacity(count);
+            for i in 0..count {
+                let h = single_roots[i].commit_sequential(
+                    paths[i].clone(),
+                    &mut expected_accs[i],
+                    &NativeCrypto,
+                );
+                expected_hashes.push(h);
+            }
+
+            let mut actual_accs: Vec<Vec<(Nibbles, Vec<u8>)>> = vec![Vec::new(); count];
+            {
+                let mut pairs: Vec<(Nibbles, &mut NodeRef)> =
+                    paths.iter().cloned().zip(batch_roots.iter_mut()).collect();
+                NodeRef::commit_many_sequential(&mut pairs, &mut actual_accs, &NativeCrypto);
+            }
+
+            for i in 0..count {
+                let actual_hash = batch_roots[i].compute_hash(&NativeCrypto);
+                assert_eq!(
+                    actual_hash, expected_hashes[i],
+                    "root hash mismatch at count={count} idx={i}"
+                );
+
+                let exp_map: BTreeMap<Nibbles, Vec<u8>> =
+                    expected_accs[i].iter().cloned().collect();
+                let act_map: BTreeMap<Nibbles, Vec<u8>> = actual_accs[i].iter().cloned().collect();
+                assert_eq!(
+                    actual_accs[i].len(),
+                    expected_accs[i].len(),
+                    "emitted node count mismatch at count={count} idx={i}"
+                );
+                assert_eq!(
+                    act_map, exp_map,
+                    "emitted nodes mismatch at count={count} idx={i}"
+                );
+            }
+            // Verify shared Arc holders stayed uncommitted / cache-isolated.
+            for mut held in shared_holders {
+                let mut held_acc = Vec::new();
+                held.commit_sequential(Nibbles::from_hex(vec![0]), &mut held_acc, &NativeCrypto);
+                assert!(!held_acc.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn commit_many_sequential_handles_inline_and_deep_tries() {
+        let make_short_leaf = |val_len: usize| -> NodeRef {
+            let mut trie = crate::Trie::new_temp();
+            trie.insert(vec![0x01], vec![0xAB; val_len]).unwrap();
+            trie.root
+        };
+        let make_deep = |depth: usize| -> NodeRef {
+            let mut cur = NodeRef::Node(
+                Arc::new(Node::Leaf(LeafNode::new(
+                    Nibbles::from_hex(vec![1]),
+                    vec![0x42; 32],
+                ))),
+                OnceLock::new(),
+            );
+            for d in 0..depth {
+                let ext = ExtensionNode::new(Nibbles::from_hex(vec![(d % 16) as u8]), cur);
+                cur = NodeRef::Node(Arc::new(Node::Extension(ext)), OnceLock::new());
+            }
+            cur
+        };
+
+        let mut single_roots = [
+            make_short_leaf(1),  // inline (< 32B)
+            make_short_leaf(25), // 31B inline boundary
+            make_short_leaf(26), // 32B hashed boundary
+            make_deep(70),       // > 66 levels deep (exercises fallback path)
+        ];
+        let mut batch_roots = [
+            make_short_leaf(1),
+            make_short_leaf(25),
+            make_short_leaf(26),
+            make_deep(70),
+        ];
+        let paths: Vec<Nibbles> = (0..single_roots.len())
+            .map(|i| Nibbles::from_hex(vec![i as u8]))
+            .collect();
+
+        let mut expected_accs = vec![Vec::new(); single_roots.len()];
+        let expected_hashes: Vec<NodeHash> = single_roots
+            .iter_mut()
+            .enumerate()
+            .map(|(i, r)| {
+                r.commit_sequential(paths[i].clone(), &mut expected_accs[i], &NativeCrypto)
+            })
+            .collect();
+
+        let mut actual_accs = vec![Vec::new(); batch_roots.len()];
+        {
+            let mut pairs: Vec<(Nibbles, &mut NodeRef)> =
+                paths.iter().cloned().zip(batch_roots.iter_mut()).collect();
+            NodeRef::commit_many_sequential(&mut pairs, &mut actual_accs, &NativeCrypto);
+        }
+
+        for i in 0..single_roots.len() {
+            assert_eq!(
+                batch_roots[i].compute_hash(&NativeCrypto),
+                expected_hashes[i]
+            );
+            let exp_map: BTreeMap<Nibbles, Vec<u8>> = expected_accs[i].iter().cloned().collect();
+            let act_map: BTreeMap<Nibbles, Vec<u8>> = actual_accs[i].iter().cloned().collect();
+            assert_eq!(actual_accs[i].len(), expected_accs[i].len());
+            assert_eq!(act_map, exp_map);
+        }
     }
 }
