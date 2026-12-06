@@ -12,6 +12,10 @@
 
 ## Perf
 
+### 2026-12-06
+
+- Give a block's Core-0 read-ahead three times the block's gas limit instead of one (Wave 1 keeps half of one): every discovery rerun reserves its transaction's whole gas limit, so a block holding five to seven heavy transactions ran out after the first few, leaving the rest to read their cold state one key at a time. Discovery fetches now check for cancellation before every chunk of 512 keys (4,096 for bytecodes, which the store reads in parallel only in large batches), a Wave-1 discovery whose fetch was cut short ends instead of warming over unfetched keys, and a discovery view records at most as many misses as a lane may fetch.
+
 ### 2026-12-05
 
 - Replace the state carried from one block's cache to the next with a persistent flat state cache of storage slots and accounts (256 locked shards each, 2-bit SIEVE eviction, allocation held to its byte budget): blocks, the block warmers and the mempool prewarmer read it through their own cache first, which keeps every account and slot it answers, and fill it at the state they run on, each validated block's changes are applied to it in place, written contracts keeping the storage roots merkleization wrote into their leaves, and a cleared account's slots are hidden at once by a fresh wipe generation. It can undo up to its last 64 blocks (fewer when their undo entries pass 32 MiB), so a block forked off one of them runs through a read-only overlay and a shallow reorg moves the cache in place; a deeper reorg empties it, queued blocks included. A slot it misses is read with the cached account's storage root, without looking the account up again. Hosts with 8 to 32 GiB get 2 GiB for it and a 1.25 GiB default bytecode cache, and their RocksDB block cache ceiling drops to 10 GiB, which shrinks the block cache only where 40% of memory exceeds 10 GiB (hosts above 25 GiB); larger hosts get 4 GiB and keep the 12 GiB and 2 GiB defaults; smaller hosts and in-memory stores run without it.

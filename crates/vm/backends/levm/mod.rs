@@ -3012,11 +3012,17 @@ const UPFRONT_WAIT_RECHECK: std::time::Duration = std::time::Duration::from_micr
 #[cfg(feature = "rayon")]
 const NO_POSITION: usize = usize::MAX;
 
-/// Gas the read-aheads of one block may use between them, as a multiple of the block's gas
+/// Gas Core 0's read-aheads of one block may use between them, as a multiple of the block's gas
 /// limit, and at least [`MIN_READ_AHEAD_GAS`]. Kept apart from Wave-1's discovery gas so a cold
-/// block cannot starve in-flight read-ahead.
+/// block cannot starve in-flight read-ahead. Every rerun reserves its transaction's whole gas
+/// limit, so a budget of one block's worth runs out after the first few heavy transactions of a
+/// block full of them, leaving the rest to read cold state one key at a time; three blocks'
+/// worth covers a couple of reruns of each heavy transaction a block can hold. The reruns run on
+/// the read-ahead threads and stop when execution passes their transaction, so the budget only
+/// bounds how much of that work a block can ask for. Wave 1's read-aheads keep half of one
+/// block's worth.
 #[cfg(feature = "rayon")]
-const READ_AHEAD_GAS_PER_BLOCK_GAS: u64 = 1;
+const READ_AHEAD_GAS_PER_BLOCK_GAS: u64 = 3;
 
 /// Least gas the read-aheads of a block may use, so a block with a low gas limit can still read
 /// ahead for one heavy transaction.
@@ -3352,11 +3358,14 @@ fn fetch_misses_in_chunks(
         if stopped() {
             return false;
         }
+        // A chunk is smaller than `FETCH_CHUNK_KEYS`, so `fetch_misses` reads it in one call;
+        // `stopped` was checked just above.
         fetch_misses(
             store,
             std::mem::take(chunk),
             FetchSampling::LocalOnly,
             false,
+            &|| false,
         );
         true
     };
@@ -3439,13 +3448,16 @@ impl ReadAhead {
     }
 
     /// Gives Core-0 and Wave-1 read-aheads their separate bounded gas budgets:
-    /// Core 0 gets `max(1x block_gas_limit, 30M)`; Wave 1 gets an independent `max(0.5x, 15M)`.
+    /// Core 0 gets `max(3x block_gas_limit, 30M)`; Wave 1 gets an independent `max(0.5x, 15M)`.
     fn set_gas(&self, block_gas_limit: u64) {
-        let gas = block_gas_limit
+        let core0 = block_gas_limit
             .saturating_mul(READ_AHEAD_GAS_PER_BLOCK_GAS)
             .max(MIN_READ_AHEAD_GAS);
-        self.gas_left.store(gas, Ordering::Release);
-        self.wave1_gas_left.store(gas / 2, Ordering::Release);
+        self.gas_left.store(core0, Ordering::Release);
+        self.wave1_gas_left.store(
+            block_gas_limit.max(MIN_READ_AHEAD_GAS) / 2,
+            Ordering::Release,
+        );
     }
 
     /// Reserves `gas_limit` from either Core-0's or Wave-1's independent read-ahead gas budget.
@@ -5241,12 +5253,18 @@ impl DiscoveryDb {
     // from the cache", which lets the pass's results be kept as parent-state results. Recover
     // the guard instead, so a recorded miss is never lost and a pass is never mistaken for a
     // clean one.
+    //
+    // Past [`MAX_READ_AHEAD_KEYS`] keys, a miss is answered but not recorded: no lane fetches
+    // more keys than that in a block, and a rerun that misses everything would otherwise grow
+    // the set without bound. The set is never empty once it stops growing.
     fn record(&self, add: impl FnOnce(&mut WarmMisses)) {
         let mut misses = self
             .misses
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        add(&mut misses);
+        if misses.len() < MAX_READ_AHEAD_KEYS {
+            add(&mut misses);
+        }
     }
 
     fn take_misses(&self) -> WarmMisses {
@@ -6732,12 +6750,20 @@ const MAX_EXECUTION_CLASSIFIER_STEPS_PER_BLOCK: usize = 4;
 #[cfg(feature = "rayon")]
 const COLD_REENTRY_BLOCKS: u8 = 2;
 
-/// Keys of one kind a discovery fetch reads in one batched call. Large enough to engage
-/// multi-shard parallel RocksDB `multi_get` (`KEYS_PER_SHARD = 256`, up to 16 shards per
-/// chunk) while still checking [`WarmingStore`] cancellation between chunks so an aborted
-/// fetch stops promptly.
+/// Keys of one kind a discovery fetch reads in one batched call. A batched flat-table read keeps
+/// 16 shards of 16 keys in flight, so a chunk this size reads in two of those waves: splitting a
+/// fetch into chunks costs no read parallelism, and a fetch stopped between chunks ends within
+/// two waves instead of finishing a large batch nobody waits for.
 #[cfg(feature = "rayon")]
-const FETCH_CHUNK_KEYS: usize = 4096;
+const FETCH_CHUNK_KEYS: usize = 512;
+
+/// Bytecodes a discovery fetch reads in one batched call. The store reads a bytecode batch in
+/// parallel shards only once it forms more 256-key shards than there are cores, and otherwise
+/// fans its point reads out over the rayon pool, which a dedicated read-ahead worker cannot
+/// share; chunks of [`FETCH_CHUNK_KEYS`] would keep every batch below that threshold, so bytecodes
+/// keep this larger chunk, and a stopped fetch still ends between chunks.
+#[cfg(feature = "rayon")]
+const FETCH_CODE_CHUNK_KEYS: usize = 4096;
 
 #[cfg(feature = "rayon")]
 struct ColdModeTransitionState {
@@ -7247,13 +7273,15 @@ enum FetchSampling<'a> {
 /// Rayon <-> I/O wait cycle even when a freshly-initialized store falls back to parallel trie
 /// walks). On a pool of one worker they run one after the other on the calling thread: the
 /// store's own parallel reads need that worker, so it must not wait on another thread for them.
-/// Errors are dropped: a key that fails here is read again by whoever needs it.
+/// Errors are dropped: a key that fails here is read again by whoever needs it. `stopped` is
+/// checked before every chunk, so a fetch whose results nobody will use ends at the next one.
 #[cfg(feature = "rayon")]
 fn fetch_misses(
     store: &Arc<dyn Database>,
     misses: WarmMisses,
     sampling: FetchSampling<'_>,
     in_dedicated_pool: bool,
+    stopped: &(dyn Fn() -> bool + Sync),
 ) {
     let accounts: Vec<Address> = misses.accounts.into_iter().collect();
     let slots: Vec<(Address, H256)> = misses.slots.into_iter().collect();
@@ -7275,6 +7303,9 @@ fn fetch_misses(
 
     let fetch_slots = |store: &Arc<dyn Database>, slots: Vec<(Address, H256)>| {
         for chunk in slots.chunks(FETCH_CHUNK_KEYS) {
+            if stopped() {
+                return;
+            }
             match store.prefetch_storage_batched(chunk, measure_io) {
                 Ok(counts) => sample_counts(counts),
                 Err(_) => break,
@@ -7287,6 +7318,9 @@ fn fetch_misses(
                                     mut codes: Vec<H256>,
                                     code_lengths: Vec<H256>| {
         for chunk in accounts.chunks(FETCH_CHUNK_KEYS) {
+            if stopped() {
+                return;
+            }
             match store.prefetch_accounts_batched(chunk, measure_io) {
                 Ok((acct_codes, counts)) => {
                     codes.extend(acct_codes);
@@ -7295,7 +7329,10 @@ fn fetch_misses(
                 Err(_) => return,
             }
         }
-        for chunk in codes.chunks(FETCH_CHUNK_KEYS) {
+        for chunk in codes.chunks(FETCH_CODE_CHUNK_KEYS) {
+            if stopped() {
+                return;
+            }
             // Backend bytecode reads are timed strictly before jumpdest decoding so cold code
             // I/O sets `saw_disk_read` and feeds the classifier without charging CPU decode time.
             match store.prefetch_codes_batched(chunk, measure_io) {
@@ -7304,6 +7341,9 @@ fn fetch_misses(
             }
         }
         for hash in code_lengths {
+            if stopped() {
+                return;
+            }
             if store.cached_code_metadata(hash).is_some() {
                 continue;
             }
@@ -12187,7 +12227,18 @@ impl LEVM {
                     return;
                 }
                 let miss_count = misses.len();
-                fetch_misses(&store, misses, FetchSampling::Global(sampler), false);
+                fetch_misses(
+                    &store,
+                    misses,
+                    FetchSampling::Global(sampler),
+                    false,
+                    &|| stopped() || passed(unit),
+                );
+                // A fetch the stop check cut short left keys unfetched: the warming run below
+                // would read them one at a time for a transaction execution has passed.
+                if stopped() || passed(unit) {
+                    return;
+                }
                 if pass_elapsed >= std::time::Duration::from_millis(DISCOVERY_SLOW_PASS_MS)
                     && miss_count < DISCOVERY_MIN_SLOW_PASS_MISSES
                 {
@@ -12391,7 +12442,13 @@ impl LEVM {
                 let start = std::time::Instant::now();
                 // Tier-3 only triggers on cold outlier txs; never let it vote in the global
                 // cold-store classifier and trip full-block cold discovery on later blocks.
-                fetch_misses(&fetch_store, misses, FetchSampling::LocalOnly, true);
+                fetch_misses(
+                    &fetch_store,
+                    misses,
+                    FetchSampling::LocalOnly,
+                    true,
+                    &ra_stopped,
+                );
                 add_stat(
                     &stats.io_nanos,
                     usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX),
@@ -16841,7 +16898,7 @@ mod reuse_tests {
     fn read_ahead_prioritizes_core0_and_enforces_wave1_reserves() {
         let slots = WarmedTxs::new(32);
         let ra = &slots.read_ahead;
-        ra.set_gas(30_000_000);
+        ra.set_gas(0);
 
         // Wave-1 posts tx 10 while Core-0 arms & posts tx 0 (16 cold reads).
         ra.post_wave1(10);
@@ -17952,7 +18009,7 @@ mod read_ahead_retry_tests {
     /// A block's read-ahead state with Core 0's gas budget at the 30M floor and Wave 1's at 15M.
     fn new_read_ahead() -> ReadAhead {
         let read_ahead = ReadAhead::new(Arc::new(CommittedOverlay::default()));
-        read_ahead.set_gas(30_000_000);
+        read_ahead.set_gas(0);
         read_ahead
     }
 
@@ -18074,7 +18131,7 @@ mod read_ahead_retry_tests {
 
         let (misses, all_granted) = read_ahead.grant(false, misses);
         assert!(all_granted);
-        fetch_misses(&cache, misses, FetchSampling::LocalOnly, false);
+        fetch_misses(&cache, misses, FetchSampling::LocalOnly, false, &|| false);
         let (misses, charged) = round(&read_ahead, &cache, &tx);
         assert!(misses.unwrap().is_empty());
         assert_eq!(charged.len(), 1);
@@ -18120,6 +18177,85 @@ mod read_ahead_retry_tests {
         assert_eq!(charged.len(), 1);
         assert!(misses.unwrap().is_empty());
         assert_eq!(stat(&read_ahead.stats.retries), 0);
+    }
+
+    /// In a 60M-gas block holding seven back-to-back transactions of 11.5M gas limit each, every
+    /// transaction SHALL get two reruns from Core 0's read-ahead budget, each reserving its whole
+    /// gas limit and refunded what it did not use.
+    #[test]
+    fn heavy_transactions_late_in_a_full_block_still_get_read_ahead_gas() {
+        let read_ahead = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        read_ahead.set_gas(60_000_000);
+        let gas_limit = 11_531_225;
+        for tx in 0..7 {
+            for rerun in 0..2 {
+                read_ahead
+                    .take_gas(false, gas_limit)
+                    .unwrap_or_else(|| panic!("rerun {rerun} of transaction {tx} refused"))
+                    .settle(8_000_000);
+            }
+        }
+        assert_eq!(stat(&read_ahead.stats.gas_used), 14 * 8_000_000);
+    }
+
+    /// A block's read-ahead budgets SHALL stay bounded: Core 0's at three times the block's gas
+    /// limit and Wave 1's at half of it, as before, after which every reservation is refused;
+    /// below the floor, Core 0 gets 30M and Wave 1 15M.
+    #[test]
+    fn read_ahead_gas_is_three_blocks_for_core0_and_half_a_block_for_wave1() {
+        let read_ahead = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        read_ahead.set_gas(0);
+        assert_eq!(read_ahead.gas_left.load(Ordering::Relaxed), 30_000_000);
+        assert_eq!(
+            read_ahead.wave1_gas_left.load(Ordering::Relaxed),
+            15_000_000
+        );
+        read_ahead.set_gas(60_000_000);
+        for (is_wave1, budget) in [(false, 180_000_000), (true, 30_000_000)] {
+            let mut reserved = 0;
+            while let Some(charge) = read_ahead.take_gas(is_wave1, 10_000_000) {
+                charge.settle(10_000_000);
+                reserved += 10_000_000;
+            }
+            assert_eq!(reserved, budget);
+            assert!(read_ahead.take_gas(is_wave1, 1).is_none());
+        }
+    }
+
+    /// A fetch SHALL stop before its next chunk once `stopped` holds, rather than finish reading
+    /// keys nobody will use.
+    #[test]
+    fn a_stopped_fetch_reads_no_further_chunk() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let store: Arc<dyn Database> = Arc::new(SlotReadHook(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok::<(), DatabaseError>(())
+        }));
+        let mut misses = WarmMisses::default();
+        for key in 0..3 * FETCH_CHUNK_KEYS as u64 {
+            misses
+                .slots
+                .insert((PACKED_LOOP, H256::from_low_u64_be(key)));
+        }
+        let stopped = || reads.load(Ordering::Relaxed) > 0;
+        fetch_misses(&store, misses, FetchSampling::LocalOnly, false, &stopped);
+        assert_eq!(reads.load(Ordering::Relaxed), FETCH_CHUNK_KEYS);
+    }
+
+    /// A discovery view SHALL record at most [`MAX_READ_AHEAD_KEYS`] misses and keep answering
+    /// the reads past it.
+    #[test]
+    fn a_discovery_view_records_a_bounded_set_of_misses() {
+        let view = DiscoveryDb::new(cache(PACKED_LOOP));
+        for key in 0..MAX_READ_AHEAD_KEYS as u64 + 10 {
+            assert_eq!(
+                view.get_storage_value(SENDER, H256::from_low_u64_be(key))
+                    .unwrap(),
+                U256::zero()
+            );
+        }
+        assert_eq!(view.take_misses().len(), MAX_READ_AHEAD_KEYS);
     }
 
     /// The retry SHALL be charged to the lane's gas budget like any rerun, refunded what it did
@@ -18222,7 +18358,7 @@ mod read_ahead_retry_tests {
         assert_eq!(read_ahead.keys_left(false), 0);
 
         let cache = cache(PACKED_LOOP);
-        fetch_misses(&cache, kept, FetchSampling::LocalOnly, false);
+        fetch_misses(&cache, kept, FetchSampling::LocalOnly, false, &|| false);
         let accounts = distinct_contracts()
             .filter(|address| cache.cached_account_state(*address).is_some())
             .count();
@@ -18299,7 +18435,7 @@ mod read_ahead_retry_tests {
         assert!(precompiles.get(&sha256, &answered).is_none());
 
         let (misses, _) = read_ahead.grant(false, misses.unwrap());
-        fetch_misses(&cache, misses, FetchSampling::LocalOnly, false);
+        fetch_misses(&cache, misses, FetchSampling::LocalOnly, false, &|| false);
         let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
         let mut db = GeneralizedDatabase::new(cache.clone());
         let report = LEVM::run_tx_in_block_with_cancel(
@@ -18343,7 +18479,7 @@ mod read_ahead_retry_tests {
             assert_eq!(cache.cached_storage_value(PACKED_LOOP, key(i)), None);
         }
         let (misses, _) = read_ahead.grant(false, misses.unwrap());
-        fetch_misses(&cache, misses, FetchSampling::LocalOnly, false);
+        fetch_misses(&cache, misses, FetchSampling::LocalOnly, false, &|| false);
         for i in 1..=LOOP_SLOTS {
             let cached = cache.cached_storage_value(PACKED_LOOP, key(i));
             assert_eq!(cached, Some(packed(i)));
@@ -18519,7 +18655,7 @@ mod read_ahead_retry_tests {
     /// A block's warming state with Core 0's read-ahead gas at the 30M floor.
     fn new_results() -> WarmedTxs {
         let results = WarmedTxs::new(1);
-        results.read_ahead.set_gas(30_000_000);
+        results.read_ahead.set_gas(0);
         results
     }
 
@@ -18846,7 +18982,13 @@ mod read_ahead_retry_tests {
                         .slots
                         .insert((PACKED_LOOP, H256::from_low_u64_be(key)));
                 }
-                fetch_misses(&fetch_store, misses, FetchSampling::LocalOnly, false);
+                fetch_misses(
+                    &fetch_store,
+                    misses,
+                    FetchSampling::LocalOnly,
+                    false,
+                    &|| false,
+                );
             });
             let _ = done.send(());
         });
@@ -19093,7 +19235,7 @@ mod read_ahead_retry_tests {
             },
         );
         let results = WarmedTxs::new(block.body.transactions.len());
-        results.read_ahead.set_gas(30_000_000);
+        results.read_ahead.set_gas(0);
         for key in 0..overlay_commits {
             results.overlay.publish(
                 &[],
