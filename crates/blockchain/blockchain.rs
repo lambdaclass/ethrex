@@ -671,7 +671,7 @@ const MAX_SPECULATIVE_TRIE_SLOTS: usize = 2048;
 const MAX_SPECULATIVE_TRIE_ACCOUNTS: usize = 1024;
 
 /// Flush threshold for coalesced speculative trie-path prefetch chunks so many small units
-/// do not fan out separate `TRIE_WARM_POOL` sweeps.
+/// do not fan out separate `shard-read` speculative sweeps.
 #[cfg(feature = "rayon")]
 const SPECULATIVE_TRIE_CHUNK_SLOTS: usize = 64;
 
@@ -694,7 +694,8 @@ fn dispatch_trie_warm_job(
         if trie_warm_done.load(Ordering::Acquire) {
             return;
         }
-        let _ = storage.prefetch_trie_nodes(&slots, &accounts, min_depth);
+        let _ =
+            storage.prefetch_trie_nodes_until(&slots, &accounts, min_depth, Some(&trie_warm_done));
     });
 }
 
@@ -710,7 +711,7 @@ struct SpeculativeTrieBatchState {
 
 /// Per-block deduplicating and coalescing buffer for speculative trie-path prefetching.
 /// Caps total keys per block and flushes in bounded chunks so small units cannot flood
-/// `warm-bg` or `TRIE_WARM_POOL`.
+/// `warm-bg` or `shard-read`.
 #[cfg(feature = "rayon")]
 struct SpeculativeTrieBatch {
     state: std::sync::Mutex<SpeculativeTrieBatchState>,
@@ -1596,8 +1597,10 @@ impl Blockchain {
         // accesses and read-only slots, so warming is scoped to nodes the merkleizer
         // will actually read; using the access set instead regressed read-heavy
         // blocks (value-0 CALLs to existing accounts, bloated SLOADs). The prefetch
-        // runs on its own thread inside the scope below (`trie_prefetch_handle`),
-        // overlapping execution rather than preceding it. Gated so ordinary
+        // is dispatched asynchronously onto the shared `warm-bg` queue via
+        // `dispatch_trie_warm_job` (which fans out onto `shard-read`'s speculative
+        // lane and stops early once `trie_warm_done` trips), overlapping execution
+        // rather than preceding it. Gated so ordinary
         // merkle-light blocks skip the probe cost; the payoff is on blocks that WRITE
         // many distinct slots or modify many accounts, where merkle walks a large set
         // of scattered, cold nodes. See `BLOATED_BATCH_THRESHOLD`.
@@ -1658,82 +1661,108 @@ impl Blockchain {
                         std::thread::Builder::new()
                             .name("block_executor_warmer".to_string())
                             .spawn_scoped(s, move || {
+                                // Ensure `warming_done` is always signaled and no warmer panic
+                                // can escape through `std::thread::scope`'s implicit join (for
+                                // example if spawning the merkleizer fails and exits the scope
+                                // early before the explicit `warm_handle.join()`).
+                                struct WarmingDoneGuard<'a>(&'a AtomicBool);
+                                impl Drop for WarmingDoneGuard<'_> {
+                                    fn drop(&mut self) {
+                                        self.0.store(true, Ordering::Release);
+                                    }
+                                }
+                                let _warming_done_guard = WarmingDoneGuard(warming_done_ref);
                                 // Warming uses the same caching store, sharing cached state with execution.
                                 // Precompile cache lives inside CachingDatabase, shared automatically.
                                 let start = Instant::now();
-                                if let Some(bal) = bal_warmer {
-                                    if bal_prefetch_enabled {
-                                        // Amsterdam+: BAL-based precise prefetching (no tx re-execution).
-                                        if let Err(e) = LEVM::warm_block_from_bal(
-                                            &bal,
-                                            caching_store,
-                                            cancelled_ref,
-                                        ) {
-                                            debug!("BAL warming failed (non-fatal): {e}");
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    if let Some(bal) = bal_warmer {
+                                        if bal_prefetch_enabled {
+                                            // Amsterdam+: BAL-based precise prefetching (no tx re-execution).
+                                            if let Err(e) = LEVM::warm_block_from_bal(
+                                                &bal,
+                                                caching_store,
+                                                cancelled_ref,
+                                            ) {
+                                                debug!("BAL warming failed (non-fatal): {e}");
+                                            }
+                                        } else if !bal_parallel_exec_enabled {
+                                            // --no-bal-prefetch combined with --no-bal-parallel-exec:
+                                            // mirror the pre-Amsterdam setup where a parallel speculative
+                                            // warmer races ahead of the serial executor. With parallel
+                                            // exec still on, we skip warming instead — two parallel passes
+                                            // over the same txs would just fight for cores.
+                                            // Warming is best-effort (non-fatal): a warm tx hitting the
+                                            // EXECUTE precompile without a validator just fails and is
+                                            // logged; the real execution path carries the validator.
+                                            if let Err(e) = LEVM::warm_block(
+                                                block,
+                                                caching_store,
+                                                vm_type,
+                                                &NativeCrypto,
+                                                cancelled_ref,
+                                                None,
+                                                None,
+                                                false,
+                                                None,
+                                                bal_cold_sampler_ref,
+                                            ) {
+                                                debug!("Block warming failed (non-fatal): {e}");
+                                            }
                                         }
-                                    } else if !bal_parallel_exec_enabled {
-                                        // --no-bal-prefetch combined with --no-bal-parallel-exec:
-                                        // mirror the pre-Amsterdam setup where a parallel speculative
-                                        // warmer races ahead of the serial executor. With parallel
-                                        // exec still on, we skip warming instead — two parallel passes
-                                        // over the same txs would just fight for cores.
-                                        // Warming is best-effort (non-fatal): a warm tx hitting the
-                                        // EXECUTE precompile without a validator just fails and is
-                                        // logged; the real execution path carries the validator.
+                                    } else {
+                                        // Pre-Amsterdam / P2P sync: speculative tx re-execution.
+                                        // Without a BAL the merkleizer's write set is unknown up
+                                        // front, so the warmer reports what each unit wrote and its
+                                        // deduplicated, coalesced trie paths are read on `warm-bg`
+                                        // (expiring automatically once this block finishes).
+                                        let trie_batch = SpeculativeTrieBatch::new(
+                                            self.storage.clone(),
+                                            trie_warm_done_for_warmer,
+                                        );
+                                        let warm_trie_paths =
+                                            |event: ethrex_vm::backends::levm::WarmWritesEvent| {
+                                                match event {
+                                                    ethrex_vm::backends::levm::WarmWritesEvent::Batch {
+                                                        slots,
+                                                        accounts,
+                                                    } => trie_batch.record(slots, accounts),
+                                                    ethrex_vm::backends::levm::WarmWritesEvent::Flush => {
+                                                        trie_batch.flush_remaining()
+                                                    }
+                                                }
+                                            };
                                         if let Err(e) = LEVM::warm_block(
                                             block,
                                             caching_store,
                                             vm_type,
                                             &NativeCrypto,
                                             cancelled_ref,
+                                            Some(&warm_trie_paths),
+                                            warmed,
+                                            discovery,
+                                            Some(warming_done_ref),
                                             None,
-                                            None,
-                                            false,
-                                            None,
-                                            bal_cold_sampler_ref,
                                         ) {
                                             debug!("Block warming failed (non-fatal): {e}");
                                         }
                                     }
-                                } else {
-                                    // Pre-Amsterdam / P2P sync: speculative tx re-execution.
-                                    // Without a BAL the merkleizer's write set is unknown up
-                                    // front, so the warmer reports what each unit wrote and its
-                                    // deduplicated, coalesced trie paths are read on `warm-bg`
-                                    // (expiring automatically once this block finishes).
-                                    let trie_batch = SpeculativeTrieBatch::new(
-                                        self.storage.clone(),
-                                        trie_warm_done_for_warmer,
-                                    );
-                                    let warm_trie_paths =
-                                        |event: ethrex_vm::backends::levm::WarmWritesEvent| {
-                                            match event {
-                                            ethrex_vm::backends::levm::WarmWritesEvent::Batch {
-                                                slots,
-                                                accounts,
-                                            } => trie_batch.record(slots, accounts),
-                                            ethrex_vm::backends::levm::WarmWritesEvent::Flush => {
-                                                trie_batch.flush_remaining()
-                                            }
+                                })) {
+                                    Ok(()) => start.elapsed(),
+                                    Err(payload) => {
+                                        ethrex_vm::backends::levm::dispose_panic_payload(payload);
+                                        if let Err(log_payload) = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                warn!("Warming thread panicked");
+                                            }),
+                                        ) {
+                                            ethrex_vm::backends::levm::dispose_panic_payload(
+                                                log_payload,
+                                            );
                                         }
-                                        };
-                                    if let Err(e) = LEVM::warm_block(
-                                        block,
-                                        caching_store,
-                                        vm_type,
-                                        &NativeCrypto,
-                                        cancelled_ref,
-                                        Some(&warm_trie_paths),
-                                        warmed,
-                                        discovery,
-                                        Some(warming_done_ref),
-                                        None,
-                                    ) {
-                                        debug!("Block warming failed (non-fatal): {e}");
+                                        Duration::ZERO
                                     }
                                 }
-                                warming_done_ref.store(true, Ordering::Relaxed);
-                                start.elapsed()
                             })
                             .map_err(|e| {
                                 ChainError::Custom(format!("Failed to spawn warmer thread: {e}"))
@@ -1983,10 +2012,12 @@ impl Blockchain {
                         let exec_end_instant = Instant::now();
                         Ok((execution_result, produced_bal, exec_end_instant))
                     }))
-                    .unwrap_or_else(|_| {
+                    .unwrap_or_else(|payload| {
+                        ethrex_vm::backends::levm::dispose_panic_payload(payload);
                         Err(ChainError::Custom("execution thread panicked".to_string()))
                     });
-                let merkleization_result = merkleize_handle.join().unwrap_or_else(|_| {
+                let merkleization_result = merkleize_handle.join().unwrap_or_else(|payload| {
+                    ethrex_vm::backends::levm::dispose_panic_payload(payload);
                     Err(StoreError::Custom(
                         "merkleization thread panicked".to_string(),
                     ))
@@ -1995,12 +2026,19 @@ impl Blockchain {
                 trie_warm_done.store(true, Ordering::Release);
                 #[cfg(feature = "rayon")]
                 let warmer_duration = warm_handle
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .inspect_err(|e| warn!("Warming thread error: {e:?}"))
-                            .ok()
-                            .unwrap_or(Duration::ZERO)
+                    .map(|handle| match handle.join() {
+                        Ok(duration) => duration,
+                        Err(payload) => {
+                            ethrex_vm::backends::levm::dispose_panic_payload(payload);
+                            if let Err(log_payload) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    warn!("Warming thread panicked");
+                                }))
+                            {
+                                ethrex_vm::backends::levm::dispose_panic_payload(log_payload);
+                            }
+                            Duration::ZERO
+                        }
                     })
                     .unwrap_or(Duration::ZERO);
                 #[cfg(feature = "rayon")]

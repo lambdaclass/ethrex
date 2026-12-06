@@ -174,77 +174,11 @@ struct FlatReadView {
     disk: Arc<dyn StorageReadView>,
 }
 
-/// Most threads that warm trie nodes.
-const TRIE_WARM_THREADS: usize = 16;
-
 #[cfg(test)]
 thread_local! {
     /// Makes this test thread find no trie-warming pool, as if it could not be started.
     static TRIE_WARM_POOL_UNAVAILABLE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// A rayon pool started on first use. After a start that failed, the next is tried at most a
-/// second later.
-struct LazyThreadPool {
-    pool: std::sync::OnceLock<rayon::ThreadPool>,
-    last_start: Mutex<Option<std::time::Instant>>,
-}
-
-impl LazyThreadPool {
-    const fn new() -> Self {
-        Self {
-            pool: std::sync::OnceLock::new(),
-            last_start: Mutex::new(None),
-        }
-    }
-
-    /// The pool, built with `build` if it has not started yet. Building only spawns the pool's
-    /// threads, so the lock held meanwhile is never held while rayon waits for a job.
-    fn get(&self, build: impl FnOnce() -> Option<rayon::ThreadPool>) -> Option<&rayon::ThreadPool> {
-        if let Some(pool) = self.pool.get() {
-            return Some(pool);
-        }
-        let mut last_start = self
-            .last_start
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pool) = self.pool.get() {
-            return Some(pool);
-        }
-        if last_start.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
-            return None;
-        }
-        *last_start = Some(std::time::Instant::now());
-        let pool = build()?;
-        Some(self.pool.get_or_init(|| pool))
-    }
-}
-
-fn build_trie_warm_pool() -> Option<rayon::ThreadPool> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(ethrex_common::utils::effective_fast_cpus().clamp(2, TRIE_WARM_THREADS))
-        .thread_name(|i| format!("trie-warm-{i}"))
-        .build()
-        .ok()
-}
-
-/// The trie-warming threads, started on first use. `None` while the pool could not be started.
-fn trie_warm_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: LazyThreadPool = LazyThreadPool::new();
-    #[cfg(test)]
-    if TRIE_WARM_POOL_UNAVAILABLE.get() {
-        return None;
-    }
-    POOL.get(build_trie_warm_pool)
-}
-
-/// Lets a trie-warming thread run its RocksDB batched reads itself: the threads live as long as
-/// the process. Each one registers from its own first warming job, so no lock is held while
-/// rayon waits for them, and a pool that failed to start holds no slot.
-fn register_trie_warming_thread() {
-    #[cfg(feature = "rocksdb")]
-    crate::backend::rocksdb::read_batches_on_this_thread();
 }
 
 /// Decodes a stored bytecode entry for `hash`. This is the bulk prefetch warm path; a legacy
@@ -273,18 +207,81 @@ fn shard_count(n: usize) -> usize {
 /// in 256-key ones, and no slower once the disk is saturated.
 const FLAT_KEYS_PER_SHARD: usize = 16;
 
-/// Threads that read the shards of batched reads, kept for the life of the process.
-const SHARD_READ_THREADS: usize = MAX_SHARDS;
+/// Upper bound on persistent shard-read threads, shared by batched flat-KV/code reads
+/// (foreground lane) and trie-node warming (speculative lane).
+const SHARD_READ_THREADS_MAX: usize = 32;
 
-/// Shards waiting for a shard-read thread, across all batches. A batch that finds no room
-/// waits for it before it copies the keys of its next shard, so at most
-/// `SHARD_READ_THREADS + QUEUED_SHARDS` shards are waiting or being read at any time, however
-/// many callers there are.
+/// Sizes the persistent shard-read threads from available fast CPUs: keeps a floor of
+/// `SHARDS_IN_FLIGHT_PER_BATCH` (16) so an otherwise idle pool can serve a full foreground batch
+/// concurrently (with active speculative trie warming capped to `<= 25%` on pools of `>= 4`
+/// started workers, or at most `1` under partial startup of `1..=3` workers), while capping at 32
+/// to avoid 64-thread oversubscription on 4-16 thread hosts.
+fn shard_read_threads(fast_cpus: usize) -> usize {
+    fast_cpus
+        .saturating_mul(3)
+        .clamp(SHARDS_IN_FLIGHT_PER_BATCH, SHARD_READ_THREADS_MAX)
+}
+
+/// Shards waiting for a shard-read thread in the foreground lane.
 const QUEUED_SHARDS: usize = MAX_SHARDS;
 
+/// Separate cap on queued speculative (trie-warming) shards so speculative warming can never
+/// exhaust foreground admission capacity.
+const SPECULATIVE_QUEUED_SHARDS: usize = QUEUED_SHARDS / 2;
+
+/// Maximum concurrent shard-read workers that may execute speculative trie-warming reads at once,
+/// derived from the number of workers that actually started so foreground reads always retain
+/// immediate worker capacity (at least 75% on pools with >= 4 workers, and at least 1 worker
+/// whenever >= 2 workers started).
+fn speculative_worker_limit(started: usize) -> usize {
+    if started == 0 {
+        0
+    } else if started == 1 {
+        1
+    } else {
+        (started / 4).clamp(1, 8).min(started - 1)
+    }
+}
+
+/// Disposes a panic payload without letting a panicking destructor (or chain of panicking
+/// destructors) unwind out of a worker thread or inline shard fallback.
+fn dispose_panic_payload(mut payload: Box<dyn std::any::Any + Send + 'static>) {
+    for _ in 0..8 {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload))) {
+            Ok(()) => return,
+            Err(next) => payload = next,
+        }
+    }
+    // Pathological self-reproducing panic-on-drop chain: leak rather than unwind a worker.
+    std::mem::forget(payload);
+}
+
+/// Runs `f` catching any panic and disposing its payload safely even if the payload's `Drop`
+/// implementation panics.
+fn catch_shard_unwind<T>(f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            dispose_panic_payload(payload);
+            None
+        }
+    }
+}
+
+/// Drops an unexecuted expired shard closure outside the queue lock, containing any panic raised
+/// by its captured state destructors so neither worker threads nor producers can unwind.
+fn drop_shard_contained(read: ShardRead) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        drop(read);
+    })) {
+        dispose_panic_payload(payload);
+    }
+}
+
 /// Shards of one batch waiting or being read at a time. The batch hands over its next shard
-/// each time one of its shards comes back, so the shard-read threads are shared among the
-/// batches in flight and no batch can hold all of them.
+/// each time one of its shards comes back, keeping a single batch's fan-out bounded to 16 shards
+/// so concurrent batches share larger pools (`> 16` workers) while a single foreground batch can
+/// still saturate all workers at the 16-worker floor.
 const SHARDS_IN_FLIGHT_PER_BATCH: usize = 16;
 
 /// A shard of a batched read, run on a shard-read thread.
@@ -311,126 +308,430 @@ thread_local! {
     /// Makes this test thread run its shards itself, as if no shard-read thread could start.
     static SHARD_READ_THREADS_UNAVAILABLE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Optional one-shot hook fired immediately before `run_shards_on_queue` enters
+    /// `outputs.recv_timeout`, after the pre-receive cancel check has already passed.
+    static ON_SPECULATIVE_RECV_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Optional one-shot hook fired when `outputs.recv_timeout`'s `Timeout` branch triggers
+    /// `purge_expired_speculative`.
+    static ON_SPECULATIVE_TIMEOUT_PURGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Optional one-shot hook fired right before `hold_room_with_timeout` parks on
+    /// `speculative_room`.
+    static ON_SPECULATIVE_HOLD_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_speculative_recv_wait_hook() {
+    if let Some(hook) = ON_SPECULATIVE_RECV_WAIT.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn fire_speculative_timeout_purge_hook() {
+    if let Some(hook) = ON_SPECULATIVE_TIMEOUT_PURGE.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn fire_speculative_hold_wait_hook() {
+    if let Some(hook) = ON_SPECULATIVE_HOLD_WAIT.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
+struct QueuedSpeculative {
+    read: ShardRead,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// The shards waiting for a shard-read thread, and the room held for shards being built.
+/// Foreground and speculative lanes have separate queue capacities and admission Condvars so
+/// speculative warming can never block foreground admission or consume a foreground wakeup.
 struct ShardQueue {
     slots: Mutex<ShardSlots>,
-    /// Signalled when a shard is queued.
+    /// Signalled when a shard is queued or a speculative worker finishes.
     queued: Condvar,
-    /// Signalled when a shard-read thread takes a shard, or a held room is given back.
-    room: Condvar,
+    /// Signalled when a foreground shard is taken or a foreground reservation is released.
+    foreground_room: Condvar,
+    /// Signalled when a speculative shard is taken, purged, or a speculative reservation is released.
+    speculative_room: Condvar,
+    /// Number of worker threads actually serving this queue.
+    started: AtomicUsize,
+    foreground_cap: usize,
+    speculative_cap: usize,
+    #[cfg(test)]
+    handoff_notifies: AtomicUsize,
 }
 
 struct ShardSlots {
-    reads: std::collections::VecDeque<ShardRead>,
-    /// Room held by batches building their next shard.
-    held: usize,
+    /// Foreground flat-KV / code reads, always drained before `speculative`.
+    foreground: std::collections::VecDeque<ShardRead>,
+    /// Best-effort trie-node warming shards, drained when no foreground shard is waiting and
+    /// `speculative_running < speculative_worker_limit(started)`.
+    speculative: std::collections::VecDeque<QueuedSpeculative>,
+    /// Foreground room held by batches building their next shard.
+    foreground_held: usize,
+    /// Speculative room held by batches building their next shard.
+    speculative_held: usize,
+    /// Speculative shards currently executing on worker threads.
+    speculative_running: usize,
+    #[cfg(test)]
+    closed: bool,
+}
+
+enum PoppedShard {
+    Foreground(ShardRead),
+    Speculative(ShardRead),
+    Expired(ShardRead),
+    Empty,
+}
+
+impl ShardSlots {
+    fn pop_next(&mut self, max_speculative_running: usize) -> PoppedShard {
+        if let Some(read) = self.foreground.pop_front() {
+            return PoppedShard::Foreground(read);
+        }
+        if let Some(front) = self.speculative.front()
+            && front
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            && let Some(expired) = self.speculative.pop_front()
+        {
+            return PoppedShard::Expired(expired.read);
+        }
+        if self.speculative_running < max_speculative_running
+            && let Some(spec) = self.speculative.pop_front()
+        {
+            if spec
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            {
+                return PoppedShard::Expired(spec.read);
+            }
+            self.speculative_running += 1;
+            return PoppedShard::Speculative(spec.read);
+        }
+        PoppedShard::Empty
+    }
 }
 
 static SHARD_QUEUE: ShardQueue = ShardQueue {
     slots: Mutex::new(ShardSlots {
-        reads: std::collections::VecDeque::new(),
-        held: 0,
+        foreground: std::collections::VecDeque::new(),
+        speculative: std::collections::VecDeque::new(),
+        foreground_held: 0,
+        speculative_held: 0,
+        speculative_running: 0,
+        #[cfg(test)]
+        closed: false,
     }),
     queued: Condvar::new(),
-    room: Condvar::new(),
+    foreground_room: Condvar::new(),
+    speculative_room: Condvar::new(),
+    started: AtomicUsize::new(0),
+    foreground_cap: QUEUED_SHARDS,
+    speculative_cap: SPECULATIVE_QUEUED_SHARDS,
+    #[cfg(test)]
+    handoff_notifies: AtomicUsize::new(0),
 };
 
 /// Room for one shard in the queue, held until the shard is queued or the room given back.
-struct ShardRoom(&'static ShardQueue);
+struct ShardRoom<'a> {
+    queue: &'a ShardQueue,
+    foreground: bool,
+}
 
 impl ShardQueue {
+    #[cfg(test)]
+    fn new_for_test(foreground_cap: usize, speculative_cap: usize) -> Self {
+        Self {
+            slots: Mutex::new(ShardSlots {
+                foreground: std::collections::VecDeque::new(),
+                speculative: std::collections::VecDeque::new(),
+                foreground_held: 0,
+                speculative_held: 0,
+                speculative_running: 0,
+                closed: false,
+            }),
+            queued: Condvar::new(),
+            foreground_room: Condvar::new(),
+            speculative_room: Condvar::new(),
+            started: AtomicUsize::new(0),
+            foreground_cap,
+            speculative_cap,
+            handoff_notifies: AtomicUsize::new(0),
+        }
+    }
+
     fn slots(&self) -> std::sync::MutexGuard<'_, ShardSlots> {
         self.slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Waits until the queue has room for one more shard, and holds it.
-    fn hold_room(&'static self) -> ShardRoom {
+    fn started_threads(&self) -> usize {
+        self.started.load(Ordering::Acquire)
+    }
+
+    /// Waits until the requested lane has room for one more shard, and holds it. When `cancel`
+    /// becomes `true` while waiting on the speculative lane, declines admission without stealing a
+    /// wakeup from another waiting speculative producer.
+    fn hold_room<'a>(
+        &'a self,
+        foreground: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<ShardRoom<'a>> {
+        self.hold_room_with_timeout(foreground, cancel, std::time::Duration::from_millis(1))
+    }
+
+    fn hold_room_with_timeout<'a>(
+        &'a self,
+        foreground: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        poll_timeout: std::time::Duration,
+    ) -> Option<ShardRoom<'a>> {
         let mut slots = self.slots();
-        while slots.reads.len() + slots.held >= QUEUED_SHARDS {
-            slots = self
-                .room
-                .wait(slots)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if foreground {
+            while slots.foreground.len() + slots.foreground_held >= self.foreground_cap {
+                slots = self
+                    .foreground_room
+                    .wait(slots)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            slots.foreground_held += 1;
+            return Some(ShardRoom {
+                queue: self,
+                foreground: true,
+            });
         }
-        slots.held += 1;
-        ShardRoom(self)
+        while slots.speculative.len() + slots.speculative_held >= self.speculative_cap {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return None;
+            }
+            #[cfg(test)]
+            fire_speculative_hold_wait_hook();
+            slots = if cancel.is_some() {
+                self.speculative_room
+                    .wait_timeout(slots, poll_timeout)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+            } else {
+                self.speculative_room
+                    .wait(slots)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            drop(slots);
+            // Hand off available-space wakeup to any other waiting speculative producer.
+            #[cfg(test)]
+            self.handoff_notifies.fetch_add(1, Ordering::AcqRel);
+            self.speculative_room.notify_one();
+            return None;
+        }
+        slots.speculative_held += 1;
+        Some(ShardRoom {
+            queue: self,
+            foreground: false,
+        })
+    }
+
+    /// Removes all expired speculative entries under the queue lock, notifies admission waiters,
+    /// and drops the expired closures outside the lock (firing their completion guards and
+    /// releasing captured database views immediately).
+    fn purge_expired_speculative(&self) -> usize {
+        let mut expired: Vec<ShardRead> = Vec::new();
+        {
+            let mut slots = self.slots();
+            let len = slots.speculative.len();
+            for _ in 0..len {
+                if let Some(item) = slots.speculative.pop_front() {
+                    if item
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire))
+                    {
+                        expired.push(item.read);
+                    } else {
+                        slots.speculative.push_back(item);
+                    }
+                }
+            }
+        }
+        let purged = expired.len();
+        if purged > 0 {
+            self.speculative_room.notify_all();
+        }
+        for read in expired {
+            drop_shard_contained(read);
+        }
+        purged
     }
 }
 
-impl ShardRoom {
-    /// Queues `read` in the held room.
-    fn queue(self, read: ShardRead) {
-        let queue = self.0;
+impl ShardRoom<'_> {
+    /// Queues `read` in the held room on its reserved lane.
+    fn queue(self, read: ShardRead, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        let queue = self.queue;
+        let foreground = self.foreground;
         std::mem::forget(self);
         let mut slots = queue.slots();
-        slots.held -= 1;
-        slots.reads.push_back(read);
+        if foreground {
+            slots.foreground_held -= 1;
+            slots.foreground.push_back(read);
+        } else {
+            slots.speculative_held -= 1;
+            slots
+                .speculative
+                .push_back(QueuedSpeculative { read, cancel });
+        }
         drop(slots);
         queue.queued.notify_one();
     }
+
+    /// Releases the held reservation while publishing `cancel = true` under the same queue lock
+    /// so a waiting cancellable producer cannot spuriously wake between the two operations and
+    /// exit inside the wait loop before observing available room.
+    #[cfg(test)]
+    fn release_with_cancel(self, cancel: &std::sync::atomic::AtomicBool) {
+        let queue = self.queue;
+        let foreground = self.foreground;
+        std::mem::forget(self);
+        let mut slots = queue.slots();
+        cancel.store(true, Ordering::Release);
+        if foreground {
+            slots.foreground_held -= 1;
+            drop(slots);
+            queue.foreground_room.notify_one();
+        } else {
+            slots.speculative_held -= 1;
+            drop(slots);
+            queue.speculative_room.notify_one();
+        }
+    }
 }
 
-impl Drop for ShardRoom {
+impl Drop for ShardRoom<'_> {
     fn drop(&mut self) {
-        self.0.slots().held -= 1;
-        self.0.room.notify_one();
+        let mut slots = self.queue.slots();
+        if self.foreground {
+            slots.foreground_held -= 1;
+            drop(slots);
+            self.queue.foreground_room.notify_one();
+        } else {
+            slots.speculative_held -= 1;
+            drop(slots);
+            self.queue.speculative_room.notify_one();
+        }
     }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "rocksdb-io-uring"))]
+fn shard_read_started_threads() -> usize {
+    SHARD_QUEUE.started_threads()
 }
 
 /// The shard-read threads' queue, once at least one of them runs. They are started on first
 /// use; after a start that got none, the next is tried at most a second later.
 fn shard_queue() -> Option<&'static ShardQueue> {
-    static STARTED: AtomicUsize = AtomicUsize::new(0);
     static LAST_START: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    if STARTED.load(Ordering::Acquire) > 0 {
+    if SHARD_QUEUE.started_threads() > 0 {
         return Some(&SHARD_QUEUE);
     }
     let mut last_start = LAST_START
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if STARTED.load(Ordering::Acquire) > 0 {
+    if SHARD_QUEUE.started_threads() > 0 {
         return Some(&SHARD_QUEUE);
     }
     if last_start.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
         return None;
     }
     *last_start = Some(std::time::Instant::now());
-    for i in 0..SHARD_READ_THREADS {
+    let target = shard_read_threads(ethrex_common::utils::effective_fast_cpus());
+    for i in 0..target {
         let spawned = std::thread::Builder::new()
             .name(format!("shard-read-{i}"))
             .spawn(|| serve_shard_reads(&SHARD_QUEUE));
         if spawned.is_err() {
             break;
         }
-        STARTED.fetch_add(1, Ordering::Release);
+        SHARD_QUEUE.started.fetch_add(1, Ordering::Release);
     }
-    (STARTED.load(Ordering::Acquire) > 0).then_some(&SHARD_QUEUE)
+    (SHARD_QUEUE.started_threads() > 0).then_some(&SHARD_QUEUE)
 }
 
-/// A shard-read thread. It lives as long as the process, so it runs its RocksDB batched reads
-/// itself.
-fn serve_shard_reads(queue: &'static ShardQueue) {
+/// A shard-read thread. Production workers live as long as the process and register to run
+/// RocksDB batched reads themselves; isolated test workers pass `register_rocksdb = false` so
+/// short-lived test threads do not consume process-wide registration slots.
+fn serve_shard_reads(queue: &ShardQueue) {
+    serve_shard_reads_inner(queue, true);
+}
+
+fn serve_shard_reads_inner(queue: &ShardQueue, register_rocksdb: bool) {
     ON_SHARD_READ_THREAD.set(true);
     #[cfg(feature = "rocksdb")]
-    crate::backend::rocksdb::read_batches_on_this_thread();
+    if register_rocksdb {
+        crate::backend::rocksdb::read_batches_on_this_thread();
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    let _ = register_rocksdb;
+    struct SpeculativeRunGuard<'a>(&'a ShardQueue);
+    impl Drop for SpeculativeRunGuard<'_> {
+        fn drop(&mut self) {
+            let mut slots = self.0.slots();
+            slots.speculative_running = slots.speculative_running.saturating_sub(1);
+            drop(slots);
+            self.0.queued.notify_one();
+        }
+    }
     let mut slots = queue.slots();
     loop {
-        let Some(read) = slots.reads.pop_front() else {
-            slots = queue
-                .queued
-                .wait(slots)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            continue;
-        };
-        drop(slots);
-        queue.room.notify_one();
-        // A shard catches its own panic; this keeps the thread serving even if one escaped.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
-        slots = queue.slots();
+        let max_spec = speculative_worker_limit(queue.started_threads());
+        match slots.pop_next(max_spec) {
+            PoppedShard::Foreground(read) => {
+                drop(slots);
+                queue.foreground_room.notify_one();
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+                    dispose_panic_payload(payload);
+                }
+                slots = queue.slots();
+            }
+            PoppedShard::Speculative(read) => {
+                drop(slots);
+                queue.speculative_room.notify_one();
+                let _spec_guard = SpeculativeRunGuard(queue);
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+                    dispose_panic_payload(payload);
+                }
+                drop(_spec_guard);
+                slots = queue.slots();
+            }
+            PoppedShard::Expired(read) => {
+                drop(slots);
+                queue.speculative_room.notify_one();
+                // Dropping the expired closure outside the lock fires its CompletionGuard
+                // without running the read, containing any panicking capture destructor.
+                drop_shard_contained(read);
+                slots = queue.slots();
+            }
+            PoppedShard::Empty => {
+                #[cfg(test)]
+                if slots.closed {
+                    return;
+                }
+                slots = queue
+                    .queued
+                    .wait(slots)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
     }
 }
 
@@ -441,41 +742,148 @@ fn serve_shard_reads(queue: &'static ShardQueue) {
 /// never waits on the threads it occupies, or when no shard-read thread can be started.
 fn run_shards<T: Send + 'static>(
     count: usize,
+    shard: impl FnMut(usize) -> Box<dyn FnOnce() -> T + Send>,
+) -> Vec<Option<T>> {
+    run_shards_in_lane(count, SHARDS_IN_FLIGHT_PER_BATCH, true, false, None, shard)
+}
+
+fn run_shards_in_lane<T: Send + 'static>(
+    count: usize,
+    max_in_flight: usize,
+    foreground: bool,
+    allow_single_offload: bool,
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
     mut shard: impl FnMut(usize) -> Box<dyn FnOnce() -> T + Send>,
 ) -> Vec<Option<T>> {
     let mut run_here = || -> Vec<Option<T>> {
-        (0..count)
-            .map(|i| std::panic::catch_unwind(std::panic::AssertUnwindSafe(shard(i))).ok())
-            .collect()
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                out.resize_with(count, || None);
+                break;
+            }
+            out.push(catch_shard_unwind(shard(i)));
+        }
+        out
     };
     #[cfg(test)]
     if SHARD_READ_THREADS_UNAVAILABLE.get() {
         return run_here();
     }
-    if count <= 1 || ON_SHARD_READ_THREAD.get() {
+    if (count <= 1 && !allow_single_offload) || ON_SHARD_READ_THREAD.get() {
         return run_here();
     }
     let Some(queue) = shard_queue() else {
         return run_here();
     };
+    run_shards_on_queue(queue, count, max_in_flight, foreground, cancel, shard)
+}
+
+fn run_shards_on_queue<T: Send + 'static>(
+    queue: &ShardQueue,
+    count: usize,
+    max_in_flight: usize,
+    foreground: bool,
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    mut shard: impl FnMut(usize) -> Box<dyn FnOnce() -> T + Send>,
+) -> Vec<Option<T>> {
+    let cancel_ref = cancel.map(Arc::as_ref);
+    let in_flight_cap = max_in_flight.max(1);
     let (done, outputs) = std::sync::mpsc::channel();
     let mut ordered: Vec<Option<T>> = (0..count).map(|_| None).collect();
     let mut next = 0;
     let mut in_flight = 0;
-    while next < count || in_flight > 0 {
-        while next < count && in_flight < SHARDS_IN_FLIGHT_PER_BATCH {
-            let room = queue.hold_room();
+    let mut cancelled = false;
+    while (!cancelled && next < count) || in_flight > 0 {
+        while !cancelled && next < count && in_flight < in_flight_cap {
+            if cancel_ref.is_some_and(|c| c.load(Ordering::Acquire)) {
+                cancelled = true;
+                if !foreground {
+                    queue.purge_expired_speculative();
+                }
+                break;
+            }
+            let Some(room) = queue.hold_room(foreground, cancel_ref) else {
+                cancelled = true;
+                if !foreground {
+                    queue.purge_expired_speculative();
+                }
+                break;
+            };
             let read = shard(next);
-            let (done, index) = (done.clone(), next);
-            room.queue(Box::new(move || {
-                let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok();
-                let _ = done.send((index, output));
-            }));
+            let index = next;
+            struct CompletionGuard<U> {
+                done: Option<std::sync::mpsc::Sender<(usize, Option<U>)>>,
+                index: usize,
+            }
+            impl<U> Drop for CompletionGuard<U> {
+                fn drop(&mut self) {
+                    if let Some(done) = self.done.take() {
+                        let _ = done.send((self.index, None));
+                    }
+                }
+            }
+            // Constructed BEFORE queuing and moved into the closure so purging/dropping an
+            // unexecuted expired closure still notifies the waiting producer via `Drop`.
+            let mut guard = CompletionGuard {
+                done: Some(done.clone()),
+                index,
+            };
+            let item_cancel = (!foreground).then(|| cancel.cloned()).flatten();
+            room.queue(
+                Box::new(move || {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+                        Ok(value) => {
+                            if let Some(done) = guard.done.take() {
+                                let _ = done.send((index, Some(value)));
+                            }
+                        }
+                        Err(payload) => {
+                            // Notify caller BEFORE disposing `payload` so even a chain of
+                            // panicking payload destructors cannot strand the waiting batch or
+                            // terminate the worker thread.
+                            if let Some(done) = guard.done.take() {
+                                let _ = done.send((index, None));
+                            }
+                            dispose_panic_payload(payload);
+                        }
+                    }
+                }),
+                item_cancel,
+            );
             next += 1;
             in_flight += 1;
         }
-        // Every queued shard sends its output, and `done` lives until this loop ends.
-        let Ok((index, output)) = outputs.recv() else {
+        if in_flight == 0 {
+            break;
+        }
+        if !cancelled && !foreground && cancel_ref.is_some_and(|c| c.load(Ordering::Acquire)) {
+            cancelled = true;
+            queue.purge_expired_speculative();
+        }
+        // Every queued shard sends its output (or fires CompletionGuard when purged), and `done`
+        // lives until this loop ends. When a speculative cancel flag is attached, poll periodically
+        // so queued shards are purged promptly if expiry trips mid-wait.
+        let received = if !foreground && cancel_ref.is_some() && !cancelled {
+            #[cfg(test)]
+            fire_speculative_recv_wait_hook();
+            match outputs.recv_timeout(std::time::Duration::from_millis(1)) {
+                Ok(msg) => Some(msg),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel_ref.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        cancelled = true;
+                        queue.purge_expired_speculative();
+                        #[cfg(test)]
+                        fire_speculative_timeout_purge_hook();
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            outputs.recv().ok()
+        };
+        let Some((index, output)) = received else {
             break;
         };
         if let Some(slot) = ordered.get_mut(index) {
@@ -2389,26 +2797,39 @@ impl Store {
             let items: Vec<(Result<Option<Code>, StoreError>, BatchReadCounts)> = missing
                 .par_iter()
                 .map(|hash| {
-                    let mut out: Option<Result<Code, StoreError>> = None;
-                    let io_start = measure_io.then(std::time::Instant::now);
-                    let mut io_elapsed = None;
-                    if let Err(err) =
-                        rv.get_pinned_with(ACCOUNT_CODES, hash.as_bytes(), &mut |bytes| {
-                            if let Some(start) = io_start {
-                                io_elapsed = Some(start.elapsed());
-                            }
-                            out = Some(decode_slice(hash, bytes));
-                        })
-                    {
-                        return (Err(err), BatchReadCounts::ZERO);
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut out: Option<Result<Code, StoreError>> = None;
+                        let io_start = measure_io.then(std::time::Instant::now);
+                        let mut io_elapsed = None;
+                        if let Err(err) =
+                            rv.get_pinned_with(ACCOUNT_CODES, hash.as_bytes(), &mut |bytes| {
+                                if let Some(start) = io_start {
+                                    io_elapsed = Some(start.elapsed());
+                                }
+                                out = Some(decode_slice(hash, bytes));
+                            })
+                        {
+                            return (Err(err), BatchReadCounts::ZERO);
+                        }
+                        let counts = io_start.map_or(BatchReadCounts::ZERO, |start| {
+                            BatchReadCounts::from_batch(
+                                io_elapsed.unwrap_or_else(|| start.elapsed()),
+                                1,
+                            )
+                        });
+                        (out.transpose(), counts)
+                    })) {
+                        Ok(item) => item,
+                        Err(payload) => {
+                            dispose_panic_payload(payload);
+                            (
+                                Err(StoreError::Custom(
+                                    "parallel code batch read panicked".to_string(),
+                                )),
+                                BatchReadCounts::ZERO,
+                            )
+                        }
                     }
-                    let counts = io_start.map_or(BatchReadCounts::ZERO, |start| {
-                        BatchReadCounts::from_batch(
-                            io_elapsed.unwrap_or_else(|| start.elapsed()),
-                            1,
-                        )
-                    });
-                    (out.transpose(), counts)
                 })
                 .collect();
             let mut decoded = Vec::with_capacity(items.len());
@@ -5600,24 +6021,33 @@ impl Store {
                                 .map_err(|_| walk)
                         })
                         .collect();
-                    // Every chunk is joined before any result is looked at, so an error in
-                    // one cannot leave another's panic to unwind out of the scope. Either way
-                    // a panic in a walk becomes this batch's error.
-                    let walked: Vec<_> = handles
+                    // Every chunk is joined and any panic payload disposed before any result is
+                    // inspected, so an error in one cannot leave another's panic (or panicking
+                    // payload destructor) to unwind out of the scope.
+                    let walked: Vec<Result<_, StoreError>> = handles
                         .into_iter()
-                        .map(|handle| match handle {
-                            Ok(handle) => handle.join(),
-                            Err(walk) => {
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(walk))
+                        .map(|handle| {
+                            let res = match handle {
+                                Ok(handle) => handle.join(),
+                                Err(walk) => {
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(walk))
+                                }
+                            };
+                            match res {
+                                Ok(inner) => inner,
+                                Err(payload) => {
+                                    dispose_panic_payload(payload);
+                                    Err(StoreError::Custom(
+                                        "account trie prefetch worker panicked".into(),
+                                    ))
+                                }
                             }
                         })
                         .collect();
                     let mut all = Vec::with_capacity(trie_indices.len());
                     let mut counts = BatchReadCounts::ZERO;
                     for walked in walked {
-                        let (part, worker_counts) = walked.map_err(|_| {
-                            StoreError::Custom("account trie prefetch worker panicked".into())
-                        })??;
+                        let (part, worker_counts) = walked?;
                         counts = counts.merge(worker_counts);
                         all.extend(part);
                     }
@@ -5864,24 +6294,33 @@ impl Store {
                                 .map_err(|_| walk)
                         })
                         .collect();
-                    // Every chunk is joined before any result is looked at, so an error in
-                    // one cannot leave another's panic to unwind out of the scope. Either way
-                    // a panic in a walk becomes this batch's error.
-                    let walked: Vec<_> = handles
+                    // Every chunk is joined and any panic payload disposed before any result is
+                    // inspected, so an error in one cannot leave another's panic (or panicking
+                    // payload destructor) to unwind out of the scope.
+                    let walked: Vec<Result<_, StoreError>> = handles
                         .into_iter()
-                        .map(|handle| match handle {
-                            Ok(handle) => handle.join(),
-                            Err(walk) => {
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(walk))
+                        .map(|handle| {
+                            let res = match handle {
+                                Ok(handle) => handle.join(),
+                                Err(walk) => {
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(walk))
+                                }
+                            };
+                            match res {
+                                Ok(inner) => inner,
+                                Err(payload) => {
+                                    dispose_panic_payload(payload);
+                                    Err(StoreError::Custom(
+                                        "storage trie prefetch worker panicked".into(),
+                                    ))
+                                }
                             }
                         })
                         .collect();
                     let mut all = Vec::with_capacity(trie_indices.len());
                     let mut counts = BatchReadCounts::ZERO;
                     for walked in walked {
-                        let (part, worker_counts) = walked.map_err(|_| {
-                            StoreError::Custom("storage trie prefetch worker panicked".into())
-                        })??;
+                        let (part, worker_counts) = walked?;
                         counts = counts.merge(worker_counts);
                         all.extend(part);
                     }
@@ -5916,23 +6355,40 @@ impl Store {
     /// fixed the flat-KV `sload` path, applied to the trie-node CFs.
     ///
     /// Results are discarded. Missing a node (e.g. one deeper than the probe
-    /// band) is harmless: the merkleizer just cold-reads it. Run this
-    /// synchronously up front (mirroring the flat-KV prefetch) so it never races
-    /// the merkleizer; it touches different CFs than execution, so it does not
-    /// contend with the executor either.
+    /// band) is harmless: the merkleizer just cold-reads it. Callers may invoke
+    /// this synchronously or dispatch it asynchronously via `warm-bg` overlapping
+    /// execution and merkleization; because it targets trie-node CFs on the
+    /// bounded speculative lane, it does not block foreground flat-KV admission.
     /// Returns the number of probed keys that hit a real stored node (warmed).
     /// On the warm/no-op path this still reports coverage; a near-zero hit count
     /// against a non-empty working set signals a key-encoding mismatch (the
     /// effectiveness test asserts on this).
     ///
-    /// Prefixes shorter than `min_depth` nibbles are not probed: callers warming many
-    /// small batches skip the top levels, which every path shares and which stay cached.
+    /// Prefixes shorter than `min_depth` nibbles (clamped to `MAX_PREFETCH_DEPTH`, currently 8)
+    /// are not probed: callers warming many small batches skip the top levels, which every path
+    /// shares and which stay cached.
     pub fn prefetch_trie_nodes(
         &self,
         storage_slots: &[(Address, H256)],
         accounts: &[Address],
         min_depth: usize,
     ) -> Result<usize, StoreError> {
+        self.prefetch_trie_nodes_until(storage_slots, accounts, min_depth, None)
+    }
+
+    /// Like [`Self::prefetch_trie_nodes`], stopping early and skipping unstarted speculative
+    /// shards once `cancel` becomes `true` so expired sweeps release background warming and
+    /// shard-read slots promptly.
+    pub fn prefetch_trie_nodes_until(
+        &self,
+        storage_slots: &[(Address, H256)],
+        accounts: &[Address],
+        min_depth: usize,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<usize, StoreError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(0);
+        }
         // Probe band: nodes live at depth <= ~ceil(log16(trie_size)). 8 nibbles
         // covers tries up to ~16^8 entries near-fully; any deeper node is simply
         // cold-read by the walk, so under-covering only loses a little warming,
@@ -5943,7 +6399,10 @@ impl Store {
         // Each input pushes MAX_PREFETCH_DEPTH+1 prefixes (depths 0..=max_d).
         let mut storage_keys: Vec<Vec<u8>> =
             Vec::with_capacity(storage_slots.len() * (MAX_PREFETCH_DEPTH + 1));
-        for (address, slot) in storage_slots {
+        for (i, (address, slot)) in storage_slots.iter().enumerate() {
+            if i.is_multiple_of(32) && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(0);
+            }
             let hashed_address = hash_address_fixed(address);
             let hashed_slot = hash_key_fixed(slot);
             let slot_nibbles = Nibbles::from_bytes(&hashed_slot);
@@ -5954,10 +6413,17 @@ impl Store {
             }
         }
 
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(0);
+        }
+
         // ACCOUNT_TRIE_NODES: prefixes of the hashed address (no account prefix).
         let mut account_keys: Vec<Vec<u8>> =
             Vec::with_capacity(accounts.len() * (MAX_PREFETCH_DEPTH + 1));
-        for address in accounts {
+        for (i, address) in accounts.iter().enumerate() {
+            if i.is_multiple_of(32) && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(0);
+            }
             let hashed_address = hash_address_fixed(address);
             let addr_nibbles = Nibbles::from_bytes(hashed_address.as_bytes());
             let max_d = MAX_PREFETCH_DEPTH.min(addr_nibbles.len());
@@ -5966,71 +6432,113 @@ impl Store {
             }
         }
 
-        let hits = self.warm_trie_node_keys(STORAGE_TRIE_NODES, storage_keys)?
-            + self.warm_trie_node_keys(ACCOUNT_TRIE_NODES, account_keys)?;
-        Ok(hits)
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(0);
+        }
+
+        let storage_hits =
+            self.warm_trie_node_keys_with_cancel(STORAGE_TRIE_NODES, storage_keys, cancel)?;
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(storage_hits);
+        }
+        let account_hits =
+            self.warm_trie_node_keys_with_cancel(ACCOUNT_TRIE_NODES, account_keys, cancel)?;
+        Ok(storage_hits + account_hits)
     }
 
     /// Sorted, sharded, high-queue-depth `multi_get` over `keys` in `table`,
     /// discarding results. Sorting makes adjacent keys share RocksDB data blocks;
-    /// sharding across blocking threads issues the reads at queue depth ~= shard
-    /// count (async_io is off, so a single multi_get runs at QD1). Mirrors the
-    /// storage flat-KV batch path. Dedups first so shared shallow prefixes are
-    /// read once.
+    /// sharding across blocking threads issues reads at queue depth ~= shard count
+    /// (synchronous `multi_get` runs at QD1 per thread, while the `rocksdb-io-uring`
+    /// feature also enables RocksDB `async_io` inside `warm_multi_get`). Dedups
+    /// first so shared shallow prefixes are read once.
     ///
-    /// The batched reads run on the trie-warming threads (see [`trie_warm_pool`]); when none
-    /// can be started, the keys are warmed with point reads on this thread.
+    /// Runs on the speculative lane of the shared Condvar-parked `shard-read` threads (which
+    /// already register for RocksDB batched reads) instead of spawning a separate spinning Rayon
+    /// pool. When no shard-read threads can be started, falls back to point reads on this thread.
+    #[cfg(all(test, feature = "rocksdb"))]
     fn warm_trie_node_keys(
         &self,
         table: &'static str,
         keys: Vec<Vec<u8>>,
     ) -> Result<usize, StoreError> {
-        self.warm_trie_node_keys_on(trie_warm_pool(), table, keys)
+        self.warm_trie_node_keys_with_cancel(table, keys, None)
     }
 
-    fn warm_trie_node_keys_on(
+    fn warm_trie_node_keys_with_cancel(
         &self,
-        pool: Option<&rayon::ThreadPool>,
         table: &'static str,
         mut keys: Vec<Vec<u8>>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<usize, StoreError> {
-        use rayon::prelude::*;
-
-        if keys.is_empty() {
+        if keys.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Ok(0);
         }
         keys.sort_unstable();
         keys.dedup();
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(0);
+        }
 
         let read_view = self.backend.begin_read()?;
-        let rv = read_view.as_ref();
-        let Some(pool) = pool else {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(0);
+        }
+        #[cfg(test)]
+        let unavailable = TRIE_WARM_POOL_UNAVAILABLE.get() || SHARD_READ_THREADS_UNAVAILABLE.get();
+        #[cfg(not(test))]
+        let unavailable = false;
+        let queue = (!unavailable).then(shard_queue).flatten();
+        let Some(queue) = queue else {
             // Point reads create no `io_uring` ring on whatever thread runs this.
-            let hits = keys
-                .iter()
-                .filter(|key| matches!(rv.get(table, key), Ok(Some(_))))
-                .count();
+            let rv = read_view.as_ref();
+            let mut hits = 0usize;
+            for key in &keys {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    break;
+                }
+                if matches!(rv.get(table, key), Ok(Some(_))) {
+                    hits += 1;
+                }
+            }
             return Ok(hits);
         };
-        let shards = shard_count(keys.len()).min(pool.current_num_threads());
-        let chunk = keys.len().div_ceil(shards.max(1));
-        let hits: usize = pool.install(|| {
-            register_trie_warming_thread();
-            if shards <= 1 {
-                let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-                rv.warm_multi_get(table, &refs)
-            } else {
-                keys.par_chunks(chunk)
-                    .map(|ck| {
-                        register_trie_warming_thread();
-                        let refs: Vec<&[u8]> = ck.iter().map(|k| k.as_slice()).collect();
-                        // Warm-only: keep cache population without copying pinned slices.
-                        rv.warm_multi_get(table, &refs)
-                    })
-                    .sum()
+
+        let started_threads = queue.started_threads().max(1);
+        let max_in_flight = speculative_worker_limit(started_threads).max(1);
+        let shards = shard_count(keys.len()).min(started_threads);
+        let chunk_len = keys.len().div_ceil(shards.max(1));
+        let mut chunks: Vec<Vec<Vec<u8>>> = Vec::with_capacity(shards);
+        let mut iter = keys.into_iter();
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(0);
             }
-        });
-        Ok(hits)
+            let chunk: Vec<Vec<u8>> = iter.by_ref().take(chunk_len).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        let mut chunk_iter = chunks.into_iter();
+        let outputs =
+            run_shards_in_lane(chunk_iter.len(), max_in_flight, false, true, cancel, |_| {
+                let chunk = chunk_iter.next().expect("shard count matches chunks");
+                let rv = Arc::clone(&read_view);
+                let cancel_flag = cancel.cloned();
+                Box::new(move || {
+                    if cancel_flag
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire))
+                    {
+                        return 0;
+                    }
+                    let refs: Vec<&[u8]> = chunk.iter().map(Vec::as_slice).collect();
+                    // Warm-only: keep cache population without copying pinned slices.
+                    rv.warm_multi_get(table, &refs)
+                })
+            });
+        Ok(outputs.into_iter().flatten().sum())
     }
 
     /// Constructs a merkle proof for the given account address against a given state.
@@ -12992,7 +13500,7 @@ mod shard_read_tests {
     /// own output missing while the threads keep serving.
     #[test]
     fn shards_come_back_in_order_and_a_panic_stays_in_its_shard() {
-        const SHARDS: usize = 4 * (SHARD_READ_THREADS + QUEUED_SHARDS);
+        const SHARDS: usize = 4 * (SHARD_READ_THREADS_MAX + QUEUED_SHARDS);
         const PANICS: usize = 7;
         let shard = |i: usize| -> Box<dyn FnOnce() -> usize + Send> {
             Box::new(move || {
@@ -13011,6 +13519,456 @@ mod shard_read_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shard_read_threads_scales_within_bounds() {
+        assert_eq!(shard_read_threads(1), 16);
+        assert_eq!(shard_read_threads(4), 16);
+        assert_eq!(shard_read_threads(6), 18);
+        assert_eq!(shard_read_threads(10), 30);
+        assert_eq!(shard_read_threads(12), 32);
+        assert_eq!(shard_read_threads(32), 32);
+
+        assert_eq!(speculative_worker_limit(0), 0);
+        assert_eq!(speculative_worker_limit(1), 1);
+        assert_eq!(speculative_worker_limit(2), 1);
+        assert_eq!(speculative_worker_limit(8), 2);
+        assert_eq!(speculative_worker_limit(16), 4);
+        assert_eq!(speculative_worker_limit(30), 7);
+        assert_eq!(speculative_worker_limit(32), 8);
+    }
+
+    #[test]
+    fn panicking_payload_destructor_chain_does_not_strand_batch_or_kill_worker() {
+        struct ChainedPanickingDrop(u8);
+        impl Drop for ChainedPanickingDrop {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    std::panic::panic_any(ChainedPanickingDrop(self.0 - 1));
+                }
+            }
+        }
+
+        // 1. Isolated 1-worker queue: if the chained panicking destructor killed the sole worker,
+        //    the second batch would permanently deadlock.
+        let queue = Arc::new(ShardQueue::new_for_test(8, 4));
+        queue.started.store(1, Ordering::Release);
+        let worker_q = Arc::clone(&queue);
+        let (worker_exit_tx, worker_exit_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            serve_shard_reads_inner(&worker_q, false);
+            let _ = worker_exit_tx.send(());
+        });
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let caller_q = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            let first = run_shards_on_queue(&caller_q, 4, 4, true, None, |i| {
+                Box::new(move || -> usize {
+                    if i == 1 {
+                        std::panic::panic_any(ChainedPanickingDrop(3));
+                    }
+                    i
+                })
+            });
+            let second = run_shards_on_queue(&caller_q, 2, 2, true, None, |i| {
+                Box::new(move || -> usize { i + 10 })
+            });
+            let _ = done.send((first, second));
+        });
+        let (first, second) = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("batch stranded or worker killed by chained panicking payload destructor");
+        assert_eq!(first, vec![Some(0), None, Some(2), Some(3)]);
+        assert_eq!(second, vec![Some(10), Some(11)]);
+
+        {
+            let mut slots = queue.slots();
+            slots.closed = true;
+        }
+        queue.queued.notify_all();
+        worker_exit_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("isolated worker did not exit after close");
+        worker.join().expect("isolated worker exits cleanly");
+
+        // 2. Inline fallback path (`SHARD_READ_THREADS_UNAVAILABLE`) must also contain panicking
+        //    payload destructors instead of unwinding into the caller.
+        SHARD_READ_THREADS_UNAVAILABLE.set(true);
+        let inline = run_shards(3, |i| {
+            Box::new(move || -> usize {
+                if i == 1 {
+                    std::panic::panic_any(ChainedPanickingDrop(3));
+                }
+                i
+            })
+        });
+        SHARD_READ_THREADS_UNAVAILABLE.set(false);
+        assert_eq!(inline, vec![Some(0), None, Some(2)]);
+    }
+
+    #[test]
+    fn shard_queue_reserves_foreground_capacity_and_purges_expired_speculative_shards() {
+        // Bounded one-shot signal so a regression never hangs CI on an unbounded barrier.
+        struct BoundedSignal {
+            ready: Mutex<bool>,
+            cvar: Condvar,
+        }
+        impl BoundedSignal {
+            fn new() -> Self {
+                Self {
+                    ready: Mutex::new(false),
+                    cvar: Condvar::new(),
+                }
+            }
+            fn signal(&self) {
+                let mut ready = self
+                    .ready
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *ready = true;
+                self.cvar.notify_all();
+            }
+            fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+                let deadline = std::time::Instant::now() + timeout;
+                let mut ready = self
+                    .ready
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*ready {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return false;
+                    };
+                    let (guard, _) = self
+                        .cvar
+                        .wait_timeout(ready, rem)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ready = guard;
+                }
+                true
+            }
+        }
+
+        let timeout = std::time::Duration::from_secs(5);
+
+        // Part A: 2-worker queue -> speculative_worker_limit(2) == 1.
+        // While 1 speculative shard is held on a bounded signal, a second speculative shard must
+        // not occupy the 2nd worker, leaving it immediately available to run foreground work.
+        let queue = Arc::new(ShardQueue::new_for_test(4, 2));
+        queue.started.store(2, Ordering::Release);
+        let (workers_exit_tx, workers_exit_rx) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let q = Arc::clone(&queue);
+                let exit_tx = workers_exit_tx.clone();
+                std::thread::spawn(move || {
+                    serve_shard_reads_inner(&q, false);
+                    let _ = exit_tx.send(());
+                })
+            })
+            .collect();
+
+        let spec0_entered = Arc::new(BoundedSignal::new());
+        let spec0_release = Arc::new(BoundedSignal::new());
+        let spec1_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spec_q = Arc::clone(&queue);
+        let entered_clone = Arc::clone(&spec0_entered);
+        let release_clone = Arc::clone(&spec0_release);
+        let spec1_ran_clone = Arc::clone(&spec1_ran);
+        let (spec_tx, spec_rx) = std::sync::mpsc::channel();
+        let spec_handle = std::thread::spawn(move || {
+            let out = run_shards_on_queue(&spec_q, 2, 2, false, None, |i| {
+                if i == 0 {
+                    let entered = Arc::clone(&entered_clone);
+                    let release = Arc::clone(&release_clone);
+                    Box::new(move || {
+                        entered.signal();
+                        assert!(release.wait_timeout(timeout), "spec-0 release timed out");
+                        0usize
+                    })
+                } else {
+                    let ran = Arc::clone(&spec1_ran_clone);
+                    Box::new(move || {
+                        ran.store(true, Ordering::Release);
+                        1usize
+                    })
+                }
+            });
+            let _ = spec_tx.send(out);
+        });
+
+        assert!(
+            spec0_entered.wait_timeout(timeout),
+            "spec-0 did not enter worker"
+        );
+        let (fg_tx, fg_rx) = std::sync::mpsc::channel();
+        let fg_q = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            let out = run_shards_on_queue(&fg_q, 3, 3, true, None, |i| Box::new(move || i + 100));
+            let _ = fg_tx.send(out);
+        });
+        let fg_out = fg_rx
+            .recv_timeout(timeout)
+            .expect("foreground blocked behind speculative shard");
+        assert_eq!(fg_out, vec![Some(100), Some(101), Some(102)]);
+        assert!(
+            !spec1_ran.load(Ordering::Acquire),
+            "second speculative shard ran despite speculative_worker_limit(2) == 1"
+        );
+
+        spec0_release.signal();
+        let spec_out = spec_rx
+            .recv_timeout(timeout)
+            .expect("speculative batch did not complete after release");
+        assert_eq!(spec_out, vec![Some(0), Some(1)]);
+        spec_handle.join().expect("speculative thread exits");
+
+        {
+            let mut slots = queue.slots();
+            slots.closed = true;
+        }
+        queue.queued.notify_all();
+        for _ in 0..workers.len() {
+            workers_exit_rx
+                .recv_timeout(timeout)
+                .expect("isolated worker did not exit after close");
+        }
+        for w in workers {
+            w.join().expect("worker exits");
+        }
+
+        // Part B1 (`recv_timeout` purge + panicking capture destructor containment):
+        // Two-way rendezvous inside `ON_SPECULATIVE_RECV_WAIT` holds the producer AFTER the
+        // pre-receive cancel check and BEFORE `outputs.recv_timeout(1ms)` so cancellation is
+        // guaranteed to be observed and purged inside the `Timeout` branch itself.
+        let q1 = Arc::new(ShardQueue::new_for_test(4, 2));
+        q1.started.store(1, Ordering::Release);
+        let w1_q = Arc::clone(&q1);
+        let (w1_exit_tx, w1_exit_rx) = std::sync::mpsc::channel();
+        let w1 = std::thread::spawn(move || {
+            serve_shard_reads_inner(&w1_q, false);
+            let _ = w1_exit_tx.send(());
+        });
+
+        let fg_entered = Arc::new(BoundedSignal::new());
+        let fg_release = Arc::new(BoundedSignal::new());
+        let fg_q1 = Arc::clone(&q1);
+        let fg_ent = Arc::clone(&fg_entered);
+        let fg_rel = Arc::clone(&fg_release);
+        let (fg_holder_tx, fg_holder_rx) = std::sync::mpsc::channel();
+        let fg_holder = std::thread::spawn(move || {
+            let out = run_shards_on_queue(&fg_q1, 1, 1, true, None, |_| {
+                let ent = Arc::clone(&fg_ent);
+                let rel = Arc::clone(&fg_rel);
+                Box::new(move || {
+                    ent.signal();
+                    assert!(rel.wait_timeout(timeout), "fg release timed out");
+                    7usize
+                })
+            });
+            let _ = fg_holder_tx.send(out);
+        });
+        assert!(
+            fg_entered.wait_timeout(timeout),
+            "foreground did not enter worker"
+        );
+
+        struct DropCountAndPanic(Arc<AtomicUsize>);
+        impl Drop for DropCountAndPanic {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                panic!("expired speculative capture drop panicked");
+            }
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let executed = Arc::new(AtomicUsize::new(0));
+        let timeout_purge_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_recv_tx, entered_recv_rx) = std::sync::mpsc::channel();
+        let (proceed_recv_tx, proceed_recv_rx) = std::sync::mpsc::channel();
+        let (spec_done_tx, spec_done_rx) = std::sync::mpsc::channel();
+        let sp_q = Arc::clone(&q1);
+        let sp_cancel = Arc::clone(&cancel);
+        let sp_dropped = Arc::clone(&dropped);
+        let sp_executed = Arc::clone(&executed);
+        let sp_timeout_purge = Arc::clone(&timeout_purge_fired);
+        std::thread::spawn(move || {
+            ON_SPECULATIVE_RECV_WAIT.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let _ = entered_recv_tx.send(());
+                    let _ = proceed_recv_rx.recv_timeout(timeout);
+                }));
+            });
+            ON_SPECULATIVE_TIMEOUT_PURGE.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    sp_timeout_purge.store(true, Ordering::Release);
+                }));
+            });
+            let out = run_shards_on_queue(&sp_q, 1, 1, false, Some(&sp_cancel), |_| {
+                let dc = DropCountAndPanic(Arc::clone(&sp_dropped));
+                let exec = Arc::clone(&sp_executed);
+                Box::new(move || {
+                    let _keep = dc;
+                    exec.fetch_add(1, Ordering::AcqRel);
+                    1usize
+                })
+            });
+            let _ = spec_done_tx.send(out);
+        });
+
+        // Producer is now paused AFTER the pre-receive cancel check and BEFORE `recv_timeout`.
+        entered_recv_rx
+            .recv_timeout(timeout)
+            .expect("producer did not reach recv_timeout hook");
+        assert_eq!(q1.slots().speculative.len(), 1);
+        // Flip cancel BEFORE releasing the producer into `recv_timeout(1ms)` so only the
+        // `Timeout` branch can observe and purge it.
+        cancel.store(true, Ordering::Release);
+        let _ = proceed_recv_tx.send(());
+
+        let cancelled_out = spec_done_rx
+            .recv_timeout(timeout)
+            .expect("cancelled speculative sweep did not release via recv_timeout purge");
+        assert_eq!(cancelled_out, vec![None]);
+        assert!(
+            timeout_purge_fired.load(Ordering::Acquire),
+            "purge did not occur inside the recv_timeout Timeout branch"
+        );
+        assert_eq!(executed.load(Ordering::Acquire), 0);
+        assert_eq!(
+            dropped.load(Ordering::Acquire),
+            1,
+            "queued expired closure and its captures must be dropped promptly"
+        );
+
+        fg_release.signal();
+        let fg_holder_out = fg_holder_rx
+            .recv_timeout(timeout)
+            .expect("foreground holder did not complete after release");
+        assert_eq!(fg_holder_out, vec![Some(7)]);
+        fg_holder.join().expect("foreground holder exits");
+
+        {
+            let mut slots = q1.slots();
+            slots.closed = true;
+        }
+        q1.queued.notify_all();
+        w1_exit_rx
+            .recv_timeout(timeout)
+            .expect("worker 1 did not exit after close");
+        w1.join().expect("worker 1 exits");
+    }
+
+    #[test]
+    fn hold_room_cancel_hands_off_wakeup_without_purge() {
+        let timeout = std::time::Duration::from_secs(5);
+
+        // Step 1 (100% deterministic, zero spurious-wakeup window):
+        // Park waiter 1 ALONE in `hold_room_with_timeout` (10s poll timeout so it cannot wake
+        // early from timeout), then atomically set `cancel = true` and release `held_room` under
+        // `q1.slots()` via `release_with_cancel`. Even on a spurious wakeup, waiter 1 can never
+        // observe `cancel == true` while the lane is still full, so it MUST exit the wait loop,
+        // decline available room, and invoke the `speculative_room.notify_one()` handoff
+        // (incrementing `handoff_notifies` to 1).
+        let q1 = Arc::new(ShardQueue::new_for_test(4, 1));
+        let held_room = q1
+            .hold_room(false, None)
+            .expect("initial speculative reservation");
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (w1_park_tx, w1_park_rx) = std::sync::mpsc::channel();
+        let (w1_done_tx, w1_done_rx) = std::sync::mpsc::channel();
+        let q1_w = Arc::clone(&q1);
+        let c1 = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            ON_SPECULATIVE_HOLD_WAIT.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let _ = w1_park_tx.send(());
+                }));
+            });
+            let got = q1_w
+                .hold_room_with_timeout(false, Some(&c1), std::time::Duration::from_secs(10))
+                .is_some();
+            let _ = w1_done_tx.send(got);
+        });
+        w1_park_rx
+            .recv_timeout(timeout)
+            .expect("sole waiter did not reach hold_room wait");
+        drop(q1.slots());
+
+        held_room.release_with_cancel(&cancel);
+        assert!(
+            !w1_done_rx
+                .recv_timeout(timeout)
+                .expect("sole cancelled waiter did not wake on room release"),
+            "cancelled waiter should decline room"
+        );
+        assert_eq!(
+            q1.handoff_notifies.load(Ordering::Acquire),
+            1,
+            "declining available room on cancel must hand off speculative_room.notify_one()"
+        );
+
+        // Step 2 (live two-waiter completion check):
+        // Park both a cancellable waiter and a live waiter behind `held2`, then atomically cancel
+        // waiter 1 and release `held2`. Both waiters must complete cleanly with zero hangs
+        // regardless of which waiter `Condvar::notify_one` wakes first (Step 1 above
+        // deterministically asserts the `handoff_notifies == 1` handoff itself).
+        let q2 = Arc::new(ShardQueue::new_for_test(4, 1));
+        let held2 = q2
+            .hold_room(false, None)
+            .expect("second speculative reservation");
+        let cancel2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p1_tx, p1_rx) = std::sync::mpsc::channel();
+        let (p2_tx, p2_rx) = std::sync::mpsc::channel();
+        let (d1_tx, d1_rx) = std::sync::mpsc::channel();
+        let (d2_tx, d2_rx) = std::sync::mpsc::channel();
+
+        let q2a = Arc::clone(&q2);
+        let c2 = Arc::clone(&cancel2);
+        std::thread::spawn(move || {
+            ON_SPECULATIVE_HOLD_WAIT.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let _ = p1_tx.send(());
+                }));
+            });
+            let got = q2a
+                .hold_room_with_timeout(false, Some(&c2), std::time::Duration::from_secs(10))
+                .is_some();
+            let _ = d1_tx.send(got);
+        });
+        p1_rx.recv_timeout(timeout).expect("waiter 1 parked");
+        drop(q2.slots());
+
+        let q2b = Arc::clone(&q2);
+        std::thread::spawn(move || {
+            ON_SPECULATIVE_HOLD_WAIT.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let _ = p2_tx.send(());
+                }));
+            });
+            let room = q2b.hold_room(false, None);
+            let got = room.is_some();
+            drop(room);
+            let _ = d2_tx.send(got);
+        });
+        p2_rx.recv_timeout(timeout).expect("waiter 2 parked");
+        drop(q2.slots());
+
+        held2.release_with_cancel(&cancel2);
+        assert!(
+            !d1_rx
+                .recv_timeout(timeout)
+                .expect("cancelled waiter timed out"),
+            "cancelled waiter must decline room"
+        );
+        assert!(
+            d2_rx
+                .recv_timeout(timeout)
+                .expect("live waiter missed wakeup"),
+            "live waiter must acquire room"
+        );
     }
 }
 
@@ -13243,6 +14201,21 @@ mod flat_batch_read_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path(), CALLERS, SLOTS);
         let root = base_root();
+        const TRIE_CALLERS: usize = 64;
+        const TRIE_KEYS_PER_CALLER: usize = 16;
+        // Write 2 * TRIE_CALLERS distinct cold key ranges with 2 KiB values (~32 KiB per caller,
+        // spanning multiple 16 KiB SST data blocks each) so every pooled trie-warm caller AND
+        // every subsequent point-read fallback caller hits fresh uncached SST data blocks.
+        let trie_value = vec![0x5au8; 2048];
+        let mut trie_tx = store.backend.begin_write().unwrap();
+        for c in 0..(2 * TRIE_CALLERS) {
+            for k in 0..TRIE_KEYS_PER_CALLER {
+                let id = ((c * TRIE_KEYS_PER_CALLER + k) as u32).to_be_bytes();
+                trie_tx.put(ACCOUNT_TRIE_NODES, &id, &trie_value).unwrap();
+            }
+        }
+        trie_tx.commit().unwrap();
+        store.backend.flush().unwrap();
         let read_slots = |a: u64| {
             let query: Vec<(H256, H256, H256)> = (0..SLOTS)
                 .map(|s| (hash_address_fixed(&address(a)), H256::zero(), slot(s)))
@@ -13255,8 +14228,46 @@ mod flat_batch_read_tests {
             }
         };
         let read_slots = &read_slots;
+        let trie_range = |caller: usize| -> Vec<Vec<u8>> {
+            (0..TRIE_KEYS_PER_CALLER)
+                .map(|k| {
+                    ((caller * TRIE_KEYS_PER_CALLER + k) as u32)
+                        .to_be_bytes()
+                        .to_vec()
+                })
+                .collect()
+        };
 
+        // Run TRIE_CALLERS (64 > SHARD_READ_THREADS_MAX=32) short-lived trie-warming submitters
+        // over distinct 32 KiB cold SST ranges before the flat-read callers, exercising both
+        // pooled trie warming and flat batched reads under the combined `started_shard_threads +
+        // READ_THREADS` ceiling. The isolated fresh-process trie-only positive control and
+        // shard-worker ceiling live in `tests/rocksdb_io_uring_trie_warm.rs`, where no concurrent
+        // backend tests can open `rocksdb-read` rings.
+        const TRIE_SUBMITTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
         let before = io_uring_rings();
+        for c in 0..TRIE_CALLERS {
+            let keys = trie_range(c);
+            let store = store.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let res = store.warm_trie_node_keys(ACCOUNT_TRIE_NODES, keys);
+                let _ = tx.send(res);
+            });
+            let hits = rx
+                .recv_timeout(TRIE_SUBMITTER_TIMEOUT)
+                .expect("trie-warming submitter hung (lost wakeup or missing shard completion)")
+                .unwrap();
+            assert_eq!(hits, TRIE_KEYS_PER_CALLER);
+            handle.join().unwrap();
+        }
+        let started_shard_threads = shard_read_started_threads();
+        let target_shard_threads = shard_read_threads(ethrex_common::utils::effective_fast_cpus());
+        assert!(
+            started_shard_threads > 0 && started_shard_threads <= target_shard_threads,
+            "unexpected shard-read worker count: started={started_shard_threads} target={target_shard_threads}"
+        );
+
         for a in 0..CALLERS / 2 {
             std::thread::scope(|scope| {
                 scope.spawn(move || read_slots(a));
@@ -13270,10 +14281,10 @@ mod flat_batch_read_tests {
                 }
             });
         }
-        let opened = io_uring_rings() - before;
+        let opened_total = io_uring_rings() - before;
         assert!(
-            opened <= SHARD_READ_THREADS + READ_THREADS,
-            "{opened} rings opened by {CALLERS} short-lived callers"
+            opened_total <= started_shard_threads + READ_THREADS,
+            "{opened_total} total rings opened across trie + flat callers (limit {started_shard_threads} + {READ_THREADS})"
         );
 
         let rings = io_uring_rings();
@@ -13297,11 +14308,26 @@ mod flat_batch_read_tests {
             for (a, got) in (first..).zip(states) {
                 assert_eq!(got, Some(account(a)), "account {a}");
             }
+            // Use the second half of distinct cold 32 KiB SST ranges so fallback point reads
+            // never reuse blocks warmed during the pooled phase above.
+            let trie_keys = trie_range(TRIE_CALLERS + caller as usize);
+            let trie_hits = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        TRIE_WARM_POOL_UNAVAILABLE.set(true);
+                        store
+                            .warm_trie_node_keys(ACCOUNT_TRIE_NODES, trie_keys)
+                            .unwrap()
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(trie_hits, TRIE_KEYS_PER_CALLER);
         }
         assert_eq!(
             io_uring_rings(),
             rings,
-            "shards read on short-lived callers through the point-read fallback opened rings"
+            "shards or trie warms read on short-lived callers through the point-read fallback opened rings"
         );
     }
 
@@ -13342,41 +14368,64 @@ mod flat_batch_read_tests {
         assert!(panicked.is_err());
     }
 
-    /// Two warms that start the trie-warming pool at once from the same rayon pool SHALL both
-    /// finish: starting the pool holds no lock while rayon may run another warm on the waiting
-    /// thread.
+    /// Concurrent speculative trie-node warms and foreground flat-KV batch reads dispatched from
+    /// a Rayon pool onto the production `ShardQueue` SHALL all finish without deadlock, and an
+    /// already-expired sweep SHALL exit early without warming.
     #[test]
     fn concurrent_first_warms_from_rayon_finish() {
         let _serial = counting_rings();
         let dir = tempfile::tempdir().unwrap();
-        let store = store(dir.path(), 1, 1);
+        let store = store(dir.path(), 32, 4);
+        let root = base_root();
         let keys: Vec<Vec<u8>> = (0..300u16).map(|k| k.to_be_bytes().to_vec()).collect();
         let mut tx = store.backend.begin_write().unwrap();
         for key in keys.iter().step_by(3) {
             tx.put(ACCOUNT_TRIE_NODES, key, &[1; 40]).unwrap();
         }
         tx.commit().unwrap();
-        let fresh: &'static LazyThreadPool = Box::leak(Box::new(LazyThreadPool::new()));
+        // Flush trie rows to SSTs so speculative warming exercises cold SST reads alongside flat reads.
+        store.backend.flush().unwrap();
+        let addresses: Vec<Address> = (0..32).map(address).collect();
+        let fg_addresses = addresses.clone();
         let (done, finished) = std::sync::mpsc::channel();
         // A detached thread, so a deadlock fails the test instead of hanging it.
         let warmer = store.clone();
         std::thread::spawn(move || {
-            let build = || rayon::ThreadPoolBuilder::new().num_threads(2).build().ok();
             let warm = || {
                 warmer
-                    .warm_trie_node_keys_on(fresh.get(build), ACCOUNT_TRIE_NODES, keys.clone())
+                    .warm_trie_node_keys(ACCOUNT_TRIE_NODES, keys.clone())
                     .unwrap()
             };
+            let fg_read = || {
+                let got = warmer
+                    .get_account_states_batch_by_root(root, &fg_addresses)
+                    .unwrap();
+                assert_eq!(got.len(), fg_addresses.len());
+                got.into_iter().filter(Option::is_some).count()
+            };
             let callers = rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
+                .num_threads(4)
                 .build()
                 .unwrap();
-            let _ = done.send(callers.install(|| rayon::join(warm, warm)));
+            let result = callers.install(|| {
+                let ((w1, w2), (fg1, fg2)) =
+                    rayon::join(|| rayon::join(warm, warm), || rayon::join(fg_read, fg_read));
+                (w1, w2, fg1, fg2)
+            });
+            let _ = done.send(result);
         });
-        let hits = finished
+        let (w1, w2, fg1, fg2) = finished
             .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("concurrent first warms did not finish");
-        assert_eq!(hits, (100, 100));
+            .expect("concurrent mixed-lane warms and foreground reads did not finish");
+        assert_eq!((w1, w2), (100, 100));
+        assert_eq!((fg1, fg2), (32, 32));
+
+        // Expired cancellation flag stops speculative trie warming cleanly.
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancelled_hits = store
+            .prefetch_trie_nodes_until(&[], &addresses, 0, Some(&expired))
+            .unwrap();
+        assert_eq!(cancelled_hits, 0);
     }
 
     /// Writes `value` for `slot` into the on-disk storage trie of `account` at `storage_root`,
