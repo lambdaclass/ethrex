@@ -228,7 +228,7 @@ pub enum KzgVerifyRunError {
     #[error("failed to spawn blocking worker thread for KZG verification")]
     SpawnFailed,
     #[error("KZG verification task failed: {0}")]
-    Join(#[from] tokio::task::JoinError),
+    Join(#[from] spawned_rt::tasks::JoinError),
 }
 
 #[cfg(feature = "c-kzg")]
@@ -281,7 +281,7 @@ impl KzgVerifyLimiter {
         let job_slot = Arc::new(std::sync::Mutex::new(Some((permit, f))));
         let task_job = Arc::clone(&job_slot);
         let handle = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tokio::task::spawn_blocking(move || {
+            spawned_rt::tasks::spawn_blocking(move || {
                 let (_permit, f) = task_job.lock().unwrap_or_else(|e| e.into_inner()).take()?;
                 Some(f())
             })
@@ -4105,7 +4105,7 @@ impl Blockchain {
             transactions_count += block_tx_count;
 
             log_batch_progress(blocks_len as u32, i as u32);
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
 
         let elapsed_seconds = interval.elapsed().as_secs_f64();
@@ -4458,7 +4458,7 @@ impl Blockchain {
         };
         if should_spawn {
             let blockchain = Arc::clone(self);
-            tokio::task::spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
+            spawned_rt::tasks::spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
         }
     }
 
@@ -7068,12 +7068,12 @@ mod reorg_guard_tests {
 
         // 2nd caller takes the 2/2 pending slot and waits for the active slot.
         let limiter_wait = Arc::clone(&limiter);
-        let waiter = tokio::spawn(async move { limiter_wait.acquire().await });
+        let waiter = spawned_rt::tasks::spawn(async move { limiter_wait.acquire().await });
         for _ in 0..32 {
             if limiter.queued.available_permits() == 0 {
                 break;
             }
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
         assert_eq!(limiter.queued.available_permits(), 0);
 
@@ -7090,12 +7090,12 @@ mod reorg_guard_tests {
 
         // Now a new waiter can occupy the freed pending slot and acquire once `first` drops.
         let limiter_next = Arc::clone(&limiter);
-        let next_waiter = tokio::spawn(async move { limiter_next.acquire().await });
+        let next_waiter = spawned_rt::tasks::spawn(async move { limiter_next.acquire().await });
         for _ in 0..32 {
             if limiter.queued.available_permits() == 0 {
                 break;
             }
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
         drop(first);
         let second = next_waiter
@@ -7122,7 +7122,7 @@ mod reorg_guard_tests {
         // The first job reports that it is running, then blocks until released.
         let (first_started_tx, first_started_rx) = oneshot::channel::<()>();
         let (release_first_tx, release_first_rx) = std::sync::mpsc::channel::<()>();
-        let first_caller = tokio::spawn({
+        let first_caller = spawned_rt::tasks::spawn({
             let limiter = Arc::clone(&limiter);
             let exited = Arc::clone(&first_exited);
             async move {
@@ -7152,7 +7152,7 @@ mod reorg_guard_tests {
         // The second job records whether the first had exited when it started.
         let queued_before_second = limiter.queued.available_permits();
         let (second_started_tx, mut second_started_rx) = oneshot::channel::<bool>();
-        let second_caller = tokio::spawn({
+        let second_caller = spawned_rt::tasks::spawn({
             let limiter = Arc::clone(&limiter);
             let exited = Arc::clone(&first_exited);
             async move {
@@ -7166,7 +7166,7 @@ mod reorg_guard_tests {
         // Once the second caller holds its queued slot it is waiting for the CPU slot,
         // which the running first job still owns.
         while limiter.queued.available_permits() == queued_before_second {
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
         assert!(
             matches!(

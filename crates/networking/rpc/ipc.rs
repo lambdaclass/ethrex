@@ -93,7 +93,7 @@ impl IpcListener {
                     Ok((stream, _)) => stream,
                     Err(err) => {
                         error!("Failed to accept an IPC connection: {err}");
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        spawned_rt::tasks::sleep(std::time::Duration::from_secs(1)).await;
                         continue;
                     }
                 },
@@ -101,12 +101,12 @@ impl IpcListener {
             };
             let context = context.clone();
             let closing = closing.clone();
-            connections.spawn(async move {
+            spawned_rt::tasks::spawn(connections.track_future(async move {
                 tokio::select! {
                     () = serve_ipc_connection(stream, context) => {}
                     () = closing.cancelled() => {}
                 }
-            });
+            }));
         }
         closing.cancel();
         connections.close();
@@ -470,7 +470,7 @@ mod tests {
         assert!(matches!(expected, ResponseBytes::Spliced { .. }));
         let expected = expected.into_vec();
         let (client, server) = UnixStream::pair().unwrap();
-        tokio::spawn(serve_ipc_connection(server, context));
+        spawned_rt::tasks::spawn(serve_ipc_connection(server, context));
         let (reader, mut writer) = client.into_split();
         writer
             .write_all(format!("{request}{request}").as_bytes())
@@ -478,11 +478,12 @@ mod tests {
             .unwrap();
         let mut lines = BufReader::new(reader).lines();
         for _ in 0..2 {
-            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            let line =
+                spawned_rt::tasks::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
             assert_eq!(line.as_bytes(), expected.as_slice());
         }
     }
@@ -520,7 +521,7 @@ mod tests {
             .await
             .into_detached();
         let (client, server) = UnixStream::pair().unwrap();
-        tokio::spawn(serve_ipc_connection(server, context));
+        spawned_rt::tasks::spawn(serve_ipc_connection(server, context));
         let (reader, mut writer) = client.into_split();
         let oversize = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":["{}"]}}"#,
@@ -530,11 +531,12 @@ mod tests {
         // write may fail.
         let _ = writer.write_all(oversize.as_bytes()).await;
         let mut lines = BufReader::new(reader).lines();
-        let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let line =
+            spawned_rt::tasks::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(response["error"]["code"], -32600, "{response}");
         assert!(response["id"].is_null());
@@ -556,7 +558,7 @@ mod tests {
                 .await
                 .into_detached();
             let (client, server) = UnixStream::pair().unwrap();
-            tokio::spawn(serve_ipc_connection(server, context));
+            spawned_rt::tasks::spawn(serve_ipc_connection(server, context));
             let (reader, writer) = client.into_split();
             Self {
                 lines: BufReader::new(reader).lines(),
@@ -566,11 +568,13 @@ mod tests {
 
         /// The next line, or `None` once the server closed the connection.
         async fn next(&mut self) -> Option<serde_json::Value> {
-            let line =
-                tokio::time::timeout(std::time::Duration::from_secs(10), self.lines.next_line())
-                    .await
-                    .expect("timed out waiting for a line")
-                    .unwrap()?;
+            let line = spawned_rt::tasks::timeout(
+                std::time::Duration::from_secs(10),
+                self.lines.next_line(),
+            )
+            .await
+            .expect("timed out waiting for a line")
+            .unwrap()?;
             Some(serde_json::from_str(&line).unwrap())
         }
 
@@ -668,7 +672,7 @@ mod tests {
         let bytes = format!("{}[1, 2]\n{}", chain_id_request(7), chain_id_request(8));
         for chunk in bytes.as_bytes().chunks(5) {
             client.writer.write_all(chunk).await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            spawned_rt::tasks::sleep(std::time::Duration::from_millis(2)).await;
         }
         let responses = client.take(3).await;
         for id in [7, 8] {
@@ -725,7 +729,7 @@ mod tests {
             .await
             .into_detached();
         let (client, server) = UnixStream::pair().unwrap();
-        tokio::spawn(serve_ipc_connection(server, context));
+        spawned_rt::tasks::spawn(serve_ipc_connection(server, context));
         let (reader, mut writer) = client.into_split();
         writer.write_all(b"{]\n").await.unwrap();
         let mut lines = BufReader::new(reader).lines();

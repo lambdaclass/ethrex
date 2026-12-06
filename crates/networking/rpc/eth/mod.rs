@@ -86,7 +86,7 @@ impl RpcEvmLimiter {
             .map_err(|_| RpcErr::ServerError("RPC EVM execution queue full".to_string()))?;
         let wait_limit = timeout.unwrap_or(RPC_EVM_ACQUIRE_TIMEOUT);
         let exec_permit =
-            tokio::time::timeout(wait_limit, Arc::clone(&self.execution).acquire_owned())
+            spawned_rt::tasks::timeout(wait_limit, Arc::clone(&self.execution).acquire_owned())
                 .await
                 .map_err(|_| RpcErr::Internal(timeout_msg.to_string()))?
                 .map_err(|_| RpcErr::Internal("RPC EVM semaphore closed".to_string()))?;
@@ -126,7 +126,7 @@ where
     F: FnOnce() -> Result<T, RpcErr> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
+    spawned_rt::tasks::spawn_blocking(move || {
         let _permit = permit;
         f()
     })
@@ -161,14 +161,14 @@ where
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let worker_cancelled = Arc::clone(&cancelled);
     let fut = async move {
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             let _permit = permit;
             f(worker_cancelled)
         })
         .await
         .map_err(|_| RpcErr::Internal("Unexpected runtime error".to_string()))?
     };
-    match tokio::time::timeout(remaining, fut).await {
+    match spawned_rt::tasks::timeout(remaining, fut).await {
         Ok(res) => res,
         Err(_) => {
             cancelled.store(true, Ordering::Release);
@@ -207,7 +207,7 @@ mod tests {
                 Ok(())
             },
         );
-        let abandoned = tokio::time::timeout(Duration::from_millis(50), operation).await;
+        let abandoned = spawned_rt::tasks::timeout(Duration::from_millis(50), operation).await;
         assert!(abandoned.is_err());
         started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
@@ -271,7 +271,7 @@ mod tests {
         // One heavy request runs; the next one waits for its execution slot.
         let waiting = {
             let limiter = limiter.clone();
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 limiter
                     .acquire(RpcEvmClass::Heavy, None, "timeout")
                     .await
@@ -279,7 +279,7 @@ mod tests {
             })
         };
         while limiter.heavy_queue.available_permits() > 0 {
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
         assert!(queue_full(
             &limiter.acquire(RpcEvmClass::Heavy, None, "timeout").await
@@ -306,11 +306,11 @@ mod tests {
         let requests: Vec<_> = (0..50)
             .map(|_| {
                 let (limiter, running, peak) = (limiter.clone(), running.clone(), peak.clone());
-                tokio::spawn(async move {
+                spawned_rt::tasks::spawn(async move {
                     let permit = limiter.acquire(RpcEvmClass::Light, None, "timeout").await?;
                     let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    spawned_rt::tasks::sleep(Duration::from_millis(2)).await;
                     running.fetch_sub(1, Ordering::SeqCst);
                     drop(permit);
                     Ok::<_, RpcErr>(())

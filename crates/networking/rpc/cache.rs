@@ -535,7 +535,9 @@ async fn get_or_build_by_deadline<K: Hash + Eq + Clone>(
         Ok(result)
     });
     tokio::pin!(shared);
-    match tokio::time::timeout_at(deadline.into(), &mut shared).await {
+    // A duration from now rather than `timeout_at`, so the wait runs on spawned_rt's timer.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match spawned_rt::tasks::timeout(remaining, &mut shared).await {
         Ok(result) => result,
         Err(_) if building.load(Ordering::Relaxed) => shared.await,
         Err(_) => Err(timed_out()),
@@ -867,11 +869,11 @@ mod tests {
             .map(|_| {
                 let cache = cache.clone();
                 let builds = builds.clone();
-                tokio::spawn(async move {
+                spawned_rt::tasks::spawn(async move {
                     cache
                         .block(hash, true, async move {
                             builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            spawned_rt::tasks::sleep(std::time::Duration::from_millis(50)).await;
                             Ok::<_, RpcErr>(Some(Bytes::from("block")))
                         })
                         .await
@@ -895,7 +897,7 @@ mod tests {
     async fn a_dropped_request_leaves_nothing_in_flight() {
         let cache = RpcResultCache::default();
         let hash = H256::repeat_byte(3);
-        let dropped = tokio::time::timeout(
+        let dropped = spawned_rt::tasks::timeout(
             std::time::Duration::from_millis(20),
             cache.block(hash, false, std::future::pending()),
         )
@@ -924,7 +926,7 @@ mod tests {
         let builder = {
             let cache = cache.clone();
             let building = building.clone();
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 let build = async move {
                     building.notify_one();
                     std::future::pending().await
@@ -935,7 +937,7 @@ mod tests {
         building.notified().await;
         let waiter = {
             let cache = cache.clone();
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 cache
                     .block(hash, true, async {
                         Ok::<_, RpcErr>(Some(Bytes::from("y")))
@@ -944,7 +946,7 @@ mod tests {
             })
         };
         // The waiter cannot finish while the builder holds the build.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        spawned_rt::tasks::sleep(std::time::Duration::from_millis(20)).await;
         assert!(!waiter.is_finished());
         builder.abort();
         assert!(builder.await.unwrap_err().is_cancelled());
@@ -956,7 +958,9 @@ mod tests {
         let requests: Vec<_> = (0..2)
             .map(|_| {
                 let cache = cache.clone();
-                tokio::spawn(async move { cache.block(hash, true, std::future::pending()).await })
+                spawned_rt::tasks::spawn(async move {
+                    cache.block(hash, true, std::future::pending()).await
+                })
             })
             .collect();
         // The map and both requests hold the flight.
@@ -965,7 +969,7 @@ mod tests {
             in_flight.get(&(hash, true)).map_or(0, Arc::strong_count)
         };
         while holders() < 3 {
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
         for request in &requests {
             request.abort();
@@ -1119,11 +1123,11 @@ mod tests {
         let requests: Vec<_> = (0..32)
             .map(|_| {
                 let (cache, builds) = (cache.clone(), builds.clone());
-                tokio::spawn(async move {
+                spawned_rt::tasks::spawn(async move {
                     cache
                         .block_trace(key, later(), timed_out, async move {
                             builds.fetch_add(1, Ordering::SeqCst);
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            spawned_rt::tasks::sleep(std::time::Duration::from_millis(50)).await;
                             Ok(Bytes::from("trace"))
                         })
                         .await
@@ -1147,7 +1151,7 @@ mod tests {
         let (fail, failed) = tokio::sync::oneshot::channel::<()>();
         let leader = {
             let (cache, building) = (cache.clone(), building.clone());
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 cache
                     .block_trace(key, later(), timed_out, async move {
                         building.notify_one();
@@ -1160,7 +1164,7 @@ mod tests {
         building.notified().await;
         let waiter = {
             let cache = cache.clone();
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 cache
                     .block_trace(key, later(), timed_out, async {
                         Ok(Bytes::from("rebuilt"))
@@ -1168,7 +1172,7 @@ mod tests {
                     .await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        spawned_rt::tasks::sleep(std::time::Duration::from_millis(20)).await;
         assert!(!waiter.is_finished());
         fail.send(()).unwrap();
         assert!(leader.await.unwrap().is_err());
@@ -1188,7 +1192,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let leader = {
             let (cache, building) = (cache.clone(), building.clone());
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 cache
                     .block_trace(key, later(), timed_out, async move {
                         building.notify_one();
@@ -1221,7 +1225,7 @@ mod tests {
                 Instant::now(),
                 timed_out,
                 async {
-                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    spawned_rt::tasks::sleep(std::time::Duration::from_millis(30)).await;
                     Ok(Bytes::from("late"))
                 },
             )
@@ -1310,7 +1314,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let leader = {
             let (cache, building) = (cache.clone(), building.clone());
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 cache
                     .transaction_trace(slow_key, later(), timed_out, async move {
                         building.notify_one();

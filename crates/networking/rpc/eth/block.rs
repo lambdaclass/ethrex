@@ -814,7 +814,7 @@ pub(crate) async fn run_build<T: Send + 'static>(
         return build();
     }
     let _permit = context.result_cache.build_permit().await?;
-    tokio::task::spawn_blocking(build)
+    spawned_rt::tasks::spawn_blocking(build)
         .await
         .map_err(|error| RpcErr::Internal(error.to_string()))?
 }

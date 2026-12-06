@@ -340,7 +340,7 @@ mod tests {
         }
 
         async fn next(&mut self) -> Value {
-            let message = tokio::time::timeout(Duration::from_secs(10), self.messages.recv())
+            let message = spawned_rt::tasks::timeout(Duration::from_secs(10), self.messages.recv())
                 .await
                 .expect("timed out waiting for a message")
                 .unwrap();
@@ -377,7 +377,7 @@ mod tests {
             outgoing,
             writable: writable.clone(),
         };
-        tokio::spawn(async move {
+        spawned_rt::tasks::spawn(async move {
             run_connection(&mut transport, &context, &route, |wrapper| {
                 let route = route.clone();
                 async move { serve_routed(wrapper, &route).await }

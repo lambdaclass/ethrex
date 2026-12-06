@@ -122,8 +122,8 @@ impl SnapError {
 }
 
 /// Converts a tokio task JoinError into SnapError
-impl From<tokio::task::JoinError> for SnapError {
-    fn from(err: tokio::task::JoinError) -> Self {
+impl From<spawned_rt::tasks::JoinError> for SnapError {
+    fn from(err: spawned_rt::tasks::JoinError) -> Self {
         SnapError::TaskPanic(err.to_string())
     }
 }

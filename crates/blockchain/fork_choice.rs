@@ -655,7 +655,20 @@ async fn reorg_apply_deep(
     // (marginal and layout-dependent in debug builds). The thread is scoped, so
     // borrows stay local; the FCU task blocks on it exactly as it did on the
     // inline loop.
-    let handle = tokio::runtime::Handle::current();
+    //
+    // Known simulator limitation (Spawned determinism item D8, native threads
+    // as simulator tasks): the replay thread fetches each block through
+    // `Handle::block_on`, which Spawned's simulator only allows on the thread
+    // that owns the simulation. Fail with that reason rather than the
+    // simulator's generic `block_on` panic. Tokio builds are unaffected.
+    #[cfg(spawned_sim)]
+    assert!(
+        replay_iter.is_empty(),
+        "deep-reorg replay of {} blocks cannot run under Spawned's simulator: \
+         it runs on an OS thread that fetches through Handle::block_on (determinism D8)",
+        replay_iter.len()
+    );
+    let handle = spawned_rt::tasks::Handle::current();
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("deep-reorg-replay".to_string())
@@ -773,7 +786,7 @@ const DEEP_REORG_REPLAY_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// per-block fetch, which is driven via `handle.block_on` — legal here because
 /// this runs outside the async runtime's worker threads.
 fn run_reorg_replay(
-    handle: &tokio::runtime::Handle,
+    handle: &spawned_rt::tasks::Handle,
     blockchain: &Blockchain,
     store: &Store,
     replay_iter: Vec<(BlockNumber, H256)>,
