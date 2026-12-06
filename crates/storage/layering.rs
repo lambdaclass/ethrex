@@ -590,6 +590,9 @@ pub struct TrieLayerCache {
     /// including root-preserving blocks (`parent == state_root`) and blocks colliding on an already
     /// cached `state_root`. Bounded in size so long-running nodes stay within a fixed memory cap.
     validated_blocks: SeededHashMap<H256, H256>,
+    /// FIFO insertion order for `validated_blocks`, used to evict only the oldest entries
+    /// instead of clearing the entire cache at rollover.
+    validated_blocks_order: std::collections::VecDeque<H256>,
 }
 
 impl fmt::Debug for TrieLayerCache {
@@ -625,6 +628,7 @@ impl TrieLayerCache {
             overlay: None,
             safe_commit_root,
             validated_blocks: Default::default(),
+            validated_blocks_order: Default::default(),
         }
     }
 
@@ -715,26 +719,54 @@ impl TrieLayerCache {
                 .any(|entry| entry.layer.block_hash == block_hash)
     }
 
-    /// Removes and retires a single layer (e.g. a detached orphan layer) so a reachable
-    /// re-execution producing the same `state_root` is never permanently shadowed.
+    /// Removes and retires a detached orphan layer AND any detached descendants whose ancestry
+    /// passes through `state_root`, so a reachable replacement layer inserted with a newer ID
+    /// never inherits lower-ID children that a later `commit` would prune.
     pub(crate) fn evict_layer(&mut self, state_root: H256) {
         self.clear_chains();
-        if let Some(removed) = self.layers.remove(&state_root) {
-            self.index.retire(std::iter::once(removed.layer.as_ref()));
+        let to_evict: Vec<H256> = self
+            .layers
+            .keys()
+            .copied()
+            .filter(|&root| self.chain_passes_through(root, state_root))
+            .collect();
+        let mut removed_layers = Vec::with_capacity(to_evict.len());
+        for root in to_evict {
+            if let Some(removed) = self.layers.remove(&root) {
+                removed_layers.push(removed.layer);
+            }
+        }
+        if !removed_layers.is_empty() {
+            self.index.retire(removed_layers.iter().map(Arc::as_ref));
         }
     }
 
     fn record_validated_block(&mut self, block_hash: H256, state_root: H256) {
         const MAX_VALIDATED_BLOCKS: usize = 8192;
-        if self.validated_blocks.len() >= MAX_VALIDATED_BLOCKS {
+        if self
+            .validated_blocks
+            .insert(block_hash, state_root)
+            .is_none()
+        {
+            self.validated_blocks_order.push_back(block_hash);
+        }
+        if self.validated_blocks.len() > MAX_VALIDATED_BLOCKS {
             let layers = &self.layers;
+            // First drop entries whose state_root is no longer cached.
             self.validated_blocks
                 .retain(|_, root| layers.contains_key(root));
-            if self.validated_blocks.len() >= MAX_VALIDATED_BLOCKS {
-                self.validated_blocks.clear();
+            self.validated_blocks_order
+                .retain(|h| self.validated_blocks.contains_key(h));
+            // If still over cap (e.g. many root-preserving blocks on a live root), evict only
+            // the oldest entries FIFO so recently-validated blocks are never wiped at rollover.
+            while self.validated_blocks.len() > MAX_VALIDATED_BLOCKS {
+                if let Some(oldest) = self.validated_blocks_order.pop_front() {
+                    self.validated_blocks.remove(&oldest);
+                } else {
+                    break;
+                }
             }
         }
-        self.validated_blocks.insert(block_hash, state_root);
     }
 
     /// Returns this cache's commit threshold. Used by the deep-reorg path so a

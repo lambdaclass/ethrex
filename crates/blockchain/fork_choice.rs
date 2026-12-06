@@ -555,7 +555,14 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
         Ok(header) => Ok(header),
         Err(InvalidForkChoice::StateNotReachable) => {
             info!(%head_hash, "head state not reachable from disk; attempting deep-reorg apply");
-            reorg_apply_deep(blockchain, head_hash, safe_hash, finalized_hash).await
+            reorg_apply_deep(
+                blockchain,
+                head_hash,
+                safe_hash,
+                finalized_hash,
+                max_reorg_depth,
+            )
+            .await
         }
         Err(e) => Err(e),
     }
@@ -581,6 +588,7 @@ async fn reorg_apply_deep(
     head_hash: H256,
     safe_hash: H256,
     finalized_hash: H256,
+    max_reorg_depth: Option<u64>,
 ) -> Result<BlockHeader, InvalidForkChoice> {
     // Atomically claim the reorg slot. If another FCU is already mid-apply, the
     // test-and-set fails and we short-circuit to SYNCING rather than racing on
@@ -639,13 +647,23 @@ async fn reorg_apply_deep(
         None => head.number.saturating_sub(1),
     };
 
+    let latest = store.get_latest_block_number().unwrap_or(head.number);
+    let reorg_depth = latest.saturating_sub(pivot_number);
+    if reorg_depth > 0 {
+        let ceiling = compute_reorg_ceiling(store, latest, max_reorg_depth).await?;
+        if reorg_depth > ceiling {
+            return Err(InvalidForkChoice::TooDeepReorg {
+                reorg_depth,
+                limit: ceiling,
+            });
+        }
+    }
+
     metrics!(
         use ethrex_metrics::reorg::METRICS_REORG;
         // Reverted depth (old-chain blocks unwound), matching the TooDeepReorg
         // gate's definition. `head - pivot` would report ~0/1 for the
         // canonical-head case no matter how deep the unwind.
-        let latest = store.get_latest_block_number().unwrap_or(head.number);
-        let reorg_depth = latest.saturating_sub(pivot_number);
         METRICS_REORG.reorg_depth_hist.observe(reorg_depth as f64);
     );
 

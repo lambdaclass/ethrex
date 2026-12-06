@@ -1807,6 +1807,19 @@ fn number_or_dash(number: Option<BlockNumber>) -> String {
 /// Key used to persist the `flushed_upto` block number in `MISC_VALUES`.
 pub(crate) const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
 
+/// Key prefix in `MISC_VALUES` for blocks stashed via Engine API `ACCEPTED` without execution.
+/// Stored atomically alongside `HEADERS`/`BODIES` in [`Store::stash_accepted_block`], cleared in
+/// `flush_block_data` once the executed block flushes, and reloaded on startup so restarts never
+/// treat an unexecuted stashed block as validated.
+const STASHED_ACCEPTED_PREFIX: &[u8] = b"stashed_accepted:";
+
+fn stashed_accepted_key(block_hash: BlockHash) -> [u8; 49] {
+    let mut key = [0u8; 49];
+    key[..17].copy_from_slice(STASHED_ACCEPTED_PREFIX);
+    key[17..].copy_from_slice(block_hash.as_bytes());
+    key
+}
+
 /// Single key under which the bounded list of bad blocks is stored in `BAD_BLOCKS`.
 const BAD_BLOCKS_KEY: &[u8] = b"bad_blocks";
 
@@ -5229,7 +5242,13 @@ impl Store {
         let persist_cap = persist_channel_capacity.max(1); // clamp: 0 would be a rendezvous channel
         let (persist_tx, persist_rx) = std::sync::mpsc::sync_channel(persist_cap);
 
-        let (last_written, fkv_is_complete, initial_flushed_upto, initial_has_invalid_chains) = {
+        let (
+            last_written,
+            fkv_is_complete,
+            initial_flushed_upto,
+            initial_has_invalid_chains,
+            initial_stashed_accepted,
+        ) = {
             let tx = backend.begin_read()?;
             let last_written = tx
                 .get(MISC_VALUES, "last_written".as_bytes())?
@@ -5245,11 +5264,37 @@ impl Store {
                 None => 0,
             };
             let initial_has_invalid_chains = tx.last_key(INVALID_CHAINS)?.is_some();
+            let mut stashed_set: SeededHashSet<BlockHash> = SeededHashSet::default();
+            let mut stashed_order: std::collections::VecDeque<BlockHash> =
+                std::collections::VecDeque::new();
+            for item in tx.prefix_iterator(MISC_VALUES, STASHED_ACCEPTED_PREFIX)? {
+                let (key, _) = item?;
+                if !key.starts_with(STASHED_ACCEPTED_PREFIX) {
+                    break;
+                }
+                if key.len() == 49 {
+                    let hash = BlockHash::from_slice(&key[17..]);
+                    // Ignore any stale marker for a block that already became canonical.
+                    let is_canonical = match tx.get(BLOCK_NUMBERS, hash.as_bytes())? {
+                        Some(num_bytes) => {
+                            let num = BlockNumber::decode(&num_bytes)?;
+                            tx.get(CANONICAL_BLOCK_HASHES, &num.to_be_bytes())?
+                                .as_deref()
+                                == Some(hash.as_bytes())
+                        }
+                        None => false,
+                    };
+                    if !is_canonical && stashed_set.insert(hash) {
+                        stashed_order.push_back(hash);
+                    }
+                }
+            }
             (
                 last_written,
                 fkv_is_complete,
                 initial_flushed_upto,
                 initial_has_invalid_chains,
+                (stashed_set, stashed_order),
             )
         };
         let mut initial_buffer = BlockDataBuffer::new();
@@ -5278,10 +5323,7 @@ impl Store {
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
                 initial_has_invalid_chains,
             )),
-            stashed_accepted_blocks: Arc::new(RwLock::new((
-                SeededHashSet::default(),
-                std::collections::VecDeque::new(),
-            ))),
+            stashed_accepted_blocks: Arc::new(RwLock::new(initial_stashed_accepted)),
             account_code_cache: Arc::new(ShardedCodeCache::new(CODE_CACHE_MAX_SIZE)),
             flat_state_cache_budget: FlatStateCacheBudget::default(),
             code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
@@ -5688,17 +5730,45 @@ impl Store {
         let mut ret_storage_updates: Vec<(H256, Vec<ethrex_trie::TrieNode>)> =
             Vec::with_capacity(storage_accounts);
         let mut code_updates = Vec::new();
-        // Acquire layer cache BEFORE opening the storage snapshot (matching `open_storage_trie`)
-        // and BEFORE mutating `state_trie` so an error never leaves `state_trie` partially
-        // modified, while every parallel or serial storage read shares ONE consistent snapshot.
-        let cache = self.gated_snapshot(state_root)?;
-        let read_view = self.backend.begin_snapshot_read()?;
-        let last_written = self.last_written()?;
+        // Acquire ONE commit-synchronized snapshot BEFORE mutating `state_trie` so an error never
+        // leaves `state_trie` partially modified and no disk commit can land between capturing the
+        // layer cache and opening the disk read view. Use the checked `TrieReadContext` whenever
+        // `state_root` is bound in storage, falling back to an epoch-consistent snapshot only for
+        // unpublished in-memory working tries.
+        let batch_ctx = self.open_trie_read_context(state_root).ok();
+        let fallback_view = if batch_ctx.is_none() {
+            let mut attempts = 0u32;
+            let (cache, read_view) = loop {
+                let start = self.trie_commits.marker();
+                let cache = self.gated_snapshot(state_root)?;
+                let read_view = self.backend.begin_snapshot_read()?;
+                let consistent = start.binds_one_state(self.trie_commits.marker(), |_| false);
+                #[cfg(test)]
+                let consistent = consistent || FLAT_READ_CHECKS_OFF.get();
+                if consistent {
+                    break (cache, read_view);
+                }
+                attempts += 1;
+                if attempts <= 3 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+            };
+            let last_written = self.last_written()?;
+            Some((cache, read_view, last_written))
+        } else {
+            None
+        };
         let open_storage_for_batch =
             |hashed_address: H256, storage_root: H256| -> Result<Trie, StoreError> {
                 if storage_root == EMPTY_TRIE_HASH {
                     Ok(Trie::new_temp())
+                } else if let Some(ctx) = batch_ctx.as_ref() {
+                    ctx.open_storage_trie(hashed_address, storage_root)
                 } else {
+                    let (cache, read_view, last_written) =
+                        fallback_view.as_ref().expect("set when batch_ctx is None");
                     self.open_storage_trie_shared(
                         hashed_address,
                         state_root,
@@ -5920,7 +5990,7 @@ impl Store {
         // left with one child loads that child. Both lists are built from seeded maps, so
         // only a sort keeps the two sides touching the same nodes.
         let mut ordered: Vec<&AccountUpdate> = account_updates.iter().collect();
-        ordered.sort_unstable_by_key(|update| update.address);
+        ordered.sort_by_key(|update| update.address);
 
         for update in ordered {
             let hashed_address = hash_address(&update.address);
@@ -8699,37 +8769,77 @@ impl Store {
     /// Records `block_hash` as stashed without execution (`ACCEPTED`), so neither `newPayload`
     /// resubmission nor forkchoice can treat it as validated until execution persists it.
     pub fn mark_block_stashed_accepted(&self, block_hash: BlockHash) {
-        if let Ok(mut guard) = self.stashed_accepted_blocks.write() {
-            // Never mark an already-validated or already-canonical block as unexecuted even if
-            // a delayed stash races with concurrent execution (`apply_trie_phase1` publishes
-            // `validated_blocks` into `trie_cache` before acquiring `stashed_accepted_blocks`,
-            // so checking under this lock is linearizable and deadlock-free).
-            if self.is_canonical_sync(block_hash).unwrap_or(false)
-                || self
-                    .trie_cache
-                    .read()
-                    .is_ok_and(|t| t.has_validated_block(block_hash))
-            {
-                return;
+        let _ = self.mark_block_stashed_accepted_inner(block_hash);
+    }
+
+    fn mark_block_stashed_accepted_inner(&self, block_hash: BlockHash) -> (bool, Vec<BlockHash>) {
+        let mut evicted = Vec::new();
+        let Ok(mut guard) = self.stashed_accepted_blocks.write() else {
+            return (false, evicted);
+        };
+        // Never mark an already-validated or already-canonical block as unexecuted even if
+        // a delayed stash races with concurrent execution (`apply_trie_phase1` publishes
+        // `validated_blocks` into `trie_cache` before acquiring `stashed_accepted_blocks`,
+        // so checking under this lock is linearizable and deadlock-free).
+        if self.is_canonical_sync(block_hash).unwrap_or(false)
+            || self
+                .trie_cache
+                .read()
+                .is_ok_and(|t| t.has_validated_block(block_hash))
+        {
+            return (false, evicted);
+        }
+        const MAX_STASHED_TRACKED: usize = 16_384;
+        let (set, order) = &mut *guard;
+        if set.insert(block_hash) {
+            order.push_back(block_hash);
+            // Compact already-executed hashes from `order` BEFORE checking eviction so stale
+            // deque entries never evict still-unexecuted ACCEPTED blocks below the live cap.
+            if order.len() > MAX_STASHED_TRACKED {
+                order.retain(|h| set.contains(h));
             }
-            const MAX_STASHED_TRACKED: usize = 16_384;
-            let (set, order) = &mut *guard;
-            if set.insert(block_hash) {
-                order.push_back(block_hash);
-                // Compact already-executed hashes from `order` BEFORE checking eviction so stale
-                // deque entries never evict still-unexecuted ACCEPTED blocks below the live cap.
-                if order.len() > MAX_STASHED_TRACKED {
-                    order.retain(|h| set.contains(h));
-                }
-                while set.len() > MAX_STASHED_TRACKED {
-                    if let Some(oldest) = order.pop_front() {
-                        set.remove(&oldest);
-                    } else {
-                        break;
+            while set.len() > MAX_STASHED_TRACKED {
+                if let Some(oldest) = order.pop_front() {
+                    if set.remove(&oldest) {
+                        evicted.push(oldest);
                     }
+                } else {
+                    break;
                 }
             }
         }
+        (true, evicted)
+    }
+
+    /// Atomically persists an unexecuted `ACCEPTED` block (`HEADERS`, `BODIES`, `BLOCK_NUMBERS`)
+    /// together with its durable `STASHED_ACCEPTED_PREFIX` marker in `MISC_VALUES` so restarts
+    /// never treat an unexecuted stashed block as validated before execution flushes it.
+    pub async fn stash_accepted_block(&self, block: Block) -> Result<(), StoreError> {
+        let block_hash = block.hash();
+        let (marked, evicted) = self.mark_block_stashed_accepted_inner(block_hash);
+        let db = self.backend.clone();
+        let stashed = self.stashed_accepted_blocks.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut tx = db.begin_write()?;
+            write_block_data(
+                tx.as_mut(),
+                block.header.number,
+                block_hash,
+                &block.header,
+                &block.body,
+            )?;
+            // Re-check under the in-memory set so a concurrent execution that already cleared
+            // `block_hash` before this write runs cannot leave a stale durable marker behind.
+            if marked && stashed.read().is_ok_and(|g| g.0.contains(&block_hash)) {
+                tx.put(MISC_VALUES, &stashed_accepted_key(block_hash), &[1])?;
+            }
+            for old in evicted {
+                tx.delete(MISC_VALUES, &stashed_accepted_key(old))?;
+            }
+            tx.commit()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// Returns `true` iff `block_hash` was stashed as `ACCEPTED` and has not since been executed.
@@ -9671,6 +9781,8 @@ fn flush_block_data(
     for b in &to_flush {
         let hash = b.header.hash();
         write_block_data(tx.as_mut(), b.number, hash, &b.header, &b.body)?;
+        // Clear any durable `ACCEPTED` stash marker once the executed block flushes to disk.
+        tx.delete(MISC_VALUES, &stashed_accepted_key(hash))?;
         for (index, receipt) in b.receipts.iter().enumerate() {
             tx.put(
                 RECEIPTS_V2,

@@ -2205,20 +2205,38 @@ async fn try_execute_payload(
         } else {
             // Both leader and follower retain `Arc<PayloadBackup>`, so even a header-only
             // canonical block can be rebuilt directly from the incoming request to regenerate
-            // a witness (or return SYNCING if parent state is genuinely unavailable).
+            // a witness. Check parent state availability via `has_state_root` (propagating DB
+            // errors with `?`) both before and on error so pruned/missing parent state always
+            // reports SYNCING while real storage/decode failures report RpcErr::Internal.
             let block = payload_backup.rebuild_block(
                 parent_beacon_block_root,
                 requests_hash,
                 block_access_list_hash,
             )?;
+            let parent_state_available = || -> Result<bool, RpcErr> {
+                Ok(
+                    match context
+                        .storage
+                        .get_block_header_by_hash(block.header.parent_hash)?
+                    {
+                        Some(parent) => context.storage.has_state_root(parent.state_root)?,
+                        None => false,
+                    },
+                )
+            };
+            if !parent_state_available()? {
+                return Ok(PayloadStatus::syncing());
+            }
             match context
                 .blockchain
                 .generate_witness_for_blocks(std::slice::from_ref(&block))
                 .await
             {
                 Ok(witness) => status.witness = Some(encode_witness_for_engine_rpc(witness)?),
-                Err(ChainError::ParentStateNotFound) => return Ok(PayloadStatus::syncing()),
                 Err(error) => {
+                    if !parent_state_available()? {
+                        return Ok(PayloadStatus::syncing());
+                    }
                     return Err(RpcErr::Internal(format!(
                         "Failed to build execution witness: {error}"
                     )));
@@ -2242,14 +2260,13 @@ pub(crate) async fn stash_accepted_block(
     let (write_token, _force_cancel) = gate.try_reserve().ok_or_else(|| {
         RpcErr::Internal("Auth-RPC server is shutting down; refusing payload stash".to_string())
     })?;
-    let block_hash = block.hash();
     let stash_storage = storage.clone();
     tokio::spawn(async move {
         let _write_token = write_token;
-        // Mark as stashed BEFORE persisting the header so no concurrent reader can observe the
-        // header in `HEADERS` without seeing its unexecuted `ACCEPTED` status.
-        stash_storage.mark_block_stashed_accepted(block_hash);
-        stash_storage.add_block(block).await
+        // Persist header/body AND durable ACCEPTED marker atomically, after updating the
+        // in-memory set so no concurrent reader can observe the header without seeing its
+        // unexecuted status (and restarts retain the marker until execution flushes it).
+        stash_storage.stash_accepted_block(block).await
     })
     .await
     .map_err(|e| RpcErr::Internal(format!("payload stash task failed: {e}")))??;
@@ -2350,8 +2367,7 @@ async fn classify_execution(
                     parent_hash = %latest_valid_hash,
                     "Parent state unavailable at execution pin; stashing payload as ACCEPTED"
                 );
-                storage.mark_block_stashed_accepted(block_hash);
-                storage.add_block(rebuild_bad_block()?).await?;
+                storage.stash_accepted_block(rebuild_bad_block()?).await?;
                 return Ok(PayloadStatus::accepted());
             }
             debug!(%block_hash, "Parent state not found, returning SYNCING and triggering sync");
