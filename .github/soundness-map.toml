@@ -32,9 +32,31 @@
 [harness.levm-difffuzz]
 # crates/guest-program-v2/fuzz-diff: the node's LEVM, the guest's EVM, revm and geth on
 # generated transactions, the execution specs adjudicating (#7731, #7745).
+# `covers` lists what the harness models: instruction semantics in both interpreters
+# (the default tail-call one, tco_dispatch.rs, and the basic-block one it falls back to),
+# the opcode and gas tables, memory, call and create semantics, the precompile table, the
+# transaction hooks it executes, and the block execution entry points it drives
+# (`Evm::execute_block`, `execute_block_pipeline`, `execute_tx`, the opcode tracer). It
+# leaves out what the harness cannot tell apart: LEVM's database and caching layer
+# (`db/`), hashing memo, timings, the L2 hook and plain data types. A change there that
+# alters a result still shows up here, through the files above.
 covers = [
-    "crates/vm/levm/src/**",
-    "crates/vm/backends/levm/**",
+    "crates/vm/levm/src/opcode_handlers/**",
+    "crates/vm/levm/src/opcodes.rs",
+    "crates/vm/levm/src/gas_cost.rs",
+    "crates/vm/levm/src/tco_dispatch.rs",
+    "crates/vm/levm/src/basic_block.rs",
+    "crates/vm/levm/src/vm.rs",
+    "crates/vm/levm/src/call_frame.rs",
+    "crates/vm/levm/src/memory.rs",
+    "crates/vm/levm/src/execution_handlers.rs",
+    "crates/vm/levm/src/precompiles.rs",
+    "crates/vm/levm/src/execute_precompile.rs",
+    "crates/vm/levm/src/hooks/default_hook.rs",
+    "crates/vm/levm/src/utils.rs",
+    "crates/vm/levm/src/opcode_tracer.rs",
+    "crates/vm/backends/levm/mod.rs",
+    "crates/vm/backends/levm/tracing.rs",
     "crates/guest-program-v2/crates/evm/src/**",
     "crates/common/types/block_access_list.rs",
 ]
@@ -84,7 +106,8 @@ run = "cargo test"
 
 [harness.miri-unsafe]
 # Miri over the pure-Rust unsafe code, and the inventory of every `unsafe` under
-# crates/ (#7739).
+# crates/ (#7739), including the guest keccak sponge in guest-program-v2's crypto crate
+# (#7759).
 covers = ["crates/**.rs"]
 harness = [
     ".github/unsafe-inventory.txt",
@@ -151,7 +174,8 @@ it does not list is a docs/developers/ci/cargo_deny.md decision, not drift."""
 #
 # TODO(#7744): precompile differential fuzzing.
 #   [harness.precompile-difffuzz]
-#   covers  = crates/vm/levm/src/precompiles.rs, crates/common/crypto/**
+#   covers  = crates/vm/levm/src/precompiles.rs, crates/vm/levm/src/execute_precompile.rs,
+#             crates/common/crypto/**
 #   harness = test/tests/levm/difffuzz_*.rs, test/tests/crypto/difffuzz_bn254.rs,
 #             test/difffuzz/planted/run.sh, .github/workflows/pr-weekly_difffuzz_planted.yaml
 #   planted = test/difffuzz/planted/*.patch
@@ -159,23 +183,12 @@ it does not list is a docs/developers/ci/cargo_deny.md decision, not drift."""
 #             with a planted_only input)
 #   exhaustiveness = test/tests/levm/difffuzz_coverage.rs (precompile coverage)
 #
-# TODO(#7750): cargo-fuzz for discovery, ENR, JSON-RPC and raw transactions. Extend
-#   [harness.fuzz-decoders]: covers += crates/networking/p2p/discovery/**,
-#   crates/networking/p2p/discv4/**, crates/networking/p2p/discv5/**,
-#   crates/networking/rpc/rpc.rs; harness += crates/networking/p2p/discovery/fuzzing.rs;
-#   add the new planted patches to pr-daily_fuzz.yaml's planted matrix.
+# TODO(fuzz-discovery-rpc, split out of #7750): cargo-fuzz for discovery, ENR, JSON-RPC
+#   and raw transactions. Extend [harness.fuzz-decoders]: covers +=
+#   crates/networking/p2p/discovery/**, crates/networking/p2p/discv4/**,
+#   crates/networking/p2p/discv5/**, crates/networking/rpc/rpc.rs; harness +=
+#   crates/networking/p2p/discovery/fuzzing.rs; its new planted patches go in
+#   pr-daily_fuzz.yaml's planted matrix.
 #
-# TODO(#7735): ethrex-evm statetest for goevmlab.
-#   [harness.goevmlab-statetest]
-#   covers  = crates/vm/levm/src/**, crates/common/tracing.rs
-#   harness = tooling/ethrex-evm/**, crates/vm/levm/src/opcode_tracer.rs
-#   run     = tooling/ethrex-evm/goevmlab-check/run.sh
-#
-# TODO(#7734): deterministic simulation tests.
-#   [harness.sim-tests]
-#   covers  = crates/networking/p2p/tx_broadcaster.rs, crates/networking/p2p/peer_table.rs
-#   harness = crates/networking/p2p/sim_tests.rs, scripts/sim_tests.sh
-#   run     = scripts/sim_tests.sh
-#
-# TODO(#7754): deep-reorg marker follow-up. Add crates/storage/layering.rs to
-#   [harness.storage-integrity] covers if the crash matrix gains rows for it.
+# Held open, so not entered: #7735 (ethrex-evm statetest for goevmlab), #7734
+# (deterministic simulation tests), #7754 (deep-reorg marker follow-up).
