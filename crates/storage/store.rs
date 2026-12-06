@@ -7425,6 +7425,38 @@ impl Store {
         Ok(Trie::open(Box::new(trie_db), storage_root))
     }
 
+    /// Acquire shared read resources for opening multiple state and storage tries at
+    /// `state_root` (e.g. a merkleization worker opening one state trie and many storage tries).
+    ///
+    /// For non-empty roots, uses [`Self::bind_flat_reads`] so the returned context pairs a pinned
+    /// backend snapshot, the layer cache, and the flat-KV frontier consistently against
+    /// `state_root` (retrying across overlapping commits and rejecting states whose layer chain
+    /// does not lead to the pinned disk root). For `EMPTY_TRIE_HASH`, matches
+    /// [`Self::has_state_root`] by accepting the empty state even when disk holds a non-empty root,
+    /// using a pinned snapshot and an empty flat-KV frontier so reads never fall through to
+    /// unrelated flat-KV rows on disk.
+    pub fn open_trie_read_context(&self, state_root: H256) -> Result<TrieReadContext, StoreError> {
+        if state_root == EMPTY_TRIE_HASH {
+            let cache = self.gated_snapshot(state_root)?;
+            let read_view = self.backend.begin_snapshot_read()?;
+            return Ok(TrieReadContext {
+                store: self.clone(),
+                state_root,
+                read_view,
+                cache,
+                last_written: Vec::new(),
+            });
+        }
+        let bound = self.bind_flat_reads(state_root)?;
+        Ok(TrieReadContext {
+            store: self.clone(),
+            state_root,
+            read_view: bound.disk,
+            cache: bound.trie_cache,
+            last_written: bound.last_written,
+        })
+    }
+
     /// Open a state trie using pre-acquired shared resources.
     /// Avoids redundant RwLock acquisitions when multiple tries are opened
     /// in the same operation (e.g., state trie + storage trie in get_storage_at_root).
@@ -8653,6 +8685,54 @@ fn trie_holds_root(trie: &Trie, state_root: H256) -> Result<bool, StoreError> {
 /// The root of the state trie the disk holds, as read through `view`.
 fn disk_state_root(view: &dyn StorageReadView) -> Result<H256, StoreError> {
     root_of_row(view.get(ACCOUNT_TRIE_NODES, &[])?.as_deref())
+}
+
+/// Pre-acquired read resources shared across multiple state/storage trie opens against
+/// the same `state_root` (e.g., merkleization workers).
+///
+/// Cloning this handle is cheap (clones `Arc` handles and the flat-KV frontier bytes) and
+/// avoids repeated `pending_trie_roots` waits, `trie_cache` / `last_written` lock
+/// acquisitions, and `backend.begin_read()` calls.
+#[derive(Clone)]
+pub struct TrieReadContext {
+    store: Store,
+    state_root: H256,
+    read_view: Arc<dyn StorageReadView>,
+    cache: Arc<TrieLayerCache>,
+    last_written: Vec<u8>,
+}
+
+impl TrieReadContext {
+    /// The state root this context reads.
+    pub fn state_root(&self) -> H256 {
+        self.state_root
+    }
+
+    /// Open a state trie backed by the shared read resources.
+    pub fn open_state_trie(&self) -> Result<Trie, StoreError> {
+        self.store.open_state_trie_shared(
+            self.state_root,
+            self.read_view.clone(),
+            self.cache.clone(),
+            self.last_written.clone(),
+        )
+    }
+
+    /// Open a storage trie for `account_hash` backed by the shared read resources.
+    pub fn open_storage_trie(
+        &self,
+        account_hash: H256,
+        storage_root: H256,
+    ) -> Result<Trie, StoreError> {
+        self.store.open_storage_trie_shared(
+            account_hash,
+            self.state_root,
+            storage_root,
+            self.read_view.clone(),
+            self.cache.clone(),
+            self.last_written.clone(),
+        )
+    }
 }
 
 /// One block's state, read from a database snapshot and trie layer cache taken
