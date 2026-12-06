@@ -1027,6 +1027,20 @@ impl From<NodeHash> for ValueOrHash {
     }
 }
 
+/// Reference to an external node, known only by its hash, for a slot `path` nibbles above it.
+///
+/// The path of an external leaf ends with the leaf's own partial path, which its hash already
+/// covers, so the slot holds the hash itself. Any other node needs an extension node over the
+/// nibbles in between, which a later external node under the same slot splits where their
+/// paths part.
+pub(crate) fn external_ref(path: Nibbles, hash: NodeHash) -> NodeRef {
+    if path.is_empty() || path.is_leaf() {
+        hash.into()
+    } else {
+        Node::from(ExtensionNode::new(path, hash.into())).into()
+    }
+}
+
 #[derive(
     Debug,
     Clone,
