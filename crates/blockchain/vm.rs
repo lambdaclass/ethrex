@@ -895,6 +895,25 @@ impl StoreVmDatabase {
         Ok(Some(Self::from_state_view(store, block_header, view)))
     }
 
+    /// Like [`Self::new_with_unshared_state_view`], but also requires `block_header` itself to be
+    /// validated (canonical or present in `TrieLayerCache::validated_blocks` at its state root)
+    /// under the same pinned snapshot, closing any TOCTOU window where an unvalidated `ACCEPTED`
+    /// parent claiming an unrelated reachable root could be executed against.
+    pub fn new_with_unshared_validated_state_view(
+        store: Store,
+        block_header: BlockHeader,
+    ) -> Result<Option<Self>, ethrex_storage::error::StoreError> {
+        let Some(view) = store.unshared_validated_state_view(
+            block_header.hash(),
+            block_header.number,
+            block_header.state_root,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self::from_state_view(store, block_header, view)))
+    }
+
     /// Like [`Self::new_with_unshared_state_view`], but returns `Ok(None)` immediately instead
     /// of blocking if `block_header.state_root` is currently pending installation in
     /// `pending_trie_roots`.

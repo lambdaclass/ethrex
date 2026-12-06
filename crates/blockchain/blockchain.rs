@@ -4330,7 +4330,7 @@ impl Blockchain {
         let collect_witness = should_store_witness || force_witness;
 
         let open_pinned_vm_db = || -> Result<StoreVmDatabase, ChainError> {
-            match StoreVmDatabase::new_with_unshared_state_view(
+            match StoreVmDatabase::new_with_unshared_validated_state_view(
                 self.storage.clone(),
                 parent_header.clone(),
             ) {

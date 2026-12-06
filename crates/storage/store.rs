@@ -8792,29 +8792,52 @@ impl Store {
         Ok(self.pin_state_inner(state_root, true, &|| false)?.is_some())
     }
 
+    /// Opens a caller-private pinned [`StateView`] for `block_hash` (at `block_number`, claiming
+    /// `state_root`) ONLY if `block_hash` was fully validated (either explicitly recorded in
+    /// `TrieLayerCache::validated_blocks` at `state_root`, or on the canonical chain `<=
+    /// latest_block_number`) AND `state_root` is currently pinnable.
+    ///
+    /// Pins the snapshot first, then checks `validated_blocks` and (if pruned by a concurrent
+    /// commit) re-checks canonical status so a concurrent FCU+commit cannot cause a false negative
+    /// and unvalidated `ACCEPTED`/witness-only blocks claiming an unrelated reachable root are
+    /// always rejected.
+    pub fn unshared_validated_state_view(
+        &self,
+        block_hash: BlockHash,
+        block_number: BlockNumber,
+        state_root: H256,
+    ) -> Result<Option<StateView>, StoreError> {
+        let Some(pinned) = self.pin_state_inner(state_root, true, &|| false)? else {
+            return Ok(None);
+        };
+        if pinned.cache.has_validated_block(block_hash, state_root) {
+            return Ok(Some(StateView {
+                store: self.clone(),
+                pinned: Arc::new(pinned),
+            }));
+        }
+        let is_canonical = block_number <= self.get_latest_block_number()?
+            && self.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
+        if is_canonical {
+            return Ok(Some(StateView {
+                store: self.clone(),
+                pinned: Arc::new(pinned),
+            }));
+        }
+        Ok(None)
+    }
+
     /// Returns whether `block_hash` (at `block_number`, claiming `state_root`) was fully
-    /// validated AND its state is currently pinnable from this store:
-    /// - If `block_hash` is on the canonical chain (`<= latest_block_number`), returns
-    ///   [`Self::can_pin_state`].
-    /// - Otherwise, pins `state_root` and checks that `block_hash` was explicitly recorded in
-    ///   `TrieLayerCache::validated_blocks` at `state_root` (rejecting unvalidated `ACCEPTED`
-    ///   blocks and witness-only replays, while supporting multiple validated blocks sharing a
-    ///   state root and root-preserving blocks).
+    /// validated AND its state is currently pinnable from this store.
     pub fn is_block_validated_and_pinnable(
         &self,
         block_hash: BlockHash,
         block_number: BlockNumber,
         state_root: H256,
     ) -> Result<bool, StoreError> {
-        let is_canonical = block_number <= self.get_latest_block_number()?
-            && self.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
-        if is_canonical {
-            return self.can_pin_state(state_root);
-        }
-        let Some(pinned) = self.pin_state_inner(state_root, true, &|| false)? else {
-            return Ok(false);
-        };
-        Ok(pinned.cache.has_validated_block(block_hash, state_root))
+        Ok(self
+            .unshared_validated_state_view(block_hash, block_number, state_root)?
+            .is_some())
     }
 
     /// Waits until `state_root` is no longer in-flight in `pending_trie_roots`, polling
