@@ -17,7 +17,7 @@ use crate::{types::payload::PayloadStatus, utils::RpcErr};
 /// The answer every request for a block gets once its execution has been classified.
 pub type PayloadOutcome = Result<PayloadStatus, RpcErr>;
 
-type OutcomeReceiver = watch::Receiver<Option<PayloadOutcome>>;
+pub(crate) type OutcomeReceiver = watch::Receiver<Option<PayloadOutcome>>;
 
 /// Blocks whose execution is running, each with the channel its outcome is published on.
 #[derive(Default)]
@@ -75,6 +75,21 @@ impl InFlightPayloads {
             },
             enqueued,
         })
+    }
+
+    /// Returns the outcome channel for a currently executing payload, if any.
+    ///
+    /// An execution makes its writes to the store (the block, or the record that the block
+    /// is invalid) before it publishes its outcome, and the block leaves the set only after
+    /// that. So a caller that finds no entry sees in the store whatever an earlier
+    /// execution of the block wrote, and so does a caller that reads an outcome from the
+    /// returned channel.
+    pub fn get(&self, hash: H256) -> Option<OutcomeReceiver> {
+        self.executions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&hash)
+            .cloned()
     }
 }
 
@@ -256,5 +271,70 @@ mod tests {
             status(wait(follower).await),
             (PayloadValidationStatus::Valid, Some(hash))
         );
+    }
+
+    #[tokio::test]
+    async fn get_returns_the_outcome_channel_of_the_running_execution() {
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(5);
+        let enqueues = Cell::new(0);
+        assert!(in_flight.get(hash).is_none(), "nothing is executing yet");
+
+        let Role::Leader {
+            outcome: leader,
+            completion,
+            ..
+        } = join(&in_flight, hash, &enqueues)
+        else {
+            panic!("the first request for a block must lead its execution");
+        };
+        let found = in_flight
+            .get(hash)
+            .expect("a running execution must be found");
+        assert!(found.same_channel(&leader));
+        assert!(
+            in_flight.get(H256::repeat_byte(6)).is_none(),
+            "another block's execution must not be found"
+        );
+        assert_eq!(enqueues.get(), 1, "a lookup must not start an execution");
+
+        completion.publish(valid(hash));
+        assert_eq!(
+            status(wait(found).await),
+            (PayloadValidationStatus::Valid, Some(hash))
+        );
+    }
+
+    #[test]
+    fn get_finds_nothing_once_the_outcome_is_published() {
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(7);
+        let enqueues = Cell::new(0);
+
+        let Role::Leader { completion, .. } = join(&in_flight, hash, &enqueues) else {
+            panic!("the first request for a block must lead its execution");
+        };
+        completion.publish(valid(hash));
+
+        assert!(in_flight.get(hash).is_none());
+    }
+
+    #[tokio::test]
+    async fn get_finds_nothing_once_the_execution_is_abandoned() {
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(8);
+        let enqueues = Cell::new(0);
+
+        let Role::Leader { completion, .. } = join(&in_flight, hash, &enqueues) else {
+            panic!("the first request for a block must lead its execution");
+        };
+        let found = in_flight
+            .get(hash)
+            .expect("a running execution must be found");
+        // The task that owned the completion panicked or was cancelled.
+        drop(completion);
+
+        assert!(in_flight.get(hash).is_none());
+        assert!(matches!(wait(found).await, Err(RpcErr::Internal(_))));
     }
 }

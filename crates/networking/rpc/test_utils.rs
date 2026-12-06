@@ -753,6 +753,61 @@ pub fn apply_custody_update(context: &RpcApiContext, custody_columns: Option<u12
     crate::engine::fork_choice::apply_custody_update(context, custody_columns)
 }
 
+/// Whether an `engine_newPayload` execution of `block_hash` is running (shim over the
+/// crate-private in-flight payload set).
+pub fn is_payload_in_flight(context: &RpcApiContext, block_hash: H256) -> bool {
+    context
+        .block_worker_channel
+        .in_flight()
+        .get(block_hash)
+        .is_some()
+}
+
+/// An `engine_newPayload` execution registered by [`hold_payload_in_flight`]. Dropping it
+/// abandons the execution, as a cancelled one is: requests waiting on it get an error and
+/// the block leaves the in-flight set.
+pub struct InFlightPayloadHold {
+    _completion: crate::engine::in_flight::Completion,
+}
+
+/// Registers `block_hash` as an `engine_newPayload` execution in progress, as the request
+/// that enqueues a block does, without enqueuing anything.
+///
+/// # Panics
+///
+/// Panics if an execution of `block_hash` is already running.
+pub fn hold_payload_in_flight(context: &RpcApiContext, block_hash: H256) -> InFlightPayloadHold {
+    let role: Result<crate::engine::in_flight::Role<()>, RpcErr> = context
+        .block_worker_channel
+        .in_flight()
+        .join_or_start(block_hash, || Ok(()));
+    match role {
+        Ok(crate::engine::in_flight::Role::Leader { completion, .. }) => InFlightPayloadHold {
+            _completion: completion,
+        },
+        _ => panic!("an execution of {block_hash:#x} is already running"),
+    }
+}
+
+/// Sends an `engine_forkchoiceUpdated` without payload attributes that waits at most
+/// `wait_timeout` before it applies, instead of the usual 7 s (shim over the crate-private
+/// forkchoice handler).
+pub async fn forkchoice_updated_with_wait_timeout(
+    context: &RpcApiContext,
+    fork_choice_state: &ForkChoiceState,
+    wait_timeout: Duration,
+) -> Result<Value, RpcErr> {
+    let (_, response) = crate::engine::fork_choice::handle_forkchoice_with_wait_timeout(
+        fork_choice_state,
+        context.clone(),
+        4,
+        false,
+        wait_timeout,
+    )
+    .await?;
+    serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
+}
+
 /// Shim over the crate-private `engine::blobs::parse_indices_bitarray`.
 pub fn parse_indices_bitarray(value: &Value) -> Result<u128, RpcErr> {
     crate::engine::blobs::parse_indices_bitarray(&value_to_raw(value))
