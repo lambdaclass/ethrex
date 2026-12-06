@@ -877,12 +877,26 @@ impl std::fmt::Debug for PrewarmedCache {
 }
 
 fn wait_for_prewarm_pass_drop(active: Option<ActivePrewarmPass>) {
+    // Bound foreground waiting so a cancelled prewarmer currently inside a slow synchronous
+    // read for an unrelated mempool sender cannot stall block import indefinitely. Publishing a
+    // stale handoff is already prevented by `cancel` checked under `prewarmed.0`, and the
+    // background worker drops its snapshot as soon as its in-flight read returns.
+    const MAX_PREWARM_DROP_WAIT: Duration = Duration::from_millis(50);
     if let Some(active) = active
         && let Ok(mut finished) = active.done.0.lock()
     {
+        let deadline = Instant::now() + MAX_PREWARM_DROP_WAIT;
         while !*finished {
-            match active.done.1.wait(finished) {
-                Ok(guard) => finished = guard,
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match active.done.1.wait_timeout(finished, remaining) {
+                Ok((guard, timeout)) => {
+                    finished = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -3125,8 +3139,15 @@ impl Blockchain {
                                         }
                                     }
 
-                                    let (root_hash, nodes) =
+                                    let (root_hash, mut nodes) =
                                         trie.collect_changes_since_last_hash(&NativeCrypto);
+                                    if storage_root == *EMPTY_TRIE_HASH
+                                        && root_hash != *EMPTY_TRIE_HASH
+                                    {
+                                        let orphan_nibs = trie_ctx_ref
+                                            .collect_flat_storage_leaf_nibbles(*hashed_address)?;
+                                        append_storage_leaf_tombstones(&mut nodes, orphan_nibs);
+                                    }
                                     results.push((idx, root_hash, nodes));
                                 }
                                 Ok(results)
@@ -3188,12 +3209,16 @@ impl Blockchain {
                     .iter()
                     .map(|(k, v)| (keccak(k), *v))
                     .collect();
-                let (root_hash, nodes) = compute_sharded_storage_root_with_ctx(
+                let (root_hash, mut nodes) = compute_sharded_storage_root_with_ctx(
                     &trie_ctx,
                     *hashed_address,
                     storage_root,
                     &hashed_storage,
                 )?;
+                if storage_root == *EMPTY_TRIE_HASH && root_hash != *EMPTY_TRIE_HASH {
+                    let orphan_nibs = trie_ctx.collect_flat_storage_leaf_nibbles(*hashed_address)?;
+                    append_storage_leaf_tombstones(&mut nodes, orphan_nibs);
+                }
                 storage_roots[idx] = Some(root_hash);
                 storage_updates.push((*hashed_address, nodes));
             }
@@ -3382,15 +3407,29 @@ impl Blockchain {
             ))?
             .header;
 
-        // Get state at previous block
-        let trie = self
+        // Pin one consistent parent StateView for the first block so EVM execution, witness
+        // trie logging, and account-update application all observe the same snapshot.
+        let first_parent_header = self
             .storage
-            .state_trie(first_block_header.parent_hash)
-            .map_err(|_| ChainError::ParentStateNotFound)?
+            .get_block_header_by_hash(first_block_header.parent_hash)
+            .map_err(ChainError::StoreError)?
+            .ok_or(ChainError::ParentNotFound)?;
+        let first_parent_view = self
+            .storage
+            .unshared_state_view(first_parent_header.state_root)
+            .map_err(ChainError::StoreError)?
             .ok_or(ChainError::ParentStateNotFound)?;
+        let trie = first_parent_view
+            .open_working_state_trie()
+            .map_err(ChainError::StoreError)?;
         let initial_state_root = trie.hash_no_commit(&NativeCrypto);
 
         let (mut current_trie_witness, mut trie) = TrieLogger::open_trie(trie);
+        let mut next_parent_view = Some((
+            first_block_header.parent_hash,
+            first_parent_header,
+            first_parent_view,
+        ));
 
         // For each block, a new TrieLogger will be opened, each containing the
         // witness accessed during the block execution. We need to accumulate
@@ -3417,19 +3456,38 @@ impl Blockchain {
 
         for (i, block) in blocks.iter().enumerate() {
             let parent_hash = block.header.parent_hash;
-            let parent_header = self
-                .storage
-                .get_block_header_by_hash(parent_hash)
-                .map_err(ChainError::StoreError)?
-                .ok_or(ChainError::ParentNotFound)?;
+            let (parent_header, parent_view) = match next_parent_view.take() {
+                Some((cached_hash, hdr, view)) if cached_hash == parent_hash => (hdr, view),
+                _ => {
+                    let hdr = self
+                        .storage
+                        .get_block_header_by_hash(parent_hash)
+                        .map_err(ChainError::StoreError)?
+                        .ok_or(ChainError::ParentNotFound)?;
+                    let view = self
+                        .storage
+                        .unshared_state_view(hdr.state_root)
+                        .map_err(ChainError::StoreError)?
+                        .ok_or(ChainError::ParentStateNotFound)?;
+                    (hdr, view)
+                }
+            };
 
             // This assumes that the user has the necessary state stored already,
             // so if the user only has the state previous to the first block, it
             // will fail in the second iteration of this for loop. To ensure this,
             // doesn't fail, later in this function we store the new state after
             // re-execution.
-            let vm_db: DynVmDatabase =
-                Box::new(StoreVmDatabase::new(self.storage.clone(), parent_header)?);
+            let vm_db = StoreVmDatabase::from_state_view(
+                self.storage.clone(),
+                parent_header,
+                parent_view,
+            );
+            let parent_view = vm_db
+                .state_view()
+                .cloned()
+                .ok_or(ChainError::ParentStateNotFound)?;
+            let vm_db: DynVmDatabase = Box::new(vm_db);
 
             let logger = Arc::new(DatabaseLogger::new(Arc::new(vm_db)));
 
@@ -3518,10 +3576,18 @@ impl Blockchain {
                 trie.get(&hash_address(account)).map_err(|_e| {
                     ChainError::WitnessGeneration("Failed to access account from trie".to_string())
                 })?;
-                // Get storage trie at before updates
+                // Get storage trie before updates from the same pinned parent snapshot.
                 if !acc_keys.is_empty()
-                    && let Ok(Some(storage_trie)) = self.storage.storage_trie(parent_hash, *account)
+                    && let Some(acct_state) = parent_view
+                        .account_state(*account)
+                        .map_err(ChainError::StoreError)?
                 {
+                    let storage_trie = parent_view
+                        .open_working_storage_trie(
+                            H256::from_slice(&hash_address(account)),
+                            acct_state.storage_root,
+                        )
+                        .map_err(ChainError::StoreError)?;
                     let (storage_trie_witness, storage_trie) = TrieLogger::open_trie(storage_trie);
                     // Access all the keys
                     for storage_key in acc_keys {
@@ -3556,12 +3622,19 @@ impl Blockchain {
             }
 
             // Apply account updates to the trie recording all the necessary nodes to do so
-            let (storage_tries_after_update, account_updates_list) =
-                self.storage.apply_account_updates_from_trie_with_witness(
+            let (storage_tries_after_update, account_updates_list) = self
+                .storage
+                .apply_account_updates_from_trie_with_witness_in_view(
                     trie,
                     &account_updates,
                     used_storage_tries,
+                    Some(parent_view.as_ref()),
                 )?;
+
+            // Drop the VM and pinned parent snapshot before persisting the witness block's state.
+            drop(vm);
+            drop(logger);
+            drop(parent_view);
 
             // We cannot ensure that the users of this function have the necessary
             // state stored, so in order for it to not assume anything, we update
@@ -3579,16 +3652,6 @@ impl Blockchain {
                 touched_account_storage_slots.entry(address).or_default();
             }
 
-            let (new_state_trie_witness, updated_trie) = TrieLogger::open_trie(
-                self.storage
-                    .state_trie(block.header.hash())
-                    .map_err(|_| ChainError::ParentStateNotFound)?
-                    .ok_or(ChainError::ParentStateNotFound)?,
-            );
-
-            // Use the updated state trie for the next block
-            trie = updated_trie;
-
             for state_trie_witness in current_trie_witness
                 .lock()
                 .map_err(|_| {
@@ -3600,7 +3663,23 @@ impl Blockchain {
                     .insert(*state_trie_witness.0, state_trie_witness.1.clone());
             }
 
-            current_trie_witness = new_state_trie_witness;
+            if i + 1 < blocks.len() {
+                let next_view = self
+                    .storage
+                    .unshared_state_view(block.header.state_root)
+                    .map_err(ChainError::StoreError)?
+                    .ok_or(ChainError::ParentStateNotFound)?;
+                let (new_state_trie_witness, updated_trie) = TrieLogger::open_trie(
+                    next_view
+                        .open_working_state_trie()
+                        .map_err(ChainError::StoreError)?,
+                );
+                trie = updated_trie;
+                current_trie_witness = new_state_trie_witness;
+                next_parent_view = Some((block.header.hash(), block.header.clone(), next_view));
+            } else {
+                break;
+            }
         }
 
         used_trie_nodes.extend_from_slice(&Vec::from_iter(
@@ -4042,6 +4121,7 @@ impl Blockchain {
             execution_result,
             commit_depth,
             None,
+            None,
         )
     }
 
@@ -4052,6 +4132,7 @@ impl Blockchain {
         execution_result: BlockExecutionResult,
         commit_depth: Option<usize>,
         parent_state_root: Option<H256>,
+        expected_reorg_generation: Option<u64>,
     ) -> Result<(), ChainError> {
         // Check state root matches the one in block header
         validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
@@ -4071,7 +4152,11 @@ impl Blockchain {
         match parent_state_root {
             Some(root) => self
                 .storage
-                .store_block_updates_with_parent_state_root(update_batch, root),
+                .store_block_updates_with_parent_state_root_and_reorg_gen(
+                    update_batch,
+                    root,
+                    expected_reorg_generation,
+                ),
             None => self.storage.store_block_updates(update_batch),
         }
         .map_err(|e| e.into())
@@ -4381,6 +4466,7 @@ impl Blockchain {
             (vm, None, parent_state_view)
         };
 
+        let parent_reorg_gen = parent_state_view.as_ref().map(|v| v.reorg_generation());
         // Keep a copy of the input BAL Arc for the post-execution BAL store call below.
         // `execute_block_pipeline` takes ownership; this clone is a cheap pointer bump.
         let input_bal = bal.clone();
@@ -4486,6 +4572,7 @@ impl Blockchain {
             res,
             commit_depth,
             Some(parent_state_root),
+            parent_reorg_gen,
         );
         // Only a block whose state root checked out moves the flat state cache.
         if result.is_ok()
@@ -6595,16 +6682,12 @@ fn finalize_local_storage_account(
     Ok((prefix, trie))
 }
 
-/// Appends flat-KV leaf tombstones `(nib, Vec::new())` for any pre-wipe storage slots of
-/// `prefix` that were not re-inserted or already tombstoned in `nodes`.
-fn append_wiped_storage_tombstones(
-    wiped_storage_tombstones: &mut FxHashMap<H256, Vec<Nibbles>>,
-    prefix: H256,
-    nodes: &mut Vec<TrieNode>,
-) {
-    let Some(wiped) = wiped_storage_tombstones.remove(&prefix) else {
+/// Appends flat-KV leaf tombstones `(nib, Vec::new())` for any pre-wipe or pre-upgrade
+/// orphaned storage slots in `wiped` that were not re-inserted or already tombstoned in `nodes`.
+fn append_storage_leaf_tombstones(nodes: &mut Vec<TrieNode>, wiped: Vec<Nibbles>) {
+    if wiped.is_empty() {
         return;
-    };
+    }
     let mut present: FxHashSet<Nibbles> = nodes
         .iter()
         .filter(|(path, _)| path.is_leaf())
@@ -6615,6 +6698,19 @@ fn append_wiped_storage_tombstones(
             nodes.push((nib, Vec::new()));
         }
     }
+}
+
+/// Appends flat-KV leaf tombstones `(nib, Vec::new())` for any pre-wipe storage slots of
+/// `prefix` that were not re-inserted or already tombstoned in `nodes`.
+fn append_wiped_storage_tombstones(
+    wiped_storage_tombstones: &mut FxHashMap<H256, Vec<Nibbles>>,
+    prefix: H256,
+    nodes: &mut Vec<TrieNode>,
+) {
+    let Some(wiped) = wiped_storage_tombstones.remove(&prefix) else {
+        return;
+    };
+    append_storage_leaf_tombstones(nodes, wiped);
 }
 
 /// Commit a batch of unsharded local storage tries together via [`NodeRef::commit_many_sequential`],
@@ -8989,7 +9085,11 @@ mod tests {
         //   in both layers and MUST fall back to `state_trie.get()`.
         let blockchain = Blockchain::default_with_store(store.clone());
         let vm = blockchain
-            .new_evm(StoreVmDatabase::new(store.clone(), parent_header.clone()).expect("vm_db"))
+            .new_evm(
+                StoreVmDatabase::new_with_unshared_state_view(store.clone(), parent_header.clone())
+                    .expect("vm_db")
+                    .expect("parent state"),
+            )
             .expect("evm");
         let cache_commit_gen = store.trie_commit_generation();
         let flat_cache = Arc::new(FlatStateCache::new(
@@ -9983,7 +10083,11 @@ mod tests {
 
         let blockchain = Blockchain::default_with_store(store.clone());
         let vm = blockchain
-            .new_evm(StoreVmDatabase::new(store.clone(), parent_header.clone()).expect("vm_db"))
+            .new_evm(
+                StoreVmDatabase::new_with_unshared_state_view(store.clone(), parent_header.clone())
+                    .expect("vm_db")
+                    .expect("parent state"),
+            )
             .expect("evm");
         let cache_commit_gen = store.trie_commit_generation();
         // Attach a real `FlatStateCache` view:

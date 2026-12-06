@@ -573,11 +573,14 @@ pub struct TrieLayerCache {
     pub(crate) commit_threshold: usize,
     layers: FxHashMap<H256, LayerEntry>,
     /// Blocks that passed full execution + header-commitment validation against an in-memory
-    /// or currently-pinned state (`block_hash -> state_root`). Keyed by `block_hash` (not
-    /// `state_root`) so multiple validated blocks sharing a state root and root-preserving
-    /// blocks are each remembered independently, while unvalidated `ACCEPTED`-stashed blocks
-    /// and witness-only replays are never recorded here.
-    validated_blocks: FxHashMap<H256, H256>,
+    /// or currently-pinned state (`block_hash -> (state_root, block_number)`). Keyed by
+    /// `block_hash` (not `state_root`) so multiple validated blocks sharing a state root and
+    /// root-preserving blocks are each remembered independently, while unvalidated
+    /// `ACCEPTED`-stashed blocks and witness-only replays are never recorded here. Bounded by
+    /// `commit_threshold` / recent height window so root-preserving L2 chains cannot grow this
+    /// map unboundedly (older canonical blocks remain accepted via canonical membership).
+    validated_blocks: FxHashMap<H256, (H256, BlockNumber)>,
+    max_validated_block_number: BlockNumber,
     /// Optional in-memory overlay bridging on-disk state at the cache edge `D` to the
     /// virtual state at a deep-reorg pivot. When installed, reads that miss the layer
     /// chain consult the overlay before falling through to disk. `None` in steady state.
@@ -619,6 +622,7 @@ impl TrieLayerCache {
             index: Arc::new(FlatIndex::new()),
             layers: Default::default(),
             validated_blocks: Default::default(),
+            max_validated_block_number: 0,
             commit_threshold,
             overlay: None,
             safe_commit_root,
@@ -680,14 +684,52 @@ impl TrieLayerCache {
         self.layers.contains_key(&state_root)
     }
 
-    /// Records that `block_hash` passed full validation and produced `state_root`.
-    pub fn mark_block_validated(&mut self, block_hash: H256, state_root: H256) {
-        self.validated_blocks.insert(block_hash, state_root);
+    /// Records that `block_hash` (at `block_number`) passed full validation and produced
+    /// `state_root`, pruning stale entries beyond the supported non-canonical replay window so
+    /// root-preserving chains cannot grow `validated_blocks` unboundedly.
+    pub fn mark_block_validated(
+        &mut self,
+        block_hash: H256,
+        block_number: BlockNumber,
+        state_root: H256,
+    ) {
+        self.validated_blocks
+            .insert(block_hash, (state_root, block_number));
+        if block_number > self.max_validated_block_number {
+            self.max_validated_block_number = block_number;
+        }
+        let window = self.commit_threshold.max(128);
+        let soft_cap = window.saturating_mul(2);
+        if self.validated_blocks.len() > soft_cap {
+            let min_keep = self
+                .max_validated_block_number
+                .saturating_sub(soft_cap as u64);
+            self.validated_blocks.retain(|h, (root, num)| {
+                *h == block_hash || *num >= min_keep || self.layers.contains_key(root)
+            });
+            // Hard cap against many sibling blocks at the exact same height without layers.
+            let hard_cap = window.saturating_mul(4);
+            if self.validated_blocks.len() > hard_cap {
+                let mut by_height: Vec<(BlockNumber, H256)> = self
+                    .validated_blocks
+                    .iter()
+                    .filter(|(h, (root, _))| **h != block_hash && !self.layers.contains_key(root))
+                    .map(|(h, (_, num))| (*num, *h))
+                    .collect();
+                by_height.sort_unstable_by_key(|(num, _)| *num);
+                let excess = self.validated_blocks.len().saturating_sub(hard_cap);
+                for (_, old_hash) in by_height.into_iter().take(excess) {
+                    self.validated_blocks.remove(&old_hash);
+                }
+            }
+        }
     }
 
     /// Returns true if `block_hash` was explicitly recorded as validated at `state_root`.
     pub fn has_validated_block(&self, block_hash: H256, state_root: H256) -> bool {
-        self.validated_blocks.get(&block_hash) == Some(&state_root)
+        self.validated_blocks
+            .get(&block_hash)
+            .is_some_and(|(root, _)| *root == state_root)
     }
 
     /// Returns this cache's commit threshold. Used by the deep-reorg path so a
@@ -1016,16 +1058,20 @@ impl TrieLayerCache {
         // Resolved chains hold the layers about to be removed: drop them first, so they do not
         // outlive the removal or make `Arc::unwrap_or_clone` below copy a layer.
         self.clear_chains();
-        let mut layers_to_commit = vec![];
+        let mut layers_to_commit: Vec<(H256, TrieLayer)> = vec![];
         let mut current_state_root = state_root;
         while let Some(entry) = self.layers.remove(&current_state_root) {
             let layer = Arc::unwrap_or_clone(entry.layer);
+            let layer_root = current_state_root;
             current_state_root = layer.parent;
-            layers_to_commit.push(layer);
+            layers_to_commit.push((layer_root, layer));
         }
         // `layers_to_commit` is built by walking parent links from `state_root`,
         // so `.first()` is the newest layer (the one at `state_root` itself).
-        let top_layer_id = layers_to_commit.first()?.id;
+        let (top_layer_id, top_block_number) = {
+            let (_, top) = layers_to_commit.first()?;
+            (top.id, top.block_number)
+        };
         // older layers are useless
         let mut orphans = Vec::new();
         self.layers.retain(|_, entry| {
@@ -1035,14 +1081,17 @@ impl TrieLayerCache {
             }
             keep
         });
-        self.validated_blocks
-            .retain(|_, root| *root == state_root || self.layers.contains_key(root));
+        let min_keep = top_block_number;
+        self.validated_blocks.retain(|_, (root, num)| {
+            (*root == state_root && *num >= min_keep) || self.layers.contains_key(root)
+        });
         // Snapshots taken before this commit, including the one still published while this
         // clone writes to disk, keep the removed layers: retiring them makes their lookups
         // probe those layers directly once the index no longer names them.
         self.index.retire(
             layers_to_commit
                 .iter()
+                .map(|(_, layer)| layer)
                 .chain(orphans.iter().map(Arc::as_ref)),
         );
         drop(orphans);
@@ -1051,9 +1100,10 @@ impl TrieLayerCache {
         let committed = layers_to_commit
             .into_iter()
             .rev()
-            .map(|layer| CommittedLayer {
+            .map(|(layer_root, layer)| CommittedLayer {
                 block_number: layer.block_number,
                 block_hash: layer.block_hash,
+                state_root: layer_root,
                 parent_state_root: layer.parent,
                 nodes: layer.nodes.into_iter().collect(),
             })
@@ -1073,6 +1123,8 @@ pub struct CommittedLayer {
     pub block_number: BlockNumber,
     /// Block hash of the committed block.
     pub block_hash: H256,
+    /// Post-state root produced by the committed block.
+    pub state_root: H256,
     /// Pre-state root of the committed block (the state to return to on rollback).
     pub parent_state_root: H256,
     /// Merged trie node updates in oldest-first order, ready for a sequential disk write.
@@ -1681,6 +1733,26 @@ impl Overlay {
     /// Lowest block number covered by the overlay (= `pivot + 1`).
     pub fn to_block(&self) -> BlockNumber {
         self.to_block
+    }
+
+    /// Returns unprefixed 65-nibble leaf paths for all live (non-empty) `STORAGE_FLATKEYVALUE`
+    /// entries in this overlay under `prefix` (64 address nibbles + `16` + `17`). Used during
+    /// deep-reorg replay so orphaned pre-upgrade flat storage rows restored by the overlay are
+    /// tombstoned when the account writes new storage or wipes storage.
+    pub fn live_storage_flat_leaf_nibbles(&self, prefix: &[u8; 66]) -> Vec<Nibbles> {
+        let mut out = Vec::new();
+        for (key, value) in &self.storage_flat {
+            if key.len() > prefix.len()
+                && key.starts_with(prefix)
+                && value.as_deref().is_some_and(|bytes| !bytes.is_empty())
+            {
+                let slot_nibs = Nibbles::from_hex(key[prefix.len()..].to_vec());
+                if slot_nibs.is_leaf() {
+                    out.push(slot_nibs);
+                }
+            }
+        }
+        out
     }
 
     /// Iterates every overlay entry across the four CFs as `(cf, key, value)`. Used

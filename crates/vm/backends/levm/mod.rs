@@ -8354,22 +8354,23 @@ impl LEVM {
             ) = match parallel_result {
                 Ok(result) => result,
                 Err(parallel_err) => {
-                    // Never mask a database/backend failure behind a BAL-seeded system-contract
-                    // probe: DB errors must stay `EvmError::DB` (internal error), never `INVALID`.
-                    if matches!(parallel_err, EvmError::DB(_)) {
-                        return Err(parallel_err);
-                    }
-                    let last_tx_idx =
-                        u32::try_from(block.body.transactions.len()).unwrap_or(u32::MAX);
-                    match Self::seed_db_from_bal(
-                        db,
-                        &bal,
-                        last_tx_idx,
-                        &validation_index.accounts_by_min_index,
-                    ) {
-                        Err(e @ EvmError::DB(_)) => return Err(e),
-                        Ok(()) => {
-                            if let VMType::L1 = vm_type {
+                    // Only probe L1 post-block system contracts when parallel execution failed
+                    // with a BAL validation mismatch: never mask a database failure, a definitive
+                    // transaction/gas-limit rejection, or run an unnecessary BAL seed on L2 where
+                    // request extraction is a no-op.
+                    if matches!(vm_type, VMType::L1)
+                        && matches!(&parallel_err, EvmError::Custom(msg) if msg.starts_with("BAL validation"))
+                    {
+                        let last_tx_idx =
+                            u32::try_from(block.body.transactions.len()).unwrap_or(u32::MAX);
+                        match Self::seed_db_from_bal(
+                            db,
+                            &bal,
+                            last_tx_idx,
+                            &validation_index.accounts_by_min_index,
+                        ) {
+                            Err(e @ EvmError::DB(_)) => return Err(e),
+                            Ok(()) => {
                                 match extract_all_requests_levm(
                                     &[],
                                     db,
@@ -8384,8 +8385,8 @@ impl LEVM {
                                     _ => {}
                                 }
                             }
+                            Err(_) => {}
                         }
-                        Err(_) => {}
                     }
                     return Err(parallel_err);
                 }
@@ -10489,41 +10490,10 @@ impl LEVM {
                             }
                         }
                         None => {
-                            // No-op check: compare against pre-state code.
-                            // Try system_seed + codes cache first, then fall
-                            // back to store (consistent with balance/nonce).
-                            let code_hash = if let Some(a) = system_seed.get(&addr) {
-                                a.info.code_hash
-                            } else {
-                                store
-                                    .get_account_state(addr)
-                                    .map(|a| a.code_hash)
-                                    .map_err(|e| {
-                                        BalValidationError::Database(format!(
-                                            "DB error reading account state for {addr:?}: {e}"
-                                        ))
-                                    })?
-                            };
-                            let pre_code = if let Some(c) = codes.get(&code_hash) {
-                                c.code_bytes()
-                            } else {
-                                let c = store.get_account_code(code_hash).map_err(|e| {
-                                    BalValidationError::Database(format!(
-                                        "DB error reading account code for hash \
-                                             {code_hash:?}: {e}"
-                                    ))
-                                })?;
-                                c.code_bytes()
-                            };
-                            if *expected_code == pre_code {
-                                // Spurious no-op: BAL code change equals pre-state code
-                                // for an account absent from execution state. Reject to
-                                // match the sequential path (the state root won't catch it).
-                                return Err(BalValidationError::Mismatch(format!(
-                                    "account {addr:?} has spurious no-op BAL code change \
-                                     at index {bal_idx} for an account absent from execution state"
-                                )));
-                            }
+                            // An untouched account cannot legitimately have a BAL code change at
+                            // `bal_idx` (whether genuine or spurious no-op). Reject directly as a
+                            // BAL mismatch without querying the parent store for a potentially
+                            // newly installed system code hash (e.g. Hegota activation).
                             return Err(BalValidationError::Mismatch(format!(
                                 "account {addr:?} has BAL code change at {bal_idx} \
                                  but not in execution state"

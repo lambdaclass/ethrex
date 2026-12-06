@@ -316,8 +316,9 @@ impl LevmDatabase for DatabaseLogger {
             code_accessed.extend(
                 code_hashes
                     .iter()
-                    .filter(|h| **h != *EMPTY_KECCAK_HASH)
-                    .copied(),
+                    .zip(codes.iter())
+                    .filter(|(h, code)| code.is_some() && **h != *EMPTY_KECCAK_HASH)
+                    .map(|(h, _)| *h),
             );
         }
         Ok(codes)
@@ -352,8 +353,9 @@ impl LevmDatabase for DatabaseLogger {
             code_accessed.extend(
                 code_hashes
                     .iter()
-                    .filter(|h| **h != *EMPTY_KECCAK_HASH)
-                    .copied(),
+                    .zip(codes.iter())
+                    .filter(|(h, code)| code.is_some() && **h != *EMPTY_KECCAK_HASH)
+                    .map(|(h, _)| *h),
             );
         }
         Ok((codes, counts))

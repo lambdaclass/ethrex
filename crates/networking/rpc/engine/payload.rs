@@ -1949,6 +1949,23 @@ fn enqueue_block(
     Ok(notify_recv)
 }
 
+/// Runs `Store::is_block_validated_and_pinnable` off the Tokio worker pool so snapshot
+/// binding retries during a concurrent disk commit never block async RPC tasks.
+async fn is_block_validated_and_pinnable_async(
+    storage: &Store,
+    block_hash: BlockHash,
+    block_number: BlockNumber,
+    state_root: H256,
+) -> Result<bool, RpcErr> {
+    let storage = storage.clone();
+    tokio::task::spawn_blocking(move || {
+        storage.is_block_validated_and_pinnable(block_hash, block_number, state_root)
+    })
+    .await
+    .map_err(|e| RpcErr::Internal(format!("state validation probe task failed: {e}")))?
+    .map_err(RpcErr::from)
+}
+
 async fn try_execute_payload(
     payload_backup: PayloadBackup,
     block: Block,
@@ -1996,11 +2013,13 @@ async fn try_execute_payload(
     if let Some(known_header) = claimed_header.into_header(block_hash, storage)? {
         let is_canonical = block_number <= storage.get_latest_block_number()?
             && storage.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
-        let validated_materialized = storage.is_block_validated_and_pinnable(
+        let validated_materialized = is_block_validated_and_pinnable_async(
+            storage,
             block_hash,
             block_number,
             known_header.state_root,
-        )?;
+        )
+        .await?;
         if validated_materialized {
             return payload_status_for_existing_block(
                 &block,
@@ -2012,11 +2031,15 @@ async fn try_execute_payload(
         }
         if is_canonical {
             let parent_reachable = match &parent_header {
-                Some(parent) => storage.is_block_validated_and_pinnable(
-                    block.header.parent_hash,
-                    parent.number,
-                    parent.state_root,
-                )?,
+                Some(parent) => {
+                    is_block_validated_and_pinnable_async(
+                        storage,
+                        block.header.parent_hash,
+                        parent.number,
+                        parent.state_root,
+                    )
+                    .await?
+                }
                 None => false,
             };
             if !parent_reachable {
@@ -2063,11 +2086,13 @@ async fn try_execute_payload(
     // below as `SYNCING`, preserving existing behavior.
     if !reexecuting_canonical_block
         && let Some(parent_header) = &parent_header
-        && !storage.is_block_validated_and_pinnable(
+        && !is_block_validated_and_pinnable_async(
+            storage,
             block.header.parent_hash,
             parent_header.number,
             parent_header.state_root,
-        )?
+        )
+        .await?
     {
         debug!(
             %block_hash,

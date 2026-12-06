@@ -56,7 +56,7 @@ use lru::LruCache;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     fmt::Debug,
     hash::BuildHasher,
     io::Write,
@@ -2112,6 +2112,13 @@ pub struct Store {
     chain_config: ChainConfig,
     /// Cache for trie nodes from recent blocks.
     trie_cache: Arc<RwLock<Arc<TrieLayerCache>>>,
+    /// Serializes writers that clone-mutate-swap `trie_cache` (`apply_trie_phase1`,
+    /// `install_overlay_for_reorg`, `abort_reorg`, `clear_reorg_overlay`).
+    trie_cache_write_lock: Arc<Mutex<()>>,
+    /// Monotonic generation bumped on every deep-reorg overlay install or abort so a payload
+    /// pinned before a deep reorg can never publish its layer on top of the freshly swapped
+    /// overlay cache.
+    reorg_generation: Arc<AtomicU64>,
     /// Commits of `trie_cache` layers to disk.
     trie_commits: Arc<TrieCommits>,
     /// Channel for controlling the FlatKeyValue generator background task.
@@ -4852,7 +4859,7 @@ impl Store {
     }
 
     pub fn store_block_updates(&self, update_batch: UpdateBatch) -> Result<(), StoreError> {
-        self.apply_updates(update_batch, None, true)
+        self.apply_updates(update_batch, None, true, None)
     }
 
     /// Variant of [`Self::store_block_updates`] for witness re-execution paths that persist
@@ -4862,7 +4869,7 @@ impl Store {
         &self,
         update_batch: UpdateBatch,
     ) -> Result<(), StoreError> {
-        self.apply_updates(update_batch, None, false)
+        self.apply_updates(update_batch, None, false, None)
     }
 
     /// Variant of [`Self::store_block_updates`] when the caller already holds the first
@@ -4873,7 +4880,24 @@ impl Store {
         update_batch: UpdateBatch,
         parent_state_root: H256,
     ) -> Result<(), StoreError> {
-        self.apply_updates(update_batch, Some(parent_state_root), true)
+        self.apply_updates(update_batch, Some(parent_state_root), true, None)
+    }
+
+    /// Like [`Self::store_block_updates_with_parent_state_root`], also enforcing that no deep
+    /// reorg overlay swap or abort occurred since `expected_reorg_generation` (captured when the
+    /// parent snapshot was pinned).
+    pub fn store_block_updates_with_parent_state_root_and_reorg_gen(
+        &self,
+        update_batch: UpdateBatch,
+        parent_state_root: H256,
+        expected_reorg_generation: Option<u64>,
+    ) -> Result<(), StoreError> {
+        self.apply_updates(
+            update_batch,
+            Some(parent_state_root),
+            true,
+            expected_reorg_generation,
+        )
     }
 
     /// Compute `(parent_state_root, last_state_root, last_block_number,
@@ -4931,15 +4955,24 @@ impl Store {
         update_batch: UpdateBatch,
         parent_state_root_hint: Option<H256>,
         mark_validated: bool,
+        expected_reorg_generation: Option<u64>,
     ) -> Result<(), StoreError> {
+        if let Some(expected_gen) = expected_reorg_generation
+            && self.reorg_generation.load(Ordering::Acquire) != expected_gen
+        {
+            return Err(StoreError::Custom(
+                "deep reorg superseded pinned parent snapshot".to_string(),
+            ));
+        }
+
         let (parent_state_root, last_state_root, last_block_number, last_block_hash) =
             self.batch_state_roots(&update_batch, parent_state_root_hint)?;
 
-        let validated_blocks: Vec<(BlockHash, H256)> = if mark_validated {
+        let validated_blocks: Vec<(BlockHash, BlockNumber, H256)> = if mark_validated {
             update_batch
                 .blocks
                 .iter()
-                .map(|b| (b.hash(), b.header.state_root))
+                .map(|b| (b.hash(), b.header.number, b.header.state_root))
                 .collect()
         } else {
             Vec::new()
@@ -4985,6 +5018,13 @@ impl Store {
             // Hold `persist_tx` across staging + enqueue so `shutdown()` cannot close the
             // channel and enqueue `Shutdown` between staging and sending.
             let persist_guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
+            if let Some(expected_gen) = expected_reorg_generation
+                && self.reorg_generation.load(Ordering::Acquire) != expected_gen
+            {
+                return Err(StoreError::Custom(
+                    "deep reorg superseded pinned parent snapshot".to_string(),
+                ));
+            }
             let tx = persist_guard.as_ref().ok_or_else(|| {
                 StoreError::Custom("store persist worker is shutting down".to_string())
             })?;
@@ -5024,6 +5064,7 @@ impl Store {
                 block_number: last_block_number,
                 block_hash: last_block_hash,
                 validated_blocks,
+                expected_reorg_generation,
                 ack: None,
             }))) {
                 let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
@@ -5041,6 +5082,13 @@ impl Store {
         let (ack_tx, ack_rx) = sync_channel(1);
         {
             let persist_guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
+            if let Some(expected_gen) = expected_reorg_generation
+                && self.reorg_generation.load(Ordering::Acquire) != expected_gen
+            {
+                return Err(StoreError::Custom(
+                    "deep reorg superseded pinned parent snapshot".to_string(),
+                ));
+            }
             let tx = persist_guard.as_ref().ok_or_else(|| {
                 StoreError::Custom("store persist worker is shutting down".to_string())
             })?;
@@ -5058,6 +5106,7 @@ impl Store {
                 block_number: last_block_number,
                 block_hash: last_block_hash,
                 validated_blocks,
+                expected_reorg_generation,
                 ack: Some(ack_tx),
             }))) {
                 self.pending_trie_roots.clear(last_state_root);
@@ -5273,6 +5322,8 @@ impl Store {
                 commit_threshold,
                 safe_commit_root.clone(),
             )))),
+            trie_cache_write_lock: Arc::new(Mutex::new(())),
+            reorg_generation: Arc::new(AtomicU64::new(0)),
             trie_commits: Arc::default(),
             flatkeyvalue_control_tx: fkv_tx,
             block_data_buffer: Arc::new(RwLock::new(initial_buffer)),
@@ -5325,6 +5376,8 @@ impl Store {
         let persist_buffer = store.block_data_buffer.clone();
         let persist_recent_headers = store.recent_headers.clone();
         let persist_trie_cache = store.trie_cache.clone();
+        let persist_trie_cache_write_lock = store.trie_cache_write_lock.clone();
+        let persist_reorg_generation = store.reorg_generation.clone();
         let persist_trie_commits = store.trie_commits.clone();
         let persist_pending_roots = store.pending_trie_roots.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
@@ -5353,8 +5406,10 @@ impl Store {
                             }
                         }
                         // Build + install the trie layer; clear the read gate.
-                        if let Err(err) = apply_trie_phase1(
+                        match apply_trie_phase1(
                             &persist_trie_cache,
+                            &persist_trie_cache_write_lock,
+                            &persist_reorg_generation,
                             &persist_pending_roots,
                             bp.parent_state_root,
                             bp.child_state_root,
@@ -5363,14 +5418,29 @@ impl Store {
                             bp.account_updates,
                             bp.storage_updates,
                             bp.validated_blocks,
+                            bp.expected_reorg_generation,
                         ) {
-                            error!("persist worker trie phase-1 failed: {err}");
-                            if let Some(ack) = bp.ack {
-                                let _ = ack.send(Err(err));
-                            } else {
-                                record_flush_error(&persist_last_flush_error, err);
+                            Ok(true) => {}
+                            Ok(false) => {
+                                // Superseded by a concurrent deep-reorg overlay swap/abort:
+                                // skip layer install and commit without poisoning
+                                // `last_flush_error` for the active reorg replay.
+                                if let Some(ack) = bp.ack {
+                                    let _ = ack.send(Err(StoreError::Custom(
+                                        "deep reorg superseded pinned parent snapshot".to_string(),
+                                    )));
+                                }
+                                continue;
                             }
-                            continue;
+                            Err(err) => {
+                                error!("persist worker trie phase-1 failed: {err}");
+                                if let Some(ack) = bp.ack {
+                                    let _ = ack.send(Err(err));
+                                } else {
+                                    record_flush_error(&persist_last_flush_error, err);
+                                }
+                                continue;
+                            }
                         }
                         // Flush block data + commit bottom trie layer when due.
                         let flushed = flush_block_data(
@@ -5454,8 +5524,10 @@ impl Store {
                                             continue;
                                         }
                                     }
-                                    if let Err(err) = apply_trie_phase1(
+                                    match apply_trie_phase1(
                                         &persist_trie_cache,
+                                        &persist_trie_cache_write_lock,
+                                        &persist_reorg_generation,
                                         &persist_pending_roots,
                                         bp.parent_state_root,
                                         bp.child_state_root,
@@ -5464,14 +5536,28 @@ impl Store {
                                         bp.account_updates,
                                         bp.storage_updates,
                                         bp.validated_blocks,
+                                        bp.expected_reorg_generation,
                                     ) {
-                                        if let Some(block_ack) = bp.ack {
-                                            let _ = block_ack.send(Err(err));
-                                        } else {
-                                            record_flush_error(&persist_last_flush_error, err);
+                                        Ok(true) => {
+                                            if let Some(block_ack) = bp.ack {
+                                                let _ = block_ack.send(Ok(()));
+                                            }
                                         }
-                                    } else if let Some(block_ack) = bp.ack {
-                                        let _ = block_ack.send(Ok(()));
+                                        Ok(false) => {
+                                            if let Some(block_ack) = bp.ack {
+                                                let _ = block_ack.send(Err(StoreError::Custom(
+                                                    "deep reorg superseded pinned parent snapshot"
+                                                        .to_string(),
+                                                )));
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if let Some(block_ack) = bp.ack {
+                                                let _ = block_ack.send(Err(err));
+                                            } else {
+                                                record_flush_error(&persist_last_flush_error, err);
+                                            }
+                                        }
                                     }
                                 }
                                 PersistMessage::Ping(ping_ack) => {
@@ -7227,6 +7313,9 @@ impl Store {
         state_root: H256,
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
+        if state_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
         // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
         // and no deep-reorg overlay serves `state_root`.
         if self.fkv_complete.load(Ordering::Acquire) {
@@ -8960,6 +9049,9 @@ impl Store {
         if !wait_if_pending && self.pending_trie_roots.is_pending(state_root)? {
             return Ok(None);
         }
+        // Capture `reorg_generation` before binding `trie_cache` so any deep-reorg overlay swap
+        // or abort that happens concurrently or later advances past this generation.
+        let reorg_generation = self.reorg_generation.load(Ordering::Acquire);
         // The empty state holds no accounts or slots; never consult the flat-KV tables or
         // disk layers for it (disk may hold a newer, non-empty state).
         if state_root == EMPTY_TRIE_HASH {
@@ -8987,6 +9079,7 @@ impl Store {
                 cache,
                 last_written,
                 commit_generation,
+                reorg_generation,
                 flat_bound: false,
                 fkv_complete: false,
                 state_trie,
@@ -9037,6 +9130,7 @@ impl Store {
             cache,
             last_written,
             commit_generation,
+            reorg_generation,
             flat_bound,
             fkv_complete: flat_bound && fkv_complete,
             state_trie,
@@ -9184,10 +9278,17 @@ impl Store {
             TrieLayerCache::new_with_safe_commit(threshold, self.safe_commit_root.clone());
         fresh.set_overlay(Arc::new(overlay));
 
-        // Wait for the persist worker to be idle before swapping the cache (see
-        // [`Self::rendezvous_persist_worker`]).
+        // Bump `reorg_generation` BEFORE the rendezvous ping so any payload pinned before this
+        // reorg is rejected both in `apply_updates` and in `apply_trie_phase1`, then wait for
+        // the persist worker to drain prior work and serialize the cache swap under
+        // `trie_cache_write_lock`.
+        self.reorg_generation.fetch_add(1, Ordering::AcqRel);
         self.rendezvous_persist_worker("install_overlay_for_reorg")?;
 
+        let _write_guard = self
+            .trie_cache_write_lock
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         *guard = Arc::new(fresh);
         Ok(())
@@ -9275,6 +9376,10 @@ impl Store {
     /// reconciliation path after the first new-chain commit folds
     /// the overlay into disk. Idempotent.
     pub fn clear_reorg_overlay(&self) -> Result<(), StoreError> {
+        let _write_guard = self
+            .trie_cache_write_lock
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         let mut updated = (**guard).clone();
         updated.clear_overlay();
@@ -9295,7 +9400,12 @@ impl Store {
         // write-back could install a side-chain layer into the fresh cache with
         // no overlay underneath — reads at that root would then cascade into
         // old-chain disk state.
+        self.reorg_generation.fetch_add(1, Ordering::AcqRel);
         self.rendezvous_persist_worker("abort_reorg")?;
+        let _write_guard = self
+            .trie_cache_write_lock
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         let threshold = guard.commit_threshold();
         *guard = Arc::new(TrieLayerCache::new_with_safe_commit(
@@ -9908,9 +10018,12 @@ struct BlockPersist {
     block_number: BlockNumber,
     /// Hash of the block whose layer this update represents (see `block_number`).
     block_hash: H256,
-    /// `(block_hash, state_root)` pairs in this batch that passed full block validation
-    /// (empty for witness-only re-execution writes).
-    validated_blocks: Vec<(BlockHash, H256)>,
+    /// `(block_hash, block_number, state_root)` tuples in this batch that passed full block
+    /// validation (empty for witness-only re-execution writes).
+    validated_blocks: Vec<(BlockHash, BlockNumber, H256)>,
+    /// If `Some(gen)`, the persist worker skips mutating `trie_cache` when `reorg_generation`
+    /// has moved past `gen` (a deep-reorg overlay swap/abort superseded this payload's parent).
+    expected_reorg_generation: Option<u64>,
     ack: Option<std::sync::mpsc::SyncSender<Result<(), StoreError>>>,
 }
 
@@ -10051,7 +10164,9 @@ type TrieNodesUpdate = Vec<(Nibbles, Vec<u8>)>;
 struct PendingTrieRoots {
     /// Fast-path: when zero, nothing is in flight and readers skip the lock.
     count: AtomicUsize,
-    roots: Mutex<HashSet<H256>>,
+    /// Reference-counted per-root pending installs so two concurrent sibling blocks sharing
+    /// the same post-state root do not unblock readers until BOTH installs have published.
+    roots: Mutex<HashMap<H256, usize>>,
     ready: Condvar,
 }
 
@@ -10061,23 +10176,29 @@ impl PendingTrieRoots {
     /// can advance to `root` (so any reader that can reference it sees it pending).
     fn register(&self, root: H256) -> Result<(), StoreError> {
         let mut roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
-        if roots.insert(root) {
-            self.count.fetch_add(1, Ordering::Release);
-        }
+        let entry = roots.entry(root).or_insert(0);
+        *entry = entry.saturating_add(1);
+        self.count.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
-    /// Mark `root` as installed and wake any waiting readers. MUST be called only
-    /// after the layer is swapped into `trie_cache`, so a woken reader sees it.
-    /// Best-effort: a poisoned lock means a reader's `wait_until_ready` also errors,
-    /// so no reader deadlocks.
+    /// Mark one in-flight install for `root` as complete and wake waiting readers once the
+    /// reference count reaches zero. MUST be called only after the layer is swapped into
+    /// `trie_cache`, so a woken reader sees it. Best-effort: a poisoned lock means a reader's
+    /// `wait_until_ready` also errors, so no reader deadlocks.
     fn clear(&self, root: H256) {
         let Ok(mut roots) = self.roots.lock() else {
             return;
         };
-        if roots.remove(&root) {
-            self.count.fetch_sub(1, Ordering::Release);
-            self.ready.notify_all();
+        if let Some(cnt) = roots.get_mut(&root) {
+            if *cnt > 1 {
+                *cnt -= 1;
+                self.count.fetch_sub(1, Ordering::Release);
+            } else {
+                roots.remove(&root);
+                self.count.fetch_sub(1, Ordering::Release);
+                self.ready.notify_all();
+            }
         }
     }
 
@@ -10087,7 +10208,7 @@ impl PendingTrieRoots {
             return Ok(false);
         }
         let roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
-        Ok(roots.contains(&root))
+        Ok(roots.contains_key(&root))
     }
 
     /// Block until `root` is no longer in-flight (its layer is installed). Returns
@@ -10097,7 +10218,7 @@ impl PendingTrieRoots {
             return Ok(());
         }
         let mut roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
-        while roots.contains(&root) {
+        while roots.contains_key(&root) {
             roots = self.ready.wait(roots).map_err(|_| StoreError::LockError)?;
         }
         Ok(())
@@ -10114,7 +10235,7 @@ impl PendingTrieRoots {
             return Ok(true);
         }
         let mut roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
-        while roots.contains(&root) {
+        while roots.contains_key(&root) {
             if is_cancelled() {
                 return Ok(false);
             }
@@ -10128,11 +10249,14 @@ impl PendingTrieRoots {
     }
 }
 
-/// Scans `STORAGE_FLATKEYVALUE` on `read_view` for any live flat rows under `hashed_address`
-/// (e.g. orphaned rows left behind by a pre-upgrade storage wipe) and returns their unprefixed
-/// 65-nibble storage leaf keys so writers can emit tombstones for any slot not overwritten.
-fn collect_flat_storage_leaf_nibbles(
+/// Scans `STORAGE_FLATKEYVALUE` on `read_view` (and, when active for the caller's state root,
+/// live entries in `overlay`) for any live flat rows under `hashed_address` (e.g. orphaned rows
+/// left behind by a pre-upgrade storage wipe or restored by a deep-reorg overlay) and returns
+/// their unprefixed 65-nibble storage leaf keys so writers can emit tombstones for any slot not
+/// overwritten.
+fn collect_flat_storage_leaf_nibbles_with_overlay(
     read_view: &dyn StorageReadView,
+    overlay: Option<&Overlay>,
     hashed_address: H256,
 ) -> Result<Vec<Nibbles>, StoreError> {
     let mut prefix = [0u8; 66];
@@ -10155,7 +10279,29 @@ fn collect_flat_storage_leaf_nibbles(
             }
         }
     }
+    if let Some(overlay) = overlay {
+        let ov_nibs = overlay.live_storage_flat_leaf_nibbles(&prefix);
+        if !ov_nibs.is_empty() {
+            if out.is_empty() {
+                out = ov_nibs;
+            } else {
+                let mut seen: SeededHashSet<Nibbles> = out.iter().cloned().collect();
+                for nib in ov_nibs {
+                    if seen.insert(nib.clone()) {
+                        out.push(nib);
+                    }
+                }
+            }
+        }
+    }
     Ok(out)
+}
+
+fn collect_flat_storage_leaf_nibbles(
+    read_view: &dyn StorageReadView,
+    hashed_address: H256,
+) -> Result<Vec<Nibbles>, StoreError> {
+    collect_flat_storage_leaf_nibbles_with_overlay(read_view, None, hashed_address)
 }
 
 /// Extends `dst` with `Nibbles::from_bytes(&path)` for each `path` in `paths`, deduplicating
@@ -10359,12 +10505,22 @@ impl TrieReadContext {
     }
 
     /// Collects any live `STORAGE_FLATKEYVALUE` leaf keys under `account_hash` from this
-    /// context's pinned `read_view` so writers can tombstone pre-upgrade orphaned flat rows.
+    /// context's pinned `read_view` (and any active deep-reorg overlay serving `self.state_root`)
+    /// so writers can tombstone pre-upgrade orphaned flat rows.
     pub fn collect_flat_storage_leaf_nibbles(
         &self,
         account_hash: H256,
     ) -> Result<Vec<Nibbles>, StoreError> {
-        collect_flat_storage_leaf_nibbles(self.read_view.as_ref(), account_hash)
+        let overlay = self
+            .cache
+            .overlay_serves(self.state_root)
+            .then(|| self.cache.overlay().map(Arc::as_ref))
+            .flatten();
+        collect_flat_storage_leaf_nibbles_with_overlay(
+            self.read_view.as_ref(),
+            overlay,
+            account_hash,
+        )
     }
 }
 
@@ -10388,6 +10544,8 @@ struct PinnedState {
     last_written: Vec<u8>,
     /// Disk commit generation captured when this pinned snapshot was bound.
     commit_generation: u64,
+    /// Deep-reorg generation observed when this pinned snapshot was bound.
+    reorg_generation: u64,
     /// Whether `(read_view, cache, last_written)` was bound via `bind_flat_reads` and is
     /// therefore proven consistent for direct flat-KV reads (both point and batch).
     flat_bound: bool,
@@ -10550,13 +10708,29 @@ impl StateView {
         )
     }
 
+    /// Deep-reorg generation observed when this pinned view was bound.
+    pub fn reorg_generation(&self) -> u64 {
+        self.pinned.reorg_generation
+    }
+
     /// Collects any live `STORAGE_FLATKEYVALUE` leaf keys under `hashed_address` from this
-    /// view's pinned snapshot so writers can tombstone pre-upgrade orphaned flat rows.
+    /// view's pinned snapshot (and any active deep-reorg overlay serving this state root) so
+    /// writers can tombstone pre-upgrade orphaned flat rows.
     pub fn collect_flat_storage_leaf_nibbles(
         &self,
         hashed_address: H256,
     ) -> Result<Vec<Nibbles>, StoreError> {
-        collect_flat_storage_leaf_nibbles(self.pinned.read_view.as_ref(), hashed_address)
+        let overlay = self
+            .pinned
+            .cache
+            .overlay_serves(self.pinned.state_root)
+            .then(|| self.pinned.cache.overlay().map(Arc::as_ref))
+            .flatten();
+        collect_flat_storage_leaf_nibbles_with_overlay(
+            self.pinned.read_view.as_ref(),
+            overlay,
+            hashed_address,
+        )
     }
 
     /// The value of `address`'s storage slot `storage_key`, for a caller that already
@@ -10571,10 +10745,13 @@ impl StateView {
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
         let pinned = &self.pinned;
+        let reads = pinned.reads.as_ref();
         if pinned.state_root == EMPTY_TRIE_HASH || storage_root == EMPTY_TRIE_HASH {
+            if let Some(reads) = reads {
+                reads.remember_slot((address, storage_key), None);
+            }
             return Ok(None);
         }
-        let reads = pinned.reads.as_ref();
         if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
             return Ok(value);
         }
@@ -10662,6 +10839,10 @@ impl StateView {
     }
 
     /// The value of `address`'s storage slot `storage_key`, or `None` if unset.
+    ///
+    /// Resolves `address` in this pinned view and delegates to [`Self::storage_at_with_root`] so
+    /// an account whose `storage_root == EMPTY_TRIE_HASH` never exposes orphaned pre-upgrade rows
+    /// in `STORAGE_FLATKEYVALUE`.
     pub fn storage_at(
         &self,
         address: Address,
@@ -10671,19 +10852,18 @@ impl StateView {
         if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
             return Ok(value);
         }
-        let pinned = &self.pinned;
-        let value = self.store.storage_at_with(
-            pinned.state_root,
+        let Some(account) = self.account_state(address)? else {
+            if let Some(reads) = reads {
+                reads.remember_slot((address, storage_key), None);
+            }
+            return Ok(None);
+        };
+        self.storage_at_with_root(
             address,
+            hash_address_fixed(&address),
+            account.storage_root,
             storage_key,
-            pinned.read_view.clone(),
-            pinned.cache.clone(),
-            pinned.last_written.clone(),
-        )?;
-        if let Some(reads) = reads {
-            reads.remember_slot((address, storage_key), value);
-        }
-        Ok(value)
+        )
     }
 }
 
@@ -10919,9 +11099,15 @@ fn release_off_thread(pinned: Option<Arc<PinnedState>>) {
 /// Build the trie diff-layer, RCU-swap it into `trie_cache`, then clear the
 /// pending root. Swap MUST precede the clear so a woken reader sees the layer.
 /// On swap failure the root is still cleared so gated readers error, not deadlock.
+///
+/// Returns `Ok(false)` (leaving `trie_cache` untouched) if `expected_reorg_generation` is
+/// `Some(gen)` and `reorg_generation` has already moved past `gen` due to a deep-reorg overlay
+/// swap or abort.
 #[allow(clippy::too_many_arguments)]
 fn apply_trie_phase1(
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+    trie_cache_write_lock: &Mutex<()>,
+    reorg_generation: &AtomicU64,
     pending_roots: &PendingTrieRoots,
     parent_state_root: H256,
     child_state_root: H256,
@@ -10929,9 +11115,10 @@ fn apply_trie_phase1(
     block_hash: H256,
     account_updates: TrieNodesUpdate,
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
-    validated_blocks: Vec<(BlockHash, H256)>,
-) -> Result<(), StoreError> {
-    let build: Result<(), StoreError> = (|| {
+    validated_blocks: Vec<(BlockHash, BlockNumber, H256)>,
+    expected_reorg_generation: Option<u64>,
+) -> Result<bool, StoreError> {
+    let build: Result<bool, StoreError> = (|| {
         let total_nodes = account_updates.len().saturating_add(
             storage_updates
                 .iter()
@@ -10950,6 +11137,14 @@ fn apply_trie_phase1(
             }
         }
         new_layer.extend(account_updates);
+        let _write_guard = trie_cache_write_lock
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        if let Some(expected_gen) = expected_reorg_generation
+            && reorg_generation.load(Ordering::Acquire) != expected_gen
+        {
+            return Ok(false);
+        }
         let trie = trie_cache
             .read()
             .map_err(|_| StoreError::LockError)?
@@ -10962,11 +11157,11 @@ fn apply_trie_phase1(
             block_hash,
             new_layer,
         );
-        for (validated_hash, validated_root) in validated_blocks {
-            trie_mut.mark_block_validated(validated_hash, validated_root);
+        for (validated_hash, validated_number, validated_root) in validated_blocks {
+            trie_mut.mark_block_validated(validated_hash, validated_number, validated_root);
         }
         *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
-        Ok(())
+        Ok(true)
     })();
     // Always clear the pending root, whether or not the swap succeeded: on success
     // readers see the installed layer; on failure (poisoning) the lock is poisoned
@@ -11426,8 +11621,29 @@ fn commit_to_disk(
         // by its own COMMITTED block, not the in-flight block whose insertion triggered this
         // commit (that block commits later, one cadence behind).
         if journal_layer {
+            // If two validated siblings share `layer.state_root` (e.g. differing only in
+            // `extraData`), `put_batch` retained the first sibling's layer. Prefer the canonical
+            // block hash at `layer.block_number` when it is validated at `layer.state_root` so
+            // the journal entry's identity always matches `CANONICAL_BLOCK_HASHES`.
+            let entry_block_hash = match read_view
+                .get(CANONICAL_BLOCK_HASHES, &layer.block_number.to_le_bytes())
+                .and_then(|opt| {
+                    opt.map(|bytes| H256::decode(&bytes).map_err(StoreError::from))
+                        .transpose()
+                }) {
+                Ok(Some(canonical_hash))
+                    if trie.has_validated_block(canonical_hash, layer.state_root) =>
+                {
+                    canonical_hash
+                }
+                Ok(_) => layer.block_hash,
+                Err(err) => {
+                    result = Err(err);
+                    break 'layers;
+                }
+            };
             let entry = JournalEntry {
-                block_hash: layer.block_hash,
+                block_hash: entry_block_hash,
                 parent_state_root: layer.parent_state_root,
                 account_trie_diff: journal_account_trie,
                 storage_trie_diff: journal_storage_trie,
@@ -16114,8 +16330,8 @@ mod state_view_tests {
             let mut guard = store.trie_cache.write().unwrap();
             let mut updated = (**guard).clone();
             updated.put_batch(canon_1, fork_b1, 3, fork_b1_hash, b1_nodes);
-            updated.mark_block_validated(fork_b1_hash, fork_b1);
-            updated.mark_block_validated(fork_b2_hash, fork_b1);
+            updated.mark_block_validated(fork_b1_hash, 3, fork_b1);
+            updated.mark_block_validated(fork_b2_hash, 3, fork_b1);
             *guard = Arc::new(updated);
         }
         assert!(

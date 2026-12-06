@@ -618,16 +618,26 @@ pub(crate) fn merge_cumulative_update(entry: &mut AccountUpdate, update: Account
             entry.removed = false;
             entry.removed_storage = true;
             entry.added_storage.clear();
+            if entry.info.is_none() {
+                entry.info = Some(ethrex_common::types::AccountInfo {
+                    code_hash: code.hash,
+                    ..ethrex_common::types::AccountInfo::default()
+                });
+            }
             cleared = true;
         }
         entry.code = Some(code);
     }
     if !update.added_storage.is_empty() && entry.removed {
-        // Storage-only update after deletion: clear the tombstone so witness replay
-        // applies the new slots to a fresh account (matching the ordered batch writer).
+        // Storage-only update after deletion: clear the tombstone and initialize default
+        // account metadata so witness replay starts from a fresh account rather than
+        // inheriting the deleted parent account's nonce/balance/code_hash.
         entry.removed = false;
         entry.removed_storage = true;
         entry.added_storage.clear();
+        if entry.info.is_none() {
+            entry.info = Some(ethrex_common::types::AccountInfo::default());
+        }
         cleared = true;
     }
     entry.added_storage.extend(update.added_storage);
@@ -940,7 +950,7 @@ impl StoreVmDatabase {
         Ok(Some(Self::from_state_view(store, block_header, view)))
     }
 
-    fn from_state_view(
+    pub(crate) fn from_state_view(
         store: Store,
         block_header: BlockHeader,
         view: ethrex_storage::StateView,
@@ -1013,6 +1023,14 @@ impl StoreVmDatabase {
             .copied()
         {
             return Ok(entry);
+        }
+
+        if self.state_root == *EMPTY_TRIE_HASH {
+            self.account_state_cache
+                .write()
+                .map_err(|_| EvmError::Custom("LockError".to_string()))?
+                .insert(address, None);
+            return Ok(None);
         }
 
         let loaded = match &self.state_view {
@@ -1277,7 +1295,9 @@ impl StoreVmDatabase {
 
 impl VmDatabase for StoreVmDatabase {
     fn certifies_storage_roots(&self) -> bool {
-        true
+        // Only certify storage roots when backed by a pinned `StateView` so an unpinned
+        // fallback reader can never certify a root observed across concurrent live commits.
+        self.state_view.is_some()
     }
 
     fn code_cache_budget_bytes(&self) -> u64 {
@@ -3039,7 +3059,9 @@ mod rooted_read_tests {
         assert_ne!(contract_state.storage_root, *EMPTY_TRIE_HASH);
         let slot = H256::from_low_u64_be(2);
 
-        let db = StoreVmDatabase::new(store.clone(), header.clone()).expect("state exists");
+        let db = StoreVmDatabase::new_with_unshared_state_view(store.clone(), header.clone())
+            .expect("state reads")
+            .expect("state exists");
         let lookups = db.account_state_cache.clone();
         let inner: Arc<dyn LevmDatabase> = Arc::new(Box::new(db) as DynVmDatabase);
         let cache = CachingDatabase::new(inner, false);
@@ -3126,6 +3148,10 @@ mod rooted_read_tests {
         assert!(merge_cumulative_update(&mut entry, storage_only));
         assert!(!entry.removed);
         assert!(entry.removed_storage);
+        assert_eq!(
+            entry.info,
+            Some(ethrex_common::types::AccountInfo::default())
+        );
         assert_eq!(entry.added_storage.get(&slot), Some(&U256::from(99)));
 
         // Code-only update after a deletion must also clear `removed` and preserve the code.
@@ -3145,6 +3171,13 @@ mod rooted_read_tests {
         assert!(merge_cumulative_update(&mut entry2, code_only));
         assert!(!entry2.removed);
         assert!(entry2.removed_storage);
+        assert_eq!(
+            entry2.info,
+            Some(ethrex_common::types::AccountInfo {
+                code_hash: code.hash,
+                ..ethrex_common::types::AccountInfo::default()
+            })
+        );
         assert_eq!(entry2.code.as_ref().map(|c| c.hash), Some(code.hash));
     }
 }
