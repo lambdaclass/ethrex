@@ -1858,6 +1858,24 @@ fn parse_low_compaction_priority(raw: Option<&str>) -> bool {
     }
 }
 
+/// Parses `ETHREX_ROCKSDB_RIBBON_FILTER` (default `true`).
+fn parse_ribbon_filter(raw: Option<&str>) -> bool {
+    match raw {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            value => {
+                warn!(
+                    value,
+                    "Ignoring unparseable ETHREX_ROCKSDB_RIBBON_FILTER; expected 1/0, true/false, yes/no, or on/off"
+                );
+                true
+            }
+        },
+        None => true,
+    }
+}
+
 impl RocksDBBackend {
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
         // Rocksdb optimizations options
@@ -2032,6 +2050,35 @@ impl RocksDBBackend {
             block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
         };
 
+        // Hybrid Ribbon filter policy for the 4 large account/storage trie and flat-KV CFs:
+        // fast Bloom on all non-bottommost levels (L0..L5, covering memtable flushes, L0→base
+        // dynamic-level drain compactions whenever the dynamic base level is above L6, and hot
+        // upper levels) and Standard128 Ribbon on the bottommost level L6
+        // (`(ROCKSDB_NUM_LEVELS - 1) as i32`, which holds ~90–94% of mainnet state/trie bytes
+        // under `level_compaction_dynamic_level_bytes = true`). Whenever L6 is the current
+        // dynamic base level (e.g. a fresh or shrunken CF with L6 <= 256 MiB and no upper levels),
+        // L0 drain compacts directly to L6 and builds Ribbon; once L6 exceeds 256 MiB and upper
+        // levels open, L0 drain runs exclusively on Bloom. Ribbon trims L6 filter memory by ~28%
+        // for the same 10-bit Bloom FP rate, freeing space in the bounded HyperClockCache without
+        // slowing steady-state L0 drain. Only newly compacted L6 SSTs use Ribbon; mixed
+        // Bloom/Ribbon reads and rollback to Bloom-configured binaries (within the existing
+        // RocksDB >= 8.6.0 `format_version = 6` and `STORE_SCHEMA_VERSION` floor) work seamlessly
+        // via `BuiltinFilterPolicy` (`CompatibilityName() == "rocksdb.BuiltinBloomFilter"`).
+        // Opt out back to plain 10-bit Bloom on all levels via `ETHREX_ROCKSDB_RIBBON_FILTER=0`.
+        let use_ribbon_filter = parse_ribbon_filter(
+            std::env::var("ETHREX_ROCKSDB_RIBBON_FILTER")
+                .ok()
+                .as_deref(),
+        );
+        let configure_state_filter = |block_opts: &mut BlockBasedOptions| {
+            if use_ribbon_filter {
+                block_opts.set_hybrid_ribbon_filter(10.0, (ROCKSDB_NUM_LEVELS - 1) as i32);
+                block_opts.set_optimize_filters_for_memory(true);
+            } else {
+                block_opts.set_bloom_filter(10.0, false); // 10 bits per key
+            }
+        };
+
         let mut cf_descriptors = Vec::new();
         for cf_name in &all_cfs_to_open {
             let mut cf_opts = Options::default();
@@ -2129,7 +2176,7 @@ impl RocksDBBackend {
 
                     let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
-                    block_opts.set_bloom_filter(10.0, false); // 10 bits per key
+                    configure_state_filter(&mut block_opts);
                     configure_block_cache(&mut block_opts);
                     cf_opts.set_block_based_table_factory(&block_opts);
                 }
@@ -2146,7 +2193,7 @@ impl RocksDBBackend {
 
                     let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
-                    block_opts.set_bloom_filter(10.0, false); // 10 bits per key
+                    configure_state_filter(&mut block_opts);
                     configure_block_cache(&mut block_opts);
                     cf_opts.set_block_based_table_factory(&block_opts);
                 }
@@ -5426,68 +5473,9 @@ pub(crate) mod tests {
                     .collect()
             };
 
-        // Decodes a RocksDB varint64 from `buf[*pos..]`.
-        fn read_varint64(buf: &[u8], pos: &mut usize) -> u64 {
-            let mut result = 0u64;
-            let mut shift = 0u32;
-            loop {
-                let b = buf[*pos];
-                *pos += 1;
-                result |= u64::from(b & 0x7f) << shift;
-                if b & 0x80 == 0 {
-                    return result;
-                }
-                shift += 7;
-                assert!(shift < 64, "malformed varint64");
-            }
-        }
-
-        // Decodes key-value entries from an uncompressed RocksDB BlockBasedTable block
-        // (metaindex or properties block).
-        fn decode_uncompressed_block(block: &[u8]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
-            let num_restarts =
-                u32::from_le_bytes(block[block.len() - 4..].try_into().unwrap()) as usize;
-            let entries_end = block.len() - 4 - 4 * num_restarts;
-            let mut pos = 0usize;
-            let mut key = Vec::new();
-            let mut map = std::collections::BTreeMap::new();
-            while pos < entries_end {
-                let shared = read_varint64(block, &mut pos) as usize;
-                let non_shared = read_varint64(block, &mut pos) as usize;
-                let val_len = read_varint64(block, &mut pos) as usize;
-                key.truncate(shared);
-                key.extend_from_slice(&block[pos..pos + non_shared]);
-                pos += non_shared;
-                let val = block[pos..pos + val_len].to_vec();
-                pos += val_len;
-                map.insert(key.clone(), val);
-            }
-            map
-        }
-
         // Reads the `rocksdb.properties` block from a BlockBasedTable SST (format_version >= 1).
         fn read_sst_properties(sst: &[u8]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
-            const FOOTER_SIZE: usize = 53;
-            const BLOCK_TRAILER_SIZE: usize = 5;
-            const BLOCK_BASED_TABLE_MAGIC: u64 = 0x88e2_41b7_85f4_cff7;
-            let footer = &sst[sst.len() - FOOTER_SIZE..];
-            assert_eq!(
-                u64::from_le_bytes(footer[45..53].try_into().unwrap()),
-                BLOCK_BASED_TABLE_MAGIC,
-                "expected BlockBasedTable SST magic number"
-            );
-            let format_version = u32::from_le_bytes(footer[41..45].try_into().unwrap());
-            let (meta_offset, meta_size) = if format_version >= 6 {
-                let size = u32::from_le_bytes(footer[13..17].try_into().unwrap()) as usize;
-                let offset = sst.len() - FOOTER_SIZE - BLOCK_TRAILER_SIZE - size;
-                (offset, size)
-            } else {
-                let mut pos = 1usize;
-                let offset = read_varint64(footer, &mut pos) as usize;
-                let size = read_varint64(footer, &mut pos) as usize;
-                (offset, size)
-            };
-            let metaindex = decode_uncompressed_block(&sst[meta_offset..meta_offset + meta_size]);
+            let metaindex = read_sst_metaindex(sst);
             let props_handle = metaindex
                 .get(b"rocksdb.properties".as_slice())
                 .expect("missing rocksdb.properties entry in SST metaindex");
@@ -6145,5 +6133,458 @@ pub(crate) mod tests {
         }
 
         println!("ROCKSDB_LOW_PRIO_CHILD_OK:{mode}");
+    }
+
+    /// `ETHREX_ROCKSDB_RIBBON_FILTER` defaults to `true` and parses standard bool forms.
+    #[test]
+    fn ribbon_filter_env_parser_handles_defaults_and_overrides() {
+        assert!(parse_ribbon_filter(None));
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(parse_ribbon_filter(Some(truthy)), "{truthy}");
+        }
+        for falsy in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(!parse_ribbon_filter(Some(falsy)), "{falsy}");
+        }
+        assert!(parse_ribbon_filter(Some("maybe")));
+    }
+
+    /// Account/storage trie and flat-KV CFs use hybrid Ribbon filters on the bottommost level L6
+    /// (Bloom on L0–L5, Standard128 Ribbon on L6) with `optimize_filters_for_memory=true` by
+    /// default, while `ETHREX_ROCKSDB_RIBBON_FILTER=0` falls back to plain Bloom on all levels.
+    ///
+    /// Verifies physical on-disk SST filter trailers (`0xff` = FastLocalBloom on legacy/L0/opt-out,
+    /// `0xfe` = Standard128Ribbon on L6), mixed Bloom + Ribbon SST reads, `open_read_only`, and
+    /// rollback to an independent Bloom-only RocksDB opener that actively prunes in-range misses
+    /// via the Ribbon filter (`rocksdb.bloom.filter.useful`).
+    #[test]
+    fn state_and_trie_cfs_use_hybrid_ribbon_filter_with_mixed_sst_and_bloom_rollback() {
+        const CHILD_MODE_ENV: &str = "ETHREX_TEST_ROCKSDB_RIBBON_CHILD";
+        const BLOOM_TRAILER_MARKER: u8 = 0xff; // char{-1}: FastLocalBloom
+        const RIBBON_TRAILER_MARKER: u8 = 0xfe; // char{-2}: Standard128Ribbon
+
+        let Some(mode) = std::env::var(CHILD_MODE_ENV).ok() else {
+            let exe = std::env::current_exe().unwrap();
+            for (mode, env_val) in [("enabled", "1"), ("disabled", "0")] {
+                let output = std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "backend::rocksdb::tests::state_and_trie_cfs_use_hybrid_ribbon_filter_with_mixed_sst_and_bloom_rollback",
+                        "--nocapture",
+                    ])
+                    .env(CHILD_MODE_ENV, mode)
+                    .env("ETHREX_ROCKSDB_RIBBON_FILTER", env_val)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success(),
+                    "child process ({mode}) failed:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                );
+                let marker = format!("ROCKSDB_RIBBON_CHILD_OK:{mode}");
+                assert!(
+                    stdout.contains(&marker),
+                    "child process ({mode}) did not execute test body (missing {marker}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                );
+            }
+            return;
+        };
+
+        let expect_ribbon = match mode.as_str() {
+            "enabled" => true,
+            "disabled" => false,
+            other => panic!("unexpected {CHILD_MODE_ENV}={other}"),
+        };
+
+        /// Reads the physical `(filter_size, filter_type_marker)` from an uncompressed SST's
+        /// `fullfilter.rocksdb.BuiltinBloomFilter` block (`0xff` = FastLocalBloom, `0xfe` =
+        /// Standard128Ribbon).
+        fn read_sst_filter_marker(sst: &[u8]) -> (usize, u8) {
+            let metaindex = read_sst_metaindex(sst);
+            let filter_handle = metaindex
+                .get(b"fullfilter.rocksdb.BuiltinBloomFilter".as_slice())
+                .expect("missing fullfilter.rocksdb.BuiltinBloomFilter in SST metaindex");
+            let mut hpos = 0usize;
+            let filter_offset = read_varint64(filter_handle, &mut hpos) as usize;
+            let filter_size = read_varint64(filter_handle, &mut hpos) as usize;
+            assert!(filter_size > 5, "filter block too short: {filter_size}");
+            (filter_size, sst[filter_offset + filter_size - 5])
+        }
+
+        let sst_files = |dir_path: &Path| -> std::collections::BTreeSet<std::path::PathBuf> {
+            std::fs::read_dir(dir_path)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "sst"))
+                .collect()
+        };
+
+        let make_key = |prefix: u8, i: u32| -> [u8; 64] {
+            let mut key = [prefix; 64];
+            key[60..64].copy_from_slice(&i.to_be_bytes());
+            key
+        };
+
+        let open_bloom_only_db = |path: &Path,
+                                  enable_stats: bool|
+         -> (DBWithThreadMode<MultiThreaded>, Options) {
+            let mut opts = Options::default();
+            opts.create_if_missing(true);
+            opts.create_missing_column_families(true);
+            if enable_stats {
+                opts.enable_statistics();
+            }
+            let existing = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, path)
+                .unwrap_or_else(|_| vec!["default".to_string()]);
+            let mut cf_names: HashSet<String> = existing.into_iter().collect();
+            cf_names.extend(TABLES.iter().map(|t| (*t).to_string()));
+            let descriptors: Vec<ColumnFamilyDescriptor> = cf_names
+                .into_iter()
+                .map(|name| {
+                    let mut cf_opts = Options::default();
+                    cf_opts.set_compression_type(rocksdb::DBCompressionType::None);
+                    if name == TRANSACTION_LOCATIONS {
+                        cf_opts.set_merge_operator_associative(
+                            "tx_locations_merge",
+                            tx_locations_merge_op,
+                        );
+                    }
+                    let mut block_opts = BlockBasedOptions::default();
+                    block_opts.set_bloom_filter(10.0, false);
+                    cf_opts.set_block_based_table_factory(&block_opts);
+                    ColumnFamilyDescriptor::new(name, cf_opts)
+                })
+                .collect();
+            let db =
+                DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(&opts, path, descriptors)
+                    .unwrap();
+            (db, opts)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_count = 512u32;
+        let new_count = 512u32;
+
+        // 1. Seed a legacy Bloom-only DB with an L6 SST in STORAGE_FLATKEYVALUE (keys 0x10..).
+        let legacy_bloom_size: usize;
+        {
+            let (raw, _opts) = open_bloom_only_db(dir.path(), false);
+            let cf = raw.cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+            for i in 0..legacy_count {
+                raw.put_cf(&cf, make_key(0x10, i * 2), format!("legacy-{i}").as_bytes())
+                    .unwrap();
+            }
+            raw.flush_cf(&cf).unwrap();
+            raw.compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
+        }
+        let legacy_ssts = sst_files(dir.path());
+        assert_eq!(legacy_ssts.len(), 1);
+        let legacy_bytes = std::fs::read(legacy_ssts.iter().next().unwrap()).unwrap();
+        let (bloom_size, legacy_marker) = read_sst_filter_marker(&legacy_bytes);
+        legacy_bloom_size = bloom_size;
+        assert_eq!(
+            legacy_marker, BLOOM_TRAILER_MARKER,
+            "legacy Bloom SST must carry FastLocalBloom trailer (0xff)"
+        );
+
+        // 2. Reopen with RocksDBBackend::open: verify legacy Bloom SST reads cleanly, flush new
+        //    even-numbered keys (0x80.., leaving odd keys as in-range gaps) to L0 (Bloom even
+        //    when hybrid Ribbon is enabled because bloom_before_level=6), then compact only the
+        //    new key range to bottommost level L6 to keep BOTH legacy Bloom and new L6 SSTs live
+        //    side-by-side.
+        let new_compacted_sst: std::path::PathBuf;
+        {
+            let backend =
+                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                    .unwrap();
+
+            // Mixed-mode read of untouched legacy Bloom SST.
+            let view = backend.begin_read().unwrap();
+            for i in [0u32, 17, 255, legacy_count - 1] {
+                assert_eq!(
+                    view.get(STORAGE_FLATKEYVALUE, &make_key(0x10, i * 2))
+                        .unwrap(),
+                    Some(format!("legacy-{i}").into_bytes())
+                );
+            }
+            assert_eq!(
+                view.get(STORAGE_FLATKEYVALUE, &make_key(0x10, 3)).unwrap(),
+                None
+            );
+
+            // Write disjoint even keys (0x80.., leaving odd keys as in-range absent gaps) across
+            // two overlapping L0 flushes so compaction must physically rewrite them into an L6 SST
+            // (preventing a trivial move of the L0 file), while leaving the legacy 0x10.. Bloom
+            // SST untouched in the same CF.
+            let mut tx = backend.begin_write().unwrap();
+            for i in (0..new_count).step_by(2) {
+                tx.put(
+                    STORAGE_FLATKEYVALUE,
+                    &make_key(0x80, i * 2),
+                    format!("new-{i}").as_bytes(),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+
+            let ssts_before_flush = sst_files(dir.path());
+            let cf = backend.db.raw_db().cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+            backend.db.flush_cf(&cf).unwrap();
+            let ssts_after_first_flush = sst_files(dir.path());
+            let l0_ssts: Vec<_> = ssts_after_first_flush
+                .difference(&ssts_before_flush)
+                .collect();
+            assert_eq!(l0_ssts.len(), 1, "expected one flushed L0 SST");
+            let (_, l0_marker) = read_sst_filter_marker(&std::fs::read(l0_ssts[0]).unwrap());
+            assert_eq!(
+                l0_marker, BLOOM_TRAILER_MARKER,
+                "L0 flush must keep FastLocalBloom (bloom_before_level=6)"
+            );
+
+            let mut tx2 = backend.begin_write().unwrap();
+            for i in (1..new_count).step_by(2) {
+                tx2.put(
+                    STORAGE_FLATKEYVALUE,
+                    &make_key(0x80, i * 2),
+                    format!("new-{i}").as_bytes(),
+                )
+                .unwrap();
+            }
+            tx2.commit().unwrap();
+            backend.db.flush_cf(&cf).unwrap();
+            let ssts_after_flush = sst_files(dir.path());
+
+            // Compact only the 0x80.. range to L6 (bottommost), leaving the 0x10.. legacy Bloom
+            // SST intact in the same CF for true mixed Bloom + Ribbon reads.
+            let range_start = make_key(0x80, 0);
+            let range_end = [0x81u8; 64];
+            backend.db.raw_db().compact_range_cf(
+                &cf,
+                Some(range_start.as_slice()),
+                Some(range_end.as_slice()),
+            );
+
+            let ssts_after_compact = sst_files(dir.path());
+            let new_l6: Vec<_> = ssts_after_compact.difference(&ssts_after_flush).collect();
+            assert_eq!(new_l6.len(), 1, "expected one compacted bottommost SST");
+            new_compacted_sst = new_l6[0].clone();
+
+            let (new_filter_size, new_marker) =
+                read_sst_filter_marker(&std::fs::read(&new_compacted_sst).unwrap());
+            if expect_ribbon {
+                assert_eq!(
+                    new_marker, RIBBON_TRAILER_MARKER,
+                    "L6 compacted SST must carry Standard128Ribbon trailer (0xfe)"
+                );
+                assert!(
+                    new_filter_size < legacy_bloom_size,
+                    "Ribbon filter ({new_filter_size} B) should be smaller than equal-count Bloom ({legacy_bloom_size} B)"
+                );
+            } else {
+                assert_eq!(
+                    new_marker, BLOOM_TRAILER_MARKER,
+                    "ETHREX_ROCKSDB_RIBBON_FILTER=0 must keep FastLocalBloom trailer (0xff)"
+                );
+            }
+
+            // Mixed reads across BOTH legacy Bloom SST (0x10..) and new L6 SST (0x80..).
+            for i in [0u32, 123, legacy_count - 1] {
+                assert_eq!(
+                    view.get(STORAGE_FLATKEYVALUE, &make_key(0x10, i * 2))
+                        .unwrap(),
+                    Some(format!("legacy-{i}").into_bytes())
+                );
+                assert_eq!(
+                    view.get(STORAGE_FLATKEYVALUE, &make_key(0x80, i * 2))
+                        .unwrap(),
+                    Some(format!("new-{i}").into_bytes())
+                );
+            }
+            assert_eq!(
+                view.get(STORAGE_FLATKEYVALUE, &make_key(0x80, 7)).unwrap(),
+                None
+            );
+        }
+
+        // Verify OPTIONS-* records expected C-API wrapper policy name (`ribbonfilter` or
+        // `bloomfilter`) on all 4 state/trie CFs and keeps TRANSACTION_LOCATIONS / BODIES
+        // unfiltered.
+        let options_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("OPTIONS-"))
+            })
+            .max()
+            .expect("an OPTIONS file");
+        let options = std::fs::read_to_string(options_file).unwrap();
+        let expected_policy = if expect_ribbon {
+            "filter_policy=ribbonfilter"
+        } else {
+            "filter_policy=bloomfilter"
+        };
+        for cf in [
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+        ] {
+            let header = format!("[TableOptions/BlockBasedTable \"{cf}\"]");
+            let section = options
+                .split(&header)
+                .nth(1)
+                .and_then(|rest| rest.split("\n[").next())
+                .unwrap_or_else(|| panic!("missing {header} in OPTIONS:\n{options}"));
+            assert!(
+                section.lines().any(|line| line.trim() == expected_policy),
+                "expected `{expected_policy}` in {header}:\n{section}"
+            );
+            if expect_ribbon {
+                assert!(
+                    section
+                        .lines()
+                        .any(|line| line.trim() == "optimize_filters_for_memory=true"),
+                    "expected optimize_filters_for_memory=true in {header}:\n{section}"
+                );
+            }
+        }
+        for cf in [TRANSACTION_LOCATIONS, BODIES] {
+            let header = format!("[TableOptions/BlockBasedTable \"{cf}\"]");
+            let section = options
+                .split(&header)
+                .nth(1)
+                .and_then(|rest| rest.split("\n[").next())
+                .unwrap_or_else(|| panic!("missing {header} in OPTIONS:\n{options}"));
+            assert!(
+                section
+                    .lines()
+                    .any(|line| line.trim() == "filter_policy=nullptr"),
+                "expected `{cf}` to stay unfiltered:\n{section}"
+            );
+        }
+
+        // 3. Read-only reopen (no filter_policy configured) must read both Bloom and Ribbon SSTs.
+        {
+            let ro = RocksDBBackend::open_read_only(dir.path()).unwrap();
+            let ro_view = ro.begin_read().unwrap();
+            for i in [0u32, 200, legacy_count - 1] {
+                assert_eq!(
+                    ro_view
+                        .get(STORAGE_FLATKEYVALUE, &make_key(0x10, i * 2))
+                        .unwrap(),
+                    Some(format!("legacy-{i}").into_bytes())
+                );
+                assert_eq!(
+                    ro_view
+                        .get(STORAGE_FLATKEYVALUE, &make_key(0x80, i * 2))
+                        .unwrap(),
+                    Some(format!("new-{i}").into_bytes())
+                );
+            }
+            assert_eq!(
+                ro_view
+                    .get(STORAGE_FLATKEYVALUE, &make_key(0x80, 9))
+                    .unwrap(),
+                None
+            );
+        }
+
+        // 4. Downgrade/rollback check: an independent Bloom-only RocksDB opener must read BOTH
+        //    the legacy Bloom SST and the new Ribbon L6 SST cleanly AND actively prune in-range
+        //    misses using the on-disk Ribbon filter (verified via `rocksdb.bloom.filter.useful`).
+        {
+            let (raw, raw_opts) = open_bloom_only_db(dir.path(), true);
+            let cf = raw.cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+            for i in [0u32, 200, legacy_count - 1] {
+                assert_eq!(
+                    raw.get_cf(&cf, make_key(0x10, i * 2)).unwrap(),
+                    Some(format!("legacy-{i}").into_bytes())
+                );
+                assert_eq!(
+                    raw.get_cf(&cf, make_key(0x80, i * 2)).unwrap(),
+                    Some(format!("new-{i}").into_bytes())
+                );
+            }
+            // Query 256 in-range odd gap keys strictly inside [0x80..0, 0x80..(2*(new_count-1))]
+            // so RocksDB cannot rule out the Ribbon SST by file bounds and must query its filter.
+            for i in 0..256u32 {
+                assert_eq!(raw.get_cf(&cf, make_key(0x80, i * 2 + 1)).unwrap(), None);
+            }
+            let stats = raw_opts.get_statistics().expect("statistics enabled");
+            let filter_useful = parse_stats_ticker(&stats, "rocksdb.bloom.filter.useful");
+            assert!(
+                filter_useful >= 240,
+                "expected Bloom-only rollback opener to actively prune in-range misses via Ribbon filter (>= 240/256), got {filter_useful}"
+            );
+        }
+
+        println!("ROCKSDB_RIBBON_CHILD_OK:{mode}");
+    }
+
+    /// Decodes a RocksDB varint64 from `buf[*pos..]`.
+    fn read_varint64(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut result = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = buf[*pos];
+            *pos += 1;
+            result |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return result;
+            }
+            shift += 7;
+            assert!(shift < 64, "malformed varint64");
+        }
+    }
+
+    /// Decodes key-value entries from an uncompressed RocksDB BlockBasedTable block
+    /// (metaindex or properties block).
+    fn decode_uncompressed_block(block: &[u8]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+        let num_restarts =
+            u32::from_le_bytes(block[block.len() - 4..].try_into().unwrap()) as usize;
+        let entries_end = block.len() - 4 - 4 * num_restarts;
+        let mut pos = 0usize;
+        let mut key = Vec::new();
+        let mut map = std::collections::BTreeMap::new();
+        while pos < entries_end {
+            let shared = read_varint64(block, &mut pos) as usize;
+            let non_shared = read_varint64(block, &mut pos) as usize;
+            let val_len = read_varint64(block, &mut pos) as usize;
+            key.truncate(shared);
+            key.extend_from_slice(&block[pos..pos + non_shared]);
+            pos += non_shared;
+            let val = block[pos..pos + val_len].to_vec();
+            pos += val_len;
+            map.insert(key.clone(), val);
+        }
+        map
+    }
+
+    /// Reads the metaindex block from a BlockBasedTable SST (format_version >= 1).
+    fn read_sst_metaindex(sst: &[u8]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+        const FOOTER_SIZE: usize = 53;
+        const BLOCK_TRAILER_SIZE: usize = 5;
+        const BLOCK_BASED_TABLE_MAGIC: u64 = 0x88e2_41b7_85f4_cff7;
+        let footer = &sst[sst.len() - FOOTER_SIZE..];
+        assert_eq!(
+            u64::from_le_bytes(footer[45..53].try_into().unwrap()),
+            BLOCK_BASED_TABLE_MAGIC,
+            "expected BlockBasedTable SST magic number"
+        );
+        let format_version = u32::from_le_bytes(footer[41..45].try_into().unwrap());
+        let (meta_offset, meta_size) = if format_version >= 6 {
+            let size = u32::from_le_bytes(footer[13..17].try_into().unwrap()) as usize;
+            let offset = sst.len() - FOOTER_SIZE - BLOCK_TRAILER_SIZE - size;
+            (offset, size)
+        } else {
+            let mut pos = 1usize;
+            let offset = read_varint64(footer, &mut pos) as usize;
+            let size = read_varint64(footer, &mut pos) as usize;
+            (offset, size)
+        };
+        decode_uncompressed_block(&sst[meta_offset..meta_offset + meta_size])
     }
 }
