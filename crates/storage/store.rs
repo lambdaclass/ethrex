@@ -5017,8 +5017,10 @@ impl Store {
         // either that reorg's (already held) or one whose chain is canonical.
         //
         // Without an overlay (the normal case) this is one load of `overlay_installed`: no
-        // gate, no cache lock, so a forkchoice update never waits for the worker. One cannot
-        // be installed meanwhile: installing takes the forkchoice lock this update holds.
+        // gate, no cache lock, so a forkchoice update never waits for the worker. A live
+        // install holds the forkchoice lock this update holds; one without it (startup
+        // recovery, an abort through the public API) sets the flag before its rendezvous,
+        // ordered with this update's clear (see `overlay_installed`).
         let (overlay, held_here) = if !self.overlay_installed.load(Ordering::Acquire) {
             (None, false)
         } else {
@@ -6724,6 +6726,18 @@ impl Store {
         // write-back could install a side-chain layer into the fresh cache with
         // no overlay underneath — reads at that root would then cascade into
         // old-chain disk state.
+        // Reserved before the rendezvous, as an install does: the abort may restore a
+        // superseded overlay, and a persist message that skipped the gate could write an
+        // older cache back over it.
+        let installing = {
+            let _flag = self
+                .overlay_flag
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let installing = OverlayInstall::enter(&self.overlay_installs);
+            self.overlay_installed.store(true, Ordering::SeqCst);
+            installing
+        };
         self.rendezvous_persist_worker("abort_reorg")?;
         let _gate = self.lock_persist_gate();
         let superseded = self
@@ -6747,6 +6761,7 @@ impl Store {
             self.safe_commit_root.clone(),
         ));
         // The fresh cache has no overlay; see `overlay_installed`.
+        drop(installing);
         self.clear_overlay_flag();
         Ok(())
     }
@@ -7923,6 +7938,8 @@ fn commit_to_disk(
     // The newest layer journaled under its builder's hash (see `LastJournaled`): the one
     // the last commit recorded until this commit journals one.
     let mut last_journaled = commits.1.get();
+    // Off for good after a multi-block layer, for the hints this commit makes too.
+    let journal_hints_on = !commits.1.multi_block_layers.load(Ordering::Acquire);
     let mut journaled_any = false;
     'layers: for layer in &committed_layers {
         // Reverse-diff accumulators for this block's journal entry, one per CF. Each entry
@@ -8176,7 +8193,7 @@ fn commit_to_disk(
             //
             // In the steady state the canonical block just below built the layer journaled
             // last: it changed the state, so there is none, and one hash read shows it.
-            let below_built_a_layer = match last_journaled {
+            let below_built_a_layer = match last_journaled.filter(|_| journal_hints_on) {
                 Some((number, hash)) if number.checked_add(1) == Some(layer.block_number) => {
                     match crate::reorg_marker::canonical_hash(read_view.as_ref(), number) {
                         Ok(canonical) => canonical == Some(hash),
