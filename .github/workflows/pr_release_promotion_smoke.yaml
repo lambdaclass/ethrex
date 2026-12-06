@@ -14,18 +14,36 @@ on:
     branches: ["**"]
     paths:
       - "Dockerfile"
+      - ".dockerignore"
+      - ".gitattributes"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "benches/**"
+      - "cmd/**"
+      - "crates/**"
+      - "metrics/**"
+      - "test/**"
+      - "tooling/repl/**"
+      - "tooling/monitor/**"
+      - "tooling/history_validator/**"
+      - "tooling/partial/**"
+      - "fixtures/genesis/**"
+      - "fixtures/keys/**"
+      - "fixtures/pgo/**"
       - ".github/actions/build-docker/**"
+      - ".github/actions/free-disk/**"
+      - ".github/workflows/actions.lock"
       - ".github/workflows/tag_latest.yaml"
+      - ".github/workflows/tag_release.yaml"
+      - ".github/workflows/manual_docker_performance_publish.yaml"
       - ".github/workflows/pr_release_promotion_smoke.yaml"
-      - "cmd/ethrex/utils.rs"
-      - "cmd/ethrex/initializers.rs"
-      - "cmd/ethrex/l2/initializers.rs"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -74,3 +92,119 @@ jobs:
             exit 1
           fi
           echo "OK: channel flips rc.smoke -> stable on the same binary."
+
+  pgo-smoke:
+    name: PGO Docker build smoke test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - ubuntu-26.04
+          - ubuntu-24.04-arm
+        include:
+          - platform: ubuntu-26.04
+            arch: amd64
+          - platform: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Free disk space
+        uses: $/.github/actions/free-disk
+
+      - name: Build a throwaway PGO=1 image via build-docker action
+        uses: $/.github/actions/build-docker
+        with:
+          dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
+          dockerhub_password: ${{ secrets.DOCKERHUB_TOKEN }}
+          push: false
+          cache_write: false
+          pgo: "1"
+          tags: ethrex:smoke-pgo
+          platforms: linux/${{ matrix.arch }}
+          variant: l1
+
+      - name: Assert PGO build, baked channel, promotion, and block import
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          meta="$(mktemp)"
+          import_log="$(mktemp)"
+          trap 'rm -f "$meta" "$import_log"' EXIT
+
+          # Verify the composite action actually forwarded PGO=1 into the build.
+          pgo_label="$(docker image inspect --format '{{ index .Config.Labels "org.ethrex.pgo" }}' ethrex:smoke-pgo)"
+          if [ "$pgo_label" != "1" ]; then
+            echo "::error::expected org.ethrex.pgo=1 label on ethrex:smoke-pgo, got '$pgo_label'"
+            exit 1
+          fi
+
+          # Build deterministic rc.smoke -> stable promotion layers on top of the PGO image
+          # (works even if the PR branch is named 'stable') and verify exact version strings
+          # for the un-overridden baked binary, the RC layer, and the promoted stable layer.
+          GITHUB_OUTPUT="$meta" bash .github/actions/build-docker/image-meta.sh
+          baked="$(docker run --rm ethrex:smoke-pgo --version)"
+
+          printf 'FROM ethrex:smoke-pgo\nENV ETHREX_CHANNEL=rc.smoke\n' > Dockerfile.pgo-rc
+          docker build -f Dockerfile.pgo-rc -t ethrex:smoke-pgo-rc .
+          printf 'FROM ethrex:smoke-pgo-rc\nENV ETHREX_CHANNEL=stable\n' > Dockerfile.pgo-stable
+          docker build -f Dockerfile.pgo-stable -t ethrex:smoke-pgo-stable .
+
+          rc="$(docker run --rm ethrex:smoke-pgo-rc --version)"
+          st="$(docker run --rm ethrex:smoke-pgo-stable --version)"
+          echo "PGO baked image    : $baked"
+          echo "PGO RC image       : $rc"
+          echo "PGO promoted image : $st"
+
+          python3 - "$meta" "$baked" "$rc" "$st" "$SHA" <<'PY'
+          import pathlib, sys
+          meta_path, baked, rc, st, sha = sys.argv[1:6]
+          # Split strictly on LF (not U+2028/U+2029) and apply ECMAScript .trim()
+          # whitespace semantics to match docker/build-push-action's parser.
+          js_ws = " \t\n\r\v\f\xa0\ufeff\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+          channels = [
+              line[len("channel="):]
+              for line in pathlib.Path(meta_path).read_text(encoding="utf-8").split("\n")
+              if line.startswith("channel=")
+          ]
+          if not channels:
+              sys.exit("::error::image-meta.sh did not emit channel=")
+          # Docker trims the full `GIT_BRANCH=<channel>` field (JS `.trim()`), and Cargo's
+          # build-script parser applies Rust `str::trim_end()` (including U+0085) to the
+          # `cargo:rustc-env=VERGEN_GIT_BRANCH=...` directive.
+          baked_channel = f"GIT_BRANCH={channels[-1]}".strip(js_ws)[len("GIT_BRANCH="):].rstrip()
+
+          marker = f"-rc.smoke-{sha}/"
+          if marker not in rc:
+              sys.exit(f"::error::PGO RC image missing {marker!r}: {rc!r}")
+          left, right = rc.rsplit(marker, 1)
+          if not left.startswith("ethrex ethrex/v") or "/rustc-v" not in right:
+              sys.exit(f"::error::Unexpected PGO RC version format: {rc!r}")
+
+          expected_st = f"{left}-stable-{sha}/{right}"
+          if st != expected_st:
+              sys.exit(f"::error::PGO promoted image mismatch: expected {expected_st!r}, got {st!r}")
+
+          expected_baked = f"{left}-{baked_channel}-{sha}/{right}"
+          if baked != expected_baked:
+              sys.exit(f"::error::PGO baked image mismatch: expected {expected_baked!r}, got {baked!r}")
+          PY
+
+          docker run --rm \
+            -v "$PWD/fixtures/pgo:/pgo-fixtures:ro" \
+            ethrex:smoke-pgo-stable \
+            --datadir /tmp/smoke-db \
+            --network /pgo-fixtures/genesis.json \
+            import-bench /pgo-fixtures/chain.rlp 2>&1 | tee "$import_log"
+          if ! grep -qF "[METRIC] BLOCK 24 0x19ae782d3d95a8c1b692799d8962b5f1ee17da718974b5277e416eb16def1008 " "$import_log" \
+            || ! grep -qF "Import completed blocks=24 " "$import_log"; then
+            echo "::error::expected 24 imported blocks through canonical tip 0x19ae782d... in PGO smoke import-bench"
+            exit 1
+          fi
+          echo "OK: PGO=1 image (org.ethrex.pgo=1) built via build-docker, verified baked channel and rc.smoke -> stable promotion, and imported 24 blocks on ${{ matrix.arch }}."
