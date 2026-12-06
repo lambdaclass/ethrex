@@ -857,8 +857,8 @@ impl StoreVmDatabase {
     /// RPC `HeadStateReads` locks, so a concurrent commit or reorg can never expose newer state
     /// if an upper flat cache evicts a key or ends its epoch.
     ///
-    /// Falls back to [`Self::new`] when no view opens, which is also where a missing state
-    /// is reported.
+    /// Fails if no consistent pinned view can be opened (never falls back to an unpinned
+    /// live-store reader).
     pub fn new_with_unshared_state_view(
         store: Store,
         block_header: BlockHeader,
@@ -867,7 +867,10 @@ impl StoreVmDatabase {
             .unshared_state_view(block_header.state_root)
             .map_err(|e| EvmError::DB(e.to_string()))?
         else {
-            return Self::new(store, block_header);
+            return Err(EvmError::DB(format!(
+                "state root missing or unreachable for block {} (state_root {:#x})",
+                block_header.number, block_header.state_root
+            )));
         };
         let block_hash = block_header.hash();
         let mut block_hash_cache = BTreeMap::new();
@@ -1200,6 +1203,10 @@ impl StoreVmDatabase {
 }
 
 impl VmDatabase for StoreVmDatabase {
+    fn certifies_storage_roots(&self) -> bool {
+        true
+    }
+
     fn code_cache_budget_bytes(&self) -> u64 {
         self.store.code_cache_budget_bytes()
     }
@@ -2978,5 +2985,22 @@ mod rooted_read_tests {
                 .expect("slot reads"),
             plain.get_storage_slot(absent, slot).expect("slot reads")
         );
+    }
+
+    #[tokio::test]
+    async fn new_with_unshared_state_view_fails_when_state_root_is_missing() {
+        let (store, mut header) = genesis_store().await;
+        // Valid genesis state root succeeds with a pinned unshared StateView.
+        let pinned = StoreVmDatabase::new_with_unshared_state_view(store.clone(), header.clone())
+            .expect("genesis root pins");
+        assert!(pinned.state_view().is_some());
+
+        // Missing/unreachable state root must return Err rather than silently falling back to an
+        // unpinned live-store reader.
+        header.state_root = H256::repeat_byte(0xde);
+        let err = StoreVmDatabase::new_with_unshared_state_view(store, header)
+            .err()
+            .expect("missing state root must fail");
+        assert!(matches!(err, EvmError::DB(_)));
     }
 }

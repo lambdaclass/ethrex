@@ -2754,6 +2754,27 @@ impl Database for OverlayDb {
             .collect()
     }
 
+    fn get_account_states_batch_counted_with_root_hints(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<ethrex_levm::db::AccountStateWithHint>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        let start = std::time::Instant::now();
+        let states = self.get_account_states_batch_with_root_hints(addresses)?;
+        Ok((
+            states,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
+                start.elapsed(),
+                addresses.len(),
+            ),
+        ))
+    }
+
     fn get_storage_value(
         &self,
         address: Address,
@@ -4265,6 +4286,10 @@ impl WarmingStore {
 
 #[cfg(feature = "rayon")]
 impl Database for WarmingStore {
+    fn certifies_storage_roots(&self) -> bool {
+        self.inner.certifies_storage_roots()
+    }
+
     fn has_synthetic_accounts(&self) -> bool {
         self.inner.has_synthetic_accounts()
     }
@@ -4391,6 +4416,20 @@ impl Database for WarmingStore {
     ) -> Result<Vec<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError> {
         self.check()?;
         self.inner.get_account_states_batch(addresses)
+    }
+
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<ethrex_common::types::AccountState>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner.get_account_states_batch_counted(addresses)
     }
 
     fn get_account_states_batch_with_root_hints(

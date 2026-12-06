@@ -1574,19 +1574,20 @@ impl Blockchain {
         // invariant). Witness collection must start cold — pre-populated
         // entries would hide reads from the witness logger beneath the cache.
         let original_store = vm.db.store.clone();
-        let prewarmed = (!collect_witness)
-            .then(|| {
-                self.prewarmed
-                    .0
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take())
-            })
-            .flatten()
-            .and_then(|entry| {
-                let block_fork = self.storage.get_chain_config().fork(block.header.timestamp);
-                (entry.parent_hash == block.header.parent_hash && entry.fork == block_fork)
-                    .then_some(entry)
+        let block_fork = chain_config.fork(block.header.timestamp);
+        // Always drain any published prewarm handoff so witness collection or mismatched blocks
+        // never leave an unused `CachingDatabase` (and its pinned RocksDB snapshot) sitting in
+        // `self.prewarmed`.
+        let prewarmed = self
+            .prewarmed
+            .0
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .filter(|entry| {
+                !collect_witness
+                    && entry.parent_hash == block.header.parent_hash
+                    && entry.fork == block_fork
             });
         // Keep discovery enabled even when a mempool prewarmer cache is present:
         // `warm_units_discovering` already skips every unit seeded from `prewarmed`, so only
@@ -1596,7 +1597,6 @@ impl Blockchain {
         let discovery = true;
         #[cfg(feature = "rayon")]
         let prewarmed_txs = prewarmed.as_ref().map(|e| e.prewarmed_txs.clone());
-        let block_fork = chain_config.fork(block.header.timestamp);
         // The flat state cache keeps account states and slots across blocks (see
         // `FlatStateCache`). Witness collection must see every read reach the logger beneath
         // the block cache, so it runs without it, and a block with an access list reads
@@ -2335,8 +2335,12 @@ impl Blockchain {
                 prior_storage_roots,
             }
         });
-        // The per-block maps can be large: free them off the critical path.
-        defer_drop(block_cache);
+        // Release `block_cache`'s backing store (and any pinned snapshot) synchronously when
+        // uniquely owned while still offloading map deallocation off the critical path.
+        match Arc::try_unwrap(block_cache) {
+            Ok(owned) => defer_drop(owned.into_caches_for_drop()),
+            Err(shared) => defer_drop(shared),
+        }
 
         // Witness collection forces the streaming merkleizer (synthesized
         // updates are disabled above), so the streaming witness is the only
@@ -4193,6 +4197,11 @@ impl Blockchain {
             )?
         };
 
+        // Release the VM's pinned StateView (RocksDB snapshot / InMemory Arc) immediately
+        // after execution so post-execution writes neither pin overwritten RocksDB versions
+        // nor trigger copy-on-write cloning of the in-memory backend.
+        drop(vm);
+
         let (gas_used, gas_limit, block_number, transactions_count) = (
             block.header.gas_used,
             block.header.gas_limit,
@@ -4212,6 +4221,8 @@ impl Blockchain {
                 parent_header,
                 &logger,
             )?;
+            // Drop `logger` (and its inner pinned `StateView`) before persisting the witness.
+            drop(logger);
             match (should_store_witness, force_witness) {
                 (true, true) => {
                     witness = Some(generated_witness.clone());
@@ -4227,7 +4238,7 @@ impl Blockchain {
                 }
                 (false, false) => {}
             }
-        };
+        }
 
         // Store the block's BAL so peers can request it later without re-execution.
         // On the parallel Amsterdam validation path the BAL is supplied via the header

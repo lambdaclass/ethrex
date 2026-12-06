@@ -40,6 +40,11 @@ use tracing::warn;
 /// slot boundary, one slot after the parent's timestamp).
 const SLOT_DURATION_SECS: u64 = 12;
 
+/// Maximum time an unconsumed prewarm handoff (and its pinned RocksDB snapshot) may remain
+/// parked in `Blockchain::prewarmed` after a pass ends before being automatically expired.
+#[cfg(feature = "rayon")]
+const PREWARM_HANDOFF_TTL: Duration = Duration::from_secs(SLOT_DURATION_SECS * 2);
+
 /// Warm up to this multiple of the parent block's gas limit worth of
 /// mempool txs per warming snapshot (the initial pass and each delta).
 /// 3x covers >99% of includable public mempool transactions while halving
@@ -395,7 +400,31 @@ impl MempoolPrewarmer {
             std::thread::Builder::new()
                 .name("mempool_prewarmer".to_string())
                 .spawn(move || {
-                    while let Ok(mut req) = receiver.recv() {
+                    loop {
+                        let has_handoff = blockchain
+                            .prewarmed
+                            .0
+                            .lock()
+                            .is_ok_and(|slot| slot.is_some());
+                        let mut req = if has_handoff {
+                            match receiver.recv_timeout(PREWARM_HANDOFF_TTL) {
+                                Ok(req) => req,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    // Expire the unconsumed handoff so its pinned RocksDB
+                                    // snapshot cannot retain overwritten versions indefinitely.
+                                    if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
+                                        slot.take();
+                                    }
+                                    continue;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        } else {
+                            match receiver.recv() {
+                                Ok(req) => req,
+                                Err(_) => break,
+                            }
+                        };
                         // Drain to the newest request; stale ones are already cancelled.
                         while let Ok(next) = receiver.try_recv() {
                             req = next;
@@ -412,7 +441,14 @@ impl MempoolPrewarmer {
                         {
                             ethrex_vm::backends::levm::dispose_panic_payload(payload);
                             warn!("Prewarm pass panicked; worker continuing");
+                            if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
+                                slot.take();
+                            }
                         }
+                    }
+                    // Release any remaining handoff snapshot when the prewarmer shuts down.
+                    if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
+                        slot.take();
                     }
                 })
                 .inspect_err(|e| warn!("Mempool prewarm disabled: worker spawn failed: {e}"))
@@ -438,6 +474,9 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     use tracing::debug;
 
     if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+        if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
+            slot.take();
+        }
         debug!(
             "Prewarm pass for child of block {} skipped: stale at start",
             req.parent_header.number
@@ -499,6 +538,9 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     ) {
         Ok(vm_db) => vm_db,
         Err(e) => {
+            if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
+                slot.take();
+            }
             warn!("Prewarm pass skipped: state db unavailable: {e}");
             return;
         }

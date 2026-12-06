@@ -31,6 +31,10 @@ impl DatabaseLogger {
 }
 
 impl LevmDatabase for DatabaseLogger {
+    fn certifies_storage_roots(&self) -> bool {
+        self.store.as_ref().certifies_storage_roots()
+    }
+
     fn has_synthetic_accounts(&self) -> bool {
         self.store.as_ref().has_synthetic_accounts()
     }
@@ -57,6 +61,88 @@ impl LevmDatabase for DatabaseLogger {
         self.store
             .as_ref()
             .get_account_state_with_root_hint(address)
+    }
+
+    fn get_account_states_batch(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<Vec<AccountState>, DatabaseError> {
+        {
+            let mut accessed = self
+                .state_accessed
+                .lock()
+                .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+            for &address in addresses {
+                accessed.entry(address).or_default();
+            }
+        }
+        self.store.as_ref().get_account_states_batch(addresses)
+    }
+
+    fn get_account_states_batch_with_root_hints(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<Vec<AccountStateWithHint>, DatabaseError> {
+        {
+            let mut accessed = self
+                .state_accessed
+                .lock()
+                .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+            for &address in addresses {
+                accessed.entry(address).or_default();
+            }
+        }
+        self.store
+            .as_ref()
+            .get_account_states_batch_with_root_hints(addresses)
+    }
+
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<
+        (
+            Vec<AccountState>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        {
+            let mut accessed = self
+                .state_accessed
+                .lock()
+                .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+            for &address in addresses {
+                accessed.entry(address).or_default();
+            }
+        }
+        self.store
+            .as_ref()
+            .get_account_states_batch_counted(addresses)
+    }
+
+    fn get_account_states_batch_counted_with_root_hints(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<
+        (
+            Vec<AccountStateWithHint>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        {
+            let mut accessed = self
+                .state_accessed
+                .lock()
+                .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+            for &address in addresses {
+                accessed.entry(address).or_default();
+            }
+        }
+        self.store
+            .as_ref()
+            .get_account_states_batch_counted_with_root_hints(addresses)
     }
 
     fn get_storage_value(
@@ -165,6 +251,10 @@ fn store_read<T>(read: impl FnOnce() -> T) -> T {
 }
 
 impl LevmDatabase for DynVmDatabase {
+    fn certifies_storage_roots(&self) -> bool {
+        <dyn VmDatabase>::certifies_storage_roots(self.as_ref())
+    }
+
     fn get_account_state(&self, address: CoreAddress) -> Result<AccountState, DatabaseError> {
         let acc_state = store_read(|| <dyn VmDatabase>::get_account_state(self.as_ref(), address))
             .map_err(|e| DatabaseError::Custom(e.to_string()))?
