@@ -4,6 +4,7 @@ pub use super::eth70::status::StatusMessage70;
 pub use super::eth71::status::StatusMessage71;
 use crate::rlpx::{
     error::PeerConnectionError,
+    eth::update::BlockRangeUpdate,
     utils::{snappy_compress, snappy_decompress},
 };
 use bytes::BufMut;
@@ -22,6 +23,9 @@ pub trait StatusMessage {
     fn get_fork_id(&self) -> ForkId;
 
     fn get_genesis(&self) -> BlockHash;
+
+    /// The block range advertised by eth/69+ status messages, `None` for eth/68.
+    fn get_block_range(&self) -> Option<BlockRangeUpdate>;
 }
 
 /// Shared status data for eth/69+ protocols (eth/69, eth/70, eth/71, ...).
@@ -79,6 +83,14 @@ impl StatusDataPost68 {
         })
     }
 
+    pub fn block_range(&self) -> BlockRangeUpdate {
+        BlockRangeUpdate {
+            earliest_block: self.earliest_block,
+            latest_block: self.latest_block,
+            latest_block_hash: self.latest_block_hash,
+        }
+    }
+
     pub fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
         let mut encoded_data = vec![];
         Encoder::new(&mut encoded_data)
@@ -131,7 +143,6 @@ impl StatusDataPost68 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rlpx::eth::update::BlockRangeUpdate;
     use ethrex_storage::EngineType;
 
     /// An in-memory store whose earliest retained block has been moved off zero,
