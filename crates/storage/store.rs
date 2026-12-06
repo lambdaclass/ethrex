@@ -8846,13 +8846,22 @@ impl Store {
         let marked = self.mark_block_stashed_accepted_inner(block_hash);
         let db = self.backend.clone();
         let stashed = self.stashed_accepted_blocks.clone();
+        let trie_cache = self.trie_cache.clone();
         tokio::task::spawn_blocking(move || {
-            // Hold `stashed.read()` across checking membership and committing the batch so
-            // `apply_trie_phase1` (which acquires `stashed.write()` BEFORE `flush_block_data`
-            // deletes the durable key) strictly orders either before this check (causing us to
-            // skip writing the marker) or after our commit (causing `flush_block_data` to delete
-            // the marker).
+            // Hold `stashed.read()` across checking unexecuted status and committing the batch so
+            // `apply_trie_phase1` (which publishes `validated_blocks`, acquires `stashed.write()`,
+            // removes `block_hash`, and deletes the durable key) strictly orders either before
+            // this check (causing us to skip writing the marker) or after our commit (causing
+            // `apply_trie_phase1` to delete the marker). Checking `guard.2` (`overflowed`) +
+            // `!has_validated_block` ensures an entry evicted from memory before this write still
+            // persists its durable marker.
             let guard = stashed.read().map_err(|_| StoreError::LockError)?;
+            let still_unexecuted = marked
+                && (guard.0.contains(&block_hash)
+                    || (guard.2
+                        && !trie_cache
+                            .read()
+                            .is_ok_and(|t| t.has_validated_block(block_hash))));
             let mut tx = db.begin_write()?;
             write_block_data(
                 tx.as_mut(),
@@ -8861,7 +8870,7 @@ impl Store {
                 &block.header,
                 &block.body,
             )?;
-            if marked && guard.0.contains(&block_hash) {
+            if still_unexecuted {
                 tx.put(MISC_VALUES, &stashed_accepted_key(block_hash), &[1])?;
             }
             tx.commit()
@@ -10674,13 +10683,25 @@ fn apply_trie_phase1(
             new_layer,
         );
         *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
-        if let Ok(mut stashed) = stashed_accepted_blocks.write() {
-            let (set, order, _) = &mut *stashed;
-            if set.remove(&block_hash)
-                && order.len() > set.len().saturating_mul(2).saturating_add(256)
-            {
+        let needs_durable_clear = if let Ok(mut stashed) = stashed_accepted_blocks.write() {
+            let (set, order, overflowed) = &mut *stashed;
+            let removed = set.remove(&block_hash);
+            if removed && order.len() > set.len().saturating_mul(2).saturating_add(256) {
                 order.retain(|h| set.contains(h));
             }
+            removed || *overflowed
+        } else {
+            true
+        };
+        if needs_durable_clear {
+            // Delete the durable marker directly after releasing `stashed.write()` (which waited
+            // for any in-flight `stash_accepted_block` commit to finish, while any later stash
+            // sees `validated_blocks[block_hash]`). Doing this here ensures even a block whose
+            // staged body was flushed early by an earlier persist message never leaves a stale
+            // marker behind in `MISC_VALUES`.
+            let mut tx = backend.begin_write()?;
+            tx.delete(MISC_VALUES, &stashed_accepted_key(block_hash))?;
+            tx.commit()?;
         }
         Ok(())
     })();

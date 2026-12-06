@@ -2142,7 +2142,6 @@ async fn try_execute_payload(
             debug!(%block_hash, %block_number, "Executing payload");
             let execution = PayloadExecution {
                 storage: context.storage.clone(),
-                blockchain: context.blockchain.clone(),
                 syncer: syncer.clone(),
                 payload: Arc::clone(&payload_backup),
                 block_hash,
@@ -2239,7 +2238,6 @@ pub(crate) async fn stash_accepted_block(
 /// open, which would keep the executor alive while a cancelled request's block runs.
 struct PayloadExecution {
     storage: Store,
-    blockchain: Arc<Blockchain>,
     syncer: Arc<SyncManager>,
     /// Without its block access list (or kept as a zero-copy raw JSON slice), for
     /// rebuilding the block only on rare error paths.
@@ -2262,7 +2260,6 @@ async fn classify_execution(
 ) -> Result<PayloadStatus, RpcErr> {
     let PayloadExecution {
         storage,
-        blockchain,
         syncer,
         payload,
         block_hash,
@@ -2338,19 +2335,24 @@ async fn classify_execution(
         // A block already on our canonical chain was validated when it joined it, so a
         // failed re-execution means the parent state we rebuilt for it is wrong, not that
         // the block is. Recording it as bad would make us reject our own canonical chain
-        // and everything built on it. Answer as for any known block whose state we
-        // cannot rebuild, as the fast path above does.
+        // and everything built on it. Answer VALID (attaching any cached witness) without
+        // letting a witness cache miss poison plain `newPayload` followers with SYNCING;
+        // witness callers fall back in their own `try_execute_payload` handler above.
         Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_)))
             if reexecuting_canonical_block =>
         {
             error!(%block_hash, %block_number, "Re-executing a canonical block failed, keeping it: {error}");
-            payload_status_for_existing_block(
-                &rebuild_bad_block()?,
-                &storage,
-                &blockchain,
-                make_witness,
-            )
-            .await
+            let mut status = PayloadStatus::valid_with_hash(block_hash);
+            if make_witness
+                && let Some(json_bytes) =
+                    storage.get_witness_json_bytes(block_number, block_hash)?
+            {
+                let rpc_witness = serde_json::from_slice(&json_bytes).map_err(|error| {
+                    RpcErr::Internal(format!("Failed to parse cached witness: {error}"))
+                })?;
+                status.witness = Some(encode_rpc_witness_for_engine_rpc(rpc_witness)?);
+            }
+            Ok(status)
         }
         Err(ChainError::InvalidBlock(error)) => {
             warn!(%block_hash, %block_number, "Error executing block: {error}");
@@ -2449,7 +2451,11 @@ async fn witness_for_existing_block_or_syncing(
         .await
     {
         Ok(witness) => encode_witness_for_engine_rpc(witness).map(Some),
-        Err(error) => {
+        Err(
+            error @ (ChainError::ParentStateNotFound
+            | ChainError::TrieError(_)
+            | ChainError::EvmError(_)),
+        ) => {
             if !parent_state_available()? {
                 return Ok(None);
             }
@@ -2457,6 +2463,9 @@ async fn witness_for_existing_block_or_syncing(
                 "Failed to build execution witness: {error}"
             )))
         }
+        Err(error) => Err(RpcErr::Internal(format!(
+            "Failed to build execution witness: {error}"
+        ))),
     }
 }
 
