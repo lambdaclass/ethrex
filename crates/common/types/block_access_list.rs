@@ -434,6 +434,11 @@ impl BlockAccessList {
         &self.inner
     }
 
+    /// How many account changes the list has room for without reallocating.
+    pub fn accounts_capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
     /// Computes the number of BAL items per EIP-7928 size cap.
     /// bal_items = addresses + storage_slots (unique slots, not individual operations)
     pub fn item_count(&self) -> u64 {

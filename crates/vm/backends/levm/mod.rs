@@ -667,143 +667,6 @@ fn split_warm_monster_sender_groups(
     units
 }
 
-/// Most storage slots carried from one block's cache to the next; past it the carry starts
-/// over from the last block alone. Kept bounded so carried state stays L3/RAM-friendly.
-const CARRY_MAX_SLOTS: usize = 500_000;
-/// Most accounts carried from one block's cache to the next.
-const CARRY_MAX_ACCOUNTS: usize = 500_000;
-/// Most bytecode bytes carried from one block's cache to the next.
-const CARRY_MAX_CODE_BYTES: u64 = 256 * 1024 * 1024;
-
-pub use ethrex_levm::db::CarriedEntries;
-
-/// Brings a block's cache entries, read against its parent state, up to the state after the
-/// block by applying the block's recorded state changes in order.
-///
-/// A written slot takes its new value; an account whose balance, nonce or code changed is
-/// updated in place. An account whose storage changed is dropped instead, since its cached
-/// storage root is stale and only merkleization knows the new one. An account whose storage
-/// was cleared, or that was removed while it may have had storage, loses every slot carried
-/// for it; the slots of an account removed with an empty storage root were all zero and stay
-/// zero. Entries the block did not change are the same after it, so the result describes
-/// the state after the block.
-pub fn carry_block_writes(mut entries: CarriedEntries) -> CarriedEntries {
-    let writes = std::mem::take(&mut entries.writes);
-    let account_shards = std::mem::take(&mut entries.account_shards);
-    let storage_shards = std::mem::take(&mut entries.storage_shards);
-    // Merge delta shards into the previous carried base in place when uniquely owned
-    // (the common case once `CachingDatabase` drops on Core 0), avoiding any Core-0 map merge.
-    if let Some(prev_arc) = entries.prev_carried.take() {
-        let mut base = match Arc::try_unwrap(prev_arc) {
-            Ok(base) => base,
-            Err(shared) => {
-                // Rare race where a cancelled prewarmer has not yet released its reference to
-                // `CachingDatabase` before the async carry worker runs: preserve unchanged carried
-                // entries off-thread instead of discarding the carried base.
-                if shared.storage.len() <= CARRY_MAX_SLOTS
-                    && shared.accounts.len() <= CARRY_MAX_ACCOUNTS
-                    && shared.code_bytes <= CARRY_MAX_CODE_BYTES
-                {
-                    CarriedEntries {
-                        accounts: shared.accounts.clone(),
-                        storage: shared.storage.clone(),
-                        code: shared.code.clone(),
-                        code_bytes: shared.code_bytes,
-                        ..CarriedEntries::default()
-                    }
-                } else {
-                    CarriedEntries::default()
-                }
-            }
-        };
-        for (addr, state) in entries.accounts {
-            base.accounts.entry(addr).or_insert(state);
-        }
-        for shard in account_shards {
-            for (addr, state) in shard {
-                base.accounts.entry(addr).or_insert(state);
-            }
-        }
-        for (slot, val) in entries.storage {
-            base.storage.entry(slot).or_insert(val);
-        }
-        for shard in storage_shards {
-            for (slot, val) in shard {
-                base.storage.entry(slot).or_insert(val);
-            }
-        }
-        for (hash, code) in entries.code {
-            if let std::collections::hash_map::Entry::Vacant(e) = base.code.entry(hash) {
-                let size = u64::try_from(code.size()).unwrap_or(u64::MAX);
-                base.code_bytes = base.code_bytes.saturating_add(size);
-                e.insert(code);
-            }
-        }
-        entries = base;
-    } else {
-        for shard in account_shards {
-            for (addr, state) in shard {
-                entries.accounts.entry(addr).or_insert(state);
-            }
-        }
-        for shard in storage_shards {
-            for (slot, val) in shard {
-                entries.storage.entry(slot).or_insert(val);
-            }
-        }
-    }
-    if entries.storage.len() > CARRY_MAX_SLOTS
-        || entries.accounts.len() > CARRY_MAX_ACCOUNTS
-        || entries.code_bytes > CARRY_MAX_CODE_BYTES
-    {
-        entries = CarriedEntries::default();
-    }
-    let mut cleared = ethrex_common::seeded_hash::SeededHashSet::default();
-    for update in writes {
-        let address = update.address;
-        if update.removed_storage
-            || (update.removed
-                && entries
-                    .accounts
-                    .get(&address)
-                    .is_none_or(|state| state.storage_root != *EMPTY_TRIE_HASH))
-        {
-            cleared.insert(address);
-        }
-        if update.removed || update.removed_storage {
-            entries.accounts.remove(&address);
-        }
-        if !update.added_storage.is_empty() {
-            for (key, value) in update.added_storage {
-                entries.storage.insert((address, key), value);
-            }
-            entries.accounts.remove(&address);
-        }
-        if let Some(info) = update.info
-            && !update.removed
-            && let Some(state) = entries.accounts.get_mut(&address)
-        {
-            state.nonce = info.nonce;
-            state.balance = info.balance;
-            state.code_hash = info.code_hash;
-        }
-        if let Some(code) = update.code
-            && let std::collections::hash_map::Entry::Vacant(entry) = entries.code.entry(code.hash)
-        {
-            let size = u64::try_from(code.size()).unwrap_or(u64::MAX);
-            entries.code_bytes = entries.code_bytes.saturating_add(size);
-            entry.insert(code);
-        }
-    }
-    // Dropping a slot is always safe, so clearing after the block's later writes is too.
-    if !cleared.is_empty() {
-        entries
-            .storage
-            .retain(|(owner, _), _| !cleared.contains(owner));
-    }
-    entries
-}
-
 /// Pre-compiled per-account read predicate built in parallel by the warmer so `holds()` and
 /// `is_stale()` scan a flat contiguous slice with zero secondary hash-table lookups.
 struct AccountReadCheck {
@@ -3471,12 +3334,8 @@ impl Database for WarmingStore {
         self.inner.record_block_writes(updates);
     }
 
-    fn take_entries(&self) -> Option<ethrex_levm::db::CarriedEntries> {
-        self.inner.take_entries()
-    }
-
-    fn seed_entries(&self, entries: ethrex_levm::db::CarriedEntries) {
-        self.inner.seed_entries(entries);
+    fn peek_account_code(&self, code_hash: H256) -> Option<Code> {
+        self.inner.peek_account_code(code_hash)
     }
 
     fn get_account_states_batch(
@@ -3531,16 +3390,16 @@ impl Database for WarmingStore {
         self.inner.prefetch_storage(keys)
     }
 
-    fn has_carried_account(&self, address: Address) -> bool {
-        self.inner.has_carried_account(address)
+    fn has_resident_account(&self, address: Address) -> bool {
+        self.inner.has_resident_account(address)
     }
 
-    fn has_carried_storage(&self, address: Address, key: H256) -> bool {
-        self.inner.has_carried_storage(address, key)
+    fn has_resident_storage(&self, address: Address, key: H256) -> bool {
+        self.inner.has_resident_storage(address, key)
     }
 
-    fn has_carried_code(&self, code_hash: H256) -> bool {
-        self.inner.has_carried_code(code_hash)
+    fn has_resident_code(&self, code_hash: H256) -> bool {
+        self.inner.has_resident_code(code_hash)
     }
 
     fn prefetch_codes_batched(
@@ -4318,9 +4177,9 @@ struct DiscoveryDb {
     /// its length), after which precompile calls stop using the block's precompile cache: their
     /// inputs may hold that answer.
     answered_synthetic: AtomicBool,
-    /// Counts only hits on entries already resident in the pre-block carried cache before this
-    /// block's warming/execution began, so same-block fetches (static prefetch, Tier-3 read-ahead,
-    /// other Wave-1 workers, or Core-0) can never be mistaken for pre-existing warm-cache evidence.
+    /// Counts only hits on entries held by a cache that outlives the block (the flat state
+    /// cache, the store's bytecode cache), as evidence that the store is warm. A key fetched
+    /// earlier in the same block into such a cache counts too.
     observed_reads: AtomicUsize,
 }
 
@@ -4379,7 +4238,7 @@ impl Database for DiscoveryDb {
         address: Address,
     ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError> {
         if let Some(state) = self.cache.cached_account_state(address) {
-            if self.cache.has_carried_account(address) {
+            if self.cache.has_resident_account(address) {
                 self.observed_reads.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(state);
@@ -4397,7 +4256,7 @@ impl Database for DiscoveryDb {
         key: H256,
     ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
         if let Some(value) = self.cache.cached_storage_value(address, key) {
-            if self.cache.has_carried_storage(address, key) {
+            if self.cache.has_resident_storage(address, key) {
                 self.observed_reads.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(value);
@@ -4430,7 +4289,7 @@ impl Database for DiscoveryDb {
             return Ok(Code::default());
         }
         if let Some(code) = self.cache.cached_account_code(code_hash) {
-            if self.cache.has_carried_code(code_hash) {
+            if self.cache.has_resident_code(code_hash) {
                 self.observed_reads.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(code);
@@ -4448,7 +4307,7 @@ impl Database for DiscoveryDb {
     ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError> {
         if code_hash != *EMPTY_KECCAK_HASH {
             if let Some(meta) = self.cache.cached_code_metadata(code_hash) {
-                if self.cache.has_carried_code(code_hash) {
+                if self.cache.has_resident_code(code_hash) {
                     self.observed_reads.fetch_add(1, Ordering::Relaxed);
                 }
                 return Ok(meta);
@@ -4996,14 +4855,14 @@ type WarmIoJob = Box<dyn FnOnce() + Send + 'static>;
 #[cfg(feature = "rayon")]
 const BACKGROUND_IO_QUEUE_CAP: usize = 32;
 
-/// Maximum queued priority background warming jobs (e.g. deferred `CarriedCache` updates)
+/// Maximum queued priority background warming jobs (e.g. deferred flat state cache updates)
 /// kept isolated from speculative trie-prefetch bursts so carry is never starved or dropped.
 #[cfg(feature = "rayon")]
 const BACKGROUND_PRIORITY_QUEUE_CAP: usize = 16;
 
 /// Maximum concurrent best-effort jobs (e.g. `prefetch_trie_nodes` sweeps) allowed in flight
 /// across `warm-bg` workers so speculative trie I/O stays bounded without silently discarding
-/// queued batches. Priority jobs (e.g. `CarriedCache`) are never gated by this cap.
+/// queued batches. Priority jobs (e.g. flat state cache updates) are never gated by this cap.
 #[cfg(feature = "rayon")]
 const BACKGROUND_IO_MAX_ACTIVE: usize = 2;
 
@@ -5238,7 +5097,7 @@ fn spawn_io_threads(
     }
     // Keep the pool even on partial spawn failure so already-started threads stay reachable,
     // and size `best_effort_max_active` from the workers that actually started so at least one
-    // worker always stays reserved for priority `CarriedCache` jobs (disabling best-effort work
+    // worker always stays reserved for priority flat state cache jobs (disabling best-effort work
     // if only a single worker could be spawned).
     if started == 0 {
         None
@@ -5268,7 +5127,7 @@ fn background_io_queue() -> Option<&'static Arc<WarmIoChannel>> {
     QUEUE
         .get_or_init(|| {
             let threads = background_io_threads(ethrex_common::utils::effective_fast_cpus());
-            // Reserve at least one `warm-bg` worker for priority `CarriedCache` jobs so
+            // Reserve at least one `warm-bg` worker for priority flat state cache jobs so
             // in-flight best-effort trie sweeps cannot occupy every worker on smaller hosts.
             let best_effort_max_active = BACKGROUND_IO_MAX_ACTIVE
                 .min(threads.saturating_sub(1))
@@ -5286,7 +5145,7 @@ fn background_io_queue() -> Option<&'static Arc<WarmIoChannel>> {
 
 /// Runs `task` on the priority lane of the bounded background warming threads (always drained
 /// before best-effort trie-prefetch jobs, with its own dedicated queue capacity). Used for
-/// deferred `CarriedCache` updates so speculative trie-warm bursts never starve or drop carry.
+/// deferred flat state cache updates so speculative trie-warm bursts never starve or drop them.
 #[cfg(feature = "rayon")]
 pub fn spawn_warm_priority(task: impl FnOnce() + Send + 'static) -> bool {
     let job: WarmIoJob = Box::new(task);
@@ -7623,6 +7482,7 @@ impl LEVM {
         // conversion is then redundant work (and does pre-state reads we don't need).
         if let Some(merkleizer) = merkleizer {
             let account_updates = Self::bal_to_account_updates(&bal, store.as_ref())?;
+            store.record_block_writes(&account_updates);
             merkleizer
                 .send(account_updates)
                 .map_err(|e| EvmError::Custom(format!("merkleizer send failed: {e}")))?;
@@ -10594,7 +10454,7 @@ impl LEVM {
                 let pass_elapsed = pass_start.elapsed();
                 let misses = view.take_misses();
                 if misses.is_empty() {
-                    // Count completed first-pass zero-miss hits on pre-block carried-cache keys
+                    // Count completed first-pass zero-miss hits on keys resident across blocks
                     // as warm-store evidence (requiring every tx in the unit to finish executing
                     // with no slow backing-store header reads so validation halts, early aborts,
                     // or cold `BLOCKHASH` reads never vote warm).
@@ -14034,124 +13894,6 @@ mod warm_split_tests {
 
         assert_eq!(units.len(), 1);
         assert!(!units[0].split);
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::as_conversions)]
-mod carry_tests {
-    use super::*;
-    use ethrex_common::types::{AccountInfo, AccountState};
-
-    fn address(n: u64) -> Address {
-        Address::from_low_u64_be(n)
-    }
-
-    fn slot(n: u64) -> H256 {
-        H256::from_low_u64_be(n)
-    }
-
-    fn account(storage_root: H256) -> AccountState {
-        AccountState {
-            nonce: 1,
-            storage_root,
-            ..Default::default()
-        }
-    }
-
-    /// Two accounts with one carried slot each, the first with no storage in the trie.
-    fn entries(writes: Vec<AccountUpdate>) -> CarriedEntries {
-        let mut entries = CarriedEntries {
-            writes,
-            ..Default::default()
-        };
-        entries
-            .accounts
-            .insert(address(1), account(*EMPTY_TRIE_HASH));
-        entries.accounts.insert(address(2), account(slot(99)));
-        entries.storage.insert((address(1), slot(1)), U256::zero());
-        entries.storage.insert((address(2), slot(2)), U256::from(7));
-        entries
-    }
-
-    fn removed(n: u64) -> AccountUpdate {
-        AccountUpdate {
-            removed: true,
-            ..AccountUpdate::new(address(n))
-        }
-    }
-
-    #[test]
-    fn removed_account_keeps_slots_only_without_storage() {
-        let carried = carry_block_writes(entries(vec![removed(1), removed(2)]));
-        assert_eq!(
-            carried.storage.get(&(address(1), slot(1))),
-            Some(&U256::zero())
-        );
-        assert!(!carried.storage.contains_key(&(address(2), slot(2))));
-        assert!(carried.accounts.is_empty());
-    }
-
-    #[test]
-    fn removed_account_with_slots_written_this_block_loses_them() {
-        let mut write = AccountUpdate::new(address(1));
-        write.added_storage.insert(slot(3), U256::from(5));
-        let carried = carry_block_writes(entries(vec![write, removed(1)]));
-        assert!(
-            !carried
-                .storage
-                .keys()
-                .any(|(owner, _)| *owner == address(1))
-        );
-    }
-
-    #[test]
-    fn cleared_storage_drops_slots_and_writes_update_entries() {
-        let cleared = AccountUpdate {
-            removed_storage: true,
-            ..AccountUpdate::new(address(2))
-        };
-        let mut write = AccountUpdate::new(address(1));
-        write.added_storage.insert(slot(1), U256::from(4));
-        let funded = AccountUpdate {
-            info: Some(AccountInfo {
-                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
-                balance: U256::from(3),
-                nonce: 9,
-            }),
-            ..AccountUpdate::new(address(3))
-        };
-        let mut start = entries(vec![cleared, write, funded]);
-        start.accounts.insert(address(3), account(*EMPTY_TRIE_HASH));
-        let carried = carry_block_writes(start);
-
-        assert!(!carried.storage.contains_key(&(address(2), slot(2))));
-        assert_eq!(
-            carried.storage.get(&(address(1), slot(1))),
-            Some(&U256::from(4))
-        );
-        // Its storage root is stale until merkleization.
-        assert!(!carried.accounts.contains_key(&address(1)));
-        let state = carried.accounts.get(&address(3)).unwrap();
-        assert_eq!((state.nonce, state.balance), (9, U256::from(3)));
-    }
-
-    #[test]
-    fn new_code_is_counted_once_and_a_full_carry_starts_over() {
-        let code = Code::from_bytecode_unchecked(Bytes::from(vec![0x5b; 100]), slot(5));
-        let deploy = AccountUpdate {
-            code: Some(code.clone()),
-            ..AccountUpdate::new(address(4))
-        };
-        let carried = carry_block_writes(entries(vec![deploy.clone(), deploy.clone()]));
-        assert_eq!(carried.code_bytes, code.size() as u64);
-
-        let mut full = entries(vec![deploy]);
-        full.code_bytes = CARRY_MAX_CODE_BYTES + 1;
-        let carried = carry_block_writes(full);
-        assert!(carried.accounts.is_empty() && carried.storage.is_empty());
-        assert_eq!(carried.code.len(), 1);
-        assert_eq!(carried.code_bytes, code.size() as u64);
     }
 }
 

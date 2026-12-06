@@ -1003,7 +1003,7 @@ pub fn default_rocksdb_block_cache_size() -> usize {
     let physical = physical_memory_bytes();
     let cgroup = cgroup_memory_limit_bytes();
     let limit = [physical, cgroup].into_iter().flatten().min();
-    let size = rocksdb_block_cache_size_for(limit);
+    let size = rocksdb_block_cache_size_beside_flat_state_for(limit);
     // The cache size used to be a knowable constant; now it depends on the
     // environment, on a code path that exists because a mis-sized cache was
     // only ever discovered via an OOM kill. Leave the whole derivation in the
@@ -1039,6 +1039,93 @@ pub fn rocksdb_block_cache_size_for(memory_limit: Option<usize>) -> usize {
         MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
         MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
     )
+}
+
+const GIB: usize = 1024 * 1024 * 1024;
+
+/// Smallest memory limit for which the flat state cache is enabled by default.
+pub const FLAT_STATE_CACHE_MIN_MEMORY_BYTES: usize = 8 * GIB;
+
+/// Largest memory limit sized as a constrained host. Up to it the flat state cache gets
+/// 2 GiB, paid for by a lower block cache ceiling
+/// ([`CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES`]) and a smaller default bytecode cache
+/// ([`CONSTRAINED_CODE_CACHE_SIZE`]), so the node's memory does not grow.
+pub const CONSTRAINED_MEMORY_MAX_BYTES: usize = 32 * GIB;
+
+/// Block cache ceiling on a constrained host, still above the ~8 GiB floor where the
+/// filter set starts to thrash (see [`MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES`]).
+pub const CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES: usize = 10 * GIB;
+
+/// Default bytecode cache budget on a constrained host: 1.25 GiB.
+pub const CONSTRAINED_CODE_CACHE_SIZE: u64 = 1280 * 1024 * 1024;
+
+/// Byte budget of the flat state cache, split between storage slots and accounts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlatStateCacheBudget {
+    /// Bytes for storage slots.
+    pub slot_bytes: usize,
+    /// Bytes for account states.
+    pub account_bytes: usize,
+}
+
+impl FlatStateCacheBudget {
+    /// Whether the budget allows any entry at all.
+    pub fn is_enabled(&self) -> bool {
+        self.slot_bytes > 0 || self.account_bytes > 0
+    }
+}
+
+fn is_constrained(memory_limit: usize) -> bool {
+    (FLAT_STATE_CACHE_MIN_MEMORY_BYTES..=CONSTRAINED_MEMORY_MAX_BYTES).contains(&memory_limit)
+}
+
+/// The smaller of physical memory and the cgroup limit, read once; `None` when neither can
+/// be read.
+pub fn detected_memory_limit_bytes() -> Option<usize> {
+    static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        [physical_memory_bytes(), cgroup_memory_limit_bytes()]
+            .into_iter()
+            .flatten()
+            .min()
+    })
+}
+
+/// Default flat state cache budget for a detected memory limit: none under
+/// [`FLAT_STATE_CACHE_MIN_MEMORY_BYTES`] or when the limit is unknown, 1.5 GiB of slots and
+/// 0.5 GiB of accounts up to [`CONSTRAINED_MEMORY_MAX_BYTES`], twice that above it.
+pub fn flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
+    match memory_limit {
+        Some(limit) if is_constrained(limit) => FlatStateCacheBudget {
+            slot_bytes: 3 * GIB / 2,
+            account_bytes: GIB / 2,
+        },
+        Some(limit) if limit > CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
+            slot_bytes: 3 * GIB,
+            account_bytes: GIB,
+        },
+        _ => FlatStateCacheBudget::default(),
+    }
+}
+
+/// [`rocksdb_block_cache_size_for`], with the ceiling lowered to
+/// [`CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES`] on a constrained host, where the flat state
+/// cache takes the difference.
+pub fn rocksdb_block_cache_size_beside_flat_state_for(memory_limit: Option<usize>) -> usize {
+    let size = rocksdb_block_cache_size_for(memory_limit);
+    match memory_limit {
+        Some(limit) if is_constrained(limit) => size.min(CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES),
+        _ => size,
+    }
+}
+
+/// Default bytecode cache budget for a detected memory limit: [`CONSTRAINED_CODE_CACHE_SIZE`]
+/// on a constrained host, [`CODE_CACHE_MAX_SIZE`] otherwise.
+pub fn code_cache_size_for(memory_limit: Option<usize>) -> u64 {
+    match memory_limit {
+        Some(limit) if is_constrained(limit) => CONSTRAINED_CODE_CACHE_SIZE,
+        _ => CODE_CACHE_MAX_SIZE,
+    }
 }
 
 /// `MemTotal` from `/proc/meminfo`, in bytes.
@@ -1121,7 +1208,8 @@ pub struct StoreConfig {
     /// the effective ceiling on RocksDB's resident memory. Ignored for
     /// in-memory backends.
     pub rocksdb_block_cache_size: usize,
-    /// Byte budget of the bytecode cache. `None` keeps [`CODE_CACHE_MAX_SIZE`].
+    /// Byte budget of the bytecode cache. `None` sizes it to the detected memory limit
+    /// ([`code_cache_size_for`]); in-memory stores keep [`CODE_CACHE_MAX_SIZE`].
     pub code_cache_size: Option<u64>,
     /// Bound on the persist worker's channel: number of staged (acked) live
     /// messages whose flush may still be in flight. Once full, the next send
@@ -1522,6 +1610,8 @@ pub struct Store {
     /// Latched to `true` once FlatKeyValue generation has durably reached `[0xff]`.
     /// Enables lock-free, zero-allocation direct FlatKeyValue reads on `Store`.
     fkv_complete: Arc<std::sync::atomic::AtomicBool>,
+    /// Default budget of the flat state cache kept by block execution above this store.
+    flat_state_cache_budget: FlatStateCacheBudget,
     /// `true` iff `INVALID_CHAINS` may hold any entry. On a live node `INVALID_CHAINS` is
     /// almost always empty, so checking this atomic avoids spawning a blocking RocksDB read
     /// transaction on every `engine_newPayload`.
@@ -2547,6 +2637,31 @@ impl Store {
     /// (`account_code_cache`), and finally the database.  Code that has been
     /// inserted via `engine_newPayload` but not yet flushed to disk is therefore
     /// visible to callers without an explicit flush.
+    /// Default budget of the flat state cache kept above this store: zero for in-memory
+    /// stores, sized to the detected memory limit otherwise ([`flat_state_cache_budget_for`]).
+    pub fn flat_state_cache_budget(&self) -> FlatStateCacheBudget {
+        self.flat_state_cache_budget
+    }
+
+    /// Whether the flat key-value table has been generated in full.
+    pub fn flat_key_values_complete(&self) -> bool {
+        self.fkv_complete.load(Ordering::Acquire)
+    }
+
+    /// The bytecode for `code_hash` if it sits in memory (the write buffer or the bytecode
+    /// cache), without reading the database.
+    pub fn peek_account_code(&self, code_hash: H256) -> Option<Code> {
+        if let Some(code) = self.buffer().ok()?.get_code(&code_hash) {
+            return Some(code);
+        }
+        self.account_code_cache
+            .shard(&code_hash)
+            .ok()?
+            .get(&code_hash)
+            .ok()
+            .flatten()
+    }
+
     pub fn get_account_code(&self, code_hash: H256) -> Result<Option<Code>, StoreError> {
         if let Some(code) = self.buffer()?.get_code(&code_hash) {
             return Ok(Some(code));
@@ -4184,11 +4299,30 @@ impl Store {
         engine_type: EngineType,
         config: StoreConfig,
     ) -> Result<Self, StoreError> {
-        let code_cache_size = config.code_cache_size.unwrap_or(CODE_CACHE_MAX_SIZE);
+        let memory_limit = (engine_type != EngineType::InMemory)
+            .then(detected_memory_limit_bytes)
+            .flatten();
+        let code_cache_size = config.code_cache_size.unwrap_or_else(|| {
+            if engine_type == EngineType::InMemory {
+                CODE_CACHE_MAX_SIZE
+            } else {
+                code_cache_size_for(memory_limit)
+            }
+        });
         let mut store = Self::open_with_config(path, engine_type, config)?;
         // Nothing has read through the store yet, so the cache is still empty.
         store.account_code_cache = Arc::new(ShardedCodeCache::new(code_cache_size));
         info!(cache_bytes = code_cache_size, "sized bytecode cache");
+        // In-memory stores serve tests and tools, which opt in to the flat state cache.
+        if engine_type != EngineType::InMemory {
+            store.flat_state_cache_budget = flat_state_cache_budget_for(memory_limit);
+            info!(
+                detected_limit_bytes = ?memory_limit,
+                slot_bytes = store.flat_state_cache_budget.slot_bytes,
+                account_bytes = store.flat_state_cache_budget.account_bytes,
+                "sized flat state cache"
+            );
+        }
         Ok(store)
     }
 
@@ -4362,6 +4496,7 @@ impl Store {
                 initial_has_invalid_chains,
             )),
             account_code_cache: Arc::new(ShardedCodeCache::new(CODE_CACHE_MAX_SIZE)),
+            flat_state_cache_budget: FlatStateCacheBudget::default(),
             code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
             fcu_lock: Arc::new(tokio::sync::Mutex::new(())),
             safe_commit_root,
@@ -10483,6 +10618,88 @@ mod account_code_tests {
                 .unwrap()
                 .contains(&code.hash)
         );
+    }
+
+    /// The flat state cache, the block cache ceiling and the default bytecode cache SHALL
+    /// follow the detected memory limit: nothing for the flat state cache without a limit or
+    /// under 8 GiB, 2 GiB with a 10 GiB ceiling and 1.25 GiB of bytecode up to 32 GiB, and
+    /// 4 GiB with the usual 12 GiB and 2 GiB above it.
+    #[test]
+    fn caches_follow_the_detected_memory_limit() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        let off = FlatStateCacheBudget::default();
+        let constrained = FlatStateCacheBudget {
+            slot_bytes: 3 * GIB / 2,
+            account_bytes: GIB / 2,
+        };
+        let large = FlatStateCacheBudget {
+            slot_bytes: 3 * GIB,
+            account_bytes: GIB,
+        };
+        let cases = [
+            (
+                None,
+                off,
+                MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
+                CODE_CACHE_MAX_SIZE,
+            ),
+            (Some(4 * GIB), off, 4 * GIB * 40 / 100, CODE_CACHE_MAX_SIZE),
+            (
+                Some(8 * GIB - 1),
+                off,
+                (8 * GIB - 1) * 40 / 100,
+                CODE_CACHE_MAX_SIZE,
+            ),
+            (
+                Some(8 * GIB),
+                constrained,
+                8 * GIB * 40 / 100,
+                CONSTRAINED_CODE_CACHE_SIZE,
+            ),
+            (
+                Some(16 * GIB),
+                constrained,
+                16 * GIB * 40 / 100,
+                CONSTRAINED_CODE_CACHE_SIZE,
+            ),
+            (
+                Some(31 * GIB),
+                constrained,
+                10 * GIB,
+                CONSTRAINED_CODE_CACHE_SIZE,
+            ),
+            (
+                Some(32 * GIB),
+                constrained,
+                10 * GIB,
+                CONSTRAINED_CODE_CACHE_SIZE,
+            ),
+            (Some(33 * GIB), large, 12 * GIB, CODE_CACHE_MAX_SIZE),
+            (Some(64 * GIB), large, 12 * GIB, CODE_CACHE_MAX_SIZE),
+        ];
+        for (limit, flat, block_cache, code) in cases {
+            assert_eq!(flat_state_cache_budget_for(limit), flat, "{limit:?}");
+            assert_eq!(
+                rocksdb_block_cache_size_beside_flat_state_for(limit),
+                block_cache,
+                "{limit:?}"
+            );
+            assert_eq!(code_cache_size_for(limit), code, "{limit:?}");
+        }
+        // On a 31 GiB host the flat state cache costs less than the two caches give up.
+        let given_up =
+            (12 * GIB - 10 * GIB) as u64 + (CODE_CACHE_MAX_SIZE - CONSTRAINED_CODE_CACHE_SIZE);
+        let taken = (constrained.slot_bytes + constrained.account_bytes) as u64;
+        assert!(taken <= given_up);
+    }
+
+    /// An in-memory store SHALL leave the flat state cache off and keep the full bytecode
+    /// budget, whatever the host.
+    #[test]
+    fn in_memory_stores_leave_the_flat_state_cache_off() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        assert!(!store.flat_state_cache_budget().is_enabled());
+        assert_eq!(store.code_cache_budget_bytes(), CODE_CACHE_MAX_SIZE);
     }
 }
 

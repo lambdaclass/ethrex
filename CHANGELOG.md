@@ -12,6 +12,10 @@
 
 ## Perf
 
+### 2026-12-05
+
+- Replace the state carried from one block's cache to the next with a persistent flat state cache of storage slots and accounts (256 locked shards each, 2-bit SIEVE eviction, allocation held to its byte budget): blocks, the block warmers and the mempool prewarmer read it through their own cache first, which keeps every account and slot it answers, and fill it at the state they run on, each validated block's changes are applied to it in place, written contracts keeping the storage roots merkleization wrote into their leaves, and a cleared account's slots are hidden at once by a fresh wipe generation. It can undo up to its last 64 blocks (fewer when their undo entries pass 32 MiB), so a block forked off one of them runs through a read-only overlay and a shallow reorg moves the cache in place; a deeper reorg empties it, queued blocks included. A slot it misses is read with the cached account's storage root, without looking the account up again. Hosts with 8 to 32 GiB get 2 GiB for it and a 1.25 GiB default bytecode cache, and their RocksDB block cache ceiling drops to 10 GiB, which shrinks the block cache only where 40% of memory exceeds 10 GiB (hosts above 25 GiB); larger hosts get 4 GiB and keep the 12 GiB and 2 GiB defaults; smaller hosts and in-memory stores run without it.
+
 ### 2026-12-04
 
 - Bound the RocksDB `io_uring` rings batched reads leave behind under `rocksdb-io-uring`: only a fixed set of long-lived threads runs batched reads, so the process holds at most 113 rings instead of one per short-lived reader thread; flat-table batches, including their trie fallback, read one state that no trie commit can straddle, and fail at a state the disk no longer leads to; and their shards run on persistent threads, 16 keys per shard and at most 16 in flight per batch.

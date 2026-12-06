@@ -612,6 +612,9 @@ async fn reorg_apply_deep(
             error!(error = %e, "deep-reorg: overlay install failed");
             InvalidForkChoice::StateNotReachable
         })?;
+    // The overlay rewinds the state below the flat state cache to the branch point, which
+    // can sit deeper than the cache can unwind: start it over.
+    blockchain.clear_flat_state_cache();
 
     // Emit overlay size metrics (O(N) over entries, but only once at install time).
     metrics!(
@@ -625,7 +628,7 @@ async fn reorg_apply_deep(
     // empty state; a half-installed overlay + partial new-chain layers would
     // leak into subsequent FCU evaluations. The guard fires `abort_reorg`
     // on drop unless `disarm()` is called below after success.
-    let mut abort_guard = AbortReorgGuard::new(store);
+    let mut abort_guard = AbortReorgGuard::new(store, blockchain);
 
     // Execute side-chain blocks in chain order (oldest first), including head.
     // `find_link_with_canonical_chain` returns the branch in descending order
@@ -824,12 +827,18 @@ fn run_reorg_replay(
 /// store recoverable for the next FCU.
 struct AbortReorgGuard<'a> {
     store: &'a Store,
+    /// Its flat state cache followed the replayed branch, which the abort drops.
+    blockchain: &'a Blockchain,
     armed: bool,
 }
 
 impl<'a> AbortReorgGuard<'a> {
-    fn new(store: &'a Store) -> Self {
-        Self { store, armed: true }
+    fn new(store: &'a Store, blockchain: &'a Blockchain) -> Self {
+        Self {
+            store,
+            blockchain,
+            armed: true,
+        }
     }
 
     fn disarm(&mut self) {
@@ -849,6 +858,7 @@ impl Drop for AbortReorgGuard<'_> {
             if let Err(e) = self.store.abort_reorg() {
                 error!(error = %e, "AbortReorgGuard: abort_reorg failed during cleanup");
             }
+            self.blockchain.clear_flat_state_cache();
         }
     }
 }

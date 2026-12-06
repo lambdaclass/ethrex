@@ -1122,6 +1122,7 @@ dependencies = [
  "ethrex-storage",
  "ethrex-trie",
  "ethrex-vm",
+ "hashbrown 0.16.1",
  "libssz",
  "libssz-merkle",
  "rayon",

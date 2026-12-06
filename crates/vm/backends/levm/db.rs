@@ -187,6 +187,30 @@ impl LevmDatabase for DynVmDatabase {
         )
     }
 
+    fn get_storage_value_with_root(
+        &self,
+        address: CoreAddress,
+        key: CoreH256,
+        storage_root: CoreH256,
+        hashed_address: Option<CoreH256>,
+    ) -> Result<ethrex_common::U256, DatabaseError> {
+        Ok(store_read(|| {
+            <dyn VmDatabase>::get_storage_slot_with_root(
+                self.as_ref(),
+                address,
+                key,
+                storage_root,
+                hashed_address,
+            )
+        })
+        .map_err(|e| DatabaseError::Custom(e.to_string()))?
+        .unwrap_or_default())
+    }
+
+    fn peek_account_code(&self, code_hash: CoreH256) -> Option<Code> {
+        <dyn VmDatabase>::peek_account_code(self.as_ref(), code_hash)
+    }
+
     fn get_storage_values_batch(
         &self,
         keys: &[(CoreAddress, CoreH256)],

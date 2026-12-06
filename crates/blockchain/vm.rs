@@ -1222,6 +1222,35 @@ impl VmDatabase for StoreVmDatabase {
             .map_err(|e| EvmError::DB(e.to_string()))
     }
 
+    /// Reads the slot with the storage root the caller holds for the account, through the
+    /// same store read the account lookup in [`Self::get_storage_slot`] leads to, without
+    /// that lookup. An empty root holds no slot, as the store itself answers for it.
+    fn get_storage_slot_with_root(
+        &self,
+        address: Address,
+        key: H256,
+        storage_root: H256,
+        hashed_address: Option<H256>,
+    ) -> Result<Option<U256>, EvmError> {
+        if storage_root == *EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let hashed_address =
+            hashed_address.unwrap_or_else(|| H256::from(keccak_hash(address.to_fixed_bytes())));
+        self.store
+            .get_storage_at_root_with_known_storage_root(
+                self.state_root,
+                hashed_address,
+                storage_root,
+                key,
+            )
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
+    fn peek_account_code(&self, code_hash: H256) -> Option<Code> {
+        self.store.peek_account_code(code_hash)
+    }
+
     fn get_storage_slots_batch(
         &self,
         keys: &[(Address, H256)],
@@ -2630,5 +2659,106 @@ mod state_view_tests {
             panic!("a missing state opened");
         };
         assert_eq!(message, expected);
+    }
+}
+
+#[cfg(test)]
+mod rooted_read_tests {
+    use super::*;
+    use crate::flat_state_cache::{FlatStateCache, FlatStateCacheBudget};
+    use ethrex_common::types::Fork;
+    use ethrex_common::types::Genesis;
+    use ethrex_storage::EngineType;
+    use ethrex_vm::DynVmDatabase;
+    use ethrex_vm::backends::{CachingDatabase, FlatStateLayer, LevmDatabase};
+    use std::path::Path;
+    use std::str::FromStr;
+
+    /// The genesis account of the fixture that holds storage: slot 1 holds 1, slot 2 holds 2.
+    const CONTRACT: &str = "0x8bebc8ba651aee624937e7d897853ac30c95a067";
+
+    async fn genesis_store() -> (Store, BlockHeader) {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("genesis loads");
+        let mut store = Store::new("", EngineType::InMemory).expect("store builds");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("genesis state is added");
+        let header = store
+            .get_block_header(0)
+            .expect("header reads")
+            .expect("genesis header exists");
+        (store, header)
+    }
+
+    /// Down the whole stack a block reads through (block cache, flat state cache, VM adapter,
+    /// store database), a slot the caches miss is read with the storage root and hashed address
+    /// of the account the flat state cache holds: the same value the store database returns
+    /// with its own account lookup, without that lookup. An account with the empty root reads
+    /// zero the same way.
+    #[tokio::test]
+    async fn a_cached_account_s_slot_is_read_without_an_account_lookup() {
+        let (store, header) = genesis_store().await;
+        let contract = Address::from_str(CONTRACT).expect("address parses");
+        let absent = Address::repeat_byte(0x42);
+        let contract_state = store
+            .get_account_state_by_root(header.state_root, contract)
+            .expect("account reads")
+            .expect("contract exists");
+        assert_ne!(contract_state.storage_root, *EMPTY_TRIE_HASH);
+        let slot = H256::from_low_u64_be(2);
+
+        let db = StoreVmDatabase::new(store.clone(), header.clone()).expect("state exists");
+        let lookups = db.account_state_cache.clone();
+        let inner: Arc<dyn LevmDatabase> = Arc::new(Box::new(db) as DynVmDatabase);
+        let cache = CachingDatabase::new(inner, false);
+        let flat = Arc::new(FlatStateCache::new(
+            FlatStateCacheBudget {
+                slot_bytes: 4 << 20,
+                account_bytes: 4 << 20,
+            },
+            false,
+        ));
+        let view = flat
+            .attach(header.hash(), Fork::Paris, true, || true)
+            .expect("an empty cache takes any parent");
+        view.fill_account(contract, contract_state);
+        view.fill_account(absent, AccountState::default());
+        assert!(cache.attach_flat_state(view));
+
+        assert_eq!(
+            cache.get_storage_value(contract, slot).expect("slot reads"),
+            U256::from(2)
+        );
+        assert_eq!(
+            cache.get_storage_value(absent, slot).expect("slot reads"),
+            U256::zero()
+        );
+        assert!(
+            lookups.read().expect("cache lock").is_empty(),
+            "no account was looked up"
+        );
+
+        let plain = StoreVmDatabase::new(store, header).expect("state exists");
+        assert_eq!(
+            plain.get_storage_slot(contract, slot).expect("slot reads"),
+            Some(U256::from(2))
+        );
+        assert_eq!(
+            plain
+                .get_storage_slot_with_root(contract, slot, contract_state.storage_root, None)
+                .expect("slot reads"),
+            Some(U256::from(2))
+        );
+        assert_eq!(
+            plain
+                .get_storage_slot_with_root(absent, slot, *EMPTY_TRIE_HASH, None)
+                .expect("slot reads"),
+            plain.get_storage_slot(absent, slot).expect("slot reads")
+        );
     }
 }

@@ -45,6 +45,7 @@
 pub mod call_bundle;
 pub mod constants;
 pub mod error;
+pub mod flat_state_cache;
 pub mod fork_choice;
 mod glamsterdam;
 pub mod mempool;
@@ -115,6 +116,9 @@ use ethrex_vm::backends::VMType;
 use ethrex_vm::backends::levm::LEVM;
 use ethrex_vm::backends::levm::db::DatabaseLogger;
 use ethrex_vm::{BlockExecutionResult, DynVmDatabase, Evm, EvmError, VmDatabase};
+use flat_state_cache::{
+    BlockStateChanges, FlatStateCache, FlatStateCacheBudget, FlatStateView, StateChanges,
+};
 use mempool::{
     BalanceCheck, FRAME_CANONICAL_PAYMASTER_CODE_HASH, FramePaymasterReservation, Mempool,
     SenderAdmission, is_canonical_paymaster,
@@ -334,10 +338,11 @@ type BlockExecutionPipelineResult = (
     BlockExecutionResult,
     AccountUpdatesList,
     Option<Vec<AccountUpdate>>,
-    Option<BlockAccessList>, // produced BAL (Some on Amsterdam+ blocks)
-    usize,                   // max queue length
-    [Instant; 7],            // timing instants
-    Duration,                // warmer duration
+    Option<BlockAccessList>,   // produced BAL (Some on Amsterdam+ blocks)
+    usize,                     // max queue length
+    [Instant; 7],              // timing instants
+    Duration,                  // warmer duration
+    Option<BlockStateChanges>, // changes for the flat state cache, once the block is stored
 );
 
 type AddBlockPipelineInnerResult = (
@@ -432,9 +437,9 @@ pub struct Blockchain {
     /// Cache handoff slot from the mempool prewarmer to
     /// `execute_block_pipeline`; see `PrewarmedCache` and `crate::prewarm`.
     prewarmed: PrewarmedCache,
-    /// State cache entries left by the last executed block, brought up to its post-state,
-    /// for its child to start from; see `CarriedCache`.
-    carried: CarriedCache,
+    /// Account states and storage slots kept across blocks at the state after the last block
+    /// applied to it; see [`FlatStateCache`].
+    flat_state: Arc<FlatStateCache>,
     /// Single bounded latest-head coalesced worker for post-FCU mempool housekeeping
     /// (`remove_stale_txs` + EIP-8141 frame-tx revalidation), keeping full-pool scans off
     /// the synchronous `engine_forkchoiceUpdated` response path.
@@ -464,196 +469,6 @@ impl std::fmt::Debug for FcuPoolMaintenance {
             .field("generation", &generation)
             .field("running", &running)
             .finish()
-    }
-}
-
-#[derive(Default)]
-struct CarriedSlot {
-    state: Option<CarriedState>,
-    #[cfg(feature = "rayon")]
-    pending: Option<(u64, H256, Fork, ethrex_vm::backends::levm::CarriedEntries)>,
-    #[cfg(feature = "rayon")]
-    worker_running: bool,
-    #[cfg(feature = "rayon")]
-    generation: u64,
-}
-
-/// A block's state cache entries carried to its child. Keyed like [`PrewarmedEntry`] by
-/// the block the entries describe the state after, and by fork for the same reason.
-///
-/// Updates run asynchronously off the `engine_newPayload` critical path (so `carry_block_writes`
-/// and any `SELFDESTRUCT` `retain` / cap-reset drop never stall `VALID`), and `take_matching`
-/// never blocks the executor: if a child arrives before an earlier carry finishes, it simply
-/// treats the optional cache as a miss rather than waiting behind background I/O.
-#[derive(Default)]
-pub(crate) struct CarriedCache(Arc<std::sync::Mutex<CarriedSlot>>);
-
-pub(crate) struct CarriedState {
-    block_hash: H256,
-    fork: Fork,
-    entries: ethrex_vm::backends::levm::CarriedEntries,
-}
-
-impl CarriedCache {
-    fn take_matching(&self, parent_hash: H256, fork: Fork) -> Option<CarriedState> {
-        let mut slot = self.0.lock().ok()?;
-        if slot
-            .state
-            .as_ref()
-            .is_some_and(|s| s.block_hash == parent_hash && s.fork == fork)
-        {
-            slot.state.take()
-        } else {
-            None
-        }
-    }
-
-    fn store_async(
-        &self,
-        block_hash: H256,
-        fork: Fork,
-        entries: ethrex_vm::backends::levm::CarriedEntries,
-    ) {
-        #[cfg(feature = "rayon")]
-        {
-            // Coalesce into a single latest-pending slot so bursts of candidate/catch-up blocks
-            // never accumulate unbounded `CarriedEntries` in background queues or run
-            // `carry_block_writes` on already-superseded blocks.
-            let (spawn_worker, old_state, old_pending) = {
-                let Ok(mut slot) = self.0.lock() else {
-                    defer_drop(entries);
-                    return;
-                };
-                let old_state = slot.state.take();
-                slot.generation = slot.generation.wrapping_add(1);
-                let my_gen = slot.generation;
-                let old_pending = slot.pending.replace((my_gen, block_hash, fork, entries));
-                let spawn_worker = if !slot.worker_running {
-                    slot.worker_running = true;
-                    true
-                } else {
-                    false
-                };
-                (spawn_worker, old_state, old_pending)
-            };
-            if let Some(old) = old_state {
-                defer_drop(old);
-            }
-            if let Some(old) = old_pending {
-                defer_drop(old);
-            }
-            if !spawn_worker {
-                return;
-            }
-            let shared = self.0.clone();
-            let shared_fallback = self.0.clone();
-            let enqueued = ethrex_vm::backends::levm::spawn_warm_priority(move || {
-                struct ResetWorkerGuard {
-                    shared: Arc<std::sync::Mutex<CarriedSlot>>,
-                    active: bool,
-                }
-                impl Drop for ResetWorkerGuard {
-                    fn drop(&mut self) {
-                        if self.active
-                            && let Ok(mut slot) = self.shared.lock()
-                        {
-                            slot.worker_running = false;
-                        }
-                    }
-                }
-                let mut guard = ResetWorkerGuard {
-                    shared: shared.clone(),
-                    active: true,
-                };
-                loop {
-                    let next = {
-                        let Ok(mut slot) = shared.lock() else {
-                            return;
-                        };
-                        let Some(pending) = slot.pending.take() else {
-                            slot.worker_running = false;
-                            guard.active = false;
-                            return;
-                        };
-                        if pending.0 != slot.generation {
-                            // Already superseded before work began; drop without running.
-                            drop(slot);
-                            defer_drop(pending);
-                            continue;
-                        }
-                        pending
-                    };
-                    let (my_gen, hash, fork, entries) = next;
-                    let carried_entries = ethrex_vm::backends::levm::carry_block_writes(entries);
-                    let mut stale_entries = None;
-                    {
-                        let Ok(mut slot) = shared.lock() else {
-                            defer_drop(carried_entries);
-                            return;
-                        };
-                        if slot.generation == my_gen {
-                            slot.state = Some(CarriedState {
-                                block_hash: hash,
-                                fork,
-                                entries: carried_entries,
-                            });
-                        } else {
-                            stale_entries = Some(carried_entries);
-                        }
-                        if slot.pending.is_none() {
-                            slot.worker_running = false;
-                            guard.active = false;
-                            drop(slot);
-                            if let Some(stale) = stale_entries {
-                                defer_drop(stale);
-                            }
-                            return;
-                        }
-                    }
-                    if let Some(stale) = stale_entries {
-                        defer_drop(stale);
-                    }
-                }
-            });
-            if !enqueued {
-                // Background I/O queue is saturated: clear the pending carry job so
-                // `worker_running` never wedges and memory is freed immediately.
-                let dropped_pending = shared_fallback.lock().ok().and_then(|mut slot| {
-                    slot.worker_running = false;
-                    slot.pending.take()
-                });
-                if let Some(pending) = dropped_pending {
-                    defer_drop(pending);
-                }
-            }
-        }
-        #[cfg(not(feature = "rayon"))]
-        {
-            let carried_entries = ethrex_vm::backends::levm::carry_block_writes(entries);
-            if let Ok(mut slot) = self.0.lock() {
-                if let Some(old) = slot.state.take() {
-                    defer_drop(old);
-                }
-                slot.state = Some(CarriedState {
-                    block_hash,
-                    fork,
-                    entries: carried_entries,
-                });
-            }
-        }
-    }
-}
-
-impl std::fmt::Debug for CarriedCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = match self.0.lock() {
-            Ok(slot) => slot
-                .state
-                .as_ref()
-                .map(|state| (state.block_hash, state.fork)),
-            Err(_) => None,
-        };
-        f.debug_tuple("CarriedCache").field(&state).finish()
     }
 }
 
@@ -821,7 +636,9 @@ pub(crate) struct PrewarmedEntry {
     pub(crate) parent_hash: H256,
     /// Fork the cache was warmed under.
     pub(crate) fork: Fork,
-    pub(crate) cache: Arc<dyn ethrex_vm::backends::LevmDatabase>,
+    pub(crate) cache: Arc<CachingDatabase>,
+    /// The flat state view the prewarmer attached to `cache`, if any.
+    pub(crate) flat_view: Option<Arc<FlatStateView>>,
     #[cfg(feature = "rayon")]
     pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
 }
@@ -1050,7 +867,19 @@ struct CollectedStateMsg {
     subroot: Box<BranchNode>,
     state_nodes: Vec<TrieNode>,
     storage_nodes: Vec<(H256, Vec<TrieNode>)>,
+    /// `(hashed address, storage root)` of every account whose storage this worker resolved,
+    /// the root it wrote into the account's state trie leaf.
+    storage_roots: Vec<(H256, H256)>,
 }
+
+/// What the streaming merkleizer returns: the block's trie updates, the updates accumulated
+/// for witness generation when asked for, and the `(hashed address, storage root)` of every
+/// account whose storage it resolved.
+type StreamingMerkleOutput = (
+    AccountUpdatesList,
+    Option<Vec<AccountUpdate>>,
+    Vec<(H256, H256)>,
+);
 
 #[derive(Default)]
 struct PreMerkelizedAccountState {
@@ -1126,6 +955,7 @@ impl Blockchain {
         } else {
             Mempool::new(blockchain_opts.max_mempool_size)
         };
+        let flat_state_budget = store.flat_state_cache_budget();
         Self {
             storage: store,
             mempool,
@@ -1136,7 +966,7 @@ impl Blockchain {
             options: blockchain_opts,
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
-            carried: CarriedCache::default(),
+            flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
         }
     }
@@ -1151,6 +981,7 @@ impl Blockchain {
     /// Use [`Self::for_test_harness_with_pool`] instead in a harness where every
     /// instance *does* merkleize, so laziness saves nothing.
     pub fn for_test_harness(store: Store) -> Self {
+        let flat_state_budget = store.flat_state_cache_budget();
         Self {
             storage: store,
             mempool: Mempool::new(MAX_MEMPOOL_SIZE_DEFAULT),
@@ -1166,7 +997,7 @@ impl Blockchain {
             },
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
-            carried: CarriedCache::default(),
+            flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
         }
     }
@@ -1208,6 +1039,7 @@ impl Blockchain {
             mempool_prewarm_enabled: false,
             ..BlockchainOptions::default()
         };
+        let flat_state_budget = store.flat_state_cache_budget();
         Self {
             storage: store,
             mempool: Mempool::new(MAX_MEMPOOL_SIZE_DEFAULT),
@@ -1218,9 +1050,79 @@ impl Blockchain {
             options,
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
-            carried: CarriedCache::default(),
+            flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
         }
+    }
+
+    /// Replaces the flat state cache with an empty one of `budget` that attaches whether or
+    /// not the store's flat key-value table is complete. For tests and tools that run blocks
+    /// over an in-memory store, whose default budget is zero.
+    pub fn with_flat_state_cache(mut self, budget: FlatStateCacheBudget) -> Self {
+        self.flat_state = Arc::new(FlatStateCache::new(budget, false));
+        self
+    }
+
+    /// The flat state cache kept across blocks.
+    pub fn flat_state_cache(&self) -> &Arc<FlatStateCache> {
+        &self.flat_state
+    }
+
+    /// Empties the flat state cache, for when the state it follows is rewound outside block
+    /// execution (a deep reorg installing or dropping an overlay).
+    pub fn clear_flat_state_cache(&self) {
+        self.flat_state.clear();
+    }
+
+    /// Whether blocks run with the flat state cache: it has a budget, and the store's flat
+    /// key-value table is complete or the cache does not wait for it.
+    fn flat_state_active(&self) -> bool {
+        self.flat_state.is_enabled()
+            && (!self.flat_state.needs_complete_flat_key_values()
+                || self.storage.flat_key_values_complete())
+    }
+
+    /// The flat state view `block` executes with, moving the cache to the block's parent if
+    /// it can (see [`FlatStateCache::attach`]), and the cache's generation its changes are
+    /// stamped with (see [`FlatStateCache::attach_with_generation`]). No view while a witness is
+    /// collected or the cache is not active; a cache waiting for the flat key-value table is
+    /// emptied, so it starts over once the table is complete.
+    ///
+    /// A parent the cache cannot reach empties it only when the parent is canonical and within
+    /// [`flat_state_cache::UNDO_DEPTH`] blocks of the head: the chain moved on without the
+    /// cache. A payload forked off an older ancestor runs without it instead, leaving the cache
+    /// where the next canonical block expects it.
+    fn attach_flat_state(
+        &self,
+        block: &Block,
+        fork: Fork,
+        fills: bool,
+        collect_witness: bool,
+    ) -> (Option<Arc<FlatStateView>>, u64) {
+        if collect_witness || !self.flat_state.is_enabled() {
+            return (None, self.flat_state.generation());
+        }
+        if !self.flat_state_active() {
+            if self.flat_state.tip().is_some() {
+                self.flat_state.clear();
+            }
+            return (None, self.flat_state.generation());
+        }
+        let parent_hash = block.header.parent_hash;
+        let parent_number = block.header.number.saturating_sub(1);
+        self.flat_state
+            .attach_with_generation(parent_hash, fork, fills, || {
+                let near_head = self.storage.get_latest_block_number().is_ok_and(|head| {
+                    parent_number.saturating_add(flat_state_cache::UNDO_DEPTH as u64) >= head
+                });
+                near_head
+                    && self
+                        .storage
+                        .get_canonical_block_hash_sync(parent_number)
+                        .ok()
+                        .flatten()
+                        == Some(parent_hash)
+            })
     }
 
     /// L1 blocks must not contain L2-only transaction types (`FeeToken` 0x7d,
@@ -1443,26 +1345,56 @@ impl Blockchain {
         let discovery = true;
         #[cfg(feature = "rayon")]
         let prewarmed_txs = prewarmed.as_ref().map(|e| e.prewarmed_txs.clone());
-        let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> = match prewarmed {
-            Some(entry) => entry.cache,
-            None => Arc::new(CachingDatabase::new(
-                original_store.clone(),
-                self.options.precompile_cache_enabled,
-            )),
+        let block_fork = chain_config.fork(block.header.timestamp);
+        // The flat state cache keeps account states and slots across blocks (see
+        // `FlatStateCache`). Witness collection must see every read reach the logger beneath
+        // the block cache, so it runs without it, and a block with an access list reads
+        // through it without filling it. The block's changes are applied to the cache once
+        // the block is stored, whatever view it ran with (`add_block_pipeline_inner`).
+        // The generation is read under the attach's own lock, after any emptying the attach did
+        // itself: an emptying after it (a deep reorg), even one landing right after the lock is
+        // released, discards the block's changes instead of applying them.
+        let (flat_view, flat_generation) =
+            self.attach_flat_state(block, block_fork, bal.is_none(), collect_witness);
+        let block_cache: Arc<CachingDatabase> = match prewarmed {
+            Some(entry) => {
+                match (entry.flat_view, flat_view.as_ref()) {
+                    // The prewarmer read the state the block reads: keep its view.
+                    (Some(prewarmed_view), Some(view))
+                        if !view.is_overlay() && prewarmed_view.epoch() == view.epoch() =>
+                    {
+                        prewarmed_view.set_fills(view.fills());
+                    }
+                    (None, Some(view)) => {
+                        entry.cache.attach_flat_state(view.clone());
+                    }
+                    // The cache moved after the prewarmer attached, so its view answers
+                    // nothing any more; the block reads below it.
+                    (Some(prewarmed_view), _) => prewarmed_view.set_fills(false),
+                    (None, None) => {}
+                }
+                entry.cache
+            }
+            None => {
+                let cache = Arc::new(CachingDatabase::new(
+                    original_store.clone(),
+                    self.options.precompile_cache_enabled,
+                ));
+                if let Some(view) = &flat_view {
+                    cache.attach_flat_state(view.clone());
+                }
+                cache
+            }
         };
+        let flat_state_active = self.flat_state_active();
+        let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> = block_cache.clone();
 
-        // Start from the state the parent block's execution left cached, brought up to the
-        // parent's post-state. Only the sequential path records its state changes on the
-        // cache, and witness collection must start cold, as above.
-        let carry = bal.is_none() && !collect_witness;
         // Execution recovers senders one at a time as it reaches them, relying on the warmer
         // to recover them all in parallel first. Witness collection runs no warmer, so recover
         // them in parallel here instead; a failure is reported by execution.
         if collect_witness {
             let _ = block.body.get_transactions_with_sender(&NativeCrypto);
         }
-        let carried = &self.carried;
-        let block_fork = chain_config.fork(block.header.timestamp);
         // Without a BAL, execution takes the warmer's result for each transaction that read
         // nothing an earlier transaction changed. Witness collection runs no warmer.
         let warmed_owned = (bal.is_none() && !collect_witness)
@@ -1494,14 +1426,6 @@ impl Blockchain {
                 );
             }
         }
-        if carry
-            && let Some(state) = self
-                .carried
-                .take_matching(block.header.parent_hash, block_fork)
-        {
-            caching_store.seed_entries(state.entries);
-        }
-
         // Replace the VM's store with the caching version
         vm.db.store = caching_store.clone();
 
@@ -1542,6 +1466,24 @@ impl Blockchain {
             } else {
                 None
             };
+
+        // The merkleizer skips the streaming channel and merkleizes the synthesized updates only
+        // when execution runs in parallel and so streams nothing; without `rayon` execution is
+        // always sequential and needs the channel.
+        let merkleizes_synthesized_updates =
+            optimistic_updates.is_some() && bal_parallel_exec_enabled && cfg!(feature = "rayon");
+        // The merkleizer reads either the access list, as its synthesized updates, or the state
+        // changes execution streams to it: each transaction's when execution is sequential, or
+        // the updates parallel execution derives from the access list, removals included. The
+        // flat state cache applies what the merkleizer read, so the state root check that lets
+        // the block be stored covers it: an access list that sequential execution ran without
+        // checking is never applied.
+        block_cache.set_record_block_writes(flat_state_active && !merkleizes_synthesized_updates);
+        let bal_for_flat_state = if merkleizes_synthesized_updates {
+            bal.clone()
+        } else {
+            None
+        };
 
         // Synchronously warm all BAL storage slots before the executor thread starts.
         //
@@ -1812,27 +1754,29 @@ impl Blockchain {
                 //   updates via `send_state_transitions_tx`; errors if Sender is None.
                 // - streaming merkleizer (`!bal_parallel_trie_enabled` or no BAL)
                 //   reads updates from `rx`.
-                // Only the default `bal=Some && parallel_exec && parallel_trie` case
-                // can skip both: parallel LEVM doesn't stream when its Sender is None,
-                // and the merkleizer uses the synthesized optimistic map directly.
-                let (tx, rx_for_merkle) =
-                    if optimistic_updates.is_some() && bal_parallel_exec_enabled {
-                        // Paired with the merkleizer's `rx_for_merkle.expect()` below:
-                        // this is the only arm allowed to skip the channel. If a future
-                        // refactor lets another branch reach here with `rx == None`, the
-                        // merkleizer would panic instead of silently dropping updates.
-                        (None, None)
-                    } else {
-                        let (tx, rx) = channel();
-                        (Some(tx), Some(rx))
-                    };
+                // Only the default `bal=Some && parallel_exec && parallel_trie` case, in a
+                // build with `rayon`, can skip both: parallel LEVM doesn't stream when its
+                // Sender is None, and the merkleizer uses the synthesized optimistic map
+                // directly (`merkleizes_synthesized_updates`).
+                let (tx, rx_for_merkle) = if merkleizes_synthesized_updates {
+                    // Paired with the merkleizer's `rx_for_merkle.expect()` below:
+                    // this is the only arm allowed to skip the channel. If a future
+                    // refactor lets another branch reach here with `rx == None`, the
+                    // merkleizer would panic instead of silently dropping updates.
+                    (None, None)
+                } else {
+                    let (tx, rx) = channel();
+                    (Some(tx), Some(rx))
+                };
 
                 let parent_header_ref = &parent_header; // Avoid moving to thread
-                // Merkleizer returns (list, streaming witness or None on BAL path, merkle_start, merkle_end).
+                // Merkleizer returns (list, streaming witness or None on BAL path, resolved storage
+                // roots (empty on the BAL path), merkle_start, merkle_end).
                 type MerkleResult = Result<
                     (
                         AccountUpdatesList,
                         Option<Vec<AccountUpdate>>,
+                        Vec<(H256, H256)>,
                         Instant,
                         Instant,
                     ),
@@ -1854,15 +1798,17 @@ impl Blockchain {
                         // created we must consume it. Taking the optimistic path while a channel is
                         // live drops `rx` mid-execution and races execution's later sends (the
                         // post-requests send especially), surfacing as "sending on a closed channel".
-                        let (account_updates_list, streaming_witness) = match rx_for_merkle {
+                        let (account_updates_list, streaming_witness, storage_roots) = match rx_for_merkle {
                             None => {
                                 let prepared = optimistic_updates.expect(
                                     "optimistic updates are present when the streaming channel is absent",
                                 );
-                                let list = self.handle_merkleization_bal_from_updates(
-                                    prepared,
-                                    parent_header_ref,
-                                )?;
+                                let (list, storage_roots) = self
+                                    .handle_merkleization_bal_from_updates(
+                                        prepared,
+                                        parent_header_ref,
+                                        flat_state_active,
+                                    )?;
                                 // The merkleizer builds the trie from the BAL-synthesized
                                 // updates and ignores the streaming channel. But sequential
                                 // execution (`!bal_parallel_exec_enabled`) still streams per-tx
@@ -1874,7 +1820,7 @@ impl Blockchain {
                                 if let Some(rx) = rx_for_merkle {
                                     for _ in rx {}
                                 }
-                                (list, None)
+                                (list, None, storage_roots)
                             }
                             Some(rx) => self.handle_merkleization(
                                 rx,
@@ -1883,12 +1829,14 @@ impl Blockchain {
                                 max_queue_length_ref,
                                 collect_witness,
                                 warming_done_ref,
+                                flat_state_active,
                             )?,
                         };
                         let merkle_end_instant = Instant::now();
                         Ok((
                             account_updates_list,
                             streaming_witness,
+                            storage_roots,
                             merkle_start_instant,
                             merkle_end_instant,
                         ))
@@ -2057,27 +2005,50 @@ impl Blockchain {
         if let Some(warmed_owned) = warmed_owned {
             defer_drop(warmed_owned);
         }
-        let (account_updates_list, streaming_witness, merkle_start_instant, merkle_end_instant) =
-            merkleization_result?;
+        let (
+            account_updates_list,
+            streaming_witness,
+            storage_roots,
+            merkle_start_instant,
+            merkle_end_instant,
+        ) = merkleization_result?;
         let (execution_result, produced_bal, exec_end_instant) = execution_result?;
 
-        // Extract carried entries AFTER `warm_handle.join()` and drop `vm.db.store`'s
-        // `CachingDatabase` ref BEFORE handing off to `carried.store_async`, so the
-        // background carry worker owns `prev_carried`'s `Arc` uniquely (`Arc::try_unwrap`)
-        // and merges deltas in place with zero clone.
-        let taken_entries = if carry {
-            vm.db.store.take_entries()
-        } else {
-            None
-        };
         vm.db.store = original_store;
-        // Without `rayon`, `caching_store` was never moved into `warm_handle`; drop the local
-        // handle before `store_async` so `Arc::try_unwrap(prev_carried)` succeeds synchronously.
         #[cfg(not(feature = "rayon"))]
         drop(caching_store);
-        if let Some(entries) = taken_entries {
-            carried.store_async(block.hash(), block_fork, entries);
-        }
+        // What the block changed, for the flat state cache once the block is stored. Read
+        // before anything moves the cache, so the prior storage roots come from the state the
+        // block ran on.
+        let flat_state_changes = flat_state_active.then(|| {
+            let writes = block_cache.take_block_writes();
+            let prior_storage_roots = writes
+                .iter()
+                .filter(|update| update.removed || update.removed_storage)
+                .filter_map(|update| {
+                    ethrex_vm::backends::LevmDatabase::cached_account_state(
+                        block_cache.as_ref(),
+                        update.address,
+                    )
+                    .map(|state| (update.address, state.storage_root))
+                })
+                .collect();
+            let changes = match bal_for_flat_state {
+                Some(bal) => StateChanges::AccessList(bal),
+                None => StateChanges::Updates(writes),
+            };
+            BlockStateChanges {
+                block_hash: block.hash(),
+                parent_hash: block.header.parent_hash,
+                fork: block_fork,
+                generation: flat_generation,
+                changes,
+                storage_roots,
+                prior_storage_roots,
+            }
+        });
+        // The per-block maps can be large: free them off the critical path.
+        defer_drop(block_cache);
 
         // Witness collection forces the streaming merkleizer (synthesized
         // updates are disabled above), so the streaming witness is the only
@@ -2102,6 +2073,7 @@ impl Blockchain {
                 exec_merkle_end_instant,
             ],
             warmer_duration,
+            flat_state_changes,
         ))
     }
 
@@ -2111,6 +2083,7 @@ impl Blockchain {
         skip_all,
         fields(namespace = "block_execution")
     )]
+    #[allow(clippy::too_many_arguments)]
     fn handle_merkleization(
         &self,
         rx: Receiver<Vec<AccountUpdate>>,
@@ -2119,7 +2092,8 @@ impl Blockchain {
         max_queue_length: &mut usize,
         collect_witness: bool,
         warming_done: &AtomicBool,
-    ) -> Result<(AccountUpdatesList, Option<Vec<AccountUpdate>>), StoreError> {
+        report_storage_roots: bool,
+    ) -> Result<StreamingMerkleOutput, StoreError> {
         let parent_state_root = parent_header.state_root;
 
         // Create 16 worker channels (crossbeam for select! support)
@@ -2170,6 +2144,7 @@ impl Blockchain {
                             shutdown_rx,
                             warming_done,
                             merkle_exec_gate_ref,
+                            report_storage_roots,
                         )
                     }));
                     let result = match result {
@@ -2310,15 +2285,18 @@ impl Blockchain {
             }
             let mut state_updates = Vec::with_capacity(total_state_nodes + 1);
             storage_updates.reserve(total_storage_nodes);
+            let mut storage_roots = Vec::new();
             for CollectedStateMsg {
                 index,
                 subroot,
                 state_nodes,
                 storage_nodes,
+                storage_roots: worker_roots,
             } in collected
             {
                 storage_updates.extend(storage_nodes);
                 state_updates.extend(state_nodes);
+                storage_roots.extend(worker_roots);
                 root.choices[index as usize] = subroot.choices[index as usize].clone();
             }
 
@@ -2344,6 +2322,7 @@ impl Blockchain {
                     code_updates,
                 },
                 accumulated_updates,
+                storage_roots,
             ))
         });
 
@@ -2374,7 +2353,8 @@ impl Blockchain {
         &self,
         prepared: SeededHashMap<Address, BalSynthesisItem>,
         parent_header: &BlockHeader,
-    ) -> Result<AccountUpdatesList, StoreError> {
+        report_storage_roots: bool,
+    ) -> Result<(AccountUpdatesList, Vec<(H256, H256)>), StoreError> {
         const NUM_WORKERS: usize = 16;
         // Accounts with at least this many storage slot updates are sharded
         // across 16 workers inside `compute_sharded_storage_root` instead of
@@ -2564,6 +2544,18 @@ impl Blockchain {
             }
         }
 
+        // The roots written into the leaves of the accounts whose storage changed, for the
+        // flat state cache.
+        let reported_storage_roots: Vec<(H256, H256)> = if report_storage_roots {
+            accounts
+                .iter()
+                .zip(&storage_roots)
+                .filter_map(|((hashed_address, _), root)| root.map(|root| (*hashed_address, root)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         // === Stage C: State trie update via 16 shard workers ===
 
         // Build per-shard work items
@@ -2673,12 +2665,15 @@ impl Blockchain {
                 *EMPTY_TRIE_HASH
             };
 
-        Ok(AccountUpdatesList {
-            state_trie_hash,
-            state_updates,
-            storage_updates,
-            code_updates,
-        })
+        Ok((
+            AccountUpdatesList {
+                state_trie_hash,
+                state_updates,
+                storage_updates,
+                code_updates,
+            },
+            reported_storage_roots,
+        ))
     }
 
     fn collapse_root_node(
@@ -3625,6 +3620,7 @@ impl Blockchain {
             merkle_queue_length,
             instants,
             warmer_duration,
+            flat_state_changes,
         ) = {
             self.execute_block_pipeline(
                 &block,
@@ -3698,6 +3694,12 @@ impl Blockchain {
             commit_depth,
             Some(parent_state_root),
         );
+        // Only a block whose state root checked out moves the flat state cache.
+        if result.is_ok()
+            && let Some(changes) = flat_state_changes
+        {
+            self.flat_state.enqueue(changes);
+        }
 
         let stored = Instant::now();
 
@@ -5559,6 +5561,7 @@ fn collect_and_send(
     state_trie: &mut Trie,
     pre_collected_state: &mut Vec<TrieNode>,
     storage_nodes: &mut Vec<(H256, Vec<TrieNode>)>,
+    storage_roots: &mut Vec<(H256, H256)>,
     tx: Sender<CollectedStateMsg>,
 ) -> Result<(), StoreError> {
     let (subroot, mut state_nodes) = collect_trie(index, std::mem::take(state_trie))?;
@@ -5572,6 +5575,7 @@ fn collect_and_send(
         subroot,
         state_nodes,
         storage_nodes: std::mem::take(storage_nodes),
+        storage_roots: std::mem::take(storage_roots),
     })
     .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
     Ok(())
@@ -5726,9 +5730,12 @@ fn handle_subtrie(
     shutdown_rx: cb::Receiver<()>,
     warming_done: &AtomicBool,
     exec_gate: Option<&MerkleExecGate>,
+    report_storage_roots: bool,
 ) -> Result<(), StoreError> {
     let mut state_trie = storage.open_state_trie(parent_state_root)?;
     let mut storage_nodes: Vec<(H256, Vec<TrieNode>)> = vec![];
+    // Storage roots this worker resolved, reported with its collected state when asked for.
+    let mut storage_roots: Vec<(H256, H256)> = vec![];
     let mut accounts: FxHashMap<H256, AccountState> = Default::default();
     let mut expected_shards: FxHashMap<H256, u16> = Default::default();
     let mut storage_state: FxHashMap<H256, PreMerkelizedAccountState> = Default::default();
@@ -5795,6 +5802,7 @@ fn handle_subtrie(
                         &mut state_trie,
                         &mut pre_collected_state,
                         &mut storage_nodes,
+                        &mut storage_roots,
                         tx,
                     )?;
                     break;
@@ -6153,6 +6161,9 @@ fn handle_subtrie(
                     // Update account's storage root and re-insert into state trie
                     let old_state = accounts.get_mut(&prefix).expect("loaded in ProcessAccount");
                     old_state.storage_root = new_storage_root;
+                    if report_storage_roots {
+                        storage_roots.push((prefix, new_storage_root));
+                    }
                     let path = prefix.as_bytes();
                     if *old_state != AccountState::default() {
                         state_trie.insert(path.to_vec(), old_state.encode_to_vec())?;
@@ -6173,6 +6184,7 @@ fn handle_subtrie(
                             &mut state_trie,
                             &mut pre_collected_state,
                             &mut storage_nodes,
+                            &mut storage_roots,
                             tx,
                         )?;
                         break;
@@ -6186,6 +6198,7 @@ fn handle_subtrie(
                         &mut state_trie,
                         &mut pre_collected_state,
                         &mut storage_nodes,
+                        &mut storage_roots,
                         tx,
                     )?;
                     break;
@@ -6684,6 +6697,310 @@ mod tests {
         assert_eq!(bals.len(), blocks.len());
         // Pre-Amsterdam: no BAL is produced.
         assert!(bals.iter().all(|b| b.is_none()));
+    }
+
+    /// Asserts that every account and visible slot the flat state cache holds equals what the
+    /// store holds at the state root of `header`, the block the cache is at, and returns the
+    /// cached accounts.
+    fn assert_flat_state_matches_store(
+        blockchain: &Blockchain,
+        store: &Store,
+        header: &BlockHeader,
+    ) -> SeededHashMap<Address, AccountState> {
+        let flat = blockchain.flat_state_cache();
+        flat.settle();
+        let mut accounts = SeededHashMap::default();
+        let mut slots = Vec::new();
+        let tip = flat.for_each_entry(
+            |address, state| {
+                accounts.insert(address, state);
+            },
+            |address, key, value| slots.push((address, key, value)),
+        );
+        assert_eq!(tip, Some(header.hash()), "the cache is at the block");
+        for (address, state) in &accounts {
+            let stored = store
+                .get_account_state_by_root(header.state_root, *address)
+                .unwrap()
+                .unwrap_or_default();
+            assert_eq!(*state, stored, "cached account {address:?}");
+        }
+        for (address, key, value) in slots {
+            let stored = store
+                .get_storage_at_root(header.state_root, address, key)
+                .unwrap()
+                .unwrap_or_default();
+            assert_eq!(value, stored, "cached slot {key:?} of {address:?}");
+        }
+        accounts
+    }
+
+    /// After each block, every account and slot the flat state cache holds equals what the
+    /// store holds at the block's state root: nonce, balance, code and storage root alike.
+    /// The system contracts whose storage every block writes are among them, with the
+    /// storage roots merkleization wrote into their leaves. Each block after the first
+    /// executes on the cache its parent left.
+    #[tokio::test]
+    async fn flat_state_cache_matches_the_stored_post_state_across_blocks() {
+        use ethrex_vm::system_contracts::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS};
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::default_with_store(store.clone()).with_flat_state_cache(
+            FlatStateCacheBudget {
+                slot_bytes: 8 << 20,
+                account_bytes: 8 << 20,
+            },
+        );
+        let mut parent = store.get_block_header(0).unwrap().unwrap();
+        for round in 1..=3u8 {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: H160::zero(),
+                random: H256::zero(),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::repeat_byte(round)),
+                slot_number: None,
+                version: 1,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            let template = create_payload(&args, &store, Bytes::new()).unwrap();
+            let block = blockchain.build_payload(template).unwrap().payload;
+            blockchain
+                .add_block_pipeline(block.clone(), None)
+                .expect("the block imports");
+
+            let accounts = assert_flat_state_matches_store(&blockchain, &store, &block.header);
+            for contract in [
+                BEACON_ROOTS_ADDRESS.address,
+                HISTORY_STORAGE_ADDRESS.address,
+            ] {
+                let state = accounts
+                    .get(&contract)
+                    .expect("a contract the block wrote stays cached");
+                assert_ne!(state.storage_root, *EMPTY_TRIE_HASH);
+            }
+            parent = block.header;
+        }
+    }
+
+    /// An access list the block was never checked against, handed to an importer that
+    /// executes sequentially (parallel execution off, or a witness being collected), changes
+    /// nothing in the flat state cache: the cache applies what execution streamed to the
+    /// merkleizer, which the state root check covers.
+    #[tokio::test]
+    async fn an_unchecked_access_list_never_reaches_the_flat_state_cache() {
+        use ethrex_common::types::block_access_list::{
+            AccountChanges, BalanceChange, SlotChange, StorageChange,
+        };
+        use ethrex_vm::backends::FlatStateLayer;
+        use ethrex_vm::system_contracts::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS};
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let mut blockchain = Blockchain::default_with_store(store.clone()).with_flat_state_cache(
+            FlatStateCacheBudget {
+                slot_bytes: 8 << 20,
+                account_bytes: 8 << 20,
+            },
+        );
+        blockchain.options.bal_parallel_exec_enabled = false;
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        // A plain block first, so the system contracts every block writes are cached.
+        let first = build_child(&blockchain, &store, &genesis_header, 1);
+        blockchain
+            .add_block_pipeline(first.clone(), None)
+            .expect("the block imports");
+        let cached = assert_flat_state_matches_store(&blockchain, &store, &first.header);
+        assert!(cached.contains_key(&HISTORY_STORAGE_ADDRESS.address));
+
+        let tampered = Arc::new(BlockAccessList::from_accounts(vec![
+            AccountChanges::new(HISTORY_STORAGE_ADDRESS.address)
+                .with_balance_changes(vec![BalanceChange::new(1, U256::from(12_345))]),
+            AccountChanges::new(BEACON_ROOTS_ADDRESS.address).with_storage_changes(vec![
+                SlotChange::with_changes(
+                    U256::from(0x1234_5678u64),
+                    vec![StorageChange::new(1, U256::from(0xdead))],
+                ),
+            ]),
+        ]));
+        let tampered_slot = H256::from_low_u64_be(0x1234_5678);
+
+        let second = build_child(&blockchain, &store, &first.header, 2);
+        blockchain
+            .add_block_pipeline(second.clone(), Some(Arc::clone(&tampered)))
+            .expect("the block imports");
+        assert_flat_state_matches_store(&blockchain, &store, &second.header);
+        let at_second = blockchain
+            .flat_state_cache()
+            .view_at(second.hash(), Fork::Prague)
+            .expect("the cache is at the block");
+        assert_ne!(
+            at_second.storage(BEACON_ROOTS_ADDRESS.address, tampered_slot),
+            Some(U256::from(0xdead))
+        );
+
+        let third = build_child(&blockchain, &store, &second.header, 3);
+        blockchain
+            .add_block_pipeline_with_witness(third.clone(), Some(tampered))
+            .expect("the block imports with a witness");
+        assert_flat_state_matches_store(&blockchain, &store, &third.header);
+    }
+
+    /// With the parallel trie off, the merkleizer reads the updates parallel execution derives
+    /// from the access list, removals included, and the flat state cache applies those same
+    /// updates instead of replaying the access list, which tells nothing of a removal. What
+    /// the cache holds matches the store after every block.
+    #[cfg(feature = "rayon")]
+    #[tokio::test]
+    async fn without_the_parallel_trie_the_flat_state_cache_applies_the_streamed_updates() {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/l1-bal.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let mut blockchain = Blockchain::default_with_store(store.clone()).with_flat_state_cache(
+            FlatStateCacheBudget {
+                slot_bytes: 8 << 20,
+                account_bytes: 8 << 20,
+            },
+        );
+        blockchain.options.bal_parallel_exec_enabled = true;
+        blockchain.options.bal_parallel_trie_enabled = false;
+        let mut parent = store.get_block_header(0).unwrap().unwrap();
+        for round in 1..=3u8 {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: H160::zero(),
+                random: H256::zero(),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::repeat_byte(round)),
+                slot_number: Some(u64::from(round)),
+                version: 1,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            let template = create_payload(&args, &store, Bytes::new()).unwrap();
+            let built = blockchain.build_payload(template).unwrap();
+            let block = built.payload;
+            let bal = built
+                .block_access_list
+                .expect("an Amsterdam block has an access list");
+            blockchain
+                .add_block_pipeline_bal(block.clone(), Some(Arc::new(bal)))
+                .expect("the block imports");
+
+            let flat = blockchain.flat_state_cache();
+            flat.settle();
+            let applied = flat
+                .applied_changes(block.hash())
+                .expect("the block moved the cache");
+            match &applied.changes {
+                StateChanges::Updates(updates) => assert!(
+                    !updates.is_empty(),
+                    "the system contracts every block writes are among the updates"
+                ),
+                StateChanges::AccessList(_) => {
+                    panic!("the cache replayed the access list, not what the merkleizer read")
+                }
+            }
+            assert_flat_state_matches_store(&blockchain, &store, &block.header);
+            parent = block.header;
+        }
+    }
+
+    /// Builds a block on `parent`, told apart from its siblings by `beacon_root`.
+    fn build_child(
+        blockchain: &Blockchain,
+        store: &Store,
+        parent: &BlockHeader,
+        beacon_root: u8,
+    ) -> Block {
+        let args = BuildPayloadArgs {
+            parent: parent.hash(),
+            timestamp: parent.timestamp + 12,
+            fee_recipient: H160::zero(),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::repeat_byte(beacon_root)),
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let template = create_payload(&args, store, Bytes::new()).unwrap();
+        blockchain.build_payload(template).unwrap().payload
+    }
+
+    /// A block forked off the cache's parent state runs through an overlay and leaves the
+    /// cache on its branch; its child moves the cache to the fork in place; a child of the
+    /// first branch moves it back. The cache matches the store at every step.
+    #[tokio::test]
+    async fn flat_state_cache_follows_a_fork_and_back() {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::default_with_store(store.clone()).with_flat_state_cache(
+            FlatStateCacheBudget {
+                slot_bytes: 8 << 20,
+                account_bytes: 8 << 20,
+            },
+        );
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let a1 = build_child(&blockchain, &store, &genesis_header, 1);
+        blockchain.add_block_pipeline(a1.clone(), None).unwrap();
+        let a2 = build_child(&blockchain, &store, &a1.header, 2);
+        blockchain.add_block_pipeline(a2.clone(), None).unwrap();
+        assert_flat_state_matches_store(&blockchain, &store, &a2.header);
+
+        // A sibling of a2: it runs on a1's state through an overlay.
+        let b2 = build_child(&blockchain, &store, &a1.header, 22);
+        assert_ne!(b2.hash(), a2.hash());
+        blockchain.add_block_pipeline(b2.clone(), None).unwrap();
+        assert_flat_state_matches_store(&blockchain, &store, &a2.header);
+
+        // A child of b2 moves the cache to b2 before running.
+        let b3 = build_child(&blockchain, &store, &b2.header, 33);
+        blockchain.add_block_pipeline(b3.clone(), None).unwrap();
+        assert_flat_state_matches_store(&blockchain, &store, &b3.header);
+
+        // A child of a2 moves it back.
+        let a3 = build_child(&blockchain, &store, &a2.header, 3);
+        blockchain.add_block_pipeline(a3.clone(), None).unwrap();
+        assert_flat_state_matches_store(&blockchain, &store, &a3.header);
     }
 }
 
