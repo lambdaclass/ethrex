@@ -315,19 +315,24 @@ unsafe fn spill_regs(
     }
 }
 
-/// Polls cooperative cancellation and refreshes `Memory::cached_base` when continuing, in case a
-/// user callback interacted with a cloned `Memory` buffer.
+/// Polls cooperative cancellation and unconditionally refreshes `Memory::cached_base` (and
+/// clears cached storage-slot pointers) on both return (`true` or `false`) and unwind, so a
+/// user callback that mutates a retained `Memory` clone can never leave `Memory`'s backing
+/// buffer shorter than its logical length.
 #[cold]
 #[inline(never)]
 unsafe fn check_cancelled_cold(vm: *mut VM<'_>) -> bool {
-    let cancelled = unsafe { (*addr_of!((*vm).cancel_check)).is_some_and(|check| check()) };
-    if !cancelled {
-        unsafe {
-            (*addr_of_mut!((*vm).current_call_frame.memory)).refresh_cached_base();
-            (*addr_of_mut!((*vm).tco_cache)).clear_slot_pointers();
+    struct CancelCleanupGuard<'a>(*mut VM<'a>);
+    impl Drop for CancelCleanupGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                (*addr_of_mut!((*self.0).current_call_frame.memory)).refresh_cached_base();
+                (*addr_of_mut!((*self.0).tco_cache)).clear_slot_pointers();
+            }
         }
     }
-    cancelled
+    let _guard = CancelCleanupGuard(vm);
+    unsafe { (*addr_of!((*vm).cancel_check)).is_some_and(|check| check()) }
 }
 
 // ============================================================================
@@ -2898,7 +2903,17 @@ impl VM<'_> {
             self.current_call_frame.memory.refresh_cached_base();
             self.tco_cache.enter_chain(self.db);
 
-            let vm_ptr: *mut VM<'_> = self;
+            // Invalidate all per-TCO-chain raw pointers on both normal exit and panic unwind
+            // before any slow op, frame transition, rollback, or caller recovery touches VM state.
+            struct TcoChainCleanupGuard<'a, 'b>(&'a mut VM<'b>);
+            impl Drop for TcoChainCleanupGuard<'_, '_> {
+                #[inline]
+                fn drop(&mut self) {
+                    self.0.tco_cache.clear_pointers();
+                }
+            }
+            let chain_guard = TcoChainCleanupGuard(self);
+            let vm_ptr: *mut VM<'_> = chain_guard.0;
             let exit = unsafe {
                 let frame_ptr = addr_of_mut!((*vm_ptr).current_call_frame);
                 let pc = (*frame_ptr).pc;
@@ -2916,9 +2931,7 @@ impl VM<'_> {
                     vm_ptr, code_ptr, first_ip, gas_rem, sp_bytes, stack_end, tco_table,
                 )
             };
-            // Invalidate all per-TCO-chain raw pointers immediately on exit before any slow op,
-            // frame transition, or rollback can mutate/rehash DB or substate maps.
-            self.tco_cache.clear_pointers();
+            drop(chain_guard);
 
             let op_result = match exit {
                 TcoExit::Cancelled => {
@@ -4817,7 +4830,9 @@ mod tests {
             if fork == Fork::Shanghai {
                 assert!(matches!(
                     report.result,
-                    crate::errors::TxResult::Revert(crate::errors::ExceptionalHalt::InvalidOpcode)
+                    crate::errors::TxResult::Revert(crate::errors::VMError::ExceptionalHalt(
+                        crate::errors::ExceptionalHalt::InvalidOpcode
+                    ))
                 ));
                 // Also verify Shanghai gates TSTORE independently (starting directly with TSTORE).
                 let (tstore_only_report, _) = run_both_dispatchers(
@@ -4829,7 +4844,9 @@ mod tests {
                 );
                 assert!(matches!(
                     tstore_only_report.result,
-                    crate::errors::TxResult::Revert(crate::errors::ExceptionalHalt::InvalidOpcode)
+                    crate::errors::TxResult::Revert(crate::errors::VMError::ExceptionalHalt(
+                        crate::errors::ExceptionalHalt::InvalidOpcode
+                    ))
                 ));
             } else {
                 assert!(matches!(report.result, crate::errors::TxResult::Success));
@@ -5969,7 +5986,7 @@ mod tests {
         // Run canonical run_dispatch_fast on the replacement memory contents for exact gas/output parity.
         let mut db_fast = GeneralizedDatabase::new(Arc::new(MultiContractDb {
             sender,
-            contracts: vec![(target, code)],
+            contracts: vec![(target, code.clone())],
         }));
         let mut vm_fast = VM::new(
             make_env(),
@@ -5994,5 +6011,64 @@ mod tests {
             res_tco.output.as_ref(),
             &ethrex_crypto::keccak::keccak_hash(replacement_bytes)[..]
         );
+
+        // Also verify `cancel_check` returning `true` OR panicking after `reset_for_reuse()` on a
+        // retained `Memory` clone still restores the backing buffer and clears `tco_cache` pointers.
+        for should_panic in [false, true] {
+            let mut db_cb = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code.clone())],
+            }));
+            let mut vm_cb = VM::new(
+                make_env(),
+                &mut db_cb,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_cb.prepare_execution().unwrap();
+            vm_cb
+                .current_call_frame
+                .memory
+                .store_data(0, &initial_bytes)
+                .unwrap();
+            RETAINED_MEM.with(|cell| {
+                *cell.borrow_mut() = Some(vm_cb.current_call_frame.memory.clone());
+            });
+            let cb = || {
+                RETAINED_MEM.with(|cell| {
+                    if let Some(m) = cell.borrow_mut().as_mut() {
+                        m.reset_for_reuse();
+                    }
+                });
+                #[allow(clippy::panic)]
+                if should_panic {
+                    panic!("simulated cancel_check panic after memory reset");
+                }
+                true
+            };
+            vm_cb.cancel_check = Some(&cb);
+            if should_panic {
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = vm_cb.run_dispatch_tco();
+                }));
+                assert!(caught.is_err(), "expected simulated cancel_check panic");
+            } else {
+                let err = vm_cb.run_dispatch_tco().unwrap_err();
+                assert!(matches!(err, VMError::Internal(_)));
+            }
+            RETAINED_MEM.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            assert!(vm_cb.tco_cache.db_ptr.is_null());
+            assert!(vm_cb.tco_cache.cached_to_account.is_null());
+            assert!(vm_cb.tco_cache.last_slot_ptr.is_null());
+            assert!(vm_cb.tco_cache.last_access_ptr.is_null());
+            let recovered = vm_cb.current_call_frame.memory.load_range(0, 64).unwrap();
+            assert_eq!(recovered.as_ref(), &[0u8; 64]);
+        }
     }
 }

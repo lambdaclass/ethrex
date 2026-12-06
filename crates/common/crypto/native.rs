@@ -87,11 +87,14 @@ impl_native_crypto!(NativeCryptoHandle);
 
 #[repr(C)]
 struct NativeCryptoBox {
-    /// Leading `AtomicU8` guarantees:
-    /// 1. `inner` sits at offset >= 1 (never one-past-the-end of a preceding object).
-    /// 2. Interior mutability prevents LLVM/linker ICF from merging this static with any
-    ///    other constant in `.rodata`.
+    /// Leading guard byte guarantees `inner` sits at offset >= 1 (never one-past-the-end of a
+    /// preceding object). When 8-bit atomics are available (all host and RV64 targets),
+    /// `AtomicU8` adds interior mutability so LLVM/linker ICF cannot merge this static into
+    /// read-only `.rodata`.
+    #[cfg(target_has_atomic = "8")]
     _guard_before: core::sync::atomic::AtomicU8,
+    #[cfg(not(target_has_atomic = "8"))]
+    _guard_before: u8,
     inner: NativeCryptoHandle,
     _guard_after: u8,
 }
@@ -102,9 +105,12 @@ const _: () = {
 };
 
 static NATIVE_CRYPTO_BOX: NativeCryptoBox = NativeCryptoBox {
+    #[cfg(target_has_atomic = "8")]
     _guard_before: core::sync::atomic::AtomicU8::new(0),
-    inner: NativeCryptoHandle(0),
-    _guard_after: 0,
+    #[cfg(not(target_has_atomic = "8"))]
+    _guard_before: 0x4E,
+    inner: NativeCryptoHandle(0x43),
+    _guard_after: 0x31,
 };
 
 #[cfg(feature = "std")]
@@ -134,24 +140,32 @@ pub fn native_crypto_arc() -> std::sync::Arc<dyn Crypto> {
         .clone()
 }
 
-/// Returns `true` iff `crypto`'s data pointer matches one of the process-wide native singletons
-/// returned by [`native_crypto`] or [`native_crypto_arc`].
+/// Returns `true` iff `crypto` is non-zero-sized with the exact layout of `NativeCryptoHandle`
+/// and its data pointer matches one of the process-wide native singletons returned by
+/// [`native_crypto`] or [`native_crypto_arc`].
+///
+/// Checking `size_of_val` / `align_of_val` first rejects all zero-sized types (including
+/// over-aligned ZSTs whose dangling alignment address could numerically equal a heap address)
+/// without invoking user code or requiring `Crypto: 'static`.
 #[inline]
 pub(crate) fn is_native_crypto_ref(crypto: &dyn Crypto) -> bool {
+    if core::mem::size_of_val(crypto) != core::mem::size_of::<NativeCryptoHandle>()
+        || core::mem::align_of_val(crypto) != core::mem::align_of::<NativeCryptoHandle>()
+    {
+        return false;
+    }
     let data = core::ptr::from_ref(crypto).cast::<()>();
-    if core::ptr::addr_eq(
+    let matches_static = core::ptr::addr_eq(
         data,
         core::ptr::from_ref(&NATIVE_CRYPTO_BOX.inner).cast::<()>(),
-    ) {
-        return true;
-    }
+    );
     #[cfg(feature = "std")]
-    if let Some(arc) = NATIVE_CRYPTO_ARC.get()
-        && core::ptr::addr_eq(data, core::ptr::from_ref(arc.as_ref()).cast::<()>())
-    {
-        return true;
-    }
-    false
+    let matches_arc = NATIVE_CRYPTO_ARC.get().is_some_and(|arc| {
+        core::ptr::addr_eq(data, core::ptr::from_ref(arc.as_ref()).cast::<()>())
+    });
+    #[cfg(not(feature = "std"))]
+    let matches_arc = false;
+    matches_static || matches_arc
 }
 
 #[cfg(test)]
@@ -164,10 +178,18 @@ mod tests {
         #[cfg(feature = "std")]
         assert!(native_crypto_arc().as_ref().is_native_keccak256());
 
-        // The unit-struct ZST `&NativeCrypto` is intentionally not matched by address so no
-        // external ZST can ever collide with it.
+        // The unit-struct ZST `&NativeCrypto` and over-aligned ZSTs must always be rejected
+        // by `size_of_val` regardless of their numeric pointer address.
         let zst: &dyn Crypto = &NativeCrypto;
         assert!(!zst.is_native_keccak256());
+
+        #[derive(Debug)]
+        #[repr(align(4096))]
+        struct OverAlignedZst;
+        impl Crypto for OverAlignedZst {}
+        let over_aligned_zst = OverAlignedZst;
+        let over_aligned_dyn: &dyn Crypto = &over_aligned_zst;
+        assert!(!over_aligned_dyn.is_native_keccak256());
 
         // Non-`'static` borrowed provider must compile and implement `Crypto`.
         #[derive(Debug)]
@@ -187,10 +209,18 @@ mod tests {
         // Wrapping the singleton cannot forge native identity.
         #[derive(Debug)]
         struct Wrapper(&'static dyn Crypto);
-        impl Crypto for Wrapper {}
+        impl Crypto for Wrapper {
+            fn keccak256(&self, input: &[u8]) -> [u8; 32] {
+                self.0.keccak256(input)
+            }
+        }
         let wrap = Wrapper(native_crypto());
         let wrap_dyn: &dyn Crypto = &wrap;
         assert!(!wrap_dyn.is_native_keccak256());
+        assert_eq!(
+            wrap_dyn.keccak256(b"abc"),
+            native_crypto().keccak256(b"abc")
+        );
 
         #[cfg(feature = "std")]
         {

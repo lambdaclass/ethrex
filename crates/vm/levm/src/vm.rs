@@ -831,6 +831,10 @@ pub struct VM<'a> {
     /// generation, the stateless validator itself) — those paths can't supply
     /// one without a dependency cycle or recursion.
     pub stateless_validator: Option<&'a dyn crate::StatelessValidator>,
+    /// Reusable scratch buffer for large (>128B) custom-`Crypto` `KECCAK256` snapshots, keeping
+    /// repeated hashes bounded on bump-allocated zkVM guests while isolating `Memory` from
+    /// re-entrant custom `Crypto` callbacks.
+    pub(crate) keccak_scratch: Vec<u8>,
     /// Per-TCO-chain warm-storage & crypto fast-path cache (invalidated on TCO exit).
     #[cfg(all(
         feature = "nightly-tco",
@@ -1299,6 +1303,7 @@ impl<'a> VM<'a> {
             opcode_table: VM::build_opcode_table(fork),
             crypto,
             stateless_validator,
+            keccak_scratch: Vec::new(),
             #[cfg(all(
                 feature = "nightly-tco",
                 not(feature = "perf_opcode_timings"),
@@ -4554,6 +4559,7 @@ impl<'a> VM<'a> {
             validation_observer: ValidationObserver::disabled(),
             frame_tx_context: None,
             cancel_check: None,
+            keccak_scratch: Vec::new(),
             #[cfg(all(
                 feature = "nightly-tco",
                 not(feature = "perf_opcode_timings"),

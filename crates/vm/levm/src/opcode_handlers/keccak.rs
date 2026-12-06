@@ -80,9 +80,10 @@ impl OpcodeHandler for OpKeccak256Handler {
         // (callback-free, non-overridable, and unforgeable in safe Rust). For the native
         // singletons, the zero-copy `with_range` branch executes pure native hashing without
         // invoking user code while holding a slice into `Memory`'s shared buffer. Custom
-        // providers receive an owned `Bytes` snapshot, and an RAII drop guard runs
-        // `refresh_cached_base()` on both normal return and unwind in case the callback mutated
-        // a retained `Memory` clone (e.g. via `reset_for_reuse()`).
+        // providers (including zkVM guest providers) copy the input into a stack buffer for
+        // `len <= 128` (zero heap allocations) or reuse `vm.keccak_scratch` for larger inputs
+        // (bounding bump-allocator growth), and an RAII drop guard runs `refresh_cached_base()`
+        // on both normal return and unwind in case the callback mutated a retained `Memory` clone.
         let crypto = vm.crypto;
         let digest = if crypto.is_native_keccak256() {
             vm.current_call_frame
@@ -96,9 +97,43 @@ impl OpcodeHandler for OpKeccak256Handler {
                     self.0.refresh_cached_base();
                 }
             }
-            let snapshot = vm.current_call_frame.memory.load_range(offset, len)?;
-            let _refresh_guard = MemoryRefreshGuard(&mut vm.current_call_frame.memory);
-            crypto.keccak256(&snapshot)
+            const STACK_BUF_LEN: usize = 128;
+            if len <= STACK_BUF_LEN {
+                let mut stack_buf = [0u8; STACK_BUF_LEN];
+                vm.current_call_frame
+                    .memory
+                    .with_range(offset, len, |bytes| {
+                        if let Some(dst) = stack_buf.get_mut(..len) {
+                            dst.copy_from_slice(bytes);
+                        }
+                    })?;
+                let input = stack_buf.get(..len).unwrap_or(&[]);
+                let _refresh_guard = MemoryRefreshGuard(&mut vm.current_call_frame.memory);
+                crypto.keccak256(input)
+            } else {
+                struct ScratchRestore<'a> {
+                    slot: &'a mut Vec<u8>,
+                    buf: Vec<u8>,
+                }
+                impl Drop for ScratchRestore<'_> {
+                    #[inline]
+                    fn drop(&mut self) {
+                        *self.slot = core::mem::take(&mut self.buf);
+                    }
+                }
+                let mut scratch = ScratchRestore {
+                    buf: core::mem::take(&mut vm.keccak_scratch),
+                    slot: &mut vm.keccak_scratch,
+                };
+                scratch.buf.clear();
+                vm.current_call_frame
+                    .memory
+                    .with_range(offset, len, |bytes| {
+                        scratch.buf.extend_from_slice(bytes);
+                    })?;
+                let _refresh_guard = MemoryRefreshGuard(&mut vm.current_call_frame.memory);
+                crypto.keccak256(&scratch.buf)
+            }
         };
         *vm.current_call_frame.stack.top_mut()? = u256_from_big_endian_const(digest);
 
@@ -342,6 +377,7 @@ mod tests {
                         m.reset_for_reuse();
                     }
                 });
+                #[allow(clippy::panic)]
                 if self.should_panic {
                     panic!("simulated custom crypto panic after memory reset");
                 }
@@ -450,5 +486,50 @@ mod tests {
             .load_range(0, 32)
             .unwrap();
         assert_eq!(recovered.as_ref(), &[0u8; 32]);
+
+        // Large (>128B) custom-provider KECCAK256 reuses `vm.keccak_scratch` without extra
+        // allocations on repeated calls, and preserves exact output.
+        let large_bc = vec![
+            0x61, 0x01, 0x00, 0x5F, 0x20, // KECCAK256(0, 256)
+            0x61, 0x01, 0x00, 0x5F,
+            0x20, // KECCAK256(0, 256) again -> reuses scratch capacity
+            0x18, // XOR (0)
+            0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+        ];
+        let large_code = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(&large_bc),
+            H256(ethrex_crypto::keccak::keccak_hash(&large_bc)),
+        );
+        let mut large_db = GeneralizedDatabase::new(Arc::new(SingleContractDb {
+            sender,
+            target,
+            code: large_code,
+        }));
+        let large_custom = CustomCrypto {
+            calls: AtomicUsize::new(0),
+        };
+        let mut large_env = Environment {
+            origin: sender,
+            gas_limit: 200_000,
+            block_gas_limit: 30_000_000,
+            ..Default::default()
+        };
+        large_env.config.fork = Fork::Osaka;
+        let mut large_vm = VM::new(
+            large_env,
+            &mut large_db,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            &large_custom,
+            None,
+        )
+        .unwrap();
+        large_vm.opcode_tracer.active = true;
+        large_vm.opcode_tracer.cfg.disable_storage = true;
+        let large_res = large_vm.execute().unwrap();
+        assert_eq!(large_custom.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(large_res.output.as_ref(), &[0u8; 32]);
+        assert!(large_vm.keccak_scratch.capacity() >= 256);
     }
 }
