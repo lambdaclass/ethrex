@@ -8278,25 +8278,30 @@ impl LEVM {
         if let Some(bal) = header_bal
             && sequential_reason.is_none()
         {
-            // Validate header BAL structural properties before execution.
-            // This catches index-out-of-bounds early, before wasting execution time.
-            // Note: the EIP-7928 item-count cap is deferred until after transaction
-            // processing so that transaction-level errors (e.g. gas allowance exceeded)
-            // take priority, matching the reference implementation's validation order.
             // Seeding looks changes up by binary search, so the list must be in
             // canonical order before any transaction is seeded from it. Every caller is
             // meant to have checked this; the parallel path relies on it, so it checks
             // too.
             bal.validate_ordering()
                 .map_err(|e| EvmError::Custom(format!("BAL validation failed: {e}")))?;
-            validate_header_bal_indices(&bal, block.body.transactions.len())
-                .map_err(|e| EvmError::Custom(e.to_string()))?;
             let transactions_with_sender = block
                 .body
                 .get_transactions_with_sender(crypto)
                 .map_err(|error| {
                     EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
                 })?;
+            // State-independent minimum block work check: rejects blocks whose transactions'
+            // intrinsic gas floors alone exceed the block gas budget without consulting state
+            // or triggering a sequential replay fallback.
+            let chain_config = db.store.get_chain_config()?;
+            check_minimum_block_work(
+                transactions_with_sender
+                    .iter()
+                    .map(|(tx, sender)| (*tx, *sender)),
+                chain_config.fork(block.header.timestamp),
+                block.header.gas_limit,
+            )?;
+
             // Shadow-record the system phases: their account cache also holds internal
             // loads the recorder never sees, so it can't say what they touched.
             db.enable_bal_recording();
@@ -8308,13 +8313,18 @@ impl LEVM {
             // Build validation index once — shared across parallel execution and post-exec seeding.
             let validation_index = Arc::new(bal.build_validation_index());
 
-            // Validate supplied-BAL code sizes, pre-execution index (0), and parallel execution.
-            // On L1, if any BAL validation check or BAL-seeded transaction check fails (excluding
-            // DB errors and pre-tx block gas-allowance rejections), probe post-block system
-            // contracts via sequential execution from the pinned parent state (never trusting the
-            // rejected BAL's mutations) so `SystemContractCallFailed` keeps precedence over BAL
-            // errors and DB errors remain `EvmError::DB`.
+            // Validate supplied-BAL indices, code sizes, pre-execution index (0), and parallel
+            // execution. On L1, any non-DB failure here (including out-of-range BAL indices,
+            // pre-exec BAL mismatches, and state-dependent transaction/internal/gas errors caused
+            // by BAL seeding) probes sequential execution from the pinned parent state (never
+            // trusting the rejected BAL's mutations) so `EvmError::DB`,
+            // `EvmError::SystemContractCallFailed`, and confirmed canonical `EvmError::Transaction`
+            // errors keep precedence over BAL errors.
             let parallel_result = (|| {
+                // Reject out-of-range BAL indices before any BAL-seeded execution runs.
+                validate_header_bal_indices(&bal, block.body.transactions.len())
+                    .map_err(|e| EvmError::Custom(e.to_string()))?;
+
                 // Each transaction that loads an account builds its code from the BAL, so an
                 // oversized code change must be rejected before any of them run.
                 validate_bal_code_sizes(&bal, AMSTERDAM_MAX_CODE_SIZE)
@@ -8358,15 +8368,16 @@ impl LEVM {
             ) = match parallel_result {
                 Ok(result) => result,
                 Err(parallel_err) => {
-                    let should_probe_l1_system_calls = matches!(vm_type, VMType::L1)
-                        && match &parallel_err {
-                            EvmError::Custom(msg) => msg.starts_with("BAL validation"),
-                            EvmError::Transaction(msg) => {
-                                !msg.starts_with("Gas allowance exceeded")
-                            }
-                            _ => false,
-                        };
-                    if should_probe_l1_system_calls {
+                    // Never re-execute on a DB error or the DoS-bounding parallel gas early-stop
+                    // (`CompletedGas::check` aborts over-limit blocks before retaining all logs /
+                    // burning full block work).
+                    let skip_sequential_probe = matches!(&parallel_err, EvmError::DB(_))
+                        || matches!(
+                            &parallel_err,
+                            EvmError::Transaction(msg)
+                                if msg.contains("transactions completed during parallel execution")
+                        );
+                    if matches!(vm_type, VMType::L1) && !skip_sequential_probe {
                         let mut probe_db = GeneralizedDatabase::new(db.store.clone());
                         match Self::execute_block(
                             block,
@@ -8376,7 +8387,8 @@ impl LEVM {
                             stateless_validator,
                         ) {
                             Err(e @ EvmError::DB(_))
-                            | Err(e @ EvmError::SystemContractCallFailed(_)) => return Err(e),
+                            | Err(e @ EvmError::SystemContractCallFailed(_))
+                            | Err(e @ EvmError::Transaction(_)) => return Err(e),
                             _ => {}
                         }
                     }

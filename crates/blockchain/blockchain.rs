@@ -486,7 +486,36 @@ pub(crate) enum FcuMaintenanceWork {
 #[derive(Default)]
 struct FcuPoolMaintenance {
     eviction_lock: std::sync::Mutex<()>,
-    state: std::sync::Mutex<FcuMaintenanceState>,
+    state: Arc<std::sync::Mutex<FcuMaintenanceState>>,
+}
+
+pub(crate) struct FcuMaintenanceRestoreGuard {
+    state: Arc<std::sync::Mutex<FcuMaintenanceState>>,
+    expected_generation: u64,
+    pending: Option<FcuMaintenanceWork>,
+}
+
+impl FcuMaintenanceRestoreGuard {
+    pub(crate) fn disarm(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for FcuMaintenanceRestoreGuard {
+    fn drop(&mut self) {
+        if let Some(work) = self.pending.take() {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation == self.expected_generation
+                && state.pending.is_none()
+                && state.running
+            {
+                state.pending = Some((self.expected_generation, work));
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for FcuPoolMaintenance {
@@ -4189,6 +4218,11 @@ impl Blockchain {
 
     pub fn add_block(&self, block: Block) -> Result<(), ChainError> {
         let since = Instant::now();
+        // Verify body commitments (transactions root, ommers hash, withdrawals root) against the
+        // header before executing and marking the block validated (used by based-L2 batch import,
+        // reorg replay, and direct callers).
+        validate_block_body(&block.header, &block.body, &NativeCrypto)
+            .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?;
         let (res, updates, parent_view) = self.execute_block(&block)?;
         let executed = Instant::now();
 
@@ -5314,6 +5348,18 @@ impl Blockchain {
         generation
     }
 
+    pub(crate) fn invalidate_fcu_pool_maintenance_with_restore_guard(
+        &self,
+    ) -> FcuMaintenanceRestoreGuard {
+        let (expected_generation, prev_pending) =
+            self.invalidate_fcu_pool_maintenance_returning_pending();
+        FcuMaintenanceRestoreGuard {
+            state: Arc::clone(&self.fcu_maintenance.state),
+            expected_generation,
+            pending: prev_pending,
+        }
+    }
+
     pub(crate) fn invalidate_fcu_pool_maintenance_returning_pending(
         &self,
     ) -> (u64, Option<FcuMaintenanceWork>) {
@@ -5332,6 +5378,7 @@ impl Blockchain {
         (state.generation, prev_pending)
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_fcu_pool_maintenance_if_unchanged(
         &self,
         expected_generation: u64,

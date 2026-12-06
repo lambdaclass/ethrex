@@ -731,6 +731,10 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     warn!("Rejecting fork choice update. Reason: {forkchoice_error}");
                     return Err(RpcErr::TooDeepReorg(forkchoice_error.to_string()));
                 }
+                InvalidForkChoice::StoreError(err) => {
+                    warn!("Storage error during fork choice update: {err}");
+                    return Err(RpcErr::Internal(err.to_string()));
+                }
                 InvalidForkChoice::InvalidAncestor(last_valid_hash) => {
                     ForkChoiceResponse::from(PayloadStatus::invalid_with(
                         last_valid_hash,
@@ -1218,66 +1222,118 @@ mod tests {
         }
     }
 
-    /// A store whose genesis has a child block holding one transaction, also in the pool
-    /// of a context on that store. The child reuses its parent's state root, so it becomes
-    /// canonical without being executed. Returns the context, the child's hash and the
-    /// transaction's hash.
+    /// A store whose genesis has a valid, executed child block holding one signed transaction,
+    /// with that transaction also present in the mempool of a context on that store. Returns the
+    /// context, the child's hash and the transaction's hash.
     async fn context_with_pooled_head_transaction() -> (
         crate::test_utils::TestContext,
         ethrex_common::H256,
         ethrex_common::H256,
     ) {
-        use crate::test_utils::{default_context_with_storage, setup_store};
+        use crate::test_utils::default_context_with_storage;
+        use bytes::Bytes;
+        use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
         use ethrex_common::{
-            Address,
+            Address, U256,
             types::{
-                Block, BlockBody, EIP1559Transaction, MempoolTransaction, Transaction, TxKind,
+                DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction, ELASTICITY_MULTIPLIER, Genesis,
+                GenesisAccount, MempoolTransaction, Transaction, TxKind,
             },
         };
         use ethrex_crypto::NativeCrypto;
+        use ethrex_storage::{EngineType, Store};
 
-        let store = setup_store().await;
+        let secret = secp256k1::SecretKey::from_byte_array(&[0x11; 32]).unwrap();
+        let public = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &secret)
+            .serialize_uncompressed();
+        let sender =
+            Address::from_slice(&ethrex_common::utils::keccak(&public[1..]).as_bytes()[12..]);
+
+        let mut genesis_cfg: Genesis =
+            serde_json::from_str(include_str!("../../../../fixtures/genesis/l1.json")).unwrap();
+        let chain_id = genesis_cfg.config.chain_id;
+        genesis_cfg.alloc.insert(
+            sender,
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: Default::default(),
+                balance: U256::from(10u128.pow(24)),
+                nonce: 0,
+            },
+        );
+        let mut store = Store::new("test-store", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis_cfg).await.unwrap();
+
         let genesis = store.get_block_header(0).unwrap().unwrap();
-        let transaction = Transaction::EIP1559Transaction(EIP1559Transaction {
-            chain_id: 1,
+        let mut transaction = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id,
             nonce: 0,
-            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 100_000_000_000,
             gas_limit: 21_000,
             to: TxKind::Call(Address::repeat_byte(1)),
             ..Default::default()
         });
+        let (payload, _) = transaction.signing_payload().unwrap().unwrap();
+        let message = secp256k1::Message::from_digest(ethrex_common::utils::keccak(&payload).0);
+        let (recovery_id, signature) = secp256k1::SECP256K1
+            .sign_ecdsa_recoverable(&message, &secret)
+            .serialize_compact();
+        if let Transaction::EIP1559Transaction(inner) = &mut transaction {
+            inner.signature_r = U256::from_big_endian(&signature[..32]);
+            inner.signature_s = U256::from_big_endian(&signature[32..]);
+            inner.signature_y_parity = U256::from(u8::from(i32::from(recovery_id) != 0));
+        }
         let tx_hash = transaction.hash(&NativeCrypto);
-        let block = Block::new(
-            BlockHeader {
-                number: 1,
-                parent_hash: genesis.hash(),
-                state_root: genesis.state_root,
-                timestamp: genesis.timestamp + 12,
-                gas_limit: genesis.gas_limit,
-                base_fee_per_gas: genesis.base_fee_per_gas,
-                ..Default::default()
-            },
-            BlockBody {
-                transactions: vec![transaction.clone()],
-                ommers: vec![],
-                withdrawals: Some(vec![]),
-            },
-        );
-        let head = block.hash();
-        store.add_block(block).await.unwrap();
+
         let context = default_context_with_storage(store).await;
-        let sender = Address::repeat_byte(0x5e);
         context
             .blockchain
             .mempool
             .add_transaction(
                 tx_hash,
                 sender,
-                MempoolTransaction::new(transaction, sender),
+                MempoolTransaction::new(transaction.clone(), sender),
                 None,
                 None,
             )
             .unwrap();
+        let args = BuildPayloadArgs {
+            parent: genesis.hash(),
+            timestamp: genesis.timestamp + 12,
+            fee_recipient: Address::zero(),
+            random: ethrex_common::H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(ethrex_common::H256::zero()),
+            version: 3,
+            slot_number: None,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let payload_block = create_payload(&args, &context.storage, Bytes::new()).unwrap();
+        let build_result = context.blockchain.build_payload(payload_block).unwrap();
+        assert_eq!(
+            build_result.payload.body.transactions.len(),
+            1,
+            "built head block must include the pooled transaction"
+        );
+        let head = build_result.payload.hash();
+        context.blockchain.add_block(build_result.payload).unwrap();
+        // Ensure the transaction is in the pool right before FCU runs so the test verifies FCU's
+        // immediate vs background pool-removal paths.
+        if !context.blockchain.mempool.contains_tx(tx_hash).unwrap() {
+            context
+                .blockchain
+                .mempool
+                .add_transaction(
+                    tx_hash,
+                    sender,
+                    MempoolTransaction::new(transaction, sender),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
         (context, head, tx_hash)
     }
 

@@ -147,9 +147,10 @@ async fn apply_fork_choice_with_hook(
     };
 
     // Serialize the full canonical-chain read, ancestry/finalized/safe validation,
-    // mempool-maintenance invalidation, and DB commit under `Store::lock_fcu` so a
-    // concurrent FCU cannot reorg canonical state between validation and commit.
-    let fcu_guard = store.lock_fcu().await;
+    // mempool-maintenance invalidation, and DB commit under `Store::lock_fcu_owned` so a
+    // concurrent FCU cannot reorg canonical state between validation and commit, and the commit
+    // phase can own the lock inside a cancellation-safe spawned task.
+    let fcu_guard = store.lock_fcu_owned().await;
 
     let latest = store.get_latest_block_number()?;
     // Check the committed `CANONICAL_BLOCK_HASHES` mapping rather than `get_block_header(latest)`
@@ -269,20 +270,21 @@ async fn apply_fork_choice_with_hook(
         ));
     }
 
-    // Pause old-chain safe-commit flushes across validation + promotion on any reorg or
-    // non-advancing branch switch so a queued or concurrent commit cannot prune the pivot or
-    // promoted branch between pinnability verification and `forkchoice_update`.
+    // Pause ALL background trie commits (both safe-commit and depth-gated FullSync commits)
+    // across validation + promotion on any reorg or non-advancing branch switch so no queued or
+    // concurrent commit can prune the pivot or promoted branch between pinnability verification
+    // and `forkchoice_update`.
     let needs_persist_barrier = reorg_depth > 0 || (!head_is_canonical && head.number <= latest);
-    let mut safe_commit_pause = if needs_persist_barrier {
+    let safe_commit_pause = if needs_persist_barrier {
         Some(store.pause_safe_commit_root()?)
     } else {
         None
     };
 
     // Require `head` AND every non-canonical ancestor being promoted to be fully validated,
-    // pinnable, and backed by a matching transition layer for its parent state root. Offload the
-    // synchronous store probes (and bounded pending-root / persist-barrier waits) onto a blocking
-    // thread so async runtime workers are never stalled.
+    // pinnable, and backed by a matching transition layer for its parent state root and height.
+    // Offload the synchronous store probes (and bounded pending-root / persist-barrier waits)
+    // onto a blocking thread so async runtime workers are never stalled.
     // TODO(#5564): handle arbitrary reorgs
     let all_validated_and_pinnable = verify_branch_validated_and_pinnable_async(
         store,
@@ -303,38 +305,41 @@ async fn apply_fork_choice_with_hook(
         return Err(InvalidForkChoice::StateNotReachable);
     }
 
-    // Finished all validations. Invalidate any in-flight mempool maintenance for the old
-    // canonical head right before committing the new head (never on rejected FCUs), and
-    // restore any queued sweep if the DB write fails and rolls back the head.
-    let saved_maintenance =
-        before_commit.map(Blockchain::invalidate_fcu_pool_maintenance_returning_pending);
-
-    // The header in hand is the head's: the store need not read it again. An update that
-    // changes nothing on disk (the committed head confirmed again with the same safe and
-    // finalized blocks) skips the write there.
-    if let Err(err) = store
-        .forkchoice_update_locked_with_head(
-            &fcu_guard,
-            new_canonical_blocks,
-            head.number,
-            head_hash,
-            head.clone(),
-            safe_res.map(|h| h.number),
-            finalized_res.map(|h| h.number),
-            None,
-        )
-        .await
-    {
-        if let (Some(blockchain), Some((generation, Some(prev_work)))) =
-            (before_commit, saved_maintenance)
+    // Finished all validations. Run mempool-maintenance invalidation, canonical DB commit, and
+    // safe-commit resume inside a cancellation-safe spawned task owning `fcu_guard` and the
+    // cleanup guards so dropping the FCU future mid-commit cannot release locks early or race
+    // with the blocking DB write.
+    let mut maintenance_guard =
+        before_commit.map(Blockchain::invalidate_fcu_pool_maintenance_with_restore_guard);
+    let commit_store = store.clone();
+    let commit_head = head.clone();
+    let safe_num = safe_res.map(|h| h.number);
+    let finalized_num = finalized_res.map(|h| h.number);
+    let commit_res = tokio::spawn(async move {
+        let _fcu_guard = fcu_guard;
+        let res = commit_store
+            .forkchoice_update_owned_with_head(
+                &_fcu_guard,
+                new_canonical_blocks,
+                commit_head.number,
+                head_hash,
+                commit_head,
+                safe_num,
+                finalized_num,
+                None,
+                safe_commit_pause,
+            )
+            .await;
+        if res.is_ok()
+            && let Some(guard) = maintenance_guard.as_mut()
         {
-            blockchain.restore_fcu_pool_maintenance_if_unchanged(generation, prev_work);
+            guard.disarm();
         }
-        return Err(err.into());
-    }
-    if let Some(guard) = safe_commit_pause.as_mut() {
-        guard.disarm();
-    }
+        res
+    })
+    .await
+    .map_err(|_| InvalidForkChoice::Syncing)?;
+    commit_res?;
 
     metrics!(
         use ethrex_metrics::blocks::METRICS_BLOCKS;
@@ -616,10 +621,10 @@ async fn reorg_apply_deep(
         return Err(InvalidForkChoice::Syncing);
     };
 
-    // Hold `Store::lock_fcu` across canonical-chain inspection, reorg-depth / safe / finalized
-    // re-validation, overlay install, replay, and commit so no concurrent FCU can mutate canonical
-    // hashes underneath.
-    let fcu_guard = store.lock_fcu().await;
+    // Hold an owned `Store::lock_fcu_owned` across canonical-chain inspection, reorg-depth / safe /
+    // finalized re-validation, overlay install, replay, and the cancellation-safe commit task so
+    // no concurrent FCU can mutate canonical hashes underneath.
+    let fcu_guard = store.lock_fcu_owned().await;
 
     let latest = store.get_latest_block_number()?;
     let head_is_canonical = is_canonical(store, head.number, head_hash)?;
@@ -683,9 +688,10 @@ async fn reorg_apply_deep(
         METRICS_REORG.reorg_depth_hist.observe(reorg_depth as f64);
     );
 
-    // Pause old-chain safe-commit flushes while checking pivot pinnability and replaying so an
-    // earlier safe-commit cannot prune the pivot underneath direct suffix replay.
-    let mut safe_commit_pause = store.pause_safe_commit_root()?;
+    // Pause ALL background trie commits (both safe-commit and depth-gated FullSync commits)
+    // while checking pivot pinnability and replaying so an earlier commit cannot prune the pivot
+    // underneath direct suffix replay.
+    let safe_commit_pause = store.pause_safe_commit_root()?;
 
     // Check whether the canonical pivot itself is already validated and pinnable (e.g. a
     // stashed `ACCEPTED` block or unvalidated suffix whose parent/pivot is already in memory
@@ -803,7 +809,8 @@ async fn reorg_apply_deep(
         // empty state; a half-installed overlay + partial new-chain layers would
         // leak into subsequent FCU evaluations. The guard fires `abort_reorg`
         // on drop unless `disarm()` is called below after success.
-        let abort_guard = AbortReorgGuard::new(store, blockchain);
+        let abort_guard =
+            AbortReorgGuard::new(store.clone(), blockchain.flat_state_cache().clone());
 
         // Execute side-chain blocks in chain order (oldest first), including head.
         // `find_link_with_canonical_chain` returns the branch in descending order
@@ -868,34 +875,41 @@ async fn reorg_apply_deep(
         (Some(abort_guard), Some(marker))
     };
 
-    // Invalidate any in-flight mempool maintenance right before committing the reorged head,
-    // restoring any pending sweep if the DB commit fails.
-    let (saved_gen, saved_pending) = blockchain.invalidate_fcu_pool_maintenance_returning_pending();
-
-    if let Err(err) = store
-        .forkchoice_update_locked_with_marker(
-            &fcu_guard,
-            new_canonical_blocks,
-            head.number,
-            head_hash,
-            safe_res.map(|h| h.number),
-            finalized_res.map(|h| h.number),
-            reorg_marker,
-        )
-        .await
-    {
-        if let Some(prev_work) = saved_pending {
-            blockchain.restore_fcu_pool_maintenance_if_unchanged(saved_gen, prev_work);
+    // Run canonical commit, reconciliation arming, safe-commit resume, and guard disarmament
+    // inside a single cancellation-safe spawned task owning `fcu_guard`, `abort_guard`,
+    // `safe_commit_pause`, and `maintenance_guard` so cancelling the outer FCU future cannot drop
+    // locks or fire `AbortReorgGuard` while the DB write finishes.
+    let mut maintenance_guard = blockchain.invalidate_fcu_pool_maintenance_with_restore_guard();
+    let commit_store = store.clone();
+    let commit_head = head.clone();
+    let safe_num = safe_res.map(|h| h.number);
+    let finalized_num = finalized_res.map(|h| h.number);
+    let commit_res = tokio::spawn(async move {
+        let _fcu_guard = fcu_guard;
+        let res = commit_store
+            .forkchoice_update_owned_with_head(
+                &_fcu_guard,
+                new_canonical_blocks,
+                commit_head.number,
+                head_hash,
+                commit_head,
+                safe_num,
+                finalized_num,
+                reorg_marker,
+                Some(safe_commit_pause),
+            )
+            .await;
+        if res.is_ok() {
+            if let Some(guard) = abort_guard.as_mut() {
+                guard.disarm();
+            }
+            maintenance_guard.disarm();
         }
-        return Err(err.into());
-    }
-
-    // forkchoice_update succeeded; new chain is canonical. Disarm the abort and safe-commit
-    // guards so the new cache and new safe-commit root are preserved on return.
-    if let Some(guard) = abort_guard.as_mut() {
-        guard.disarm();
-    }
-    safe_commit_pause.disarm();
+        res
+    })
+    .await
+    .map_err(|_| InvalidForkChoice::Syncing)?;
+    commit_res?;
 
     metrics!(
         use ethrex_metrics::blocks::METRICS_BLOCKS;
@@ -947,7 +961,7 @@ async fn verify_branch_validated_and_pinnable_async(
         if run_persist_barrier {
             let rem = remaining();
             if rem.is_zero() || !store.wait_for_persist_barrier_timeout(rem)? {
-                return Ok(false);
+                return Err(InvalidForkChoice::Syncing);
             }
         }
         let parent_root_for = |hdr: &BlockHeader| -> Result<Option<H256>, InvalidForkChoice> {
@@ -1020,7 +1034,7 @@ async fn plan_direct_suffix_replay_async(
             let deadline = std::time::Instant::now() + FCU_PIN_WAIT_BUDGET;
             let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
             if !store.wait_for_persist_barrier_timeout(remaining())? {
-                return Ok(None);
+                return Err(InvalidForkChoice::Syncing);
             }
             let Some(pivot_hash) = store.get_canonical_block_hash_sync(pivot_number)? else {
                 return Ok(None);
@@ -1104,27 +1118,31 @@ fn run_reorg_replay(
     #[cfg(feature = "metrics")]
     let mut first_block = true;
     for (number, block_hash) in replay_iter {
-        let block = match handle.block_on(store.get_block_by_hash(block_hash))? {
+        let mut block = match handle.block_on(store.get_block_by_hash(block_hash))? {
             Some(b) => b,
             None => {
-                warn!(%number, %block_hash, "deep-reorg: side-chain block body missing");
-                return Err(InvalidForkChoice::UnlinkedHead);
+                warn!(%number, %block_hash, "deep-reorg: side-chain block body missing; deferring as SYNCING");
+                return Err(InvalidForkChoice::Syncing);
             }
         };
+        // Normalize legacy stored bodies that omit an empty withdrawals list when the header
+        // commits to the empty withdrawals trie root.
+        if block.header.withdrawals_root == Some(ethrex_trie::EMPTY_TRIE_HASH)
+            && block.body.withdrawals.is_none()
+        {
+            block.body.withdrawals = Some(Vec::new());
+        }
         let parent_hash = block.header.parent_hash;
-        // Verify body commitments (txs root, ommers hash, withdrawals root) against the header
-        // before execution so a stored body disagreeing with its header cannot be marked validated
-        // by `add_block`.
+        // Verify locally retrieved body commitments against the header before execution. A
+        // mismatch here reflects a missing/corrupted local body retrieval rather than a newly
+        // received invalid Engine payload, so return retryable `Syncing` instead of `INVALID`.
         if let Err(e) = ethrex_common::types::validate_block_body(
             &block.header,
             &block.body,
             &ethrex_crypto::NativeCrypto,
         ) {
-            error!(%number, %block_hash, error = %e, "deep-reorg: side-chain block body validation failed");
-            return Err(map_chain_error_for_fcu(
-                ChainError::InvalidBlock(crate::error::InvalidBlockError::InvalidBody(e)),
-                parent_hash,
-            ));
+            warn!(%number, %block_hash, error = %e, "deep-reorg: stored side-chain block body disagrees with header; deferring as SYNCING");
+            return Err(InvalidForkChoice::Syncing);
         }
         // The first add_block triggers the reconciliation that folds the
         // overlay into the first new-chain disk commit. Time just the add_block
@@ -1162,18 +1180,21 @@ fn run_reorg_replay(
 /// succeeds, so any subsequent failure (side-chain execution error, missing
 /// block body, fork-choice update error, panic via unwinding) leaves the
 /// store recoverable for the next FCU.
-struct AbortReorgGuard<'a> {
-    store: &'a Store,
+struct AbortReorgGuard {
+    store: Store,
     /// Its flat state cache followed the replayed branch, which the abort drops.
-    blockchain: &'a Blockchain,
+    flat_state_cache: std::sync::Arc<crate::flat_state_cache::FlatStateCache>,
     armed: bool,
 }
 
-impl<'a> AbortReorgGuard<'a> {
-    fn new(store: &'a Store, blockchain: &'a Blockchain) -> Self {
+impl AbortReorgGuard {
+    fn new(
+        store: Store,
+        flat_state_cache: std::sync::Arc<crate::flat_state_cache::FlatStateCache>,
+    ) -> Self {
         Self {
             store,
-            blockchain,
+            flat_state_cache,
             armed: true,
         }
     }
@@ -1183,7 +1204,7 @@ impl<'a> AbortReorgGuard<'a> {
     }
 }
 
-impl Drop for AbortReorgGuard<'_> {
+impl Drop for AbortReorgGuard {
     fn drop(&mut self) {
         if self.armed {
             metrics!(
@@ -1195,7 +1216,7 @@ impl Drop for AbortReorgGuard<'_> {
             if let Err(e) = self.store.abort_reorg() {
                 error!(error = %e, "AbortReorgGuard: abort_reorg failed during cleanup");
             }
-            self.blockchain.clear_flat_state_cache();
+            self.flat_state_cache.clear();
         }
     }
 }

@@ -572,12 +572,13 @@ pub struct TrieLayerCache {
     /// Number of layers after which we should commit to the database.
     pub(crate) commit_threshold: usize,
     layers: FxHashMap<H256, LayerEntry>,
-    /// Secondary transition layers for converging post-state roots (`(parent_state_root,
-    /// state_root) -> TrieLayer`) where two distinct branches with different parents produce the
-    /// same post-state root `R`. Reads at `R` are served identically by `self.layers[&R]`, while
-    /// canonical disk commits consult this map to select the canonical branch's transition and
-    /// walk its true parent chain instead of another converging branch's parents.
-    alternate_layers: FxHashMap<(H256, H256), Arc<TrieLayer>>,
+    /// Secondary transition layers for converging post-state roots or same-transition height
+    /// shifts (`(parent_state_root, state_root, block_number) -> TrieLayer`) where two distinct
+    /// branches produce the same post-state root `R` from different parents or at different
+    /// heights. Reads at `R` are served identically by `self.layers[&R]`, while canonical disk
+    /// commits consult this map to select the canonical branch's exact `(block_number, parent, R)`
+    /// transition and walk its true parent chain.
+    alternate_layers: FxHashMap<(H256, H256, BlockNumber), Arc<TrieLayer>>,
     /// Blocks that passed full execution + header-commitment validation against an in-memory
     /// or currently-pinned state (`block_hash -> (state_root, parent_state_root, block_number)`).
     /// Keyed by `block_hash` (not `state_root`) so multiple validated blocks sharing a state root
@@ -724,10 +725,16 @@ impl TrieLayerCache {
                 removed.push(entry.layer);
             }
         }
-        self.index.retire(removed.iter().map(Arc::as_ref));
-        self.alternate_layers.retain(|(parent, root), _| {
-            *parent != pivot && !dependent_roots.contains(root) && !dependent_roots.contains(parent)
+        self.alternate_layers.retain(|(parent, root, _), layer| {
+            let keep = *parent != pivot
+                && !dependent_roots.contains(root)
+                && !dependent_roots.contains(parent);
+            if !keep {
+                removed.push(Arc::clone(layer));
+            }
+            keep
         });
+        self.index.retire(removed.iter().map(Arc::as_ref));
         self.validated_blocks
             .retain(|_, (root, _, _)| !dependent_roots.contains(root));
     }
@@ -1064,21 +1071,34 @@ impl TrieLayerCache {
             return;
         }
         if let Some(existing) = self.layers.get(&state_root) {
-            if existing.layer.parent == parent {
+            if existing.layer.parent == parent && existing.layer.block_number == block_number {
                 tracing::warn!("tried to insert a state_root that's already inserted");
                 return;
             }
-            // Converging post-state root from a different parent: preserve this distinct
-            // transition so canonical commits walk the canonical branch's parent chain and
-            // journal its exact reverse pre-images. Reads at `state_root` remain identical via
-            // `self.layers[&state_root]`, so `self.index` does not need a duplicate entry.
+            if self
+                .alternate_layers
+                .contains_key(&(parent, state_root, block_number))
+            {
+                tracing::warn!(
+                    "tried to insert an alternate state_root transition that's already inserted"
+                );
+                return;
+            }
+            // Converging post-state root (different parent) OR same state transition occurring at
+            // a different block height (e.g. shifted by an empty block on a competing L2 branch):
+            // preserve this distinct transition keyed by `(parent, state_root, block_number)` and
+            // index it in `self.index` so canonical commits can walk its parent chain or promote
+            // it to primary without mutating `self.index` during commit.
             let id = self.index.next_layer_id();
+            let keys: Vec<&[u8]> = key_values.iter().map(|(path, _)| path.as_ref()).collect();
+            self.index.insert_layer(id, &keys);
+            drop(keys);
             let nodes: SeededHashMap<Vec<u8>, Vec<u8>> = key_values
                 .into_iter()
                 .map(|(path, value)| (path.into_vec(), value))
                 .collect();
             self.alternate_layers.insert(
-                (parent, state_root),
+                (parent, state_root, block_number),
                 Arc::new(TrieLayer {
                     nodes,
                     parent,
@@ -1143,13 +1163,14 @@ impl TrieLayerCache {
     }
 
     /// Whether the cache retains a transition layer matching `(parent_state_root -> state_root)`
-    /// (either in `self.layers` or in `self.alternate_layers`). Always `true` for no-op
-    /// transitions (`parent_state_root == state_root`) or when `state_root` has no layer in memory
-    /// (already persisted on disk).
+    /// at `block_number` (either in `self.layers` or in `self.alternate_layers`). Always `true`
+    /// for no-op transitions (`parent_state_root == state_root`) or when `state_root` has no layer
+    /// in memory (already persisted on disk).
     pub fn has_matching_transition_if_layered(
         &self,
         parent_state_root: H256,
         state_root: H256,
+        block_number: BlockNumber,
     ) -> bool {
         if parent_state_root == state_root {
             return true;
@@ -1157,10 +1178,13 @@ impl TrieLayerCache {
         match self.layers.get(&state_root) {
             None => true,
             Some(entry) => {
-                entry.layer.parent == parent_state_root
-                    || self
-                        .alternate_layers
-                        .contains_key(&(parent_state_root, state_root))
+                (entry.layer.parent == parent_state_root
+                    && entry.layer.block_number == block_number)
+                    || self.alternate_layers.contains_key(&(
+                        parent_state_root,
+                        state_root,
+                        block_number,
+                    ))
             }
         }
     }
@@ -1224,7 +1248,7 @@ impl TrieLayerCache {
             let parent = if matches_canonical(entry.layer.block_number, entry.layer.parent, current)
             {
                 entry.layer.parent
-            } else if let Some(alt) = self.alternate_layers.iter().find_map(|(&(_, r), l)| {
+            } else if let Some(alt) = self.alternate_layers.iter().find_map(|(&(_, r, _), l)| {
                 (r == current && matches_canonical(l.block_number, l.parent, current)).then_some(l)
             }) {
                 alt.parent
@@ -1232,7 +1256,7 @@ impl TrieLayerCache {
                 entry.layer.parent
             };
             if !self.layers.contains_key(&parent)
-                && !self.alternate_layers.keys().any(|&(_, r)| r == parent)
+                && !self.alternate_layers.keys().any(|&(_, r, _)| r == parent)
             {
                 break;
             }
@@ -1247,9 +1271,9 @@ impl TrieLayerCache {
     }
 
     /// Like [`Self::commit`], consulting `matches_canonical(block_number, parent_state_root,
-    /// state_root)` so when two converging branches share a post-state root `R`, the canonical
-    /// branch's transition (from `alternate_layers` if needed) is committed and its true parent
-    /// chain is walked.
+    /// state_root)` so when two converging branches share a post-state root `R` (or place the same
+    /// transition at different heights), the canonical branch's transition (from `alternate_layers`
+    /// if needed) is committed and its true parent chain is walked.
     pub fn commit_with_canonical<F>(
         &mut self,
         state_root: H256,
@@ -1279,10 +1303,9 @@ impl TrieLayerCache {
             } else {
                 self.alternate_layers
                     .iter()
-                    .find_map(|(&(alt_parent, r), l)| {
-                        (r == current_state_root
-                            && matches_canonical(l.block_number, alt_parent, r))
-                        .then_some((alt_parent, r))
+                    .find_map(|(&(alt_parent, r, alt_num), _)| {
+                        (r == current_state_root && matches_canonical(alt_num, alt_parent, r))
+                            .then_some((alt_parent, r, alt_num))
                     })
             };
             let chosen_layer = if let Some(alt_key) = matching_alt_key {
@@ -1299,9 +1322,14 @@ impl TrieLayerCache {
             } else {
                 break;
             };
-            // Drop any other alternate transitions targeting this committed root.
-            self.alternate_layers
-                .retain(|&(_, r), _| r != current_state_root);
+            // Drop any other alternate transitions targeting this committed root and retire them.
+            self.alternate_layers.retain(|&(_, r, _), layer| {
+                let keep = r != current_state_root;
+                if !keep {
+                    replaced_primaries.push(Arc::clone(layer));
+                }
+                keep
+            });
             let layer_root = current_state_root;
             current_state_root = chosen_layer.parent;
             layers_to_commit.push((layer_root, chosen_layer));
@@ -1321,8 +1349,52 @@ impl TrieLayerCache {
             }
             keep
         });
-        self.alternate_layers
-            .retain(|_, layer| layer.id > top_layer_id);
+        self.alternate_layers.retain(|_, layer| {
+            let keep = layer.id > top_layer_id;
+            if !keep {
+                orphans.push(Arc::clone(layer));
+            }
+            keep
+        });
+        // Promote any surviving alternate transition whose parent reaches the new disk root
+        // (`state_root`) or a surviving layer (without creating a cycle) whenever the primary
+        // layer at that post-state root now points at a pruned side-branch parent (e.g. primary
+        // `A -> R`, alternate `B -> R`, canonical `B` committed and `A` pruned). The alternate
+        // layer is already indexed in `self.index` under its existing `id > top_layer_id`, so no
+        // index insertion happens during commit.
+        loop {
+            let candidate = self.layers.iter().find_map(|(&root, entry)| {
+                let primary_reaches_live = entry.layer.parent == state_root
+                    || self.layers.contains_key(&entry.layer.parent);
+                if primary_reaches_live {
+                    return None;
+                }
+                self.alternate_layers
+                    .keys()
+                    .copied()
+                    .find(|&(alt_parent, alt_root, _)| {
+                        alt_root == root
+                            && (alt_parent == state_root
+                                || (self.layers.contains_key(&alt_parent)
+                                    && !self.chain_passes_through(alt_parent, root)))
+                    })
+                    .map(|alt_key| (root, alt_key))
+            });
+            let Some((root, alt_key)) = candidate else {
+                break;
+            };
+            if let Some(alt_arc) = self.alternate_layers.remove(&alt_key)
+                && let Some(old_primary) = self.layers.insert(
+                    root,
+                    LayerEntry {
+                        layer: alt_arc,
+                        chain: OnceLock::new(),
+                    },
+                )
+            {
+                orphans.push(old_primary.layer);
+            }
+        }
         let min_keep = top_block_number;
         self.validated_blocks.retain(|_, (root, _, num)| {
             (*root == state_root && *num >= min_keep) || self.layers.contains_key(root)
@@ -3274,7 +3346,12 @@ mod tests {
     }
 
     fn layer_ids(cache: &TrieLayerCache) -> BTreeSet<usize> {
-        cache.layers.values().map(|entry| entry.layer.id).collect()
+        cache
+            .layers
+            .values()
+            .map(|entry| entry.layer.id)
+            .chain(cache.alternate_layers.values().map(|layer| layer.id))
+            .collect()
     }
 
     fn masked_cache(mask: u64) -> TrieLayerCache {
@@ -3396,7 +3473,11 @@ mod tests {
                 prop_assert!(live.difference(&indexed_ids).all(|id| *id < retired_below));
                 if !failed_commits {
                     prop_assert_eq!(&indexed_ids, &live);
-                    let layers = published.layers.values().map(|entry| entry.layer.as_ref());
+                    let layers = published
+                        .layers
+                        .values()
+                        .map(|entry| entry.layer.as_ref())
+                        .chain(published.alternate_layers.values().map(Arc::as_ref));
                     prop_assert_eq!(
                         published.index.entries().len(),
                         index_entries_of(&published, layers).len()

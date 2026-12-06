@@ -468,10 +468,10 @@ pub trait Database: Send + Sync {
         &self,
         code_hashes: &[H256],
     ) -> Result<Vec<Option<Code>>, DatabaseError> {
-        code_hashes
+        Ok(code_hashes
             .iter()
-            .map(|h| self.get_account_code(*h).map(Some))
-            .collect()
+            .map(|h| self.get_account_code(*h).ok())
+            .collect())
     }
     /// Like [`Self::get_account_codes_batch`], also returning classified backing-store read
     /// counts timed before bytecode/jumpdest decoding (excluding in-memory cache hits).

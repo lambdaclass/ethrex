@@ -1245,29 +1245,36 @@ pub async fn regenerate_head_state(
         Err(err) => warn!("Could not read the trie-commit journal: {err}"),
     }
 
-    let mut current_last_header = last_header;
+    let last_state_number = if let Some(marker) = deep_reorg {
+        // Anchor startup replay directly at the recovered deep-reorg pivot while the recovery
+        // marker is present so a new canonical block whose state root happens to match the old
+        // disk tip cannot short-circuit replay and leave the recovery marker unreconciled.
+        marker.pivot_number
+    } else {
+        let mut current_last_header = last_header;
 
-    // Find the last block with a known state root
-    while !store.has_state_root(current_last_header.state_root)? {
-        if current_last_header.number == 0 {
-            return Err(eyre::eyre!(
-                "Unknown state found in DB. Please run `ethrex removedb` and restart node"
-            ));
+        // Find the last block with a known state root
+        while !store.has_state_root(current_last_header.state_root)? {
+            if current_last_header.number == 0 {
+                return Err(eyre::eyre!(
+                    "Unknown state found in DB. Please run `ethrex removedb` and restart node"
+                ));
+            }
+            let parent_number = current_last_header.number - 1;
+
+            debug!("Need to regenerate state for block {parent_number}");
+
+            let Some(parent_header) = store.get_block_header(parent_number)? else {
+                return Err(eyre::eyre!(
+                    "Parent header for block {parent_number} not found"
+                ));
+            };
+
+            current_last_header = parent_header;
         }
-        let parent_number = current_last_header.number - 1;
 
-        debug!("Need to regenerate state for block {parent_number}");
-
-        let Some(parent_header) = store.get_block_header(parent_number)? else {
-            return Err(eyre::eyre!(
-                "Parent header for block {parent_number} not found"
-            ));
-        };
-
-        current_last_header = parent_header;
-    }
-
-    let last_state_number = current_last_header.number;
+        current_last_header.number
+    };
 
     if last_state_number == head_block_number {
         debug!("State is already up to date");

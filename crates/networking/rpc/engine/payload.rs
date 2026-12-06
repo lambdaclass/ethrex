@@ -2312,14 +2312,17 @@ async fn classify_execution(
             Ok(PayloadStatus::accepted())
         }
         // A block already on our canonical chain was validated when it joined it, so a
-        // failed re-execution (including a DB read error when rebuilding its layer) means the
-        // parent state we rebuilt for it is unavailable/wrong, not that the block is invalid.
-        // Recording it as bad or returning an RPC error on a plain `newPayload` would lose the
-        // canonical `VALID` verdict. When `make_witness` is set, `payload_status_for_existing_block`
-        // still serves a cached witness or propagates an error if none can be produced.
-        Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_)))
-            if reexecuting_canonical_block =>
-        {
+        // failed re-execution (including a DB or parent-pin store error when rebuilding its layer)
+        // means the parent state we rebuilt for it is unavailable/wrong, not that the block is
+        // invalid. Recording it as bad or returning an RPC error on a plain `newPayload` would
+        // lose the canonical `VALID` verdict. When `make_witness` is set,
+        // `payload_status_for_existing_block` still serves a cached witness or propagates an error
+        // if none can be produced.
+        Err(
+            error @ (ChainError::InvalidBlock(_)
+            | ChainError::EvmError(_)
+            | ChainError::StoreError(_)),
+        ) if reexecuting_canonical_block => {
             error!(%block_hash, %block_number, "Re-executing a canonical block failed, keeping it: {error}");
             payload_status_for_existing_block(
                 &rebuild_bad_block()?,
