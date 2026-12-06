@@ -67,6 +67,14 @@ impl LevmDatabase for DatabaseLogger {
         &self,
         addresses: &[CoreAddress],
     ) -> Result<Vec<AccountState>, DatabaseError> {
+        let states = self.store.as_ref().get_account_states_batch(addresses)?;
+        if states.len() != addresses.len() {
+            return Err(DatabaseError::Custom(format!(
+                "get_account_states_batch returned {} states for {} addresses",
+                states.len(),
+                addresses.len()
+            )));
+        }
         {
             let mut accessed = self
                 .state_accessed
@@ -76,13 +84,24 @@ impl LevmDatabase for DatabaseLogger {
                 accessed.entry(address).or_default();
             }
         }
-        self.store.as_ref().get_account_states_batch(addresses)
+        Ok(states)
     }
 
     fn get_account_states_batch_with_root_hints(
         &self,
         addresses: &[CoreAddress],
     ) -> Result<Vec<AccountStateWithHint>, DatabaseError> {
+        let states = self
+            .store
+            .as_ref()
+            .get_account_states_batch_with_root_hints(addresses)?;
+        if states.len() != addresses.len() {
+            return Err(DatabaseError::Custom(format!(
+                "get_account_states_batch_with_root_hints returned {} states for {} addresses",
+                states.len(),
+                addresses.len()
+            )));
+        }
         {
             let mut accessed = self
                 .state_accessed
@@ -92,9 +111,7 @@ impl LevmDatabase for DatabaseLogger {
                 accessed.entry(address).or_default();
             }
         }
-        self.store
-            .as_ref()
-            .get_account_states_batch_with_root_hints(addresses)
+        Ok(states)
     }
 
     fn get_account_states_batch_counted(
@@ -107,6 +124,17 @@ impl LevmDatabase for DatabaseLogger {
         ),
         DatabaseError,
     > {
+        let (states, counts) = self
+            .store
+            .as_ref()
+            .get_account_states_batch_counted(addresses)?;
+        if states.len() != addresses.len() {
+            return Err(DatabaseError::Custom(format!(
+                "get_account_states_batch_counted returned {} states for {} addresses",
+                states.len(),
+                addresses.len()
+            )));
+        }
         {
             let mut accessed = self
                 .state_accessed
@@ -116,9 +144,7 @@ impl LevmDatabase for DatabaseLogger {
                 accessed.entry(address).or_default();
             }
         }
-        self.store
-            .as_ref()
-            .get_account_states_batch_counted(addresses)
+        Ok((states, counts))
     }
 
     fn get_account_states_batch_counted_with_root_hints(
@@ -131,6 +157,17 @@ impl LevmDatabase for DatabaseLogger {
         ),
         DatabaseError,
     > {
+        let (states, counts) = self
+            .store
+            .as_ref()
+            .get_account_states_batch_counted_with_root_hints(addresses)?;
+        if states.len() != addresses.len() {
+            return Err(DatabaseError::Custom(format!(
+                "get_account_states_batch_counted_with_root_hints returned {} states for {} addresses",
+                states.len(),
+                addresses.len()
+            )));
+        }
         {
             let mut accessed = self
                 .state_accessed
@@ -140,9 +177,7 @@ impl LevmDatabase for DatabaseLogger {
                 accessed.entry(address).or_default();
             }
         }
-        self.store
-            .as_ref()
-            .get_account_states_batch_counted_with_root_hints(addresses)
+        Ok((states, counts))
     }
 
     fn get_storage_value(
@@ -181,6 +216,14 @@ impl LevmDatabase for DatabaseLogger {
         &self,
         keys: &[(CoreAddress, CoreH256)],
     ) -> Result<Vec<CoreU256>, DatabaseError> {
+        let values = self.store.as_ref().get_storage_values_batch(keys)?;
+        if values.len() != keys.len() {
+            return Err(DatabaseError::Custom(format!(
+                "get_storage_values_batch returned {} values for {} keys",
+                values.len(),
+                keys.len()
+            )));
+        }
         {
             let mut accessed = self
                 .state_accessed
@@ -193,7 +236,7 @@ impl LevmDatabase for DatabaseLogger {
                     .or_insert_with(|| vec![key]);
             }
         }
-        self.store.as_ref().get_storage_values_batch(keys)
+        Ok(values)
     }
 
     fn get_storage_values_batch_counted(
@@ -206,6 +249,14 @@ impl LevmDatabase for DatabaseLogger {
         ),
         DatabaseError,
     > {
+        let (values, counts) = self.store.as_ref().get_storage_values_batch_counted(keys)?;
+        if values.len() != keys.len() {
+            return Err(DatabaseError::Custom(format!(
+                "get_storage_values_batch_counted returned {} values for {} keys",
+                values.len(),
+                keys.len()
+            )));
+        }
         {
             let mut accessed = self
                 .state_accessed
@@ -218,7 +269,7 @@ impl LevmDatabase for DatabaseLogger {
                     .or_insert_with(|| vec![key]);
             }
         }
-        self.store.as_ref().get_storage_values_batch_counted(keys)
+        Ok((values, counts))
     }
 
     fn get_block_hash(&self, block_number: u64) -> Result<CoreH256, DatabaseError> {
@@ -249,6 +300,14 @@ impl LevmDatabase for DatabaseLogger {
         &self,
         code_hashes: &[CoreH256],
     ) -> Result<Vec<Option<Code>>, DatabaseError> {
+        let codes = self.store.as_ref().get_account_codes_batch(code_hashes)?;
+        if codes.len() != code_hashes.len() {
+            return Err(DatabaseError::Custom(format!(
+                "get_account_codes_batch returned {} codes for {} hashes",
+                codes.len(),
+                code_hashes.len()
+            )));
+        }
         {
             let mut code_accessed = self
                 .code_accessed
@@ -261,7 +320,7 @@ impl LevmDatabase for DatabaseLogger {
                     .copied(),
             );
         }
-        self.store.as_ref().get_account_codes_batch(code_hashes)
+        Ok(codes)
     }
 
     fn get_account_codes_batch_counted(
@@ -274,6 +333,17 @@ impl LevmDatabase for DatabaseLogger {
         ),
         DatabaseError,
     > {
+        let (codes, counts) = self
+            .store
+            .as_ref()
+            .get_account_codes_batch_counted(code_hashes)?;
+        if codes.len() != code_hashes.len() {
+            return Err(DatabaseError::Custom(format!(
+                "get_account_codes_batch_counted returned {} codes for {} hashes",
+                codes.len(),
+                code_hashes.len()
+            )));
+        }
         {
             let mut code_accessed = self
                 .code_accessed
@@ -286,9 +356,7 @@ impl LevmDatabase for DatabaseLogger {
                     .copied(),
             );
         }
-        self.store
-            .as_ref()
-            .get_account_codes_batch_counted(code_hashes)
+        Ok((codes, counts))
     }
 
     fn code_cache_budget_bytes(&self) -> u64 {
@@ -550,5 +618,141 @@ impl LevmDatabase for DynVmDatabase {
     fn get_code_metadata(&self, code_hash: CoreH256) -> Result<CodeMetadata, DatabaseError> {
         store_read(|| <dyn VmDatabase>::get_code_metadata(self.as_ref(), code_hash))
             .map_err(|e| DatabaseError::Custom(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+    struct ShortBatchDb;
+
+    impl LevmDatabase for ShortBatchDb {
+        fn get_account_state(&self, _address: CoreAddress) -> Result<AccountState, DatabaseError> {
+            Ok(AccountState::default())
+        }
+
+        fn get_account_states_batch(
+            &self,
+            _addresses: &[CoreAddress],
+        ) -> Result<Vec<AccountState>, DatabaseError> {
+            Ok(Vec::new())
+        }
+
+        fn get_account_states_batch_with_root_hints(
+            &self,
+            _addresses: &[CoreAddress],
+        ) -> Result<Vec<AccountStateWithHint>, DatabaseError> {
+            Ok(Vec::new())
+        }
+
+        fn get_account_states_batch_counted(
+            &self,
+            _addresses: &[CoreAddress],
+        ) -> Result<(Vec<AccountState>, BatchReadCounts), DatabaseError> {
+            Ok((Vec::new(), BatchReadCounts::ZERO))
+        }
+
+        fn get_account_states_batch_counted_with_root_hints(
+            &self,
+            _addresses: &[CoreAddress],
+        ) -> Result<(Vec<AccountStateWithHint>, BatchReadCounts), DatabaseError> {
+            Ok((Vec::new(), BatchReadCounts::ZERO))
+        }
+
+        fn get_storage_value(
+            &self,
+            _address: CoreAddress,
+            _key: CoreH256,
+        ) -> Result<CoreU256, DatabaseError> {
+            Ok(CoreU256::zero())
+        }
+
+        fn get_storage_values_batch(
+            &self,
+            _keys: &[(CoreAddress, CoreH256)],
+        ) -> Result<Vec<CoreU256>, DatabaseError> {
+            Ok(Vec::new())
+        }
+
+        fn get_storage_values_batch_counted(
+            &self,
+            _keys: &[(CoreAddress, CoreH256)],
+        ) -> Result<(Vec<CoreU256>, BatchReadCounts), DatabaseError> {
+            Ok((Vec::new(), BatchReadCounts::ZERO))
+        }
+
+        fn get_block_hash(&self, _block_number: u64) -> Result<CoreH256, DatabaseError> {
+            Ok(CoreH256::zero())
+        }
+
+        fn get_chain_config(&self) -> Result<ethrex_common::types::ChainConfig, DatabaseError> {
+            Ok(ethrex_common::types::ChainConfig::default())
+        }
+
+        fn get_account_code(&self, _code_hash: CoreH256) -> Result<Code, DatabaseError> {
+            Ok(Code::default())
+        }
+
+        fn get_account_codes_batch(
+            &self,
+            _code_hashes: &[CoreH256],
+        ) -> Result<Vec<Option<Code>>, DatabaseError> {
+            Ok(Vec::new())
+        }
+
+        fn get_account_codes_batch_counted(
+            &self,
+            _code_hashes: &[CoreH256],
+        ) -> Result<(Vec<Option<Code>>, BatchReadCounts), DatabaseError> {
+            Ok((Vec::new(), BatchReadCounts::ZERO))
+        }
+
+        fn get_code_metadata(&self, _code_hash: CoreH256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata { length: 0 })
+        }
+    }
+
+    #[test]
+    fn database_logger_rejects_malformed_batches_without_recording_accesses() {
+        let logger = DatabaseLogger::new(Arc::new(ShortBatchDb));
+        let addr = CoreAddress::from_low_u64_be(1);
+        let slot = CoreH256::from_low_u64_be(2);
+        let code_hash = CoreH256::from_low_u64_be(3);
+
+        assert!(logger.get_account_states_batch(&[addr]).is_err());
+        assert!(
+            logger
+                .get_account_states_batch_with_root_hints(&[addr])
+                .is_err()
+        );
+        assert!(logger.get_account_states_batch_counted(&[addr]).is_err());
+        assert!(
+            logger
+                .get_account_states_batch_counted_with_root_hints(&[addr])
+                .is_err()
+        );
+        assert!(logger.get_storage_values_batch(&[(addr, slot)]).is_err());
+        assert!(
+            logger
+                .get_storage_values_batch_counted(&[(addr, slot)])
+                .is_err()
+        );
+        assert!(logger.get_account_codes_batch(&[code_hash]).is_err());
+        assert!(
+            logger
+                .get_account_codes_batch_counted(&[code_hash])
+                .is_err()
+        );
+
+        assert!(
+            logger.state_accessed.lock().unwrap().is_empty(),
+            "malformed batches must not record state accesses"
+        );
+        assert!(
+            logger.code_accessed.lock().unwrap().is_empty(),
+            "malformed batches must not record code accesses"
+        );
     }
 }

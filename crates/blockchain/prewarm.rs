@@ -475,19 +475,28 @@ impl MempoolPrewarmer {
 #[cfg(feature = "rayon")]
 struct PassDoneGuard<'a> {
     blockchain: &'a Blockchain,
+    cancel: Arc<PrewarmCancel>,
     done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 #[cfg(feature = "rayon")]
 impl Drop for PassDoneGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.blockchain.prewarmed.0.lock()
-            && state
+        if let Ok(mut state) = self.blockchain.prewarmed.0.lock() {
+            if state
+                .pending_cancel
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &self.cancel))
+            {
+                state.pending_cancel = None;
+            }
+            if state
                 .active_pass
                 .as_ref()
                 .is_some_and(|p| Arc::ptr_eq(&p.done, &self.done))
-        {
-            state.active_pass = None;
+            {
+                state.active_pass = None;
+            }
         }
         if let Ok(mut done) = self.done.0.lock() {
             *done = true;
@@ -513,18 +522,65 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     let pass_done = Arc::new((Mutex::new(false), Condvar::new()));
     let _pass_done_guard = PassDoneGuard {
         blockchain,
+        cancel: req.cancel.clone(),
         done: pass_done.clone(),
     };
 
-    // Register this pass as active under `blockchain.prewarmed.0` BEFORE opening any pinned
-    // snapshot so any concurrent block import or write path can cancel and wait for our
-    // snapshot to be released even before `PrewarmedEntry` is published.
+    // Phase 1: record only `pending_cancel` while waiting for the parent state root to leave
+    // `pending_trie_roots`. No snapshot is open yet, so unrelated `SYNCING` / missing-parent
+    // paths can cancel this pass without blocking on a stalled persist worker.
     if let Ok(mut state) = blockchain.prewarmed.0.lock() {
         state.entry.take();
         if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
             debug!(
                 "Prewarm pass for child of block {} skipped: stale at start",
                 req.parent_header.number
+            );
+            return;
+        }
+        state.pending_cancel = Some(req.cancel.clone());
+    } else {
+        return;
+    }
+
+    let start = Instant::now();
+    let parent = &req.parent_header;
+
+    match blockchain
+        .storage
+        .wait_for_state_root_ready_cancellable(parent.state_root, || {
+            req.cancel.is_cancelled() || unix_now() >= req.deadline_unix
+        }) {
+        Ok(true) => {}
+        Ok(false) => {
+            debug!(
+                "Prewarm pass for child of block {} skipped: cancelled/expired while waiting for parent state root",
+                parent.number
+            );
+            return;
+        }
+        Err(e) => {
+            warn!("Prewarm pass skipped: failed waiting for parent state root: {e}");
+            return;
+        }
+    }
+
+    // Phase 2: promote to `active_pass` under `blockchain.prewarmed.0` BEFORE opening the
+    // pinned snapshot, re-checking cancellation under the same lock so an importer that
+    // cancelled during Phase 1 prevents this pass from ever opening a snapshot.
+    if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+        if state
+            .pending_cancel
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &req.cancel))
+        {
+            state.pending_cancel = None;
+        }
+        state.entry.take();
+        if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+            debug!(
+                "Prewarm pass for child of block {} skipped: cancelled before opening snapshot",
+                parent.number
             );
             return;
         }
@@ -535,9 +591,6 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     } else {
         return;
     }
-
-    let start = Instant::now();
-    let parent = &req.parent_header;
 
     // Predicted child base fee (same formula as the payload builder).
     let base_fee = calculate_base_fee_per_gas(
@@ -579,12 +632,13 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
 
     // DB stack pinned at the parent (head) state via an unshared snapshot view,
     // mirroring execute_block_pipeline: StoreVmDatabase(StateView) -> CachingDatabase.
-    // Pinning ensures a concurrent commit or reorg cannot expose newer disk state if
-    // execution later wraps this cache in `DirectFlatView` and a flat entry evicts.
+    // Uses the non-blocking `_if_ready` constructor because Phase 1 already waited for
+    // `parent.state_root` to leave `pending_trie_roots`, ensuring `active_pass` never blocks
+    // an importer on `pending_trie_roots`.
     // Capture the trie commit generation BEFORE any reads can populate `cache` so merkleization
     // can verify no disk commit overlapped the live point reads handed over in `PrewarmedEntry`.
     let commit_generation = blockchain.storage.trie_commit_generation();
-    let vm_db = match StoreVmDatabase::new_with_unshared_state_view(
+    let vm_db = match StoreVmDatabase::new_with_unshared_state_view_if_ready(
         blockchain.storage.clone(),
         parent.clone(),
     ) {

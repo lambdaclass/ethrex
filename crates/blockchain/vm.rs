@@ -579,7 +579,7 @@ impl SimulationOverlay {
 /// over a destroyed account. Re-creation must not keep `removed: true` (the trie
 /// application, `apply_account_updates_from_trie_batch`, short-circuits on `removed` and
 /// would drop the new `info`), so it is folded into `removed_storage: true` + `info`.
-fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> bool {
+pub(crate) fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> bool {
     let mut cleared = false;
 
     if update.removed {
@@ -589,6 +589,7 @@ fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> 
     }
     if update.removed_storage {
         entry.added_storage.clear();
+        entry.code = None;
         entry.removed_storage = true;
         cleared = true;
     }
@@ -600,6 +601,13 @@ fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> 
             entry.removed_storage = true;
             entry.added_storage.clear();
             cleared = true;
+        }
+        if entry
+            .info
+            .as_ref()
+            .is_some_and(|prev| prev.code_hash != info.code_hash)
+        {
+            entry.code = None;
         }
         entry.info = Some(info);
     }
@@ -868,20 +876,41 @@ impl StoreVmDatabase {
         let Some(view) = store.unshared_state_view(block_header.state_root)? else {
             return Ok(None);
         };
+        Ok(Some(Self::from_state_view(store, block_header, view)))
+    }
+
+    /// Like [`Self::new_with_unshared_state_view`], but returns `Ok(None)` immediately instead
+    /// of blocking if `block_header.state_root` is currently pending installation in
+    /// `pending_trie_roots`.
+    pub fn new_with_unshared_state_view_if_ready(
+        store: Store,
+        block_header: BlockHeader,
+    ) -> Result<Option<Self>, ethrex_storage::error::StoreError> {
+        let Some(view) = store.unshared_state_view_if_ready(block_header.state_root)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::from_state_view(store, block_header, view)))
+    }
+
+    fn from_state_view(
+        store: Store,
+        block_header: BlockHeader,
+        view: ethrex_storage::StateView,
+    ) -> Self {
         let block_hash = block_header.hash();
         let mut block_hash_cache = BTreeMap::new();
         block_hash_cache.insert(block_header.number, block_hash);
         if block_header.number > 0 {
             block_hash_cache.insert(block_header.number - 1, block_header.parent_hash);
         }
-        Ok(Some(StoreVmDatabase {
+        StoreVmDatabase {
             store,
             block_hash,
             block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: block_header.state_root,
             state_view: Some(Arc::new(view)),
-        }))
+        }
     }
 
     /// [`Self::new_with_block_hash_cache`] whose single account and slot reads go through

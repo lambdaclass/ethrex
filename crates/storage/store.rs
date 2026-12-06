@@ -5820,16 +5820,62 @@ impl Store {
     /// to the same snapshot as execution.
     pub fn apply_account_updates_from_trie_with_witness_in_view(
         &self,
+        state_trie: Trie,
+        account_updates: &[AccountUpdate],
+        storage_tries: StorageTries,
+        state_view: Option<&StateView>,
+    ) -> Result<(StorageTries, AccountUpdatesList), StoreError> {
+        self.apply_account_updates_from_trie_with_witness_inner(
+            state_trie,
+            account_updates,
+            storage_tries,
+            state_view,
+            true,
+        )
+    }
+
+    /// Like [`Self::apply_account_updates_from_trie_with_witness_in_view`], for witness-only
+    /// callers that discard the returned `AccountUpdatesList`: skips scanning pre-wipe storage
+    /// tries for flat-KV tombstones so witness generation stays proportional to touched slots.
+    pub fn apply_account_updates_for_witness_only_in_view(
+        &self,
+        state_trie: Trie,
+        account_updates: &[AccountUpdate],
+        storage_tries: StorageTries,
+        state_view: Option<&StateView>,
+    ) -> Result<StorageTries, StoreError> {
+        let (storage_tries, _updates_list) = self
+            .apply_account_updates_from_trie_with_witness_inner(
+                state_trie,
+                account_updates,
+                storage_tries,
+                state_view,
+                false,
+            )?;
+        Ok(storage_tries)
+    }
+
+    fn apply_account_updates_from_trie_with_witness_inner(
+        &self,
         mut state_trie: Trie,
         account_updates: &[AccountUpdate],
         mut storage_tries: StorageTries,
         state_view: Option<&StateView>,
+        collect_wiped_storage_tombstones: bool,
     ) -> Result<(StorageTries, AccountUpdatesList), StoreError> {
         let mut ret_storage_updates = Vec::new();
 
         let mut code_updates = Vec::new();
 
         let state_root = state_trie.hash_no_commit(&NativeCrypto);
+        if let Some(view) = state_view
+            && view.state_root() != state_root
+        {
+            return Err(StoreError::Custom(format!(
+                "state_view root {:#x} does not match state_trie root {state_root:#x}",
+                view.state_root()
+            )));
+        }
 
         // Apply in address order. The guest replays these same updates on the nodes recorded
         // here, and the nodes a removal reads depend on what was inserted before it: a branch
@@ -5842,8 +5888,35 @@ impl Store {
             let hashed_address = hash_address(&update.address);
 
             if update.removed {
-                // Remove account from trie
-                state_trie.remove(&hashed_address)?;
+                // Remove account from trie. `remove` returns the pre-removal encoded account
+                // without recording any additional witness nodes.
+                let prev_encoded = state_trie.remove(&hashed_address)?;
+                if collect_wiped_storage_tombstones && let Some(encoded_state) = prev_encoded {
+                    let prev_storage_root = AccountState::decode(&encoded_state)?.storage_root;
+                    if prev_storage_root != EMPTY_TRIE_HASH {
+                        let old_trie = match state_view {
+                            Some(view) => view.open_working_storage_trie(
+                                H256::from_slice(&hashed_address),
+                                prev_storage_root,
+                            )?,
+                            None => self.open_storage_trie(
+                                H256::from_slice(&hashed_address),
+                                state_root,
+                                prev_storage_root,
+                            )?,
+                        };
+                        let wiped_paths = old_trie
+                            .into_iter()
+                            .try_collect_content_paths()
+                            .map_err(StoreError::Trie)?;
+                        let mut tombstones = Vec::with_capacity(wiped_paths.len() + 1);
+                        tombstones.push((Nibbles::default(), vec![RLP_NULL]));
+                        for path in wiped_paths {
+                            tombstones.push((Nibbles::from_bytes(&path), Vec::new()));
+                        }
+                        ret_storage_updates.push((H256::from_slice(&hashed_address), tombstones));
+                    }
+                }
 
                 continue;
             }
@@ -5876,28 +5949,30 @@ impl Store {
             // When storage was wiped on an account that previously had non-empty storage,
             // collect every pre-wipe leaf key from an unlogged parent storage trie so the
             // resulting `storage_updates` emits flat-KV tombstones for all wiped slots not
-            // overwritten below (without adding unaccessed nodes to the witness).
-            let wiped_leaf_keys: Vec<Vec<u8>> =
-                if update.removed_storage && prev_storage_root != EMPTY_TRIE_HASH {
-                    let old_trie = match state_view {
-                        Some(view) => view.open_working_storage_trie(
-                            H256::from_slice(&hashed_address),
-                            prev_storage_root,
-                        )?,
-                        None => self.open_storage_trie(
-                            H256::from_slice(&hashed_address),
-                            state_root,
-                            prev_storage_root,
-                        )?,
-                    };
-                    old_trie
-                        .into_iter()
-                        .content()
-                        .map(|(path, _)| path)
-                        .collect()
-                } else {
-                    Vec::new()
+            // overwritten below (without adding unaccessed nodes to the witness). Skipped
+            // for witness-only callers that discard `AccountUpdatesList`.
+            let wiped_leaf_keys: Vec<Vec<u8>> = if collect_wiped_storage_tombstones
+                && update.removed_storage
+                && prev_storage_root != EMPTY_TRIE_HASH
+            {
+                let old_trie = match state_view {
+                    Some(view) => view.open_working_storage_trie(
+                        H256::from_slice(&hashed_address),
+                        prev_storage_root,
+                    )?,
+                    None => self.open_storage_trie(
+                        H256::from_slice(&hashed_address),
+                        state_root,
+                        prev_storage_root,
+                    )?,
                 };
+                old_trie
+                    .into_iter()
+                    .try_collect_content_paths()
+                    .map_err(StoreError::Trie)?
+            } else {
+                Vec::new()
+            };
 
             // Store the added storage in the account's storage trie and compute its new root
             if !update.added_storage.is_empty() || !wiped_leaf_keys.is_empty() {
@@ -7301,25 +7376,27 @@ impl Store {
             if slots[i].1 == EMPTY_TRIE_HASH {
                 continue;
             }
-            // Diff-layer cache holds the authoritative latest value for this
-            // key at this state root, overriding both FKV and trie. Mirror the
-            // cache-first semantics of `TrieWrapper::get` / the account batch:
-            // an empty cached value means the slot was deleted -> None.
-            if let Some(decoded) = trie_cache.get_with(state_root, path.as_slice(), |value| {
-                if value.is_empty() {
-                    Ok(None)
-                } else {
-                    U256::decode(value).map(Some).map_err(StoreError::RLPDecode)
+            if flat_bound && !overlay_active {
+                // Diff-layer cache holds the authoritative latest value for this
+                // key at this state root, overriding both FKV and trie. Mirror the
+                // cache-first semantics of `TrieWrapper::get` / the account batch:
+                // an empty cached value means the slot was deleted -> None.
+                if let Some(decoded) = trie_cache.get_with(state_root, path.as_slice(), |value| {
+                    if value.is_empty() {
+                        Ok(None)
+                    } else {
+                        U256::decode(value).map(Some).map_err(StoreError::RLPDecode)
+                    }
+                }) {
+                    results[i] = decoded?;
+                    continue;
                 }
-            }) {
-                results[i] = decoded?;
-                continue;
+                if fkv_cursor >= path.as_slice() {
+                    fkv_indices.push(i);
+                    continue;
+                }
             }
-            if flat_bound && !overlay_active && fkv_cursor >= path.as_slice() {
-                fkv_indices.push(i);
-            } else {
-                trie_indices.push(i);
-            }
+            trie_indices.push(i);
         }
 
         let mut read_counts = BatchReadCounts::ZERO;
@@ -8368,11 +8445,96 @@ impl Store {
         self.open_state_view(state_root, false)
     }
 
+    /// Returns whether `state_root` is currently reachable for pinned reads (matching
+    /// [`Self::unshared_state_view`] / [`Self::pin_state`]): `EMPTY_TRIE_HASH`, an in-memory
+    /// layer chain reaching the current disk state root or active deep-reorg overlay, or a
+    /// self-contained in-memory layer chain rooted at `EMPTY_TRIE_HASH`.
+    ///
+    /// Unlike [`Self::is_state_in_layer_cache`], this rejects detached layers whose ancestor was
+    /// pruned by a commit.
+    pub fn can_pin_state(&self, state_root: H256) -> Result<bool, StoreError> {
+        if state_root == EMPTY_TRIE_HASH {
+            return Ok(true);
+        }
+        self.pending_trie_roots.wait_until_ready(state_root)?;
+        let mut attempts = 0u32;
+        loop {
+            let start = self.trie_commits.marker();
+            let last_written = self.last_written()?;
+            let trie_cache = self
+                .trie_cache
+                .read()
+                .map_err(|_| StoreError::LockError)?
+                .clone();
+            let disk = self.backend.begin_read()?;
+            let consistent = start.binds_one_state(self.trie_commits.marker(), |committing| {
+                trie_cache.chain_passes_through(state_root, committing)
+            });
+            #[cfg(test)]
+            let consistent = consistent || FLAT_READ_CHECKS_OFF.get();
+            if !consistent {
+                attempts += 1;
+                if attempts <= 3 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+                continue;
+            }
+            let disk_root = disk_state_root(disk.as_ref())?;
+            let reaches_disk = trie_cache.chain_passes_through(state_root, disk_root)
+                || trie_cache.overlay().is_some_and(|overlay| {
+                    trie_cache.overlay_serves(state_root)
+                        && trie_cache.chain_passes_through(state_root, overlay.serves_root())
+                });
+            #[cfg(test)]
+            let reaches_disk = reaches_disk || FLAT_READ_CHECKS_OFF.get();
+            let (read_view, lw): (Arc<dyn StorageReadView>, Vec<u8>) = if reaches_disk {
+                (disk, last_written)
+            } else if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
+                (Arc::new(EmptyReadView), Vec::new())
+            } else {
+                return Ok(false);
+            };
+            let state_trie = self.open_state_trie_shared(state_root, read_view, trie_cache, lw)?;
+            return trie_holds_root(&state_trie, state_root);
+        }
+    }
+
+    /// Waits until `state_root` is no longer in-flight in `pending_trie_roots`, polling
+    /// `is_cancelled` periodically so speculative callers (e.g. mempool prewarming) can abort
+    /// without blocking indefinitely on a stalled persist worker.
+    ///
+    /// Returns `Ok(true)` once ready, or `Ok(false)` if cancelled while waiting.
+    pub fn wait_for_state_root_ready_cancellable(
+        &self,
+        state_root: H256,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<bool, StoreError> {
+        self.pending_trie_roots
+            .wait_until_ready_cancellable(state_root, is_cancelled)
+    }
+
     /// Opens a caller-private pinned [`StateView`] without sharing or installing it in
     /// `latest_block_header`'s recent-state table (avoiding `HeadStateReads` lock overhead
     /// for block execution and prewarming, which keep their own caches).
     pub fn unshared_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
-        let Some(pinned) = self.pin_state(state_root)? else {
+        let Some(pinned) = self.pin_state_inner(state_root, true)? else {
+            return Ok(None);
+        };
+        Ok(Some(StateView {
+            store: self.clone(),
+            pinned: Arc::new(pinned),
+        }))
+    }
+
+    /// Like [`Self::unshared_state_view`], but returns `Ok(None)` immediately instead of
+    /// blocking if `state_root` is currently pending in `pending_trie_roots`.
+    pub fn unshared_state_view_if_ready(
+        &self,
+        state_root: H256,
+    ) -> Result<Option<StateView>, StoreError> {
+        let Some(pinned) = self.pin_state_inner(state_root, false)? else {
             return Ok(None);
         };
         Ok(Some(StateView {
@@ -8437,11 +8599,29 @@ impl Store {
     /// The database snapshot and trie layers that read `state_root`, or `None` when the
     /// node does not hold that state.
     fn pin_state(&self, state_root: H256) -> Result<Option<PinnedState>, StoreError> {
+        self.pin_state_inner(state_root, true)
+    }
+
+    fn pin_state_inner(
+        &self,
+        state_root: H256,
+        wait_if_pending: bool,
+    ) -> Result<Option<PinnedState>, StoreError> {
+        if !wait_if_pending && self.pending_trie_roots.is_pending(state_root)? {
+            return Ok(None);
+        }
         // The empty state holds no accounts or slots; never consult the flat-KV tables or
         // disk layers for it (disk may hold a newer, non-empty state).
         if state_root == EMPTY_TRIE_HASH {
             let read_view = self.backend.begin_snapshot_read()?;
-            let cache = self.gated_snapshot(state_root)?;
+            let cache = if wait_if_pending {
+                self.gated_snapshot(state_root)?
+            } else {
+                self.trie_cache
+                    .read()
+                    .map_err(|_| StoreError::LockError)?
+                    .clone()
+            };
             let commit_generation = self.trie_commits.generation();
             let last_written = Vec::new();
             let state_trie = self.open_state_trie_shared(
@@ -8473,7 +8653,7 @@ impl Store {
         // self-contained in-memory layer chain rooted at `EMPTY_TRIE_HASH` (mirroring
         // `open_trie_read_context`).
         let (last_written, cache, read_view, commit_generation, flat_bound) =
-            match self.try_bind_pinned_reads(state_root)? {
+            match self.try_bind_pinned_reads(state_root, wait_if_pending)? {
                 Some(PinnedReadBinding::Flat(
                     FlatReadView {
                         last_written,
@@ -8953,7 +9133,7 @@ impl Store {
     /// Keys the flat tables cannot answer are read from the trie through the same view, so
     /// both kinds of key in one batch come from the same state.
     fn bind_flat_reads(&self, state_root: H256) -> Result<FlatReadView, StoreError> {
-        match self.try_bind_flat_reads_inner(state_root, true, false)? {
+        match self.try_bind_flat_reads_inner(state_root, true, false, true)? {
             Some(PinnedReadBinding::Flat(view, _)) => Ok(view),
             _ => Err(StoreError::Custom(format!(
                 "cannot read state {state_root:#x}: its layers do not lead to the disk root"
@@ -8964,8 +9144,9 @@ impl Store {
     fn try_bind_pinned_reads(
         &self,
         state_root: H256,
+        wait_if_pending: bool,
     ) -> Result<Option<PinnedReadBinding>, StoreError> {
-        self.try_bind_flat_reads_inner(state_root, false, true)
+        self.try_bind_flat_reads_inner(state_root, false, true, wait_if_pending)
     }
 
     fn try_bind_flat_reads_inner(
@@ -8973,9 +9154,14 @@ impl Store {
         state_root: H256,
         err_on_unreachable: bool,
         allow_empty_rooted: bool,
+        wait_if_pending: bool,
     ) -> Result<Option<PinnedReadBinding>, StoreError> {
         // A root whose layer is still being built is read once the layer is in the cache.
-        self.pending_trie_roots.wait_until_ready(state_root)?;
+        if wait_if_pending {
+            self.pending_trie_roots.wait_until_ready(state_root)?;
+        } else if self.pending_trie_roots.is_pending(state_root)? {
+            return Ok(None);
+        }
         let mut attempts = 0u32;
         loop {
             let start = self.trie_commits.marker();
@@ -9537,6 +9723,15 @@ impl PendingTrieRoots {
         }
     }
 
+    /// Returns whether `root` is currently in-flight without blocking.
+    fn is_pending(&self, root: H256) -> Result<bool, StoreError> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Ok(false);
+        }
+        let roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
+        Ok(roots.contains(&root))
+    }
+
     /// Block until `root` is no longer in-flight (its layer is installed). Returns
     /// immediately on the fast path when nothing is pending.
     fn wait_until_ready(&self, root: H256) -> Result<(), StoreError> {
@@ -9548,6 +9743,30 @@ impl PendingTrieRoots {
             roots = self.ready.wait(roots).map_err(|_| StoreError::LockError)?;
         }
         Ok(())
+    }
+
+    /// Like [`Self::wait_until_ready`], polling `is_cancelled` periodically so speculative
+    /// readers can abort while waiting on a stalled persist worker.
+    fn wait_until_ready_cancellable(
+        &self,
+        root: H256,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<bool, StoreError> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Ok(true);
+        }
+        let mut roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
+        while roots.contains(&root) {
+            if is_cancelled() {
+                return Ok(false);
+            }
+            let (guard, _) = self
+                .ready
+                .wait_timeout(roots, std::time::Duration::from_millis(5))
+                .map_err(|_| StoreError::LockError)?;
+            roots = guard;
+        }
+        Ok(true)
     }
 }
 
@@ -15151,6 +15370,269 @@ mod state_view_tests {
             Some(U256::from(99)),
             "flat lookup must return post-wipe slot"
         );
+    }
+
+    #[test]
+    fn witness_update_rejects_mismatched_view_and_tombstones_removed_account_storage() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let addr = Address::from_low_u64_be(0x7788);
+        let hashed_addr = hash_address_fixed(&addr);
+        let slot_old = H256::from_low_u64_be(0x11);
+        let slot_new = H256::from_low_u64_be(0x22);
+
+        // Parent state on disk: `addr` with `slot_old = 42`.
+        let mut init_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+        init_storage.insert(slot_old, U256::from(42));
+        let init_update = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 1,
+                balance: U256::from(100),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: init_storage,
+            removed_storage: false,
+        };
+        let mut parent_trie = store.open_direct_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let init_list = store
+            .apply_account_updates_from_trie_batch(&mut parent_trie, std::iter::once(&init_update))
+            .unwrap();
+        let mut write_txn = store.backend.begin_write().unwrap();
+        for (path, node) in &init_list.state_updates {
+            if path.is_leaf() {
+                write_txn
+                    .put(ACCOUNT_FLATKEYVALUE, path.as_ref(), node)
+                    .unwrap();
+            } else {
+                write_txn
+                    .put(ACCOUNT_TRIE_NODES, path.as_ref(), node)
+                    .unwrap();
+            }
+        }
+        for (account_hash, nodes) in &init_list.storage_updates {
+            for (path, node) in nodes {
+                let prefixed = apply_prefix(Some(*account_hash), path.clone());
+                if path.is_leaf() {
+                    write_txn
+                        .put(STORAGE_FLATKEYVALUE, prefixed.as_ref(), node)
+                        .unwrap();
+                } else {
+                    write_txn
+                        .put(STORAGE_TRIE_NODES, prefixed.as_ref(), node)
+                        .unwrap();
+                }
+            }
+        }
+        write_txn.commit().unwrap();
+        let parent_root = init_list.state_trie_hash;
+
+        // Mismatched `state_view` root must be rejected.
+        let empty_view = store
+            .unshared_state_view(EMPTY_TRIE_HASH)
+            .unwrap()
+            .expect("empty view");
+        let parent_view = store
+            .unshared_state_view(parent_root)
+            .unwrap()
+            .expect("parent view");
+        let mismatch = store.apply_account_updates_from_trie_with_witness_in_view(
+            parent_view.open_working_state_trie().unwrap(),
+            &[AccountUpdate::removed(addr)],
+            StorageTries::new(),
+            Some(&empty_view),
+        );
+        assert!(
+            mismatch.is_err(),
+            "mismatched state_view root must be rejected"
+        );
+
+        // Removing the account (`removed = true`) must emit flat-KV tombstones for `slot_old`.
+        let (_, removed_list) = store
+            .apply_account_updates_from_trie_with_witness_in_view(
+                parent_view.open_working_state_trie().unwrap(),
+                &[AccountUpdate::removed(addr)],
+                StorageTries::new(),
+                Some(&parent_view),
+            )
+            .unwrap();
+        let removed_root = removed_list.state_trie_hash;
+        let removed_layer: Vec<(Nibbles, Vec<u8>)> = removed_list
+            .storage_updates
+            .into_iter()
+            .flat_map(|(account_hash, nodes)| {
+                nodes
+                    .into_iter()
+                    .map(move |(path, node)| (apply_prefix(Some(account_hash), path), node))
+            })
+            .chain(removed_list.state_updates)
+            .collect();
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                parent_root,
+                removed_root,
+                2,
+                H256::from_low_u64_be(2),
+                removed_layer,
+            );
+            *guard = Arc::new(updated);
+        }
+
+        // Recreate `addr` in the next block with only `slot_new = 99` and verify flat reads hide `slot_old`.
+        let mut recreate_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+        recreate_storage.insert(slot_new, U256::from(99));
+        let recreate_update = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 1,
+                balance: U256::from(50),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: recreate_storage,
+            removed_storage: false,
+        };
+        let removed_view = store
+            .unshared_state_view(removed_root)
+            .unwrap()
+            .expect("removed view");
+        let (_, recreated_list) = store
+            .apply_account_updates_from_trie_with_witness_in_view(
+                removed_view.open_working_state_trie().unwrap(),
+                &[recreate_update],
+                StorageTries::new(),
+                Some(&removed_view),
+            )
+            .unwrap();
+        let recreated_root = recreated_list.state_trie_hash;
+        let recreated_layer: Vec<(Nibbles, Vec<u8>)> = recreated_list
+            .storage_updates
+            .into_iter()
+            .flat_map(|(account_hash, nodes)| {
+                nodes
+                    .into_iter()
+                    .map(move |(path, node)| (apply_prefix(Some(account_hash), path), node))
+            })
+            .chain(recreated_list.state_updates)
+            .collect();
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                removed_root,
+                recreated_root,
+                3,
+                H256::from_low_u64_be(3),
+                recreated_layer,
+            );
+            *guard = Arc::new(updated);
+        }
+        store.fkv_complete.store(true, Ordering::Release);
+        let recreated_view = store
+            .unshared_state_view(recreated_root)
+            .unwrap()
+            .expect("recreated view");
+        let recreated_acct = recreated_view
+            .account_state(addr)
+            .unwrap()
+            .expect("recreated account");
+        assert_ne!(recreated_acct.storage_root, EMPTY_TRIE_HASH);
+        assert_eq!(
+            recreated_view
+                .storage_at_with_root(addr, hashed_addr, recreated_acct.storage_root, slot_old)
+                .unwrap(),
+            None,
+            "removed account's old storage slot must not resurface after recreation"
+        );
+        assert_eq!(
+            recreated_view
+                .storage_at_with_root(addr, hashed_addr, recreated_acct.storage_root, slot_new)
+                .unwrap(),
+            Some(U256::from(99)),
+        );
+    }
+
+    #[test]
+    fn can_pin_state_rejects_detached_fork_layer() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let addr_base = Address::from_low_u64_be(0x1001);
+        let base_root = write_account_nonce(&store, EMPTY_TRIE_HASH, addr_base, 1);
+
+        // Build two forks off `base_root` in `trie_cache`:
+        //   Fork A: base_root -> fork_a1 (id 1) -> fork_a2 (id 3)
+        //   Canon:  base_root -> canon_1 (id 2)
+        // Committing `canon_1` prunes `fork_a1` (id 1 < id 2) while retaining `fork_a2` (id 3 > id 2)
+        // as a detached layer whose parent `fork_a1` is gone!
+        let make_layer = |parent_root: H256, addr: Address, nonce: u64| -> (H256, Vec<TrieNode>) {
+            let mut trie = store.open_state_trie(parent_root).unwrap();
+            let acct = AccountState {
+                nonce,
+                ..Default::default()
+            };
+            trie.insert(
+                hash_address_fixed(&addr).as_bytes().to_vec(),
+                acct.encode_to_vec(),
+            )
+            .unwrap();
+            collect_state_trie_changes(&mut trie)
+        };
+
+        let (fork_a1, a1_nodes) = make_layer(base_root, Address::from_low_u64_be(0x2001), 1);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(base_root, fork_a1, 2, H256::from_low_u64_be(21), a1_nodes);
+            *guard = Arc::new(updated);
+        }
+        let (canon_1, c1_nodes) = make_layer(base_root, Address::from_low_u64_be(0x3001), 1);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(base_root, canon_1, 2, H256::from_low_u64_be(22), c1_nodes);
+            *guard = Arc::new(updated);
+        }
+        let (fork_a2, a2_nodes) = make_layer(fork_a1, Address::from_low_u64_be(0x2002), 2);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(fork_a1, fork_a2, 3, H256::from_low_u64_be(31), a2_nodes);
+            *guard = Arc::new(updated);
+        }
+
+        assert!(store.can_pin_state(fork_a2).unwrap());
+
+        // Commit `canon_1` to disk and prune older layers (`fork_a1`), detaching `fork_a2`.
+        let committed = {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            let committed = updated.commit(canon_1).expect("commit canon_1");
+            *guard = Arc::new(updated);
+            committed
+        };
+        let mut write_txn = store.backend.begin_write().unwrap();
+        for layer in committed {
+            for (path, node) in layer.nodes {
+                if path.last() == Some(&16) {
+                    write_txn.put(ACCOUNT_FLATKEYVALUE, &path, &node).unwrap();
+                } else {
+                    write_txn.put(ACCOUNT_TRIE_NODES, &path, &node).unwrap();
+                }
+            }
+        }
+        write_txn.commit().unwrap();
+
+        // `fork_a2` is still present in `trie_cache`, but detached from disk!
+        assert!(store.is_state_in_layer_cache(fork_a2).unwrap());
+        assert!(
+            !store.can_pin_state(fork_a2).unwrap(),
+            "can_pin_state must reject a detached fork layer whose ancestor was pruned"
+        );
+        assert!(store.unshared_state_view(fork_a2).unwrap().is_none());
+        assert!(store.can_pin_state(canon_1).unwrap());
     }
 
     #[test]

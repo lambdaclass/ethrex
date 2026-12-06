@@ -8354,6 +8354,11 @@ impl LEVM {
             ) = match parallel_result {
                 Ok(result) => result,
                 Err(parallel_err) => {
+                    // Never mask a database/backend failure behind a BAL-seeded system-contract
+                    // probe: DB errors must stay `EvmError::DB` (internal error), never `INVALID`.
+                    if matches!(parallel_err, EvmError::DB(_)) {
+                        return Err(parallel_err);
+                    }
                     let last_tx_idx =
                         u32::try_from(block.body.transactions.len()).unwrap_or(u32::MAX);
                     if Self::seed_db_from_bal(
@@ -10847,7 +10852,7 @@ impl LEVM {
                 // from BAL entirely. Compare with pre-state (store) to
                 // distinguish genuine mutations from warm-access artifacts.
                 let pre_state = db.store.get_account_state(*addr).map_err(|e| {
-                    EvmError::Custom(format!(
+                    EvmError::DB(format!(
                         "BAL validation failed for withdrawal: db error reading \
                          account {addr:?}: {e}"
                     ))
@@ -10868,7 +10873,7 @@ impl LEVM {
                 // the account should have been in the BAL.
                 return first_failure_by_key(&account.storage, |key_h256, &value| {
                     let pre_value = db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                        EvmError::Custom(format!(
+                        EvmError::DB(format!(
                             "BAL validation failed for withdrawal: db error reading \
                                  storage {addr:?}[{}]: {e}",
                             u256_from_big_endian_const(key_h256.0)
@@ -10984,7 +10989,7 @@ impl LEVM {
                         let seeded = match sc.slot_changes.last() {
                             Some(c) => c.post_value,
                             None => db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                                EvmError::Custom(format!(
+                                EvmError::DB(format!(
                                     "BAL validation failed for withdrawal: db error reading \
                                      storage {addr:?}[{slot_u256}]: {e}"
                                 ))
@@ -11003,7 +11008,7 @@ impl LEVM {
                     // Slot not in BAL storage_changes at all: verify it
                     // wasn't actually mutated during the withdrawal/request phase.
                     let pre_value = db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                        EvmError::Custom(format!(
+                        EvmError::DB(format!(
                             "BAL validation failed for withdrawal: db error reading \
                              storage {addr:?}[{slot_u256}]: {e}"
                         ))
@@ -11055,14 +11060,7 @@ impl LEVM {
         // code_hash); absent accounts default to (0, 0, EMPTY_KECCAK_HASH).
         let pre_account = |addr: Address| -> Result<(U256, u64, H256), EvmError> {
             let s = db.store.get_account_state(addr).map_err(|e| {
-                EvmError::Custom(format!(
-                    // "system_tx" names the pre-execution system-call phase, block
-                    // access index 0. The label is part of the wire contract, not just
-                    // prose: the EEST exception mappers resolve
-                    // BlockException.INVALID_BLOCK_ACCESS_LIST by matching
-                    // "BAL validation failed for (tx N|system_tx|withdrawal)", so a
-                    // phase name outside that set leaves a correct rejection classified
-                    // as some other exception and the conformance test fails.
+                EvmError::DB(format!(
                     "BAL validation failed for system_tx: db error reading account {addr:?}: {e}"
                 ))
             })?;
@@ -11182,7 +11180,7 @@ impl LEVM {
                     )));
                 }
                 let pre_value = db.store.get_storage_value(addr, key).map_err(|e| {
-                    EvmError::Custom(format!(
+                    EvmError::DB(format!(
                         "BAL validation failed for system_tx: db error reading storage {addr:?} \
                          slot {}: {e}",
                         sc.slot

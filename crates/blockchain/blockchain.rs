@@ -828,8 +828,13 @@ impl ethrex_vm::backends::levm::WarmWritesSink for SpeculativeTrieBatch {
 #[derive(Default)]
 pub(crate) struct PrewarmedState {
     pub(crate) entry: Option<PrewarmedEntry>,
-    /// Handle for an in-flight prewarmer pass, registered BEFORE the pass opens its pinned
-    /// `StateView` and cleared once the pass finishes dropping all its snapshot references.
+    /// Cancel handle for a prewarmer pass still waiting on `pending_trie_roots` before
+    /// opening any pinned `StateView`. Importers cancel this under `PrewarmedCache`'s lock
+    /// without blocking on speculative snapshot acquisition.
+    pub(crate) pending_cancel: Option<Arc<crate::prewarm::PrewarmCancel>>,
+    /// Handle for an in-flight prewarmer pass that has finished waiting on `pending_trie_roots`
+    /// and is opening or holding a pinned `StateView`, cleared once the pass finishes dropping
+    /// all its snapshot references.
     pub(crate) active_pass: Option<ActivePrewarmPass>,
 }
 
@@ -881,6 +886,17 @@ fn wait_for_prewarm_pass_drop(active: Option<ActivePrewarmPass>) {
                 Err(_) => break,
             }
         }
+    }
+}
+
+/// RAII guard ensuring any cancelled snapshot-holding prewarmer pass has dropped its
+/// `CachingDatabase` / `StateView` before the caller returns (including on pre-execution
+/// validation failures, execution errors, merkleization errors, or panics).
+struct PrewarmDropWaitGuard(Option<ActivePrewarmPass>);
+
+impl Drop for PrewarmDropWaitGuard {
+    fn drop(&mut self) {
+        wait_for_prewarm_pass_drop(self.0.take());
     }
 }
 
@@ -1460,16 +1476,24 @@ impl Blockchain {
     }
 
     /// Drains any published prewarm handoff entry and signals cancellation on any currently
-    /// active prewarmer pass (even one still opening its snapshot before publishing).
+    /// waiting or active prewarmer pass WHILE holding `self.prewarmed.0` so a pass can never
+    /// publish between drain and cancellation.
+    ///
+    /// Returns an `ActivePrewarmPass` wait handle only if the pass has moved past
+    /// `pending_trie_roots` acquisition and may hold a pinned `StateView`.
     fn drain_prewarmed_and_cancel(&self) -> (Option<PrewarmedEntry>, Option<ActivePrewarmPass>) {
-        let (entry, active) = match self.prewarmed.0.lock() {
-            Ok(mut state) => (state.entry.take(), state.active_pass.clone()),
+        match self.prewarmed.0.lock() {
+            Ok(mut state) => {
+                if let Some(ref cancel) = state.pending_cancel {
+                    cancel.cancel();
+                }
+                if let Some(ref active) = state.active_pass {
+                    active.cancel.cancel();
+                }
+                (state.entry.take(), state.active_pass.clone())
+            }
             Err(_) => (None, None),
-        };
-        if let Some(ref active) = active {
-            active.cancel.cancel();
         }
-        (entry, active)
     }
 
     /// Executes a block withing a new vm instance and state
@@ -1580,10 +1604,17 @@ impl Blockchain {
         let start_instant = Instant::now();
 
         // Always drain any published prewarm handoff right at entry and signal cancellation on
-        // any active pass (including one still opening its snapshot before publishing) so
-        // pre-execution validation errors, witness collection, or mismatched blocks never leave
-        // an unused snapshot parked in `self.prewarmed` or active in the prewarmer worker.
-        let (prewarmed_handoff, prewarmed_active) = self.drain_prewarmed_and_cancel();
+        // any active pass so pre-execution validation errors, witness collection, or mismatched
+        // blocks never leave an unused snapshot parked in `self.prewarmed` or active in the
+        // prewarmer worker. Declare `prewarm_wait_guard` BEFORE `prewarmed_handoff` so every
+        // early error return drops our cache reference first and then waits for the cancelled
+        // prewarmer pass to release its snapshot before returning to the Engine classifier.
+        let mut prewarm_wait_guard = PrewarmDropWaitGuard(None);
+        let prewarmed_handoff = {
+            let (handoff, active) = self.drain_prewarmed_and_cancel();
+            prewarm_wait_guard.0 = active;
+            handoff
+        };
 
         let chain_config = self.storage.get_chain_config();
 
@@ -2399,7 +2430,7 @@ impl Blockchain {
         // Ensure any cancelled prewarmer pass has finished dropping its own `CachingDatabase` and
         // pinned `StateView` before post-execution writes run. In the common case the worker
         // exited while execution ran so `*finished` is already `true` (no wait).
-        wait_for_prewarm_pass_drop(prewarmed_active);
+        wait_for_prewarm_pass_drop(prewarm_wait_guard.0.take());
 
         // Witness collection forces the streaming merkleizer (synthesized
         // updates are disabled above), so the streaming witness is the only
@@ -2607,7 +2638,10 @@ impl Blockchain {
                 if updates.is_empty() {
                     continue;
                 }
-                // Accumulate updates for witness generation if enabled
+                // Accumulate updates for witness generation if enabled.
+                // Use cumulative merge semantics (not `AccountUpdate::merge`) so storage wipes
+                // (`removed` / `removed_storage`) clear earlier writes from the same block and
+                // recreation over a tombstone folds into `removed_storage = true` + `info`.
                 if let Some(acc) = &mut accumulator {
                     for update in updates.clone() {
                         match acc.entry(update.address) {
@@ -2615,7 +2649,7 @@ impl Blockchain {
                                 e.insert(update);
                             }
                             Entry::Occupied(mut e) => {
-                                e.get_mut().merge(update);
+                                crate::vm::merge_cumulative_update(e.get_mut(), update);
                             }
                         }
                     }
@@ -3818,10 +3852,12 @@ impl Blockchain {
             codes.push(code.code().to_vec());
         }
 
-        // Apply account updates to the trie recording all the necessary nodes to do so
-        let (storage_tries_after_update, _account_updates_list) = self
+        // Apply account updates to the trie recording all the necessary nodes to do so.
+        // Witness-only callers discard `AccountUpdatesList`, so skip scanning pre-wipe storage
+        // tries for flat-KV tombstones.
+        let storage_tries_after_update = self
             .storage
-            .apply_account_updates_from_trie_with_witness_in_view(
+            .apply_account_updates_for_witness_only_in_view(
                 trie,
                 &account_updates,
                 used_storage_tries,
@@ -4274,11 +4310,11 @@ impl Blockchain {
             ) {
                 Ok(Some(vm_db)) => Ok(vm_db),
                 Ok(None) => {
-                    clear_prewarmed_handoff(false);
+                    clear_prewarmed_handoff(true);
                     Err(ChainError::ParentStateNotFound)
                 }
                 Err(err) => {
-                    clear_prewarmed_handoff(false);
+                    clear_prewarmed_handoff(true);
                     Err(ChainError::StoreError(err))
                 }
             }
@@ -4301,7 +4337,7 @@ impl Blockchain {
                 BlockchainType::L2(l2_config) => Evm::new_from_db_for_l2(
                     logger.clone(),
                     *l2_config.fee_config.read().map_err(|_| {
-                        clear_prewarmed_handoff(false);
+                        clear_prewarmed_handoff(true);
                         EvmError::Custom("Fee config lock was poisoned".to_string())
                     })?,
                     ethrex_crypto::native_crypto_arc(),
@@ -4313,7 +4349,7 @@ impl Blockchain {
             let vm_db = open_pinned_vm_db()?;
             let parent_state_view = vm_db.state_view().cloned();
             let vm = self.new_evm(vm_db).inspect_err(|_| {
-                clear_prewarmed_handoff(false);
+                clear_prewarmed_handoff(true);
             })?;
             (vm, None, parent_state_view)
         };
@@ -6532,6 +6568,28 @@ fn finalize_local_storage_account(
     Ok((prefix, trie))
 }
 
+/// Appends flat-KV leaf tombstones `(nib, Vec::new())` for any pre-wipe storage slots of
+/// `prefix` that were not re-inserted or already tombstoned in `nodes`.
+fn append_wiped_storage_tombstones(
+    wiped_storage_tombstones: &mut FxHashMap<H256, Vec<Nibbles>>,
+    prefix: H256,
+    nodes: &mut Vec<TrieNode>,
+) {
+    let Some(wiped) = wiped_storage_tombstones.remove(&prefix) else {
+        return;
+    };
+    let present: FxHashSet<Nibbles> = nodes
+        .iter()
+        .filter(|(path, _)| path.is_leaf())
+        .map(|(path, _)| path.clone())
+        .collect();
+    for nib in wiped {
+        if !present.contains(&nib) {
+            nodes.push((nib, Vec::new()));
+        }
+    }
+}
+
 /// Commit a batch of unsharded local storage tries together via [`NodeRef::commit_many_sequential`],
 /// pooling dirty nodes at equal depths across all tries for 4/8-way SIMD Keccak with zero
 /// `branchify`, zero `StorageShard` hops, and zero `collapse_root_node` overhead.
@@ -6688,6 +6746,10 @@ fn handle_subtrie_inner(
     let mut local_accounts: FxHashMap<H256, LocalStorageAccount> = Default::default();
     // Subset of `local_accounts` with unapplied slots pending idle flush (O(dirty) flush).
     let mut dirty_local_accounts: FxHashSet<H256> = Default::default();
+    // Pre-wipe leaf keys collected fallibly from the parent storage trie when an existing
+    // non-empty storage trie is wiped (`removed` or `removed_storage`), so final `storage_nodes`
+    // emits flat-KV tombstones for every untouched wiped slot. Empty on post-Cancun mainnet.
+    let mut wiped_storage_tombstones: FxHashMap<H256, Vec<Nibbles>> = Default::default();
 
     // Held until collection finishes to keep cross-worker channels open.
     let mut worker_senders: Option<Vec<cb::Sender<WorkerRequest>>> = Some(worker_senders);
@@ -6729,9 +6791,14 @@ fn handle_subtrie_inner(
                 for (prefix, local) in local_to_collect.drain(split_at..) {
                     ready_tries.push(finalize_local_storage_account(&trie_ctx, prefix, local)?);
                 }
-                for (prefix, new_storage_root, nodes) in
+                for (prefix, new_storage_root, mut nodes) in
                     collect_local_storage_tries_batch(ready_tries)
                 {
+                    append_wiped_storage_tombstones(
+                        &mut wiped_storage_tombstones,
+                        prefix,
+                        &mut nodes,
+                    );
                     storage_nodes.push((prefix, nodes));
                     let old_state = accounts.get_mut(&prefix).expect("loaded in ProcessAccount");
                     old_state.storage_root = new_storage_root;
@@ -6928,8 +6995,23 @@ fn handle_subtrie_inner(
 
                 if removed || removed_storage {
                     let acct = accounts.get_mut(&prefix).expect("just loaded");
+                    let prev_storage_root = acct.storage_root;
                     if report_storage_roots && recorded_prior_roots.insert(prefix) {
-                        prior_storage_roots.push((prefix, acct.storage_root));
+                        prior_storage_roots.push((prefix, prev_storage_root));
+                    }
+                    if prev_storage_root != *EMPTY_TRIE_HASH {
+                        let old_trie = trie_ctx.open_storage_trie(prefix, prev_storage_root)?;
+                        let wiped_paths = old_trie
+                            .into_iter()
+                            .try_collect_content_paths()
+                            .map_err(StoreError::Trie)?;
+                        if !wiped_paths.is_empty() {
+                            let wiped_nibs = wiped_paths
+                                .into_iter()
+                                .map(|p| Nibbles::from_bytes(&p))
+                                .collect();
+                            wiped_storage_tombstones.insert(prefix, wiped_nibs);
+                        }
                     }
                     acct.storage_root = *EMPTY_TRIE_HASH;
                     if let Entry::Occupied(mut e) = expected_shards.entry(prefix) {
@@ -7238,6 +7320,11 @@ fn handle_subtrie_inner(
                     } else {
                         *EMPTY_TRIE_HASH
                     };
+                    append_wiped_storage_tombstones(
+                        &mut wiped_storage_tombstones,
+                        prefix,
+                        &mut state.nodes,
+                    );
                     storage_nodes.push((prefix, state.nodes));
 
                     // Update account's storage root and re-insert into state trie

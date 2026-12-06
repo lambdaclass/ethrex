@@ -1994,8 +1994,7 @@ async fn try_execute_payload(
     // reachable so the re-execution can succeed. This rebuilds the layer and
     // prevents subsequent FCUs from looping back into `reorg_apply_deep`.
     if let Some(known_header) = claimed_header.into_header(block_hash, storage)? {
-        let state_materialized = storage.is_state_in_layer_cache(known_header.state_root)?
-            || storage.has_state_root(known_header.state_root)?;
+        let state_materialized = storage.can_pin_state(known_header.state_root)?;
         if state_materialized {
             return payload_status_for_existing_block(
                 &block,
@@ -2010,10 +2009,7 @@ async fn try_execute_payload(
         // for execution to make progress. Otherwise preserve the legacy
         // snap-sync fast-path and reply VALID without re-execution.
         let parent_reachable = match storage.get_block_header_by_hash(block.header.parent_hash)? {
-            Some(parent) => {
-                storage.is_state_in_layer_cache(parent.state_root)?
-                    || storage.has_state_root(parent.state_root)?
-            }
+            Some(parent) => storage.can_pin_state(parent.state_root)?,
             None => false,
         };
         if !parent_reachable {
@@ -2055,25 +2051,23 @@ async fn try_execute_payload(
     // returns `ChainError::ParentNotFound` and stashes the block; handled
     // below as `SYNCING`, preserving existing behavior.
     let parent_header = storage.get_block_header_by_hash(block.header.parent_hash)?;
-    if let Some(parent_header) = &parent_header {
-        let parent_state = parent_header.state_root;
-        let in_cache = storage.is_state_in_layer_cache(parent_state)?;
-        let on_disk = !in_cache && storage.has_state_root(parent_state)?;
-        if !in_cache && !on_disk {
-            debug!(
-                %block_hash,
-                %block_number,
-                parent_hash = %block.header.parent_hash,
-                "Parent state not materialized; stashing payload as ACCEPTED"
-            );
-            stash_accepted_block(
-                context.block_worker_channel.classifier_gate(),
-                storage,
-                block,
-            )
-            .await?;
-            return Ok(PayloadStatus::accepted());
-        }
+    let parent_known = parent_header.is_some();
+    if let Some(parent_header) = &parent_header
+        && !storage.can_pin_state(parent_header.state_root)?
+    {
+        debug!(
+            %block_hash,
+            %block_number,
+            parent_hash = %block.header.parent_hash,
+            "Parent state not materialized; stashing payload as ACCEPTED"
+        );
+        stash_accepted_block(
+            context.block_worker_channel.classifier_gate(),
+            storage,
+            block,
+        )
+        .await?;
+        return Ok(PayloadStatus::accepted());
     }
 
     // Execute and store the block, unless a request for it is already doing so: a
@@ -2120,6 +2114,7 @@ async fn try_execute_payload(
                 block_number,
                 latest_valid_hash,
                 reexecuting_canonical_block,
+                parent_known,
                 make_witness,
                 parent_beacon_block_root,
                 requests_hash,
@@ -2213,6 +2208,7 @@ struct PayloadExecution {
     block_number: BlockNumber,
     latest_valid_hash: H256,
     reexecuting_canonical_block: bool,
+    parent_known: bool,
     make_witness: bool,
     parent_beacon_block_root: Option<H256>,
     requests_hash: Option<H256>,
@@ -2234,6 +2230,7 @@ async fn classify_execution(
         block_number,
         latest_valid_hash,
         reexecuting_canonical_block,
+        parent_known,
         make_witness,
         parent_beacon_block_root,
         requests_hash,
@@ -2261,9 +2258,31 @@ async fn classify_execution(
         // SYNCING condition, not an error and not INVALID: trigger a sync and
         // report SYNCING so the CL keeps the (valid) block.
         Err(ChainError::ParentStateNotFound) => {
+            if reexecuting_canonical_block {
+                return payload_status_for_existing_block(
+                    &rebuild_bad_block()?,
+                    &storage,
+                    &blockchain,
+                    make_witness,
+                )
+                .await;
+            }
+            if parent_known {
+                debug!(
+                    %block_hash,
+                    %block_number,
+                    "Parent state became unreachable before execution; stashing payload as ACCEPTED"
+                );
+                storage.add_block(rebuild_bad_block()?).await?;
+                return Ok(PayloadStatus::accepted());
+            }
             debug!(%block_hash, "Parent state not found, returning SYNCING and triggering sync");
             syncer.sync_to_head(block_hash);
             Ok(PayloadStatus::syncing())
+        }
+        Err(ChainError::EvmError(ethrex_vm::EvmError::DB(error))) => {
+            warn!(%block_hash, %block_number, "Database error executing block: {error}");
+            Err(RpcErr::Internal(error))
         }
         // A block already on our canonical chain was validated when it joined it, so a
         // failed re-execution means the parent state we rebuilt for it is wrong, not that
@@ -2292,10 +2311,6 @@ async fn classify_execution(
                 latest_valid_hash,
                 error.to_string(),
             ))
-        }
-        Err(ChainError::EvmError(ethrex_vm::EvmError::DB(error))) => {
-            warn!(%block_hash, %block_number, "Database error executing block: {error}");
-            Err(RpcErr::Internal(error))
         }
         Err(ChainError::EvmError(error)) => {
             warn!(%block_hash, %block_number, "Error executing block: {error}");
