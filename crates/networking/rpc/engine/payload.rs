@@ -1998,11 +1998,11 @@ async fn try_execute_payload(
         let state_materialized = storage.has_state_root(known_header.state_root)?;
         // State availability alone does not prove *this* block hash was executed and validated:
         // a stashed ACCEPTED payload can declare `EMPTY_TRIE_HASH` or a state root already
-        // materialized by another block. Require either canonical membership or a cached layer
-        // recorded specifically for `block_hash` before taking the VALID fast path.
-        let block_validated = is_canonical
-            || (state_materialized
-                && storage.is_block_state_in_layer_cache(known_header.state_root, block_hash)?);
+        // materialized by another block. Require `is_block_validated` (not stashed-only, and
+        // either canonical or recorded in `TrieLayerCache::validated_blocks` for `block_hash`)
+        // before taking the VALID fast path.
+        let block_validated =
+            storage.is_block_validated(block_number, block_hash, known_header.state_root)?;
         if state_materialized && block_validated {
             return payload_status_for_existing_block(
                 &block,
@@ -2013,14 +2013,22 @@ async fn try_execute_payload(
             .await;
         }
         // Header known but this block's state was evicted or never validated. Only
-        // re-execute when we can: the parent state must be extendable (reaching the
-        // current disk root or active deep-reorg overlay) for execution to produce an
-        // extendable child layer. Otherwise preserve the legacy snap-sync fast-path
-        // ONLY for canonical blocks (reply VALID without re-execution); a non-canonical
-        // stashed ACCEPTED payload whose parent state is still unavailable must keep
-        // returning ACCEPTED rather than claiming VALID without ever executing.
+        // re-execute when we can: the parent must itself be validated AND extendable
+        // (reaching the current disk root or active deep-reorg overlay) for execution
+        // to produce a valid, extendable child layer. Otherwise preserve the legacy
+        // snap-sync fast-path ONLY for canonical blocks (reply VALID without re-execution);
+        // for a non-canonical block whose parent state is still unavailable, ensure its
+        // body is stashed (e.g. a resumed snap-sync header that lacked a body) and return
+        // ACCEPTED rather than claiming VALID without ever executing.
         let parent_reachable = match storage.get_block_header_by_hash(block.header.parent_hash)? {
-            Some(parent) => storage.can_extend_state_root(parent.state_root)?,
+            Some(parent) => {
+                storage.can_extend_state_root(parent.state_root)?
+                    && storage.is_block_validated(
+                        parent.number,
+                        block.header.parent_hash,
+                        parent.state_root,
+                    )?
+            }
             None => false,
         };
         if !parent_reachable {
@@ -2032,6 +2040,16 @@ async fn try_execute_payload(
                     make_witness,
                 )
                 .await;
+            }
+            if storage.get_block_body_by_hash(block_hash).await?.is_none()
+                || !storage.is_block_stashed_accepted(block_hash)
+            {
+                stash_accepted_block(
+                    context.block_worker_channel.classifier_gate(),
+                    storage,
+                    block,
+                )
+                .await?;
             }
             return Ok(PayloadStatus::accepted());
         }
@@ -2067,7 +2085,13 @@ async fn try_execute_payload(
     let parent_header = storage.get_block_header_by_hash(block.header.parent_hash)?;
     if let Some(parent_header) = &parent_header {
         let parent_state = parent_header.state_root;
-        if !storage.can_extend_state_root(parent_state)? {
+        if !storage.can_extend_state_root(parent_state)?
+            || !storage.is_block_validated(
+                parent_header.number,
+                block.header.parent_hash,
+                parent_state,
+            )?
+        {
             debug!(
                 %block_hash,
                 %block_number,
@@ -2197,9 +2221,13 @@ pub(crate) async fn stash_accepted_block(
     let (write_token, _force_cancel) = gate.try_reserve().ok_or_else(|| {
         RpcErr::Internal("Auth-RPC server is shutting down; refusing payload stash".to_string())
     })?;
+    let block_hash = block.hash();
     let stash_storage = storage.clone();
     tokio::spawn(async move {
         let _write_token = write_token;
+        // Mark as stashed BEFORE persisting the header so no concurrent reader can observe the
+        // header in `HEADERS` without seeing its unexecuted `ACCEPTED` status.
+        stash_storage.mark_block_stashed_accepted(block_hash);
         stash_storage.add_block(block).await
     })
     .await
@@ -2274,13 +2302,22 @@ async fn classify_execution(
         // - Otherwise trigger sync and report SYNCING.
         Err(ChainError::ParentStateNotFound) => {
             if reexecuting_canonical_block {
-                return payload_status_for_existing_block(
-                    &rebuild_bad_block()?,
-                    &storage,
-                    &blockchain,
-                    make_witness,
-                )
-                .await;
+                // Parent state is unavailable, so regenerating a witness from the parent would
+                // fail and turn a state miss into an internal RPC error for every follower
+                // sharing this execution (including plain `newPayload` callers). Answer VALID
+                // with a cached witness if one exists; a witness caller on a cache miss falls
+                // back in its own request handler above without poisoning non-witness followers.
+                let mut status = PayloadStatus::valid_with_hash(block_hash);
+                if make_witness
+                    && let Some(json_bytes) =
+                        storage.get_witness_json_bytes(block_number, block_hash)?
+                {
+                    let rpc_witness = serde_json::from_slice(&json_bytes).map_err(|error| {
+                        RpcErr::Internal(format!("Failed to parse cached witness: {error}"))
+                    })?;
+                    status.witness = Some(encode_rpc_witness_for_engine_rpc(rpc_witness)?);
+                }
+                return Ok(status);
             }
             if storage
                 .get_block_header_by_hash(latest_valid_hash)?
@@ -2292,6 +2329,7 @@ async fn classify_execution(
                     parent_hash = %latest_valid_hash,
                     "Parent state unavailable at execution pin; stashing payload as ACCEPTED"
                 );
+                storage.mark_block_stashed_accepted(block_hash);
                 storage.add_block(rebuild_bad_block()?).await?;
                 return Ok(PayloadStatus::accepted());
             }

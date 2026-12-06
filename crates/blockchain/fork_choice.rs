@@ -98,6 +98,7 @@ pub async fn apply_fork_choice(
         finalized_hash,
         max_reorg_depth,
         None,
+        false,
     )
     .await
 }
@@ -112,6 +113,7 @@ async fn apply_fork_choice_with_hook(
     finalized_hash: H256,
     max_reorg_depth: Option<u64>,
     before_commit: Option<&Blockchain>,
+    require_extendable_link: bool,
 ) -> Result<BlockHeader, InvalidForkChoice> {
     if head_hash.is_zero() {
         return Err(InvalidForkChoice::InvalidHeadHash);
@@ -281,10 +283,22 @@ async fn apply_fork_choice_with_hook(
         &read_link_header
     };
 
-    // If the state can't be constructed from the DB, the caller starts a sync
-    // toward the head instead of ignoring the FCU.
-    // TODO(#5564): handle arbitrary reorgs
-    if !store.has_state_root_memoized(link_header.state_root)? {
+    // Never canonicalize a block that was merely stashed via the ACCEPTED path without execution
+    // (even if its declared state root matches an existing root or `EMPTY_TRIE_HASH`). On the
+    // Engine API path (`require_extendable_link == true`), additionally require that the link
+    // block's state root is extendable on the current disk root or active deep-reorg overlay.
+    let any_stashed = store.is_block_stashed_accepted(link_block_hash)
+        || new_canonical_blocks
+            .iter()
+            .any(|&(_, h)| store.is_block_stashed_accepted(h));
+    let state_and_blocks_ready = if any_stashed {
+        false
+    } else if require_extendable_link {
+        store.can_extend_state_root(link_header.state_root)?
+    } else {
+        store.has_state_root_memoized(link_header.state_root)?
+    };
+    if !state_and_blocks_ready {
         warn!(
             link_block=%link_block_hash,
             link_number=%link_header.number,
@@ -533,6 +547,7 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
         finalized_hash,
         max_reorg_depth,
         Some(blockchain),
+        true,
     )
     .await
     {

@@ -581,6 +581,10 @@ pub struct TrieLayerCache {
     /// `H256::zero()` means "no safe commit point yet". Read by
     /// [`get_commitable`](Self::get_commitable) to gate disk commits.
     pub(crate) safe_commit_root: Arc<RwLock<H256>>,
+    /// Block hashes whose post-state was persisted through `put_batch` (`block_hash -> state_root`),
+    /// including root-preserving blocks (`parent == state_root`) and blocks colliding on an already
+    /// cached `state_root`. Bounded in size so long-running nodes stay within a fixed memory cap.
+    validated_blocks: SeededHashMap<H256, H256>,
 }
 
 impl fmt::Debug for TrieLayerCache {
@@ -615,6 +619,7 @@ impl TrieLayerCache {
             commit_threshold,
             overlay: None,
             safe_commit_root,
+            validated_blocks: Default::default(),
         }
     }
 
@@ -674,12 +679,27 @@ impl TrieLayerCache {
         self.layers.contains_key(&state_root)
     }
 
-    /// Returns true if a layer with `state_root` is present in the cache AND was recorded for
-    /// `block_hash`.
+    /// Returns true if `block_hash` was persisted with `state_root` via `put_batch` (covering
+    /// cached layers, root-preserving blocks, and blocks sharing an existing `state_root`).
     pub fn contains_block(&self, state_root: H256, block_hash: H256) -> bool {
-        self.layers
-            .get(&state_root)
-            .is_some_and(|entry| entry.layer.block_hash == block_hash)
+        self.validated_blocks.get(&block_hash) == Some(&state_root)
+            || self
+                .layers
+                .get(&state_root)
+                .is_some_and(|entry| entry.layer.block_hash == block_hash)
+    }
+
+    fn record_validated_block(&mut self, block_hash: H256, state_root: H256) {
+        const MAX_VALIDATED_BLOCKS: usize = 8192;
+        if self.validated_blocks.len() >= MAX_VALIDATED_BLOCKS {
+            let layers = &self.layers;
+            self.validated_blocks
+                .retain(|_, root| layers.contains_key(root));
+            if self.validated_blocks.len() >= MAX_VALIDATED_BLOCKS {
+                self.validated_blocks.clear();
+            }
+        }
+        self.validated_blocks.insert(block_hash, state_root);
     }
 
     /// Returns this cache's commit threshold. Used by the deep-reorg path so a
@@ -896,6 +916,7 @@ impl TrieLayerCache {
         block_hash: H256,
         key_values: Vec<(Nibbles, Vec<u8>)>,
     ) {
+        self.record_validated_block(block_hash, state_root);
         if parent == state_root && key_values.is_empty() {
             return;
         } else if parent == state_root {
@@ -1951,6 +1972,17 @@ mod overlay_tests {
         cache.clear_overlay();
         assert!(!cache.overlay_serves(pivot));
         assert!(!cache.overlay_serves(new_chain));
+
+        // `contains_block` records validated blocks even for root-preserving (`parent == root`)
+        // and colliding-root (`layers.contains_key(&root)`) `put_batch` calls.
+        let same_root_hash = h(0xf1);
+        let colliding_hash = h(0xf2);
+        cache.put_batch(new_chain, new_chain, 3, same_root_hash, vec![]);
+        cache.put_batch(pivot, new_chain, 4, colliding_hash, vec![]);
+        assert!(cache.contains_block(new_chain, h(0xb1)));
+        assert!(cache.contains_block(new_chain, same_root_hash));
+        assert!(cache.contains_block(new_chain, colliding_hash));
+        assert!(!cache.contains_block(new_chain, h(0xf9)));
     }
 
     /// While an overlay serves the read's state root, `flatkeyvalue_computed`

@@ -4381,6 +4381,13 @@ impl Blockchain {
             }
         }
 
+        // Re-check parent extendability before persisting so a competing canonical flush or
+        // deep-reorg overlay install that detached `parent_state_root` mid-block never publishes
+        // an unreachable child layer.
+        if !self.storage.can_extend_state_root(parent_state_root)? {
+            return Err(ChainError::ParentStateNotFound);
+        }
+
         let result = self.store_block_with_depth_and_parent_root(
             block,
             account_updates_list,
