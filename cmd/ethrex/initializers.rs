@@ -12,7 +12,9 @@ use ethrex_common::types::{BlockNumber, Genesis};
 use ethrex_config::networks::Network;
 use ethrex_rpc::WebSocketConfig;
 
-use ethrex_metrics::profiling::{FunctionProfilingLayer, initialize_block_processing_profile};
+use ethrex_metrics::profiling::{
+    FunctionProfilingFilter, FunctionProfilingLayer, initialize_block_processing_profile,
+};
 use ethrex_metrics::rpc::initialize_rpc_metrics;
 use ethrex_p2p::rlpx::initiator::RLPxInitiator;
 use ethrex_p2p::{
@@ -107,7 +109,14 @@ pub fn init_tracing(
         (None, None)
     };
 
-    let profiling_layer = opts.metrics_enabled.then_some(FunctionProfilingLayer);
+    let profiling_layer = opts.metrics_enabled.then(|| {
+        let filter = if opts.metrics_profiling {
+            FunctionProfilingFilter::with_state_reads()
+        } else {
+            FunctionProfilingFilter::block_level()
+        };
+        FunctionProfilingLayer.with_filter(filter)
+    });
 
     let subscriber = Registry::default()
         .with(fmt_layer.and_then(file_layer).with_filter(filter))
@@ -423,6 +432,11 @@ pub async fn init_rpc_api(
     // Bind in the foreground so a failure (e.g. a port collision) aborts node startup with
     // an actionable error, instead of being swallowed by a detached task. Serving runs in
     // the background once every listener is bound.
+    let ipc = opts
+        .ipc_path
+        .as_deref()
+        .map(ethrex_rpc::IpcListener::bind)
+        .transpose()?;
     let bound = ethrex_rpc::bind_api(
         cancel_token.clone(),
         get_http_socket_addr(opts),
@@ -443,6 +457,7 @@ pub async fn init_rpc_api(
         get_log_query_limits(opts),
         // Saturating: the budget is clamped to what the semaphore can count anyway.
         usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+        ipc,
     )
     .await?;
 

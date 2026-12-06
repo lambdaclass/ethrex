@@ -5,6 +5,7 @@ use ethrex_common::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Configuration for the per-opcode (EIP-3155) tracer.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -61,7 +62,9 @@ pub struct LevmOpcodeTracer {
     /// accessed. Empty until the first SLOAD/SSTORE; not reset between call
     /// frames (consistent with how slot keys are indexed — by slot only, not by
     /// `(address, slot)` — so cross-frame frame isolation is a separate concern).
-    pub cumulative_storage: BTreeMap<H256, H256>,
+    /// Shared with the steps that embed it: a step that leaves the map as it was
+    /// takes another reference, and only a step that changes it copies the map.
+    pub cumulative_storage: Arc<BTreeMap<H256, H256>>,
 }
 
 impl LevmOpcodeTracer {
@@ -76,7 +79,7 @@ impl LevmOpcodeTracer {
             gas_used: 0,
             last_opcode_gas_cost: None,
             last_step_index: None,
-            cumulative_storage: BTreeMap::new(),
+            cumulative_storage: Arc::default(),
         }
     }
 
@@ -91,7 +94,7 @@ impl LevmOpcodeTracer {
             gas_used: 0,
             last_opcode_gas_cost: None,
             last_step_index: None,
-            cumulative_storage: BTreeMap::new(),
+            cumulative_storage: Arc::default(),
         }
     }
 
@@ -128,8 +131,11 @@ impl LevmOpcodeTracer {
         // Update the cumulative storage map BEFORE the limit check so that the
         // observed slot value is preserved even when a later step is dropped by
         // the limit cap.
-        if let Some((key, value)) = storage_kv {
-            self.cumulative_storage.insert(key, value);
+        if let Some((key, value)) = storage_kv
+            && self.cumulative_storage.get(&key) != Some(&value)
+        {
+            // Copies the map only while an earlier step still holds the current snapshot.
+            Arc::make_mut(&mut self.cumulative_storage).insert(key, value);
         }
 
         // Enforce limit: stop appending once the cap is reached. Clearing the
@@ -152,16 +158,15 @@ impl LevmOpcodeTracer {
             memory_view,
             mem_size,
             return_data,
-            storage_kv,
+            // The storage field is filled in below.
+            None,
         );
 
-        // For SLOAD/SSTORE steps, replace the single-entry storage map produced
-        // by `build_step` with a snapshot of the cumulative map, matching geth's
-        // structLogger behavior. `build_step` is also called by synthetic-step
-        // builders (e.g. fused JUMPDEST) that pass `storage_kv: None` and so
-        // produce `log.storage == None`; those are left untouched.
-        if log.storage.is_some() {
-            log.storage = Some(self.cumulative_storage.clone());
+        // SLOAD/SSTORE steps embed the cumulative map rather than the single slot
+        // they touched, as structLogger output does. Building the step without it
+        // and sharing the snapshot here spares a single-slot map per step.
+        if storage_kv.is_some() {
+            log.storage = Some(Arc::clone(&self.cumulative_storage));
         }
 
         self.last_step_index = Some(self.logs.len());
@@ -294,11 +299,7 @@ pub fn build_step(
     // touches storage". Callers from `pre_step_capture` overwrite this with a
     // snapshot of the tracer's cumulative storage map; callers from synthetic-
     // step paths (e.g. fused JUMPDEST) pass `None` and get `None` here.
-    let storage = storage_kv.map(|(key, value)| {
-        let mut m = BTreeMap::new();
-        m.insert(key, value);
-        m
-    });
+    let storage = storage_kv.map(|(key, value)| Arc::new(BTreeMap::from([(key, value)])));
 
     // returnData: actual bytes when enabled; empty Bytes otherwise.
     let return_data_field = if cfg.enable_return_data {
@@ -320,5 +321,78 @@ pub fn build_step(
         memory,
         storage,
         error: None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn slot(n: u64) -> H256 {
+        H256::from_low_u64_be(n)
+    }
+
+    /// Records one step of `opcode` touching `storage_kv`, as the dispatch loop does.
+    fn capture(tracer: &mut LevmOpcodeTracer, opcode: u8, storage_kv: Option<(H256, H256)>) {
+        tracer.pre_step_capture(0, opcode, 100, 1, 0, &[], &[], 0, &Bytes::new(), storage_kv);
+    }
+
+    /// Steps SHALL share one storage snapshot until a step changes the cumulative map,
+    /// and each step SHALL keep the map as it stood at that step.
+    #[test]
+    fn storage_snapshots_are_shared_until_the_map_changes() {
+        let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig::default());
+        let (sload, sstore, push1) = (0x54, 0x55, 0x60);
+        capture(&mut tracer, sload, Some((slot(1), slot(10))));
+        capture(&mut tracer, sload, Some((slot(1), slot(10))));
+        capture(&mut tracer, push1, None);
+        capture(&mut tracer, sstore, Some((slot(2), slot(20))));
+        capture(&mut tracer, sload, Some((slot(2), slot(20))));
+        capture(&mut tracer, sstore, Some((slot(1), slot(11))));
+        let steps = tracer.take_result().steps;
+
+        let storage = |index: usize| steps[index].storage.as_ref();
+        let same = |a: usize, b: usize| Arc::ptr_eq(storage(a).unwrap(), storage(b).unwrap());
+        assert!(same(0, 1), "an SLOAD of a known value shares the snapshot");
+        assert!(storage(2).is_none(), "a step without storage carries none");
+        assert!(!same(1, 3), "a new slot copies the map");
+        assert!(
+            same(3, 4),
+            "reading back the written value shares the snapshot"
+        );
+        assert!(!same(4, 5), "a changed value copies the map");
+
+        let expected: [&[(u64, u64)]; 6] = [
+            &[(1, 10)],
+            &[(1, 10)],
+            &[],
+            &[(1, 10), (2, 20)],
+            &[(1, 10), (2, 20)],
+            &[(1, 11), (2, 20)],
+        ];
+        for (index, pairs) in expected.iter().enumerate() {
+            if index == 2 {
+                continue;
+            }
+            let map: BTreeMap<H256, H256> = pairs
+                .iter()
+                .map(|(key, value)| (slot(*key), slot(*value)))
+                .collect();
+            assert_eq!(storage(index).map(|map| &**map), Some(&map), "step {index}");
+        }
+    }
+
+    /// A step past the `limit` cap SHALL still update the map later steps embed.
+    #[test]
+    fn steps_past_the_limit_still_update_the_map() {
+        let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig {
+            limit: 1,
+            ..Default::default()
+        });
+        capture(&mut tracer, 0x54, Some((slot(1), slot(10))));
+        capture(&mut tracer, 0x55, Some((slot(2), slot(20))));
+        assert_eq!(tracer.cumulative_storage.len(), 2);
+        assert_eq!(tracer.take_result().steps.len(), 1);
     }
 }

@@ -466,8 +466,8 @@ async fn received_logs(
     manager: &impl SubscriptionManagerProtocol,
     rx: &mut mpsc::Receiver<String>,
 ) -> Vec<(u64, u64, bool)> {
-    // Waits for the actor to handle the messages sent before it.
-    manager.unsubscribe("0x00".to_string()).await.unwrap();
+    // Waits for the logs task to handle the heads and subscription changes sent before it.
+    manager.sync_logs().await.unwrap().await.unwrap();
     let mut logs = Vec::new();
     while let Ok(entry) = rx.try_recv() {
         for msg in entry.split('\n') {
@@ -605,6 +605,26 @@ async fn logs_subscription_stops_after_unsubscribe() {
 
     assert!(manager.unsubscribe(id).await.unwrap());
     manager.new_head(two).unwrap();
+
+    assert!(received_logs(&manager, &mut rx).await.is_empty());
+}
+
+#[tokio::test]
+async fn logs_subscription_sends_nothing_after_unsubscribe_for_a_head_queued_before_it() {
+    let store = test_store();
+    let manager = SubscriptionManager::spawn(store.clone());
+    let (tx, mut rx) = mpsc::channel(SUBSCRIBER_CHANNEL_CAPACITY);
+    let id = manager
+        .subscribe_logs(tx, LogSubscriptionFilter::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let one = add_block(&store, &BlockHeader::default(), 0, &[(1, 1)]).await;
+
+    // The head is queued ahead of the unsubscribe, but the logs task may serve it only
+    // after the unsubscribe returned.
+    manager.new_head(one).unwrap();
+    assert!(manager.unsubscribe(id).await.unwrap());
 
     assert!(received_logs(&manager, &mut rx).await.is_empty());
 }

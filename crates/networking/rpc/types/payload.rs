@@ -391,6 +391,80 @@ pub(crate) struct BorrowedExecutionPayload<'a> {
     pub(crate) burned_fees: Option<u64>,
 }
 
+/// [`BorrowedExecutionPayload`] for `engine_newPayloadV5`, with the block access list kept
+/// as the hex text it arrived as: the header commits to exactly the bytes that text
+/// encodes, so they are hashed as received and decoded only once, by the caller.
+///
+/// A list given as `null` reads as absent, and one written with JSON escapes fails to
+/// deserialize; both are left to the request's standard handling.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BorrowedExecutionPayloadV5<'a> {
+    pub(crate) parent_hash: H256,
+    pub(crate) fee_recipient: Address,
+    pub(crate) state_root: H256,
+    pub(crate) receipts_root: H256,
+    pub(crate) logs_bloom: Bloom,
+    pub(crate) prev_randao: H256,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) block_number: u64,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) gas_limit: u64,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) gas_used: u64,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) timestamp: u64,
+    #[serde(with = "serde_utils::bytes")]
+    pub(crate) extra_data: Bytes,
+    #[serde(with = "serde_utils::u64::hex_str")]
+    pub(crate) base_fee_per_gas: u64,
+    pub(crate) block_hash: H256,
+    #[serde(borrow, deserialize_with = "deserialize_borrowed_str_vec")]
+    pub(crate) transactions: Vec<Cow<'a, str>>,
+    #[serde(default)]
+    pub(crate) withdrawals: Option<Vec<Withdrawal>>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) blob_gas_used: Option<u64>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) excess_blob_gas: Option<u64>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) slot_number: Option<u64>,
+    #[serde(borrow, default)]
+    pub(crate) block_access_list: Option<&'a str>,
+    #[serde(with = "serde_utils::u64::hex_str_opt", default)]
+    pub(crate) burned_fees: Option<u64>,
+}
+
+impl<'a> BorrowedExecutionPayloadV5<'a> {
+    /// Splits off the block access list text, leaving the rest of the payload as a
+    /// [`BorrowedExecutionPayload`] without one.
+    pub(crate) fn split_block_access_list(self) -> (BorrowedExecutionPayload<'a>, Option<&'a str>) {
+        let payload = BorrowedExecutionPayload {
+            parent_hash: self.parent_hash,
+            fee_recipient: self.fee_recipient,
+            state_root: self.state_root,
+            receipts_root: self.receipts_root,
+            logs_bloom: self.logs_bloom,
+            prev_randao: self.prev_randao,
+            block_number: self.block_number,
+            gas_limit: self.gas_limit,
+            gas_used: self.gas_used,
+            timestamp: self.timestamp,
+            extra_data: self.extra_data,
+            base_fee_per_gas: self.base_fee_per_gas,
+            block_hash: self.block_hash,
+            transactions: self.transactions,
+            withdrawals: self.withdrawals,
+            blob_gas_used: self.blob_gas_used,
+            excess_blob_gas: self.excess_blob_gas,
+            slot_number: self.slot_number,
+            block_access_list: None,
+            burned_fees: self.burned_fees,
+        };
+        (payload, self.block_access_list)
+    }
+}
+
 /// Decodes borrowed hex transaction strings and computes their transactions root in one
 /// pass, reusing per-worker scratch buffers for both hex decode and trie leaf encoding.
 pub(crate) fn decode_hex_transactions_with_root(
@@ -705,6 +779,37 @@ pub struct PayloadStatus {
         with = "optional_hex_bytes"
     )]
     pub witness: Option<Bytes>,
+}
+
+/// A [`PayloadStatus`] written with its keys in alphabetical order, the order a JSON tree
+/// (`serde_json::Value`) writes an object's keys in. Its bytes are the ones the status gets
+/// when turned into such a tree first, without the tree being built.
+pub(crate) struct PayloadStatusSortedKeys<'a>(pub &'a PayloadStatus);
+
+impl Serialize for PayloadStatusSortedKeys<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        /// The witness as [`PayloadStatus`] writes it.
+        struct Witness<'a>(&'a Option<Bytes>);
+
+        impl Serialize for Witness<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                optional_hex_bytes::serialize(self.0, serializer)
+            }
+        }
+
+        let status = self.0;
+        let fields = if status.witness.is_some() { 4 } else { 3 };
+        let mut object = serializer.serialize_struct("PayloadStatus", fields)?;
+        object.serialize_field("latestValidHash", &status.latest_valid_hash)?;
+        object.serialize_field("status", &status.status)?;
+        object.serialize_field("validationError", &status.validation_error)?;
+        if status.witness.is_some() {
+            object.serialize_field("witness", &Witness(&status.witness))?;
+        }
+        object.end()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1145,5 +1250,37 @@ mod test {
         let (_, escaped_root) =
             decode_hex_transactions_with_root(&borrowed_escaped.transactions).unwrap();
         assert_eq!(escaped_root, expected_block.header.transactions_root);
+    }
+
+    /// The status written with sorted keys SHALL be byte for byte the status turned into
+    /// a JSON tree and written, for every status, with and without each optional field.
+    #[test]
+    fn sorted_key_status_matches_the_json_tree() {
+        let statuses = [
+            PayloadValidationStatus::Valid,
+            PayloadValidationStatus::Invalid,
+            PayloadValidationStatus::Syncing,
+            PayloadValidationStatus::Accepted,
+        ];
+        for status in statuses {
+            for latest_valid_hash in [None, Some(H256::repeat_byte(0xab))] {
+                for validation_error in [None, Some("bad \"block\"\n\u{1}é".to_string())] {
+                    for witness in [None, Some(Bytes::new()), Some(Bytes::from_static(&[1, 2]))] {
+                        let payload_status = PayloadStatus {
+                            status: status.clone(),
+                            latest_valid_hash,
+                            validation_error: validation_error.clone(),
+                            witness,
+                        };
+                        let tree = serde_json::to_value(&payload_status).unwrap();
+                        assert_eq!(
+                            serde_json::to_vec(&PayloadStatusSortedKeys(&payload_status)).unwrap(),
+                            serde_json::to_vec(&tree).unwrap(),
+                            "{tree}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
