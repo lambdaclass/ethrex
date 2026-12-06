@@ -1977,57 +1977,35 @@ async fn try_execute_payload(
     }
     // Set when the block is re-executed only to rebuild evicted state for a block we had
     // already accepted: one on our canonical chain, at or below our head.
-    let mut reexecuting_canonical_block = false;
-    // Fast path: if we already have this block's header AND its state is reachable,
-    // we know it has been fully validated previously and can reply VALID (with a
-    // witness if requested) without re-execution.
-    //
-    // The historical version of this check only inspected the header (issue
-    // https://github.com/lambdaclass/ethrex/issues/1766) so that snap-sync
-    // pre-pivot blocks ; whose bodies aren't downloaded locally ; could still be
-    // marked VALID without trying to execute them. That fast path is preserved
-    // below: when the state isn't materialized AND the parent state isn't
-    // reachable either (the snap-sync condition), we still return VALID. The
-    // only behavior change is that we fall through to re-execution when the
-    // header is known but our local state was evicted (e.g. a deep-reorg
-    // overlay install wiped the layer cache), as long as the parent state IS
-    // reachable so the re-execution can succeed. This rebuilds the layer and
-    // prevents subsequent FCUs from looping back into `reorg_apply_deep`.
+    let mut reexecuting_canonical_block = None;
+    // A block we already store is answered `VALID` only on evidence that it was executed
+    // and validated (see `known_block::classify`). Storing a header proves nothing: the
+    // ACCEPTED stash below and snap sync both store blocks they never executed, and the
+    // block hash does not cover execution (a wrong state root hashes fine).
     if let Some(known_header) = claimed_header.into_header(block_hash, storage)? {
-        let state_materialized = storage.is_state_in_layer_cache(known_header.state_root)?
-            || storage.has_state_root(known_header.state_root)?;
-        if state_materialized {
-            return payload_status_for_existing_block(
-                &block,
-                &context.storage,
-                &context.blockchain,
-                make_witness,
-            )
-            .await;
-        }
-        // Header known but our state was evicted. Only re-execute when we can:
-        // the parent state must be reachable (cache, disk, or overlay-backed)
-        // for execution to make progress. Otherwise preserve the legacy
-        // snap-sync fast-path and reply VALID without re-execution.
-        let parent_reachable = match storage.get_block_header_by_hash(block.header.parent_hash)? {
-            Some(parent) => {
-                storage.is_state_in_layer_cache(parent.state_root)?
-                    || storage.has_state_root(parent.state_root)?
+        match known_block::classify(storage, &known_header, block_hash)? {
+            known_block::Known::Validated(validated) => {
+                return payload_status_for_existing_block(
+                    &block,
+                    validated,
+                    &context.storage,
+                    &context.blockchain,
+                    make_witness,
+                )
+                .await;
             }
-            None => false,
-        };
-        if !parent_reachable {
-            return payload_status_for_existing_block(
-                &block,
-                &context.storage,
-                &context.blockchain,
-                make_witness,
-            )
-            .await;
+            // Its parent state is reachable, so execute it, as for any new block: that
+            // rebuilds the state of a block whose own state was evicted, and validates
+            // one we stored without executing.
+            known_block::Known::Execute { canonical } => reexecuting_canonical_block = canonical,
+            known_block::Known::NotExecuted { parent_known } => {
+                return Ok(not_executed_payload_status(
+                    storage,
+                    block.header.parent_hash,
+                    parent_known,
+                ));
+            }
         }
-        reexecuting_canonical_block = block_number <= storage.get_latest_block_number()?
-            && storage.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
-        // Fall through ; execution below will rebuild the layer.
     }
 
     // A payload whose parent block is known but whose parent *state* is not
@@ -2046,10 +2024,12 @@ async fn try_execute_payload(
 
     // Defer eager execution when the parent block is known but its state is
     // not currently materialized (parent state neither in the layer cache nor
-    // on disk). Stash the block in HEADERS+BODIES and return ACCEPTED; a later
+    // on disk). Stash the block in HEADERS+BODIES and return ACCEPTED (SYNCING
+    // when it is built on our head, see `not_executed_payload_status`); a later
     // forkchoiceUpdated pointing at this block (or a descendant) will drive
     // the deep-reorg apply path. Matches geth's `eth/catalyst/api.go` behavior
-    // with the `HasBlockAndState` predicate.
+    // with the `HasBlockAndState` predicate. The stashed block was not executed,
+    // so a re-sent copy must not be answered VALID: see `known_block::classify`.
     //
     // If the parent is itself unknown, fall through to execution, which
     // returns `ChainError::ParentNotFound` and stashes the block; handled
@@ -2066,13 +2046,16 @@ async fn try_execute_payload(
                 parent_hash = %block.header.parent_hash,
                 "Parent state not materialized; stashing payload as ACCEPTED"
             );
+            let parent_hash = block.header.parent_hash;
             stash_accepted_block(
                 context.block_worker_channel.classifier_gate(),
                 storage,
                 block,
             )
             .await?;
-            return Ok(PayloadStatus::accepted());
+            // The answer a re-sent copy of this payload gets from the known-block branch
+            // above, so the two agree.
+            return Ok(not_executed_payload_status(storage, parent_hash, true));
         }
     }
 
@@ -2169,11 +2152,129 @@ async fn try_execute_payload(
             requests_hash,
             block_access_list_hash,
         )?;
-        status =
-            payload_status_for_existing_block(&block, &context.storage, &context.blockchain, true)
-                .await?;
+        let validated = known_block::Validated::by_execution(&status)
+            .ok_or_else(|| RpcErr::Internal("payload status is not VALID".to_string()))?;
+        status = payload_status_for_existing_block(
+            &block,
+            validated,
+            &context.storage,
+            &context.blockchain,
+            true,
+        )
+        .await?;
     }
     Ok(status)
+}
+
+/// The answer for a block we have not executed and cannot execute now, because its
+/// parent's state is not reachable (Engine API, paris.md `engine_newPayloadV1`
+/// specification 6, which cancun.md and prague.md keep for V3 and V4):
+///
+/// - `ACCEPTED` when the payload does not extend the canonical chain and its ancestors
+///   are known: its parent is a known block other than our head.
+/// - `SYNCING` otherwise: a payload built on our head (whose state is missing, e.g.
+///   evicted and not yet rebuilt) or on an unknown parent lacks requisite data, and
+///   `ACCEPTED` is only for payloads that do not extend the canonical chain.
+///
+/// Never `VALID`: the spec allows `VALID` only for a payload that has been fully
+/// validated.
+fn not_executed_payload_status(
+    storage: &Store,
+    parent_hash: H256,
+    parent_known: bool,
+) -> PayloadStatus {
+    if parent_known && parent_hash != storage.get_latest_block_header().hash() {
+        PayloadStatus::accepted()
+    } else {
+        PayloadStatus::syncing()
+    }
+}
+
+/// Whether a block we already store may be answered `VALID` without executing it.
+mod known_block {
+    use super::{BlockHeader, H256, PayloadStatus, PayloadValidationStatus, Store, StoreError};
+
+    /// Evidence that a block was executed and validated. A `VALID` answer for a block
+    /// not executed by the current request needs one. Its field is private, so outside
+    /// this module it only comes from [`classify`] or from a `VALID` execution result.
+    #[derive(Debug)]
+    pub(super) struct Validated(());
+
+    impl Validated {
+        /// The evidence a `VALID` result of executing the block gives.
+        pub(super) fn by_execution(status: &PayloadStatus) -> Option<Self> {
+            (status.status == PayloadValidationStatus::Valid).then_some(Self(()))
+        }
+    }
+
+    /// What to do with a payload whose block we already store.
+    #[derive(Debug)]
+    pub(super) enum Known {
+        /// Executed and validated before: answer `VALID`.
+        Validated(Validated),
+        /// Not shown to have been executed (or its own state was evicted), and its parent
+        /// state is reachable: execute it. `canonical` is set when the block is on our
+        /// canonical chain, which a failed re-execution must not turn into `INVALID`.
+        Execute { canonical: Option<Validated> },
+        /// Not shown to have been executed, and it cannot be executed now because its
+        /// parent state is not reachable.
+        NotExecuted { parent_known: bool },
+    }
+
+    /// Classifies the stored block `block_hash`, whose header is `header`.
+    ///
+    /// A stored header proves nothing about execution: the ACCEPTED stash in
+    /// `try_execute_payload` stores blocks whose parent state is missing without
+    /// executing them, and snap sync stores the headers above its pivot before they are
+    /// executed. The block is taken as executed and validated only when:
+    ///
+    /// - the layer cache holds the state that executing this very block produced (the
+    ///   usual case: a consensus client re-sending a payload just answered). A root that
+    ///   is merely reachable does not count: a block stored unexecuted can claim a state
+    ///   root some other block produced; or
+    /// - it is on our canonical chain at or below the head. Blocks become canonical after
+    ///   being executed (`newPayload` then `forkchoiceUpdated`, full sync, import, the
+    ///   deep-reorg replay), except the blocks at and below a snap-sync pivot, whose state
+    ///   was downloaded rather than computed. Those are answered `VALID` as before: they
+    ///   are ancestors of the pivot, whose state was verified against its header, and
+    ///   every `VALID` we give for a block above the pivot already vouches for all of its
+    ///   ancestors (a consensus client takes a `VALID` block's ancestors as valid too).
+    ///   When a canonical block's own state is missing but its parent's is reachable, it
+    ///   is re-executed first, to rebuild that state.
+    pub(super) fn classify(
+        storage: &Store,
+        header: &BlockHeader,
+        block_hash: H256,
+    ) -> Result<Known, StoreError> {
+        if storage.is_state_layer_of_block(header.state_root, block_hash)? {
+            return Ok(Known::Validated(Validated(())));
+        }
+        let state_reachable = |state_root| -> Result<bool, StoreError> {
+            Ok(storage.is_state_in_layer_cache(state_root)?
+                || storage.has_state_root(state_root)?)
+        };
+        let canonical = header.number <= storage.get_latest_block_number()?
+            && storage.get_canonical_block_hash_sync(header.number)? == Some(block_hash);
+        if canonical && state_reachable(header.state_root)? {
+            return Ok(Known::Validated(Validated(())));
+        }
+        let parent = storage.get_block_header_by_hash(header.parent_hash)?;
+        let parent_reachable = match &parent {
+            Some(parent) => state_reachable(parent.state_root)?,
+            None => false,
+        };
+        if parent_reachable {
+            return Ok(Known::Execute {
+                canonical: canonical.then_some(Validated(())),
+            });
+        }
+        if canonical {
+            return Ok(Known::Validated(Validated(())));
+        }
+        Ok(Known::NotExecuted {
+            parent_known: parent.is_some(),
+        })
+    }
 }
 
 /// Stores `block` without executing it, for the ACCEPTED path.
@@ -2212,7 +2313,8 @@ struct PayloadExecution {
     block_hash: H256,
     block_number: BlockNumber,
     latest_valid_hash: H256,
-    reexecuting_canonical_block: bool,
+    /// Set when the block is on our canonical chain, so it was validated when it joined it.
+    reexecuting_canonical_block: Option<known_block::Validated>,
     make_witness: bool,
     parent_beacon_block_root: Option<H256>,
     requests_hash: Option<H256>,
@@ -2271,11 +2373,14 @@ async fn classify_execution(
         // and everything built on it. Answer as for any known block whose state we
         // cannot rebuild, as the fast path above does.
         Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_)))
-            if reexecuting_canonical_block =>
+            if reexecuting_canonical_block.is_some() =>
         {
             error!(%block_hash, %block_number, "Re-executing a canonical block failed, keeping it: {error}");
+            let validated = reexecuting_canonical_block
+                .ok_or_else(|| RpcErr::Internal("canonical evidence missing".to_string()))?;
             payload_status_for_existing_block(
                 &rebuild_bad_block()?,
+                validated,
                 &storage,
                 &blockchain,
                 make_witness,
@@ -2326,8 +2431,11 @@ async fn classify_execution(
     }
 }
 
+/// `VALID` for a block not executed by this request, which `_validated` shows was
+/// executed and validated before.
 async fn payload_status_for_existing_block(
     block: &Block,
+    _validated: known_block::Validated,
     storage: &Store,
     blockchain: &Blockchain,
     make_witness: bool,
