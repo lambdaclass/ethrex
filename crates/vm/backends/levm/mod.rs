@@ -858,20 +858,17 @@ const OVERLAY_MAX_DEFERRED_PUBLISHES: usize = 8;
 #[cfg(feature = "rayon")]
 const OVERLAY_MAX_DEFERRED_SLOTS: usize = 128;
 
-/// Minimum per-transaction wait cap once a transaction crosses [`IN_FLIGHT_WAIT_MIN_GAS`].
-const IN_FLIGHT_WAIT_MIN_BUDGET: std::time::Duration = std::time::Duration::from_micros(300);
-
 /// Maximum time canonical execution will wait for a single already-in-flight warmer worker on a
 /// multi-million-gas transaction before falling back to executing it directly.
-const IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+const IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Cumulative cap across a single block on time Core 0 may spend waiting for in-flight warmer
 /// workers so multiple conflicting or slow speculative runs cannot stack stalls on warm blocks.
-const BLOCK_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+const BLOCK_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Minimum transaction gas limit worth parking Core 0 on a condvar for an in-flight warmer run;
 /// cheaper transactions execute faster directly than waiting on a cross-thread wake.
-const IN_FLIGHT_WAIT_MIN_GAS: u64 = 300_000;
+const IN_FLIGHT_WAIT_MIN_GAS: u64 = 1_500_000;
 
 /// Minimum worker head-start before Core 0 parks waiting; if a worker just started executing this
 /// slot, running directly on Core 0 avoids conflict risk and wastes less time.
@@ -3991,11 +3988,10 @@ impl WarmedTxs {
         if budget_ns == 0 {
             return None;
         }
-        // Scale wait cap linearly with gas (~0.5 µs per 1,000 gas): short waits for 300k–2M txs
-        // that Core 0 can execute quickly, up to 3 ms for 6M–15M monsters so large non-conflicting
-        // transactions can finish without risking multi-millisecond timeout stalls.
-        let gas_cap = std::time::Duration::from_micros(tx_gas_limit / 2_000)
-            .clamp(IN_FLIGHT_WAIT_MIN_BUDGET, IN_FLIGHT_WAIT_MAX_BUDGET);
+        // At the admission threshold this allows 750 µs. All eligible transactions
+        // share the remaining block budget, including those whose result fails validation.
+        let gas_cap =
+            std::time::Duration::from_micros(tx_gas_limit / 2_000).min(IN_FLIGHT_WAIT_MAX_BUDGET);
         Some(gas_cap.min(std::time::Duration::from_nanos(budget_ns)))
     }
 
@@ -4549,6 +4545,75 @@ const MAX_CONFLICT_REWARMS: u8 = 3;
 /// so high-tx-count blocks never incur O(N^2) lock contention.
 #[cfg(feature = "rayon")]
 const WAVE2_LOOKAHEAD_WINDOW: usize = 128;
+
+/// Minimum gas limit for a tail transaction (`pos >= HEAD_PRE_RECOVER_TXS`) to be pre-launched
+/// on a dedicated worker alongside `head_workers` before full tail sender recovery completes.
+#[cfg(feature = "rayon")]
+const TAIL_MONSTER_PRELAUNCH_MIN_GAS: u64 = 4_000_000;
+
+/// Upper bound on tail signature recoveries inspected while selecting a pre-launch monster so
+/// adversarial blocks full of high-gas head-sender transactions never stall tail recovery.
+#[cfg(feature = "rayon")]
+const MAX_TAIL_MONSTER_SCAN_RECOVERIES: usize = 8;
+
+/// Selects the highest-gas-limit tail transaction with gas limit at least
+/// [`TAIL_MONSTER_PRELAUNCH_MIN_GAS`] (tie-broken by earliest position) whose recovered sender is
+/// not in `head_senders`. Inspects at most [`MAX_TAIL_MONSTER_SCAN_RECOVERIES`] candidates and
+/// respects `should_stop`. Transactions whose sender fails recovery are skipped here so the normal
+/// full-tail recovery path surfaces the exact consensus error.
+#[cfg(feature = "rayon")]
+fn select_tail_monster_prelaunch<'a>(
+    tail_txs: &'a [Transaction],
+    tail_offset: usize,
+    head_senders: &FxHashSet<Address>,
+    crypto: &dyn Crypto,
+    should_stop: &dyn Fn() -> bool,
+) -> Option<WarmUnit<'a>> {
+    if should_stop() {
+        return None;
+    }
+    // Keep only the top MAX_TAIL_MONSTER_SCAN_RECOVERIES candidates in bounded space so large
+    // blocks never allocate or sort an unbounded vector before full-tail recovery starts.
+    let mut top: Vec<(u64, usize, &'a Transaction)> =
+        Vec::with_capacity(MAX_TAIL_MONSTER_SCAN_RECOVERIES + 1);
+    for (offset, tx) in tail_txs.iter().enumerate() {
+        if should_stop() {
+            return None;
+        }
+        let gas = tx.gas_limit();
+        if gas < TAIL_MONSTER_PRELAUNCH_MIN_GAS {
+            continue;
+        }
+        let entry = (gas, tail_offset + offset, tx);
+        let pos_idx = top.partition_point(|&(g, p, _)| {
+            (std::cmp::Reverse(g), p) < (std::cmp::Reverse(entry.0), entry.1)
+        });
+        if pos_idx < MAX_TAIL_MONSTER_SCAN_RECOVERIES {
+            top.insert(pos_idx, entry);
+            if top.len() > MAX_TAIL_MONSTER_SCAN_RECOVERIES {
+                top.pop();
+            }
+        }
+    }
+
+    for (_, pos, tx) in top {
+        if should_stop() {
+            return None;
+        }
+        if let Ok(sender) = tx.sender(crypto)
+            && !head_senders.contains(&sender)
+        {
+            return Some(WarmUnit {
+                sender,
+                txs: vec![tx],
+                positions: vec![pos],
+                split: false,
+                prior_head_sender: false,
+            });
+        }
+    }
+    None
+}
 
 /// Shared sizing helper for the Wave-2 conflict re-warm pool and Wave-1's core reservation.
 #[cfg(feature = "rayon")]
@@ -9125,16 +9190,254 @@ impl LEVM {
             let head_workers = (rayon::current_num_threads() / 3)
                 .clamp(1, 3)
                 .min(head_units.len());
+            let tail_monster_abort = AtomicBool::new(false);
+
+            let warm_prelaunch_unit =
+                |unit: &WarmUnit<'_>,
+                 keep_results: bool,
+                 allow_upfront: bool,
+                 extra_abort: Option<&AtomicBool>,
+                 store_ref: &Arc<dyn Database>,
+                 stack_pool: &mut Vec<Stack>,
+                 memory_pool: &mut Vec<Memory>,
+                 initcode_pool: &mut Vec<InitcodeBuffer>,
+                 substate_pool: &mut Option<Substate>| {
+                    let aborted = || {
+                        head_stopped()
+                            || extra_abort.is_some_and(|flag| flag.load(Ordering::Acquire))
+                    };
+                    if aborted() || results.passed(unit) {
+                        return;
+                    }
+                    let exec_pos = results.executed.load(Ordering::Relaxed);
+                    if unit
+                        .positions
+                        .iter()
+                        .all(|&pos| pos < exec_pos || results.has_warmed(pos))
+                    {
+                        return;
+                    }
+                    // After an up-front discovery the run neither starts nor keeps
+                    // reading once execution has reached the transaction.
+                    let (rounds, upfront) = if allow_upfront {
+                        head_upfront(unit)
+                    } else {
+                        (0, false)
+                    };
+                    // After an up-front discovery, the warming run stops as soon as
+                    // execution reaches the transaction, even inside a loop over state it
+                    // already holds.
+                    let unit_stopped = || {
+                        aborted()
+                            || (upfront
+                                && results
+                                    .read_ahead
+                                    .is_core0_active_or_past(unit.first_position()))
+                    };
+                    let (run_store, used_overlay): (Arc<dyn Database>, bool) = if upfront {
+                        let outcome = Self::discover_heavy_tx_up_front(
+                            results,
+                            unit,
+                            rounds,
+                            store_ref,
+                            &discovery_gas,
+                            &|| aborted() || results.passed(unit),
+                            &mut |view: Arc<DiscoveryDb>, stopped: &(dyn Fn() -> bool + Sync)| {
+                                let mut db = GeneralizedDatabase::new(WarmingStore::wrap(
+                                    view,
+                                    Some(results),
+                                ));
+                                Self::run_tx_in_block_with_cancel(
+                                    unit.txs[0],
+                                    unit.sender,
+                                    &block.header,
+                                    &mut db,
+                                    vm_type,
+                                    base_blob_fee_per_gas,
+                                    &mut Vec::new(),
+                                    &mut Vec::new(),
+                                    &mut Vec::new(),
+                                    &mut None,
+                                    true,
+                                    true,
+                                    crypto,
+                                    evm_config,
+                                    chain_id,
+                                    None,
+                                    Some(stopped),
+                                )
+                            },
+                        );
+                        let run_store = (outcome == UpfrontOutcome::Done)
+                            .then(|| {
+                                WarmingStore::until_reached(
+                                    store_ref.clone(),
+                                    results,
+                                    unit.first_position(),
+                                )
+                            })
+                            .flatten();
+                        let Some(run_store) = run_store else {
+                            return;
+                        };
+                        (run_store, false)
+                    } else if !allow_upfront && unit.txs.len() == 1 && !unit.split {
+                        // Mirror Wave-1's singleton overlay path so tail monsters launched after
+                        // earlier transactions have committed read the latest overlay snapshot.
+                        let cid = results.overlay.commit_id.load(Ordering::Acquire);
+                        if cid > 1 {
+                            (
+                                Arc::new(OverlayDb::new(
+                                    store_ref.clone(),
+                                    results.overlay.clone(),
+                                    cid,
+                                )),
+                                true,
+                            )
+                        } else {
+                            (store_ref.clone(), false)
+                        }
+                    } else {
+                        (store_ref.clone(), false)
+                    };
+                    let mut db = GeneralizedDatabase::new(run_store);
+                    for (tx_in_unit_idx, (tx, &position)) in
+                        unit.txs.iter().zip(&unit.positions).enumerate()
+                    {
+                        if aborted() {
+                            break;
+                        }
+                        let _ = tx.hash(crypto);
+                        if !keep_results {
+                            let _wave1_unchecked_watch = ReadAheadWatch::start_wave1(results, None);
+                            let _ = Self::run_tx_in_block_with_cancel(
+                                tx,
+                                unit.sender,
+                                &block.header,
+                                &mut db,
+                                vm_type,
+                                base_blob_fee_per_gas,
+                                stack_pool,
+                                memory_pool,
+                                initcode_pool,
+                                substate_pool,
+                                true,
+                                unit.split,
+                                crypto,
+                                evm_config,
+                                chain_id,
+                                None,
+                                Some(&unit_stopped),
+                            );
+                            continue;
+                        }
+                        let in_flight = results.try_begin_in_flight(position);
+                        let trigger_position = (allow_upfront
+                            && unit.txs.len() == 1
+                            && !unit.split
+                            && tx.gas_limit() >= HEAVY_UNIT_GAS
+                            && in_flight.is_some())
+                        .then_some(position);
+                        let _wave1_ra_watch =
+                            ReadAheadWatch::start_wave1(results, trigger_position);
+                        let coinbase_before = coinbase_balance(&mut db, block.header.coinbase).ok();
+                        db.tx_reads = Some(TxReads::default());
+                        let result = Self::run_tx_in_block_with_cancel(
+                            tx,
+                            unit.sender,
+                            &block.header,
+                            &mut db,
+                            vm_type,
+                            base_blob_fee_per_gas,
+                            stack_pool,
+                            memory_pool,
+                            initcode_pool,
+                            substate_pool,
+                            false,
+                            false,
+                            crypto,
+                            evm_config,
+                            chain_id,
+                            None,
+                            Some(&unit_stopped),
+                        );
+                        match result {
+                            Ok(Ok(report)) => {
+                                if extra_abort.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                                    drop(in_flight);
+                                    db.tx_reads = None;
+                                    break;
+                                }
+                                let base_is_parent_store = !used_overlay && tx_in_unit_idx == 0;
+                                let captured = coinbase_before.and_then(|cb| {
+                                    WarmedTx::capture(
+                                        &mut db,
+                                        report,
+                                        unit.sender,
+                                        block.header.coinbase,
+                                        cb,
+                                        base_is_parent_store,
+                                        None,
+                                        crypto,
+                                    )
+                                });
+                                if let Some(guard) = in_flight {
+                                    guard.finish(captured);
+                                }
+                                db.tx_reads = None;
+                            }
+                            Ok(Err(VMError::TxValidation(err)))
+                                if matches!(
+                                    err.as_ref(),
+                                    TxValidationError::InsufficientAccountFunds
+                                        | TxValidationError::NonceMismatch { .. }
+                                ) =>
+                            {
+                                drop(in_flight);
+                                results.mark_needs_overlay_warm(position);
+                                db.tx_reads = None;
+                                let _wave1_unchecked_watch =
+                                    ReadAheadWatch::start_wave1(results, None);
+                                // Skip both balance and nonce validation on this storage-warming
+                                // fallback (results are never captured) so transactions whose
+                                // sender was both funded and nonce-bumped by an earlier tx
+                                // (e.g. EIP-7702) still warm contract storage.
+                                let _ = Self::run_tx_in_block_with_cancel(
+                                    tx,
+                                    unit.sender,
+                                    &block.header,
+                                    &mut db,
+                                    vm_type,
+                                    base_blob_fee_per_gas,
+                                    stack_pool,
+                                    memory_pool,
+                                    initcode_pool,
+                                    substate_pool,
+                                    true,
+                                    true,
+                                    crypto,
+                                    evm_config,
+                                    chain_id,
+                                    None,
+                                    Some(&unit_stopped),
+                                );
+                            }
+                            _ => {
+                                drop(in_flight);
+                                db.tx_reads = None;
+                            }
+                        }
+                    }
+                };
 
             rayon::scope(|outer_scope| -> Result<(), EvmError> {
+                // Start head workers first so `0..32` warming begins immediately with zero delay.
                 for _ in 0..head_workers {
                     let head_units_ref = &head_units;
                     let head_first_split_ref = &head_first_split;
                     let head_next_ref = &head_next;
-                    let head_stopped_ref = &head_stopped;
                     let head_store_ref = head_store.clone();
-                    let head_upfront_ref = &head_upfront;
-                    let discovery_gas_ref = &discovery_gas;
+                    let warm_fn = &warm_prelaunch_unit;
                     outer_scope.spawn(move |_| {
                         let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
                         let mut memory_pool = Vec::with_capacity(1);
@@ -9145,204 +9448,60 @@ impl LEVM {
                             let Some(unit) = head_units_ref.get(idx) else {
                                 break;
                             };
-                            if head_stopped_ref() || results.passed(unit) {
-                                continue;
-                            }
-                            let exec_pos = results.executed.load(Ordering::Relaxed);
-                            if unit
-                                .positions
-                                .iter()
-                                .all(|&pos| pos < exec_pos || results.has_warmed(pos))
-                            {
-                                continue;
-                            }
                             let keep_results = !unit.split
                                 || head_first_split_ref.get(&unit.sender)
                                     == Some(&unit.first_position());
-                            // After an up-front discovery the run neither starts nor keeps
-                            // reading once execution has reached the transaction.
-                            let (rounds, upfront) = head_upfront_ref(unit);
-                            // After an up-front discovery, the warming run stops as soon as
-                            // execution reaches the transaction, even inside a loop over state it
-                            // already holds.
-                            let unit_stopped = || {
-                                head_stopped_ref()
-                                    || (upfront
-                                        && results
-                                            .read_ahead
-                                            .is_core0_active_or_past(unit.first_position()))
-                            };
-                            let run_store = if upfront {
-                                let outcome = Self::discover_heavy_tx_up_front(
-                                    results,
-                                    unit,
-                                    rounds,
-                                    &head_store_ref,
-                                    discovery_gas_ref,
-                                    &|| head_stopped_ref() || results.passed(unit),
-                                    &mut |view: Arc<DiscoveryDb>,
-                                          stopped: &(dyn Fn() -> bool + Sync)| {
-                                        let mut db = GeneralizedDatabase::new(WarmingStore::wrap(
-                                            view,
-                                            Some(results),
-                                        ));
-                                        Self::run_tx_in_block_with_cancel(
-                                            unit.txs[0],
-                                            unit.sender,
-                                            &block.header,
-                                            &mut db,
-                                            vm_type,
-                                            base_blob_fee_per_gas,
-                                            &mut Vec::new(),
-                                            &mut Vec::new(),
-                                            &mut Vec::new(),
-                                            &mut None,
-                                            true,
-                                            true,
-                                            crypto,
-                                            evm_config,
-                                            chain_id,
-                                            None,
-                                            Some(stopped),
-                                        )
-                                    },
-                                );
-                                let run_store = (outcome == UpfrontOutcome::Done)
-                                    .then(|| {
-                                        WarmingStore::until_reached(
-                                            head_store_ref.clone(),
-                                            results,
-                                            unit.first_position(),
-                                        )
-                                    })
-                                    .flatten();
-                                let Some(run_store) = run_store else {
-                                    continue;
-                                };
-                                run_store
-                            } else {
-                                head_store_ref.clone()
-                            };
-                            let mut db = GeneralizedDatabase::new(run_store);
-                            for (tx_in_unit_idx, (tx, &position)) in
-                                unit.txs.iter().zip(&unit.positions).enumerate()
-                            {
-                                if head_stopped_ref() {
-                                    break;
-                                }
-                                let _ = tx.hash(crypto);
-                                if !keep_results {
-                                    let _wave1_unchecked_watch =
-                                        ReadAheadWatch::start_wave1(results, None);
-                                    let _ = Self::run_tx_in_block_with_cancel(
-                                        tx,
-                                        unit.sender,
-                                        &block.header,
-                                        &mut db,
-                                        vm_type,
-                                        base_blob_fee_per_gas,
-                                        &mut stack_pool,
-                                        &mut memory_pool,
-                                        &mut initcode_pool,
-                                        &mut substate_pool,
-                                        true,
-                                        unit.split,
-                                        crypto,
-                                        evm_config,
-                                        chain_id,
-                                        None,
-                                        Some(&unit_stopped),
-                                    );
-                                    continue;
-                                }
-                                let in_flight = results.try_begin_in_flight(position);
-                                let trigger_position = (unit.txs.len() == 1
-                                    && !unit.split
-                                    && tx.gas_limit() >= HEAVY_UNIT_GAS
-                                    && in_flight.is_some())
-                                .then_some(position);
-                                let _wave1_ra_watch =
-                                    ReadAheadWatch::start_wave1(results, trigger_position);
-                                let coinbase_before =
-                                    coinbase_balance(&mut db, block.header.coinbase).ok();
-                                db.tx_reads = Some(TxReads::default());
-                                let result = Self::run_tx_in_block_with_cancel(
-                                    tx,
-                                    unit.sender,
-                                    &block.header,
-                                    &mut db,
-                                    vm_type,
-                                    base_blob_fee_per_gas,
-                                    &mut stack_pool,
-                                    &mut memory_pool,
-                                    &mut initcode_pool,
-                                    &mut substate_pool,
-                                    false,
-                                    false,
-                                    crypto,
-                                    evm_config,
-                                    chain_id,
-                                    None,
-                                    Some(&unit_stopped),
-                                );
-                                match result {
-                                    Ok(Ok(report)) => {
-                                        let base_is_parent_store = tx_in_unit_idx == 0;
-                                        let captured = coinbase_before.and_then(|cb| {
-                                            WarmedTx::capture(
-                                                &mut db,
-                                                report,
-                                                unit.sender,
-                                                block.header.coinbase,
-                                                cb,
-                                                base_is_parent_store,
-                                                None,
-                                                crypto,
-                                            )
-                                        });
-                                        if let Some(guard) = in_flight {
-                                            guard.finish(captured);
-                                        }
-                                        db.tx_reads = None;
-                                    }
-                                    Ok(Err(VMError::TxValidation(err)))
-                                        if matches!(
-                                            err.as_ref(),
-                                            TxValidationError::InsufficientAccountFunds
-                                        ) =>
-                                    {
-                                        drop(in_flight);
-                                        results.mark_needs_overlay_warm(position);
-                                        db.tx_reads = None;
-                                        let _wave1_unchecked_watch =
-                                            ReadAheadWatch::start_wave1(results, None);
-                                        let _ = Self::run_tx_in_block_with_cancel(
-                                            tx,
-                                            unit.sender,
-                                            &block.header,
-                                            &mut db,
-                                            vm_type,
-                                            base_blob_fee_per_gas,
-                                            &mut stack_pool,
-                                            &mut memory_pool,
-                                            &mut initcode_pool,
-                                            &mut substate_pool,
-                                            true,
-                                            unit.split,
-                                            crypto,
-                                            evm_config,
-                                            chain_id,
-                                            None,
-                                            Some(&unit_stopped),
-                                        );
-                                    }
-                                    _ => {
-                                        drop(in_flight);
-                                        db.tx_reads = None;
-                                    }
-                                }
-                            }
+                            warm_fn(
+                                unit,
+                                keep_results,
+                                true,
+                                None,
+                                &head_store_ref,
+                                &mut stack_pool,
+                                &mut memory_pool,
+                                &mut initcode_pool,
+                                &mut substate_pool,
+                            );
                         }
+                    });
+                }
+
+                // Dedicate one independent worker to pre-launch the largest multi-Mgas tail
+                // monster alongside `head_workers` + full-tail sender recovery so it finishes
+                // warming before Core 0 reaches it without displacing `0..32` head transactions
+                // or queuing other tail monsters behind it.
+                let tail_monster = if rayon::current_num_threads() >= 4 {
+                    select_tail_monster_prelaunch(
+                        &txs[HEAD_PRE_RECOVER_TXS..],
+                        HEAD_PRE_RECOVER_TXS,
+                        &head_senders,
+                        crypto,
+                        &head_stopped,
+                    )
+                } else {
+                    None
+                };
+                let prelaunch_pos = tail_monster.as_ref().map(WarmUnit::first_position);
+                if let Some(unit) = tail_monster {
+                    let head_store_ref = head_store.clone();
+                    let warm_fn = &warm_prelaunch_unit;
+                    let abort_ref = &tail_monster_abort;
+                    outer_scope.spawn(move |_| {
+                        let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+                        let mut memory_pool = Vec::with_capacity(1);
+                        let mut initcode_pool = Vec::new();
+                        let mut substate_pool: Option<Substate> = None;
+                        warm_fn(
+                            &unit,
+                            true,
+                            false,
+                            Some(abort_ref),
+                            &head_store_ref,
+                            &mut stack_pool,
+                            &mut memory_pool,
+                            &mut initcode_pool,
+                            &mut substate_pool,
+                        );
                     });
                 }
 
@@ -9362,14 +9521,32 @@ impl LEVM {
                     &txs_with_sender[HEAD_PRE_RECOVER_TXS..],
                     HEAD_PRE_RECOVER_TXS,
                 );
-                for unit in &mut raw_tail_units {
+                // Coordinate exclusive ownership with Wave-1:
+                // - A singleton pre-launched monster is removed from `raw_tail_units` so Wave-1
+                //   never duplicates its up-front discovery or execution.
+                // - If its sender turns out to have multiple tail transactions, abort the
+                //   pre-launch worker so Wave-1 owns the whole sender group in strict nonce order
+                //   and mark the pre-launched position for Wave-2 overlay re-warming in case
+                //   Wave-1 observes the in-flight claim during the abort handoff.
+                raw_tail_units.retain_mut(|unit| {
                     if head_senders.contains(&unit.sender) {
                         unit.prior_head_sender = true;
                         for &pos in &unit.positions {
                             results.mark_needs_overlay_warm(pos);
                         }
+                        return true;
                     }
-                }
+                    if let Some(mpos) = prelaunch_pos {
+                        if unit.positions.len() == 1 && unit.positions[0] == mpos {
+                            return false;
+                        }
+                        if unit.positions.contains(&mpos) {
+                            tail_monster_abort.store(true, Ordering::Release);
+                            results.mark_needs_overlay_warm(mpos);
+                        }
+                    }
+                    true
+                });
                 let tail_units =
                     split_warm_monster_sender_groups(raw_tail_units, block.header.gas_limit);
 
@@ -14514,11 +14691,17 @@ mod reuse_tests {
         // Case 5: lightweight txs (< IN_FLIGHT_WAIT_MIN_GAS) never park waiting even with a
         // fresh positive block wait budget, while heavy txs scale linearly with gas and respect
         // both per-tx and block caps.
-        let fresh = WarmedTxs::new(1);
+        let fresh = WarmedTxs::new(2);
+        assert_eq!(
+            fresh.wait_budget_ns_left.load(Ordering::Relaxed),
+            1_000_000,
+            "fresh block wait budget should start at 1 ms"
+        );
         assert_eq!(fresh.wait_timeout_for(21_000), None);
+        assert_eq!(fresh.wait_timeout_for(IN_FLIGHT_WAIT_MIN_GAS - 1), None);
         assert_eq!(
             fresh.wait_timeout_for(IN_FLIGHT_WAIT_MIN_GAS),
-            Some(IN_FLIGHT_WAIT_MIN_BUDGET)
+            Some(std::time::Duration::from_micros(750))
         );
         assert_eq!(
             fresh.wait_timeout_for(2_000_000),
@@ -14528,15 +14711,32 @@ mod reuse_tests {
             fresh.wait_timeout_for(30_000_000),
             Some(IN_FLIGHT_WAIT_MAX_BUDGET)
         );
-        fresh
-            .wait_budget_ns_left
-            .store(1_000_000, Ordering::Relaxed);
+        fresh.wait_budget_ns_left.store(250_000, Ordering::Relaxed);
         assert_eq!(
             fresh.wait_timeout_for(8_000_000),
-            Some(std::time::Duration::from_millis(1))
+            Some(std::time::Duration::from_micros(250))
         );
         fresh.wait_budget_ns_left.store(0, Ordering::Relaxed);
         assert_eq!(fresh.wait_timeout_for(8_000_000), None);
+
+        // Case 5b: a full 1 ms timeout on one slot exhausts the shared 1 ms block budget so a
+        // second eligible slot in the same block never parks on its condvar.
+        let shared = WarmedTxs::new(2);
+        let _guard_s0 = shared.try_begin_in_flight(0).unwrap();
+        let _guard_s1 = shared.try_begin_in_flight(1).unwrap();
+        {
+            let past = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(10))
+                .unwrap_or_else(std::time::Instant::now);
+            shared.slots[0].slot.lock().unwrap().in_flight_started = Some(past);
+            shared.slots[1].slot.lock().unwrap().in_flight_started = Some(past);
+        }
+        assert!(shared.take_or_wait(0, 8_000_000).is_none());
+        assert!(shared.slots[0].waiters.load(Ordering::Acquire) >= 1);
+        assert_eq!(shared.wait_budget_ns_left.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.wait_timeout_for(8_000_000), None);
+        assert!(shared.take_or_wait(1, 8_000_000).is_none());
+        assert_eq!(shared.slots[1].waiters.load(Ordering::Acquire), 0);
 
         // Case 6: freshly-started in-flight slot (< IN_FLIGHT_MIN_ELAPSED) bails out immediately
         // without blocking Core 0 or consuming block wait budget. Pin `in_flight_started` ahead
@@ -16798,5 +16998,80 @@ mod read_ahead_retry_tests {
                 .is_err()
         );
         assert_eq!(reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn select_tail_monster_prelaunch_filters_sorts_and_caps() {
+        let make_tx = |gas_limit: u64, key_byte: u8| -> (Transaction, Address) {
+            let tx = signed_call(key_byte, Address::zero(), gas_limit);
+            let sender = tx.sender(&NativeCrypto).unwrap();
+            (tx, sender)
+        };
+
+        // Outranking exclusions: invalid signature (11M) and head sender (10M) both rank above
+        // sender_a (6M), proving both filters run before selection succeeds. Tie-break on equal
+        // gas picks the earlier position (pos 34 vs pos 35).
+        let invalid_sig = call(Address::zero(), 11_000_000);
+        let (head_tx, head_sender) = make_tx(10_000_000, 1);
+        let (below_thresh, _) = make_tx(TAIL_MONSTER_PRELAUNCH_MIN_GAS - 1, 2);
+        let (m_6m_early, sender_a) = make_tx(6_000_000, 3);
+        let (m_6m_late, _sender_b) = make_tx(6_000_000, 4);
+        let (m_5m_c, _sender_c) = make_tx(5_000_000, 5);
+
+        let tail_txs = [
+            below_thresh,
+            m_5m_c,
+            m_6m_early,
+            m_6m_late,
+            head_tx,
+            invalid_sig,
+        ];
+        let mut head_senders = FxHashSet::default();
+        head_senders.insert(head_sender);
+
+        let selected =
+            select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| false)
+                .expect("expected monster selection");
+        assert_eq!(selected.sender, sender_a);
+        assert_eq!(selected.positions, vec![34]);
+
+        // Below-threshold-only slice returns None.
+        let small_only = [signed_call(
+            6,
+            Address::zero(),
+            TAIL_MONSTER_PRELAUNCH_MIN_GAS - 1,
+        )];
+        assert!(
+            select_tail_monster_prelaunch(&small_only, 32, &head_senders, &NativeCrypto, &|| false)
+                .is_none()
+        );
+
+        // Adversarial scan cap: MAX_TAIL_MONSTER_SCAN_RECOVERIES higher-gas head-sender
+        // transactions stop the scan before reaching a lower-gas non-head candidate.
+        let mut adversarial: Vec<Transaction> = (0..MAX_TAIL_MONSTER_SCAN_RECOVERIES)
+            .map(|_| signed_call(1, Address::zero(), 12_000_000))
+            .collect();
+        adversarial.push(signed_call(7, Address::zero(), 5_000_000));
+        assert!(
+            select_tail_monster_prelaunch(&adversarial, 32, &head_senders, &NativeCrypto, &|| {
+                false
+            },)
+            .is_none()
+        );
+
+        // Cancellation halts selection immediately (both before and mid-scan).
+        assert!(
+            select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| true)
+                .is_none()
+        );
+        let calls = std::cell::Cell::new(0usize);
+        assert!(
+            select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| {
+                let n = calls.get();
+                calls.set(n + 1);
+                n >= 2
+            })
+            .is_none()
+        );
     }
 }
