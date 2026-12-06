@@ -1113,6 +1113,11 @@ pub struct Store {
     /// it while its blocking write still runs. An update that starts with the flag clear and
     /// writes none takes no lock, and never clears the flag.
     marker_write: Arc<Mutex<()>>,
+    /// Forkchoice-update writes in flight that started with `marker_may_exist` clear and so
+    /// neither read nor handle the marker. A write that adds a marker sets the flag and then
+    /// waits for this to reach zero before it writes: a cancelled update (which no longer
+    /// holds the forkchoice lock) cannot commit, unaware of the marker, after it.
+    unguarded_writes: Arc<AtomicUsize>,
 
     /// Signalled when an input of the node's sync status may have changed: the
     /// canonical head, the sync target, the executed head or the synced flag.
@@ -2673,12 +2678,23 @@ impl Store {
         let journal_pruning_paused = self.journal_pruning_paused.clone();
         let marker_may_exist = self.marker_may_exist.clone();
         let marker_write = self.marker_write.clone();
+        let unguarded_writes = self.unguarded_writes.clone();
         tokio::task::spawn_blocking(move || {
-            // See `marker_write`.
-            let marker_guarded =
-                reorg_marker.is_some() || marker_may_exist.load(Ordering::Acquire);
+            // See `marker_write` and `unguarded_writes`. Counted before the flag is read
+            // (both sequentially consistent): either this write sees a marker writer's flag,
+            // or that writer sees this write in flight and waits for it.
+            let unguarded = UnguardedWrite::enter(&unguarded_writes);
+            let marker_guarded = reorg_marker.is_some() || marker_may_exist.load(Ordering::SeqCst);
+            let _unguarded = (!marker_guarded).then_some(unguarded);
             let _marker_write = marker_guarded
                 .then(|| marker_write.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            if reorg_marker.is_some() {
+                marker_may_exist.store(true, Ordering::SeqCst);
+                // Its own count was dropped above, as guarded.
+                while unguarded_writes.load(Ordering::SeqCst) != 0 {
+                    std::thread::yield_now();
+                }
+            }
             let mut txn = db.begin_write()?;
 
             // The deep-reorg marker (see `crate::reorg_marker`): written by a deep reorg,
@@ -2692,9 +2708,8 @@ impl Store {
             };
             let (mut fate, mut pinned) = match reorg_marker {
                 Some(marker) => {
-                    // Set before the write: a set flag with no marker costs a read later,
-                    // a clear flag with a marker would lose it.
-                    marker_may_exist.store(true, Ordering::Release);
+                    // The flag was set above, before the write: a set flag with no marker
+                    // costs a read later, a clear flag with a marker would lose it.
                     txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
                     (MarkerFate::Written, Some(marker))
                 }
@@ -3199,6 +3214,7 @@ impl Store {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), StoreError> {
+        refuse_marker_write(table, &key)?;
         let backend = self.backend.clone();
         let mut txn = backend.begin_write()?;
         txn.put(table, &key, &value)?;
@@ -3213,6 +3229,7 @@ impl Store {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), StoreError> {
+        refuse_marker_write(table, &key)?;
         let backend = self.backend.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -3257,6 +3274,9 @@ impl Store {
         table: &'static str,
         batch_ops: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), StoreError> {
+        for (key, _) in &batch_ops {
+            refuse_marker_write(table, key)?;
+        }
         let backend = self.backend.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -3274,6 +3294,9 @@ impl Store {
         table: &'static str,
         batch_ops: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), StoreError> {
+        for (key, _) in &batch_ops {
+            refuse_marker_write(table, key)?;
+        }
         let backend = self.backend.clone();
         let mut txn = backend.begin_write()?;
         txn.put_batch(table, batch_ops)?;
@@ -3717,6 +3740,7 @@ impl Store {
             overlay_installed: Arc::new(AtomicBool::new(false)),
             marker_may_exist: Arc::new(AtomicBool::new(initial_marker_may_exist)),
             marker_write: Arc::new(Mutex::new(())),
+            unguarded_writes: Arc::new(AtomicUsize::new(0)),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
             background_threads: Default::default(),
         };
@@ -6464,6 +6488,10 @@ impl Store {
 
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         let previous = std::mem::replace(&mut *guard, Arc::new(fresh));
+        // Again, with the gate held: a forkchoice update that took the gate during the
+        // rendezvous may have cleared the flag, finding no overlay yet. Clears also take the
+        // gate, so none can come between this and the overlay going live.
+        self.overlay_installed.store(true, Ordering::SeqCst);
         *self
             .superseded_reorg_cache
             .lock()
@@ -6670,6 +6698,8 @@ impl Store {
         // with an overlay installed is the held reconciliation).
         if let Some(previous) = superseded {
             *guard = previous;
+            // The restored cache has an overlay (only one is kept as superseded).
+            self.overlay_installed.store(true, Ordering::SeqCst);
             return Ok(());
         }
         let threshold = guard.commit_threshold();
@@ -7395,6 +7425,33 @@ fn collect_state_trie_changes(state_trie: &mut Trie) -> (H256, Vec<TrieNode>) {
 /// empty-trie root when there is no row or an empty state wrote its `RLP_NULL` there, and
 /// otherwise the hash of the root node the row holds.
 /// The canonical block at `number`, if it has state root `state_root`.
+/// One forkchoice-update write counted in `Store::unguarded_writes` until dropped.
+struct UnguardedWrite<'a>(&'a AtomicUsize);
+
+impl<'a> UnguardedWrite<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for UnguardedWrite<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The deep-reorg marker is written only by a forkchoice update, which keeps
+/// `Store::marker_may_exist` in step with it; a raw write would leave the flag clear.
+fn refuse_marker_write(table: &str, key: &[u8]) -> Result<(), StoreError> {
+    if table == MISC_VALUES && key == DEEP_REORG_MARKER_KEY {
+        return Err(StoreError::Custom(
+            "the deep-reorg marker is written only by a forkchoice update".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn canonical_block_with_root(
     view: &dyn StorageReadView,
     number: BlockNumber,
