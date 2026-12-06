@@ -49,6 +49,11 @@ env:
   # Count out-of-memory and hangs as crashes, not as slow runs. Each target also takes
   # its dictionary: rpc.dict for rpc_request, rlp.dict for the others.
   LIBFUZZER_FLAGS: "-rss_limit_mb=2048 -timeout=10 -print_final_stats=1"
+  # LEVM's default tail-call interpreter (`extern "rust-preserve-none"`, #7774) does not
+  # compile under AddressSanitizer's use-after-return instrumentation: its dynamic allocas
+  # need a stack realignment that calling convention does not support. Turning that one
+  # check off keeps ASan's other checks; cargo-fuzz appends its own flags to these.
+  RUSTFLAGS: "-Cllvm-args=-asan-use-after-return=never"
 
 jobs:
   pr:

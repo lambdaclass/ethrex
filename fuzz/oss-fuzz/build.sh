@@ -10,6 +10,8 @@ cd "$SRC/ethrex/fuzz"
 # local and CI runs, which the image does not have.
 rm -f rust-toolchain.toml
 
+# LEVM's tail-call interpreter does not compile under ASan's use-after-return check.
+export RUSTFLAGS="${RUSTFLAGS:-} -Cllvm-args=-asan-use-after-return=never"
 cargo fuzz build -O --debug-assertions
 
 bin_dir=target/x86_64-unknown-linux-gnu/release

@@ -57,6 +57,8 @@ never need nightly. With [rustup]:
 ```bash
 cargo install cargo-fuzz --version 0.13.2 --locked
 cd fuzz
+# LEVM's tail-call interpreter does not compile under ASan's use-after-return check.
+export RUSTFLAGS="-Cllvm-args=-asan-use-after-return=never"
 cargo fuzz list
 # Fuzz one target for 10 minutes. Out-of-memory (2 GiB) and 10 s hangs count as crashes.
 cargo fuzz run p2p_message corpus/p2p_message seeds/p2p_message -- \
