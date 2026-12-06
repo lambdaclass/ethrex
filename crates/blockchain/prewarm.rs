@@ -483,6 +483,9 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // mirroring execute_block_pipeline: StoreVmDatabase(StateView) -> CachingDatabase.
     // Pinning ensures a concurrent commit or reorg cannot expose newer disk state if
     // execution later wraps this cache in `DirectFlatView` and a flat entry evicts.
+    // Capture the trie commit generation BEFORE any reads can populate `cache` so merkleization
+    // can verify no disk commit overlapped the live point reads handed over in `PrewarmedEntry`.
+    let commit_generation = blockchain.storage.trie_commit_generation();
     let vm_db = match StoreVmDatabase::new_with_unshared_state_view(
         blockchain.storage.clone(),
         parent.clone(),
@@ -523,6 +526,8 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             fork: warmed_fork,
             cache: cache.clone(),
             flat_view,
+            commit_generation,
+            #[cfg(feature = "rayon")]
             prewarmed_txs: prewarmed_txs.clone(),
         });
     }
