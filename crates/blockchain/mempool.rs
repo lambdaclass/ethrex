@@ -1815,13 +1815,28 @@ impl Mempool {
         Ok(tx)
     }
 
-    pub fn get_nonce(&self, address: &Address) -> Result<Option<u64>, MempoolError> {
-        Ok(self
+    /// Returns the nonce that follows the sender's pool transactions with consecutive nonces
+    /// from `account_nonce`, or `None` when the pool holds no transaction with that nonce.
+    ///
+    /// A transaction after a nonce gap cannot be included before the gap is filled, so it does
+    /// not advance the pending nonce.
+    pub fn get_nonce(
+        &self,
+        address: &Address,
+        account_nonce: u64,
+    ) -> Result<Option<u64>, MempoolError> {
+        let mut next = account_nonce;
+        for ((_address, nonce), _hash) in self
             .read()?
             .txs_by_sender_nonce
-            .range((*address, 0)..=(*address, u64::MAX))
-            .last()
-            .map(|((_address, nonce), _hash)| nonce + 1))
+            .range((*address, account_nonce)..=(*address, u64::MAX))
+        {
+            if *nonce != next {
+                break;
+            }
+            next = next.saturating_add(1);
+        }
+        Ok((next != account_nonce).then_some(next))
     }
 
     /// Returns the sum of `cost_without_base_fee()` for every pending
@@ -2825,6 +2840,28 @@ mod tests {
             .unwrap();
         assert_eq!(new_transactions.try_recv(), Ok((public, public_tx)));
         assert!(new_transactions.try_recv().is_err());
+    }
+
+    #[test]
+    fn get_nonce_stops_at_nonce_gap() {
+        let mempool = Mempool::new(100);
+        let sender = Address::from_low_u64_be(1);
+        for (i, nonce) in [3u64, 5, 6, 8].into_iter().enumerate() {
+            mempool
+                .add_transaction(
+                    H256::from_low_u64_be(i as u64 + 1),
+                    sender,
+                    dummy_mempool_tx(sender, nonce),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        // Nonce 3 is stale, 5 and 6 follow the account nonce, 8 is after the gap at 7.
+        assert_eq!(mempool.get_nonce(&sender, 5).unwrap(), Some(7));
+        assert_eq!(mempool.get_nonce(&sender, 4).unwrap(), None);
+        assert_eq!(mempool.get_nonce(&sender, 7).unwrap(), None);
+        assert_eq!(mempool.get_nonce(&sender, 8).unwrap(), Some(9));
     }
 
     #[test]
