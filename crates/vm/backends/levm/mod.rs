@@ -3644,7 +3644,14 @@ struct InFlightGuard<'a> {
 
 #[cfg(feature = "rayon")]
 impl<'a> InFlightGuard<'a> {
-    fn finish(mut self, warmed: Option<WarmedTx>) {
+    fn finish(self, warmed: Option<WarmedTx>) {
+        self.finish_if_not_aborted(warmed, None);
+    }
+
+    /// Completes an in-flight warm slot, serializing any `abort` check under the slot mutex so a
+    /// concurrent revocation (`tail_monster_abort.store(true, Release)` + `mark_needs_overlay_warm`)
+    /// cannot race with publication and lose the Wave-2 rewarm marker.
+    fn finish_if_not_aborted(mut self, warmed: Option<WarmedTx>, abort: Option<&AtomicBool>) {
         self.completed = true;
         if let Some(entry) = self.results.slots.get(self.position) {
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3654,7 +3661,8 @@ impl<'a> InFlightGuard<'a> {
             slot.in_flight = false;
             slot.in_flight_started = None;
             entry.in_flight.store(false, Ordering::Release);
-            if let Some(warmed) = warmed {
+            let aborted = abort.is_some_and(|flag| flag.load(Ordering::Acquire));
+            if !aborted && let Some(warmed) = warmed {
                 slot.tx = Some(warmed);
                 slot.needs_overlay_warm = false;
             }
@@ -9576,7 +9584,7 @@ impl LEVM {
                                     )
                                 });
                                 if let Some(guard) = in_flight {
-                                    guard.finish(captured);
+                                    guard.finish_if_not_aborted(captured, extra_abort);
                                 }
                                 db.tx_reads = None;
                             }
@@ -17634,5 +17642,74 @@ mod read_ahead_retry_tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn in_flight_finish_if_not_aborted_preserves_overlay_rewarm_marker() {
+        let make_dummy_tx = || WarmedTx {
+            sender_nonce: Some(0),
+            account_reads: Vec::new(),
+            slot_reads: Vec::new(),
+            accounts: Vec::new(),
+            slots: Vec::new(),
+            codes: Vec::new(),
+            coinbase_credit: U256::zero(),
+            coinbase_touch: None,
+            env_reads: BlockEnvReads::default(),
+            cold_checked_addresses: Vec::new(),
+            prewarm_env: None,
+            base_is_parent_store: true,
+            logs_bloom: None,
+            report: ExecutionReport {
+                result: TxResult::Success,
+                gas_used: 21_000,
+                gas_spent: 21_000,
+                gas_refunded: 0,
+                state_gas_used: 0,
+                output: Bytes::new(),
+                logs: Vec::new(),
+                payer_address: None,
+                frame_results: None,
+            },
+        };
+
+        // Ordering 1: revocation + overlay-rewarm marking before finish_if_not_aborted.
+        let warmed = WarmedTxs::new(4);
+        let abort = AtomicBool::new(false);
+        let guard = warmed
+            .try_begin_in_flight(1)
+            .expect("slot 1 should be claimable");
+        abort.store(true, Ordering::Release);
+        warmed.mark_needs_overlay_warm(1);
+        guard.finish_if_not_aborted(Some(make_dummy_tx()), Some(&abort));
+        {
+            let slot = warmed.slots[1].slot.lock().unwrap();
+            assert!(!slot.in_flight);
+            assert!(slot.tx.is_none(), "aborted pre-launch must not publish tx");
+            assert!(
+                slot.needs_overlay_warm,
+                "aborted pre-launch must preserve Wave-2 overlay rewarm marker"
+            );
+            assert!(warmed.slots[1].ready_for_wave2.load(Ordering::Acquire));
+        }
+
+        // Ordering 2: finish_if_not_aborted before revocation + overlay-rewarm marking.
+        let abort2 = AtomicBool::new(false);
+        let guard2 = warmed
+            .try_begin_in_flight(2)
+            .expect("slot 2 should be claimable");
+        guard2.finish_if_not_aborted(Some(make_dummy_tx()), Some(&abort2));
+        abort2.store(true, Ordering::Release);
+        warmed.mark_needs_overlay_warm(2);
+        {
+            let slot = warmed.slots[2].slot.lock().unwrap();
+            assert!(!slot.in_flight);
+            assert!(slot.tx.is_some());
+            assert!(
+                slot.needs_overlay_warm,
+                "post-finish revocation must mark slot for Wave-2 overlay rewarm"
+            );
+            assert!(warmed.slots[2].ready_for_wave2.load(Ordering::Acquire));
+        }
     }
 }

@@ -367,10 +367,15 @@ struct ShardQueue {
     handoff_notifies: AtomicUsize,
 }
 
+/// Maximum consecutive foreground shards drained while eligible speculative work is waiting
+/// before granting one speculative shard so non-cancellable speculative callers cannot starve.
+const MAX_CONSECUTIVE_FOREGROUND_BEFORE_SPECULATIVE: usize = 16;
+
 struct ShardSlots {
-    /// Foreground flat-KV / code reads, always drained before `speculative`.
+    /// Foreground flat-KV / code reads, drained ahead of `speculative` with bounded fairness.
     foreground: std::collections::VecDeque<ShardRead>,
-    /// Best-effort trie-node warming shards, drained when no foreground shard is waiting and
+    /// Best-effort trie-node warming shards, drained when no foreground shard is waiting (or
+    /// after `MAX_CONSECUTIVE_FOREGROUND_BEFORE_SPECULATIVE` foreground pops) and
     /// `speculative_running < speculative_worker_limit(started)`.
     speculative: std::collections::VecDeque<QueuedSpeculative>,
     /// Foreground room held by batches building their next shard.
@@ -379,6 +384,8 @@ struct ShardSlots {
     speculative_held: usize,
     /// Speculative shards currently executing on worker threads.
     speculative_running: usize,
+    /// Consecutive foreground shards popped while eligible speculative work was queued.
+    consecutive_foreground: usize,
     #[cfg(test)]
     closed: bool,
 }
@@ -392,7 +399,29 @@ enum PoppedShard {
 
 impl ShardSlots {
     fn pop_next(&mut self, max_speculative_running: usize) -> PoppedShard {
+        let speculative_eligible =
+            self.speculative_running < max_speculative_running && !self.speculative.is_empty();
+        if speculative_eligible
+            && self.consecutive_foreground >= MAX_CONSECUTIVE_FOREGROUND_BEFORE_SPECULATIVE
+            && let Some(spec) = self.speculative.pop_front()
+        {
+            self.consecutive_foreground = 0;
+            if spec
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            {
+                return PoppedShard::Expired(spec.read);
+            }
+            self.speculative_running += 1;
+            return PoppedShard::Speculative(spec.read);
+        }
         if let Some(read) = self.foreground.pop_front() {
+            if speculative_eligible {
+                self.consecutive_foreground = self.consecutive_foreground.saturating_add(1);
+            } else {
+                self.consecutive_foreground = 0;
+            }
             return PoppedShard::Foreground(read);
         }
         if let Some(front) = self.speculative.front()
@@ -414,9 +443,11 @@ impl ShardSlots {
             {
                 return PoppedShard::Expired(spec.read);
             }
+            self.consecutive_foreground = 0;
             self.speculative_running += 1;
             return PoppedShard::Speculative(spec.read);
         }
+        self.consecutive_foreground = 0;
         PoppedShard::Empty
     }
 }
@@ -428,6 +459,7 @@ static SHARD_QUEUE: ShardQueue = ShardQueue {
         foreground_held: 0,
         speculative_held: 0,
         speculative_running: 0,
+        consecutive_foreground: 0,
         #[cfg(test)]
         closed: false,
     }),
@@ -457,6 +489,7 @@ impl ShardQueue {
                 foreground_held: 0,
                 speculative_held: 0,
                 speculative_running: 0,
+                consecutive_foreground: 0,
                 closed: false,
             }),
             queued: Condvar::new(),
@@ -13537,6 +13570,63 @@ mod shard_read_tests {
         assert_eq!(speculative_worker_limit(16), 4);
         assert_eq!(speculative_worker_limit(30), 7);
         assert_eq!(speculative_worker_limit(32), 8);
+    }
+
+    #[test]
+    fn speculative_lane_makes_bounded_progress_under_continuous_foreground_backlog() {
+        let mut slots = ShardSlots {
+            foreground: std::collections::VecDeque::new(),
+            speculative: std::collections::VecDeque::new(),
+            foreground_held: 0,
+            speculative_held: 0,
+            speculative_running: 0,
+            consecutive_foreground: 0,
+            closed: false,
+        };
+        let total_fg = MAX_CONSECUTIVE_FOREGROUND_BEFORE_SPECULATIVE * 3 + 4;
+        for _ in 0..total_fg {
+            slots.foreground.push_back(Box::new(|| {}));
+        }
+        let cancelled = Arc::new(AtomicBool::new(true));
+        slots.speculative.push_back(QueuedSpeculative {
+            read: Box::new(|| {}),
+            cancel: Some(cancelled),
+        });
+        slots.speculative.push_back(QueuedSpeculative {
+            read: Box::new(|| {}),
+            cancel: None,
+        });
+        slots.speculative.push_back(QueuedSpeculative {
+            read: Box::new(|| {}),
+            cancel: None,
+        });
+
+        // 1. After MAX_CONSECUTIVE_FOREGROUND_BEFORE_SPECULATIVE pops, an expired speculative head
+        //    is popped once and resets the streak so foreground immediately resumes.
+        for _ in 0..MAX_CONSECUTIVE_FOREGROUND_BEFORE_SPECULATIVE {
+            assert!(matches!(slots.pop_next(1), PoppedShard::Foreground(_)));
+        }
+        assert!(matches!(slots.pop_next(1), PoppedShard::Expired(_)));
+        assert_eq!(slots.speculative_running, 0);
+        assert_eq!(slots.consecutive_foreground, 0);
+
+        // 2. After another streak, a live speculative shard runs even with foreground queued.
+        for _ in 0..MAX_CONSECUTIVE_FOREGROUND_BEFORE_SPECULATIVE {
+            assert!(matches!(slots.pop_next(1), PoppedShard::Foreground(_)));
+        }
+        assert!(!slots.foreground.is_empty());
+        assert!(matches!(slots.pop_next(1), PoppedShard::Speculative(_)));
+        assert_eq!(slots.speculative_running, 1);
+        assert_eq!(slots.consecutive_foreground, 0);
+
+        // 3. With a second speculative shard waiting while `speculative_running == cap`, an entire
+        //    foreground streak + 1 stays on foreground and never exceeds the speculative running cap.
+        assert!(!slots.speculative.is_empty());
+        for _ in 0..=MAX_CONSECUTIVE_FOREGROUND_BEFORE_SPECULATIVE {
+            assert!(matches!(slots.pop_next(1), PoppedShard::Foreground(_)));
+        }
+        assert_eq!(slots.speculative_running, 1);
+        assert_eq!(slots.consecutive_foreground, 0);
     }
 
     #[test]
