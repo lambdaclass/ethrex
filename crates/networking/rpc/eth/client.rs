@@ -134,25 +134,57 @@ impl TypedRpcHandler for Syncing {
                 "Syncing status requested but syncer is not initialized".to_string(),
             ));
         };
-        sync_status(
-            &context.storage,
-            &context.blockchain,
-            syncer,
-            SYNCED_HEAD_TOLERANCE,
-        )
-        .await
+        eth_syncing_status(&context.storage, &context.blockchain, syncer).await
     }
 }
 
 impl RawRpcHandler for Syncing {
     /// [`TypedRpcHandler::handle_typed`]'s status serialized: a synced node's `false` is
     /// answered with static bytes, serializing nothing.
+    ///
+    /// While the last answer was synced and nothing it depends on changed since (see
+    /// [`Store::is_known_synced`]), it is answered with one atomic load before any await,
+    /// with no lock taken and no reference count touched; any other is answered by
+    /// [`eth_syncing_status`] in a boxed future, so the common answer allocates nothing.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
-        match self.handle_typed(context).await? {
-            SyncStatus::Synced => Ok(RpcOutput::Raw(bytes::Bytes::from_static(b"false"))),
-            syncing => RpcOutput::serialize(&syncing),
+        let Some(syncer) = &context.syncer else {
+            return Err(RpcErr::Internal(
+                "Syncing status requested but syncer is not initialized".to_string(),
+            ));
+        };
+        if context.storage.is_known_synced() {
+            return Ok(RpcOutput::Raw(bytes::Bytes::from_static(b"false")));
         }
+        Box::pin(async move {
+            match eth_syncing_status(&context.storage, &context.blockchain, syncer).await? {
+                SyncStatus::Synced => Ok(RpcOutput::Raw(bytes::Bytes::from_static(b"false"))),
+                syncing => RpcOutput::serialize(&syncing),
+            }
+        })
+        .await
     }
+}
+
+/// `eth_syncing`'s status. A synced answer computed from inputs that only change with
+/// notice (see [`sync_status_settled`]) is remembered in the store until one of them
+/// changes, and answered from there meanwhile.
+async fn eth_syncing_status(
+    storage: &Store,
+    blockchain: &Blockchain,
+    syncer: &SyncManager,
+) -> Result<SyncStatus, RpcErr> {
+    if storage.is_known_synced() {
+        return Ok(SyncStatus::Synced);
+    }
+    // Taken before any input is read: a change after this makes the answer below stale,
+    // and the store then refuses to remember it.
+    let epoch = storage.sync_inputs_epoch();
+    let (status, settled) =
+        sync_status_settled(storage, blockchain, syncer, SYNCED_HEAD_TOLERANCE).await?;
+    if settled {
+        storage.remember_synced(epoch);
+    }
+    Ok(status)
 }
 
 /// The node counts as synced while its executed head trails the forkchoice
@@ -163,6 +195,24 @@ pub(crate) async fn sync_status(
     syncer: &SyncManager,
     head_tolerance: u64,
 ) -> Result<SyncStatus, RpcErr> {
+    sync_status_settled(storage, blockchain, syncer, head_tolerance)
+        .await
+        .map(|(status, _)| status)
+}
+
+/// [`sync_status`], and whether its answer is synced and stays so until the canonical
+/// head, its state's check on disk, the forkchoice target or the synced latch changes:
+/// each of those notifies the store (see [`Store::forget_synced`]), which is what lets the
+/// answer be remembered. A synced answer that read anything else is not settled: the
+/// executed head the sync cycle records, used while the head's state is not on disk, and
+/// a forkchoice target whose block is not known yet, which may arrive later with a number
+/// far ahead of the head.
+async fn sync_status_settled(
+    storage: &Store,
+    blockchain: &Blockchain,
+    syncer: &SyncManager,
+    head_tolerance: u64,
+) -> Result<(SyncStatus, bool), RpcErr> {
     let latest = storage.get_latest_block_header();
     let canonical_head = latest.number;
     let head_hash = syncer.get_last_fcu_head();
@@ -173,7 +223,7 @@ pub(crate) async fn sync_status(
     // target is the canonical head and its state is on disk, so every input is in memory
     // and the answer is the one the general path below would reach.
     if blockchain.is_synced() && at_forkchoice_head && head_state_on_disk {
-        return Ok(SyncStatus::Synced);
+        return Ok((SyncStatus::Synced, true));
     }
 
     // `current_block` must reflect the executed/state head, not the canonical
@@ -199,14 +249,17 @@ pub(crate) async fn sync_status(
     // canonical yet it may still be a pending block whose number we can read; only
     // when neither is available (e.g. mid snap-sync, target not downloaded) fall
     // back to the canonical head instead of reporting garbage.
-    let highest_block = if at_forkchoice_head {
-        canonical_head
+    //
+    // A known target's number never changes, as its hash commits to it; the zero hash,
+    // before the first target, names no block. Any other unknown target may become known.
+    let (highest_block, target_settled) = if at_forkchoice_head {
+        (canonical_head, true)
     } else {
         match storage.get_block_number(head_hash).await? {
-            Some(number) => number,
+            Some(number) => (number, true),
             None => match storage.get_pending_block(head_hash).await? {
-                Some(block) => block.header.number,
-                None => canonical_head,
+                Some(block) => (block.header.number, true),
+                None => (canonical_head, head_hash.is_zero()),
             },
         }
     };
@@ -220,10 +273,10 @@ pub(crate) async fn sync_status(
     let synced = blockchain.is_synced() && current_block + head_tolerance >= highest_block;
 
     if synced {
-        return Ok(SyncStatus::Synced);
+        return Ok((SyncStatus::Synced, head_state_on_disk && target_settled));
     }
 
-    Ok(SyncStatus::Syncing(SyncProgress {
+    let progress = SyncStatus::Syncing(SyncProgress {
         // `starting_block` reuses `earliest_block_number` as a proxy. Note
         // this is the backfill frontier on a node with `--history.chain`
         // enabled, so it descends as historical backfill progresses rather
@@ -231,7 +284,8 @@ pub(crate) async fn sync_status(
         starting_block: storage.get_earliest_block_number().await?,
         current_block,
         highest_block,
-    }))
+    });
+    Ok((progress, false))
 }
 
 pub struct Config;
@@ -468,5 +522,175 @@ mod tests {
         let unknown = H256::repeat_byte(0xab);
         assert!(!storage.has_state_root_memoized(unknown).unwrap());
         assert!(!storage.has_state_root_memoized(unknown).unwrap());
+    }
+
+    /// A synced node at its forkchoice head SHALL answer `false`, the first poll finding
+    /// its head state on disk and the next ones answering from memory.
+    #[tokio::test]
+    async fn a_synced_node_at_its_head_answers_false_from_memory() {
+        let storage = setup_store().await;
+        let peer_handler = dummy_peer_handler(storage.clone()).await;
+        let head = storage.get_latest_block_header();
+        *peer_handler.latest_fcu_head.lock().await = head.hash();
+        let mut context = context_without_p2p(storage.clone());
+        let syncer = SyncManager::new(
+            peer_handler,
+            &SyncMode::Full,
+            CancellationToken::new(),
+            context.blockchain.clone(),
+            storage.clone(),
+            ".".into(),
+            BackfillConfig {
+                mode: HistoryChain::Off,
+                tx_index_horizon: 0,
+            },
+            TaskTracker::new(),
+        )
+        .await;
+        context.syncer = Some(Arc::new(syncer));
+        context.blockchain.set_synced();
+
+        assert!(!storage.latest_state_root_known_on_disk(head.state_root));
+        for _ in 0..3 {
+            let RpcOutput::Raw(raw) = Syncing.handle_raw(context.clone()).await.unwrap() else {
+                panic!("expected a serialized result");
+            };
+            assert_eq!(raw.as_ref(), b"false");
+            assert!(storage.latest_state_root_known_on_disk(head.state_root));
+            assert!(storage.is_known_synced());
+        }
+    }
+
+    /// A context whose syncer's forkchoice target is `target`, as a restarted node's is
+    /// (zero) or a node's that synced once and then followed the chain (an old block).
+    async fn context_with_target(storage: &Store, target: H256) -> crate::test_utils::TestContext {
+        let peer_handler = dummy_peer_handler(storage.clone()).await;
+        *peer_handler.latest_fcu_head.lock().await = target;
+        let mut context = context_without_p2p(storage.clone());
+        let syncer = SyncManager::new(
+            peer_handler,
+            &SyncMode::Full,
+            CancellationToken::new(),
+            context.blockchain.clone(),
+            storage.clone(),
+            ".".into(),
+            BackfillConfig {
+                mode: HistoryChain::Off,
+                tx_index_horizon: 0,
+            },
+            TaskTracker::new(),
+        )
+        .await;
+        context.syncer = Some(Arc::new(syncer));
+        context
+    }
+
+    /// `eth_syncing`'s answer, as the HTTP handler writes it.
+    async fn raw_status(context: &RpcApiContext) -> Value {
+        let RpcOutput::Raw(raw) = Syncing.handle_raw(context.clone()).await.unwrap() else {
+            panic!("expected a serialized result");
+        };
+        let value: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value, Syncing.handle(context.clone()).await.unwrap());
+        value
+    }
+
+    /// Makes a child of the head canonical, with the head's state, as a forkchoice update
+    /// to the next block does.
+    async fn advance_head(storage: &Store) {
+        let head = storage.get_latest_block_header();
+        let child = ethrex_common::types::BlockHeader {
+            number: head.number + 1,
+            parent_hash: head.hash(),
+            state_root: head.state_root,
+            ..Default::default()
+        };
+        let (number, hash) = (child.number, child.hash());
+        storage.add_block_headers(vec![child]).await.unwrap();
+        storage
+            .forkchoice_update(vec![(number, hash)], number, hash, None, None)
+            .await
+            .unwrap();
+    }
+
+    /// A synced node whose forkchoice target is not the head, as in production once it
+    /// follows the chain (the target is only set when a sync starts), SHALL answer `false`
+    /// and remember it; a new head, a new target or the synced latch clearing SHALL forget
+    /// it at once, and the next answer SHALL be computed again.
+    #[tokio::test]
+    async fn a_synced_answer_is_remembered_until_an_input_changes() {
+        let storage = setup_store().await;
+        let genesis_hash = storage.get_latest_block_header().hash();
+        advance_head(&storage).await;
+        for target in [H256::zero(), genesis_hash] {
+            let context = context_with_target(&storage, target).await;
+            context.blockchain.set_synced();
+            storage.forget_synced();
+
+            assert_eq!(raw_status(&context).await, Value::Bool(false));
+            assert!(storage.is_known_synced());
+            assert_eq!(raw_status(&context).await, Value::Bool(false));
+            assert!(storage.is_known_synced());
+
+            advance_head(&storage).await;
+            assert!(!storage.is_known_synced());
+            assert_eq!(raw_status(&context).await, Value::Bool(false));
+            assert!(storage.is_known_synced());
+
+            // A new target, zero so that no sync cycle starts.
+            context.syncer.as_ref().unwrap().sync_to_head(H256::zero());
+            assert!(!storage.is_known_synced());
+            assert_eq!(raw_status(&context).await, Value::Bool(false));
+            assert!(storage.is_known_synced());
+
+            context.blockchain.set_not_synced();
+            assert!(!storage.is_known_synced());
+            assert!(raw_status(&context).await.is_object());
+            assert!(!storage.is_known_synced());
+        }
+    }
+
+    /// A target whose block is not known yet SHALL NOT have its synced answer remembered:
+    /// the block may arrive with no other change, and the node SHALL then report syncing
+    /// toward it.
+    #[tokio::test]
+    async fn a_synced_answer_toward_an_unknown_target_is_not_remembered() {
+        let storage = setup_store().await;
+        let head = storage.get_latest_block_header();
+        let far = ethrex_common::types::BlockHeader {
+            number: head.number + 100,
+            parent_hash: H256::repeat_byte(0xfa),
+            ..Default::default()
+        };
+        let context = context_with_target(&storage, far.hash()).await;
+        context.blockchain.set_synced();
+
+        assert_eq!(raw_status(&context).await, Value::Bool(false));
+        assert!(!storage.is_known_synced());
+
+        storage.add_block_headers(vec![far.clone()]).await.unwrap();
+        let status = raw_status(&context).await;
+        assert_eq!(status["highestBlock"], format!("{:#x}", far.number));
+        assert!(!storage.is_known_synced());
+    }
+
+    /// An answer computed before an input changed SHALL NOT be remembered after the change.
+    #[tokio::test]
+    async fn an_answer_computed_before_a_change_is_not_remembered() {
+        let storage = setup_store().await;
+        let epoch = storage.sync_inputs_epoch();
+        storage.forget_synced();
+        storage.remember_synced(epoch);
+        assert!(!storage.is_known_synced());
+
+        let epoch = storage.sync_inputs_epoch();
+        storage.remember_synced(epoch);
+        assert!(storage.is_known_synced());
+        // Remembered twice, still one answer; forgotten once, gone.
+        storage.remember_synced(epoch);
+        storage.forget_synced();
+        assert!(!storage.is_known_synced());
+        storage.remember_synced(epoch);
+        assert!(!storage.is_known_synced());
     }
 }

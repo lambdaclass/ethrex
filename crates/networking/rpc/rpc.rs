@@ -62,7 +62,7 @@ use crate::eth::{
 use crate::ipc::IpcListener;
 use crate::response::{
     ResponseBytes, RpcOutput, json_http_response, json_http_response_bytes, null_id_error_bytes,
-    response_parts, write_batch, write_response,
+    response_parts, write_batch, write_batch_vectored, write_response,
 };
 use crate::server::{self, HttpServerConfig};
 use crate::subscription_manager::{
@@ -733,6 +733,19 @@ pub(crate) trait RawRpcHandler: RpcHandler {
             Box::pin(async move { request.handle_raw(context).await }),
         )
         .await
+    }
+
+    /// [`Self::call_raw`] without boxing, as [`TypedRpcHandler::call_direct_unboxed`], for
+    /// handlers that answer a kept result from memory before any await and box every
+    /// longer path themselves: a kept result is answered without allocating the handler's
+    /// future. The future stays smaller than the dispatcher's fallback arm, so the
+    /// dispatcher's own future does not grow.
+    async fn call_raw_unboxed(
+        req: &RpcRequest,
+        context: RpcApiContext,
+    ) -> Result<RpcOutput, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        record_rpc_call(req, async move { request.handle_raw(context).await }).await
     }
 }
 
@@ -2136,11 +2149,12 @@ pub(crate) async fn serve_public_body(
     }
     match wrapper {
         RpcRequestWrapper::Single(request) => serve_public_request(&request, context.clone()).await,
-        RpcRequestWrapper::Multiple(requests) => serve_batch(requests, |request| async move {
-            serve_public_request(&request, context.clone()).await
-        })
-        .await
-        .into(),
+        RpcRequestWrapper::Multiple(requests) => {
+            serve_batch(requests, |request| async move {
+                serve_public_request(&request, context.clone()).await
+            })
+            .await
+        }
     }
 }
 
@@ -2201,10 +2215,26 @@ fn runs_evm(method: &str) -> bool {
     )
 }
 
+/// Methods answered from memory, whose handlers never wait on anything: a batch of only
+/// these is served one request after the other, as running them concurrently would only
+/// add the cost of tracking each request's future.
+fn is_answered_from_memory(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_chainId"
+            | "eth_blockNumber"
+            | "net_version"
+            | "net_listening"
+            | "web3_clientVersion"
+            | "web3_sha3"
+    )
+}
+
 /// Serves a batch with `serve_one` and joins the responses into one JSON array, in the
-/// requests' order. Independent requests run concurrently, bounded by
-/// [`MAX_BATCH_CONCURRENCY`]; a batch with an order-sensitive request runs in order.
-pub(crate) async fn serve_batch<F, Fut, R>(requests: Vec<RpcRequest>, serve_one: F) -> Vec<u8>
+/// requests' order (see [`write_batch_vectored`]). Independent requests run concurrently,
+/// bounded by [`MAX_BATCH_CONCURRENCY`]; a batch with an order-sensitive request runs in
+/// order, as does one answered from memory throughout.
+pub(crate) async fn serve_batch<F, Fut, R>(requests: Vec<RpcRequest>, serve_one: F) -> ResponseBytes
 where
     F: Fn(RpcRequest) -> Fut,
     Fut: std::future::Future<Output = R>,
@@ -2213,6 +2243,9 @@ where
     let responses: Vec<ResponseBytes> = if requests
         .iter()
         .any(|request| is_order_sensitive(&request.method))
+        || requests
+            .iter()
+            .all(|request| is_answered_from_memory(&request.method))
     {
         let mut responses = Vec::with_capacity(requests.len());
         for request in requests {
@@ -2236,7 +2269,7 @@ where
             .collect()
             .await
     };
-    write_batch(responses)
+    write_batch_vectored(responses)
 }
 
 /// Serves an Auth-RPC request. The JWT check and the body budget run before this as
@@ -2427,16 +2460,16 @@ pub(crate) async fn handle_authrpc_request(
                     )),
                 };
             }
-            let res = map_authrpc_requests(&req, service_context).await;
-            response_bytes(&req.id, res.map(RpcOutput::Value))
+            let res = dispatch_authrpc_request(&req, service_context).await;
+            response_bytes(&req.id, res)
         }
         // Engine calls in one batch keep their order: a `forkchoiceUpdated` may name the
         // block a `newPayload` before it carries.
         RpcRequestWrapper::Multiple(requests) => {
             let mut responses: Vec<ResponseBytes> = Vec::with_capacity(requests.len());
             for req in requests {
-                let res = map_authrpc_requests(&req, service_context.clone()).await;
-                responses.push(response_bytes(&req.id, res.map(RpcOutput::Value)).into());
+                let res = dispatch_authrpc_request(&req, service_context.clone()).await;
+                responses.push(response_bytes(&req.id, res).into());
             }
             write_batch(responses)
         }
@@ -2564,9 +2597,7 @@ where
     match wrapper {
         RpcRequestWrapper::Single(request) => routed_response(request, route).await,
         RpcRequestWrapper::Multiple(requests) => {
-            serve_batch(requests, |request| routed_response(request, route))
-                .await
-                .into()
+            serve_batch(requests, |request| routed_response(request, route)).await
         }
     }
 }
@@ -2999,7 +3030,7 @@ pub(crate) async fn dispatch_public_request(
     match req.method.as_str() {
         "eth_chainId" => ChainId::call_direct_unboxed(req, context).await,
         "eth_blockNumber" => BlockNumberRequest::call_direct_unboxed(req, context).await,
-        "eth_syncing" => Syncing::call_raw(req, context).await,
+        "eth_syncing" => Syncing::call_raw_unboxed(req, context).await,
         "eth_gasPrice" => GasPrice::call_direct(req, context).await,
         "eth_maxPriorityFeePerGas" => {
             eth::max_priority_fee::MaxPriorityFee::call_direct(req, context).await
@@ -3009,10 +3040,12 @@ pub(crate) async fn dispatch_public_request(
         "eth_call" => CallRequest::call_direct(req, context).await,
         "eth_callBundle" => CallBundleRequest::call_owned(req, context).await,
         "eth_simulateV1" => EthSimulateRequest::call_owned(req, context).await,
-        "eth_getBlockByNumber" => GetBlockByNumberRequest::call_raw(req, context).await,
-        "eth_getBlockByHash" => GetBlockByHashRequest::call_raw(req, context).await,
-        "eth_getBlockReceipts" => GetBlockReceiptsRequest::call_raw(req, context).await,
-        "eth_getTransactionReceipt" => GetTransactionReceiptRequest::call_raw(req, context).await,
+        "eth_getBlockByNumber" => GetBlockByNumberRequest::call_raw_unboxed(req, context).await,
+        "eth_getBlockByHash" => GetBlockByHashRequest::call_raw_unboxed(req, context).await,
+        "eth_getBlockReceipts" => GetBlockReceiptsRequest::call_raw_unboxed(req, context).await,
+        "eth_getTransactionReceipt" => {
+            GetTransactionReceiptRequest::call_raw_unboxed(req, context).await
+        }
         "debug_traceBlockByNumber" => TraceBlockByNumberRequest::call_raw(req, context).await,
         "debug_traceBlockByHash" => TraceBlockByHashRequest::call_raw(req, context).await,
         "debug_traceTransaction" => TraceTransactionRequest::call_raw(req, context).await,
@@ -3021,12 +3054,14 @@ pub(crate) async fn dispatch_public_request(
         "eth_getStorageAt" => GetStorageAtRequest::call_direct(req, context).await,
         "eth_getStorageValues" => GetStorageValuesRequest::call_direct(req, context).await,
         "eth_getProof" => GetProofRequest::call_raw(req, context).await,
-        "eth_getTransactionByHash" => GetTransactionByHashRequest::call_raw(req, context).await,
+        "eth_getTransactionByHash" => {
+            GetTransactionByHashRequest::call_raw_unboxed(req, context).await
+        }
         "eth_getTransactionByBlockNumberAndIndex" => {
-            GetTransactionByBlockNumberAndIndexRequest::call_raw(req, context).await
+            GetTransactionByBlockNumberAndIndexRequest::call_raw_unboxed(req, context).await
         }
         "eth_getTransactionByBlockHashAndIndex" => {
-            GetTransactionByBlockHashAndIndexRequest::call_raw(req, context).await
+            GetTransactionByBlockHashAndIndexRequest::call_raw_unboxed(req, context).await
         }
         "eth_getRawTransactionByHash" => GetRawTransaction::call_direct(req, context).await,
         "eth_getRawTransactionByBlockNumberAndIndex"
@@ -3070,6 +3105,24 @@ async fn map_public_namespace(
         // exhaustive without a catch-all arm that would silently route a
         // namespace added later.
         RpcNamespace::Engine => Err(engine_not_on_http(&req.method)),
+    }
+}
+
+/// [`map_authrpc_requests`] for the authenticated endpoint, answering the
+/// `engine_forkchoiceUpdated` versions with their results serialized directly, with no
+/// JSON tree in between, byte for byte as the tree is written.
+pub(crate) async fn dispatch_authrpc_request(
+    req: &RpcRequest,
+    context: RpcApiContext,
+) -> Result<RpcOutput, RpcErr> {
+    match req.method.as_str() {
+        "engine_forkchoiceUpdatedV1" => ForkChoiceUpdatedV1::call_direct(req, context).await,
+        "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, context).await,
+        "engine_forkchoiceUpdatedV3" => ForkChoiceUpdatedV3::call_direct(req, context).await,
+        "engine_forkchoiceUpdatedV4" => ForkChoiceUpdatedV4::call_direct(req, context).await,
+        _ => map_authrpc_requests(req, context)
+            .await
+            .map(RpcOutput::Value),
     }
 }
 
@@ -5075,6 +5128,87 @@ mod tests {
         server.await.unwrap().unwrap();
     }
 
+    /// A batch holding large results SHALL reach HTTP/1.1 and cleartext HTTP/2 clients as
+    /// the JSON array of the responses its requests get one by one, byte for byte, with its
+    /// exact length declared and never chunked, its large results kept as they are.
+    #[tokio::test]
+    async fn large_result_batches_reach_http_clients_whole() {
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 2, 60).await;
+        let context = default_context_with_storage(storage).await.into_detached();
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",true]}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["0x1",true]}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"eth_getBlockByNumber","params":["0x2",true]}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"eth_nope","params":[]}"#,
+        ];
+        let body = format!("[{}]", requests.join(","));
+        let mut expected = b"[".to_vec();
+        for (index, request) in requests.iter().enumerate() {
+            if index > 0 {
+                expected.push(b',');
+            }
+            let response =
+                serve_public_request(&serde_json::from_str(request).unwrap(), context.clone())
+                    .await;
+            expected.extend_from_slice(&response.into_vec());
+        }
+        expected.push(b']');
+        let served = serve_public_body(&context, serde_json::from_str(&body)).await;
+        let ResponseBytes::Chunks(chunks) = &served else {
+            panic!("a batch with large results is written in chunks");
+        };
+        assert_eq!(chunks.len(), 7);
+        assert_eq!(served.len(), expected.len());
+        assert_eq!(served.into_vec(), expected);
+
+        let router = Router::new()
+            .route("/", post(handle_http_request))
+            .layer(CorsLayer::permissive())
+            .with_state(context);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(server::serve(
+            listener,
+            router,
+            HttpServerConfig::default(),
+            stop.clone().cancelled_owned(),
+        ));
+        for client in [
+            reqwest::Client::new(),
+            reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .build()
+                .unwrap(),
+        ] {
+            let response = client
+                .post(format!("http://{addr}"))
+                .header("content-type", "application/json")
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            let version = response.version();
+            let headers = response.headers().clone();
+            assert_eq!(
+                headers["content-length"],
+                expected.len().to_string().as_str(),
+                "{version:?}"
+            );
+            assert_eq!(headers["content-type"], "application/json", "{version:?}");
+            assert!(headers.get("transfer-encoding").is_none(), "{version:?}");
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                expected.as_slice(),
+                "{version:?}"
+            );
+        }
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+
     /// A batch's responses keep the order of its requests whatever order they complete
     /// in, and its requests run concurrently.
     #[tokio::test]
@@ -5093,7 +5227,7 @@ mod tests {
             )
         })
         .await;
-        let responses: Vec<Value> = serde_json::from_slice(&response).unwrap();
+        let responses: Vec<Value> = serde_json::from_slice(&response.into_vec()).unwrap();
         for (expected, response) in responses.iter().enumerate() {
             assert_eq!(response["id"], expected, "{response}");
             assert_eq!(response["result"], expected, "{response}");
@@ -5138,6 +5272,11 @@ mod tests {
         }
         let reads = ["eth_getBalance"; 20];
         assert!(max_overlap(&reads, "eth_getBalance").await > 2);
+        let polls = ["eth_blockNumber"; 10];
+        assert_eq!(max_overlap(&polls, "eth_blockNumber").await, 1);
+        let mut mixed = polls.to_vec();
+        mixed.push("eth_getBalance");
+        assert!(max_overlap(&mixed, "eth_blockNumber").await > 1);
         let mut with_send = reads.to_vec();
         with_send.push("eth_sendRawTransaction");
         assert_eq!(max_overlap(&with_send, "eth_getBalance").await, 1);
