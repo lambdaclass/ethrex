@@ -972,11 +972,6 @@ impl TrieLayerCache {
         );
     }
 
-    /// Whether the cache has a layer leading to `state_root`.
-    pub(crate) fn contains_layer(&self, state_root: H256) -> bool {
-        self.layers.contains_key(&state_root)
-    }
-
     /// Whether `ancestor` is `state_root` or one of the layers below it in this cache.
     pub(crate) fn chain_passes_through(&self, state_root: H256, ancestor: H256) -> bool {
         let mut current = state_root;
