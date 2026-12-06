@@ -270,6 +270,11 @@ impl BlobsBundle {
         if blob_count > max_blobs_per_block(fork) {
             return Err(BlobsBundleError::MaxBlobsExceeded);
         }
+        // EIP-7594: a single transaction may carry at most MAX_BLOB_COUNT (6) blobs,
+        // as `validate_cheap` checks for bundles that carry their blobs.
+        if fork >= Fork::Osaka && blob_count > MAX_BLOB_COUNT {
+            return Err(BlobsBundleError::MaxBlobsExceeded);
+        }
         // The elided form only exists on eth/72 (Osaka+) with the cell-proof wrapper.
         if self.version == 0 || fork < Fork::Osaka {
             return Err(BlobsBundleError::InvalidBlobVersionForFork);
@@ -689,6 +694,60 @@ mod tests {
 
         assert!(matches!(
             blobs_bundle.validate(&tx, crate::types::Fork::Prague),
+            Err(crate::types::BlobsBundleError::MaxBlobsExceeded)
+        ));
+    }
+
+    #[cfg(feature = "c-kzg")]
+    fn elided_bundle_and_tx(
+        blob_count: usize,
+    ) -> (
+        crate::types::BlobsBundle,
+        crate::types::transaction::EIP4844Transaction,
+    ) {
+        let blob = crate::types::blobs_bundle::blob_from_bytes("Im a Blob".as_bytes().into())
+            .expect("Failed to create blob");
+        let blobs = std::iter::repeat_n(blob, blob_count).collect::<Vec<_>>();
+
+        let mut blobs_bundle = crate::types::BlobsBundle::create_from_blobs(&blobs, Some(1))
+            .expect("Failed to create blobs bundle");
+
+        let blob_versioned_hashes = blobs_bundle.generate_versioned_hashes();
+
+        // eth/72 elided form: commitments and cell proofs, no blobs.
+        blobs_bundle.blobs.clear();
+
+        let tx = crate::types::transaction::EIP4844Transaction {
+            nonce: 3,
+            gas: 15_000_000,
+            to: crate::Address::from_low_u64_be(1),
+            blob_versioned_hashes,
+            ..Default::default()
+        };
+
+        (blobs_bundle, tx)
+    }
+
+    #[test]
+    #[cfg(feature = "c-kzg")]
+    fn elided_transaction_with_max_blobs_should_pass_on_osaka() {
+        let (blobs_bundle, tx) = elided_bundle_and_tx(super::MAX_BLOB_COUNT);
+
+        assert!(matches!(
+            blobs_bundle.validate_elided(&tx, crate::types::Fork::Osaka),
+            Ok(())
+        ));
+    }
+
+    // EIP-7594: at most MAX_BLOB_COUNT (6) blobs per transaction from Osaka on, whether
+    // the bundle arrives with its blobs or elided.
+    #[test]
+    #[cfg(feature = "c-kzg")]
+    fn elided_transaction_with_too_many_blobs_should_fail_on_osaka() {
+        let (blobs_bundle, tx) = elided_bundle_and_tx(super::MAX_BLOB_COUNT + 1);
+
+        assert!(matches!(
+            blobs_bundle.validate_elided(&tx, crate::types::Fork::Osaka),
             Err(crate::types::BlobsBundleError::MaxBlobsExceeded)
         ));
     }
