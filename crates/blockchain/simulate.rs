@@ -2,12 +2,12 @@
 //!
 //! Executes a chain of simulated blocks on top of a base block without
 //! committing anything: state chains across blocks through a cumulative
-//! [`SimulationOverlay`], per-block state roots are derived by re-applying the
-//! cumulative account updates onto the base block's trie, and each simulated
-//! block is assembled with real transaction/receipt roots so the response
+//! [`SimulationOverlay`], per-block state roots come from tries of the base block's state
+//! changed in memory by each block in turn (see [`SimulatedStateRoots`]), and each
+//! simulated block is assembled with real transaction/receipt roots so the response
 //! matches `eth_getBlockByHash` output.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, hash_map};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -15,9 +15,10 @@ use std::sync::{
 
 use bytes::Bytes;
 use ethrex_common::{
-    Address, U256,
+    Address, H256, U256,
     constants::{
-        DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, GAS_PER_BLOB, TX_MAX_GAS_LIMIT_AMSTERDAM,
+        DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, EMPTY_TRIE_HASH, GAS_PER_BLOB,
+        TX_MAX_GAS_LIMIT_AMSTERDAM,
     },
     types::{
         AccountInfo, AccountUpdate, Block, BlockBody, BlockHeader, ChainConfig, EIP1559Transaction,
@@ -29,6 +30,9 @@ use ethrex_common::{
     },
 };
 use ethrex_crypto::NativeCrypto;
+use ethrex_rlp::encode::RLPEncode;
+use ethrex_storage::{StateView, Store, hash_address, hash_key};
+use ethrex_trie::Trie;
 use ethrex_vm::{
     SimTxConfig, SimulationTxError, TRACE_TRANSFER_ADDRESS, TxResult, TxValidationError,
     backends::levm::get_max_allowed_gas_limit,
@@ -346,6 +350,158 @@ fn state_override_to_update(
     Ok(update)
 }
 
+/// What one simulated block changed of an account, for [`SimulatedStateRoots`].
+#[derive(Debug, Default)]
+struct TouchedAccount {
+    /// The block cleared the account's accumulated storage.
+    cleared: bool,
+    /// Slots the block wrote since its last clear of the account, if any.
+    written: Vec<H256>,
+}
+
+/// The accounts one simulated block changed, merged into the overlay as they come.
+#[derive(Debug, Default)]
+struct BlockChanges(BTreeMap<Address, TouchedAccount>);
+
+impl BlockChanges {
+    /// Merges `update` into `overlay`, noting what it changed.
+    fn merge(&mut self, overlay: &mut SimulationOverlay, update: AccountUpdate) {
+        let touched = self.0.entry(update.address).or_default();
+        let written: Vec<H256> = update.added_storage.keys().copied().collect();
+        if overlay.merge_update_reporting_clear(update) {
+            touched.cleared = true;
+            touched.written.clear();
+        }
+        touched.written.extend(written);
+    }
+}
+
+/// The state roots of a chain of simulated blocks, from one state trie of the base block
+/// and the storage tries of the accounts the chain changed, opened once over a snapshot
+/// and changed in memory block by block. Each block applies only what it changed, so a
+/// chain of `B` blocks costs `O(B)` trie updates where re-applying every block's
+/// cumulative changes to the base trie costs `O(B²)`. Nothing is written to the database.
+///
+/// A block's root is the root the cumulative changes would give applied to the base
+/// state: an account the block changed is rebuilt from its base state and its
+/// cumulative change, as that application does, and its storage trie, kept from block to
+/// block, takes the block's writes, or is rebuilt from the cumulative ones when it is
+/// first touched or the block cleared it.
+struct SimulatedStateRoots {
+    base: Arc<StateView>,
+    state_trie: Trie,
+    /// Each open storage trie with its root, kept so a block that changes an account
+    /// but none of its slots reuses the root instead of hashing the trie again.
+    storage_tries: rustc_hash::FxHashMap<Address, (Trie, H256)>,
+}
+
+impl SimulatedStateRoots {
+    /// The tries of state `base_root`, or `None` when the node does not hold it.
+    fn open(store: &Store, base_root: H256) -> Result<Option<Self>, SimulationError> {
+        let Some(base) = store.state_view(base_root).map_err(internal)? else {
+            return Ok(None);
+        };
+        Self::over(Arc::new(base)).map(Some)
+    }
+
+    /// The tries of the state `base` reads.
+    fn over(base: Arc<StateView>) -> Result<Self, SimulationError> {
+        let state_trie = base.open_working_state_trie().map_err(internal)?;
+        Ok(Self {
+            base,
+            state_trie,
+            storage_tries: Default::default(),
+        })
+    }
+
+    /// The root after applying `changes`, one block's, whose cumulative result `overlay`
+    /// already holds; `parent_root` when the block changed nothing.
+    fn apply(
+        &mut self,
+        overlay: &SimulationOverlay,
+        changes: BlockChanges,
+        parent_root: H256,
+    ) -> Result<H256, SimulationError> {
+        if changes.0.is_empty() {
+            return Ok(parent_root);
+        }
+        for (address, touched) in changes.0 {
+            let Some(change) = overlay.get_update(&address) else {
+                continue;
+            };
+            let hashed_address = hash_address(&address);
+            if change.removed {
+                self.state_trie.remove(&hashed_address).map_err(internal)?;
+                self.storage_tries.remove(&address);
+                continue;
+            }
+            let mut account = self
+                .base
+                .account_state(address)
+                .map_err(internal)?
+                .unwrap_or_default();
+            if change.removed_storage {
+                account.storage_root = *EMPTY_TRIE_HASH;
+            }
+            if let Some(info) = &change.info {
+                account.nonce = info.nonce;
+                account.balance = info.balance;
+                account.code_hash = info.code_hash;
+            }
+            if touched.cleared {
+                self.storage_tries.remove(&address);
+            }
+            let storage_root = match self.storage_tries.entry(address) {
+                hash_map::Entry::Occupied(entry) => {
+                    let (trie, root) = entry.into_mut();
+                    if !touched.written.is_empty() {
+                        for key in &touched.written {
+                            let value = change.added_storage.get(key).copied().unwrap_or_default();
+                            write_slot(trie, key, value)?;
+                        }
+                        *root = trie.hash_no_commit_sequential(&NativeCrypto);
+                    }
+                    Some(*root)
+                }
+                hash_map::Entry::Vacant(entry) if !change.added_storage.is_empty() => {
+                    let mut trie = self
+                        .base
+                        .open_working_storage_trie(
+                            H256::from_slice(&hashed_address),
+                            account.storage_root,
+                        )
+                        .map_err(internal)?;
+                    for (key, value) in &change.added_storage {
+                        write_slot(&mut trie, key, *value)?;
+                    }
+                    let root = trie.hash_no_commit_sequential(&NativeCrypto);
+                    entry.insert((trie, root));
+                    Some(root)
+                }
+                hash_map::Entry::Vacant(_) => None,
+            };
+            if let Some(storage_root) = storage_root {
+                account.storage_root = storage_root;
+            }
+            self.state_trie
+                .insert(hashed_address, account.encode_to_vec())
+                .map_err(internal)?;
+        }
+        Ok(self.state_trie.hash_no_commit_sequential(&NativeCrypto))
+    }
+}
+
+/// Writes `value` to slot `key` of `trie`, a zero removing it.
+fn write_slot(trie: &mut Trie, key: &H256, value: U256) -> Result<(), SimulationError> {
+    if value.is_zero() {
+        trie.remove(&hash_key(key)).map_err(internal)?;
+    } else {
+        trie.insert(hash_key(key), value.encode_to_vec())
+            .map_err(internal)?;
+    }
+    Ok(())
+}
+
 /// Build the real [`Transaction`] for one simulate call, with spec defaults:
 /// the variant is chosen by which fields are present (EIP-1559 when nothing
 /// disambiguates), the nonce is auto-filled from the live simulated state,
@@ -573,12 +729,19 @@ impl Blockchain {
         };
 
         let blocks = sanitize_blocks(&base, request.blocks)?;
-        let store_db =
-            StoreVmDatabase::new(self.storage.clone(), base.clone()).map_err(internal)?;
+        let store_db = StoreVmDatabase::new_with_state_view(self.storage.clone(), base.clone())
+            .map_err(internal)?;
         // Shared with each block's `SimulationVmDatabase` instead of deep-copied into it:
         // `Arc::make_mut` then pays for at most one copy per block, and only while a
         // database built from the previous contents is still alive.
         let mut overlay = Arc::new(SimulationOverlay::new(base.number));
+        // `None` when no snapshot of the base state opens; each block's root is then
+        // computed from the cumulative changes instead. The tries read through the view the
+        // database reads through, when it has one.
+        let mut state_roots = match store_db.state_view() {
+            Some(view) => Some(SimulatedStateRoots::over(view.clone())?),
+            None => SimulatedStateRoots::open(&self.storage, base.state_root)?,
+        };
         let mut budget_remaining = if request.gas_cap == 0 {
             u64::MAX
         } else {
@@ -608,6 +771,7 @@ impl Blockchain {
 
             // State overrides are applied prior to execution of the block and
             // become part of the overlay (and thus the state root).
+            let mut changes = BlockChanges::default();
             if !sanitized.spec.state_overrides.is_empty() {
                 let pre_db = SimulationVmDatabase::new(store_db.clone(), overlay.clone());
                 for (address, override_) in sanitized.spec.state_overrides.clone() {
@@ -615,7 +779,7 @@ impl Blockchain {
                         continue;
                     }
                     let update = state_override_to_update(address, override_, &pre_db)?;
-                    Arc::make_mut(&mut overlay).merge_update(update);
+                    changes.merge(Arc::make_mut(&mut overlay), update);
                 }
             }
 
@@ -797,27 +961,42 @@ impl Blockchain {
             drop(evm);
             let overlay_mut = Arc::make_mut(&mut overlay);
             for update in updates {
-                overlay_mut.merge_update(update);
+                changes.merge(overlay_mut, update);
             }
 
             check_cancelled()?;
-            // The state root derives from the *cumulative* updates applied to
-            // the base block's trie: storage tries must be opened at committed
-            // roots, so incremental application on top of uncommitted roots is
-            // not an option.
-            let updates = overlay.updates_vec();
-            let updates_list = self
-                .storage
-                .apply_account_updates_batch(base_hash, &updates)
-                .map_err(internal)?
-                .ok_or_else(|| {
-                    SimulationError::Internal("base block state not found".to_string())
-                })?;
+            header.state_root = match state_roots.as_mut() {
+                Some(state_roots) => state_roots.apply(&overlay, changes, parent.state_root)?,
+                None => {
+                    // The cumulative changes applied to the base block's trie.
+                    let updates = overlay.updates_vec();
+                    self.storage
+                        .apply_account_updates_batch(base_hash, &updates)
+                        .map_err(internal)?
+                        .ok_or_else(|| {
+                            SimulationError::Internal("base block state not found".to_string())
+                        })?
+                        .state_trie_hash
+                }
+            };
             check_cancelled()?;
-            header.state_root = updates_list.state_trie_hash;
-            header.transactions_root = compute_transactions_root(&transactions, &NativeCrypto);
-            header.receipts_root = compute_receipts_root(&receipts, &NativeCrypto);
-            header.logs_bloom = bloom_from_logs(&block_logs, &NativeCrypto);
+            // A block without transactions, such as one filling a gap in the requested
+            // numbers, has the empty roots and bloom; nothing needs building for them.
+            header.transactions_root = if transactions.is_empty() {
+                *EMPTY_TRIE_HASH
+            } else {
+                compute_transactions_root(&transactions, &NativeCrypto)
+            };
+            header.receipts_root = if receipts.is_empty() {
+                *EMPTY_TRIE_HASH
+            } else {
+                compute_receipts_root(&receipts, &NativeCrypto)
+            };
+            header.logs_bloom = if block_logs.is_empty() {
+                Default::default()
+            } else {
+                bloom_from_logs(&block_logs, &NativeCrypto)
+            };
 
             let body = BlockBody {
                 transactions,
@@ -1055,6 +1234,200 @@ mod tests {
         assert_eq!(
             relaxed.remaining(gas_limit, Fork::Amsterdam),
             gas_limit - 1_000_000
+        );
+    }
+}
+
+#[cfg(test)]
+mod state_root_tests {
+    use super::*;
+    use ethrex_common::types::{Genesis, GenesisAccount};
+    use ethrex_storage::EngineType;
+
+    fn address(byte: u8) -> Address {
+        Address::repeat_byte(byte)
+    }
+
+    fn slot(n: u64) -> H256 {
+        H256::from_low_u64_be(n)
+    }
+
+    /// A store at its genesis: `a` holds slots 1 and 2, `b` no storage, `c` slot 3.
+    async fn store_at_genesis() -> (Store, BlockHeader) {
+        let account = |balance: u64, storage: &[(u64, u64)]| GenesisAccount {
+            code: Bytes::new(),
+            storage: storage
+                .iter()
+                .map(|(key, value)| (U256::from(*key), U256::from(*value)))
+                .collect(),
+            balance: U256::from(balance),
+            nonce: 0,
+        };
+        let mut genesis = Genesis::default();
+        genesis
+            .alloc
+            .insert(address(0xa), account(1, &[(1, 5), (2, 6)]));
+        genesis.alloc.insert(address(0xb), account(2, &[]));
+        genesis.alloc.insert(address(0xc), account(3, &[(3, 7)]));
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let header = store.get_block_header(0).unwrap().unwrap();
+        (store, header)
+    }
+
+    fn info(balance: u64, nonce: u64) -> AccountInfo {
+        AccountInfo {
+            code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            balance: U256::from(balance),
+            nonce,
+        }
+    }
+
+    fn update(
+        at: u8,
+        info: Option<AccountInfo>,
+        storage: &[(u64, u64)],
+        removed_storage: bool,
+    ) -> AccountUpdate {
+        let mut update = AccountUpdate::new(address(at));
+        update.info = info;
+        update.removed_storage = removed_storage;
+        update.added_storage = storage
+            .iter()
+            .map(|(key, value)| (slot(*key), U256::from(*value)))
+            .collect();
+        update
+    }
+
+    fn removed(at: u8, info: Option<AccountInfo>) -> AccountUpdate {
+        let mut update = AccountUpdate::removed(address(at));
+        update.info = info;
+        update
+    }
+
+    /// Each simulated block's root, from the tries changed block by block, SHALL equal the
+    /// root of every block's changes so far applied to the base state at once, through
+    /// account creation, balance, nonce and storage changes, slots set to zero, storage
+    /// reset by a replacing override, destruction, re-creation over a destroyed account
+    /// (in a later block, in the same update, and in a later update of the same block),
+    /// storage-only changes to absent and destroyed accounts, and blocks that change
+    /// nothing.
+    /// The roots and bloom set directly for a block without transactions SHALL be the ones
+    /// built from its empty lists.
+    #[test]
+    fn empty_block_roots_match_the_built_ones() {
+        assert_eq!(
+            compute_transactions_root(&[], &NativeCrypto),
+            *EMPTY_TRIE_HASH
+        );
+        assert_eq!(compute_receipts_root(&[], &NativeCrypto), *EMPTY_TRIE_HASH);
+        assert_eq!(
+            bloom_from_logs(&[], &NativeCrypto),
+            ethrex_common::Bloom::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn incremental_roots_match_the_cumulative_application() {
+        let (store, genesis) = store_at_genesis().await;
+        let blocks: Vec<Vec<AccountUpdate>> = vec![
+            vec![
+                update(0xa, Some(info(10, 1)), &[(1, 9), (2, 0)], false),
+                update(0xd, Some(info(0, 1)), &[(4, 1)], false),
+                update(0xb, None, &[(5, 3)], false),
+            ],
+            vec![],
+            vec![
+                removed(0xc, None),
+                update(0xa, Some(info(11, 1)), &[(7, 8)], true),
+                update(0xd, None, &[(4, 0)], false),
+            ],
+            vec![
+                update(0xc, Some(info(5, 0)), &[(3, 1)], false),
+                update(0xa, None, &[(7, 9), (8, 1)], false),
+                update(0xe, None, &[(9, 2)], false),
+            ],
+            vec![
+                removed(0xc, Some(info(6, 0))),
+                removed(0xa, None),
+                update(0xa, Some(info(12, 0)), &[(1, 4)], false),
+            ],
+            vec![
+                update(0xb, Some(info(2, 0)), &[], true),
+                removed(0xf, None),
+                update(0xc, None, &[(3, 0), (10, 10)], false),
+            ],
+            vec![
+                update(0xf, None, &[(11, 1)], false),
+                update(0xd, Some(info(1, 2)), &[], false),
+            ],
+            vec![],
+        ];
+        let mut roots = SimulatedStateRoots::open(&store, genesis.state_root)
+            .unwrap()
+            .unwrap();
+        let mut overlay = SimulationOverlay::new(genesis.number);
+        let mut parent_root = genesis.state_root;
+        for (number, block) in blocks.into_iter().enumerate() {
+            let mut changes = BlockChanges::default();
+            for update in block {
+                changes.merge(&mut overlay, update);
+            }
+            let root = roots.apply(&overlay, changes, parent_root).unwrap();
+            let expected = store
+                .apply_account_updates_batch(genesis.hash(), &overlay.updates_vec())
+                .unwrap()
+                .unwrap()
+                .state_trie_hash;
+            assert_eq!(root, expected, "block {number}");
+            parent_root = root;
+        }
+        assert_ne!(parent_root, genesis.state_root);
+    }
+
+    /// A block that changes nothing SHALL keep its parent's root without touching the
+    /// tries, and a block that undoes every change SHALL give back the base root.
+    #[tokio::test]
+    async fn unchanged_and_reverted_blocks_keep_their_roots() {
+        let (store, genesis) = store_at_genesis().await;
+        let mut roots = SimulatedStateRoots::open(&store, genesis.state_root)
+            .unwrap()
+            .unwrap();
+        let mut overlay = SimulationOverlay::new(genesis.number);
+        let sentinel = H256::repeat_byte(0x77);
+        assert_eq!(
+            roots
+                .apply(&overlay, BlockChanges::default(), sentinel)
+                .unwrap(),
+            sentinel
+        );
+        let mut changes = BlockChanges::default();
+        changes.merge(
+            &mut overlay,
+            update(0xa, Some(info(99, 9)), &[(1, 0)], false),
+        );
+        let changed = roots.apply(&overlay, changes, genesis.state_root).unwrap();
+        assert_ne!(changed, genesis.state_root);
+        let mut changes = BlockChanges::default();
+        changes.merge(
+            &mut overlay,
+            update(0xa, Some(info(1, 0)), &[(1, 5)], false),
+        );
+        assert_eq!(
+            roots.apply(&overlay, changes, changed).unwrap(),
+            genesis.state_root
+        );
+    }
+
+    /// A state the node does not hold SHALL open no tries, leaving the roots to the
+    /// cumulative application.
+    #[tokio::test]
+    async fn a_missing_base_state_opens_no_tries() {
+        let (store, _) = store_at_genesis().await;
+        assert!(
+            SimulatedStateRoots::open(&store, H256::repeat_byte(0x42))
+                .unwrap()
+                .is_none()
         );
     }
 }

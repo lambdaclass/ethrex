@@ -1,5 +1,12 @@
-use ethrex_common::{H256, U256, types::MIN_GAS_TIP};
+use std::{collections::VecDeque, sync::Arc};
+
+use arc_swap::ArcSwapOption;
+use ethrex_common::{
+    H256, U256,
+    types::{BlockHeader, BlockNumber, MIN_GAS_TIP},
+};
 use ethrex_storage::Store;
+use tokio::sync::Mutex;
 use tracing::error;
 
 use crate::utils::RpcErr;
@@ -10,21 +17,80 @@ const TXS_SAMPLE_SIZE: usize = 3;
 /// How many blocks we'll go back to calculate the estimate.
 const BLOCK_RANGE_LOWER_BOUND_DEC: u64 = 20;
 
+/// Performs gas tip estimations and keeps the latest one for the following calls.
+///
+/// The estimate for the current head is read without a lock, so polling `eth_gasPrice` or
+/// `eth_maxPriorityFeePerGas` costs no database read and waits on no one. When the head
+/// moves, one caller refreshes the estimate while the others wait for it; the refresh
+/// samples only the blocks it has not sampled yet, one per new head on a chain that
+/// follows its tip, rather than all the blocks in the range again.
+///
+/// Clones share the same state. The RPC handlers reach it through the context's mutex
+/// with [`estimate_gas_tip`], which holds that mutex only to take a handle.
 #[derive(Debug, Clone)]
-/// Struct in charge of performing gas tip estimations & saving latest results for following estimations
 pub struct GasTipEstimator {
-    // The latest block hash for which the gas tip estimation was performed
-    pub last_hash: H256,
-    // The latest estimated gas tip
-    pub last_tip: u64,
+    shared: Arc<SharedGasTip>,
+}
+
+#[derive(Debug)]
+struct SharedGasTip {
+    /// The latest estimate and the head it was computed at.
+    latest: ArcSwapOption<CachedGasTip>,
+    /// The per-block samples behind the latest estimate. Held while refreshing.
+    samples: Mutex<SampledBlocks>,
+}
+
+/// The context's gas tip estimate. The mutex around the estimator is held only to take a
+/// handle to its shared state, never while the store is read.
+pub(crate) async fn estimate_gas_tip(
+    estimator: &tokio::sync::Mutex<GasTipEstimator>,
+    storage: &Store,
+    min_tip_wei: u64,
+) -> Result<u64, RpcErr> {
+    let shared = match estimator.try_lock() {
+        Ok(estimator) => estimator.shared.clone(),
+        Err(_) => estimator.lock().await.shared.clone(),
+    };
+    shared.estimate(storage, min_tip_wei).await
+}
+
+#[derive(Debug)]
+struct CachedGasTip {
+    block_hash: H256,
+    /// The estimate before the `--mempool.min-tip` floor, so a later change of the floor
+    /// is reflected without waiting for a new block.
+    tip: u64,
+}
+
+#[derive(Debug)]
+struct SampledBlocks {
+    /// Oldest first; on a chain walked by parent hash, each block is the parent of the
+    /// next one.
+    blocks: VecDeque<BlockSample>,
+    /// The latest estimate, used when the sampled blocks have no transactions.
+    last_tip: u64,
+}
+
+#[derive(Debug)]
+struct BlockSample {
+    number: BlockNumber,
+    hash: H256,
+    parent_hash: H256,
+    /// The block's lowest effective tips, at most [`TXS_SAMPLE_SIZE`].
+    tips: Vec<U256>,
 }
 
 impl GasTipEstimator {
     // Creates a new GasTipEstimator with default tip
     pub fn new() -> GasTipEstimator {
         Self {
-            last_hash: H256::default(),
-            last_tip: MIN_GAS_TIP,
+            shared: Arc::new(SharedGasTip {
+                latest: ArcSwapOption::empty(),
+                samples: Mutex::new(SampledBlocks {
+                    blocks: VecDeque::new(),
+                    last_tip: MIN_GAS_TIP,
+                }),
+            }),
         }
     }
 
@@ -52,66 +118,135 @@ impl GasTipEstimator {
     /// historical effective tips, which can sit below the floor on a quiet
     /// chain, right after an operator raises the floor, or via the empty-block
     /// fallback to `last_tip`.
-    pub async fn estimate_gas_tip(
+    pub async fn estimate_gas_tip(&self, storage: &Store, min_tip_wei: u64) -> Result<u64, RpcErr> {
+        self.shared.estimate(storage, min_tip_wei).await
+    }
+}
+
+impl SharedGasTip {
+    async fn estimate(&self, storage: &Store, min_tip_wei: u64) -> Result<u64, RpcErr> {
+        let head = storage.get_latest_block_header();
+        let head_hash = head.hash();
+        if let Some(tip) = self.cached_tip(head_hash) {
+            return Ok(tip.max(min_tip_wei));
+        }
+        let mut samples = self.samples.lock().await;
+        // The head may have moved while this caller waited for the lock. Refreshing for the
+        // head read before the wait could store an estimate for an older head over the one
+        // another caller just stored for the newer head.
+        let head = storage.get_latest_block_header();
+        let head_hash = head.hash();
+        // Another caller may have refreshed it while this one waited.
+        if let Some(tip) = self.cached_tip(head_hash) {
+            return Ok(tip.max(min_tip_wei));
+        }
+        let tip = samples.refresh(storage, &head).await?;
+        self.latest.store(Some(Arc::new(CachedGasTip {
+            block_hash: head_hash,
+            tip,
+        })));
+        Ok(tip.max(min_tip_wei))
+    }
+
+    fn cached_tip(&self, head_hash: H256) -> Option<u64> {
+        self.latest
+            .load()
+            .as_deref()
+            .filter(|cached| cached.block_hash == head_hash)
+            .map(|cached| cached.tip)
+    }
+}
+
+impl SampledBlocks {
+    /// Brings the samples up to `head` and returns the new estimate. Walks back from the
+    /// head by parent hash until it reaches a block already sampled, so after a reorg the
+    /// replaced blocks are sampled again and the ones it kept are reused.
+    async fn refresh(&mut self, storage: &Store, head: &BlockHeader) -> Result<u64, RpcErr> {
+        let lowest = head.number.saturating_sub(BLOCK_RANGE_LOWER_BOUND_DEC);
+        let mut fresh = Vec::new();
+        let mut header = head.clone();
+        let reused = loop {
+            let hash = header.hash();
+            if let Some(index) = self.blocks.iter().position(|block| block.hash == hash) {
+                break index + 1;
+            }
+            let body = storage.get_block_body_by_hash(hash).await?;
+            fresh.push(BlockSample::new(
+                &header,
+                hash,
+                body.map(|body| body.transactions),
+            )?);
+            if header.number <= lowest {
+                break 0;
+            }
+            match storage.get_block_header_by_hash(header.parent_hash)? {
+                Some(parent) if parent.number.checked_add(1) == Some(header.number) => {
+                    header = parent;
+                }
+                // Not a chain linked by parent hash: sample the range by number instead.
+                _ => return self.resample_by_number(storage, lowest, head.number).await,
+            }
+        };
+        self.blocks.truncate(reused);
+        self.blocks.retain(|block| block.number >= lowest);
+        self.blocks.extend(fresh.into_iter().rev());
+        // A head lower than the last one (a reorg to a shorter chain) reaches further back
+        // than the samples kept: sample the older blocks it needs too.
+        while let Some(oldest) = self.blocks.front()
+            && oldest.number > lowest
+        {
+            let (number, parent_hash) = (oldest.number, oldest.parent_hash);
+            match storage.get_block_header_by_hash(parent_hash)? {
+                Some(parent) if parent.number.checked_add(1) == Some(number) => {
+                    let body = storage.get_block_body_by_hash(parent_hash).await?;
+                    self.blocks.push_front(BlockSample::new(
+                        &parent,
+                        parent_hash,
+                        body.map(|body| body.transactions),
+                    )?);
+                }
+                _ => return self.resample_by_number(storage, lowest, head.number).await,
+            }
+        }
+        Ok(self.estimate())
+    }
+
+    /// Samples every canonical block from `lowest` to `latest` by number.
+    async fn resample_by_number(
         &mut self,
         storage: &Store,
-        min_tip_wei: u64,
+        lowest: BlockNumber,
+        latest: BlockNumber,
     ) -> Result<u64, RpcErr> {
-        let latest_block_number = storage.get_latest_block_number()?;
-        let latest_block_hash = storage
-            .get_canonical_block_hash(latest_block_number)
-            .await?
-            .ok_or(RpcErr::Internal(format!(
-                "Latest Block {latest_block_number} not cannonical"
-            )))?;
-        // Check if we already estimated the gas tip for this block
-        if self.last_hash == latest_block_hash {
-            return Ok(self.last_tip.max(min_tip_wei));
+        let mut blocks = VecDeque::new();
+        for number in lowest..=latest {
+            let body = storage.get_block_body(number).await?;
+            let header = storage.get_block_header(number).ok().flatten();
+            let hash = header.as_ref().map(BlockHeader::hash).unwrap_or_default();
+            let parent_hash = header
+                .as_ref()
+                .map(|header| header.parent_hash)
+                .unwrap_or_default();
+            let base_fee = header.and_then(|header| header.base_fee_per_gas);
+            blocks.push_back(BlockSample::from_transactions(
+                number,
+                hash,
+                parent_hash,
+                base_fee,
+                body.map(|body| body.transactions),
+            )?);
         }
-        let block_range_lower_bound =
-            latest_block_number.saturating_sub(BLOCK_RANGE_LOWER_BOUND_DEC);
-        // These are the blocks we'll use to estimate the price.
-        let block_range = block_range_lower_bound..=latest_block_number;
-        if block_range.is_empty() {
-            error!(
-                "Calculated block range from block {} \
-                up to block {} for gas price estimation is empty",
-                block_range_lower_bound, latest_block_number
-            );
-            return Err(RpcErr::Internal("Error calculating gas price".to_string()));
-        }
-        let mut results: Vec<U256> = vec![];
-        // TODO: Estimating gas price involves querying multiple blocks
-        // and doing some calculations with each of them, let's consider
-        // caching this result, also we can have a specific DB method
-        // that returns a block range to not query them one-by-one.
-        for block_num in block_range {
-            let Some(block_body) = storage.get_block_body(block_num).await? else {
-                error!(
-                    "Block body for block number {block_num} is missing but is below the latest known block!"
-                );
-                return Err(RpcErr::Internal(
-                    "Error calculating gas price: missing data".to_string(),
-                ));
-            };
+        self.blocks = blocks;
+        Ok(self.estimate())
+    }
 
-            let base_fee = storage
-                .get_block_header(block_num)
-                .ok()
-                .flatten()
-                .and_then(|header| header.base_fee_per_gas);
-
-            // Previously we took the gas_price, now we take the effective_gas_tip and add the base_fee in the RPC
-            // call if needed.
-            let mut gas_tip_samples = block_body
-                .transactions
-                .into_iter()
-                .filter_map(|tx| tx.effective_gas_tip(base_fee))
-                .collect::<Vec<U256>>();
-
-            gas_tip_samples.sort();
-            results.extend(gas_tip_samples.into_iter().take(TXS_SAMPLE_SIZE));
-        }
+    /// The median of the sampled tips, or the previous estimate when there are none.
+    fn estimate(&mut self) -> u64 {
+        let mut results: Vec<U256> = self
+            .blocks
+            .iter()
+            .flat_map(|block| block.tips.iter().copied())
+            .collect();
         results.sort();
 
         // If we cannot get a median sample due to blocks being empty, use the last calculated tip
@@ -119,14 +254,55 @@ impl GasTipEstimator {
         let estimated_tip = *results.get(results.len() / 2).unwrap_or(&last_tip_u256);
         // Gas tips in practice always fit in u64; clamp to u64::MAX if somehow larger
         let estimated_tip = u64::try_from(estimated_tip).unwrap_or(u64::MAX);
-
-        // Update last estimation results
-        self.last_hash = latest_block_hash;
         self.last_tip = estimated_tip;
+        estimated_tip
+    }
+}
 
-        // Cache the raw estimate but return the floored value, so a later change
-        // to `--mempool.min-tip` is reflected without waiting for a new block.
-        Ok(estimated_tip.max(min_tip_wei))
+impl BlockSample {
+    fn new(
+        header: &BlockHeader,
+        hash: H256,
+        transactions: Option<Vec<ethrex_common::types::Transaction>>,
+    ) -> Result<Self, RpcErr> {
+        Self::from_transactions(
+            header.number,
+            hash,
+            header.parent_hash,
+            header.base_fee_per_gas,
+            transactions,
+        )
+    }
+
+    fn from_transactions(
+        number: BlockNumber,
+        hash: H256,
+        parent_hash: H256,
+        base_fee: Option<u64>,
+        transactions: Option<Vec<ethrex_common::types::Transaction>>,
+    ) -> Result<Self, RpcErr> {
+        let Some(transactions) = transactions else {
+            error!(
+                "Block body for block number {number} is missing but is below the latest known block!"
+            );
+            return Err(RpcErr::Internal(
+                "Error calculating gas price: missing data".to_string(),
+            ));
+        };
+        // Previously we took the gas_price, now we take the effective_gas_tip and add the base_fee in the RPC
+        // call if needed.
+        let mut tips = transactions
+            .into_iter()
+            .filter_map(|tx| tx.effective_gas_tip(base_fee))
+            .collect::<Vec<U256>>();
+        tips.sort();
+        tips.truncate(TXS_SAMPLE_SIZE);
+        Ok(Self {
+            number,
+            hash,
+            parent_hash,
+            tips,
+        })
     }
 }
 
@@ -198,7 +374,7 @@ mod tests {
         add_empty_blocks(&storage, 20).await;
 
         const FLOOR: u64 = 1_000_000;
-        let mut estimator = GasTipEstimator::new();
+        let estimator = GasTipEstimator::new();
         let floored = estimator.estimate_gas_tip(&storage, FLOOR).await.unwrap();
         assert!(
             floored >= FLOOR,
@@ -223,5 +399,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gas_tip, MIN_GAS_TIP);
+    }
+
+    /// A block on top of `parent` whose transactions pay `tips` over its base fee.
+    async fn extend_chain(
+        storage: &Store,
+        parent: &BlockHeader,
+        tips: &[u64],
+        fork: u8,
+    ) -> BlockHeader {
+        use ethrex_common::types::{Block, BlockBody, LegacyTransaction, Transaction};
+        const BASE_FEE: u64 = 7;
+        let transactions = tips
+            .iter()
+            .enumerate()
+            .map(|(nonce, tip)| {
+                Transaction::LegacyTransaction(LegacyTransaction {
+                    nonce: nonce as u64,
+                    gas_price: U256::from(BASE_FEE + tip),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let header = BlockHeader {
+            number: parent.number + 1,
+            parent_hash: parent.hash(),
+            base_fee_per_gas: Some(BASE_FEE),
+            extra_data: vec![fork].into(),
+            ..Default::default()
+        };
+        storage
+            .add_block(Block::new(
+                header.clone(),
+                BlockBody {
+                    transactions,
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            ))
+            .await
+            .unwrap();
+        storage
+            .forkchoice_update(vec![], header.number, header.hash(), None, None)
+            .await
+            .unwrap();
+        header
+    }
+
+    /// Kept up to date one head at a time, and across a reorg, the estimate equals the
+    /// one a new estimator computes from scratch.
+    #[tokio::test]
+    async fn incremental_estimate_matches_a_full_recompute() {
+        let storage = setup_store().await;
+        let estimator = GasTipEstimator::new();
+        let mut head = (*storage.get_latest_block_header()).clone();
+        let mut chain = vec![head.clone()];
+        for number in 1..=30u64 {
+            let tips: Vec<u64> = (0..number % 5)
+                .map(|i| (number * 13 + i * 7) % 50)
+                .collect();
+            head = extend_chain(&storage, &head, &tips, 0).await;
+            chain.push(head.clone());
+            assert_eq!(
+                estimator.estimate_gas_tip(&storage, 0).await.unwrap(),
+                GasTipEstimator::new()
+                    .estimate_gas_tip(&storage, 0)
+                    .await
+                    .unwrap(),
+                "at block {number}"
+            );
+        }
+        // Replace the last three blocks with others paying different tips.
+        let mut fork_head = chain[27].clone();
+        for tips in [[100u64, 90, 80], [5, 4, 3], [60, 61, 62]] {
+            fork_head = extend_chain(&storage, &fork_head, &tips, 1).await;
+            assert_eq!(
+                estimator.estimate_gas_tip(&storage, 0).await.unwrap(),
+                GasTipEstimator::new()
+                    .estimate_gas_tip(&storage, 0)
+                    .await
+                    .unwrap(),
+                "at fork block {}",
+                fork_head.number
+            );
+        }
+    }
+
+    /// Concurrent callers at one head all get the same estimate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_callers_share_one_refresh() {
+        let storage = setup_store().await;
+        add_mixed_tx_blocks(&storage, 20, 10).await;
+        let estimator = std::sync::Arc::new(GasTipEstimator::new());
+        let calls = (0..32).map(|_| {
+            let (estimator, storage) = (estimator.clone(), storage.clone());
+            tokio::spawn(async move { estimator.estimate_gas_tip(&storage, 0).await.unwrap() })
+        });
+        for tip in futures::future::join_all(calls).await {
+            assert_eq!(tip.unwrap(), BASE_PRICE_IN_WEI);
+        }
+    }
+
+    /// A caller that waited for the refresh while the head moved caches its estimate for
+    /// the head it finds after the wait, not for the older head it read before.
+    #[tokio::test]
+    async fn a_caller_that_waited_through_a_head_change_caches_the_new_head() {
+        let storage = setup_store().await;
+        let genesis = (*storage.get_latest_block_header()).clone();
+        let first = extend_chain(&storage, &genesis, &[10], 0).await;
+        let estimator = GasTipEstimator::new();
+        let refresh_in_progress = estimator.shared.samples.lock().await;
+        let waiting = tokio::spawn({
+            let (estimator, storage) = (estimator.clone(), storage.clone());
+            async move { estimator.estimate_gas_tip(&storage, 0).await.unwrap() }
+        });
+        // Let the spawned caller read `first` as the head and wait for the refresh.
+        tokio::task::yield_now().await;
+        let second = extend_chain(&storage, &first, &[20], 0).await;
+        drop(refresh_in_progress);
+        assert_eq!(waiting.await.unwrap(), 20);
+        let cached = estimator.shared.latest.load_full().unwrap();
+        assert_eq!(cached.block_hash, second.hash());
     }
 }

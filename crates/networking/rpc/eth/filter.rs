@@ -229,14 +229,35 @@ pub(crate) fn pending_transaction_value(
     if !full_txs {
         return Ok(Value::String(format!("{hash:#x}")));
     }
-    let transaction = RpcTransaction::build_with_sender(
+    serde_json::to_value(pending_rpc_transaction(hash, transaction))
+        .map_err(|error| RpcErr::Internal(error.to_string()))
+}
+
+/// [`pending_transaction_value`] serialized straight to JSON text.
+pub(crate) fn pending_transaction_json(
+    hash: H256,
+    transaction: &MempoolTransaction,
+    full_txs: bool,
+) -> Result<String, RpcErr> {
+    let json = if full_txs {
+        serde_json::to_string(&pending_rpc_transaction(hash, transaction))
+    } else {
+        serde_json::to_string(&format_args!("{hash:#x}").to_string())
+    };
+    json.map_err(|error| RpcErr::Internal(error.to_string()))
+}
+
+/// The pending transaction as `eth_getTransactionByHash` returns it, with the hash the
+/// mempool already computed.
+fn pending_rpc_transaction(hash: H256, transaction: &MempoolTransaction) -> RpcTransaction {
+    RpcTransaction::build_with_sender_and_hash(
         transaction.transaction().clone(),
         None,
         None,
         None,
         transaction.sender(),
-    );
-    serde_json::to_value(transaction).map_err(|error| RpcErr::Internal(error.to_string()))
+        hash,
+    )
 }
 
 impl NewPendingTransactionFilterRequest {

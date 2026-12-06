@@ -80,6 +80,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "ark-bn254"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1176,6 +1185,7 @@ version = "33.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "arc-swap",
  "bytes",
  "concat-kdf",
  "crossbeam",
@@ -1224,6 +1234,7 @@ dependencies = [
 name = "ethrex-rpc"
 version = "33.0.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "axum-extra",
  "bytes",
@@ -1241,7 +1252,10 @@ dependencies = [
  "futures",
  "hex",
  "hex-literal",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
+ "lru",
  "rand 0.8.8",
  "rayon",
  "reqwest",
@@ -1254,6 +1268,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -1265,6 +1280,7 @@ name = "ethrex-storage"
 version = "33.0.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "bytes",
  "ethrex-common",
  "ethrex-crypto",
