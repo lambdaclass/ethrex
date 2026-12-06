@@ -44,7 +44,7 @@ The RLPx and discovery targets reach code behind the MAC, ECIES, hash, signature
 AES-GCM checks through the `fuzzing` feature of `ethrex-p2p`, which exposes sessions,
 handshakes and signers with fixed keys (`rlpx::connection::fuzzing`,
 `discovery::fuzzing`). Never enable it in a node build. The RPC targets call the node's
-own handlers (`handle_http_request`, `handle_authrpc_request`) through the
+own handlers (`serve_public_body`, `handle_authrpc_request`) through the
 `test-utils` feature of `ethrex-rpc`, with no network: `admin_addPeer` is the one method
 not dispatched, since it waits 10 s for a connection by design.
 
