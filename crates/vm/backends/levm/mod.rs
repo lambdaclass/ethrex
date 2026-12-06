@@ -8354,38 +8354,25 @@ impl LEVM {
             ) = match parallel_result {
                 Ok(result) => result,
                 Err(parallel_err) => {
-                    // Only probe L1 post-block system contracts when parallel execution failed
-                    // with a BAL validation mismatch: never mask a database failure, a definitive
-                    // transaction/gas-limit rejection, or run an unnecessary BAL seed on L2 where
-                    // request extraction is a no-op.
+                    // If parallel execution failed with a BAL validation mismatch on L1, probe
+                    // post-block system contracts via sequential execution from the pinned parent
+                    // state (never trusting the rejected BAL's mutations) so
+                    // `SystemContractCallFailed` keeps precedence over BAL mismatches and DB
+                    // errors remain `EvmError::DB`.
                     if matches!(vm_type, VMType::L1)
                         && matches!(&parallel_err, EvmError::Custom(msg) if msg.starts_with("BAL validation"))
                     {
-                        let last_tx_idx =
-                            u32::try_from(block.body.transactions.len()).unwrap_or(u32::MAX);
-                        match Self::seed_db_from_bal(
-                            db,
-                            &bal,
-                            last_tx_idx,
-                            &validation_index.accounts_by_min_index,
+                        let mut probe_db = GeneralizedDatabase::new(db.store.clone());
+                        match Self::execute_block(
+                            block,
+                            &mut probe_db,
+                            vm_type,
+                            crypto,
+                            stateless_validator,
                         ) {
-                            Err(e @ EvmError::DB(_)) => return Err(e),
-                            Ok(()) => {
-                                match extract_all_requests_levm(
-                                    &[],
-                                    db,
-                                    &block.header,
-                                    vm_type,
-                                    crypto,
-                                ) {
-                                    Err(e @ EvmError::DB(_)) => return Err(e),
-                                    Err(e @ EvmError::SystemContractCallFailed(_)) => {
-                                        return Err(e);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            Err(_) => {}
+                            Err(e @ EvmError::DB(_))
+                            | Err(e @ EvmError::SystemContractCallFailed(_)) => return Err(e),
+                            _ => {}
                         }
                     }
                     return Err(parallel_err);
@@ -9672,6 +9659,10 @@ impl LEVM {
                 .cmp(&txs_with_sender[a].0.gas_limit())
         });
 
+        // Share any bytecodes installed during `prepare_block` (e.g. Hegota activation verifier)
+        // with parallel worker VMs so they never miss in the parent store before BAL checks run.
+        let system_codes = Arc::new(db.codes.clone());
+
         let exec_results: Result<Vec<TxExecResult>, EvmError> = tx_order
             .into_par_iter()
             .map_init(
@@ -9694,6 +9685,11 @@ impl LEVM {
                         system_seed.clone(),
                         32,
                     );
+                    if !system_codes.is_empty() {
+                        tx_db
+                            .codes
+                            .extend(system_codes.iter().map(|(&h, code)| (h, code.clone())));
+                    }
                     tx_db.lazy_bal = Some(LazyBalCursor {
                         bal: arc_bal.clone(),
                         bal_index: u32::try_from(tx_idx + 1).unwrap_or(u32::MAX),
@@ -11034,10 +11030,6 @@ impl LEVM {
         bal: &BlockAccessList,
         index: &BalAddressIndex,
     ) -> Result<(), EvmError> {
-        let Some(active_accounts) = index.tx_to_accounts.get(&PRE_BLOCK_BAL_INDEX) else {
-            return Ok(());
-        };
-
         // Pre-block seed: index-0 changes have no BAL history before them, so the
         // start-of-block value comes straight from the store, which on the import
         // path is still the unmodified parent state. Returns (balance, nonce,
@@ -11049,6 +11041,38 @@ impl LEVM {
                 ))
             })?;
             Ok((s.balance, s.nonce, s.code_hash))
+        };
+
+        // Ensure every pre-block code change installed by `prepare_block` (e.g. Hegota
+        // activation verifier) is declared at index 0 of the supplied BAL BEFORE parallel
+        // transaction dispatch, so a missing pre-exec code change is rejected deterministically
+        // as a BAL mismatch rather than surfacing as a store lookup miss during execution.
+        for (&addr, actual) in &db.current_accounts_state {
+            if actual.info.code_hash != pre_account(addr)?.2 {
+                let bal_code_hash = index
+                    .addr_to_idx
+                    .get(&addr)
+                    .and_then(|&i| {
+                        find_exact_change_code(&bal.accounts()[i].code_changes, PRE_BLOCK_BAL_INDEX)
+                    })
+                    .map(|bytes| {
+                        if bytes.is_empty() {
+                            *EMPTY_KECCAK_HASH
+                        } else {
+                            ethrex_common::utils::keccak(bytes)
+                        }
+                    });
+                if bal_code_hash != Some(actual.info.code_hash) {
+                    return Err(EvmError::Custom(format!(
+                        "BAL validation failed for system_tx: missing or mismatched pre-exec \
+                         code change at index 0 for account {addr:?}"
+                    )));
+                }
+            }
+        }
+
+        let Some(active_accounts) = index.tx_to_accounts.get(&PRE_BLOCK_BAL_INDEX) else {
+            return Ok(());
         };
 
         for &acct_inner_idx in active_accounts {

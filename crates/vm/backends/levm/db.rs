@@ -366,21 +366,14 @@ impl LevmDatabase for DatabaseLogger {
     }
 
     fn prefetch_codes(&self, code_hashes: &[CoreH256]) -> Result<u64, DatabaseError> {
-        // Record before delegating, exactly as the per-hash path does, so a batched
-        // read cannot leave the witness short of a bytecode it observed.
-        {
-            let mut code_accessed = self
-                .code_accessed
-                .lock()
-                .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
-            code_accessed.extend(
-                code_hashes
-                    .iter()
-                    .filter(|h| **h != *EMPTY_KECCAK_HASH)
-                    .copied(),
-            );
-        }
-        self.store.as_ref().prefetch_codes(code_hashes)
+        // Route through the length-checked batch reader so absent hashes are never recorded in
+        // `code_accessed` (which would later abort witness assembly when reloading them), while
+        // still warming the backing code cache for all present bytecodes.
+        let codes = self.get_account_codes_batch(code_hashes)?;
+        let warmed = codes.iter().flatten().fold(0u64, |acc, code| {
+            acc.saturating_add(u64::try_from(code.size()).unwrap_or(u64::MAX))
+        });
+        Ok(warmed)
     }
 
     fn get_code_metadata(&self, code_hash: CoreH256) -> Result<CodeMetadata, DatabaseError> {

@@ -325,6 +325,10 @@ pub struct PrewarmHandle {
     /// it, `cancel_current` fires it. Both are called only from the single
     /// block-executor thread, so replace/fire cannot race.
     current_cancel: Mutex<Arc<PrewarmCancel>>,
+    /// Weak reference to `Blockchain` so `trigger` registers the new pass's cancel handle
+    /// under `blockchain.prewarmed.0` BEFORE enqueueing the request into `sender`, closing the
+    /// window where a queued request could escape `drain_prewarmed_and_cancel`.
+    blockchain: std::sync::Weak<Blockchain>,
 }
 
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
@@ -352,6 +356,15 @@ impl PrewarmHandle {
         let cancel = Arc::new(PrewarmCancel::new());
         if let Ok(mut current) = self.current_cancel.lock() {
             let prev = std::mem::replace(&mut *current, cancel.clone());
+            prev.cancel();
+        }
+        // Register the cancel handle under `blockchain.prewarmed.0` BEFORE sending the request
+        // so any direct pipeline import calling `drain_prewarmed_and_cancel` while this request
+        // is still queued in the channel immediately cancels it before `run_pass` can start.
+        if let Some(bc) = self.blockchain.upgrade()
+            && let Ok(mut state) = bc.prewarmed.0.lock()
+            && let Some(prev) = state.pending_cancel.replace(cancel.clone())
+        {
             prev.cancel();
         }
         let deadline_unix = next_slot_deadline_unix(parent_header.timestamp);
@@ -403,6 +416,7 @@ impl MempoolPrewarmer {
         {
             let max_workers = prewarm_pool_threads(ethrex_common::utils::effective_fast_cpus());
             let (sender, receiver) = mpsc::channel::<PrewarmRequest>();
+            let weak_blockchain = Arc::downgrade(&blockchain);
             std::thread::Builder::new()
                 .name("mempool_prewarmer".to_string())
                 .spawn(move || {
@@ -467,6 +481,7 @@ impl MempoolPrewarmer {
             Some(PrewarmHandle {
                 sender,
                 current_cancel: Mutex::new(Arc::new(PrewarmCancel::new())),
+                blockchain: weak_blockchain,
             })
         }
     }
@@ -526,19 +541,22 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         done: pass_done.clone(),
     };
 
-    // Phase 1: record only `pending_cancel` while waiting for the parent state root to leave
-    // `pending_trie_roots`. No snapshot is open yet, so unrelated `SYNCING` / missing-parent
-    // paths can cancel this pass without blocking on a stalled persist worker.
+    // Phase 1: verify this queued request is still the registered pending pass and was not
+    // cancelled by a direct import while waiting in the channel. No snapshot is open yet, so
+    // unrelated `SYNCING` / missing-parent paths cancel without blocking on a persist worker.
     if let Ok(mut state) = blockchain.prewarmed.0.lock() {
         state.entry.take();
-        if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+        let is_current = state
+            .pending_cancel
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &req.cancel));
+        if !is_current || req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
             debug!(
-                "Prewarm pass for child of block {} skipped: stale at start",
+                "Prewarm pass for child of block {} skipped: stale or cancelled before start",
                 req.parent_header.number
             );
             return;
         }
-        state.pending_cancel = Some(req.cancel.clone());
     } else {
         return;
     }

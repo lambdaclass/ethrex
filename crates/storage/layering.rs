@@ -573,14 +573,17 @@ pub struct TrieLayerCache {
     pub(crate) commit_threshold: usize,
     layers: FxHashMap<H256, LayerEntry>,
     /// Blocks that passed full execution + header-commitment validation against an in-memory
-    /// or currently-pinned state (`block_hash -> (state_root, block_number)`). Keyed by
-    /// `block_hash` (not `state_root`) so multiple validated blocks sharing a state root and
-    /// root-preserving blocks are each remembered independently, while unvalidated
-    /// `ACCEPTED`-stashed blocks and witness-only replays are never recorded here. Bounded by
-    /// `commit_threshold` / recent height window so root-preserving L2 chains cannot grow this
-    /// map unboundedly (older canonical blocks remain accepted via canonical membership).
-    validated_blocks: FxHashMap<H256, (H256, BlockNumber)>,
+    /// or currently-pinned state (`block_hash -> (state_root, parent_state_root, block_number)`).
+    /// Keyed by `block_hash` (not `state_root`) so multiple validated blocks sharing a state root
+    /// and root-preserving blocks are each remembered independently, while unvalidated
+    /// `ACCEPTED`-stashed blocks and witness-only replays are never recorded here. Strictly
+    /// bounded regardless of retained layers so root-preserving or sibling-flood chains cannot
+    /// grow this map unboundedly (older canonical blocks remain accepted via canonical membership).
+    validated_blocks: FxHashMap<H256, (H256, H256, BlockNumber)>,
     max_validated_block_number: BlockNumber,
+    /// Monotonic deep-reorg generation stamped directly onto each `TrieLayerCache` snapshot so
+    /// every pinned `StateView` binds its `reorg_generation` atomically with its `TrieLayerCache`.
+    reorg_generation: u64,
     /// Optional in-memory overlay bridging on-disk state at the cache edge `D` to the
     /// virtual state at a deep-reorg pivot. When installed, reads that miss the layer
     /// chain consult the overlay before falling through to disk. `None` in steady state.
@@ -623,10 +626,28 @@ impl TrieLayerCache {
             layers: Default::default(),
             validated_blocks: Default::default(),
             max_validated_block_number: 0,
+            reorg_generation: 0,
             commit_threshold,
             overlay: None,
             safe_commit_root,
         }
+    }
+
+    /// Creates a replacement cache stamped with `reorg_generation` (used on deep-reorg overlay
+    /// install and abort so readers atomically bind the new generation together with the cache).
+    pub fn new_with_safe_commit_and_reorg_gen(
+        commit_threshold: usize,
+        safe_commit_root: Arc<RwLock<H256>>,
+        reorg_generation: u64,
+    ) -> Self {
+        let mut cache = Self::new_with_safe_commit(commit_threshold, safe_commit_root);
+        cache.reorg_generation = reorg_generation;
+        cache
+    }
+
+    /// Deep-reorg generation stamped onto this cache snapshot.
+    pub fn reorg_generation(&self) -> u64 {
+        self.reorg_generation
     }
 
     /// Installs an overlay on this cache. Subsequent reads that miss the layer chain
@@ -684,17 +705,19 @@ impl TrieLayerCache {
         self.layers.contains_key(&state_root)
     }
 
-    /// Records that `block_hash` (at `block_number`) passed full validation and produced
-    /// `state_root`, pruning stale entries beyond the supported non-canonical replay window so
-    /// root-preserving chains cannot grow `validated_blocks` unboundedly.
+    /// Records that `block_hash` (at `block_number`, transitioning `parent_state_root ->
+    /// state_root`) passed full validation, strictly bounding `validated_blocks` regardless of
+    /// retained layers so neither root-preserving chains nor same-root siblings can grow the map
+    /// unboundedly.
     pub fn mark_block_validated(
         &mut self,
         block_hash: H256,
         block_number: BlockNumber,
+        parent_state_root: H256,
         state_root: H256,
     ) {
         self.validated_blocks
-            .insert(block_hash, (state_root, block_number));
+            .insert(block_hash, (state_root, parent_state_root, block_number));
         if block_number > self.max_validated_block_number {
             self.max_validated_block_number = block_number;
         }
@@ -704,19 +727,19 @@ impl TrieLayerCache {
             let min_keep = self
                 .max_validated_block_number
                 .saturating_sub(soft_cap as u64);
-            self.validated_blocks.retain(|h, (root, num)| {
-                *h == block_hash || *num >= min_keep || self.layers.contains_key(root)
-            });
-            // Hard cap against many sibling blocks at the exact same height without layers.
+            self.validated_blocks
+                .retain(|h, (_, _, num)| *h == block_hash || *num >= min_keep);
+            // Strict hard cap independent of layer retention (protects against sibling floods
+            // sharing a retained layer's state root).
             let hard_cap = window.saturating_mul(4);
             if self.validated_blocks.len() > hard_cap {
                 let mut by_height: Vec<(BlockNumber, H256)> = self
                     .validated_blocks
                     .iter()
-                    .filter(|(h, (root, _))| **h != block_hash && !self.layers.contains_key(root))
-                    .map(|(h, (_, num))| (*num, *h))
+                    .filter(|(h, _)| **h != block_hash)
+                    .map(|(h, (_, _, num))| (*num, *h))
                     .collect();
-                by_height.sort_unstable_by_key(|(num, _)| *num);
+                by_height.sort_unstable_by_key(|(num, h)| (*num, *h));
                 let excess = self.validated_blocks.len().saturating_sub(hard_cap);
                 for (_, old_hash) in by_height.into_iter().take(excess) {
                     self.validated_blocks.remove(&old_hash);
@@ -725,11 +748,33 @@ impl TrieLayerCache {
         }
     }
 
-    /// Returns true if `block_hash` was explicitly recorded as validated at `state_root`.
-    pub fn has_validated_block(&self, block_hash: H256, state_root: H256) -> bool {
+    /// Returns true if `block_hash` was explicitly recorded as validated at `(block_number,
+    /// state_root)`.
+    pub fn has_validated_block(
+        &self,
+        block_hash: H256,
+        block_number: BlockNumber,
+        state_root: H256,
+    ) -> bool {
         self.validated_blocks
             .get(&block_hash)
-            .is_some_and(|(root, _)| *root == state_root)
+            .is_some_and(|(root, _, num)| *root == state_root && *num == block_number)
+    }
+
+    /// Returns true if `block_hash` was explicitly recorded as validated for the exact state
+    /// transition `(block_number, parent_state_root -> state_root)`.
+    pub fn has_validated_transition(
+        &self,
+        block_hash: H256,
+        block_number: BlockNumber,
+        parent_state_root: H256,
+        state_root: H256,
+    ) -> bool {
+        self.validated_blocks
+            .get(&block_hash)
+            .is_some_and(|(root, parent, num)| {
+                *root == state_root && *parent == parent_state_root && *num == block_number
+            })
     }
 
     /// Returns this cache's commit threshold. Used by the deep-reorg path so a
@@ -1082,7 +1127,7 @@ impl TrieLayerCache {
             keep
         });
         let min_keep = top_block_number;
-        self.validated_blocks.retain(|_, (root, num)| {
+        self.validated_blocks.retain(|_, (root, _, num)| {
             (*root == state_root && *num >= min_keep) || self.layers.contains_key(root)
         });
         // Snapshots taken before this commit, including the one still published while this
@@ -1520,6 +1565,10 @@ pub struct Overlay {
     storage_trie: SeededHashMap<Vec<u8>, Option<Vec<u8>>>,
     account_flat: SeededHashMap<Vec<u8>, Option<Vec<u8>>>,
     storage_flat: SeededHashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Live (non-empty) `STORAGE_FLATKEYVALUE` leaf nibbles indexed by 66-byte account prefix
+    /// (`64 address nibbles + 16 + 17`), built once in [`Overlay::from_journal`] so per-account
+    /// orphan tombstone lookups during deep-reorg replay are O(account_slots) rather than O(overlay).
+    storage_flat_by_account: SeededHashMap<[u8; 66], Vec<Nibbles>>,
     /// Bloom filter shared across all four CFs. A miss here lets readers skip the
     /// overlay lookup and fall through to disk without touching any map.
     bloom: AtomicBloomFilter<SeededState>,
@@ -1556,6 +1605,7 @@ impl Default for Overlay {
             storage_trie: SeededHashMap::default(),
             account_flat: SeededHashMap::default(),
             storage_flat: SeededHashMap::default(),
+            storage_flat_by_account: SeededHashMap::default(),
             bloom: AtomicBloomFilter::with_false_pos(FALSE_POSITIVE_RATE)
                 .hasher(SeededState::default())
                 .expected_items(Self::BLOOM_INITIAL_CAPACITY),
@@ -1640,6 +1690,7 @@ impl Overlay {
             }
             n -= 1;
         }
+        overlay.rebuild_storage_flat_index();
         Ok(overlay)
     }
 
@@ -1735,24 +1786,32 @@ impl Overlay {
         self.to_block
     }
 
-    /// Returns unprefixed 65-nibble leaf paths for all live (non-empty) `STORAGE_FLATKEYVALUE`
-    /// entries in this overlay under `prefix` (64 address nibbles + `16` + `17`). Used during
-    /// deep-reorg replay so orphaned pre-upgrade flat storage rows restored by the overlay are
-    /// tombstoned when the account writes new storage or wipes storage.
-    pub fn live_storage_flat_leaf_nibbles(&self, prefix: &[u8; 66]) -> Vec<Nibbles> {
-        let mut out = Vec::new();
+    fn rebuild_storage_flat_index(&mut self) {
+        self.storage_flat_by_account.clear();
         for (key, value) in &self.storage_flat {
-            if key.len() > prefix.len()
-                && key.starts_with(prefix)
-                && value.as_deref().is_some_and(|bytes| !bytes.is_empty())
-            {
-                let slot_nibs = Nibbles::from_hex(key[prefix.len()..].to_vec());
+            if key.len() > 66 && value.as_deref().is_some_and(|bytes| !bytes.is_empty()) {
+                let slot_nibs = Nibbles::from_hex(key[66..].to_vec());
                 if slot_nibs.is_leaf() {
-                    out.push(slot_nibs);
+                    let mut prefix = [0u8; 66];
+                    prefix.copy_from_slice(&key[..66]);
+                    self.storage_flat_by_account
+                        .entry(prefix)
+                        .or_default()
+                        .push(slot_nibs);
                 }
             }
         }
-        out
+    }
+
+    /// Returns unprefixed 65-nibble leaf paths for all live (non-empty) `STORAGE_FLATKEYVALUE`
+    /// entries in this overlay under `prefix` (64 address nibbles + `16` + `17`) in O(1) lookup.
+    /// Used during deep-reorg replay so orphaned pre-upgrade flat storage rows restored by the
+    /// overlay are tombstoned when the account writes new storage or wipes storage.
+    pub fn live_storage_flat_leaf_nibbles(&self, prefix: &[u8; 66]) -> &[Nibbles] {
+        self.storage_flat_by_account
+            .get(prefix)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Iterates every overlay entry across the four CFs as `(cf, key, value)`. Used

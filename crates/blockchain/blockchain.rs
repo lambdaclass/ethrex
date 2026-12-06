@@ -1510,11 +1510,12 @@ impl Blockchain {
         }
     }
 
-    /// Executes a block withing a new vm instance and state
+    /// Executes a block within a new vm instance and pinned parent state view.
     fn execute_block(
         &self,
         block: &Block,
-    ) -> Result<(BlockExecutionResult, Vec<AccountUpdate>), ChainError> {
+    ) -> Result<(BlockExecutionResult, Vec<AccountUpdate>, Arc<ethrex_storage::StateView>), ChainError>
+    {
         // Validate if it can be the new head and find the parent
         let parent_header = match find_parent_header(&block.header, &self.storage) {
             Ok(header) => header,
@@ -1532,13 +1533,23 @@ impl Blockchain {
         validate_block_pre_execution(block, &parent_header, &chain_config, ELASTICITY_MULTIPLIER)?;
         self.validate_l1_transaction_types(block)?;
 
-        let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header)?;
+        let vm_db = StoreVmDatabase::new_with_unshared_state_view(
+            self.storage.clone(),
+            parent_header,
+        )
+        .map_err(ChainError::StoreError)?
+        .ok_or(ChainError::ParentStateNotFound)?;
+        let parent_view = vm_db
+            .state_view()
+            .cloned()
+            .ok_or(ChainError::ParentStateNotFound)?;
         let mut vm = self
             .new_evm(vm_db)
             .map_err(|e| ChainError::Custom(e.to_string()))?;
 
         let (execution_result, bal) = vm.execute_block(block)?;
         let account_updates = vm.get_state_transitions()?;
+        drop(vm);
 
         // Validate execution went alright
         if let Err(e) = validate_gas_used(execution_result.block_gas_used, &block.header) {
@@ -1567,7 +1578,7 @@ impl Blockchain {
             )?;
         }
 
-        Ok((execution_result, account_updates))
+        Ok((execution_result, account_updates, parent_view))
     }
 
     /// Generates Block Access List by re-executing a block.
@@ -1587,8 +1598,14 @@ impl Blockchain {
         // Find parent header
         let parent_header = find_parent_header(&block.header, &self.storage)?;
 
-        // Create VM and execute block with BAL recording
-        let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header)?;
+        // Pin one consistent parent snapshot so account reads, root hints, and storage reads
+        // cannot mix across a concurrent disk commit.
+        let vm_db = StoreVmDatabase::new_with_unshared_state_view(
+            self.storage.clone(),
+            parent_header,
+        )
+        .map_err(ChainError::StoreError)?
+        .ok_or(ChainError::ParentStateNotFound)?;
         let mut vm = self
             .new_evm(vm_db)
             .map_err(|e| ChainError::Custom(e.to_string()))?;
@@ -3631,17 +3648,10 @@ impl Blockchain {
                     Some(parent_view.as_ref()),
                 )?;
 
-            // Drop the VM and pinned parent snapshot before persisting the witness block's state.
-            drop(vm);
-            drop(logger);
-            drop(parent_view);
-
-            // We cannot ensure that the users of this function have the necessary
-            // state stored, so in order for it to not assume anything, we update
-            // the storage with the new state after re-execution without marking the
-            // block as Engine-validated (full header/receipt/BAL validation did not run).
-            self.store_block_for_witness(block.clone(), account_updates_list, execution_result)?;
-
+            // Collect witness nodes and release all snapshot-backed tries and views BEFORE
+            // queueing persistence so the persist worker never writes while this parent
+            // snapshot is still pinned.
+            let parent_reorg_gen = parent_view.reorg_generation();
             for (address, (witness, _storage_trie)) in storage_tries_after_update {
                 let mut witness = witness.lock().map_err(|_| {
                     ChainError::WitnessGeneration("Failed to lock storage trie witness".to_string())
@@ -3651,6 +3661,20 @@ impl Blockchain {
                 used_trie_nodes.extend_from_slice(&witness);
                 touched_account_storage_slots.entry(address).or_default();
             }
+            drop(vm);
+            drop(logger);
+            drop(parent_view);
+
+            // We cannot ensure that the users of this function have the necessary
+            // state stored, so in order for it to not assume anything, we update
+            // the storage with the new state after re-execution without marking the
+            // block as Engine-validated (full header/receipt/BAL validation did not run).
+            self.store_block_for_witness(
+                block.clone(),
+                account_updates_list,
+                execution_result,
+                Some(parent_reorg_gen),
+            )?;
 
             for state_trie_witness in current_trie_witness
                 .lock()
@@ -4085,6 +4109,7 @@ impl Blockchain {
         block: Block,
         account_updates_list: AccountUpdatesList,
         execution_result: BlockExecutionResult,
+        expected_reorg_generation: Option<u64>,
     ) -> Result<(), ChainError> {
         validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
         let update_batch = UpdateBatch {
@@ -4097,7 +4122,7 @@ impl Blockchain {
             wait_for_flush: false,
         };
         self.storage
-            .store_block_updates_unvalidated(update_batch)
+            .store_block_updates_unvalidated_with_reorg_gen(update_batch, expected_reorg_generation)
             .map_err(|e| e.into())
     }
 
@@ -4164,14 +4189,17 @@ impl Blockchain {
 
     pub fn add_block(&self, block: Block) -> Result<(), ChainError> {
         let since = Instant::now();
-        let (res, updates) = self.execute_block(&block)?;
+        let (res, updates, parent_view) = self.execute_block(&block)?;
         let executed = Instant::now();
 
-        // Apply the account updates over the last block's state and compute the new state root
+        // Apply the account updates against the exact same pinned parent snapshot used during
+        // execution so reads and overlay-aware orphan scans never mix across concurrent commits.
+        let parent_state_root = parent_view.state_root();
+        let parent_reorg_gen = parent_view.reorg_generation();
         let account_updates_list = self
             .storage
-            .apply_account_updates_batch(block.header.parent_hash, &updates)?
-            .ok_or(ChainError::ParentStateNotFound)?;
+            .apply_account_updates_batch_in_view(&parent_view, &updates)?;
+        drop(parent_view);
 
         let (gas_used, gas_limit, block_number, transactions_count) = (
             block.header.gas_used,
@@ -4181,7 +4209,14 @@ impl Blockchain {
         );
 
         let merkleized = Instant::now();
-        let result = self.store_block(block, account_updates_list, res);
+        let result = self.store_block_with_depth_and_parent_root(
+            block,
+            account_updates_list,
+            res,
+            None,
+            Some(parent_state_root),
+            Some(parent_reorg_gen),
+        );
         let stored = Instant::now();
 
         if self.options.perf_logs_enabled {
