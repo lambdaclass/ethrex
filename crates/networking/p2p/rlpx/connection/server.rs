@@ -2096,9 +2096,6 @@ async fn handle_incoming_message(
             state.txs_sent_to_peer += batch_size;
         }
         Message::PooledTransactions(msg) if peer_supports_eth => {
-            if !msg.pooled_transactions.is_empty() {
-                state.received_txs_from_peer = true;
-            }
             // Always clear in-flight tracking for this response, regardless of sync status,
             // so other connections can re-request these hashes if needed.
             let removed_request = state.requested_pooled_txs.remove(&msg.id);
@@ -2107,6 +2104,21 @@ async fn handle_incoming_message(
                     .blockchain
                     .mempool
                     .clear_in_flight_txs(requested_hashes)?;
+            }
+            // A response must answer one of our requests: its transactions are checked against
+            // the requested hashes, so an answer that matches no pending request (unknown or
+            // already timed out) is dropped.
+            if removed_request.is_none() {
+                debug!(
+                    peer=%state.node,
+                    id=msg.id,
+                    "Dropping pooled transactions that answer no pending request",
+                );
+                return Ok(());
+            }
+            // Only an answer to one of our requests counts as the peer sharing transactions.
+            if !msg.pooled_transactions.is_empty() {
+                state.received_txs_from_peer = true;
             }
             // If we receive a blob transaction without blobs or with blobs that don't match the versioned hashes we must disconnect from the peer
             for tx in &msg.pooled_transactions {
@@ -2214,15 +2226,24 @@ async fn handle_incoming_message(
         // eth/72 (EIP-8070): PooledTransactions72 handler.
         // Blob txs arrive with elided blobs — do NOT trigger the missing-blob disconnect.
         Message::PooledTransactions72(msg) if peer_supports_eth => {
-            if !msg.pooled_transactions.is_empty() {
-                state.received_txs_from_peer = true;
-            }
             let removed_request = state.requested_pooled_txs_72.remove(&msg.id);
             if let Some((_, ref requested_hashes, _, _)) = removed_request {
                 state
                     .blockchain
                     .mempool
                     .clear_in_flight_txs(requested_hashes)?;
+            }
+            // As for eth/68: drop an answer that matches no pending request.
+            if removed_request.is_none() {
+                debug!(
+                    peer=%state.node,
+                    id=msg.id,
+                    "Dropping pooled transactions that answer no pending request",
+                );
+                return Ok(());
+            }
+            if !msg.pooled_transactions.is_empty() {
+                state.received_txs_from_peer = true;
             }
             if state.blockchain.is_synced() {
                 let mut delivered = None;
@@ -3971,6 +3992,42 @@ mod tx_announcement_tests {
 
         let _ = handle_incoming_message(&mut state, answer(72, id, vec![blob_tx])).await;
         assert_eq!(state.short_tx_answer_strikes, 1);
+    }
+
+    #[tokio::test]
+    async fn answers_to_no_request_are_dropped() {
+        for eth_version in [68, 72] {
+            let (mut state, mut outbound) = session(eth_version);
+            // A blob transaction with an empty bundle, for which an answer to a request
+            // disconnects the peer: dropped unread, it neither reaches the pool nor costs the
+            // connection.
+            let blob_tx = P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
+                tx: EIP4844Transaction::default(),
+                wrapper_version: None,
+                blobs_bundle: BlobsBundle::default(),
+            });
+            let blob_hash = blob_tx.compute_hash();
+            let unrequested = txs(0, 2);
+            let mut delivered = unrequested.clone();
+            delivered.push(blob_tx);
+
+            handle_incoming_message(&mut state, answer(eth_version, 7, delivered))
+                .await
+                .expect("an unrequested answer is dropped, not answered with a disconnect");
+            assert!(outbound.try_recv().is_err(), "eth/{eth_version}");
+            for hash in unrequested
+                .iter()
+                .map(|tx| tx.compute_hash())
+                .chain([blob_hash])
+            {
+                assert!(
+                    !state.blockchain.mempool.contains_tx(hash).unwrap(),
+                    "eth/{eth_version}"
+                );
+            }
+            assert_eq!(state.short_tx_answer_strikes, 0, "eth/{eth_version}");
+            assert!(!state.received_txs_from_peer, "eth/{eth_version}");
+        }
     }
 
     #[test]
