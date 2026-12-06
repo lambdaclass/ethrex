@@ -5664,16 +5664,23 @@ impl Store {
 
         if all_unique && storage_accounts > 1 {
             let mut storage_work = Vec::with_capacity(storage_accounts);
+            let mut removed_storage_work = Vec::new();
             for update in updates {
                 let hashed_address = hash_address_fixed(&update.address);
                 if update.removed {
-                    state_trie.remove(hashed_address.as_bytes())?;
+                    if let Some(encoded_state) = state_trie.remove(hashed_address.as_bytes())? {
+                        let prev_storage_root = AccountState::decode(&encoded_state)?.storage_root;
+                        if prev_storage_root != EMPTY_TRIE_HASH {
+                            removed_storage_work.push((hashed_address, prev_storage_root));
+                        }
+                    }
                     continue;
                 }
                 let mut account_state = match state_trie.get(hashed_address.as_bytes())? {
                     Some(encoded_state) => AccountState::decode(&encoded_state)?,
                     None => AccountState::default(),
                 };
+                let prev_storage_root = account_state.storage_root;
                 if update.removed_storage {
                     account_state.storage_root = EMPTY_TRIE_HASH;
                 }
@@ -5685,8 +5692,17 @@ impl Store {
                         code_updates.push((info.code_hash, code.clone()));
                     }
                 }
-                if !update.added_storage.is_empty() {
-                    storage_work.push((hashed_address, account_state, &update.added_storage));
+                let wipe_parent_root = update
+                    .removed_storage
+                    .then_some(prev_storage_root)
+                    .filter(|r| *r != EMPTY_TRIE_HASH);
+                if !update.added_storage.is_empty() || wipe_parent_root.is_some() {
+                    storage_work.push((
+                        hashed_address,
+                        account_state,
+                        wipe_parent_root,
+                        &update.added_storage,
+                    ));
                 } else {
                     state_trie.insert(
                         hashed_address.as_bytes().to_vec(),
@@ -5702,31 +5718,74 @@ impl Store {
             let read_view = self.backend.begin_read()?;
             let last_written = self.last_written()?;
 
+            for (hashed_address, prev_storage_root) in removed_storage_work {
+                let old_trie = self.open_storage_trie_shared(
+                    hashed_address,
+                    state_root,
+                    prev_storage_root,
+                    read_view.clone(),
+                    cache.clone(),
+                    last_written.clone(),
+                )?;
+                let wiped_paths = old_trie
+                    .into_iter()
+                    .try_collect_content_paths()
+                    .map_err(StoreError::Trie)?;
+                let mut tombstones = Vec::with_capacity(wiped_paths.len() + 1);
+                tombstones.push((Nibbles::default(), vec![RLP_NULL]));
+                for path in wiped_paths {
+                    tombstones.push((Nibbles::from_bytes(&path), Vec::new()));
+                }
+                ret_storage_updates.push((hashed_address, tombstones));
+            }
+
             let computed = storage_work
                 .into_par_iter()
-                .map(|(hashed_address, mut account_state, added_storage)| {
-                    let mut storage_trie = self.open_storage_trie_shared(
-                        hashed_address,
-                        state_root,
-                        account_state.storage_root,
-                        read_view.clone(),
-                        cache.clone(),
-                        last_written.clone(),
-                    )?;
-                    for (storage_key, storage_value) in added_storage {
-                        let hashed_key = hash_key_fixed(storage_key);
-                        if storage_value.is_zero() {
-                            storage_trie.remove(&hashed_key)?;
-                        } else {
-                            storage_trie
-                                .insert(hashed_key.to_vec(), storage_value.encode_to_vec())?;
+                .map(
+                    |(hashed_address, mut account_state, wipe_parent_root, added_storage)| {
+                        let wiped_paths = match wipe_parent_root {
+                            Some(prev_root) => {
+                                let old_trie = self.open_storage_trie_shared(
+                                    hashed_address,
+                                    state_root,
+                                    prev_root,
+                                    read_view.clone(),
+                                    cache.clone(),
+                                    last_written.clone(),
+                                )?;
+                                old_trie
+                                    .into_iter()
+                                    .try_collect_content_paths()
+                                    .map_err(StoreError::Trie)?
+                            }
+                            None => Vec::new(),
+                        };
+                        let mut storage_trie = self.open_storage_trie_shared(
+                            hashed_address,
+                            state_root,
+                            account_state.storage_root,
+                            read_view.clone(),
+                            cache.clone(),
+                            last_written.clone(),
+                        )?;
+                        for wiped_key in &wiped_paths {
+                            storage_trie.record_pending_removal(wiped_key);
                         }
-                    }
-                    let (storage_hash, storage_updates) =
-                        storage_trie.collect_changes_since_last_hash(&NativeCrypto);
-                    account_state.storage_root = storage_hash;
-                    Ok((hashed_address, account_state, storage_updates))
-                })
+                        for (storage_key, storage_value) in added_storage {
+                            let hashed_key = hash_key_fixed(storage_key);
+                            if storage_value.is_zero() {
+                                storage_trie.remove(&hashed_key)?;
+                            } else {
+                                storage_trie
+                                    .insert(hashed_key.to_vec(), storage_value.encode_to_vec())?;
+                            }
+                        }
+                        let (storage_hash, storage_updates) =
+                            storage_trie.collect_changes_since_last_hash(&NativeCrypto);
+                        account_state.storage_root = storage_hash;
+                        Ok((hashed_address, account_state, storage_updates))
+                    },
+                )
                 .collect::<Result<Vec<_>, StoreError>>()?;
 
             for (hashed_address, account_state, storage_updates) in computed {
@@ -5737,11 +5796,67 @@ impl Store {
                 )?;
             }
         } else {
+            let mut parent_storage_roots: SeededHashMap<H256, H256> = Default::default();
+            let mut wiped_parent_paths: SeededHashMap<H256, Vec<Vec<u8>>> = Default::default();
+            let mut working_storage_tries: SeededHashMap<H256, Trie> = Default::default();
+            let mut final_storage_updates: SeededHashMap<H256, Vec<TrieNode>> = Default::default();
+            let mut storage_update_order: Vec<H256> = Vec::new();
+
             for update in updates {
                 let hashed_address = hash_address_fixed(&update.address);
                 if update.removed {
                     // Remove account from trie
-                    state_trie.remove(hashed_address.as_bytes())?;
+                    let prev_encoded = state_trie.remove(hashed_address.as_bytes())?;
+                    working_storage_tries.remove(&hashed_address);
+                    let orig_parent_root = match parent_storage_roots.entry(hashed_address) {
+                        Entry::Occupied(e) => *e.get(),
+                        Entry::Vacant(e) => {
+                            let root = match prev_encoded {
+                                Some(encoded_state) => {
+                                    AccountState::decode(&encoded_state)?.storage_root
+                                }
+                                None => EMPTY_TRIE_HASH,
+                            };
+                            *e.insert(root)
+                        }
+                    };
+                    if orig_parent_root != EMPTY_TRIE_HASH {
+                        let wiped_paths = match wiped_parent_paths.entry(hashed_address) {
+                            Entry::Occupied(e) => e.get().clone(),
+                            Entry::Vacant(e) => {
+                                let old_trie = self.open_storage_trie(
+                                    hashed_address,
+                                    state_root,
+                                    orig_parent_root,
+                                )?;
+                                let paths = old_trie
+                                    .into_iter()
+                                    .try_collect_content_paths()
+                                    .map_err(StoreError::Trie)?;
+                                e.insert(paths).clone()
+                            }
+                        };
+                        let mut tombstones = Vec::with_capacity(wiped_paths.len() + 1);
+                        tombstones.push((Nibbles::default(), vec![RLP_NULL]));
+                        for path in wiped_paths {
+                            tombstones.push((Nibbles::from_bytes(&path), Vec::new()));
+                        }
+                        record_storage_updates(
+                            &mut final_storage_updates,
+                            &mut storage_update_order,
+                            hashed_address,
+                            tombstones,
+                            true,
+                        );
+                    } else if final_storage_updates.contains_key(&hashed_address) {
+                        record_storage_updates(
+                            &mut final_storage_updates,
+                            &mut storage_update_order,
+                            hashed_address,
+                            vec![(Nibbles::default(), vec![RLP_NULL])],
+                            true,
+                        );
+                    }
                     continue;
                 }
                 // Add or update AccountState in the trie
@@ -5750,8 +5865,12 @@ impl Store {
                     Some(encoded_state) => AccountState::decode(&encoded_state)?,
                     None => AccountState::default(),
                 };
+                let orig_parent_root = *parent_storage_roots
+                    .entry(hashed_address)
+                    .or_insert(account_state.storage_root);
                 if update.removed_storage {
                     account_state.storage_root = EMPTY_TRIE_HASH;
+                    working_storage_tries.insert(hashed_address, Trie::new_temp());
                 }
                 if let Some(info) = &update.info {
                     account_state.nonce = info.nonce;
@@ -5762,13 +5881,39 @@ impl Store {
                         code_updates.push((info.code_hash, code.clone()));
                     }
                 }
+                let wiped_leaf_keys: Vec<Vec<u8>> =
+                    if update.removed_storage && orig_parent_root != EMPTY_TRIE_HASH {
+                        match wiped_parent_paths.entry(hashed_address) {
+                            Entry::Occupied(e) => e.get().clone(),
+                            Entry::Vacant(e) => {
+                                let old_trie = self.open_storage_trie(
+                                    hashed_address,
+                                    state_root,
+                                    orig_parent_root,
+                                )?;
+                                let paths = old_trie
+                                    .into_iter()
+                                    .try_collect_content_paths()
+                                    .map_err(StoreError::Trie)?;
+                                e.insert(paths).clone()
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
                 // Store the added storage in the account's storage trie and compute its new root
-                if !update.added_storage.is_empty() {
-                    let mut storage_trie = self.open_storage_trie(
-                        hashed_address,
-                        state_root,
-                        account_state.storage_root,
-                    )?;
+                if !update.added_storage.is_empty() || !wiped_leaf_keys.is_empty() {
+                    let storage_trie = match working_storage_tries.entry(hashed_address) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => e.insert(self.open_storage_trie(
+                            hashed_address,
+                            state_root,
+                            account_state.storage_root,
+                        )?),
+                    };
+                    for wiped_key in &wiped_leaf_keys {
+                        storage_trie.record_pending_removal(wiped_key);
+                    }
                     for (storage_key, storage_value) in &update.added_storage {
                         let hashed_key = hash_key_fixed(storage_key);
                         if storage_value.is_zero() {
@@ -5781,12 +5926,33 @@ impl Store {
                     let (storage_hash, storage_updates) =
                         storage_trie.collect_changes_since_last_hash(&NativeCrypto);
                     account_state.storage_root = storage_hash;
-                    ret_storage_updates.push((hashed_address, storage_updates));
+                    record_storage_updates(
+                        &mut final_storage_updates,
+                        &mut storage_update_order,
+                        hashed_address,
+                        storage_updates,
+                        update.removed_storage,
+                    );
+                } else if update.removed_storage
+                    && final_storage_updates.contains_key(&hashed_address)
+                {
+                    record_storage_updates(
+                        &mut final_storage_updates,
+                        &mut storage_update_order,
+                        hashed_address,
+                        vec![(Nibbles::default(), vec![RLP_NULL])],
+                        true,
+                    );
                 }
                 state_trie.insert(
                     hashed_address.as_bytes().to_vec(),
                     account_state.encode_to_vec(),
                 )?;
+            }
+            for hashed_addr in storage_update_order {
+                if let Some(nodes) = final_storage_updates.remove(&hashed_addr) {
+                    ret_storage_updates.push((hashed_addr, nodes));
+                }
             }
         }
         let (state_trie_hash, state_updates) = collect_state_trie_changes(state_trie);
@@ -5877,44 +6043,87 @@ impl Store {
             )));
         }
 
-        // Apply in address order. The guest replays these same updates on the nodes recorded
-        // here, and the nodes a removal reads depend on what was inserted before it: a branch
-        // left with one child loads that child. Both lists are built from seeded maps, so
-        // only a sort keeps the two sides touching the same nodes.
+        // Apply in address order (preserving relative order for any repeated updates to the
+        // same address). The guest replays these same updates on the nodes recorded here, and
+        // the nodes a removal reads depend on what was inserted before it: a branch left with
+        // one child loads that child. Both lists are built from seeded maps, so only a sort
+        // keeps the two sides touching the same nodes.
         let mut ordered: Vec<&AccountUpdate> = account_updates.iter().collect();
-        ordered.sort_unstable_by_key(|update| update.address);
+        ordered.sort_by_key(|update| update.address);
+
+        let mut parent_storage_roots: SeededHashMap<H256, H256> = Default::default();
+        let mut wiped_parent_paths: SeededHashMap<H256, Vec<Vec<u8>>> = Default::default();
+        let mut final_storage_updates: SeededHashMap<H256, Vec<TrieNode>> = Default::default();
+        let mut storage_update_order: Vec<H256> = Vec::new();
 
         for update in ordered {
             let hashed_address = hash_address(&update.address);
+            let hashed_addr_h256 = H256::from_slice(&hashed_address);
 
             if update.removed {
                 // Remove account from trie. `remove` returns the pre-removal encoded account
                 // without recording any additional witness nodes.
                 let prev_encoded = state_trie.remove(&hashed_address)?;
-                if collect_wiped_storage_tombstones && let Some(encoded_state) = prev_encoded {
-                    let prev_storage_root = AccountState::decode(&encoded_state)?.storage_root;
-                    if prev_storage_root != EMPTY_TRIE_HASH {
-                        let old_trie = match state_view {
-                            Some(view) => view.open_working_storage_trie(
-                                H256::from_slice(&hashed_address),
-                                prev_storage_root,
-                            )?,
-                            None => self.open_storage_trie(
-                                H256::from_slice(&hashed_address),
-                                state_root,
-                                prev_storage_root,
-                            )?,
+                if let Some(entry) = storage_tries.get_mut(&update.address) {
+                    // Keep any pre-removal witness nodes recorded in `entry.0`, but reset the
+                    // working storage trie to empty even in witness-only mode.
+                    entry.1 = Trie::new_temp();
+                }
+                let orig_parent_root = match parent_storage_roots.entry(hashed_addr_h256) {
+                    Entry::Occupied(e) => *e.get(),
+                    Entry::Vacant(e) => {
+                        let root = match prev_encoded {
+                            Some(encoded_state) => {
+                                AccountState::decode(&encoded_state)?.storage_root
+                            }
+                            None => EMPTY_TRIE_HASH,
                         };
-                        let wiped_paths = old_trie
-                            .into_iter()
-                            .try_collect_content_paths()
-                            .map_err(StoreError::Trie)?;
+                        *e.insert(root)
+                    }
+                };
+                if collect_wiped_storage_tombstones {
+                    if orig_parent_root != EMPTY_TRIE_HASH {
+                        let wiped_paths = match wiped_parent_paths.entry(hashed_addr_h256) {
+                            Entry::Occupied(e) => e.get().clone(),
+                            Entry::Vacant(e) => {
+                                let old_trie = match state_view {
+                                    Some(view) => view.open_working_storage_trie(
+                                        hashed_addr_h256,
+                                        orig_parent_root,
+                                    )?,
+                                    None => self.open_storage_trie(
+                                        hashed_addr_h256,
+                                        state_root,
+                                        orig_parent_root,
+                                    )?,
+                                };
+                                let paths = old_trie
+                                    .into_iter()
+                                    .try_collect_content_paths()
+                                    .map_err(StoreError::Trie)?;
+                                e.insert(paths).clone()
+                            }
+                        };
                         let mut tombstones = Vec::with_capacity(wiped_paths.len() + 1);
                         tombstones.push((Nibbles::default(), vec![RLP_NULL]));
                         for path in wiped_paths {
                             tombstones.push((Nibbles::from_bytes(&path), Vec::new()));
                         }
-                        ret_storage_updates.push((H256::from_slice(&hashed_address), tombstones));
+                        record_storage_updates(
+                            &mut final_storage_updates,
+                            &mut storage_update_order,
+                            hashed_addr_h256,
+                            tombstones,
+                            true,
+                        );
+                    } else if final_storage_updates.contains_key(&hashed_addr_h256) {
+                        record_storage_updates(
+                            &mut final_storage_updates,
+                            &mut storage_update_order,
+                            hashed_addr_h256,
+                            vec![(Nibbles::default(), vec![RLP_NULL])],
+                            true,
+                        );
                     }
                 }
 
@@ -5928,9 +6137,17 @@ impl Store {
                 None => AccountState::default(),
             };
 
-            let prev_storage_root = account_state.storage_root;
+            let orig_parent_root = *parent_storage_roots
+                .entry(hashed_addr_h256)
+                .or_insert(account_state.storage_root);
             if update.removed_storage {
                 account_state.storage_root = EMPTY_TRIE_HASH;
+                if let Some(entry) = storage_tries.get_mut(&update.address) {
+                    // Keep the pre-wipe witness nodes recorded in `entry.0`, but reset the
+                    // working storage trie to empty unconditionally (including witness-only
+                    // mode and wipes with no new slots).
+                    entry.1 = Trie::new_temp();
+                }
             }
 
             if let Some(info) = &update.info {
@@ -5946,30 +6163,36 @@ impl Store {
                 }
             }
 
-            // When storage was wiped on an account that previously had non-empty storage,
-            // collect every pre-wipe leaf key from an unlogged parent storage trie so the
-            // resulting `storage_updates` emits flat-KV tombstones for all wiped slots not
-            // overwritten below (without adding unaccessed nodes to the witness). Skipped
-            // for witness-only callers that discard `AccountUpdatesList`.
+            // When storage was wiped on an account that previously had non-empty parent storage,
+            // collect every pre-wipe leaf key from an unlogged parent storage trie (always using
+            // `orig_parent_root`, never an unpersisted intermediate root from an earlier update)
+            // so `storage_updates` emits flat-KV tombstones for all wiped slots not overwritten
+            // below (without adding unaccessed nodes to the witness). Skipped for witness-only
+            // callers that discard `AccountUpdatesList`.
             let wiped_leaf_keys: Vec<Vec<u8>> = if collect_wiped_storage_tombstones
                 && update.removed_storage
-                && prev_storage_root != EMPTY_TRIE_HASH
+                && orig_parent_root != EMPTY_TRIE_HASH
             {
-                let old_trie = match state_view {
-                    Some(view) => view.open_working_storage_trie(
-                        H256::from_slice(&hashed_address),
-                        prev_storage_root,
-                    )?,
-                    None => self.open_storage_trie(
-                        H256::from_slice(&hashed_address),
-                        state_root,
-                        prev_storage_root,
-                    )?,
-                };
-                old_trie
-                    .into_iter()
-                    .try_collect_content_paths()
-                    .map_err(StoreError::Trie)?
+                match wiped_parent_paths.entry(hashed_addr_h256) {
+                    Entry::Occupied(e) => e.get().clone(),
+                    Entry::Vacant(e) => {
+                        let old_trie = match state_view {
+                            Some(view) => {
+                                view.open_working_storage_trie(hashed_addr_h256, orig_parent_root)?
+                            }
+                            None => self.open_storage_trie(
+                                hashed_addr_h256,
+                                state_root,
+                                orig_parent_root,
+                            )?,
+                        };
+                        let paths = old_trie
+                            .into_iter()
+                            .try_collect_content_paths()
+                            .map_err(StoreError::Trie)?;
+                        e.insert(paths).clone()
+                    }
+                }
             } else {
                 Vec::new()
             };
@@ -5977,24 +6200,15 @@ impl Store {
             // Store the added storage in the account's storage trie and compute its new root
             if !update.added_storage.is_empty() || !wiped_leaf_keys.is_empty() {
                 let (_witness, storage_trie) = match storage_tries.entry(update.address) {
-                    Entry::Occupied(value) => {
-                        let entry = value.into_mut();
-                        if update.removed_storage {
-                            // Keep the pre-wipe witness nodes recorded in `entry.0`, but reset the
-                            // working storage trie to empty so pre-wipe slots cannot survive into
-                            // post-wipe storage roots or updates.
-                            entry.1 = Trie::new_temp();
-                        }
-                        entry
-                    }
+                    Entry::Occupied(value) => value.into_mut(),
                     Entry::Vacant(vacant) => {
                         let trie = match state_view {
                             Some(view) => view.open_working_storage_trie(
-                                H256::from_slice(&hashed_address),
+                                hashed_addr_h256,
                                 account_state.storage_root,
                             )?,
                             None => self.open_storage_trie(
-                                H256::from_slice(&hashed_address),
+                                hashed_addr_h256,
                                 state_root,
                                 account_state.storage_root,
                             )?,
@@ -6022,10 +6236,32 @@ impl Store {
 
                 account_state.storage_root = storage_hash;
 
-                ret_storage_updates.push((H256::from_slice(&hashed_address), storage_updates));
+                record_storage_updates(
+                    &mut final_storage_updates,
+                    &mut storage_update_order,
+                    hashed_addr_h256,
+                    storage_updates,
+                    update.removed_storage,
+                );
+            } else if update.removed_storage
+                && final_storage_updates.contains_key(&hashed_addr_h256)
+            {
+                record_storage_updates(
+                    &mut final_storage_updates,
+                    &mut storage_update_order,
+                    hashed_addr_h256,
+                    vec![(Nibbles::default(), vec![RLP_NULL])],
+                    true,
+                );
             }
 
             state_trie.insert(hashed_address, account_state.encode_to_vec())?;
+        }
+
+        for hashed_addr in storage_update_order {
+            if let Some(nodes) = final_storage_updates.remove(&hashed_addr) {
+                ret_storage_updates.push((hashed_addr, nodes));
+            }
         }
 
         let (state_trie_hash, state_updates) = collect_state_trie_changes(&mut state_trie);
@@ -8445,60 +8681,30 @@ impl Store {
         self.open_state_view(state_root, false)
     }
 
-    /// Returns whether `state_root` is currently reachable for pinned reads (matching
-    /// [`Self::unshared_state_view`] / [`Self::pin_state`]): `EMPTY_TRIE_HASH`, an in-memory
-    /// layer chain reaching the current disk state root or active deep-reorg overlay, or a
-    /// self-contained in-memory layer chain rooted at `EMPTY_TRIE_HASH`.
+    /// Returns whether `state_root` is currently reachable for pinned reads using the exact
+    /// same snapshot binding as [`Self::unshared_state_view`] / [`Self::pin_state`].
     ///
     /// Unlike [`Self::is_state_in_layer_cache`], this rejects detached layers whose ancestor was
-    /// pruned by a commit.
+    /// pruned by a commit and never mixes live reads across concurrent disk commits.
     pub fn can_pin_state(&self, state_root: H256) -> Result<bool, StoreError> {
-        if state_root == EMPTY_TRIE_HASH {
-            return Ok(true);
-        }
-        self.pending_trie_roots.wait_until_ready(state_root)?;
-        let mut attempts = 0u32;
-        loop {
-            let start = self.trie_commits.marker();
-            let last_written = self.last_written()?;
-            let trie_cache = self
-                .trie_cache
-                .read()
-                .map_err(|_| StoreError::LockError)?
-                .clone();
-            let disk = self.backend.begin_read()?;
-            let consistent = start.binds_one_state(self.trie_commits.marker(), |committing| {
-                trie_cache.chain_passes_through(state_root, committing)
-            });
-            #[cfg(test)]
-            let consistent = consistent || FLAT_READ_CHECKS_OFF.get();
-            if !consistent {
-                attempts += 1;
-                if attempts <= 3 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_micros(100));
-                }
-                continue;
-            }
-            let disk_root = disk_state_root(disk.as_ref())?;
-            let reaches_disk = trie_cache.chain_passes_through(state_root, disk_root)
-                || trie_cache.overlay().is_some_and(|overlay| {
-                    trie_cache.overlay_serves(state_root)
-                        && trie_cache.chain_passes_through(state_root, overlay.serves_root())
-                });
-            #[cfg(test)]
-            let reaches_disk = reaches_disk || FLAT_READ_CHECKS_OFF.get();
-            let (read_view, lw): (Arc<dyn StorageReadView>, Vec<u8>) = if reaches_disk {
-                (disk, last_written)
-            } else if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
-                (Arc::new(EmptyReadView), Vec::new())
-            } else {
-                return Ok(false);
-            };
-            let state_trie = self.open_state_trie_shared(state_root, read_view, trie_cache, lw)?;
-            return trie_holds_root(&state_trie, state_root);
-        }
+        Ok(self.pin_state_inner(state_root, true, &|| false)?.is_some())
+    }
+
+    /// Returns whether `state_root` is reachable for pinned reads AND the pinned in-memory layer
+    /// cache specifically contains a layer produced by executing `block_hash`.
+    ///
+    /// Used by the Engine API to verify that a non-canonical known header was actually executed
+    /// and validated (preventing an unvalidated `ACCEPTED`-stashed header that advertises an
+    /// unrelated reachable state root from short-circuiting to `VALID`).
+    pub fn can_pin_validated_block_state(
+        &self,
+        block_hash: BlockHash,
+        state_root: H256,
+    ) -> Result<bool, StoreError> {
+        let Some(pinned) = self.pin_state_inner(state_root, true, &|| false)? else {
+            return Ok(false);
+        };
+        Ok(pinned.cache.has_layer_for_block(state_root, block_hash))
     }
 
     /// Waits until `state_root` is no longer in-flight in `pending_trie_roots`, polling
@@ -8519,7 +8725,7 @@ impl Store {
     /// `latest_block_header`'s recent-state table (avoiding `HeadStateReads` lock overhead
     /// for block execution and prewarming, which keep their own caches).
     pub fn unshared_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
-        let Some(pinned) = self.pin_state_inner(state_root, true)? else {
+        let Some(pinned) = self.pin_state_inner(state_root, true, &|| false)? else {
             return Ok(None);
         };
         Ok(Some(StateView {
@@ -8534,7 +8740,17 @@ impl Store {
         &self,
         state_root: H256,
     ) -> Result<Option<StateView>, StoreError> {
-        let Some(pinned) = self.pin_state_inner(state_root, false)? else {
+        self.unshared_state_view_if_ready_cancellable(state_root, || false)
+    }
+
+    /// Like [`Self::unshared_state_view_if_ready`], also polling `is_cancelled` if a concurrent
+    /// commit overlaps snapshot binding so speculative callers abort promptly.
+    pub fn unshared_state_view_if_ready_cancellable(
+        &self,
+        state_root: H256,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Option<StateView>, StoreError> {
+        let Some(pinned) = self.pin_state_inner(state_root, false, &is_cancelled)? else {
             return Ok(None);
         };
         Ok(Some(StateView {
@@ -8599,13 +8815,14 @@ impl Store {
     /// The database snapshot and trie layers that read `state_root`, or `None` when the
     /// node does not hold that state.
     fn pin_state(&self, state_root: H256) -> Result<Option<PinnedState>, StoreError> {
-        self.pin_state_inner(state_root, true)
+        self.pin_state_inner(state_root, true, &|| false)
     }
 
     fn pin_state_inner(
         &self,
         state_root: H256,
         wait_if_pending: bool,
+        is_cancelled: &impl Fn() -> bool,
     ) -> Result<Option<PinnedState>, StoreError> {
         if !wait_if_pending && self.pending_trie_roots.is_pending(state_root)? {
             return Ok(None);
@@ -8653,7 +8870,7 @@ impl Store {
         // self-contained in-memory layer chain rooted at `EMPTY_TRIE_HASH` (mirroring
         // `open_trie_read_context`).
         let (last_written, cache, read_view, commit_generation, flat_bound) =
-            match self.try_bind_pinned_reads(state_root, wait_if_pending)? {
+            match self.try_bind_pinned_reads(state_root, wait_if_pending, is_cancelled)? {
                 Some(PinnedReadBinding::Flat(
                     FlatReadView {
                         last_written,
@@ -9133,7 +9350,7 @@ impl Store {
     /// Keys the flat tables cannot answer are read from the trie through the same view, so
     /// both kinds of key in one batch come from the same state.
     fn bind_flat_reads(&self, state_root: H256) -> Result<FlatReadView, StoreError> {
-        match self.try_bind_flat_reads_inner(state_root, true, false, true)? {
+        match self.try_bind_flat_reads_inner(state_root, true, false, true, &|| false)? {
             Some(PinnedReadBinding::Flat(view, _)) => Ok(view),
             _ => Err(StoreError::Custom(format!(
                 "cannot read state {state_root:#x}: its layers do not lead to the disk root"
@@ -9145,8 +9362,9 @@ impl Store {
         &self,
         state_root: H256,
         wait_if_pending: bool,
+        is_cancelled: &impl Fn() -> bool,
     ) -> Result<Option<PinnedReadBinding>, StoreError> {
-        self.try_bind_flat_reads_inner(state_root, false, true, wait_if_pending)
+        self.try_bind_flat_reads_inner(state_root, false, true, wait_if_pending, is_cancelled)
     }
 
     fn try_bind_flat_reads_inner(
@@ -9155,6 +9373,7 @@ impl Store {
         err_on_unreachable: bool,
         allow_empty_rooted: bool,
         wait_if_pending: bool,
+        is_cancelled: &impl Fn() -> bool,
     ) -> Result<Option<PinnedReadBinding>, StoreError> {
         // A root whose layer is still being built is read once the layer is in the cache.
         if wait_if_pending {
@@ -9180,6 +9399,9 @@ impl Store {
             #[cfg(test)]
             let consistent = consistent || FLAT_READ_CHECKS_OFF.get();
             if !consistent {
+                if is_cancelled() {
+                    return Ok(None);
+                }
                 // A commit overlapped the binding; the next attempt waits for one still writing.
                 attempts += 1;
                 if attempts <= 3 {
@@ -9767,6 +9989,50 @@ impl PendingTrieRoots {
             roots = guard;
         }
         Ok(true)
+    }
+}
+
+fn record_storage_updates(
+    final_storage_updates: &mut SeededHashMap<H256, Vec<TrieNode>>,
+    storage_update_order: &mut Vec<H256>,
+    hashed_addr: H256,
+    nodes: Vec<TrieNode>,
+    replace: bool,
+) {
+    match final_storage_updates.entry(hashed_addr) {
+        Entry::Vacant(e) => {
+            storage_update_order.push(hashed_addr);
+            e.insert(nodes);
+        }
+        Entry::Occupied(mut e) => {
+            if replace {
+                e.insert(nodes);
+            } else {
+                merge_storage_nodes(e.get_mut(), nodes);
+            }
+        }
+    }
+}
+
+/// Merges `incoming` trie node updates into `existing`, overwriting any duplicate path
+/// with the newer value so repeated non-wipe updates for the same address emit each path once.
+fn merge_storage_nodes(existing: &mut Vec<TrieNode>, incoming: Vec<TrieNode>) {
+    if existing.is_empty() {
+        *existing = incoming;
+        return;
+    }
+    let mut positions: SeededHashMap<Nibbles, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(idx, (path, _))| (path.clone(), idx))
+        .collect();
+    for (path, value) in incoming {
+        if let Some(&idx) = positions.get(&path) {
+            existing[idx].1 = value;
+        } else {
+            positions.insert(path.clone(), existing.len());
+            existing.push((path, value));
+        }
     }
 }
 
@@ -15633,6 +15899,209 @@ mod state_view_tests {
         );
         assert!(store.unshared_state_view(fork_a2).unwrap().is_none());
         assert!(store.can_pin_state(canon_1).unwrap());
+        // `can_pin_validated_block_state` must require the layer's `block_hash` to match
+        // (preventing an unvalidated `ACCEPTED`-stashed block from piggybacking on another
+        // block's reachable `state_root`).
+        let (fork_b1, b1_nodes) = make_layer(canon_1, Address::from_low_u64_be(0x4001), 9);
+        let fork_b1_hash = H256::from_low_u64_be(41);
+        let unrelated_hash = H256::from_low_u64_be(999);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(canon_1, fork_b1, 3, fork_b1_hash, b1_nodes);
+            *guard = Arc::new(updated);
+        }
+        assert!(
+            store
+                .can_pin_validated_block_state(fork_b1_hash, fork_b1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .can_pin_validated_block_state(unrelated_hash, fork_b1)
+                .unwrap(),
+            "unrelated block_hash must not match another block's layer"
+        );
+    }
+
+    #[test]
+    fn batch_writer_and_witness_replay_handle_write_then_wipe_and_witness_only_empty_wipe() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let addr = Address::from_low_u64_be(0x8899);
+        let hashed_addr = hash_address_fixed(&addr);
+        let slot_old = H256::from_low_u64_be(0x01);
+        let slot_mid = H256::from_low_u64_be(0x02);
+        let slot_new = H256::from_low_u64_be(0x03);
+
+        let mut init_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+        init_storage.insert(slot_old, U256::from(11));
+        let init_update = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 1,
+                balance: U256::from(100),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: init_storage,
+            removed_storage: false,
+        };
+        let mut parent_trie = store.open_direct_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let init_list = store
+            .apply_account_updates_from_trie_batch(&mut parent_trie, std::iter::once(&init_update))
+            .unwrap();
+        let mut write_txn = store.backend.begin_write().unwrap();
+        for (path, node) in &init_list.state_updates {
+            if path.is_leaf() {
+                write_txn
+                    .put(ACCOUNT_FLATKEYVALUE, path.as_ref(), node)
+                    .unwrap();
+            } else {
+                write_txn
+                    .put(ACCOUNT_TRIE_NODES, path.as_ref(), node)
+                    .unwrap();
+            }
+        }
+        for (account_hash, nodes) in &init_list.storage_updates {
+            for (path, node) in nodes {
+                let prefixed = apply_prefix(Some(*account_hash), path.clone());
+                if path.is_leaf() {
+                    write_txn
+                        .put(STORAGE_FLATKEYVALUE, prefixed.as_ref(), node)
+                        .unwrap();
+                } else {
+                    write_txn
+                        .put(STORAGE_TRIE_NODES, prefixed.as_ref(), node)
+                        .unwrap();
+                }
+            }
+        }
+        write_txn.commit().unwrap();
+        let parent_root = init_list.state_trie_hash;
+
+        // 1. Write-then-wipe for the same address in one batch (full witness replay + batch writer).
+        let mut mid_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+        mid_storage.insert(slot_mid, U256::from(22));
+        let mut new_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+        new_storage.insert(slot_new, U256::from(33));
+        let write_update = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: None,
+            code: None,
+            added_storage: mid_storage,
+            removed_storage: false,
+        };
+        let wipe_update = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: None,
+            code: None,
+            added_storage: new_storage,
+            removed_storage: true,
+        };
+        let parent_view = store
+            .unshared_state_view(parent_root)
+            .unwrap()
+            .expect("parent view");
+        let (_, witness_list) = store
+            .apply_account_updates_from_trie_with_witness_in_view(
+                parent_view.open_working_state_trie().unwrap(),
+                &[write_update.clone(), wipe_update.clone()],
+                StorageTries::new(),
+                Some(&parent_view),
+            )
+            .unwrap();
+        let mut batch_trie = store.open_state_trie(parent_root).unwrap();
+        let batch_list = store
+            .apply_account_updates_from_trie_batch(&mut batch_trie, [&write_update, &wipe_update])
+            .unwrap();
+        assert_eq!(witness_list.state_trie_hash, batch_list.state_trie_hash);
+
+        // Install `batch_list` into `trie_cache` with `fkv_complete = true` and confirm neither
+        // `slot_old` nor `slot_mid` surfaces through flat reads while `slot_new = 33` does.
+        let post_root = batch_list.state_trie_hash;
+        let post_layer: Vec<(Nibbles, Vec<u8>)> = batch_list
+            .storage_updates
+            .into_iter()
+            .flat_map(|(account_hash, nodes)| {
+                nodes
+                    .into_iter()
+                    .map(move |(path, node)| (apply_prefix(Some(account_hash), path), node))
+            })
+            .chain(batch_list.state_updates)
+            .collect();
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                parent_root,
+                post_root,
+                2,
+                H256::from_low_u64_be(2),
+                post_layer,
+            );
+            *guard = Arc::new(updated);
+        }
+        store.fkv_complete.store(true, Ordering::Release);
+        let post_view = store
+            .unshared_state_view(post_root)
+            .unwrap()
+            .expect("post view");
+        let post_acct = post_view.account_state(addr).unwrap().expect("post acct");
+        assert_eq!(
+            post_view
+                .storage_at_with_root(addr, hashed_addr, post_acct.storage_root, slot_old)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            post_view
+                .storage_at_with_root(addr, hashed_addr, post_acct.storage_root, slot_mid)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            post_view
+                .storage_at_with_root(addr, hashed_addr, post_acct.storage_root, slot_new)
+                .unwrap(),
+            Some(U256::from(33))
+        );
+
+        // 2. Witness-only replay with `removed_storage = true` and NO new slots must still reset
+        // the occupied working storage trie to empty while keeping pre-wipe witness nodes.
+        let parent_acct = parent_view.account_state(addr).unwrap().unwrap();
+        let pre_trie = parent_view
+            .open_working_storage_trie(hashed_addr, parent_acct.storage_root)
+            .unwrap();
+        let (pre_witness, pre_logged) = TrieLogger::open_trie(pre_trie);
+        assert!(pre_logged.get(&hash_key(&slot_old)).unwrap().is_some());
+        let mut storage_tries = StorageTries::new();
+        storage_tries.insert(addr, (pre_witness, pre_logged));
+        let empty_wipe = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: None,
+            code: None,
+            added_storage: Default::default(),
+            removed_storage: true,
+        };
+        let out_tries = store
+            .apply_account_updates_for_witness_only_in_view(
+                parent_view.open_working_state_trie().unwrap(),
+                &[empty_wipe],
+                storage_tries,
+                Some(&parent_view),
+            )
+            .unwrap();
+        let (out_witness, out_trie) = out_tries.get(&addr).expect("entry retained");
+        assert!(!out_witness.lock().unwrap().is_empty());
+        assert_eq!(
+            out_trie.hash_no_commit(&NativeCrypto),
+            EMPTY_TRIE_HASH,
+            "witness-only wipe with no new slots must reset the returned working trie to empty"
+        );
     }
 
     #[test]

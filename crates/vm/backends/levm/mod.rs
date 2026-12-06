@@ -10902,7 +10902,7 @@ impl LEVM {
                         db.store
                             .get_account_state(*addr)
                             .map_err(|e| {
-                                EvmError::Custom(format!(
+                                EvmError::DB(format!(
                                     "BAL validation failed for withdrawal: db error reading \
                                  account {addr:?}: {e}"
                                 ))
@@ -10928,7 +10928,7 @@ impl LEVM {
                         db.store
                             .get_account_state(*addr)
                             .map_err(|e| {
-                                EvmError::Custom(format!(
+                                EvmError::DB(format!(
                                     "BAL validation failed for withdrawal: db error reading \
                                  account {addr:?}: {e}"
                                 ))
@@ -10955,7 +10955,7 @@ impl LEVM {
                         db.store
                             .get_account_state(*addr)
                             .map_err(|e| {
-                                EvmError::Custom(format!(
+                                EvmError::DB(format!(
                                     "BAL validation failed for withdrawal: db error reading \
                                  account {addr:?}: {e}"
                                 ))

@@ -638,9 +638,10 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // Capture the trie commit generation BEFORE any reads can populate `cache` so merkleization
     // can verify no disk commit overlapped the live point reads handed over in `PrewarmedEntry`.
     let commit_generation = blockchain.storage.trie_commit_generation();
-    let vm_db = match StoreVmDatabase::new_with_unshared_state_view_if_ready(
+    let vm_db = match StoreVmDatabase::new_with_unshared_state_view_if_ready_cancellable(
         blockchain.storage.clone(),
         parent.clone(),
+        || req.cancel.is_cancelled() || unix_now() >= req.deadline_unix,
     ) {
         Ok(Some(vm_db)) => vm_db,
         Ok(None) => {

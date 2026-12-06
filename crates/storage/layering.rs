@@ -673,6 +673,14 @@ impl TrieLayerCache {
         self.layers.contains_key(&state_root)
     }
 
+    /// Returns true if a layer at `state_root` is present in this cache and was
+    /// produced by executing `block_hash`.
+    pub fn has_layer_for_block(&self, state_root: H256, block_hash: H256) -> bool {
+        self.layers
+            .get(&state_root)
+            .is_some_and(|entry| entry.layer.block_hash == block_hash)
+    }
+
     /// Returns this cache's commit threshold. Used by the deep-reorg path so a
     /// freshly-constructed replacement cache inherits the same threshold.
     pub fn commit_threshold(&self) -> usize {

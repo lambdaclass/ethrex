@@ -583,9 +583,11 @@ pub(crate) fn merge_cumulative_update(entry: &mut AccountUpdate, update: Account
     let mut cleared = false;
 
     if update.removed {
-        // Destruction voids everything accumulated for the address.
+        // Destruction voids everything accumulated for the address and is terminal
+        // for this update (LEVM may still attach `info: Some(empty_info)` alongside
+        // `removed: true`, which must not be misinterpreted as a re-creation).
         *entry = AccountUpdate::removed(update.address);
-        cleared = true;
+        return true;
     }
     if update.removed_storage {
         entry.added_storage.clear();
@@ -886,7 +888,20 @@ impl StoreVmDatabase {
         store: Store,
         block_header: BlockHeader,
     ) -> Result<Option<Self>, ethrex_storage::error::StoreError> {
-        let Some(view) = store.unshared_state_view_if_ready(block_header.state_root)? else {
+        Self::new_with_unshared_state_view_if_ready_cancellable(store, block_header, || false)
+    }
+
+    /// Like [`Self::new_with_unshared_state_view_if_ready`], also polling `is_cancelled` on
+    /// commit-overlap binding retries so speculative callers (e.g. mempool prewarming) abort
+    /// promptly if a disk commit stalls.
+    pub fn new_with_unshared_state_view_if_ready_cancellable(
+        store: Store,
+        block_header: BlockHeader,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Self>, ethrex_storage::error::StoreError> {
+        let Some(view) = store
+            .unshared_state_view_if_ready_cancellable(block_header.state_root, is_cancelled)?
+        else {
             return Ok(None);
         };
         Ok(Some(Self::from_state_view(store, block_header, view)))
@@ -1756,6 +1771,32 @@ mod simulation_db_tests {
         // The cumulative update must be a plain tombstone for the trie.
         let update = overlay.get_update(&addr(1)).unwrap();
         assert!(update.removed && update.info.is_none() && update.added_storage.is_empty());
+    }
+
+    #[test]
+    fn removed_with_empty_info_stays_terminal_in_merge_cumulative_update() {
+        let mut entry = AccountUpdate {
+            address: addr(1),
+            info: Some(info(5, 1, *EMPTY_KECCAK_HASH)),
+            added_storage: [(slot(2), U256::from(22))].into_iter().collect(),
+            ..Default::default()
+        };
+        // LEVM can emit `removed: true` together with `info: Some(empty_info)` when an
+        // account becomes empty; merging it must remain a deletion, never a re-creation.
+        let cleared = merge_cumulative_update(
+            &mut entry,
+            AccountUpdate {
+                address: addr(1),
+                removed: true,
+                info: Some(AccountInfo::default()),
+                ..Default::default()
+            },
+        );
+        assert!(cleared);
+        assert!(entry.removed);
+        assert!(entry.info.is_none());
+        assert!(entry.added_storage.is_empty());
+        assert!(!entry.removed_storage);
     }
 
     #[test]

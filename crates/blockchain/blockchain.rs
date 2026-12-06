@@ -1519,7 +1519,9 @@ impl Blockchain {
         self.validate_l1_transaction_types(block)?;
 
         let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header)?;
-        let mut vm = self.new_evm(vm_db)?;
+        let mut vm = self
+            .new_evm(vm_db)
+            .map_err(|e| ChainError::Custom(e.to_string()))?;
 
         let (execution_result, bal) = vm.execute_block(block)?;
         let account_updates = vm.get_state_transitions()?;
@@ -1573,7 +1575,9 @@ impl Blockchain {
 
         // Create VM and execute block with BAL recording
         let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header)?;
-        let mut vm = self.new_evm(vm_db)?;
+        let mut vm = self
+            .new_evm(vm_db)
+            .map_err(|e| ChainError::Custom(e.to_string()))?;
 
         let (_execution_result, bal) = vm.execute_block(block)?;
 
@@ -4338,7 +4342,7 @@ impl Blockchain {
                     logger.clone(),
                     *l2_config.fee_config.read().map_err(|_| {
                         clear_prewarmed_handoff(true);
-                        EvmError::Custom("Fee config lock was poisoned".to_string())
+                        ChainError::Custom("Fee config lock was poisoned".to_string())
                     })?,
                     ethrex_crypto::native_crypto_arc(),
                 ),
@@ -4348,8 +4352,9 @@ impl Blockchain {
         } else {
             let vm_db = open_pinned_vm_db()?;
             let parent_state_view = vm_db.state_view().cloned();
-            let vm = self.new_evm(vm_db).inspect_err(|_| {
+            let vm = self.new_evm(vm_db).map_err(|e| {
                 clear_prewarmed_handoff(true);
+                ChainError::Custom(e.to_string())
             })?;
             (vm, None, parent_state_view)
         };
