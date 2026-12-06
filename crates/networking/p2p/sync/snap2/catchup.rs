@@ -316,7 +316,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        peer_filter::EthForkIdFilter,
         peer_table::{MIN_SCORE_CRITICAL, PeerTableServer},
         rlpx::{
             connection::server::{ConnectionId, PeerConnection},
@@ -390,12 +389,8 @@ mod tests {
     }
 
     /// A live peer table with every node registered as a connected snap/2 peer.
-    async fn table_with(store: &Store, nodes: &[Node]) -> PeerTable {
-        let table = PeerTableServer::spawn_with_filter(
-            H256::zero(),
-            10,
-            EthForkIdFilter::new(store.clone()),
-        );
+    async fn table_with(nodes: &[Node]) -> PeerTable {
+        let table = PeerTableServer::spawn(10);
         for node in nodes {
             let registered = table
                 .new_connected_peer(
@@ -464,7 +459,7 @@ mod tests {
         let (from, headers, bals) = chain(&store, 3).await;
         let to = headers.last().expect("chain").clone();
         let (empty, full) = (node(1), node(2));
-        let table = table_with(&store, &[empty.clone(), full.clone()]).await;
+        let table = table_with(&[empty.clone(), full.clone()]).await;
         // The empty peer starts one point ahead, so it is asked first. Once it
         // is charged the two tie, and a tie goes to the later-registered peer.
         table.record_success(empty.node_id()).expect("score");
@@ -528,7 +523,7 @@ mod tests {
         let (from, headers, bals) = chain(&store, 3).await;
         let to = headers.last().expect("chain").clone();
         let (oversized, full) = (node(1), node(2));
-        let table = table_with(&store, &[oversized.clone(), full.clone()]).await;
+        let table = table_with(&[oversized.clone(), full.clone()]).await;
         table.record_success(oversized.node_id()).expect("score");
         let script = HashMap::from([
             (oversized.node_id(), Answer::Oversized),
@@ -580,7 +575,7 @@ mod tests {
         let (from, headers, bals) = chain(&store, 3).await;
         let to = headers.last().expect("chain").clone();
         let empty = node(1);
-        let table = table_with(&store, std::slice::from_ref(&empty)).await;
+        let table = table_with(std::slice::from_ref(&empty)).await;
         let script = HashMap::from([(empty.node_id(), Answer::Unavailable)]);
         let (_dir, flat) = flat_state();
         let (cursor, diagnostics) = (DownloadCursor::new(1), diagnostics());
@@ -632,7 +627,7 @@ mod tests {
         let (from, headers, bals) = chain(&store, 3).await;
         let to = headers.last().expect("chain").clone();
         let (empty, full) = (node(1), node(2));
-        let table = table_with(&store, &[empty.clone(), full.clone()]).await;
+        let table = table_with(&[empty.clone(), full.clone()]).await;
         // A lead larger than the retry cap: charged once per attempt, the empty
         // peer would still out-rank the full one on every retry.
         let lead = i64::from(BAL_MAX_RETRIES_PER_BLOCK) + 2;
