@@ -2058,19 +2058,26 @@ async fn try_execute_payload(
     // If the parent is itself unknown, fall through to execution, which
     // returns `ChainError::ParentNotFound` and stashes the block; handled
     // below as `SYNCING`, preserving existing behavior.
+    //
+    // The parent must also have been executed, not merely have a reachable state root:
+    // a stashed parent can claim a root some other block produced, and executing a child
+    // on it would answer VALID for a chain whose parent was never validated (and let a
+    // forkchoice update take the child's layer as evidence for its ancestors). On the
+    // usual path the parent's own layer answers this in one lookup, which replaces the
+    // `is_state_in_layer_cache` lookup made here before.
     let parent_header = storage.get_block_header_by_hash(block.header.parent_hash)?;
     if let Some(parent_header) = &parent_header {
-        let parent_state = parent_header.state_root;
-        let in_cache = storage.is_state_in_layer_cache(parent_state)?;
-        let on_disk = !in_cache && storage.has_state_root(parent_state)?;
-        if !in_cache && !on_disk {
+        let parent_hash = block.header.parent_hash;
+        let parent_executed = storage
+            .is_state_in_layer_cache_of_block(parent_header.state_root, parent_hash)?
+            || known_block::executed_with_reachable_state(storage, parent_header, parent_hash)?;
+        if !parent_executed {
             debug!(
                 %block_hash,
                 %block_number,
-                parent_hash = %block.header.parent_hash,
-                "Parent state not materialized; stashing payload as ACCEPTED"
+                %parent_hash,
+                "Parent not executed or its state not materialized; stashing payload"
             );
-            let parent_hash = block.header.parent_hash;
             stash_accepted_block(
                 context.block_worker_channel.classifier_gate(),
                 storage,
@@ -2215,7 +2222,7 @@ fn not_executed_payload_status(
 }
 
 /// Whether a block we already store may be answered `VALID` without executing it.
-mod known_block {
+pub(crate) mod known_block {
     use super::{BlockHeader, H256, PayloadStatus, PayloadValidationStatus, Store, StoreError};
 
     /// Evidence that a block was executed and validated. A `VALID` answer for a block
@@ -2245,6 +2252,33 @@ mod known_block {
         NotExecuted { parent_known: bool },
     }
 
+    /// Whether the stored block `block_hash` (header `header`) was executed and its
+    /// post-state is reachable, so a child can be executed on it: its own layer is in the
+    /// layer cache, or it is canonical at or below the head with its state reachable (see
+    /// [`classify`]). A reachable root alone is not enough: a block stored unexecuted can
+    /// claim a root some other block produced.
+    pub(super) fn executed_with_reachable_state(
+        storage: &Store,
+        header: &BlockHeader,
+        block_hash: H256,
+    ) -> Result<bool, StoreError> {
+        Ok(storage.has_state_root(header.state_root)? && executed(storage, header, block_hash)?)
+    }
+
+    /// Whether the stored block `block_hash` (header `header`) was executed: its own layer
+    /// is in the layer cache, or it is canonical at or below the head.
+    pub(crate) fn executed(
+        storage: &Store,
+        header: &BlockHeader,
+        block_hash: H256,
+    ) -> Result<bool, StoreError> {
+        Ok(
+            storage.is_state_layer_of_block(header.state_root, block_hash)?
+                || (header.number <= storage.get_latest_block_number()?
+                    && storage.get_canonical_block_hash_sync(header.number)? == Some(block_hash)),
+        )
+    }
+
     /// Classifies the stored block `block_hash`, whose header is `header`.
     ///
     /// A stored header proves nothing about execution: the ACCEPTED stash in
@@ -2265,6 +2299,10 @@ mod known_block {
     ///   ancestors (a consensus client takes a `VALID` block's ancestors as valid too).
     ///   When a canonical block's own state is missing but its parent's is reachable, it
     ///   is re-executed first, to rebuild that state.
+    ///
+    /// A block is only executed on a parent that was itself executed
+    /// ([`executed_with_reachable_state`]), so a block's own layer vouches for its
+    /// non-canonical ancestors too.
     pub(super) fn classify(
         storage: &Store,
         header: &BlockHeader,
@@ -2284,7 +2322,7 @@ mod known_block {
         }
         let parent = storage.get_block_header_by_hash(header.parent_hash)?;
         let parent_reachable = match &parent {
-            Some(parent) => state_reachable(parent.state_root)?,
+            Some(parent) => executed_with_reachable_state(storage, parent, header.parent_hash)?,
             None => false,
         };
         if parent_reachable {

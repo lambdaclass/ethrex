@@ -7656,6 +7656,22 @@ impl Store {
         Ok(trie.contains(state_root))
     }
 
+    /// [`Self::is_state_layer_of_block`] without waiting for an in-flight layer install:
+    /// as cheap as [`Self::is_state_in_layer_cache`], for the hot path, which falls back to
+    /// the waiting check on a miss.
+    pub fn is_state_in_layer_cache_of_block(
+        &self,
+        state_root: H256,
+        block_hash: H256,
+    ) -> Result<bool, StoreError> {
+        let trie = self
+            .trie_cache
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .clone();
+        Ok(trie.layer_block_hash(state_root) == Some(block_hash))
+    }
+
     /// Whether the layer cache holds the post-state that executing the block `block_hash`
     /// produced at `state_root`.
     ///

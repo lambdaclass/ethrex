@@ -265,10 +265,35 @@ async fn apply_fork_choice_with_hook(
         &read_link_header
     };
 
+    // A block becomes canonical only once it has been executed: a stored header proves
+    // nothing, since `engine_newPayload` stores a payload whose parent state is missing
+    // without executing it (answering ACCEPTED or SYNCING), and that payload may be
+    // invalid or claim a state root some other block produced. On the engine path
+    // (`before_commit` set) the evidence is the head's own state layer, which only
+    // executing that exact block leaves; it covers the head's non-canonical ancestors
+    // too, because `engine_newPayload` only executes a block on top of an executed
+    // parent. A head that is already canonical was executed when it joined the chain.
+    //
+    // On the usual update, a head that newPayload just executed, this one lookup stands
+    // in for the `has_state_root` check below (the layer is that state). Only a head
+    // without its layer pays for `execute_unexecuted_branch`.
+    let head_layer_present = !head_is_canonical
+        && before_commit.is_some()
+        && store.is_state_layer_of_block(head.state_root, head_hash)?;
+    if let Some(blockchain) = before_commit
+        && !head_is_canonical
+        && !head_layer_present
+    {
+        execute_unexecuted_branch(store, blockchain, &head, head_hash, &new_canonical_blocks)
+            .await?;
+    }
+
     // If the state can't be constructed from the DB, the caller starts a sync
     // toward the head instead of ignoring the FCU.
     // TODO(#5564): handle arbitrary reorgs
-    if !store.has_state_root(link_header.state_root)? {
+    if !(head_layer_present && link_block_hash == head_hash)
+        && !store.has_state_root(link_header.state_root)?
+    {
         warn!(
             link_block=%link_block_hash,
             link_number=%link_header.number,
@@ -324,6 +349,96 @@ async fn apply_fork_choice_with_hook(
     );
 
     Ok(head)
+}
+
+/// Executes the blocks a forkchoice update would make canonical that have not been
+/// executed: every block from the head down to, but not including, its newest ancestor
+/// that has been (one with its own state layer, or the canonical block the branch links
+/// to), oldest first.
+///
+/// `new_canonical_blocks` is the branch as `apply_fork_choice_with_hook` found it, in
+/// descending order (it holds the head itself only on the direct-child path).
+///
+/// - A block that fails execution is invalid: `InvalidAncestor` with its parent, the
+///   newest block on the new chain that executed, as the latest valid hash.
+/// - When the executed ancestor's state is not reachable, or a block's body is missing,
+///   nothing can be executed now: `StateNotReachable`, which sends the update to the
+///   deep-reorg apply (that replays the whole branch) and otherwise answers SYNCING.
+async fn execute_unexecuted_branch(
+    store: &Store,
+    blockchain: &Blockchain,
+    head: &BlockHeader,
+    head_hash: H256,
+    new_canonical_blocks: &[(BlockNumber, BlockHash)],
+) -> Result<(), InvalidForkChoice> {
+    let mut unexecuted = vec![head_hash];
+    let mut lowest = head.clone();
+    let mut executed_ancestor_found = false;
+    for &(_, hash) in new_canonical_blocks
+        .iter()
+        .filter(|(_, hash)| *hash != head_hash)
+    {
+        let Some(header) = store.get_block_header_by_hash(hash)? else {
+            return Err(InvalidForkChoice::UnlinkedHead);
+        };
+        if store.is_state_layer_of_block(header.state_root, hash)? {
+            executed_ancestor_found = true;
+            break;
+        }
+        unexecuted.push(hash);
+        lowest = header;
+    }
+    if !executed_ancestor_found {
+        // The branch ends on the canonical chain; its oldest block builds on our state
+        // there, which must be reachable to execute anything.
+        let parent_reachable = match store.get_block_header_by_hash(lowest.parent_hash)? {
+            Some(parent) => store.has_state_root(parent.state_root)?,
+            None => false,
+        };
+        if !parent_reachable {
+            return Err(InvalidForkChoice::StateNotReachable);
+        }
+    }
+
+    let mut blocks = Vec::with_capacity(unexecuted.len());
+    for hash in unexecuted.into_iter().rev() {
+        let Some(block) = store.get_block_by_hash(hash).await? else {
+            warn!(%hash, "forkchoice head: unexecuted block's body missing");
+            return Err(InvalidForkChoice::StateNotReachable);
+        };
+        blocks.push(block);
+    }
+    info!(
+        head_number = head.number,
+        %head_hash,
+        blocks = blocks.len(),
+        "forkchoice head was not executed; executing it before making it canonical"
+    );
+
+    // On a large-stack thread of its own, as the deep-reorg replay does: block execution
+    // recurses deeply and tokio worker stacks are small.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("fcu-execute".to_string())
+            .stack_size(DEEP_REORG_REPLAY_STACK_SIZE)
+            .spawn_scoped(scope, move || {
+                for block in blocks {
+                    let (number, hash, parent_hash) =
+                        (block.header.number, block.hash(), block.header.parent_hash);
+                    if let Err(e) = blockchain.add_block(block) {
+                        warn!(%number, %hash, error = %e, "forkchoice head: block execution failed");
+                        return Err(map_chain_error_for_fcu(e, parent_hash));
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| {
+                error!(error = %e, "forkchoice head: failed to spawn the execution thread");
+                InvalidForkChoice::Syncing
+            })?
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    })
 }
 
 // Checks that block 1 is prior to block 2 and that if the second is present, the first one is too.
