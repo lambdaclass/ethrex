@@ -2192,18 +2192,42 @@ async fn try_execute_payload(
     if !make_witness {
         status.witness = None;
     } else if status.status == PayloadValidationStatus::Valid && status.witness.is_none() {
-        // The execution this request joined didn't collect a witness.
-        let Some(backup) = payload_backup.as_ref() else {
-            return Err(RpcErr::Internal("missing payload backup".to_string()));
+        // Either a follower joined a non-witness execution, or a witness leader hit a canonical
+        // re-execution whose parent state disappeared mid-flight. Rebuild from the backup if we
+        // still hold it, or load the already-stored canonical block from storage; if witness
+        // regeneration still fails because the parent state is unavailable, report SYNCING
+        // rather than an internal RPC error.
+        let block = match payload_backup.as_ref() {
+            Some(backup) => backup.rebuild_block(
+                parent_beacon_block_root,
+                requests_hash,
+                block_access_list_hash,
+            )?,
+            None => context
+                .storage
+                .get_block_by_hash(block_hash)
+                .await?
+                .ok_or_else(|| RpcErr::Internal("missing block for witness".to_string()))?,
         };
-        let block = backup.rebuild_block(
-            parent_beacon_block_root,
-            requests_hash,
-            block_access_list_hash,
-        )?;
-        status =
-            payload_status_for_existing_block(&block, &context.storage, &context.blockchain, true)
-                .await?;
+        match witness_for_existing_block(&block, &context.storage, &context.blockchain).await {
+            Ok(witness) => status.witness = Some(witness),
+            Err(err) => {
+                // Check parent header's state root availability before reporting SYNCING.
+                let parent_available = context
+                    .storage
+                    .get_block_header_by_hash(block.header.parent_hash)?
+                    .is_some_and(|p| {
+                        context
+                            .storage
+                            .has_state_root(p.state_root)
+                            .unwrap_or(false)
+                    });
+                if !parent_available {
+                    return Ok(PayloadStatus::syncing());
+                }
+                return Err(err);
+            }
+        }
     }
     Ok(status)
 }

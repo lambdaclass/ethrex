@@ -8665,12 +8665,14 @@ mod tests {
                 parent_header.state_root,
             )
             .expect("flush seed state to disk");
-        // `commit_to_disk` above already sent `Continue` to the FKV generator; wait until it
-        // finishes sweeping the flushed seed state so every pre-wipe slot is in flat-KV.
+        // `commit_to_disk` above already sent `Continue` to the FKV generator; wait until BOTH the
+        // durable `[0xff]` marker AND the in-memory `last_written` frontier are published so
+        // direct and `StateView` reads below deterministically take the flat-KV fast path.
         let fkv_deadline = Instant::now() + Duration::from_secs(2);
         while !store
             .flatkeyvalue_fully_generated()
             .expect("check FKV generator status")
+            || store.last_written().expect("read FKV frontier").first() != Some(&0xff)
         {
             assert!(
                 Instant::now() < fkv_deadline,

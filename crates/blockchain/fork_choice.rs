@@ -287,7 +287,8 @@ async fn apply_fork_choice_with_hook(
     // (even if its declared state root matches an existing root or `EMPTY_TRIE_HASH`). On the
     // Engine API path (`require_extendable_link == true`), additionally require that the link
     // block's state root is extendable on the current disk root or active deep-reorg overlay.
-    let any_stashed = store.is_block_stashed_accepted(link_block_hash)
+    let any_stashed = store.is_block_stashed_accepted(head_hash)
+        || store.is_block_stashed_accepted(link_block_hash)
         || new_canonical_blocks
             .iter()
             .any(|&(_, h)| store.is_block_stashed_accepted(h));
