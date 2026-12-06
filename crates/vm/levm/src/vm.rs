@@ -126,7 +126,7 @@ pub struct Substate {
     /// Precompiles are NOT stored here; they are warm by construction (see `is_warm_precompile`).
     accessed_addresses: AccessedAddresses,
     /// Storage slots accessed per address (for EIP-2929 warm/cold gas costs).
-    accessed_storage_slots: AccessedStorageSlots,
+    pub(crate) accessed_storage_slots: AccessedStorageSlots,
     /// Addresses supplied in the transaction's initial EIP-2930 access list (preserved in
     /// `make_access_list` even when they have no accessed storage keys).
     initial_access_list_addresses: Vec<Address>,
@@ -135,7 +135,7 @@ pub struct Substate {
     /// Accumulated gas refund (e.g., from storage clears).
     pub refunded_gas: u64,
     /// Transient storage (EIP-1153), cleared at end of transaction.
-    transient_storage: TransientStorage,
+    pub(crate) transient_storage: TransientStorage,
     /// Event logs emitted during execution.
     logs: Vec<Log>,
 }
@@ -587,6 +587,116 @@ pub struct PrefixSimResult {
     pub total_gas_used: u64,
 }
 
+/// Per-TCO-chain hot caches invalidated immediately upon exiting TCO in `run_dispatch_tco`.
+///
+/// # Safety & Aliasing Invariants
+/// 1. **Single-root DB provenance**: While `db_ptr` is non-null (for the duration of an
+///    uninterrupted TCO handler chain), no TCO handler may read or reborrow `VM::db` directly.
+///    All in-chain database reads/writes must project disjoint fields from `db_ptr` via
+///    `addr_of!` / `addr_of_mut!` (flags such as `has_tx_reads` are captured in [`Self::enter_chain`]
+///    before `db_ptr` is created).
+/// 2. **Address & borrow stability**: Inside an uninterrupted TCO chain, neither
+///    `db.current_accounts_state`, `account.storage`, nor `substate.accessed_storage_slots` ever
+///    inserts, removes, or rehashes entries, and `current_call_frame.to` never changes. Whenever a
+///    handler is about to call `get_mut` on `accessed_storage_slots` or `(*acc_ptr).storage` (or
+///    take `&mut substate`), it must first clear the matching cached pointers via
+///    [`Self::clear_last_slot`] so no stale raw pointer is dereferenced after a map reborrow.
+/// 3. **Coupled slot-cache invariant**: `last_slot_ptr` is non-null if and only if
+///    `last_access_ptr`, `cached_to_account`, and `db_ptr` are all non-null and mutually
+///    consistent for `(current_call_frame.to, last_slot_u256)`. All updates must go through
+///    [`Self::enter_chain`], [`Self::set_last_slot`], [`Self::clear_last_slot`],
+///    [`Self::clear_slot_pointers`], and [`Self::clear_pointers`].
+#[cfg(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) struct TcoSlotCache {
+    pub(crate) last_slot_u256: U256,
+    pub(crate) db_ptr: *mut GeneralizedDatabase,
+    pub(crate) cached_to_account: *mut crate::account::LevmAccount,
+    pub(crate) last_slot_ptr: *mut U256,
+    pub(crate) last_access_ptr: *mut SlotAccess,
+    pub(crate) is_native_keccak: bool,
+    pub(crate) has_tx_reads: bool,
+}
+
+#[cfg(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl Default for TcoSlotCache {
+    fn default() -> Self {
+        Self {
+            last_slot_u256: U256::zero(),
+            db_ptr: core::ptr::null_mut(),
+            cached_to_account: core::ptr::null_mut(),
+            last_slot_ptr: core::ptr::null_mut(),
+            last_access_ptr: core::ptr::null_mut(),
+            is_native_keccak: false,
+            has_tx_reads: false,
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl TcoSlotCache {
+    /// Initializes per-chain DB state before entering a TCO handler chain.
+    /// Captures `has_tx_reads` before deriving `db_ptr` so in-chain env opcodes never touch
+    /// `VM::db` directly while `db_ptr` is live.
+    #[inline(always)]
+    pub(crate) fn enter_chain(&mut self, db: &mut GeneralizedDatabase) {
+        self.clear_slot_pointers();
+        self.has_tx_reads = db.tx_reads.is_some();
+        self.db_ptr = core::ptr::from_mut(db);
+    }
+
+    /// Installs a verified warm slot entry into the 1-entry cache atomically.
+    #[inline(always)]
+    pub(crate) fn set_last_slot(
+        &mut self,
+        slot_u256: U256,
+        slot_ptr: *mut U256,
+        access_ptr: *mut SlotAccess,
+    ) {
+        debug_assert!(!self.db_ptr.is_null());
+        debug_assert!(!self.cached_to_account.is_null());
+        debug_assert!(!slot_ptr.is_null());
+        debug_assert!(!access_ptr.is_null());
+        self.last_slot_u256 = slot_u256;
+        self.last_slot_ptr = slot_ptr;
+        self.last_access_ptr = access_ptr;
+    }
+
+    /// Invalidates the 1-entry slot pointers before re-borrowing `accessed_storage_slots`,
+    /// `account.storage`, or `substate`.
+    #[inline(always)]
+    pub(crate) fn clear_last_slot(&mut self) {
+        self.last_slot_ptr = core::ptr::null_mut();
+        self.last_access_ptr = core::ptr::null_mut();
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_slot_pointers(&mut self) {
+        self.cached_to_account = core::ptr::null_mut();
+        self.clear_last_slot();
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_pointers(&mut self) {
+        self.db_ptr = core::ptr::null_mut();
+        self.clear_slot_pointers();
+    }
+}
+
 pub struct VM<'a> {
     /// Stack of parent call frames (for nested calls).
     pub call_frames: Vec<CallFrame>,
@@ -721,6 +831,18 @@ pub struct VM<'a> {
     /// generation, the stateless validator itself) — those paths can't supply
     /// one without a dependency cycle or recursion.
     pub stateless_validator: Option<&'a dyn crate::StatelessValidator>,
+    /// Reusable scratch buffer for large (>128B) custom-`Crypto` `KECCAK256` snapshots, keeping
+    /// repeated hashes bounded on bump-allocated zkVM guests while isolating `Memory` from
+    /// re-entrant custom `Crypto` callbacks.
+    pub(crate) keccak_scratch: Vec<u8>,
+    /// Per-TCO-chain warm-storage & crypto fast-path cache (invalidated on TCO exit).
+    #[cfg(all(
+        feature = "nightly-tco",
+        not(feature = "perf_opcode_timings"),
+        not(target_os = "zkvm"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) tco_cache: TcoSlotCache,
 }
 
 /// secp256k1 group order `n`.
@@ -1181,6 +1303,14 @@ impl<'a> VM<'a> {
             opcode_table: VM::build_opcode_table(fork),
             crypto,
             stateless_validator,
+            keccak_scratch: Vec::new(),
+            #[cfg(all(
+                feature = "nightly-tco",
+                not(feature = "perf_opcode_timings"),
+                not(target_os = "zkvm"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            tco_cache: TcoSlotCache::default(),
         };
 
         if vm.tracer.active {
@@ -4429,6 +4559,14 @@ impl<'a> VM<'a> {
             validation_observer: ValidationObserver::disabled(),
             frame_tx_context: None,
             cancel_check: None,
+            keccak_scratch: Vec::new(),
+            #[cfg(all(
+                feature = "nightly-tco",
+                not(feature = "perf_opcode_timings"),
+                not(target_os = "zkvm"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            tco_cache: TcoSlotCache::default(),
         }
     }
 
