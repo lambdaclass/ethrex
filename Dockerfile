@@ -16,6 +16,24 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         curl \
         git
 
+# Stage `liburing.a` and its `.pc` file outside `/usr` so the Rust `pkg-config`
+# crate honors `LIBURING_STATIC=1` (it refuses `static=` for search dirs under
+# `/usr`). Keeps `libssl`/`libcrypto` dynamic while guaranteeing `ethrex` has no
+# `DT_NEEDED` dependency on `liburing.so.2` (required by upstream ethereum/hive,
+# which copies `/usr/local/bin/ethrex` into a bare `ubuntu:24.04` image).
+RUN set -eux; \
+    MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"; \
+    mkdir -p /opt/liburing-static/lib/pkgconfig; \
+    cp "/usr/lib/${MULTIARCH}/liburing.a" /opt/liburing-static/lib/liburing.a; \
+    sed -e "s|^libdir=.*|libdir=/opt/liburing-static/lib|" \
+        -e "s|^Libs:.*|Libs: -L\${libdir} -luring|" \
+        "/usr/lib/${MULTIARCH}/pkgconfig/liburing.pc" \
+        > /opt/liburing-static/lib/pkgconfig/liburing.pc; \
+    PKG_CONFIG_PATH=/opt/liburing-static/lib/pkgconfig pkg-config --libs --static liburing \
+        | grep -q -- '-L/opt/liburing-static/lib'
+ENV LIBURING_STATIC=1 \
+    PKG_CONFIG_PATH=/opt/liburing-static/lib/pkgconfig
+
 # Match rust-toolchain.toml (pinned nightly for `nightly-tco` tail-call EVM interpreter).
 RUN rustup toolchain install nightly-2026-11-30 --profile minimal --component rustfmt,clippy \
     && rustup default nightly-2026-11-30
@@ -65,6 +83,12 @@ FROM chef AS builder
 
 ARG PROFILE=release
 ARG BUILD_FLAGS=""
+# Enable RocksDB io_uring batched async I/O by default on Linux Docker builds
+# (`liburing.a` is linked statically via `LIBURING_STATIC=1` above so the binary
+# has zero runtime dependency on `liburing.so.2`; RocksDB falls back silently to
+# synchronous `pread` when a container's seccomp profile blocks `io_uring_setup`).
+# Pass `--build-arg IO_URING_FLAGS=""` to opt out.
+ARG IO_URING_FLAGS="--features rocksdb-io-uring"
 ARG TARGETARCH
 
 # vergen-git2 reads .git unless these env vars are set. Pass via build args
@@ -80,7 +104,7 @@ COPY --from=planner --link /ethrex/recipe.json recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/ethrex/target,id=ethrex-target-${TARGETARCH},sharing=locked \
-    cargo chef cook --profile $PROFILE --recipe-path recipe.json $BUILD_FLAGS
+    cargo chef cook --profile $PROFILE --recipe-path recipe.json $IO_URING_FLAGS $BUILD_FLAGS
 
 # Fetch solc using buildx's TARGETARCH (no shell uname).
 RUN case "$TARGETARCH" in \
@@ -116,9 +140,14 @@ ENV COMPILE_CONTRACTS=true
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/ethrex/target,id=ethrex-target-${TARGETARCH},sharing=locked \
-    cargo build --profile $PROFILE $BUILD_FLAGS \
+    cargo build --profile $PROFILE $IO_URING_FLAGS $BUILD_FLAGS \
     && mkdir -p /ethrex/bin \
-    && cp /ethrex/target/${PROFILE}/ethrex /ethrex/bin/ethrex
+    && cp /ethrex/target/${PROFILE}/ethrex /ethrex/bin/ethrex \
+    && DYNAMIC_OUT="$(LC_ALL=C readelf -d /ethrex/bin/ethrex)" \
+    && if printf '%s\n' "$DYNAMIC_OUT" | grep -q '(NEEDED).*liburing'; then \
+           echo "ERROR: ethrex dynamically links liburing; expected static liburing.a" >&2; \
+           exit 1; \
+       fi
 
 
 # --- Runtime ---
@@ -140,7 +169,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         libssl3 \
-        liburing2 \
         ca-certificates
 
 WORKDIR /usr/local/bin
