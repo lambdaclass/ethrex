@@ -7948,6 +7948,24 @@ impl Store {
         Ok(trie.contains(state_root))
     }
 
+    /// Whether the layer cache holds the post-state that executing the block `block_hash`
+    /// produced at `state_root`.
+    ///
+    /// Unlike [`Self::has_state_root`], a root that is reachable only because some other
+    /// block produced it does not count, so a `true` here is evidence that this very block
+    /// was executed and its state root checked. Waits for an in-flight layer install for
+    /// `state_root`, as [`Self::has_state_root`] does.
+    pub fn is_state_layer_of_block(
+        &self,
+        state_root: H256,
+        block_hash: H256,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .gated_snapshot(state_root)?
+            .layer_block_hash(state_root)
+            == Some(block_hash))
+    }
+
     /// Returns the highest block number with a `STATE_HISTORY` entry; the cache
     /// edge `D` (the deepest block whose post-state is on disk). Returns `None`
     /// if the journal is empty (no commits since boot, fully pruned by finality, or

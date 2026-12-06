@@ -673,6 +673,15 @@ impl TrieLayerCache {
         self.layers.contains_key(&state_root)
     }
 
+    /// The hash of the block whose execution produced the layer at `state_root`, if
+    /// that root has a layer. A layer is only inserted after the block was executed and
+    /// its state root checked, so this names a block known to have been executed.
+    pub fn layer_block_hash(&self, state_root: H256) -> Option<H256> {
+        self.layers
+            .get(&state_root)
+            .map(|entry| entry.layer.block_hash)
+    }
+
     /// Returns this cache's commit threshold. Used by the deep-reorg path so a
     /// freshly-constructed replacement cache inherits the same threshold.
     pub fn commit_threshold(&self) -> usize {

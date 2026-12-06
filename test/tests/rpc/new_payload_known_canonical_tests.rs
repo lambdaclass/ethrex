@@ -24,8 +24,10 @@ use ethrex_common::{
     types::{Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis},
 };
 use ethrex_rpc::{
-    engine::payload::NewPayloadV5Request, rpc::RpcHandler,
-    test_utils::default_context_with_storage, types::payload::ExecutionPayload,
+    engine::payload::NewPayloadV5Request,
+    rpc::{RpcApiContext, RpcHandler},
+    test_utils::default_context_with_storage,
+    types::payload::ExecutionPayload,
 };
 use ethrex_storage::{EngineType, Store};
 use serde_json::{Value, json};
@@ -187,4 +189,223 @@ async fn failed_execution_of_a_non_canonical_block_still_marks_it_bad() {
         bad.contains(&block_2.hash()),
         "it must be recorded as a bad block"
     );
+}
+
+/// Blocks 1 and 2, built and executed on a store of their own. Each test stores what it
+/// needs of them on a fresh store, so block 1's state there is whatever the test makes it.
+async fn blocks_1_and_2() -> (PayloadBuildResult, Block, PayloadBuildResult) {
+    let builder = setup_store().await;
+    let genesis_header = builder.get_block_header(0).unwrap().unwrap();
+    let built_1 = build_on(&builder, &genesis_header, 1);
+    let block_1 = built_1.payload.clone();
+    Blockchain::new(builder.clone(), BlockchainOptions::default())
+        .add_block_pipeline_bal(
+            block_1.clone(),
+            built_1.block_access_list.clone().map(std::sync::Arc::new),
+        )
+        .expect("block 1 imports");
+    let built_2 = build_on(&builder, &block_1.header, 2);
+    (built_1, built_2.payload.clone(), built_2)
+}
+
+/// `block` with its header's state root replaced by `state_root`, which execution cannot
+/// produce, and its hash recomputed, so the payload passes the block hash check.
+fn with_state_root(mut block: Block, state_root: H256) -> Block {
+    block.header.state_root = state_root;
+    block.header.hash = Default::default();
+    block
+}
+
+/// A fresh store holding block 1 without having executed it: its header and body are
+/// known, its state is not. With `as_head`, block 1 is also our canonical head, as on a
+/// node whose head state was evicted and not yet rebuilt.
+async fn store_with_unexecuted_block_1(block_1: &Block, as_head: bool) -> Store {
+    let store = setup_store().await;
+    store
+        .add_block(block_1.clone())
+        .await
+        .expect("store block 1");
+    if as_head {
+        store
+            .forkchoice_update(vec![(1, block_1.hash())], 1, block_1.hash(), None, None)
+            .await
+            .expect("block 1 becomes the head");
+    }
+    assert!(
+        !store.has_state_root(block_1.header.state_root).unwrap(),
+        "block 1's state must not be reachable"
+    );
+    store
+}
+
+/// Sends `block` with `engine_newPayloadV5` and returns the status.
+async fn send(ctx: &RpcApiContext, block: &Block, built: &PayloadBuildResult) -> Value {
+    new_payload_v5(block.clone(), built)
+        .handle(RpcApiContext::clone(ctx))
+        .await
+        .expect("newPayload returns a payload status")
+}
+
+/// A payload whose parent state is not reachable is stored without being executed and
+/// answered ACCEPTED. Sending it again must not turn that into VALID: it was never
+/// executed, and this one is invalid (its state root is wrong). Before the fix the copy
+/// hit the "known header" branch, which answered VALID because neither the block's state
+/// nor its parent's was reachable.
+#[tokio::test]
+async fn resent_payload_stored_without_execution_is_not_valid() {
+    let (built_1, block_2, built_2) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let block_2 = with_state_root(block_2, H256::repeat_byte(0xab));
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let first = send(&ctx, &block_2, &built_2).await;
+    assert_eq!(first["status"], "ACCEPTED", "first answer, got {first:?}");
+    assert!(
+        store
+            .get_block_header_by_hash(block_2.hash())
+            .unwrap()
+            .is_some(),
+        "the ACCEPTED payload is stored"
+    );
+
+    let second = send(&ctx, &block_2, &built_2).await;
+    assert_ne!(
+        second["status"], "VALID",
+        "a payload that was never executed must not be answered VALID, got {second:?}"
+    );
+    assert_eq!(second["status"], "ACCEPTED", "got {second:?}");
+    assert_eq!(second["latestValidHash"], Value::Null, "got {second:?}");
+}
+
+/// The same, for a payload that claims a state root we do hold, one some other block
+/// produced (here genesis). A reachable state root is not evidence that this block was
+/// executed.
+#[tokio::test]
+async fn resent_payload_claiming_another_blocks_state_root_is_not_valid() {
+    let (built_1, block_2, built_2) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    let genesis_state_root = store.get_block_header(0).unwrap().unwrap().state_root;
+    let block_2 = with_state_root(block_2, genesis_state_root);
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let first = send(&ctx, &block_2, &built_2).await;
+    assert_eq!(first["status"], "ACCEPTED", "first answer, got {first:?}");
+    let second = send(&ctx, &block_2, &built_2).await;
+    assert_eq!(second["status"], "ACCEPTED", "got {second:?}");
+}
+
+/// A payload built on our head whose state is missing extends the canonical chain, so
+/// it lacks requisite data: SYNCING, not ACCEPTED (paris.md `engine_newPayloadV1`
+/// specification 6), the first time and when sent again.
+#[tokio::test]
+async fn payload_on_a_head_without_state_is_syncing_not_valid() {
+    let (built_1, block_2, built_2) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let block_2 = with_state_root(block_2, H256::repeat_byte(0xab));
+    let store = store_with_unexecuted_block_1(&block_1, true).await;
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let first = send(&ctx, &block_2, &built_2).await;
+    assert_eq!(first["status"], "SYNCING", "first answer, got {first:?}");
+    let second = send(&ctx, &block_2, &built_2).await;
+    assert_eq!(second["status"], "SYNCING", "got {second:?}");
+}
+
+/// Once the parent's state is reachable, a payload stored without being executed is
+/// executed when sent again, and an invalid one is answered INVALID and recorded.
+#[tokio::test]
+async fn stored_unexecuted_payload_is_executed_once_its_parent_state_is_reachable() {
+    let (built_1, block_2, built_2) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let block_2 = with_state_root(block_2, H256::repeat_byte(0xab));
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let first = send(&ctx, &block_2, &built_2).await;
+    assert_eq!(first["status"], "ACCEPTED", "first answer, got {first:?}");
+
+    Blockchain::new(store.clone(), BlockchainOptions::default())
+        .add_block_pipeline_bal(
+            block_1.clone(),
+            built_1.block_access_list.clone().map(std::sync::Arc::new),
+        )
+        .expect("block 1 executes");
+
+    let second = send(&ctx, &block_2, &built_2).await;
+    assert_eq!(second["status"], "INVALID", "got {second:?}");
+    let bad: Vec<H256> = store
+        .get_bad_blocks()
+        .await
+        .unwrap()
+        .iter()
+        .map(Block::hash)
+        .collect();
+    assert!(
+        bad.contains(&block_2.hash()),
+        "it is recorded as a bad block"
+    );
+}
+
+/// A valid payload executed earlier is answered VALID again without being re-executed,
+/// even off the canonical chain (no forkchoiceUpdated made it canonical): the layer cache
+/// holds the state executing it produced.
+#[tokio::test]
+async fn resent_executed_payload_is_still_valid() {
+    let store = setup_store().await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let built_1 = build_on(&store, &genesis_header, 1);
+    let block_1 = built_1.payload.clone();
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let first = send(&ctx, &block_1, &built_1).await;
+    assert_eq!(first["status"], "VALID", "first answer, got {first:?}");
+    assert!(
+        store
+            .is_state_layer_of_block(block_1.header.state_root, block_1.hash())
+            .unwrap(),
+        "executing block 1 left its own state layer"
+    );
+    let second = send(&ctx, &block_1, &built_1).await;
+    assert_eq!(second["status"], "VALID", "got {second:?}");
+    assert_eq!(
+        second["latestValidHash"],
+        json!(block_1.hash()),
+        "got {second:?}"
+    );
+}
+
+/// Blocks at and below a snap-sync pivot are canonical with no state computed locally:
+/// headers and bodies, made canonical by the sync, with only the pivot's state downloaded.
+/// Such a block is answered VALID as before. It is an ancestor of the pivot, whose state
+/// was verified against its header, and the VALID we give any block above the pivot
+/// already vouches for every one of its ancestors.
+#[tokio::test]
+async fn canonical_block_below_a_snap_pivot_is_valid() {
+    let (built_1, block_2, built_2) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = setup_store().await;
+    store
+        .add_block(block_1.clone())
+        .await
+        .expect("store block 1");
+    store
+        .add_block(block_2.clone())
+        .await
+        .expect("store block 2");
+    store
+        .forkchoice_update(
+            vec![(1, block_1.hash()), (2, block_2.hash())],
+            2,
+            block_2.hash(),
+            None,
+            None,
+        )
+        .await
+        .expect("blocks 1 and 2 become canonical");
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let response = send(&ctx, &block_2, &built_2).await;
+    assert_eq!(response["status"], "VALID", "got {response:?}");
 }
