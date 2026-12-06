@@ -908,7 +908,7 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         let lookup =
             (parts.payload.transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
                 let storage = context.storage.clone();
-                tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
+                spawned_rt::tasks::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
             });
         let Ok((transactions, transactions_root, withdrawals_root)) =
             decode_hex_transactions_and_withdrawals_root(
@@ -1649,7 +1649,7 @@ async fn validate_ancestors(
         // Invalidate child too
         let receiving = receiving.take();
         let storage = context.storage.clone();
-        tokio::spawn(async move {
+        spawned_rt::tasks::spawn(async move {
             let _receiving = receiving;
             storage
                 .set_latest_valid_ancestor(block_hash, latest_valid_hash)
@@ -1870,7 +1870,7 @@ pub(crate) struct DecodedNewPayloadReady {
     is_v4: bool,
     block: SizedBlock,
     claimed_hash: H256,
-    header_lookup: Option<tokio::task::JoinHandle<Result<Option<BlockHeader>, StoreError>>>,
+    header_lookup: Option<spawned_rt::tasks::JoinHandle<Result<Option<BlockHeader>, StoreError>>>,
     expected_blob_versioned_hashes: Vec<H256>,
     receiving: ReceivingGuard,
     v3_field_check: Result<(), RpcErr>,
@@ -1930,7 +1930,7 @@ pub(crate) fn decode_preparsed_new_payload_v3_v4(
     let tx_count = borrowed.transactions.len();
     let header_lookup = (tx_count >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
         let storage = context.storage.clone();
-        tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
+        spawned_rt::tasks::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
     });
 
     let (transactions, transactions_root, withdrawals_root) =
@@ -2547,7 +2547,7 @@ async fn get_block_and_claimed_header_from_payload(
     let claimed_hash = payload.block_hash;
     let lookup = (payload.transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
         let storage = storage.clone();
-        tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
+        spawned_rt::tasks::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
     });
     let block = get_sized_block_from_payload(
         payload,
@@ -3033,7 +3033,7 @@ async fn try_execute_payload(
                 execution,
                 ..
             } = state;
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 let _classifier_token = classifier_token;
                 completion.publish(classify_execution(execution, result).await);
             });
@@ -3092,7 +3092,7 @@ pub(crate) async fn stash_accepted_block(
         RpcErr::Internal("Auth-RPC server is shutting down; refusing payload stash".to_string())
     })?;
     let stash_storage = storage.clone();
-    tokio::spawn(async move {
+    spawned_rt::tasks::spawn(async move {
         let _write_token = write_token;
         let _receiving = receiving;
         // Persist header/body AND durable ACCEPTED marker atomically, after updating the
@@ -3939,7 +3939,7 @@ mod tests {
         else {
             panic!("nothing else is executing the block");
         };
-        let response = tokio::time::timeout(
+        let response = spawned_rt::tasks::timeout(
             std::time::Duration::from_secs(5),
             new_payload_v4(&ctx, &forged),
         )
@@ -4511,7 +4511,7 @@ mod tests {
         assert_eq!(in_flight.receiving_waiter_count(block_hash), 1);
 
         let (new_payload, update) =
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            spawned_rt::tasks::timeout(std::time::Duration::from_secs(30), async {
                 tokio::join!(new_payload, update)
             })
             .await
@@ -4668,7 +4668,7 @@ mod tests {
         );
         assert_eq!(in_flight.receiving_waiter_count(block_hash), 1);
 
-        let (_, response) = tokio::time::timeout(std::time::Duration::from_secs(30), update)
+        let (_, response) = spawned_rt::tasks::timeout(std::time::Duration::from_secs(30), update)
             .await
             .expect("the update must answer once the stash is written")
             .expect("forkchoiceUpdated returns a response");

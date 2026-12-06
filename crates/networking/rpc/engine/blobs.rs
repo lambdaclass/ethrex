@@ -611,7 +611,7 @@ impl RpcHandler for BlobsV4Request {
 
         // Wrap the per-hash resolution in a 500 ms timeout; return whatever
         // is ready on elapse rather than erroring.
-        let result = tokio::time::timeout(Duration::from_millis(500), async {
+        let result = spawned_rt::tasks::timeout(Duration::from_millis(500), async {
             let mut responses: Vec<Option<BlobCellsAndProofsV1>> = Vec::with_capacity(hashes.len());
 
             for versioned_hash in &hashes {

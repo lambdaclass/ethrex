@@ -3,8 +3,8 @@ use ethereum_types::{Address, H256};
 use ethrex_rpc::clients::{EngineClient, EngineClientError};
 use ethrex_rpc::types::fork_choice::{ForkChoiceState, PayloadAttributesV3, PayloadAttributesV4};
 use sha2::{Digest, Sha256};
+use spawned_rt::tasks::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::time::sleep;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn start_block_producer(

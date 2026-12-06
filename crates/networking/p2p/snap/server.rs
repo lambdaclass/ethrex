@@ -396,7 +396,7 @@ mod tests {
             let active = Arc::clone(&active);
             let high_water = Arc::clone(&high_water);
             let entered_two = Arc::clone(&entered_two);
-            tasks.push(tokio::spawn(async move {
+            tasks.push(spawned_rt::tasks::spawn(async move {
                 let kind = job_id % 5;
                 run_snap_blocking(&limiter, &cancel, move |_cancel| {
                     let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -442,7 +442,7 @@ mod tests {
         let limiter_clone = limiter.clone();
         let cancel_clone = cancel.clone();
 
-        let waiter = tokio::spawn(async move {
+        let waiter = spawned_rt::tasks::spawn(async move {
             run_snap_blocking(&limiter_clone, &cancel_clone, move |_cancel| {
                 ran_clone.store(true, Ordering::SeqCst);
                 Ok(())
@@ -453,7 +453,7 @@ mod tests {
         tokio::task::yield_now().await;
         cancel.cancel();
 
-        let res = tokio::time::timeout(Duration::from_secs(2), waiter)
+        let res = spawned_rt::tasks::timeout(Duration::from_secs(2), waiter)
             .await
             .expect("waiter should cancel promptly")
             .expect("join");
@@ -485,7 +485,7 @@ mod tests {
         let release_clone = Arc::clone(&release);
         let view_dropped_clone = Arc::clone(&view_dropped);
 
-        let handle = tokio::spawn(async move {
+        let handle = spawned_rt::tasks::spawn(async move {
             run_snap_blocking(&limiter_clone, &cancel_clone, move |_cancel| {
                 let _local_db_view = DropTracker(view_dropped_clone);
                 started_clone.notify_one();
@@ -544,7 +544,7 @@ mod tests {
         let c_active = cancel.clone();
         let started_clone = Arc::clone(&started);
         let exited_clone = Arc::clone(&exited);
-        let active_job = tokio::spawn(async move {
+        let active_job = spawned_rt::tasks::spawn(async move {
             run_snap_blocking(&l_active, &c_active, move |cancel| {
                 started_clone.notify_one();
                 while !cancel.is_cancelled() {
@@ -563,7 +563,7 @@ mod tests {
         for _ in 0..2 {
             let l = limiter.clone();
             let c = cancel.clone();
-            waiters.push(tokio::spawn(async move {
+            waiters.push(spawned_rt::tasks::spawn(async move {
                 run_snap_blocking(&l, &c, |_| Ok(())).await
             }));
         }
@@ -580,7 +580,7 @@ mod tests {
         assert_eq!(limiter.active_jobs(), 0);
 
         for waiter in waiters {
-            let res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            let res = spawned_rt::tasks::timeout(Duration::from_secs(2), waiter)
                 .await
                 .expect("shutdown should wake queued waiters")
                 .expect("join");
@@ -606,7 +606,7 @@ mod tests {
             paths: vec![vec![]],
             bytes: 1024,
         };
-        let res = tokio::time::timeout(
+        let res = spawned_rt::tasks::timeout(
             Duration::from_millis(200),
             process_trie_nodes_request_bounded(req, store, &limiter, &cancel),
         )
@@ -938,7 +938,7 @@ mod tests {
         let mut last = sample();
         let mut stable_samples = 0;
         for _ in 0..500 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(20)).await;
             let current = sample();
             let idle = current
                 .as_ref()
@@ -967,7 +967,7 @@ mod tests {
         let c = cancel.clone();
         let started_clone = Arc::clone(&started);
         let saw_cancel_clone = Arc::clone(&saw_cancel);
-        let handle = tokio::spawn(async move {
+        let handle = spawned_rt::tasks::spawn(async move {
             run_snap_blocking(&l, &c, move |cancel| {
                 started_clone.notify_one();
                 while !cancel.is_cancelled() {
@@ -982,7 +982,7 @@ mod tests {
         started.notified().await;
         cancel.cancel();
 
-        let res = tokio::time::timeout(Duration::from_secs(2), handle)
+        let res = spawned_rt::tasks::timeout(Duration::from_secs(2), handle)
             .await
             .expect("should finish promptly via cooperative cancellation")
             .expect("join");

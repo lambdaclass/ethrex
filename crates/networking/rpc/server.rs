@@ -75,7 +75,9 @@ where
         };
         let router = router.clone();
         let closing = closing.clone();
-        connections.spawn(serve_connection(stream, router, config, closing));
+        spawned_rt::tasks::spawn(
+            connections.track_future(serve_connection(stream, router, config, closing)),
+        );
     }
     drop(listener);
     closing.cancel();
@@ -99,7 +101,7 @@ pub(crate) async fn accept(listener: &TcpListener) -> TcpStream {
             Err(err) if is_connection_error(&err) => {}
             Err(err) => {
                 error!("Failed to accept an RPC connection: {err}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                spawned_rt::tasks::sleep(Duration::from_secs(1)).await;
             }
         }
     }
@@ -165,12 +167,12 @@ mod tests {
     ) -> (
         std::net::SocketAddr,
         CancellationToken,
-        tokio::task::JoinHandle<io::Result<()>>,
+        spawned_rt::tasks::JoinHandle<io::Result<()>>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
-        let server = tokio::spawn(serve(
+        let server = spawned_rt::tasks::spawn(serve(
             listener,
             router(),
             config,
@@ -196,7 +198,7 @@ mod tests {
             header_read_timeout: Duration::from_millis(300),
         };
         let (addr, stop, server) = spawn_server(config).await;
-        let closed = tokio::task::spawn_blocking(move || {
+        let closed = spawned_rt::tasks::spawn_blocking(move || {
             let mut stream = std::net::TcpStream::connect(addr).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -223,7 +225,7 @@ mod tests {
             header_read_timeout: Duration::from_millis(300),
         };
         let (addr, stop, server) = spawn_server(config).await;
-        let closed = tokio::task::spawn_blocking(move || {
+        let closed = spawned_rt::tasks::spawn_blocking(move || {
             let mut stream = std::net::TcpStream::connect(addr).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -258,17 +260,17 @@ mod tests {
         let slow = Router::new().route(
             "/",
             post(|| async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(300)).await;
                 "done"
             }),
         );
-        let server = tokio::spawn(serve(
+        let server = spawned_rt::tasks::spawn(serve(
             listener,
             slow,
             HttpServerConfig::default(),
             stop.clone().cancelled_owned(),
         ));
-        let request = tokio::spawn(async move {
+        let request = spawned_rt::tasks::spawn(async move {
             reqwest::Client::new()
                 .post(format!("http://{addr}"))
                 .send()
@@ -278,7 +280,7 @@ mod tests {
                 .await
                 .unwrap()
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(100)).await;
         stop.cancel();
         assert_eq!(request.await.unwrap(), "done");
         server.await.unwrap().unwrap();

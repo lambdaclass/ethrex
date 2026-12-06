@@ -288,7 +288,7 @@ impl PeerConnection {
             .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
 
         // Wait for the response or timeout. This blocks the calling task (and not the ConnectionServer task)
-        match tokio::time::timeout(timeout, oneshot_rx).await {
+        match spawned_rt::tasks::timeout(timeout, oneshot_rx).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(error)) => Err(PeerConnectionError::RecvError(error.to_string())),
             Err(_timeout) => {
@@ -693,7 +693,7 @@ impl PeerConnectionServer {
         // Bound the handshake: a peer that opens TCP and then stalls must not park this
         // actor + socket forever (otherwise established sockets accumulate above the peer
         // target). On timeout the handshake future is dropped, closing the socket.
-        let handshake_result = match tokio::time::timeout(
+        let handshake_result = match spawned_rt::tasks::timeout(
             HANDSHAKE_TIMEOUT,
             handshake::perform(state, eth_version.clone(), snap_version.clone()),
         )
@@ -1500,7 +1500,7 @@ async fn send_disconnect_message(state: &mut Established, reason: Option<Disconn
     tokio::select! {
         biased;
         _ = state.connection_closed.cancelled() => {}
-        _ = tokio::time::timeout(DISCONNECT_FLUSH_TIMEOUT, flushed_rx) => {}
+        _ = spawned_rt::tasks::timeout(DISCONNECT_FLUSH_TIMEOUT, flushed_rx) => {}
     }
 }
 
@@ -1767,7 +1767,7 @@ where
                                 Ok(p) => break p,
                                 Err(_) => return None,
                             },
-                            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                            _ = spawned_rt::tasks::sleep(Duration::from_millis(25)) => {
                                 sock_poll_backoff = false;
                             }
                         }
@@ -1867,7 +1867,7 @@ where
     // the bounded queue closes.
     let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer_timed_out = timed_out.clone();
-    tokio::spawn(async move {
+    spawned_rt::tasks::spawn(async move {
         let mut abrupt_cancel = false;
         loop {
             let item = tokio::select! {
@@ -1895,7 +1895,7 @@ where
                     abrupt_cancel = true;
                     break;
                 }
-                res = tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, sink.send(message)) => res,
+                res = spawned_rt::tasks::timeout(OUTBOUND_SEND_TIMEOUT, sink.send(message)) => res,
             };
             match send_result {
                 Ok(Ok(())) => {
@@ -2242,7 +2242,7 @@ async fn handle_incoming_message(
                 let peer = state.node.to_string();
                 #[cfg(feature = "l2")]
                 let is_l2_mode = state.l2_state.is_supported();
-                tokio::spawn(async move {
+                spawned_rt::tasks::spawn(async move {
                     let _reservation = reservation;
                     let mut remaining = txs.transactions.into_iter();
                     while remaining.len() > 0 {
@@ -4943,7 +4943,7 @@ mod tx_announcement_tests {
             block_hashes: vec![H256::zero()],
             response_bytes: 1024,
         });
-        let res = tokio::time::timeout(
+        let res = spawned_rt::tasks::timeout(
             Duration::from_millis(200),
             handle_incoming_message(&mut state, req),
         )
@@ -5032,7 +5032,7 @@ mod tx_announcement_tests {
             .await
             .expect("write buffered bytes");
         assert!(
-            tokio::time::timeout(Duration::from_millis(60), bounded.next())
+            spawned_rt::tasks::timeout(Duration::from_millis(60), bounded.next())
                 .await
                 .is_err(),
             "live peer with buffered bytes and full mailbox must stay open"
@@ -5046,7 +5046,7 @@ mod tx_announcement_tests {
         // Even with 0 mailbox permits and unread bytes sitting ahead of EOF in the kernel
         // receive buffer, `bounded_incoming` must observe `READ_CLOSED`, cancel `closed`,
         // invoke `on_close`, and end the stream promptly!
-        let next = tokio::time::timeout(Duration::from_secs(2), bounded.next())
+        let next = spawned_rt::tasks::timeout(Duration::from_secs(2), bounded.next())
             .await
             .expect("bounded_incoming must detect peer EOF without waiting for mailbox permit");
         assert!(next.is_none());
@@ -5078,9 +5078,9 @@ mod tx_announcement_tests {
             flushed_tx: None,
         });
 
-        tokio::time::timeout(Duration::from_secs(2), async {
+        spawned_rt::tasks::timeout(Duration::from_secs(2), async {
             while !tx.is_closed() {
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(2)).await;
             }
         })
         .await
@@ -5160,15 +5160,15 @@ mod tx_announcement_tests {
             flushed_tx: None,
         })
         .expect("enqueue reply");
-        tokio::time::timeout(Duration::from_secs(2), flush_entered.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), flush_entered.notified())
             .await
             .expect("writer should enter pending flush");
 
         // Cancel while flush is pending: writer must abort and drop sink WITHOUT calling poll_close.
         closed.cancel();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        spawned_rt::tasks::timeout(Duration::from_secs(2), async {
             while !dropped.load(AtomicOrd::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(2)).await;
             }
         })
         .await
@@ -5188,7 +5188,7 @@ mod tx_announcement_tests {
         let sink = Box::pin(futures::sink::unfold(
             written_sink,
             |acc, msg: Message| async move {
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(15)).await;
                 acc.lock().expect("lock").push(format!("{msg}"));
                 Ok::<_, std::io::Error>(acc)
             },
@@ -5248,7 +5248,7 @@ mod tx_announcement_tests {
         );
 
         // Attempt to poll a 9th frame while all 8 permits are held: source must NOT be polled.
-        let ninth = tokio::time::timeout(Duration::from_millis(50), bounded.next()).await;
+        let ninth = spawned_rt::tasks::timeout(Duration::from_millis(50), bounded.next()).await;
         assert!(
             ninth.is_err(),
             "9th frame must wait for permit availability"
@@ -5261,7 +5261,7 @@ mod tx_announcement_tests {
 
         // Releasing one permit lets exactly one more frame decode.
         held.pop();
-        let msg = tokio::time::timeout(Duration::from_secs(1), bounded.next())
+        let msg = spawned_rt::tasks::timeout(Duration::from_secs(1), bounded.next())
             .await
             .expect("should receive 9th frame once permit released")
             .expect("stream still open");
@@ -5358,7 +5358,7 @@ mod tx_announcement_tests {
             .acquire_many_owned(2)
             .await
             .expect("drain eth permits");
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             Duration::from_millis(500),
             handle_incoming_message(&mut state, Message::GetCells(GetCells::new(1, vec![], 0))),
         )
@@ -5380,7 +5380,7 @@ mod tx_announcement_tests {
             .acquire_owned()
             .await
             .expect("drain cells permit");
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             Duration::from_millis(500),
             handle_incoming_message(
                 &mut state,
@@ -5838,7 +5838,7 @@ mod tx_announcement_tests {
         let permits = Arc::new(Semaphore::new(16));
 
         // 1. Idle period (>150ms = 3 × TX_REQUEST_BATCH_INTERVAL): zero messages emitted.
-        tokio::time::sleep(Duration::from_millis(160)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(160)).await;
         assert!(
             outbound.try_recv().is_err(),
             "idle connection must emit zero flush messages"
@@ -5855,14 +5855,14 @@ mod tx_announcement_tests {
         peer_conn
             .flush_pending_tx_requests_for_test(0)
             .expect("stale flush");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
         assert!(
             outbound.try_recv().is_err(),
             "stale FlushPendingTxRequests generation must be ignored"
         );
 
         // Armed one-shot fires after TX_REQUEST_BATCH_INTERVAL (50ms).
-        let first_req = tokio::time::timeout(Duration::from_millis(300), outbound.recv())
+        let first_req = spawned_rt::tasks::timeout(Duration::from_millis(300), outbound.recv())
             .await
             .expect("armed one-shot must flush pending_tx_requests")
             .expect("outbound open");
@@ -5873,7 +5873,7 @@ mod tx_announcement_tests {
 
         // After draining, connection returns to idle (no further flushes).
         assert!(
-            tokio::time::timeout(Duration::from_millis(120), outbound.recv())
+            spawned_rt::tasks::timeout(Duration::from_millis(120), outbound.recv())
                 .await
                 .is_err(),
             "connection must return to idle after queue drains"
@@ -5895,7 +5895,7 @@ mod tx_announcement_tests {
 
         let mut received_hashes = Vec::new();
         for _ in 0..9 {
-            let item = tokio::time::timeout(Duration::from_millis(400), outbound.recv())
+            let item = spawned_rt::tasks::timeout(Duration::from_millis(400), outbound.recv())
                 .await
                 .expect("all 9 requests must flush across initial + rearmed one-shot")
                 .expect("outbound open");
@@ -5925,7 +5925,7 @@ mod tx_announcement_tests {
             .expect("send disconnect");
 
         // Wait for actor teardown to run (closes outbound sender and clears in-flight).
-        tokio::time::timeout(Duration::from_secs(2), async {
+        spawned_rt::tasks::timeout(Duration::from_secs(2), async {
             while outbound.recv().await.is_some() {}
         })
         .await
@@ -5979,7 +5979,7 @@ mod tx_announcement_tests {
         let eth_lim = ctx.eth_serving_limiter.clone();
         let eth_cancel = ctx.shutdown.child_token();
         let eth_s = Arc::clone(&eth_started);
-        let h_eth = tokio::spawn(async move {
+        let h_eth = spawned_rt::tasks::spawn(async move {
             eth_lim
                 .run_blocking(&eth_cancel, move |c| {
                     eth_s.notify_one();
@@ -5994,7 +5994,7 @@ mod tx_announcement_tests {
         let cells_lim = ctx.cells_serving_limiter.clone();
         let cells_cancel = ctx.shutdown.child_token();
         let cells_s = Arc::clone(&cells_started);
-        let h_cells = tokio::spawn(async move {
+        let h_cells = spawned_rt::tasks::spawn(async move {
             cells_lim
                 .run_blocking(&cells_cancel, move |c| {
                     cells_s.notify_one();
@@ -6009,7 +6009,7 @@ mod tx_announcement_tests {
         let tx_lim = ctx.tx_admission_limiter.clone();
         let tx_cancel = ctx.shutdown.clone();
         let tx_s = Arc::clone(&tx_started);
-        let h_tx = tokio::spawn(async move {
+        let h_tx = spawned_rt::tasks::spawn(async move {
             let res = tx_lim.try_reserve_pooled(128).expect("reserve");
             tx_lim
                 .run_quantum(&res, &tx_cancel, move |c| {

@@ -10,9 +10,9 @@ use ethrex_crypto::{Crypto as _, NativeCrypto};
 use ethrex_storage::{Store, error::StoreError};
 use ethrex_storage_rollup::StoreRollup;
 use secp256k1::{Message as SecpMessage, SecretKey};
+use spawned_rt::time::Instant;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use super::block_importer::L2BlockImporter;
@@ -394,7 +394,7 @@ async fn should_process_new_block(
     let block_hash = msg.block.hash();
 
     let msg_signature = msg.signature;
-    let recovered_lead_sequencer = tokio::task::spawn_blocking(move || {
+    let recovered_lead_sequencer = spawned_rt::tasks::spawn_blocking(move || {
         NativeCrypto.recover_signer(
             &msg_signature.to_fixed_bytes(),
             &block_hash.to_fixed_bytes(),

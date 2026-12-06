@@ -106,6 +106,7 @@ use serde::{
 };
 use serde_json::{Value, value::RawValue};
 use spawned_concurrency::tasks::ActorRef;
+use spawned_rt::tasks::timeout;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -120,7 +121,6 @@ use tokio::sync::{
     mpsc::{UnboundedSender, error::SendError, unbounded_channel},
     oneshot,
 };
-use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
@@ -1515,8 +1515,8 @@ pub async fn bind_api(
 
     // Periodically clean up the active filters for the filters endpoints.
     let filter_cancel = cancel_token.clone();
-    tokio::task::spawn(async move {
-        let mut interval = tokio::time::interval(FILTER_DURATION);
+    spawned_rt::tasks::spawn(async move {
+        let mut interval = spawned_rt::tasks::interval(FILTER_DURATION);
         let filters = active_filters.clone();
         loop {
             tokio::select! {
@@ -2035,7 +2035,7 @@ impl BoundRpc {
         let cancel_token = self.cancel_token;
         let mut timer_receiver = self.consensus_receiver;
         let consensus_cancel = cancel_token.clone();
-        tokio::spawn(async move {
+        spawned_rt::tasks::spawn(async move {
             loop {
                 tokio::select! {
                     result = timeout(Duration::from_secs(30), timer_receiver.changed()) => {
@@ -2170,7 +2170,7 @@ enum AuthRpcStartup {
 
 /// Aborts a spawned helper task when dropped so early returns or future cancellation never
 /// leave detached tasks behind.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop(spawned_rt::tasks::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -2223,7 +2223,7 @@ async fn serve_axum_with_bounded_drain(
     );
     let drain_deadline = async move {
         drain_shutdown.cancelled().await;
-        tokio::time::sleep(drain_timeout).await;
+        spawned_rt::tasks::sleep(drain_timeout).await;
     };
     let serve_res = tokio::select! {
         res = serve_fut => res,
@@ -2286,7 +2286,7 @@ async fn serve_authrpc_fallback_with_ready(
     let fallback_shutdown = CancellationToken::new();
     let _shutdown_guard = fallback_shutdown.clone().drop_guard();
     let signal_shutdown = fallback_shutdown.clone();
-    let _signal_forwarder = AbortOnDrop(tokio::spawn(async move {
+    let _signal_forwarder = AbortOnDrop(spawned_rt::tasks::spawn(async move {
         shutdown_signal(cancel_token).await;
         signal_shutdown.cancel();
     }));
@@ -2486,7 +2486,7 @@ async fn serve_authrpc_isolated_with_timeouts_and_ready(
                 // dedicated Auth-RPC runtime so only the main runtime registers
                 // process-wide Ctrl+C handlers.
                 let signal_shutdown = authrpc_shutdown.clone();
-                let _signal_forwarder = AbortOnDrop(tokio::spawn(async move {
+                let _signal_forwarder = AbortOnDrop(spawned_rt::tasks::spawn(async move {
                     shutdown_signal(cancel_token).await;
                     signal_shutdown.cancel();
                 }));
@@ -2721,6 +2721,9 @@ async fn ws_upgrade_handler(
 /// (not just Ctrl+C) is what makes the servers — the Engine API in particular — stop
 /// accepting requests on SIGTERM (e.g. `docker stop`) before the store is flushed, and lets
 /// a fatal subsystem abort the node.
+// Tokio's `ctrl_c` stays: this future handles a failed handler install, and
+// `spawned_rt::tasks::ctrl_c` panics on that error instead of returning it.
+#[allow(clippy::disallowed_methods)]
 pub async fn shutdown_signal(cancel_token: CancellationToken) {
     tokio::select! {
         result = tokio::signal::ctrl_c() => {
@@ -3530,7 +3533,7 @@ where
         }
     };
     let batch = matches!(wrapper, RpcRequestWrapper::Multiple(_));
-    let task = tokio::spawn(async move { serve_routed(wrapper, &route).await });
+    let task = spawned_rt::tasks::spawn(async move { serve_routed(wrapper, &route).await });
     async move {
         match task.await {
             Ok(response) => response,
@@ -4894,7 +4897,7 @@ mod tests {
             response["result"].clone()
         };
         let next_result = async |out_rx: &mut tokio::sync::mpsc::Receiver<String>, id: &Value| {
-            let notification = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            let notification = spawned_rt::tasks::timeout(Duration::from_secs(10), out_rx.recv())
                 .await
                 .expect("timed out waiting for the notification")
                 .unwrap();
@@ -5095,10 +5098,11 @@ mod tests {
 
             let mut notified = Vec::new();
             for _ in &hash_ids {
-                let notification = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
-                    .await
-                    .expect("timed out waiting for the notification")
-                    .unwrap();
+                let notification =
+                    spawned_rt::tasks::timeout(Duration::from_secs(2), out_rx.recv())
+                        .await
+                        .expect("timed out waiting for the notification")
+                        .unwrap();
                 let notification: Value = serde_json::from_str(&notification).unwrap();
                 assert_eq!(notification["method"], "eth_subscription");
                 assert_eq!(notification["params"]["result"], format!("{hash:#x}"));
@@ -5108,10 +5112,11 @@ mod tests {
                 assert!(notified.contains(id), "{id} not notified");
             }
 
-            let notification = tokio::time::timeout(Duration::from_secs(2), full_out_rx.recv())
-                .await
-                .expect("timed out waiting for the notification")
-                .unwrap();
+            let notification =
+                spawned_rt::tasks::timeout(Duration::from_secs(2), full_out_rx.recv())
+                    .await
+                    .expect("timed out waiting for the notification")
+                    .unwrap();
             let notification: Value = serde_json::from_str(&notification).unwrap();
             assert_eq!(notification["params"]["subscription"], full_id);
             let by_hash = map_http_requests(
@@ -5249,7 +5254,7 @@ mod tests {
         let id_text = id.as_str().unwrap().to_string();
         let mut entries = Vec::new();
         loop {
-            let entry = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            let entry = spawned_rt::tasks::timeout(Duration::from_secs(10), out_rx.recv())
                 .await
                 .expect("timed out waiting for the logs notification")
                 .unwrap();
@@ -6123,7 +6128,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
-        let server = tokio::spawn(server::serve(
+        let server = spawned_rt::tasks::spawn(server::serve(
             listener,
             router,
             HttpServerConfig::default(),
@@ -6254,7 +6259,7 @@ mod tests {
                 unreachable!("numeric ids")
             };
             // Later requests finish first.
-            tokio::time::sleep(Duration::from_millis((40 - id) * 5)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis((40 - id) * 5)).await;
             response_bytes(
                 &request.id,
                 Ok::<_, RpcErr>(RpcOutput::Value(Value::from(id))),
@@ -6294,7 +6299,7 @@ mod tests {
                         let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    spawned_rt::tasks::sleep(Duration::from_millis(20)).await;
                     if counts {
                         running.fetch_sub(1, Ordering::SeqCst);
                     }
@@ -6404,7 +6409,7 @@ mod tests {
         let http_addr = bound.http.0.local_addr().unwrap();
         let auth_addr = bound.authrpc.0.local_addr().unwrap();
         let auth_context = bound.ipc.as_ref().unwrap().1.clone();
-        let server = tokio::spawn(bound.serve());
+        let server = spawned_rt::tasks::spawn(bound.serve());
 
         assert_eq!(
             std::fs::metadata(&socket_path)
@@ -6485,7 +6490,7 @@ mod tests {
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
         let mut next_line = async || -> Value {
-            let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            let line = spawned_rt::tasks::timeout(Duration::from_secs(10), lines.next_line())
                 .await
                 .expect("timed out waiting for an IPC response")
                 .unwrap()
@@ -6519,7 +6524,7 @@ mod tests {
         .unwrap();
         let mut next_ws = async || -> Value {
             loop {
-                let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                let message = spawned_rt::tasks::timeout(Duration::from_secs(10), ws.next())
                     .await
                     .expect("timed out waiting for a WebSocket message")
                     .unwrap()
@@ -6551,7 +6556,7 @@ mod tests {
 
         cancel.cancel();
         drop(writer);
-        tokio::time::timeout(Duration::from_secs(10), server)
+        spawned_rt::tasks::timeout(Duration::from_secs(10), server)
             .await
             .expect("servers did not shut down")
             .unwrap()
@@ -6590,12 +6595,12 @@ mod tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        spawned_rt::tasks::spawn(async move { axum::serve(listener, app).await });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
             .unwrap();
         for n in 1..=5 {
-            let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            let message = spawned_rt::tasks::timeout(Duration::from_secs(10), ws.next())
                 .await
                 .expect("timed out waiting for a notification")
                 .unwrap()
@@ -6893,7 +6898,7 @@ mod tests {
             }),
         );
         let cancel = CancellationToken::new();
-        let server_task = tokio::spawn(serve_authrpc_isolated(
+        let server_task = spawned_rt::tasks::spawn(serve_authrpc_isolated(
             listener,
             router,
             cancel.clone(),
@@ -6904,7 +6909,7 @@ mod tests {
         // not merely bound the socket.
         let mut ready = false;
         for _ in 0..50 {
-            let probe = tokio::task::spawn_blocking(move || {
+            let probe = spawned_rt::tasks::spawn_blocking(move || {
                 http_get_ping(addr, Duration::from_millis(100))
             })
             .await
@@ -6916,7 +6921,7 @@ mod tests {
                 ready = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
         }
         assert!(ready, "isolated Auth-RPC server did not serve HTTP /ping");
 
@@ -6926,7 +6931,7 @@ mod tests {
         let mut blockers = Vec::new();
         for _ in 0..2 {
             let b = Arc::clone(&barrier);
-            blockers.push(tokio::spawn(async move {
+            blockers.push(spawned_rt::tasks::spawn(async move {
                 b.wait();
                 std::thread::sleep(Duration::from_millis(300));
             }));
@@ -6940,7 +6945,7 @@ mod tests {
             (start.elapsed(), resp)
         });
 
-        let (elapsed, resp) = tokio::task::spawn_blocking(move || probe.join().unwrap())
+        let (elapsed, resp) = spawned_rt::tasks::spawn_blocking(move || probe.join().unwrap())
             .await
             .unwrap();
         for b in blockers {
@@ -6956,7 +6961,7 @@ mod tests {
         );
 
         cancel.cancel();
-        let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        let res = spawned_rt::tasks::timeout(Duration::from_secs(5), server_task)
             .await
             .expect("Auth-RPC server did not shut down cleanly")
             .expect("server task panicked");
@@ -6989,7 +6994,7 @@ mod tests {
             );
 
         let cancel = CancellationToken::new();
-        let server_task = tokio::spawn(serve_authrpc_isolated_with_timeouts(
+        let server_task = spawned_rt::tasks::spawn(serve_authrpc_isolated_with_timeouts(
             listener,
             router,
             cancel.clone(),
@@ -7001,15 +7006,16 @@ mod tests {
 
         // Confirm HTTP readiness before opening the stalled request.
         for _ in 0..50 {
-            if let Ok(resp) =
-                tokio::task::spawn_blocking(move || http_get_ping(addr, Duration::from_millis(100)))
-                    .await
-                    .unwrap()
+            if let Ok(resp) = spawned_rt::tasks::spawn_blocking(move || {
+                http_get_ping(addr, Duration::from_millis(100))
+            })
+            .await
+            .unwrap()
                 && resp.starts_with("HTTP/1.1 200 OK")
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
         }
 
         // Open an in-flight HTTP request that never finishes.
@@ -7022,7 +7028,7 @@ mod tests {
             if handler_entered.load(Ordering::Acquire) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
         }
         assert!(
             handler_entered.load(Ordering::Acquire),
@@ -7030,7 +7036,7 @@ mod tests {
         );
 
         cancel.cancel();
-        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+        let res = spawned_rt::tasks::timeout(Duration::from_secs(2), server_task)
             .await
             .expect("Auth-RPC shutdown hung on stalled client")
             .expect("server task panicked");
@@ -7062,7 +7068,7 @@ mod tests {
                         let (token, force_cancel) = gate
                             .try_reserve()
                             .expect("classifier gate open during request");
-                        tokio::spawn(async move {
+                        spawned_rt::tasks::spawn(async move {
                             let _token = token;
                             tokio::select! {
                                 biased;
@@ -7080,7 +7086,7 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let post_shutdown_gate = classifier_gate.clone();
-        let server_task = tokio::spawn(serve_authrpc_isolated_with_timeouts(
+        let server_task = spawned_rt::tasks::spawn(serve_authrpc_isolated_with_timeouts(
             listener,
             router,
             cancel.clone(),
@@ -7092,23 +7098,24 @@ mod tests {
 
         let mut served = false;
         for _ in 0..50 {
-            if let Ok(resp) =
-                tokio::task::spawn_blocking(move || http_get_ping(addr, Duration::from_millis(100)))
-                    .await
-                    .unwrap()
+            if let Ok(resp) = spawned_rt::tasks::spawn_blocking(move || {
+                http_get_ping(addr, Duration::from_millis(100))
+            })
+            .await
+            .unwrap()
                 && resp.starts_with("HTTP/1.1 200 OK")
             {
                 served = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
         }
         assert!(served, "Auth-RPC server did not serve /ping");
 
         // Signal shutdown after the HTTP request has completed, while the detached
         // classifier task is still waiting on its simulated block executor.
         cancel.cancel();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(50)).await;
         assert!(
             !server_task.is_finished(),
             "Auth-RPC exited before draining tracked classifier task"
@@ -7123,7 +7130,7 @@ mod tests {
         // Complete the simulated block execution and verify the classifier runs to
         // completion before the dedicated Auth-RPC runtime shuts down.
         let _ = release_tx.send(());
-        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+        let res = spawned_rt::tasks::timeout(Duration::from_secs(2), server_task)
             .await
             .expect("Auth-RPC server did not finish after classifier completed")
             .expect("server task panicked");
@@ -7362,16 +7369,18 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();
         let server = match kind {
-            AuthRpcRuntimeKind::Dedicated => tokio::spawn(serve_authrpc_isolated_with_timeouts(
-                listener,
-                router,
-                cancel.clone(),
-                gate,
-                Duration::from_millis(1),
-                timeouts,
-                Duration::from_millis(1),
-            )),
-            AuthRpcRuntimeKind::Fallback => tokio::spawn(serve_authrpc_fallback(
+            AuthRpcRuntimeKind::Dedicated => {
+                spawned_rt::tasks::spawn(serve_authrpc_isolated_with_timeouts(
+                    listener,
+                    router,
+                    cancel.clone(),
+                    gate,
+                    Duration::from_millis(1),
+                    timeouts,
+                    Duration::from_millis(1),
+                ))
+            }
+            AuthRpcRuntimeKind::Fallback => spawned_rt::tasks::spawn(serve_authrpc_fallback(
                 listener.into_std().unwrap(),
                 router,
                 cancel.clone(),
@@ -7382,13 +7391,13 @@ mod tests {
         };
         // What `server_shutdown` does: wait for Auth-RPC, then the final store flush.
         let flush_store = store.clone();
-        let node_shutdown = tokio::spawn(async move {
+        let node_shutdown = spawned_rt::tasks::spawn(async move {
             let served = server.await.expect("Auth-RPC server task panicked");
             flush_store.shutdown().await.expect("final store flush");
             served
         });
 
-        let client = tokio::task::spawn_blocking(move || http_post_and_drain(addr, "/stash"));
+        let client = spawned_rt::tasks::spawn_blocking(move || http_post_and_drain(addr, "/stash"));
         write_entered_rx
             .await
             .expect("payload stash never reached the store commit");

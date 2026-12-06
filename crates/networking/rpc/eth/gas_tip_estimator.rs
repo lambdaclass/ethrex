@@ -493,7 +493,9 @@ mod tests {
         let estimator = std::sync::Arc::new(GasTipEstimator::new());
         let calls = (0..32).map(|_| {
             let (estimator, storage) = (estimator.clone(), storage.clone());
-            tokio::spawn(async move { estimator.estimate_gas_tip(&storage, 0).await.unwrap() })
+            spawned_rt::tasks::spawn(async move {
+                estimator.estimate_gas_tip(&storage, 0).await.unwrap()
+            })
         });
         for tip in futures::future::join_all(calls).await {
             assert_eq!(tip.unwrap(), BASE_PRICE_IN_WEI);
@@ -509,12 +511,12 @@ mod tests {
         let first = extend_chain(&storage, &genesis, &[10], 0).await;
         let estimator = GasTipEstimator::new();
         let refresh_in_progress = estimator.shared.samples.lock().await;
-        let waiting = tokio::spawn({
+        let waiting = spawned_rt::tasks::spawn({
             let (estimator, storage) = (estimator.clone(), storage.clone());
             async move { estimator.estimate_gas_tip(&storage, 0).await.unwrap() }
         });
         // Let the spawned caller read `first` as the head and wait for the refresh.
-        tokio::task::yield_now().await;
+        spawned_rt::tasks::yield_now().await;
         let second = extend_chain(&storage, &first, &[20], 0).await;
         drop(refresh_in_progress);
         assert_eq!(waiting.await.unwrap(), 20);

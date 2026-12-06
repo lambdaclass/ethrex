@@ -189,7 +189,7 @@ impl Drop for BaselineWaiterGuard {
 /// and dropped supervising async tasks) before flushing storage.
 pub(crate) struct PayloadWorkerTracker {
     shutting_down: bool,
-    workers: Vec<(u64, CancellationToken, tokio::task::JoinHandle<()>)>,
+    workers: Vec<(u64, CancellationToken, spawned_rt::tasks::JoinHandle<()>)>,
     /// Keyed by `(Arc::as_ptr(blockchain) as usize, payload_id)` so concurrent requests
     /// on the same `Blockchain` deduplicate while separate `Blockchain` instances (e.g.
     /// parallel tests sharing `NODE_PAYLOAD_WORKERS`) never cross-join each other's builds.
@@ -1416,7 +1416,7 @@ impl Blockchain {
                 let cancel_task = baseline_cancel.clone();
                 let state_task = Arc::clone(&state);
 
-                let baseline_worker = tokio::task::spawn(async move {
+                let baseline_worker = spawned_rt::tasks::spawn(async move {
                     enum PermitWaitCheck {
                         Continue(tokio::time::Instant),
                         Cancelled,
@@ -1573,7 +1573,7 @@ impl Blockchain {
                         let state_for_blocking = Arc::clone(&state_task);
                         #[cfg(test)]
                         let initial_hook = runtime.initial_hook.clone();
-                        tokio::task::spawn_blocking(move || {
+                        spawned_rt::tasks::spawn_blocking(move || {
                             let _blocking_guard = blocking_guard;
                             let _baseline_permit = baseline_permit;
                             let active_max_deadline = {
@@ -1779,7 +1779,7 @@ impl Blockchain {
                                 let blockchain_for_fill = self_task.clone();
                                 let payload_for_fill = payload.clone();
                                 let clock_for_fill = Arc::clone(&runtime.clock);
-                                let fill_handle = tokio::task::spawn_blocking(move || {
+                                let fill_handle = spawned_rt::tasks::spawn_blocking(move || {
                                     let _blocking_guard = fill_blocking_guard;
                                     let _spec_permit = spec_permit;
                                     if fill_cancel_for_blocking.is_cancelled()
@@ -1974,7 +1974,7 @@ impl Blockchain {
                         } else {
                             let self_clone = self_task.clone();
                             let cancel_for_worker = cancel_token.clone();
-                            let worker = tokio::task::spawn(async move {
+                            let worker = spawned_rt::tasks::spawn(async move {
                                 self_clone
                                     .run_speculative_rebuilds(
                                         payload,
@@ -2162,7 +2162,7 @@ impl Blockchain {
             // charged through actual blocking exit (including unwind on panic). Record the
             // actual blocking execution start time for cadence accounting and enforce
             // `slot_deadline` at cooperative checkpoints.
-            let build_res = tokio::task::spawn_blocking(move || {
+            let build_res = spawned_rt::tasks::spawn_blocking(move || {
                 let _blocking_guard = blocking_guard;
                 let _permit = permit;
                 let actual_start = clock_for_blocking.now_monotonic();
@@ -2351,7 +2351,7 @@ impl Blockchain {
             let payload_clone = payload.clone();
             let cancel_for_blocking = cancel_token.clone();
             let clock_for_blocking = Arc::clone(&runtime.clock);
-            let build_res = tokio::task::spawn_blocking(move || {
+            let build_res = spawned_rt::tasks::spawn_blocking(move || {
                 let _permit = permit;
                 let actual_start = clock_for_blocking.now_monotonic();
                 if cancel_for_blocking.is_cancelled() || actual_start >= admission_cutoff {
@@ -2405,7 +2405,7 @@ impl Blockchain {
         // runs a post-cancellation rebuild.
         if res.payload.body.transactions.is_empty() && self.mempool.tx_seq() > held_result_seq {
             let blockchain = self.clone();
-            match tokio::task::spawn_blocking(move || blockchain.build_payload(payload)).await {
+            match spawned_rt::tasks::spawn_blocking(move || blockchain.build_payload(payload)).await {
                 Ok(Ok(final_res)) => res = final_res,
                 Ok(Err(err)) => {
                     warn!(%err, "Final empty-payload rescue build failed; returning previous result")
@@ -4435,7 +4435,7 @@ mod payload_lifecycle_tests {
     }
 
     async fn wait_for_tx_count(blockchain: &Blockchain, payload_id: u64, min_txs: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        spawned_rt::tasks::timeout(Duration::from_secs(5), async {
             loop {
                 let count = {
                     let guard = blockchain.payloads.lock().await;
@@ -4452,7 +4452,7 @@ mod payload_lifecycle_tests {
                 if count.is_some_and(|n| n >= min_txs) {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(2)).await;
             }
         })
         .await
@@ -4585,7 +4585,7 @@ mod payload_lifecycle_tests {
 
         // First tx triggers the first tx-bearing build immediately at t=0 (sets next_eligible_at = +1s).
         add_pool_tx(&blockchain, tx0, sender0);
-        tokio::time::timeout(Duration::from_secs(2), spec_done.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), spec_done.notified())
             .await
             .expect("first tx-bearing build should run immediately at t=0");
         assert_eq!(spec_calls.load(AtomicOrd::SeqCst), 1);
@@ -4596,12 +4596,12 @@ mod payload_lifecycle_tests {
             let (tx, s) = signed_eip1559_tx(chain_id, nonce, 21_000, 10 + nonce);
             add_pool_tx(&blockchain, tx, s);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(20)).await;
         assert_eq!(spec_calls.load(AtomicOrd::SeqCst), 1);
 
         // Advance to t = +1s: exactly one coalesced speculative build fires.
         clock.advance(Duration::from_secs(1));
-        tokio::time::timeout(Duration::from_secs(2), spec_done.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), spec_done.notified())
             .await
             .expect("coalesced build should run at t=+1s");
         assert_eq!(spec_calls.load(AtomicOrd::SeqCst), 2);
@@ -4611,7 +4611,7 @@ mod payload_lifecycle_tests {
         let (tx_late, s_late) = signed_eip1559_tx(chain_id, 10, 21_000, 100);
         add_pool_tx(&blockchain, tx_late, s_late);
         clock.advance(Duration::from_secs(2));
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             Duration::from_secs(2),
             blockchain.wait_for_payload_worker_in(&tracker, payload_id),
         )
@@ -4659,7 +4659,7 @@ mod payload_lifecycle_tests {
             .initiate_payload_build_with_runtime(template2, 102, runtime2)
             .await
             .expect("register 102");
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             Duration::from_secs(2),
             blockchain.wait_for_payload_worker_in(&tracker2, 102),
         )
@@ -4737,7 +4737,7 @@ mod payload_lifecycle_tests {
 
         // Trigger first speculative build immediately at t=0.
         add_pool_tx(&blockchain, tx0, sender0);
-        tokio::time::timeout(Duration::from_secs(2), first_spec_started.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), first_spec_started.notified())
             .await
             .expect("first speculative build started");
 
@@ -4747,7 +4747,7 @@ mod payload_lifecycle_tests {
 
         // Advance to next eligible tick (t=+1s): follow-up build must pick up `tx1`.
         clock.advance(Duration::from_secs(1));
-        tokio::time::timeout(Duration::from_secs(2), second_spec_done.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), second_spec_done.notified())
             .await
             .expect("second speculative build completed");
 
@@ -4951,7 +4951,7 @@ mod payload_lifecycle_tests {
             .await
             .expect("register old 1");
         add_pool_tx(&blockchain, tx0, sender0);
-        tokio::time::timeout(Duration::from_secs(2), old_started.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), old_started.notified())
             .await
             .expect("stale worker started");
 
@@ -4990,7 +4990,7 @@ mod payload_lifecycle_tests {
         // Release the stale evicted worker BEFORE freezing the fresh payload_id=1 so
         // `entry_id` (not `frozen`) is what blocks the stale overwrite!
         release_old.wait();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(30)).await;
 
         let after = blockchain
             .get_payload(1)
@@ -5054,14 +5054,14 @@ mod payload_lifecycle_tests {
 
         // Trigger the background speculative build and wait until it stalls on the barrier.
         add_pool_tx(&blockchain, tx0, sender0);
-        tokio::time::timeout(Duration::from_secs(2), spec_entered.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), spec_entered.notified())
             .await
             .expect("background tx-bearing build entered");
         assert_eq!(spec_permits.available_permits(), 0);
 
         // Two concurrent immediate `get_payload` calls must return IMMEDIATELY with the same
         // valid finalized empty baseline WITHOUT waiting for the stalled background build.
-        let (r1, r2) = tokio::time::timeout(Duration::from_millis(200), async {
+        let (r1, r2) = spawned_rt::tasks::timeout(Duration::from_millis(200), async {
             tokio::join!(blockchain.get_payload(601), blockchain.get_payload(601))
         })
         .await
@@ -5126,7 +5126,7 @@ mod payload_lifecycle_tests {
         add_pool_tx(&blockchain, tx0, sender0);
         wait_for_tx_count(&blockchain, 610, 1).await;
 
-        let res = tokio::time::timeout(Duration::from_millis(200), blockchain.get_payload(610))
+        let res = spawned_rt::tasks::timeout(Duration::from_millis(200), blockchain.get_payload(610))
             .await
             .expect("immediate retrieval")
             .expect("valid payload");
@@ -5194,18 +5194,18 @@ mod payload_lifecycle_tests {
             .expect("register 701");
 
         add_pool_tx(&blockchain, tx0, sender0);
-        tokio::time::timeout(Duration::from_secs(2), first_done.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), first_done.notified())
             .await
             .expect("error attempt ran");
 
         add_pool_tx(&blockchain, tx1, sender1);
-        tokio::time::timeout(Duration::from_secs(2), second_done.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), second_done.notified())
             .await
             .expect("panic attempt ran");
 
-        tokio::time::timeout(Duration::from_secs(2), async {
+        spawned_rt::tasks::timeout(Duration::from_secs(2), async {
             while spec_permits.available_permits() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -5297,7 +5297,7 @@ mod payload_lifecycle_tests {
             .expect("register 801");
 
         add_pool_tx(&blockchain, tx0, sender0);
-        tokio::time::timeout(Duration::from_secs(2), spec1_started.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), spec1_started.notified())
             .await
             .expect("payload 1 speculative job entered");
         assert_eq!(shared_permits.available_permits(), 0);
@@ -5305,7 +5305,7 @@ mod payload_lifecycle_tests {
         // While payload 1 holds the single speculative permit, payload 2's initial baseline
         // MUST publish immediately on its separate admission path!
         let t2 = make_template(&store, genesis_header.hash(), 112, None, Some(vec![]));
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             Duration::from_secs(2),
             blockchain
                 .clone()
@@ -5318,12 +5318,12 @@ mod payload_lifecycle_tests {
         // Trigger a speculative rebuild for payload 2 too; it must wait until payload 1 exits.
         let (tx1, sender1) = signed_eip1559_tx(chain_id, 1, 21_000, 15);
         add_pool_tx(&blockchain, tx1, sender1);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(30)).await;
         assert_eq!(high_water.load(AtomicOrd::SeqCst), 1);
 
         // Release payload 1's blocking speculative job so payload 2 can run.
         release_spec1.wait();
-        tokio::time::timeout(Duration::from_secs(2), spec2_done.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), spec2_done.notified())
             .await
             .expect("payload 2 speculative job ran after payload 1 exited");
 
@@ -5387,7 +5387,7 @@ mod payload_lifecycle_tests {
                 .contains_tx(doomed_hash)
                 .expect("contains")
         );
-        tokio::time::timeout(Duration::from_secs(2), spec_done.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), spec_done.notified())
             .await
             .expect("speculative build completed");
 
@@ -5462,7 +5462,7 @@ mod payload_lifecycle_tests {
 
         // 1. Existing worker (860) observes committed head mismatch and exits with 0 builds.
         add_pool_tx(&blockchain, tx0, sender0);
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             Duration::from_secs(2),
             blockchain.wait_for_payload_worker_in(&tracker, 860),
         )
@@ -5478,7 +5478,7 @@ mod payload_lifecycle_tests {
             .initiate_payload_build_with_runtime(tpl, 861, runtime)
             .await
             .expect("baseline still registers for stale parent");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(30)).await;
         assert_eq!(
             spec_calls.load(AtomicOrd::SeqCst),
             0,
@@ -5637,7 +5637,7 @@ mod payload_lifecycle_tests {
             speculative_hook: None,
         };
         let bc_drop = blockchain.clone();
-        let fcu_task = tokio::spawn(async move {
+        let fcu_task = spawned_rt::tasks::spawn(async move {
             bc_drop
                 .initiate_payload_build_with_runtime(tpl, 883, rt_drop)
                 .await
@@ -5698,7 +5698,7 @@ mod payload_lifecycle_tests {
         // Tear down the temp Auth-RPC runtime on a blocking thread (as production Auth-RPC
         // teardown does) so it drops the async supervisor while the blocking closure is
         // still parked on `release_rt_blocking`.
-        tokio::task::spawn_blocking(move || {
+        spawned_rt::tasks::spawn_blocking(move || {
             auth_rt.shutdown_timeout(Duration::from_millis(10));
         })
         .await
@@ -5783,14 +5783,14 @@ mod payload_lifecycle_tests {
             .expect("register 870");
         add_pool_tx(&blockchain, tx0, sender0);
 
-        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), entered.notified())
             .await
             .expect("build entered");
         // Advance past `slot_deadline` while build is in flight.
         clock.advance(Duration::from_secs(4));
         release.wait();
 
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             Duration::from_secs(2),
             blockchain.wait_for_payload_worker_in(&tracker, 870),
         )
@@ -5848,7 +5848,7 @@ mod payload_lifecycle_tests {
             .await
             .expect("register 1");
         add_pool_tx(&blockchain, tx0, sender0);
-        tokio::time::timeout(Duration::from_secs(2), evicted_started.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), evicted_started.notified())
             .await
             .expect("worker 1 started");
 
@@ -6058,12 +6058,12 @@ mod payload_lifecycle_tests {
         let bc1 = blockchain.clone();
         let rt1 = runtime.clone();
         let tpl1 = tpl.clone();
-        let f1 = tokio::spawn(async move {
+        let f1 = spawned_rt::tasks::spawn(async move {
             bc1.initiate_payload_build_with_runtime(tpl1, 950, rt1)
                 .await
         });
 
-        tokio::time::timeout(Duration::from_secs(2), baseline_started.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), baseline_started.notified())
             .await
             .expect("first baseline should start");
 
@@ -6072,7 +6072,7 @@ mod payload_lifecycle_tests {
         let bc2 = blockchain.clone();
         let rt2 = runtime.clone();
         let tpl2 = tpl.clone();
-        let f2 = tokio::spawn(async move {
+        let f2 = spawned_rt::tasks::spawn(async move {
             bc2.initiate_payload_build_with_runtime(tpl2, 950, rt2)
                 .await
         });
@@ -6259,7 +6259,7 @@ mod payload_lifecycle_tests {
 
         // Release the abandoned worker so it finishes building AFTER its reservation closed.
         release.store(true, AtomicOrd::Release);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(100)).await;
 
         // The abandoned worker must NOT have published ID 7777, must NOT have evicted ID 1,
         // and must NOT have spawned speculative rebuilds.
@@ -6382,7 +6382,7 @@ mod payload_lifecycle_tests {
             .initiate_payload_build_with_runtime(tpl, 981, tight_runtime)
             .await
             .expect("register 981 with tight baseline timeout");
-        tokio::time::timeout(Duration::from_secs(2), spec_done.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), spec_done.notified())
             .await
             .expect(
                 "speculative loop must immediately follow up after tight-budget initial fallback",
@@ -6507,7 +6507,7 @@ mod payload_lifecycle_tests {
 
         // Wait until speculative worker ACTUALLY enters at unchanged `tx_seq`, proving the real
         // production path forwarded `initial_built_seq = None` from Stage 2's partial fill.
-        tokio::time::timeout(Duration::from_secs(2), spec_entered.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), spec_entered.notified())
             .await
             .expect(
                 "speculative loop must enter immediately at unchanged tx_seq after partial fill",
@@ -6643,7 +6643,7 @@ mod payload_lifecycle_tests {
             started.elapsed() < Duration::from_secs(1),
             "FCU fallback should return right after Stage-2 hard timeout"
         );
-        tokio::time::timeout(Duration::from_secs(1), fill_started.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(1), fill_started.notified())
             .await
             .expect("Stage-2 fill hook entered");
 
@@ -6664,10 +6664,10 @@ mod payload_lifecycle_tests {
         let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         while !fill_saw_cancel.load(AtomicOrd::Acquire) {
             assert!(tokio::time::Instant::now() < cancel_deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
         }
 
-        let drain_task = tokio::spawn({
+        let drain_task = spawned_rt::tasks::spawn({
             let bc = blockchain.clone();
             let tr = Arc::clone(&tracker);
             async move {
@@ -6675,7 +6675,7 @@ mod payload_lifecycle_tests {
                     .await
             }
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(40)).await;
         assert!(
             !drain_task.is_finished(),
             "shutdown drain must wait for the unwinding Stage-2 ActiveBlockingBuildGuard"
@@ -6684,7 +6684,7 @@ mod payload_lifecycle_tests {
         // Release the stalled Stage-2 hook and verify drain finishes + permit is restored.
         release_fill.store(true, AtomicOrd::Release);
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), drain_task)
+            spawned_rt::tasks::timeout(Duration::from_secs(2), drain_task)
                 .await
                 .expect("drain task completes after Stage-2 unwind")
                 .expect("drain task join")
@@ -6747,7 +6747,7 @@ mod payload_lifecycle_tests {
         runtime_tight.baseline_timeout = Duration::from_millis(120);
 
         let tpl = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
-        let first = tokio::spawn({
+        let first = spawned_rt::tasks::spawn({
             let bc = blockchain.clone();
             let tpl = tpl.clone();
             async move {
@@ -6757,7 +6757,7 @@ mod payload_lifecycle_tests {
         });
 
         // Wait until Waiter #1 has finished Stage 1 and entered the stalled Stage-2 fill.
-        tokio::time::timeout(Duration::from_secs(2), fill_started.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), fill_started.notified())
             .await
             .expect("Stage-2 fill started");
 
@@ -7706,7 +7706,7 @@ mod payload_lifecycle_tests {
 
         // Trigger speculative rebuild #1 (which returns lower block_value = 1).
         add_pool_tx(&blockchain, tx1, sender1);
-        tokio::time::timeout(Duration::from_secs(3), call1_done.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(3), call1_done.notified())
             .await
             .expect("speculative rebuild #1 ran");
 
@@ -7714,7 +7714,7 @@ mod payload_lifecycle_tests {
         // finishes rebuild #1's publication decision and enters rebuild #2.
         clock.advance(Duration::from_secs(2));
         add_pool_tx(&blockchain, tx2, sender2);
-        tokio::time::timeout(Duration::from_secs(3), call2_entered.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(3), call2_entered.notified())
             .await
             .expect("speculative rebuild #2 must enter after rebuild #1 publication completes");
 
@@ -7741,7 +7741,7 @@ mod payload_lifecycle_tests {
             "lower-value speculative rebuild must NEVER downgrade retained block_value"
         );
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        spawned_rt::tasks::timeout(Duration::from_secs(3), async {
             loop {
                 let val = {
                     let guard = blockchain.payloads.lock().await;
@@ -7758,7 +7758,7 @@ mod payload_lifecycle_tests {
                 if val == Some(U256::from(99_999_999u64)) {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
