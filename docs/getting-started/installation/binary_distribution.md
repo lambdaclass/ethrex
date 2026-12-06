@@ -44,6 +44,14 @@ curl -L https://github.com/lambdaclass/ethrex/releases/latest/download/ethrex-l2
 curl -L https://github.com/lambdaclass/ethrex/releases/latest/download/ethrex-macos-aarch64 -o ethrex
 ```
 
+#### macOS (Apple Silicon, aarch64) for L2
+
+For L2, download the separate macOS binary instead:
+
+```sh
+curl -L https://github.com/lambdaclass/ethrex/releases/latest/download/ethrex-l2-macos-aarch64 -o ethrex
+```
+
 ## Set execution permissions
 
 Make the binary executable:
