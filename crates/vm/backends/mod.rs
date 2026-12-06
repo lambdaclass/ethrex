@@ -165,7 +165,35 @@ impl Evm {
         bal_parallel_exec_enabled: bool,
         warmed: Option<&levm::WarmedTxs>,
     ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
-        LEVM::execute_block_pipeline(
+        self.execute_block_pipeline_with_tx_cache(
+            block,
+            merkleizer,
+            queue_length,
+            bal,
+            bal_parallel_exec_enabled,
+            warmed,
+            None,
+        )
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Block execution",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_block_pipeline_with_tx_cache(
+        &mut self,
+        block: &Block,
+        merkleizer: Option<Sender<Vec<AccountUpdate>>>,
+        queue_length: &AtomicUsize,
+        bal: Option<Arc<BlockAccessList>>,
+        bal_parallel_exec_enabled: bool,
+        warmed: Option<&levm::WarmedTxs>,
+        tx_cache: Option<&levm::BlockTxCache>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        LEVM::execute_block_pipeline_with_tx_cache(
             block,
             &mut self.db,
             self.vm_type,
@@ -176,6 +204,7 @@ impl Evm {
             bal_parallel_exec_enabled,
             self.stateless_validator.as_deref(),
             warmed,
+            tx_cache,
         )
     }
 

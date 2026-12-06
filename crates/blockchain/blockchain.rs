@@ -83,8 +83,8 @@ use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
     AccountInfo, AccountState, AccountUpdate, BalSynthesisItem, Block, BlockHash, BlockHeader,
-    BlockNumber, Code, Transaction, WrappedEIP4844Transaction, synthesize_bal_updates,
-    validate_block_body,
+    BlockNumber, Code, DecodedBlock, Transaction, WrappedEIP4844Transaction,
+    synthesize_bal_updates, validate_block_body,
 };
 use ethrex_common::types::{EIP7702_DELEGATED_CODE_LEN, is_eip7702_delegation};
 use ethrex_common::types::{ELASTICITY_MULTIPLIER, P2PTransaction};
@@ -455,6 +455,11 @@ pub struct Blockchain {
     /// (`remove_stale_txs` + EIP-8141 frame-tx revalidation), keeping full-pool scans off
     /// the synchronous `engine_forkchoiceUpdated` response path.
     fcu_maintenance: FcuPoolMaintenance,
+    /// Tokio runtime handle captured at node/RPC startup (and updatable when RPC binds its
+    /// serving runtime) so synchronous block-executor OS threads (such as `start_block_executor`)
+    /// can arm async non-blocking commit-generation watchers without calling `Handle::enter()` on
+    /// a thread that may invoke `block_on`.
+    runtime_handle: std::sync::RwLock<Option<tokio::runtime::Handle>>,
 }
 
 #[derive(Default)]
@@ -554,40 +559,335 @@ fn dispatch_trie_warm_job(
 }
 
 #[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_FAILED_RETRIES: u32 = 2;
+#[cfg(feature = "rayon")]
+const MAX_SEEDED_HINT_REVALIDATIONS: u32 = 2;
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_OVERLAP_REQUEUES: u32 = 2;
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_COMMIT_REPLAYS: u32 = 2;
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_COMMIT_WAKEUPS: u32 = 8;
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES: u32 = 4;
+#[cfg(feature = "rayon")]
+const MAX_SYNC_COMMIT_WAIT_POLLS: u32 = 10;
+
+#[cfg(feature = "rayon")]
+struct SeededTrieHintsState {
+    /// Weak reference so queued `warm-bg` closures and commit watchers never retain dirty-key
+    /// summaries past the block's execution lifetime. Strong ownership lives in the block-scoped
+    /// execution frame.
+    hints: std::sync::Weak<Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>>,
+    coinbase: Address,
+    collected_gen: u64,
+    revalidations: u32,
+}
+
+#[cfg(feature = "rayon")]
 #[derive(Default)]
 struct SpeculativeTrieBatchState {
+    /// Monotonic block-wide admission sets capping total distinct keys submitted for I/O per
+    /// block (`MAX_SPECULATIVE_TRIE_SLOTS` / `MAX_SPECULATIVE_TRIE_ACCOUNTS`). Capacity is
+    /// released only for work rejected *before* dispatch (`enqueued == false`), never after I/O
+    /// has been issued.
     /// Seeded: contracts control raw storage slot keys.
-    seen_slots: SeededHashSet<(Address, H256)>,
-    seen_accounts: SeededHashSet<Address>,
-    pending_slots: Vec<(Address, H256)>,
-    pending_accounts: Vec<Address>,
+    admitted_slots: SeededHashSet<(Address, H256)>,
+    admitted_accounts: SeededHashSet<Address>,
+    /// Generation-local coverage of keys whose sweep completed cleanly at `warmed_commit_gen`.
+    warmed_slots: SeededHashSet<(Address, H256)>,
+    warmed_accounts: SeededHashSet<Address>,
+    warmed_commit_gen: Option<u64>,
+    /// Deduplicated keys queued to be swept by the single `warm-bg` dispatcher.
+    /// Value is `true` only for fresh admissions that have never been popped for I/O yet, so
+    /// `discard_pending` can release pre-dispatch capacity without ever reopening capacity for
+    /// retried, overlapped, or commit-replayed keys.
+    pending_slots: SeededHashMap<(Address, H256), bool>,
+    pending_accounts: SeededHashMap<Address, bool>,
+    /// Keys currently being swept by the single `warm-bg` dispatcher.
+    in_flight_slots: SeededHashSet<(Address, H256)>,
+    in_flight_accounts: SeededHashSet<Address>,
+    /// Prewarm-seeded dirty-key hints retained via `Weak` so the async dispatcher can revalidate
+    /// if a trie commit advances while queued or overlaps a sweep.
+    seeded_hints: Option<SeededTrieHintsState>,
     flush_requested: bool,
     worker_scheduled: bool,
+    watcher_spawned: bool,
+    /// Set if spawning on the captured Tokio handle failed because its runtime has shut down,
+    /// switching this block to the bounded synchronous commit-generation fallback.
+    tokio_runtime_dead: bool,
+    /// Bounded count of automatic retries of failed in-flight sweeps (independent of duplicate
+    /// producer submissions, so saturated batches still retry on transient failure).
+    failed_retries: u32,
+    /// Bounded count of automatic requeues when a sweep overlaps a trie commit.
+    overlap_requeues: u32,
+    /// Bounded count of distinct trie commits that may directly requeue warmed keys for replay
+    /// (independent of first-admission budget so saturated blocks still replay after a commit).
+    commit_replays: u32,
+    /// Commit epoch (`gen_now.div_ceil(2)`) of the most recent commit-replay charge so a single
+    /// commit's odd/even transition can never consume two replay allowances.
+    last_replay_commit_epoch: Option<u64>,
+    /// Bounded count of backoff re-enqueue attempts after warm-I/O queue saturation preserves
+    /// previously dispatched replay/retry keys.
+    enqueue_retries: u32,
+    enqueue_retry_scheduled: bool,
+    /// Single block-scoped wait budget for callers without a live Tokio runtime.
+    sync_wait_polls: u32,
 }
 
 #[cfg(feature = "rayon")]
 impl SpeculativeTrieBatchState {
-    fn has_ready_batch(&self) -> bool {
-        if self.pending_slots.is_empty() && self.pending_accounts.is_empty() {
-            return false;
-        }
-        self.flush_requested
-            || self.pending_slots.len() >= SPECULATIVE_TRIE_CHUNK_SLOTS
-            || self.pending_accounts.len() >= SPECULATIVE_TRIE_CHUNK_ACCOUNTS
+    fn has_live_tokio(&self, tokio_handle: &Option<tokio::runtime::Handle>) -> bool {
+        tokio_handle.is_some() && !self.tokio_runtime_dead
     }
 
-    /// Explicitly discards unscheduled pending keys and releases their deduplication claims so
-    /// queue-capacity rejection or worker unwind never strands pending flushes or leaks budget.
-    fn discard_pending(&mut self, budget: &SpeculativeTrieBatchBudget) {
-        for slot in self.pending_slots.drain(..) {
-            self.seen_slots.remove(&slot);
+    fn invalidate_stale_warmed(&mut self, gen_now: u64) {
+        if self.warmed_commit_gen.is_some_and(|g| g != gen_now) {
+            let commit_epoch = gen_now.div_ceil(2);
+            let same_commit = self.last_replay_commit_epoch == Some(commit_epoch);
+            if (!self.warmed_slots.is_empty() || !self.warmed_accounts.is_empty())
+                && (same_commit || self.commit_replays < MAX_SPECULATIVE_TRIE_COMMIT_REPLAYS)
+            {
+                if !same_commit {
+                    self.commit_replays = self.commit_replays.saturating_add(1);
+                    self.last_replay_commit_epoch = Some(commit_epoch);
+                }
+                let slots = std::mem::take(&mut self.warmed_slots);
+                let accounts = std::mem::take(&mut self.warmed_accounts);
+                for slot in slots {
+                    if !self.in_flight_slots.contains(&slot) {
+                        self.pending_slots.insert(slot, false);
+                    }
+                }
+                for account in accounts {
+                    if !self.in_flight_accounts.contains(&account) {
+                        self.pending_accounts.insert(account, false);
+                    }
+                }
+                if !self.pending_slots.is_empty() || !self.pending_accounts.is_empty() {
+                    self.flush_requested = true;
+                }
+            } else {
+                self.warmed_slots.clear();
+                self.warmed_accounts.clear();
+            }
+            self.warmed_commit_gen = None;
         }
-        for account in self.pending_accounts.drain(..) {
-            self.seen_accounts.remove(&account);
+    }
+
+    fn has_pending_ready(&self) -> bool {
+        let has_pending = !self.pending_slots.is_empty() || !self.pending_accounts.is_empty();
+        has_pending
+            && (self.flush_requested
+                || self.pending_slots.len() >= SPECULATIVE_TRIE_CHUNK_SLOTS
+                || self.pending_accounts.len() >= SPECULATIVE_TRIE_CHUNK_ACCOUNTS)
+    }
+
+    fn has_seeded_hints_alive(&self) -> bool {
+        self.seeded_hints.as_ref().is_some_and(|h| {
+            h.revalidations < MAX_SEEDED_HINT_REVALIDATIONS && h.hints.strong_count() > 0
+        })
+    }
+
+    fn has_replayable_warmed(&self) -> bool {
+        self.commit_replays < MAX_SPECULATIVE_TRIE_COMMIT_REPLAYS
+            && (!self.warmed_slots.is_empty() || !self.warmed_accounts.is_empty())
+    }
+
+    fn has_seeded_revalidation(&self, gen_now: u64) -> bool {
+        self.seeded_hints.as_ref().is_some_and(|h| {
+            h.revalidations < MAX_SEEDED_HINT_REVALIDATIONS
+                && gen_now != h.collected_gen
+                && h.hints.strong_count() > 0
+        })
+    }
+
+    /// True iff work is ready to execute immediately on `warm-bg` (requires a quiescent even
+    /// commit generation so sweeps are not launched into an active RocksDB trie commit).
+    fn has_ready_batch_at(&self, gen_now: u64) -> bool {
+        gen_now.is_multiple_of(2)
+            && (self.has_pending_ready() || self.has_seeded_revalidation(gen_now))
+    }
+
+    /// True iff ready or revalidation work is waiting for an active (odd) trie commit to finish.
+    fn has_deferred_work_for_odd_gen(&self, gen_now: u64) -> bool {
+        !gen_now.is_multiple_of(2)
+            && (self.has_pending_ready() || self.has_seeded_revalidation(gen_now))
+    }
+
+    /// True iff any previously dispatched replay/retry keys remain pending after queue saturation.
+    fn has_preserved_replay_pending(&self) -> bool {
+        self.pending_slots.values().any(|&fresh| !fresh)
+            || self.pending_accounts.values().any(|&fresh| !fresh)
+    }
+
+    /// True iff any work depends on observing a future trie-commit generation transition (either
+    /// completing an active odd commit or invalidating warmed keys / seeded hints on the next
+    /// commit from an even generation).
+    fn has_commit_dependent_work(&self, gen_now: u64) -> bool {
+        self.has_deferred_work_for_odd_gen(gen_now)
+            || self.has_seeded_hints_alive()
+            || self.has_replayable_warmed()
+    }
+
+    /// Decides which background actions to launch while already holding the batch lock so
+    /// sub-threshold producer batches never reacquire the lock or clone `Store`/`Arc` handles,
+    /// and never occupy a `warm-bg` I/O worker slot solely to sleep on a commit-generation wait.
+    fn take_schedule_actions(&mut self, gen_now: u64, has_live_tokio: bool) -> ScheduleActions {
+        self.invalidate_stale_warmed(gen_now);
+        let spawn_dispatcher = if self.worker_scheduled {
+            false
+        } else if self.has_ready_batch_at(gen_now) {
+            self.worker_scheduled = true;
+            true
+        } else {
+            false
+        };
+        let has_commit_work = self.has_commit_dependent_work(gen_now);
+        let has_sync_retry_work = !has_live_tokio
+            && !spawn_dispatcher
+            && !self.worker_scheduled
+            && self.has_preserved_replay_pending()
+            && self.enqueue_retries < MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES;
+        let (spawn_async_watcher, spawn_sync_observer) = if self.watcher_spawned {
+            (false, false)
+        } else if has_live_tokio && has_commit_work {
+            self.watcher_spawned = true;
+            (true, false)
+        } else if !has_live_tokio
+            && ((has_commit_work && self.sync_wait_polls < MAX_SYNC_COMMIT_WAIT_POLLS)
+                || has_sync_retry_work)
+        {
+            self.watcher_spawned = true;
+            (false, true)
+        } else {
+            (false, false)
+        };
+        ScheduleActions {
+            spawn_dispatcher,
+            spawn_async_watcher,
+            spawn_sync_observer,
         }
+    }
+
+    fn clear_for_shutdown(&mut self) {
+        self.pending_slots.clear();
+        self.pending_accounts.clear();
+        self.in_flight_slots.clear();
+        self.in_flight_accounts.clear();
+        self.seeded_hints = None;
         self.flush_requested = false;
         self.worker_scheduled = false;
-        budget.sync_from_seen(self.seen_slots.len(), self.seen_accounts.len());
+    }
+
+    /// Discards unscheduled fresh admissions (releasing distinct-key capacity only for work that
+    /// was never dispatched for I/O) while preserving previously dispatched replay/retry keys
+    /// (`is_fresh_admission == false`) so queue saturation never permanently drops replay work.
+    /// Returns `true` iff previously dispatched replay/retry keys remain pending.
+    fn discard_pending(&mut self, budget: &SpeculativeTrieBatchBudget) -> bool {
+        self.pending_slots.retain(|slot, is_fresh_admission| {
+            if *is_fresh_admission {
+                if !self.warmed_slots.contains(slot) && !self.in_flight_slots.contains(slot) {
+                    self.admitted_slots.remove(slot);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.pending_accounts.retain(|account, is_fresh_admission| {
+            if *is_fresh_admission {
+                if !self.warmed_accounts.contains(account)
+                    && !self.in_flight_accounts.contains(account)
+                {
+                    self.admitted_accounts.remove(account);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.in_flight_slots.clear();
+        self.in_flight_accounts.clear();
+        let has_preserved = !self.pending_slots.is_empty() || !self.pending_accounts.is_empty();
+        self.flush_requested = has_preserved;
+        self.worker_scheduled = false;
+        budget.sync_from_seen(self.admitted_slots.len(), self.admitted_accounts.len());
+        has_preserved
+    }
+
+    /// Records the result of an in-flight sweep.
+    /// - Clean completion at an unchanged quiescent generation stamps generation-local coverage.
+    /// - Commit overlap requeues the batch automatically under `MAX_SPECULATIVE_TRIE_OVERLAP_REQUEUES`.
+    /// - Transient non-overlap failure retries the failed batch automatically under
+    ///   `MAX_SPECULATIVE_TRIE_FAILED_RETRIES` (independent of duplicate submissions, so
+    ///   saturated batches still retry) without reopening block-wide distinct-key admission caps.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_sweep(
+        &mut self,
+        flush_slots: &[(Address, H256)],
+        flush_accounts: &[Address],
+        outcome_completed: bool,
+        gen_before: u64,
+        gen_after: u64,
+        trie_warm_done: bool,
+    ) {
+        self.in_flight_slots.clear();
+        self.in_flight_accounts.clear();
+
+        let commit_overlapped = !gen_before.is_multiple_of(2) || gen_before != gen_after;
+        let completed = outcome_completed && !commit_overlapped;
+        if completed {
+            self.invalidate_stale_warmed(gen_before);
+            self.warmed_commit_gen = Some(gen_before);
+            self.warmed_slots.extend(flush_slots.iter().copied());
+            self.warmed_accounts.extend(flush_accounts.iter().copied());
+            return;
+        }
+        if trie_warm_done {
+            return;
+        }
+        self.invalidate_stale_warmed(gen_after);
+        if commit_overlapped && self.overlap_requeues < MAX_SPECULATIVE_TRIE_OVERLAP_REQUEUES {
+            self.overlap_requeues = self.overlap_requeues.saturating_add(1);
+            for &slot in flush_slots {
+                self.pending_slots.insert(slot, false);
+            }
+            for &account in flush_accounts {
+                self.pending_accounts.insert(account, false);
+            }
+            if !self.pending_slots.is_empty() || !self.pending_accounts.is_empty() {
+                self.flush_requested = true;
+            }
+            return;
+        }
+        if !commit_overlapped && self.failed_retries < MAX_SPECULATIVE_TRIE_FAILED_RETRIES {
+            self.failed_retries = self.failed_retries.saturating_add(1);
+            for &slot in flush_slots {
+                self.pending_slots.insert(slot, false);
+            }
+            for &account in flush_accounts {
+                self.pending_accounts.insert(account, false);
+            }
+            if !self.pending_slots.is_empty() || !self.pending_accounts.is_empty() {
+                self.flush_requested = true;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScheduleActions {
+    spawn_dispatcher: bool,
+    spawn_async_watcher: bool,
+    spawn_sync_observer: bool,
+}
+
+#[cfg(feature = "rayon")]
+impl ScheduleActions {
+    fn any(self) -> bool {
+        self.spawn_dispatcher || self.spawn_async_watcher || self.spawn_sync_observer
     }
 }
 
@@ -629,16 +929,25 @@ struct SpeculativeTrieBatch {
     budget: Arc<SpeculativeTrieBatchBudget>,
     storage: Store,
     trie_warm_done: Arc<AtomicBool>,
+    trie_warm_notify: Arc<tokio::sync::Notify>,
+    tokio_handle: Option<tokio::runtime::Handle>,
 }
 
 #[cfg(feature = "rayon")]
 impl SpeculativeTrieBatch {
-    fn new(storage: Store, trie_warm_done: Arc<AtomicBool>) -> Self {
+    fn new(
+        storage: Store,
+        trie_warm_done: Arc<AtomicBool>,
+        trie_warm_notify: Arc<tokio::sync::Notify>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+    ) -> Self {
         Self {
             state: Arc::new(std::sync::Mutex::new(SpeculativeTrieBatchState::default())),
             budget: Arc::new(SpeculativeTrieBatchBudget::new()),
             storage,
             trie_warm_done,
+            trie_warm_notify,
+            tokio_handle,
         }
     }
 
@@ -648,9 +957,70 @@ impl SpeculativeTrieBatch {
 
     /// Deduplicates, caps, and immediately dispatches unwarmed trie keys from prewarm-seeded
     /// transactions using the in-block `3..=8` depth bounds for both storage and account tries
-    /// (keeping full `0..=8` shallow-storage probing exclusively in the 12s idle-slot prewarmer).
-    fn record_and_flush_seeded(&self, slots: Vec<(Address, H256)>, accounts: Vec<Address>) {
-        self.record_inner(slots, accounts, true);
+    /// (keeping full `0..=8` shallow-storage probing exclusively in the 12s idle-slot prewarmer),
+    /// while retaining a weak reference to the seeded hints and collection generation so the async
+    /// dispatcher can revalidate if a trie commit advances while queued or overlaps a sweep
+    /// without retaining dirty-key summaries past block completion.
+    fn record_and_flush_seeded_with_hints(
+        &self,
+        slots: Vec<(Address, H256)>,
+        accounts: Vec<Address>,
+        hints: std::sync::Weak<Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>>,
+        coinbase: Address,
+        collected_gen: u64,
+    ) {
+        if self.trie_warm_done.load(Ordering::Acquire) {
+            return;
+        }
+        let actions = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let gen_now = self.storage.trie_commit_generation();
+            state.seeded_hints = Some(SeededTrieHintsState {
+                hints,
+                coinbase,
+                collected_gen,
+                revalidations: 0,
+            });
+            Self::insert_keys_locked(&mut state, slots, accounts, true, gen_now, &self.budget);
+            let has_live_tokio = state.has_live_tokio(&self.tokio_handle);
+            state.take_schedule_actions(gen_now, has_live_tokio)
+        };
+        if actions.any() {
+            self.launch_actions(actions);
+        }
+    }
+
+    fn insert_keys_locked(
+        state: &mut SpeculativeTrieBatchState,
+        slots: Vec<(Address, H256)>,
+        accounts: Vec<Address>,
+        force_flush: bool,
+        gen_now: u64,
+        budget: &SpeculativeTrieBatchBudget,
+    ) {
+        state.invalidate_stale_warmed(gen_now);
+        for slot in slots {
+            if state.admitted_slots.len() >= MAX_SPECULATIVE_TRIE_SLOTS {
+                break;
+            }
+            if state.admitted_slots.insert(slot) {
+                state.pending_slots.insert(slot, true);
+            }
+        }
+        for account in accounts {
+            if state.admitted_accounts.len() >= MAX_SPECULATIVE_TRIE_ACCOUNTS {
+                break;
+            }
+            if state.admitted_accounts.insert(account) {
+                state.pending_accounts.insert(account, true);
+            }
+        }
+        budget.sync_from_seen(state.admitted_slots.len(), state.admitted_accounts.len());
+        if force_flush && (!state.pending_slots.is_empty() || !state.pending_accounts.is_empty()) {
+            state.flush_requested = true;
+        }
     }
 
     fn record_inner(&self, slots: Vec<(Address, H256)>, accounts: Vec<Address>, force_flush: bool) {
@@ -658,42 +1028,24 @@ impl SpeculativeTrieBatch {
         {
             return;
         }
-        let spawn_dispatcher = {
+        let actions = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            for slot in slots {
-                if state.seen_slots.len() >= MAX_SPECULATIVE_TRIE_SLOTS {
-                    break;
-                }
-                if state.seen_slots.insert(slot) {
-                    state.pending_slots.push(slot);
-                }
-            }
-            for account in accounts {
-                if state.seen_accounts.len() >= MAX_SPECULATIVE_TRIE_ACCOUNTS {
-                    break;
-                }
-                if state.seen_accounts.insert(account) {
-                    state.pending_accounts.push(account);
-                }
-            }
-            self.budget
-                .sync_from_seen(state.seen_slots.len(), state.seen_accounts.len());
-            if force_flush
-                && (!state.pending_slots.is_empty() || !state.pending_accounts.is_empty())
-            {
-                state.flush_requested = true;
-            }
-            if !state.worker_scheduled && state.has_ready_batch() {
-                state.worker_scheduled = true;
-                true
-            } else {
-                false
-            }
+            let gen_now = self.storage.trie_commit_generation();
+            Self::insert_keys_locked(
+                &mut state,
+                slots,
+                accounts,
+                force_flush,
+                gen_now,
+                &self.budget,
+            );
+            let has_live_tokio = state.has_live_tokio(&self.tokio_handle);
+            state.take_schedule_actions(gen_now, has_live_tokio)
         };
-        if spawn_dispatcher {
-            self.spawn_dispatcher();
+        if actions.any() {
+            self.launch_actions(actions);
         }
     }
 
@@ -701,37 +1053,360 @@ impl SpeculativeTrieBatch {
         if self.trie_warm_done.load(Ordering::Acquire) {
             return;
         }
-        let spawn_dispatcher = {
+        let actions = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            if state.pending_slots.is_empty() && state.pending_accounts.is_empty() {
-                return;
+            if !state.pending_slots.is_empty() || !state.pending_accounts.is_empty() {
+                state.flush_requested = true;
             }
-            state.flush_requested = true;
-            if !state.worker_scheduled {
-                state.worker_scheduled = true;
-                true
-            } else {
-                false
-            }
+            let gen_now = self.storage.trie_commit_generation();
+            let has_live_tokio = state.has_live_tokio(&self.tokio_handle);
+            state.take_schedule_actions(gen_now, has_live_tokio)
         };
-        if spawn_dispatcher {
-            self.spawn_dispatcher();
+        if actions.any() {
+            self.launch_actions(actions);
+        }
+    }
+
+    fn launch_actions(&self, actions: ScheduleActions) {
+        Self::launch_actions_from(
+            Arc::clone(&self.state),
+            Arc::clone(&self.budget),
+            self.storage.clone(),
+            Arc::clone(&self.trie_warm_done),
+            Arc::clone(&self.trie_warm_notify),
+            self.tokio_handle.clone(),
+            actions,
+        );
+    }
+
+    #[cfg(test)]
+    fn schedule_or_defer(&self) {
+        Self::try_schedule_or_defer(
+            Arc::clone(&self.state),
+            Arc::clone(&self.budget),
+            self.storage.clone(),
+            Arc::clone(&self.trie_warm_done),
+            Arc::clone(&self.trie_warm_notify),
+            self.tokio_handle.clone(),
+        );
+    }
+
+    /// Schedules the single `warm-bg` dispatcher when work is ready at a quiescent (even) commit
+    /// generation, and lazily arms either a non-blocking Tokio `Notify` watcher (when a live
+    /// Tokio runtime is active) or a dedicated bounded observer thread (when no live Tokio
+    /// runtime is active) so `warm-bg` I/O slots are never held while waiting on commits.
+    fn try_schedule_or_defer(
+        shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+        budget: Arc<SpeculativeTrieBatchBudget>,
+        storage: Store,
+        trie_warm_done: Arc<AtomicBool>,
+        trie_warm_notify: Arc<tokio::sync::Notify>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+    ) {
+        if trie_warm_done.load(Ordering::Acquire) {
+            return;
+        }
+        let actions = {
+            let Ok(mut state) = shared.lock() else {
+                return;
+            };
+            let gen_now = storage.trie_commit_generation();
+            let has_live_tokio = state.has_live_tokio(&tokio_handle);
+            state.take_schedule_actions(gen_now, has_live_tokio)
+        };
+        if actions.any() {
+            Self::launch_actions_from(
+                shared,
+                budget,
+                storage,
+                trie_warm_done,
+                trie_warm_notify,
+                tokio_handle,
+                actions,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_actions_from(
+        shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+        budget: Arc<SpeculativeTrieBatchBudget>,
+        storage: Store,
+        trie_warm_done: Arc<AtomicBool>,
+        trie_warm_notify: Arc<tokio::sync::Notify>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+        actions: ScheduleActions,
+    ) {
+        if actions.spawn_async_watcher
+            && let Some(handle) = tokio_handle.clone()
+        {
+            let commit_notify = storage.trie_commit_notify();
+            let shared_w = Arc::clone(&shared);
+            let budget_w = Arc::clone(&budget);
+            let storage_w = storage.clone();
+            let done_w = Arc::clone(&trie_warm_done);
+            let notify_w = Arc::clone(&trie_warm_notify);
+            let handle_w = handle.clone();
+            // Full-lifetime guard captured BEFORE `handle.spawn`: if the Tokio runtime shuts down
+            // either before the first poll OR mid-flight while awaiting notifications, Drop clears
+            // `watcher_spawned`, marks `tokio_runtime_dead`, and hands off any remaining commit-
+            // dependent or preserved replay work to the bounded synchronous observer.
+            struct WatcherLifecycleGuard {
+                shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+                budget: Arc<SpeculativeTrieBatchBudget>,
+                storage: Store,
+                done: Arc<AtomicBool>,
+                notify: Arc<tokio::sync::Notify>,
+                completed_normally: bool,
+            }
+            impl Drop for WatcherLifecycleGuard {
+                fn drop(&mut self) {
+                    let handoff = if let Ok(mut state) = self.shared.lock() {
+                        state.watcher_spawned = false;
+                        if !self.completed_normally && !self.done.load(Ordering::Acquire) {
+                            state.tokio_runtime_dead = true;
+                            let gen_now = self.storage.trie_commit_generation();
+                            Some(state.take_schedule_actions(gen_now, false))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(actions) = handoff
+                        && actions.any()
+                    {
+                        SpeculativeTrieBatch::launch_actions_from(
+                            Arc::clone(&self.shared),
+                            Arc::clone(&self.budget),
+                            self.storage.clone(),
+                            Arc::clone(&self.done),
+                            Arc::clone(&self.notify),
+                            None,
+                            actions,
+                        );
+                    }
+                }
+            }
+            impl WatcherLifecycleGuard {
+                fn disarm(mut self) {
+                    self.completed_normally = true;
+                }
+            }
+            let lifecycle_guard = WatcherLifecycleGuard {
+                shared: Arc::clone(&shared_w),
+                budget: Arc::clone(&budget_w),
+                storage: storage_w.clone(),
+                done: Arc::clone(&done_w),
+                notify: Arc::clone(&notify_w),
+                completed_normally: false,
+            };
+            handle.spawn(async move {
+                // Start with `None` so the first iteration registers `gen_notified` BEFORE
+                // sampling `trie_commit_generation()` and unconditionally rechecks readiness —
+                // catching any commit that finished between the scheduling decision and task
+                // startup without holding any borrow guard across persistence updates.
+                let mut last_seen_gen: Option<u64> = None;
+                let mut wakeups = 0u32;
+                loop {
+                    let cancel_notified = notify_w.notified();
+                    tokio::pin!(cancel_notified);
+                    cancel_notified.as_mut().enable();
+                    let gen_notified = commit_notify.notified();
+                    tokio::pin!(gen_notified);
+                    gen_notified.as_mut().enable();
+                    if done_w.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let live_gen = storage_w.trie_commit_generation();
+                    if last_seen_gen != Some(live_gen) {
+                        last_seen_gen = Some(live_gen);
+                        if live_gen.is_multiple_of(2) {
+                            wakeups = wakeups.saturating_add(1);
+                            if wakeups > MAX_SPECULATIVE_TRIE_COMMIT_WAKEUPS {
+                                break;
+                            }
+                            Self::try_schedule_or_defer(
+                                Arc::clone(&shared_w),
+                                Arc::clone(&budget_w),
+                                storage_w.clone(),
+                                Arc::clone(&done_w),
+                                Arc::clone(&notify_w),
+                                Some(handle_w.clone()),
+                            );
+                        }
+                        continue;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut cancel_notified => break,
+                        () = &mut gen_notified => {}
+                    }
+                }
+                lifecycle_guard.disarm();
+            });
+        }
+        if actions.spawn_sync_observer {
+            Self::spawn_sync_observer_from(
+                Arc::clone(&shared),
+                Arc::clone(&budget),
+                storage.clone(),
+                Arc::clone(&trie_warm_done),
+                Arc::clone(&trie_warm_notify),
+            );
+        }
+        if actions.spawn_dispatcher {
+            Self::spawn_dispatcher_from(
+                shared,
+                budget,
+                storage,
+                trie_warm_done,
+                trie_warm_notify,
+                tokio_handle,
+            );
+        }
+    }
+
+    /// Dedicated bounded observer used ONLY when no live Tokio runtime is available. Observes
+    /// commit transitions from either parity and performs bounded backoff retries of preserved
+    /// queue-rejected replay work without occupying any `warm-bg` I/O worker slot.
+    fn spawn_sync_observer_from(
+        shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+        budget: Arc<SpeculativeTrieBatchBudget>,
+        storage: Store,
+        trie_warm_done: Arc<AtomicBool>,
+        trie_warm_notify: Arc<tokio::sync::Notify>,
+    ) {
+        let shared_spawn_err = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("spec-trie-obs".to_string())
+            .spawn(move || {
+                struct SyncObserverGuard(Arc<std::sync::Mutex<SpeculativeTrieBatchState>>);
+                impl Drop for SyncObserverGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut state) = self.0.lock() {
+                            state.watcher_spawned = false;
+                        }
+                    }
+                }
+                let _observer_guard = SyncObserverGuard(Arc::clone(&shared));
+                loop {
+                    if trie_warm_done.load(Ordering::Acquire) {
+                        return;
+                    }
+                    enum ObserverStep {
+                        Exit,
+                        Dispatch { retry_delay: Option<Duration> },
+                        WaitGen(u64),
+                    }
+                    let step = {
+                        let Ok(mut state) = shared.lock() else {
+                            return;
+                        };
+                        let gen_now = storage.trie_commit_generation();
+                        state.invalidate_stale_warmed(gen_now);
+                        if !state.worker_scheduled && state.has_ready_batch_at(gen_now) {
+                            if state.has_preserved_replay_pending() {
+                                if state.enqueue_retries < MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES {
+                                    let attempt = state.enqueue_retries;
+                                    state.enqueue_retries = state.enqueue_retries.saturating_add(1);
+                                    ObserverStep::Dispatch {
+                                        retry_delay: Some(Duration::from_millis(
+                                            1u64 << attempt.min(3),
+                                        )),
+                                    }
+                                } else {
+                                    ObserverStep::Exit
+                                }
+                            } else {
+                                state.worker_scheduled = true;
+                                ObserverStep::Dispatch { retry_delay: None }
+                            }
+                        } else if state.has_commit_dependent_work(gen_now)
+                            && state.sync_wait_polls < MAX_SYNC_COMMIT_WAIT_POLLS
+                        {
+                            state.sync_wait_polls = state.sync_wait_polls.saturating_add(1);
+                            ObserverStep::WaitGen(gen_now)
+                        } else {
+                            ObserverStep::Exit
+                        }
+                    };
+                    match step {
+                        ObserverStep::Exit => return,
+                        ObserverStep::Dispatch { retry_delay } => {
+                            if let Some(delay) = retry_delay {
+                                // Backoff before claiming `worker_scheduled` and retrying queue
+                                // admission, checking cancellation promptly.
+                                let _ = storage.wait_trie_commit_generation_change(
+                                    storage.trie_commit_generation(),
+                                    delay,
+                                );
+                                if trie_warm_done.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let can_dispatch = if let Ok(mut state) = shared.lock() {
+                                    let gen_now = storage.trie_commit_generation();
+                                    state.invalidate_stale_warmed(gen_now);
+                                    if !state.worker_scheduled && state.has_ready_batch_at(gen_now)
+                                    {
+                                        state.worker_scheduled = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    return;
+                                };
+                                if !can_dispatch {
+                                    continue;
+                                }
+                            }
+                            Self::spawn_dispatcher_from(
+                                Arc::clone(&shared),
+                                Arc::clone(&budget),
+                                storage.clone(),
+                                Arc::clone(&trie_warm_done),
+                                Arc::clone(&trie_warm_notify),
+                                None,
+                            );
+                        }
+                        ObserverStep::WaitGen(seen_gen) => {
+                            let _ = storage.wait_trie_commit_generation_change(
+                                seen_gen,
+                                Duration::from_millis(2),
+                            );
+                        }
+                    }
+                }
+            });
+        if spawned.is_err()
+            && let Ok(mut state) = shared_spawn_err.lock()
+        {
+            state.watcher_spawned = false;
         }
     }
 
     /// Spawns the single bounded dispatcher loop on `warm-bg` (with bounded retry-lane admission
     /// if the primary best-effort queue is temporarily saturated). Pending keys remain owned by
-    /// `self.state` until popped by the dispatcher, avoiding concurrent flush/reinsertion races
-    /// and coalescing concurrent producers into single sorted parallel `shard-read` sweeps.
-    fn spawn_dispatcher(&self) {
-        let shared = Arc::clone(&self.state);
-        let shared_fallback = Arc::clone(&self.state);
-        let budget = Arc::clone(&self.budget);
-        let storage = self.storage.clone();
-        let trie_warm_done = Arc::clone(&self.trie_warm_done);
-        let expired = Arc::clone(&self.trie_warm_done);
+    /// `shared` until popped by the dispatcher, avoiding concurrent flush/reinsertion races and
+    /// coalescing concurrent producers into single sorted parallel `shard-read` sweeps.
+    fn spawn_dispatcher_from(
+        shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+        budget: Arc<SpeculativeTrieBatchBudget>,
+        storage: Store,
+        trie_warm_done: Arc<AtomicBool>,
+        trie_warm_notify: Arc<tokio::sync::Notify>,
+        tokio_handle: Option<tokio::runtime::Handle>,
+    ) {
+        let shared_fallback = Arc::clone(&shared);
+        let budget_fallback = Arc::clone(&budget);
+        let storage_fallback = storage.clone();
+        let done_fallback = Arc::clone(&trie_warm_done);
+        let notify_fallback = Arc::clone(&trie_warm_notify);
+        let handle_fallback = tokio_handle.clone();
+        let expired = Arc::clone(&trie_warm_done);
         let enqueued =
             ethrex_vm::backends::levm::spawn_warm_io_expiring_retriable(expired, move || {
                 struct ResetWorkerGuard {
@@ -744,7 +1419,7 @@ impl SpeculativeTrieBatch {
                         if self.active
                             && let Ok(mut state) = self.shared.lock()
                         {
-                            state.discard_pending(&self.budget);
+                            let _ = state.discard_pending(&self.budget);
                         }
                     }
                 }
@@ -756,40 +1431,380 @@ impl SpeculativeTrieBatch {
                 loop {
                     if trie_warm_done.load(Ordering::Acquire) {
                         if let Ok(mut state) = shared.lock() {
-                            state.pending_slots.clear();
-                            state.pending_accounts.clear();
-                            state.flush_requested = false;
-                            state.worker_scheduled = false;
+                            state.clear_for_shutdown();
                             guard.active = false;
                         }
                         return;
                     }
-                    let (flush_slots, flush_accounts) = {
+                    type SeededHintsArc =
+                        Arc<Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>>;
+                    enum RevalStep {
+                        Exit { arm_observer: bool },
+                        RunReval(Option<(SeededHintsArc, Address, (usize, usize))>),
+                    }
+                    let step = {
                         let Ok(mut state) = shared.lock() else {
                             return;
                         };
-                        if !state.has_ready_batch() {
+                        let gen_before_reval = storage.trie_commit_generation();
+                        state.invalidate_stale_warmed(gen_before_reval);
+                        if !state.has_ready_batch_at(gen_before_reval) {
+                            // Never hold a `warm-bg` I/O worker slot while waiting on commit
+                            // transitions: release `worker_scheduled` immediately and arm the
+                            // async watcher or bounded sync observer if commit work exists.
+                            let has_live_tokio = state.has_live_tokio(&tokio_handle);
+                            let has_commit_work = state.has_commit_dependent_work(gen_before_reval);
+                            let arm_observer = !state.watcher_spawned
+                                && has_commit_work
+                                && (has_live_tokio
+                                    || state.sync_wait_polls < MAX_SYNC_COMMIT_WAIT_POLLS);
                             state.worker_scheduled = false;
                             guard.active = false;
+                            RevalStep::Exit { arm_observer }
+                        } else {
+                            // `invalidate_stale_warmed` already queued any invalidated replays
+                            // directly into `pending_*` independently of first-admission budget,
+                            // so `collect_unwarmed_trie_keys` only runs for classes with remaining
+                            // first-admission room.
+                            let mut drop_hints = false;
+                            let collect_budget = (
+                                if state.admitted_slots.len() < MAX_SPECULATIVE_TRIE_SLOTS {
+                                    MAX_SPECULATIVE_TRIE_SLOTS
+                                } else {
+                                    0
+                                },
+                                if state.admitted_accounts.len() < MAX_SPECULATIVE_TRIE_ACCOUNTS {
+                                    MAX_SPECULATIVE_TRIE_ACCOUNTS
+                                } else {
+                                    0
+                                },
+                            );
+                            let reval = state
+                                .seeded_hints
+                                .as_mut()
+                                .filter(|h| {
+                                    h.revalidations < MAX_SEEDED_HINT_REVALIDATIONS
+                                        && gen_before_reval != h.collected_gen
+                                })
+                                .and_then(|h| match h.hints.upgrade() {
+                                    Some(hints_arc) => {
+                                        h.revalidations = h.revalidations.saturating_add(1);
+                                        h.collected_gen = gen_before_reval;
+                                        if h.revalidations >= MAX_SEEDED_HINT_REVALIDATIONS {
+                                            drop_hints = true;
+                                        }
+                                        Some((hints_arc, h.coinbase, collect_budget))
+                                    }
+                                    None => {
+                                        drop_hints = true;
+                                        None
+                                    }
+                                });
+                            if drop_hints {
+                                state.seeded_hints = None;
+                            }
+                            RevalStep::RunReval(reval)
+                        }
+                    };
+                    let reval_job = match step {
+                        RevalStep::Exit { arm_observer } => {
+                            if arm_observer {
+                                Self::try_schedule_or_defer(
+                                    shared,
+                                    budget,
+                                    storage,
+                                    trie_warm_done,
+                                    trie_warm_notify,
+                                    tokio_handle,
+                                );
+                            }
                             return;
                         }
-                        state.flush_requested = false;
-                        (
-                            std::mem::take(&mut state.pending_slots),
-                            std::mem::take(&mut state.pending_accounts),
-                        )
+                        RevalStep::RunReval(job) => job,
                     };
-                    let _ = storage.prefetch_trie_nodes_with_depth_ranges(
+                    if let Some((hints, coinbase, collect_budget)) = reval_job
+                        && !trie_warm_done.load(Ordering::Acquire)
+                        && (collect_budget.0 > 0 || collect_budget.1 > 0)
+                    {
+                        let (reval_slots, reval_accounts) =
+                            ethrex_vm::backends::levm::PrewarmDirtyKeys::collect_unwarmed_trie_keys(
+                                &hints,
+                                coinbase,
+                                u64::MAX,
+                                &|| collect_budget,
+                                &|| trie_warm_done.load(Ordering::Acquire),
+                            );
+                        drop(hints);
+                        if (!reval_slots.is_empty() || !reval_accounts.is_empty())
+                            && !trie_warm_done.load(Ordering::Acquire)
+                            && let Ok(mut state) = shared.lock()
+                        {
+                            let gen_insert = storage.trie_commit_generation();
+                            Self::insert_keys_locked(
+                                &mut state,
+                                reval_slots,
+                                reval_accounts,
+                                true,
+                                gen_insert,
+                                &budget,
+                            );
+                        }
+                    }
+                    if trie_warm_done.load(Ordering::Acquire) {
+                        if let Ok(mut state) = shared.lock() {
+                            state.clear_for_shutdown();
+                            guard.active = false;
+                        }
+                        return;
+                    }
+                    enum PopResult {
+                        Continue,
+                        Exit { arm_observer: bool },
+                        Sweep(u64, Vec<(Address, H256)>, Vec<Address>),
+                    }
+                    let pop = {
+                        let Ok(mut state) = shared.lock() else {
+                            return;
+                        };
+                        let gen_before = storage.trie_commit_generation();
+                        state.invalidate_stale_warmed(gen_before);
+                        if !gen_before.is_multiple_of(2) {
+                            let has_live_tokio = state.has_live_tokio(&tokio_handle);
+                            let has_commit_work = state.has_commit_dependent_work(gen_before);
+                            let arm_observer = !state.watcher_spawned
+                                && has_commit_work
+                                && (has_live_tokio
+                                    || state.sync_wait_polls < MAX_SYNC_COMMIT_WAIT_POLLS);
+                            state.worker_scheduled = false;
+                            guard.active = false;
+                            PopResult::Exit { arm_observer }
+                        } else if state.has_seeded_revalidation(gen_before) {
+                            PopResult::Continue
+                        } else if !state.has_ready_batch_at(gen_before)
+                            || (state.pending_slots.is_empty() && state.pending_accounts.is_empty())
+                        {
+                            let has_live_tokio = state.has_live_tokio(&tokio_handle);
+                            let has_commit_work = state.has_commit_dependent_work(gen_before);
+                            let arm_observer = !state.watcher_spawned
+                                && has_commit_work
+                                && (has_live_tokio
+                                    || state.sync_wait_polls < MAX_SYNC_COMMIT_WAIT_POLLS);
+                            state.worker_scheduled = false;
+                            guard.active = false;
+                            PopResult::Exit { arm_observer }
+                        } else {
+                            state.flush_requested = false;
+                            let flush_slots: Vec<(Address, H256)> =
+                                std::mem::take(&mut state.pending_slots)
+                                    .into_keys()
+                                    .collect();
+                            let flush_accounts: Vec<Address> =
+                                std::mem::take(&mut state.pending_accounts)
+                                    .into_keys()
+                                    .collect();
+                            state.in_flight_slots.clear();
+                            state.in_flight_accounts.clear();
+                            state.in_flight_slots.extend(flush_slots.iter().copied());
+                            state
+                                .in_flight_accounts
+                                .extend(flush_accounts.iter().copied());
+                            PopResult::Sweep(gen_before, flush_slots, flush_accounts)
+                        }
+                    };
+                    let (gen_before, mut flush_slots, flush_accounts) = match pop {
+                        PopResult::Continue => continue,
+                        PopResult::Exit { arm_observer } => {
+                            if arm_observer {
+                                Self::try_schedule_or_defer(
+                                    shared,
+                                    budget,
+                                    storage,
+                                    trie_warm_done,
+                                    trie_warm_notify,
+                                    tokio_handle,
+                                );
+                            }
+                            return;
+                        }
+                        PopResult::Sweep(g, s, a) => (g, s, a),
+                    };
+                    // Restore per-contract address locality after draining the hash map so
+                    // `prefetch_trie_nodes_with_depth_ranges_checked`'s `last_addr` cache hits
+                    // across consecutive slots for the same contract.
+                    if flush_slots.len() > 1 {
+                        flush_slots.sort_unstable_by_key(|(addr, _)| *addr);
+                    }
+                    let outcome = storage.prefetch_trie_nodes_with_depth_ranges_checked(
                         &flush_slots,
                         &flush_accounts,
                         SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
                         SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
                         Some(&trie_warm_done),
+                        None,
                     );
+                    let outcome_completed = matches!(outcome, Ok(o) if o.completed);
+                    let done = trie_warm_done.load(Ordering::Acquire);
+                    // Sample completion generation under the batch lock so a producer cannot
+                    // observe a commit and invalidate coverage before `finish_sweep` publishes a
+                    // stale generation stamp.
+                    if let Ok(mut state) = shared.lock() {
+                        let gen_after = storage.trie_commit_generation();
+                        state.finish_sweep(
+                            &flush_slots,
+                            &flush_accounts,
+                            outcome_completed,
+                            gen_before,
+                            gen_after,
+                            done,
+                        );
+                    }
                 }
             });
-        if !enqueued && let Ok(mut state) = shared_fallback.lock() {
-            state.discard_pending(&self.budget);
+        if !enqueued {
+            enum EnqueueFallback {
+                None,
+                AsyncRetry(Duration),
+                SyncObserver,
+            }
+            let fallback = {
+                let Ok(mut state) = shared_fallback.lock() else {
+                    return;
+                };
+                let has_preserved = state.discard_pending(&budget_fallback);
+                if has_preserved
+                    && !done_fallback.load(Ordering::Acquire)
+                    && state.enqueue_retries < MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES
+                {
+                    if state.has_live_tokio(&handle_fallback) {
+                        if !state.enqueue_retry_scheduled {
+                            let attempt = state.enqueue_retries;
+                            state.enqueue_retries = state.enqueue_retries.saturating_add(1);
+                            state.enqueue_retry_scheduled = true;
+                            EnqueueFallback::AsyncRetry(Duration::from_millis(
+                                1u64 << attempt.min(3),
+                            ))
+                        } else {
+                            EnqueueFallback::None
+                        }
+                    } else if !state.watcher_spawned {
+                        // Charge `enqueue_retries` only when the sync observer actually attempts
+                        // to re-dispatch after its backoff delay.
+                        state.watcher_spawned = true;
+                        EnqueueFallback::SyncObserver
+                    } else {
+                        EnqueueFallback::None
+                    }
+                } else {
+                    EnqueueFallback::None
+                }
+            };
+            match fallback {
+                EnqueueFallback::None => {}
+                EnqueueFallback::SyncObserver => {
+                    Self::spawn_sync_observer_from(
+                        shared_fallback,
+                        budget_fallback,
+                        storage_fallback,
+                        done_fallback,
+                        notify_fallback,
+                    );
+                }
+                EnqueueFallback::AsyncRetry(delay) => {
+                    if let Some(handle) = handle_fallback {
+                        let shared_r = shared_fallback;
+                        let budget_r = budget_fallback;
+                        let storage_r = storage_fallback;
+                        let done_r = done_fallback;
+                        let notify_r = notify_fallback;
+                        let handle_r = handle.clone();
+                        // Construct lifecycle guard BEFORE `handle.spawn` so dropping the future
+                        // before its first poll (or mid-sleep on Tokio shutdown) always clears
+                        // `enqueue_retry_scheduled` and hands off to the sync observer if needed.
+                        struct RetryLifecycleGuard {
+                            shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+                            budget: Arc<SpeculativeTrieBatchBudget>,
+                            storage: Store,
+                            done: Arc<AtomicBool>,
+                            notify: Arc<tokio::sync::Notify>,
+                            completed_normally: bool,
+                        }
+                        impl Drop for RetryLifecycleGuard {
+                            fn drop(&mut self) {
+                                let handoff = if let Ok(mut state) = self.shared.lock() {
+                                    state.enqueue_retry_scheduled = false;
+                                    if !self.completed_normally
+                                        && !self.done.load(Ordering::Acquire)
+                                    {
+                                        state.tokio_runtime_dead = true;
+                                        let gen_now = self.storage.trie_commit_generation();
+                                        Some(state.take_schedule_actions(gen_now, false))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(actions) = handoff
+                                    && actions.any()
+                                {
+                                    SpeculativeTrieBatch::launch_actions_from(
+                                        Arc::clone(&self.shared),
+                                        Arc::clone(&self.budget),
+                                        self.storage.clone(),
+                                        Arc::clone(&self.done),
+                                        Arc::clone(&self.notify),
+                                        None,
+                                        actions,
+                                    );
+                                }
+                            }
+                        }
+                        impl RetryLifecycleGuard {
+                            fn disarm(mut self) {
+                                self.completed_normally = true;
+                            }
+                        }
+                        let retry_guard = RetryLifecycleGuard {
+                            shared: Arc::clone(&shared_r),
+                            budget: Arc::clone(&budget_r),
+                            storage: storage_r.clone(),
+                            done: Arc::clone(&done_r),
+                            notify: Arc::clone(&notify_r),
+                            completed_normally: false,
+                        };
+                        handle.spawn(async move {
+                            {
+                                let cancel = notify_r.notified();
+                                tokio::pin!(cancel);
+                                cancel.as_mut().enable();
+                                if done_r.load(Ordering::Acquire) {
+                                    retry_guard.disarm();
+                                    return;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    () = &mut cancel => {
+                                        retry_guard.disarm();
+                                        return;
+                                    }
+                                    () = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            retry_guard.disarm();
+                            if !done_r.load(Ordering::Acquire) {
+                                Self::try_schedule_or_defer(
+                                    shared_r,
+                                    budget_r,
+                                    storage_r,
+                                    done_r,
+                                    notify_r,
+                                    Some(handle_r),
+                                );
+                            }
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -1159,6 +2174,41 @@ enum BodyCheck {
     DerivedFromBody,
 }
 
+enum PipelineBlock {
+    Raw(Box<Block>),
+    Decoded(Arc<DecodedBlock>),
+}
+
+impl PipelineBlock {
+    fn raw(block: Block) -> Self {
+        Self::Raw(Box::new(block))
+    }
+
+    fn block(&self) -> &Block {
+        match self {
+            Self::Raw(block) => block,
+            Self::Decoded(decoded) => decoded.block(),
+        }
+    }
+
+    fn decoded(&self) -> Option<&Arc<DecodedBlock>> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Decoded(decoded) => Some(decoded),
+        }
+    }
+
+    fn into_block(self) -> Block {
+        match self {
+            Self::Raw(block) => *block,
+            Self::Decoded(arc) => match Arc::try_unwrap(arc) {
+                Ok(decoded) => decoded.into_block(),
+                Err(arc) => arc.block().clone(),
+            },
+        }
+    }
+}
+
 impl Blockchain {
     /// Build a fresh 17-thread merkleization pool.
     ///
@@ -1205,6 +2255,7 @@ impl Blockchain {
             Mempool::new(blockchain_opts.max_mempool_size)
         };
         let flat_state_budget = store.flat_state_cache_budget();
+        let runtime_handle = std::sync::RwLock::new(tokio::runtime::Handle::try_current().ok());
         Self {
             storage: store,
             mempool,
@@ -1217,6 +2268,16 @@ impl Blockchain {
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
+            runtime_handle,
+        }
+    }
+
+    /// Registers or replaces the node's serving Tokio runtime handle so synchronous
+    /// block-executor OS threads (such as the Engine API's `block_executor`) can spawn
+    /// non-blocking commit-generation watchers on the live serving runtime.
+    pub fn set_runtime_handle(&self, handle: tokio::runtime::Handle) {
+        if let Ok(mut guard) = self.runtime_handle.write() {
+            *guard = Some(handle);
         }
     }
 
@@ -1248,6 +2309,7 @@ impl Blockchain {
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
+            runtime_handle: std::sync::RwLock::new(None),
         }
     }
 
@@ -1301,6 +2363,7 @@ impl Blockchain {
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
+            runtime_handle: std::sync::RwLock::new(None),
         }
     }
 
@@ -1519,12 +2582,14 @@ impl Blockchain {
         skip_all,
         fields(namespace = "block_execution")
     )]
+    #[allow(clippy::too_many_arguments)]
     fn execute_block_pipeline(
         &self,
         block: &Block,
         parent_header: &BlockHeader,
         vm: &mut Evm,
         bal: Option<Arc<BlockAccessList>>,
+        decoded_block: Option<&Arc<DecodedBlock>>,
         collect_witness: bool,
         body_check: BodyCheck,
     ) -> Result<BlockExecutionPipelineResult, ChainError> {
@@ -1652,16 +2717,30 @@ impl Blockchain {
         let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> =
             Arc::new(block_cache.direct_flat_view());
 
+        // Block-scoped tx hash/sender cache optionally bound by slice pointer identity to the
+        // sealed `DecodedBlock`. Shared across prewarm seeding, parallel sender recovery,
+        // warming, and sequential/BAL/witness/non-Rayon execution so over-cap and frame
+        // transactions never re-encode or duplicate ECDSA recovery.
+        let block_tx_cache = Arc::new(match decoded_block {
+            Some(decoded) => {
+                ethrex_vm::backends::levm::BlockTxCache::for_decoded_block(Arc::clone(decoded))
+            }
+            None => ethrex_vm::backends::levm::BlockTxCache::new(block.body.transactions.len()),
+        });
         // Execution recovers senders one at a time as it reaches them, relying on the warmer
         // to recover them all in parallel first. Witness collection runs no warmer, so recover
         // them in parallel here instead; a failure is reported by execution.
         if collect_witness {
-            let _ = block.body.get_transactions_with_sender(&NativeCrypto);
+            let _ = block_tx_cache.recover_all_senders(&block.body.transactions, &NativeCrypto);
         }
         // Without a BAL, execution takes the warmer's result for each transaction that read
         // nothing an earlier transaction changed. Witness collection runs no warmer.
-        let warmed_owned = (bal.is_none() && !collect_witness)
-            .then(|| ethrex_vm::backends::levm::WarmedTxs::new(block.body.transactions.len()));
+        let warmed_owned = (bal.is_none() && !collect_witness).then(|| {
+            ethrex_vm::backends::levm::WarmedTxs::new_with_tx_cache(
+                block.body.transactions.len(),
+                Arc::clone(&block_tx_cache),
+            )
+        });
         let warmed = warmed_owned.as_ref();
         // Register parent store identity synchronously BEFORE spawning the warmer or starting
         // execution so `same_parent_store` is guaranteed true from TX 0 even without prewarm.
@@ -1670,29 +2749,31 @@ impl Blockchain {
             warmed.set_parent_store(&caching_store);
         }
         #[cfg(feature = "rayon")]
-        let seeded_trie_hints: Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>> =
-            if let (Some(warmed), Some(prewarmed_txs)) = (warmed, prewarmed_txs.as_deref())
-                && block_fork < Fork::Amsterdam
-            {
-                let (seeded, hints) = warmed.seed_from_prewarmed_with_trie_hints(
-                    &block.body.transactions,
-                    &block.header,
-                    &chain_config,
-                    prewarmed_txs,
-                    &NativeCrypto,
-                );
-                if seeded > 0 {
-                    debug!(
-                        block = block.header.number,
-                        seeded,
-                        total = block.body.transactions.len(),
-                        "Seeded WarmedTxs from mempool prewarmer"
+        let seeded_trie_hints: Arc<Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>> =
+            Arc::new(
+                if let (Some(warmed), Some(prewarmed_txs)) = (warmed, prewarmed_txs.as_deref())
+                    && block_fork < Fork::Amsterdam
+                {
+                    let (seeded, hints) = warmed.seed_from_prewarmed_with_trie_hints(
+                        &block.body.transactions,
+                        &block.header,
+                        &chain_config,
+                        prewarmed_txs,
+                        &NativeCrypto,
                     );
-                }
-                hints
-            } else {
-                Vec::new()
-            };
+                    if seeded > 0 {
+                        debug!(
+                            block = block.header.number,
+                            seeded,
+                            total = block.body.transactions.len(),
+                            "Seeded WarmedTxs from mempool prewarmer"
+                        );
+                    }
+                    hints
+                } else {
+                    Vec::new()
+                },
+            );
         // Replace the VM's store with the caching version
         vm.db.store = caching_store.clone();
 
@@ -1700,15 +2781,26 @@ impl Blockchain {
         #[cfg(feature = "rayon")]
         let trie_warm_done = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "rayon")]
-        struct TrieWarmDoneGuard(Arc<AtomicBool>);
+        let trie_warm_notify = Arc::new(tokio::sync::Notify::new());
+        #[cfg(feature = "rayon")]
+        let tokio_handle = tokio::runtime::Handle::try_current().ok().or_else(|| {
+            self.runtime_handle
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone())
+        });
+        #[cfg(feature = "rayon")]
+        struct TrieWarmDoneGuard(Arc<AtomicBool>, Arc<tokio::sync::Notify>);
         #[cfg(feature = "rayon")]
         impl Drop for TrieWarmDoneGuard {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
+                self.1.notify_waiters();
             }
         }
         #[cfg(feature = "rayon")]
-        let _trie_warm_done_guard = TrieWarmDoneGuard(trie_warm_done.clone());
+        let _trie_warm_done_guard =
+            TrieWarmDoneGuard(trie_warm_done.clone(), trie_warm_notify.clone());
         // Set once the block warmer is done; until then merkle workers leave storage slots
         // buffered, so their trie reads don't compete with warming for the disk and cores.
         let warming_done = AtomicBool::new(!cfg!(feature = "rayon"));
@@ -1888,7 +2980,13 @@ impl Blockchain {
                 let cancelled_ref = &cancelled;
                 #[cfg(feature = "rayon")]
                 let trie_warm_done_for_warmer = trie_warm_done.clone();
+                #[cfg(feature = "rayon")]
+                let trie_warm_notify_for_warmer = trie_warm_notify.clone();
+                #[cfg(feature = "rayon")]
+                let tokio_handle_for_warmer = tokio_handle.clone();
                 let warming_done_ref = &warming_done;
+                #[cfg(feature = "rayon")]
+                let seeded_trie_hints_ref = &seeded_trie_hints;
                 #[cfg(feature = "rayon")]
                 let bal_prefetch_enabled = self.options.bal_prefetch_enabled;
                 #[cfg(feature = "rayon")]
@@ -1957,21 +3055,53 @@ impl Blockchain {
                                             SpeculativeTrieBatch::new(
                                                 self.storage.clone(),
                                                 trie_warm_done_for_warmer,
+                                                trie_warm_notify_for_warmer,
+                                                tokio_handle_for_warmer,
                                             )
                                         });
                                         if let Some(ref batch) = trie_batch
-                                            && !seeded_trie_hints.is_empty()
+                                            && !seeded_trie_hints_ref.is_empty()
                                             && ethrex_vm::backends::levm::should_speculative_trie_prefetch()
                                             && let Some(warmed) = warmed
                                         {
-                                            let (slots, accounts) = warmed
+                                            let commit_gen_before =
+                                                self.storage.trie_commit_generation();
+                                            let (mut slots, mut accounts) = warmed
                                                 .collect_seeded_unwarmed_trie_keys(
-                                                    &seeded_trie_hints,
+                                                    seeded_trie_hints_ref,
                                                     block.header.coinbase,
+                                                    commit_gen_before,
                                                     batch,
                                                     &|| cancelled_ref.load(Ordering::Acquire),
                                                 );
-                                            batch.record_and_flush_seeded(slots, accounts);
+                                            let commit_gen_after =
+                                                self.storage.trie_commit_generation();
+                                            let mut collected_gen = commit_gen_before;
+                                            if commit_gen_before.is_multiple_of(2)
+                                                && commit_gen_after != commit_gen_before
+                                                && !cancelled_ref.load(Ordering::Acquire)
+                                            {
+                                                // A trie commit started or finished while collecting
+                                                // hints; run one bounded rescan with idle coverage
+                                                // disabled (`u64::MAX`) so newly persisted disk rows
+                                                // are not skipped.
+                                                (slots, accounts) = warmed
+                                                    .collect_seeded_unwarmed_trie_keys(
+                                                        seeded_trie_hints_ref,
+                                                        block.header.coinbase,
+                                                        u64::MAX,
+                                                        batch,
+                                                        &|| cancelled_ref.load(Ordering::Acquire),
+                                                    );
+                                                collected_gen = commit_gen_after;
+                                            }
+                                            batch.record_and_flush_seeded_with_hints(
+                                                slots,
+                                                accounts,
+                                                Arc::downgrade(seeded_trie_hints_ref),
+                                                block.header.coinbase,
+                                                collected_gen,
+                                            );
                                         }
                                         let writes_sink: Option<
                                             &dyn ethrex_vm::backends::levm::WarmWritesSink,
@@ -1991,6 +3121,11 @@ impl Blockchain {
                                             None,
                                         ) {
                                             debug!("Block warming failed (non-fatal): {e}");
+                                        }
+                                        if let Some(ref batch) = trie_batch
+                                            && !cancelled_ref.load(Ordering::Acquire)
+                                        {
+                                            batch.flush_remaining();
                                         }
                                     }
                                 })) {
@@ -2092,11 +3227,14 @@ impl Blockchain {
                 >;
                 #[cfg(feature = "rayon")]
                 let merkle_trie_warm_done = Arc::clone(&trie_warm_done);
+                #[cfg(feature = "rayon")]
+                let merkle_trie_warm_notify = Arc::clone(&trie_warm_notify);
                 let merkleize_handle = std::thread::Builder::new()
                     .name("block_executor_merkleizer".to_string())
                     .spawn_scoped(s, move || -> MerkleResult {
                         #[cfg(feature = "rayon")]
-                        let _merkle_trie_warm_guard = TrieWarmDoneGuard(merkle_trie_warm_done);
+                        let _merkle_trie_warm_guard =
+                            TrieWarmDoneGuard(merkle_trie_warm_done, merkle_trie_warm_notify);
                         let merkle_start_instant = Instant::now();
                         // Merkleizer behavior MUST match the channel-creation decision above:
                         // a channel is created whenever `runs_sequential` or `!optimistic_updates`,
@@ -2180,13 +3318,14 @@ impl Blockchain {
                         #[cfg(feature = "rayon")]
                         let bal_exec_scope = bal_cold_sampler_ref
                             .map(|_| ethrex_common::utils::backend_read_metrics::Scope::enter());
-                        let result = vm.execute_block_pipeline(
+                        let result = vm.execute_block_pipeline_with_tx_cache(
                             block,
                             tx,
                             queue_length_ref,
                             bal,
                             bal_parallel_exec_enabled,
                             warmed,
+                            Some(&block_tx_cache),
                         );
                         #[cfg(feature = "rayon")]
                         if let (Some(sampler), Some(scope)) = (bal_cold_sampler_ref, bal_exec_scope)
@@ -2269,7 +3408,10 @@ impl Blockchain {
                     ))
                 });
                 #[cfg(feature = "rayon")]
-                trie_warm_done.store(true, Ordering::Release);
+                {
+                    trie_warm_done.store(true, Ordering::Release);
+                    trie_warm_notify.notify_waiters();
+                }
                 #[cfg(feature = "rayon")]
                 let warmer_duration = warm_handle
                     .map(|handle| match handle.join() {
@@ -2298,6 +3440,10 @@ impl Blockchain {
                 Ok((execution_result, merkleization_result, warmer_duration))
             },
         )?;
+        // Drop the block-scoped strong `Arc` immediately so any expired `warm-bg` job or commit
+        // waiter holding a `Weak` reference releases dirty-key summaries right at block end.
+        #[cfg(feature = "rayon")]
+        drop(seeded_trie_hints);
         // Offload dropping `WarmedTxs` (hundreds of tx read/write sets + overlay maps) off the
         // `engine_newPayload` critical path.
         if let Some(warmed_owned) = warmed_owned {
@@ -2573,25 +3719,24 @@ impl Blockchain {
 
                     for (index, (update, has_code)) in batch.iter().zip(update_has_code).enumerate()
                     {
-                        let (hashed_address, parent_state) = match hashed_address_cache
-                            .entry(update.address)
-                        {
-                            Entry::Occupied(e) => (*e.get(), None),
-                            Entry::Vacant(e) => {
-                                let hashed = keccak(update.address);
-                                e.insert(hashed);
-                                (
-                                    hashed,
-                                    ethrex_vm::backends::LevmDatabase::cached_account_state(
-                                        block_cache,
-                                        update.address,
+                        let (hashed_address, parent_state) =
+                            match hashed_address_cache.entry(update.address) {
+                                Entry::Occupied(e) => (*e.get(), None),
+                                Entry::Vacant(e) => {
+                                    let hashed = keccak(update.address);
+                                    e.insert(hashed);
+                                    (
+                                        hashed,
+                                        ethrex_vm::backends::LevmDatabase::cached_account_state(
+                                            block_cache,
+                                            update.address,
+                                        )
+                                        .filter(|_| {
+                                            trie_ctx.live_reads_consistent_since(cache_commit_gen)
+                                        }),
                                     )
-                                    .filter(|_| {
-                                        trie_ctx.live_reads_consistent_since(cache_commit_gen)
-                                    }),
-                                )
-                            }
-                        };
+                                }
+                            };
 
                         let (info, storage) = if update.removed {
                             (Some(Default::default()), ProcessAccountStorage::Empty)
@@ -2626,25 +3771,24 @@ impl Blockchain {
                     }
                 } else {
                     for update in updates {
-                        let (hashed_address, parent_state) = match hashed_address_cache
-                            .entry(update.address)
-                        {
-                            Entry::Occupied(e) => (*e.get(), None),
-                            Entry::Vacant(e) => {
-                                let hashed = keccak(update.address);
-                                e.insert(hashed);
-                                (
-                                    hashed,
-                                    ethrex_vm::backends::LevmDatabase::cached_account_state(
-                                        block_cache,
-                                        update.address,
+                        let (hashed_address, parent_state) =
+                            match hashed_address_cache.entry(update.address) {
+                                Entry::Occupied(e) => (*e.get(), None),
+                                Entry::Vacant(e) => {
+                                    let hashed = keccak(update.address);
+                                    e.insert(hashed);
+                                    (
+                                        hashed,
+                                        ethrex_vm::backends::LevmDatabase::cached_account_state(
+                                            block_cache,
+                                            update.address,
+                                        )
+                                        .filter(|_| {
+                                            trie_ctx.live_reads_consistent_since(cache_commit_gen)
+                                        }),
                                     )
-                                    .filter(|_| {
-                                        trie_ctx.live_reads_consistent_since(cache_commit_gen)
-                                    }),
-                                )
-                            }
-                        };
+                                }
+                            };
 
                         let (info, code, storage) = if update.removed {
                             (Some(Default::default()), None, ProcessAccountStorage::Empty)
@@ -3867,6 +5011,51 @@ impl Blockchain {
         )
     }
 
+    fn store_pipeline_block_with_depth_and_parent_root(
+        &self,
+        block: PipelineBlock,
+        account_updates_list: AccountUpdatesList,
+        execution_result: BlockExecutionResult,
+        commit_depth: Option<usize>,
+        parent_state_root: Option<H256>,
+    ) -> Result<(), ChainError> {
+        // Check state root matches the one in block header
+        validate_state_root(&block.block().header, account_updates_list.state_trie_hash)?;
+
+        match block {
+            PipelineBlock::Decoded(arc) => match Arc::try_unwrap(arc) {
+                Ok(decoded) => {
+                    let update_batch = UpdateBatch {
+                        account_updates: account_updates_list.state_updates,
+                        storage_updates: account_updates_list.storage_updates,
+                        receipts: vec![(decoded.block().hash(), execution_result.receipts)],
+                        blocks: Vec::new(),
+                        code_updates: account_updates_list.code_updates,
+                        commit_depth,
+                        wait_for_flush: false,
+                    };
+                    self.storage
+                        .store_decoded_block_updates(update_batch, decoded, parent_state_root)
+                        .map_err(|e| e.into())
+                }
+                Err(arc) => self.store_block_with_depth_and_parent_root(
+                    arc.block().clone(),
+                    account_updates_list,
+                    execution_result,
+                    commit_depth,
+                    parent_state_root,
+                ),
+            },
+            PipelineBlock::Raw(block) => self.store_block_with_depth_and_parent_root(
+                *block,
+                account_updates_list,
+                execution_result,
+                commit_depth,
+                parent_state_root,
+            ),
+        }
+    }
+
     fn store_block_with_depth_and_parent_root(
         &self,
         block: Block,
@@ -3941,8 +5130,14 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<(), ChainError> {
-        let (_, _, result) =
-            self.add_block_pipeline_inner(block, bal, false, None, None, BodyCheck::Verify)?;
+        let (_, _, result) = self.add_block_pipeline_inner(
+            PipelineBlock::raw(block),
+            bal,
+            false,
+            None,
+            None,
+            BodyCheck::Verify,
+        )?;
         result
     }
 
@@ -3990,7 +5185,7 @@ impl Blockchain {
     ) -> Result<Option<BlockAccessList>, ChainError> {
         let fallback_block = bal.as_ref().map(|_| block.clone());
         let (produced_bal, _, result) = match self.add_block_pipeline_inner(
-            block,
+            PipelineBlock::raw(block),
             bal,
             false,
             Some(commit_depth),
@@ -4000,7 +5195,7 @@ impl Blockchain {
             Ok(outcome) => outcome,
             Err(ChainError::EvmError(EvmError::Custom(_))) if fallback_block.is_some() => {
                 let (produced_bal, _, result) = self.add_block_pipeline_inner(
-                    fallback_block.expect("fallback block was checked above"),
+                    PipelineBlock::raw(fallback_block.expect("fallback block was checked above")),
                     None,
                     false,
                     Some(commit_depth),
@@ -4027,8 +5222,14 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        let (produced_bal, _, result) =
-            self.add_block_pipeline_inner(block, bal, false, None, None, BodyCheck::Verify)?;
+        let (produced_bal, _, result) = self.add_block_pipeline_inner(
+            PipelineBlock::raw(block),
+            bal,
+            false,
+            None,
+            None,
+            BodyCheck::Verify,
+        )?;
         result?;
         Ok(produced_bal)
     }
@@ -4056,7 +5257,34 @@ impl Blockchain {
         collect_witness: bool,
     ) -> Result<Option<ExecutionWitness>, ChainError> {
         let (_, witness, result) = self.add_block_pipeline_inner(
-            block,
+            PipelineBlock::raw(block),
+            bal,
+            collect_witness,
+            None,
+            parent_header,
+            BodyCheck::DerivedFromBody,
+        )?;
+        result?;
+        if !collect_witness {
+            return Ok(None);
+        }
+        witness.map(Some).ok_or_else(|| {
+            ChainError::Custom("Block executed with witness collection but produced none".into())
+        })
+    }
+
+    /// Same as [`add_block_pipeline_from_payload`] for a sealed immutable [`DecodedBlock`],
+    /// preserving decode-time verified transaction hashes across prewarm seeding, sender
+    /// recovery, execution, and storage staging without allowing caller-supplied mismatched hints.
+    pub fn add_block_pipeline_from_decoded_payload(
+        &self,
+        decoded_block: DecodedBlock,
+        bal: Option<Arc<BlockAccessList>>,
+        parent_header: Option<BlockHeader>,
+        collect_witness: bool,
+    ) -> Result<Option<ExecutionWitness>, ChainError> {
+        let (_, witness, result) = self.add_block_pipeline_inner(
+            PipelineBlock::Decoded(Arc::new(decoded_block)),
             bal,
             collect_witness,
             None,
@@ -4079,8 +5307,14 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<ExecutionWitness, ChainError> {
-        let (_, witness, result) =
-            self.add_block_pipeline_inner(block, bal, true, None, None, BodyCheck::Verify)?;
+        let (_, witness, result) = self.add_block_pipeline_inner(
+            PipelineBlock::raw(block),
+            bal,
+            true,
+            None,
+            None,
+            BodyCheck::Verify,
+        )?;
         result?;
         witness.ok_or_else(|| {
             ChainError::WitnessGeneration(
@@ -4097,9 +5331,10 @@ impl Blockchain {
     ///   even when storage fails, so callers like `add_block_pipeline_bal` can
     ///   retrieve it. Note: if *execution* itself fails (outer `Result`), the
     ///   BAL is not available.
+    #[allow(clippy::too_many_arguments)]
     fn add_block_pipeline_inner(
         &self,
-        block: Block,
+        pipeline_block: PipelineBlock,
         bal: Option<Arc<BlockAccessList>>,
         force_witness: bool,
         commit_depth: Option<usize>,
@@ -4111,16 +5346,18 @@ impl Blockchain {
         // it hands it over rather than having it read again here; anything it passes
         // is verified against the block's own parent hash before being trusted.
         let parent_header = match parent_header {
-            Some(header) if header.hash() == block.header.parent_hash => header,
-            _ => match find_parent_header(&block.header, &self.storage) {
+            Some(header) if header.hash() == pipeline_block.block().header.parent_hash => header,
+            _ => match find_parent_header(&pipeline_block.block().header, &self.storage) {
                 Ok(header) => header,
                 Err(_) => {
                     // If the parent is not present, we store it as pending.
-                    self.storage.add_pending_block(block)?;
+                    self.storage
+                        .add_pending_block(pipeline_block.into_block())?;
                     return Err(ChainError::ParentNotFound);
                 }
             },
         };
+        let block = pipeline_block.block();
 
         // Decided before execution because `parent_header` is moved below; the banner
         // itself is only logged once the block is stored.
@@ -4184,10 +5421,11 @@ impl Blockchain {
             flat_state_changes,
         ) = {
             self.execute_block_pipeline(
-                &block,
+                block,
                 &parent_header,
                 &mut vm,
                 bal,
+                pipeline_block.decoded(),
                 collect_witness,
                 body_check,
             )?
@@ -4208,7 +5446,7 @@ impl Blockchain {
             let block_hash = block.hash();
             let generated_witness = self.generate_witness_from_account_updates(
                 account_updates,
-                &block,
+                block,
                 parent_header,
                 &logger,
             )?;
@@ -4254,8 +5492,8 @@ impl Blockchain {
             }
         }
 
-        let result = self.store_block_with_depth_and_parent_root(
-            block,
+        let result = self.store_pipeline_block_with_depth_and_parent_root(
+            pipeline_block,
             account_updates_list,
             res,
             commit_depth,
@@ -10228,7 +11466,8 @@ mod reorg_guard_tests {
     fn speculative_trie_batch_dedups_caps_flushes_and_honors_cancel() {
         let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
         let done = Arc::new(AtomicBool::new(false));
-        let batch = SpeculativeTrieBatch::new(store, done.clone());
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let batch = SpeculativeTrieBatch::new(store, done.clone(), notify.clone(), None);
 
         let addr = Address::from_low_u64_be(0x5555);
         let slot_a = H256::from_low_u64_be(1);
@@ -10242,9 +11481,9 @@ mod reorg_guard_tests {
         );
         {
             let state = batch.state.lock().unwrap();
-            assert_eq!(state.seen_slots.len(), 2);
+            assert_eq!(state.admitted_slots.len(), 2);
             assert_eq!(state.pending_slots.len(), 2);
-            assert_eq!(state.seen_accounts.len(), 1);
+            assert_eq!(state.admitted_accounts.len(), 1);
             assert_eq!(state.pending_accounts.len(), 1);
         }
 
@@ -10275,10 +11514,10 @@ mod reorg_guard_tests {
         wait_drained(&batch);
         {
             let state = batch.state.lock().unwrap();
-            assert_eq!(state.seen_slots.len(), 2 + SPECULATIVE_TRIE_CHUNK_SLOTS);
+            assert_eq!(state.admitted_slots.len(), 2 + SPECULATIVE_TRIE_CHUNK_SLOTS);
         }
 
-        // Per-block cap bounds `seen_slots` / `seen_accounts` before prefix expansion.
+        // Per-block cap bounds `admitted_slots` / `admitted_accounts` before prefix expansion.
         let overflow_slots: Vec<(Address, H256)> = (0..(MAX_SPECULATIVE_TRIE_SLOTS + 64))
             .map(|i| (addr, H256::from_low_u64_be(10_000 + i as u64)))
             .collect();
@@ -10288,21 +11527,398 @@ mod reorg_guard_tests {
         batch.record(overflow_slots, overflow_accounts);
         {
             let state = batch.state.lock().unwrap();
-            assert_eq!(state.seen_slots.len(), MAX_SPECULATIVE_TRIE_SLOTS);
-            assert_eq!(state.seen_accounts.len(), MAX_SPECULATIVE_TRIE_ACCOUNTS);
+            assert_eq!(state.admitted_slots.len(), MAX_SPECULATIVE_TRIE_SLOTS);
+            assert_eq!(state.admitted_accounts.len(), MAX_SPECULATIVE_TRIE_ACCOUNTS);
         }
 
         // Once cancelled (`trie_warm_done = true`), further records are ignored immediately.
         let done_batch = SpeculativeTrieBatch::new(
             Store::new("", ethrex_storage::EngineType::InMemory).unwrap(),
             Arc::new(AtomicBool::new(true)),
+            Arc::new(tokio::sync::Notify::new()),
+            None,
         );
         done_batch.record(vec![(addr, slot_a)], vec![addr]);
         {
             let state = done_batch.state.lock().unwrap();
-            assert!(state.seen_slots.is_empty());
-            assert!(state.seen_accounts.is_empty());
+            assert!(state.admitted_slots.is_empty());
+            assert!(state.admitted_accounts.is_empty());
         }
+        done.store(true, Ordering::Release);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn speculative_trie_batch_retries_failed_saturated_sweeps_and_replays_after_commit() {
+        let addr_a = Address::from_low_u64_be(0x6101);
+        let addr_b = Address::from_low_u64_be(0x6102);
+        let slot_a = H256::from_low_u64_be(1);
+        let slot_b = H256::from_low_u64_be(2);
+
+        let budget = SpeculativeTrieBatchBudget::new();
+        let mut state = SpeculativeTrieBatchState::default();
+        // Wave-1 submits slot_a and slot_b, then pops them into an in-flight sweep.
+        SpeculativeTrieBatch::insert_keys_locked(
+            &mut state,
+            vec![(addr_a, slot_a), (addr_b, slot_b)],
+            vec![addr_a, addr_b],
+            true,
+            10,
+            &budget,
+        );
+        let flush_slots: Vec<_> = std::mem::take(&mut state.pending_slots)
+            .into_keys()
+            .collect();
+        let flush_accounts: Vec<_> = std::mem::take(&mut state.pending_accounts)
+            .into_keys()
+            .collect();
+        state.flush_requested = false;
+        state.in_flight_slots.extend(flush_slots.iter().copied());
+        state
+            .in_flight_accounts
+            .extend(flush_accounts.iter().copied());
+
+        // Even with zero duplicate submissions from later waves, transient failure automatically
+        // retries the failed in-flight batch under `MAX_SPECULATIVE_TRIE_FAILED_RETRIES`.
+        state.finish_sweep(&flush_slots, &flush_accounts, false, 10, 10, false);
+        assert!(state.pending_slots.contains_key(&(addr_a, slot_a)));
+        assert!(state.pending_slots.contains_key(&(addr_b, slot_b)));
+        assert!(state.pending_accounts.contains_key(&addr_a));
+        assert!(state.pending_accounts.contains_key(&addr_b));
+        assert!(state.flush_requested);
+        assert_eq!(state.failed_retries, 1);
+
+        // Clean completion at gen 10 stamps generation-local coverage (`warmed_*`).
+        let retry_slots: Vec<_> = std::mem::take(&mut state.pending_slots)
+            .into_keys()
+            .collect();
+        let retry_accounts: Vec<_> = std::mem::take(&mut state.pending_accounts)
+            .into_keys()
+            .collect();
+        state.flush_requested = false;
+        state.finish_sweep(&retry_slots, &retry_accounts, true, 10, 10, false);
+        assert_eq!(state.warmed_commit_gen, Some(10));
+        assert!(state.warmed_slots.contains(&(addr_a, slot_a)));
+        assert!(state.warmed_accounts.contains(&addr_a));
+        assert!(state.has_replayable_warmed());
+
+        // When a trie commit starts (gen 11), `invalidate_stale_warmed` moves warmed keys directly
+        // into `pending_*` with `flush_requested = true` — even with ZERO producer resubmission —
+        // deferring them until gen 12 without reopening admission capacity.
+        state.invalidate_stale_warmed(11);
+        assert!(state.pending_slots.contains_key(&(addr_a, slot_a)));
+        assert!(state.pending_slots.contains_key(&(addr_b, slot_b)));
+        assert!(state.pending_accounts.contains_key(&addr_a));
+        assert!(state.pending_accounts.contains_key(&addr_b));
+        assert!(state.has_deferred_work_for_odd_gen(11));
+        assert!(!state.has_ready_batch_at(11));
+        assert_eq!(state.admitted_slots.len(), 2);
+        assert_eq!(state.admitted_accounts.len(), 2);
+        assert_eq!(state.commit_replays, 1);
+
+        // Once gen 12 arrives and the replay is popped and exhausts retries, capacity is NOT
+        // reopened (`admitted_*` stays monotonic) and duplicate submission cannot re-enqueue it.
+        let overlap_slots: Vec<_> = std::mem::take(&mut state.pending_slots)
+            .into_keys()
+            .collect();
+        let overlap_accounts: Vec<_> = std::mem::take(&mut state.pending_accounts)
+            .into_keys()
+            .collect();
+        state.flush_requested = false;
+        state.failed_retries = MAX_SPECULATIVE_TRIE_FAILED_RETRIES;
+        state.finish_sweep(&overlap_slots, &overlap_accounts, false, 12, 12, false);
+        assert!(state.pending_slots.is_empty());
+        assert!(state.pending_accounts.is_empty());
+        assert_eq!(state.admitted_slots.len(), 2);
+        assert_eq!(state.admitted_accounts.len(), 2);
+        SpeculativeTrieBatch::insert_keys_locked(
+            &mut state,
+            vec![(addr_a, slot_a)],
+            vec![addr_a],
+            true,
+            12,
+            &budget,
+        );
+        assert!(state.pending_slots.is_empty());
+        assert!(state.pending_accounts.is_empty());
+
+        // Same commit transitioning odd (11) -> even (12) shares commit epoch 6 and must NOT
+        // charge a second replay allowance even if stale warmed keys are invalidated again.
+        state.warmed_commit_gen = Some(10);
+        state.warmed_slots.insert((addr_b, slot_b));
+        state.invalidate_stale_warmed(12);
+        assert_eq!(state.commit_replays, 1);
+
+        // An overlapping trie commit (gen 12 -> 13, still odd!) requeues the batch as deferred
+        // work for the odd generation. On queue rejection (`discard_pending`), previously
+        // dispatched replay/retry keys stay preserved in `pending_*` (with `flush_requested = true`
+        // and monotonic `admitted_*`), while rejected fresh admissions release their admission
+        // capacity so later producer waves can resubmit them.
+        state.finish_sweep(&overlap_slots, &overlap_accounts, true, 12, 13, false);
+        let fresh_addr = Address::from_low_u64_be(0x6199);
+        let fresh_slot = H256::from_low_u64_be(99);
+        SpeculativeTrieBatch::insert_keys_locked(
+            &mut state,
+            vec![(fresh_addr, fresh_slot)],
+            vec![fresh_addr],
+            true,
+            13,
+            &budget,
+        );
+        assert!(state.pending_slots.contains_key(&(addr_a, slot_a)));
+        assert!(state.pending_slots.contains_key(&(fresh_addr, fresh_slot)));
+        assert!(state.has_deferred_work_for_odd_gen(13));
+        assert!(!state.has_ready_batch_at(13));
+        assert_eq!(state.overlap_requeues, 1);
+        let has_preserved = state.discard_pending(&budget);
+        assert!(has_preserved);
+        assert!(state.flush_requested);
+        assert!(state.pending_slots.contains_key(&(addr_a, slot_a)));
+        assert!(state.pending_accounts.contains_key(&addr_a));
+        assert!(!state.pending_slots.contains_key(&(fresh_addr, fresh_slot)));
+        assert!(!state.admitted_slots.contains(&(fresh_addr, fresh_slot)));
+        assert!(!state.admitted_accounts.contains(&fresh_addr));
+        assert_eq!(state.admitted_slots.len(), 2);
+        assert_eq!(state.admitted_accounts.len(), 2);
+
+        // Without a live Tokio handle, `take_schedule_actions` arms ONLY the dedicated bounded
+        // sync observer (never a `warm-bg` dispatcher slot) even at an even generation when
+        // replayable warmed keys exist.
+        let mut sync_state = SpeculativeTrieBatchState::default();
+        sync_state.warmed_commit_gen = Some(10);
+        sync_state.warmed_slots.insert((addr_a, slot_a));
+        assert_eq!(
+            sync_state.take_schedule_actions(10, false),
+            ScheduleActions {
+                spawn_dispatcher: false,
+                spawn_async_watcher: false,
+                spawn_sync_observer: true,
+            }
+        );
+        assert!(!sync_state.worker_scheduled);
+        assert!(sync_state.watcher_spawned);
+        sync_state.watcher_spawned = false;
+        sync_state.sync_wait_polls = MAX_SYNC_COMMIT_WAIT_POLLS;
+        assert_eq!(
+            sync_state.take_schedule_actions(10, false),
+            ScheduleActions::default()
+        );
+        // `enqueue_retries` is charged only when a retry is actually scheduled/attempted.
+        assert_eq!(sync_state.enqueue_retries, 0);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn speculative_trie_batch_watcher_hands_off_on_tokio_runtime_shutdown() {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let gen0 = store.trie_commit_generation();
+        let done = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let batch = SpeculativeTrieBatch::new(
+            store,
+            done.clone(),
+            notify.clone(),
+            Some(rt.handle().clone()),
+        );
+        let addr = Address::from_low_u64_be(0x7301);
+        let slot = H256::from_low_u64_be(0xaa);
+        {
+            let mut state = batch.state.lock().unwrap();
+            state.admitted_slots.insert((addr, slot));
+            state.warmed_commit_gen = Some(gen0);
+            state.warmed_slots.insert((addr, slot));
+        }
+        batch.schedule_or_defer();
+        assert!(batch.state.lock().unwrap().watcher_spawned);
+
+        // Shut down the Tokio runtime while the watcher is parked awaiting commit notifications.
+        // `WatcherLifecycleGuard` must mark `tokio_runtime_dead = true` and hand off to the
+        // bounded sync observer instead of leaving the watcher permanently wedged.
+        rt.shutdown_background();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if batch.state.lock().unwrap().tokio_runtime_dead {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "WatcherLifecycleGuard did not hand off on Tokio runtime shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        done.store(true, Ordering::Release);
+        notify.notify_waiters();
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !batch.state.lock().unwrap().watcher_spawned {
+                break;
+            }
+            assert!(
+                Instant::now() < exit_deadline,
+                "sync observer did not clear watcher_spawned on cancellation"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    #[tokio::test]
+    async fn speculative_trie_batch_async_watcher_catches_pre_startup_commit_and_cancels_cleanly() {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let gen0 = store.trie_commit_generation();
+        assert!(gen0.is_multiple_of(2));
+
+        // Simulate a block whose warmed keys became stale before the async watcher task received
+        // its first poll (single-threaded current_thread runtime ensures the spawned watcher has
+        // not polled yet while we hold `worker_scheduled = true`, then clear it before yielding).
+        let done = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let handle = tokio::runtime::Handle::current();
+        let batch = SpeculativeTrieBatch::new(
+            store.clone(),
+            done.clone(),
+            notify.clone(),
+            Some(handle.clone()),
+        );
+        let addr = Address::from_low_u64_be(0x7201);
+        let slot = H256::from_low_u64_be(0x99);
+        {
+            let mut state = batch.state.lock().unwrap();
+            state.admitted_slots.insert((addr, slot));
+            state.admitted_accounts.insert(addr);
+            state.warmed_commit_gen = Some(gen0);
+            state.warmed_slots.insert((addr, slot));
+            state.warmed_accounts.insert(addr);
+            // Hold `worker_scheduled = true` so `schedule_or_defer` only spawns the watcher.
+            state.worker_scheduled = true;
+        }
+        batch.schedule_or_defer();
+        {
+            // Before the spawned watcher gets its first poll, simulate a commit having already
+            // advanced `warmed_commit_gen` to a stale generation and the previous worker exiting.
+            let mut state = batch.state.lock().unwrap();
+            assert!(state.watcher_spawned);
+            state.warmed_commit_gen = Some(gen0.wrapping_add(2));
+            state.worker_scheduled = false;
+        }
+
+        // Yielding to the Tokio runtime lets the watcher's first poll run `try_schedule_or_defer`,
+        // directly invalidating the stale warmed keys into `pending_*` and re-sweeping at `gen0`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            tokio::task::yield_now().await;
+            let replayed = {
+                let state = batch.state.lock().unwrap();
+                state.commit_replays == 1
+                    && state.warmed_commit_gen == Some(gen0)
+                    && state.warmed_slots.contains(&(addr, slot))
+                    && state.warmed_accounts.contains(&addr)
+                    && state.pending_slots.is_empty()
+                    && state.pending_accounts.is_empty()
+                    && !state.worker_scheduled
+            };
+            if replayed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "async commit watcher did not catch pre-startup stale generation and replay"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        // Verify `Blockchain::set_runtime_handle` replaces an earlier init-time runtime handle
+        // with the serving runtime handle and exposes it to non-Tokio OS threads without calling
+        // `Handle::enter()`.
+        let blockchain = std::thread::spawn(move || {
+            let init_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let bc = init_rt.block_on(async { Arc::new(Blockchain::default_with_store(store)) });
+            drop(init_rt);
+            bc
+        })
+        .join()
+        .unwrap();
+        blockchain.set_runtime_handle(handle.clone());
+        let bc_clone = Arc::clone(&blockchain);
+        let saw_live_serving_handle = std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let stored = bc_clone.runtime_handle.read().unwrap().clone().unwrap();
+            stored.id()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(saw_live_serving_handle, handle.id());
+
+        done.store(true, Ordering::Release);
+        notify.notify_waiters();
+        tokio::task::yield_now().await;
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn speculative_trie_batch_revalidates_seeded_hints_after_commit_gen_change() {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let batch = SpeculativeTrieBatch::new(store.clone(), done.clone(), notify.clone(), None);
+
+        let addr = Address::from_low_u64_be(0x7101);
+        let slot = H256::from_low_u64_be(0x42);
+        let coinbase = Address::from_low_u64_be(0x7199);
+
+        let hint = Arc::new(ethrex_vm::backends::levm::PrewarmDirtyKeys::from_raw_keys(
+            vec![(addr, slot)],
+            vec![addr],
+            U256::one(),
+        ));
+        let hints_owner = Arc::new(vec![hint]);
+        let gen_now = store.trie_commit_generation();
+        assert!(gen_now.is_multiple_of(2));
+        // Pretend hints were collected at an earlier even generation (`gen_now + 2`), so
+        // `gen_now != collected_gen` triggers dispatcher revalidation even though initial
+        // `slots`/`accounts` were empty!
+        batch.record_and_flush_seeded_with_hints(
+            Vec::new(),
+            Vec::new(),
+            Arc::downgrade(&hints_owner),
+            coinbase,
+            gen_now.wrapping_add(2),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let revalidated = {
+                let state = batch.state.lock().unwrap();
+                state.admitted_slots.contains(&(addr, slot))
+                    && state.admitted_accounts.contains(&addr)
+                    && state.admitted_accounts.contains(&coinbase)
+                    && state.warmed_commit_gen == Some(gen_now)
+                    && state.pending_slots.is_empty()
+                    && state.pending_accounts.is_empty()
+                    && !state.worker_scheduled
+            };
+            if revalidated {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "dispatcher did not revalidate seeded hints after commit generation mismatch"
+            );
+            std::thread::yield_now();
+        }
+        // Dropping `hints_owner` immediately releases all dirty-key summaries even while `batch`
+        // still exists (Weak reference only inside `SpeculativeTrieBatchState`).
+        let weak_check = Arc::downgrade(&hints_owner);
+        drop(hints_owner);
+        assert_eq!(weak_check.strong_count(), 0);
         done.store(true, Ordering::Release);
     }
 }

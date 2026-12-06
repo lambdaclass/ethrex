@@ -117,17 +117,31 @@ impl VerifiedSignerRecord {
     }
 }
 
-/// Opaque, crate-sealed verified canonical transaction digest paired with an immutable snapshot
-/// of the transaction's signed/canonical fields.
+/// Opaque, crate-sealed verified canonical transaction digest (plus sealed verified sender and
+/// canonical-bytes cells) paired with an immutable snapshot of the transaction's signed/canonical
+/// fields.
 ///
 /// External crates can only construct the empty [`Default`] instance; only
-/// [`Transaction::decode_canonical_seeded`] populates it from freshly decoded canonical bytes.
-/// Before reusing the cached digest in `GLOBAL_SIGNER_CACHE`, [`Transaction`] checks that every
-/// canonical field still matches the snapshot (comparing `data: Bytes` in O(1) via refcounted
-/// buffer identity), automatically invalidating the digest if any public field was mutated or if
-/// a digest was copied from another transaction.
+/// [`Transaction::decode_canonical_seeded`] populates it from freshly decoded canonical bytes when
+/// the transaction's list fields fit within the small inline snapshot caps (transactions with
+/// larger access/authorization/blob lists skip seeding so cache hits stay strictly O(1) without
+/// rehashing or cloning large lists). Calldata (`data: Bytes`) is shared in O(1) via refcounted
+/// identity, and because the inner payload is `Arc`-shared, cloning a transaction never
+/// deep-clones the snapshot. Before reusing the cached hash, sender, or canonical bytes,
+/// [`Transaction`] verifies that every canonical field still matches the snapshot, automatically
+/// invalidating all three if any public field was mutated on either the original or a clone.
 #[derive(Clone, Debug, Default)]
-pub struct VerifiedTxDigest(OnceCell<Box<VerifiedTxDigestInner>>);
+pub struct VerifiedTxDigest(OnceCell<VerifiedTxDigestState>);
+
+impl VerifiedTxDigest {
+    #[inline]
+    fn get_snapshot(&self) -> Option<&VerifiedTxDigestInner> {
+        match self.0.get()? {
+            VerifiedTxDigestState::Snapshot(inner) => Some(inner),
+            VerifiedTxDigestState::Uncached => None,
+        }
+    }
+}
 
 impl PartialEq for VerifiedTxDigest {
     fn eq(&self, _other: &Self) -> bool {
@@ -137,10 +151,142 @@ impl PartialEq for VerifiedTxDigest {
 
 impl Eq for VerifiedTxDigest {}
 
+/// Crate-sealed per-transaction hash and optional `GLOBAL_SIGNER_CACHE` hit computed from
+/// validated canonical RLP bytes on payload decode workers. Only carried inside sealed immutable
+/// [`DecodedTransaction`] and [`crate::types::DecodedBlock`] wrappers so hints can never be
+/// forged, reordered, or separated from their decoded transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedTxHint {
+    hash: H256,
+    sender: Option<Address>,
+}
+
+impl DecodedTxHint {
+    pub(crate) fn hash(&self) -> H256 {
+        self.hash
+    }
+
+    pub(crate) fn sender(&self) -> Option<Address> {
+        self.sender
+    }
+}
+
+/// An immutable decoded [`Transaction`] paired in lockstep with its decode-time verified canonical
+/// hash and optional `GLOBAL_SIGNER_CACHE` hit. Exposes no `&mut Transaction` access so the hint
+/// remains permanently valid until consumed into a [`crate::types::DecodedBlock`] or unwrapped via
+/// [`Self::into_tx`].
+#[derive(Clone, Debug)]
+pub struct DecodedTransaction {
+    tx: Transaction,
+    hint: Option<DecodedTxHint>,
+}
+
+impl DecodedTransaction {
+    /// Decodes a canonical transaction from `raw` and, when `crypto` opts into transaction
+    /// caching, computes its verified canonical hash directly from `raw` (including for frame and
+    /// over-cap transactions) and probes `GLOBAL_SIGNER_CACHE` in the same pass.
+    pub fn decode_canonical(
+        raw: &[u8],
+        crypto: &dyn Crypto,
+    ) -> Result<Self, ethrex_rlp::error::RLPDecodeError> {
+        let tx = Transaction::decode_canonical(raw)?;
+        if !Transaction::crypto_allows_tx_cache(crypto) {
+            return Ok(Self { tx, hint: None });
+        }
+        let tx_hash = match &tx {
+            Transaction::LegacyTransaction(_)
+            | Transaction::EIP2930Transaction(_)
+            | Transaction::EIP1559Transaction(_)
+            | Transaction::EIP4844Transaction(_)
+            | Transaction::EIP7702Transaction(_) => {
+                debug_assert!({
+                    let mut fresh = Vec::with_capacity(raw.len());
+                    tx.encode_canonical(&mut fresh);
+                    fresh.as_slice() == raw
+                });
+                H256(crypto.keccak256(raw))
+            }
+            Transaction::FeeTokenTransaction(_)
+            | Transaction::FrameTransaction(_)
+            | Transaction::PrivilegedL2Transaction(_) => tx.compute_verified_hash(crypto),
+        };
+        let seeded_sender = match &tx {
+            Transaction::FrameTransaction(inner) => Some(inner.sender),
+            Transaction::PrivilegedL2Transaction(inner) => Some(inner.from),
+            _ if crypto.uses_global_recovery_cache() => {
+                Transaction::lookup_global_signer_cache(tx_hash)
+            }
+            _ => None,
+        };
+        match &tx {
+            Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_) => {}
+            _ if tx.can_snapshot_inline() => {
+                tx.seed_verified_digest(tx_hash, seeded_sender);
+            }
+            _ => {
+                // Over-cap list fields: keep the `Transaction` itself in explicit uncached mode so
+                // standalone post-decode field mutations never leave stale cached values, while
+                // keeping the immutable decode-time hint sealed inside `DecodedTransaction` /
+                // `DecodedBlock`.
+                tx.mark_verified_digest_uncached();
+            }
+        }
+        Ok(Self {
+            tx,
+            hint: Some(DecodedTxHint {
+                hash: tx_hash,
+                sender: seeded_sender,
+            }),
+        })
+    }
+
+    pub fn tx(&self) -> &Transaction {
+        &self.tx
+    }
+
+    pub fn into_tx(self) -> Transaction {
+        self.tx
+    }
+
+    pub(crate) fn into_parts(self) -> (Transaction, Option<DecodedTxHint>) {
+        (self.tx, self.hint)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum VerifiedTxDigestState {
+    Snapshot(std::sync::Arc<VerifiedTxDigestInner>),
+    /// Transaction decoded via `decode_canonical_seeded` whose list fields exceeded the inline
+    /// snapshot caps: bypasses `inner_hash`, `sender_cache`, and `cached_canonical` consistently
+    /// so post-decode field mutations can never make hash, RLP bytes, or sender disagree while
+    /// avoiding O(N) list rehashing/cloning on cache hits.
+    Uncached,
+}
+
 #[derive(Clone, Debug)]
 struct VerifiedTxDigestInner {
     hash: H256,
+    verified_sender: OnceCell<Address>,
+    verified_canonical: OnceCell<Vec<u8>>,
     snapshot: VerifiedTxSnapshot,
+}
+
+const MAX_INLINE_SNAPSHOT_LIST_ENTRIES: usize = 16;
+const MAX_INLINE_SNAPSHOT_ACCESS_LIST_KEYS: usize = 64;
+
+#[inline]
+fn access_list_fits_inline_snapshot(al: &AccessList) -> bool {
+    if al.len() > MAX_INLINE_SNAPSHOT_LIST_ENTRIES {
+        return false;
+    }
+    let mut total_keys = 0usize;
+    for (_, keys) in al {
+        total_keys = total_keys.saturating_add(keys.len());
+        if total_keys > MAX_INLINE_SNAPSHOT_ACCESS_LIST_KEYS {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone, Debug)]
@@ -872,9 +1018,19 @@ impl Transaction {
         }
     }
 
-    /// Returns a reference to the `cached_canonical` cell for non-legacy
-    /// transaction types, or `None` for legacy transactions.
+    /// Returns a reference to the canonical-bytes cache cell for non-legacy transaction types.
+    /// For seeded transactions, returns the sealed `verified_canonical` cell (never trusting the
+    /// public caller-writable `cached_canonical` cell, and returning `None` if any field was
+    /// mutated after decode); for unseeded non-legacy transactions, returns `cached_canonical`.
     fn cached_canonical_cell(&self) -> Option<&OnceCell<Vec<u8>>> {
+        if matches!(self, Transaction::LegacyTransaction(_)) {
+            return None;
+        }
+        if self.has_verified_digest() {
+            return self
+                .verified_decoded_inner()
+                .map(|inner| &inner.verified_canonical);
+        }
         match self {
             Transaction::LegacyTransaction(_) => None,
             Transaction::EIP2930Transaction(t) => Some(&t.cached_canonical),
@@ -1624,9 +1780,18 @@ impl Transaction {
                 unreachable!()
             }
         };
-        // On zkVM, the global LRU is compiled out and only the per-tx `sender_cache` is used.
+        // On zkVM, the global LRU is compiled out and only snapshot-checked / per-tx caching is used.
         #[cfg(target_os = "zkvm")]
         {
+            if let Some(inner) = self.verified_decoded_inner() {
+                return inner
+                    .verified_sender
+                    .get_or_try_init(|| self.compute_sender(crypto))
+                    .copied();
+            }
+            if self.has_verified_digest() {
+                return self.compute_sender(crypto);
+            }
             return sender_cache
                 .get_or_try_init(|| self.compute_sender(crypto))
                 .copied();
@@ -1634,27 +1799,70 @@ impl Transaction {
         #[cfg(not(target_os = "zkvm"))]
         {
             if !crypto.uses_global_recovery_cache() {
+                if let Some(inner) = self.verified_decoded_inner() {
+                    return inner
+                        .verified_sender
+                        .get_or_try_init(|| self.compute_sender(crypto))
+                        .copied();
+                }
+                if self.has_verified_digest() {
+                    return self.compute_sender(crypto);
+                }
                 return sender_cache
                     .get_or_try_init(|| self.compute_sender(crypto))
                     .copied();
             }
+            // For transactions decoded via `decode_canonical_seeded`, keep both the cached hash
+            // and the recovered sender strictly inside the snapshot-checked `VerifiedTxDigestInner`
+            // (never populating the unchecked `sender_cache` cell), so mutating any signed or
+            // canonical field on either the original or a clone invalidates `sender()` cleanly.
+            if let Some(inner) = self.verified_decoded_inner() {
+                return inner
+                    .verified_sender
+                    .get_or_try_init(|| {
+                        let tx_hash = inner.hash;
+                        let shard = signer_cache_shard(&tx_hash);
+                        let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(addr) = cache.get(&tx_hash) {
+                            return Ok(addr);
+                        }
+                        drop(cache);
+                        let sender = self.compute_sender(crypto)?;
+                        shard
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert_probationary(tx_hash, sender);
+                        Ok(sender)
+                    })
+                    .copied();
+            }
+            if self.has_verified_digest() {
+                // Seeded transaction whose fields were mutated after decode: bypass the unchecked
+                // `sender_cache` and compute fresh from current fields.
+                let tx_hash = self.compute_verified_hash(crypto);
+                let shard = signer_cache_shard(&tx_hash);
+                let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(addr) = cache.get(&tx_hash) {
+                    return Ok(addr);
+                }
+                drop(cache);
+                let sender = self.compute_sender(crypto)?;
+                shard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert_probationary(tx_hash, sender);
+                return Ok(sender);
+            }
             sender_cache
                 .get_or_try_init(|| {
-                    // Reuse the crate-sealed verified decoded digest when all canonical fields
-                    // still match its snapshot (O(1) on payload misses), falling back to fresh
-                    // canonical encoding + hashing if unseeded or mutated — never trusting
-                    // caller-writable `inner_hash` or `cached_canonical` cells.
-                    let tx_hash = self.verified_hash(crypto);
+                    let tx_hash = self.compute_verified_hash(crypto);
                     let shard = signer_cache_shard(&tx_hash);
-                    // Fast path: check process-level sharded signer cache
                     let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(addr) = cache.get(&tx_hash) {
                         return Ok(addr);
                     }
                     drop(cache);
-                    // Slow path: actual secp256k1 recovery
                     let sender = self.compute_sender(crypto)?;
-                    // Store in global cache probationary tier for future lookups
                     shard
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2046,31 +2254,69 @@ impl Transaction {
     }
 
     fn compute_hash(&self, crypto: &dyn Crypto) -> H256 {
-        if let Transaction::PrivilegedL2Transaction(tx) = self {
-            return tx.get_privileged_hash().unwrap_or_default();
-        }
-        H256(crypto.keccak256(&self.encode_canonical_to_vec()))
+        self.compute_verified_hash(crypto)
     }
 
     /// Computes the transaction hash directly from freshly encoded canonical fields, bypassing
-    /// caller-writable `inner_hash` and `cached_canonical` cells so `GLOBAL_SIGNER_CACHE` lookups
-    /// and promotions are always bound to this transaction's own signed payload.
+    /// caller-writable `inner_hash` and `cached_canonical` cells so `GLOBAL_SIGNER_CACHE` lookups,
+    /// custom crypto providers, and post-mutation hash recomputation are always bound to this
+    /// transaction's own current fields.
     fn compute_verified_hash(&self, crypto: &dyn Crypto) -> H256 {
         if let Transaction::PrivilegedL2Transaction(tx) = self {
             return tx.get_privileged_hash().unwrap_or_default();
         }
-        let mut buf = Vec::with_capacity(self.encode_canonical_len());
+        let mut buf = Vec::with_capacity(192);
         self.encode_canonical(&mut buf);
         H256(crypto.keccak256(&buf))
     }
 
-    /// Returns the sealed decoded canonical digest if populated and every signed/canonical field
-    /// still matches its immutable snapshot (automatically invalidating on any field mutation or
-    /// cross-transaction digest copy).
-    fn verified_decoded_hash(&self) -> Option<H256> {
+    /// Returns `true` iff this transaction's list fields fit within the small inline snapshot caps
+    /// so `verified_digest` can validate field equality in bounded O(1) without rehashing or
+    /// cloning large access/authorization/blob lists.
+    fn can_snapshot_inline(&self) -> bool {
+        match self {
+            Transaction::LegacyTransaction(_) => true,
+            Transaction::EIP2930Transaction(tx) => {
+                access_list_fits_inline_snapshot(&tx.access_list)
+            }
+            Transaction::EIP1559Transaction(tx) => {
+                access_list_fits_inline_snapshot(&tx.access_list)
+            }
+            Transaction::EIP4844Transaction(tx) => {
+                access_list_fits_inline_snapshot(&tx.access_list)
+                    && tx.blob_versioned_hashes.len() <= MAX_INLINE_SNAPSHOT_LIST_ENTRIES
+            }
+            Transaction::EIP7702Transaction(tx) => {
+                access_list_fits_inline_snapshot(&tx.access_list)
+                    && tx.authorization_list.len() <= MAX_INLINE_SNAPSHOT_LIST_ENTRIES
+            }
+            Transaction::FeeTokenTransaction(tx) => {
+                access_list_fits_inline_snapshot(&tx.access_list)
+            }
+            Transaction::PrivilegedL2Transaction(_) | Transaction::FrameTransaction(_) => false,
+        }
+    }
+
+    #[inline]
+    fn has_verified_digest(&self) -> bool {
+        match self {
+            Transaction::LegacyTransaction(tx) => tx.verified_digest.0.get().is_some(),
+            Transaction::EIP2930Transaction(tx) => tx.verified_digest.0.get().is_some(),
+            Transaction::EIP1559Transaction(tx) => tx.verified_digest.0.get().is_some(),
+            Transaction::EIP4844Transaction(tx) => tx.verified_digest.0.get().is_some(),
+            Transaction::EIP7702Transaction(tx) => tx.verified_digest.0.get().is_some(),
+            Transaction::FeeTokenTransaction(tx) => tx.verified_digest.0.get().is_some(),
+            Transaction::PrivilegedL2Transaction(_) | Transaction::FrameTransaction(_) => false,
+        }
+    }
+
+    /// Returns a reference to the sealed [`VerifiedTxDigestInner`] iff populated and every
+    /// signed/canonical field still matches its immutable snapshot (automatically invalidating on
+    /// any field mutation or cross-transaction digest copy).
+    fn verified_decoded_inner(&self) -> Option<&VerifiedTxDigestInner> {
         match self {
             Transaction::LegacyTransaction(tx) => {
-                let inner = tx.verified_digest.0.get()?;
+                let inner = tx.verified_digest.get_snapshot()?;
                 match &inner.snapshot {
                     VerifiedTxSnapshot::Legacy {
                         nonce,
@@ -2092,13 +2338,13 @@ impl Transaction {
                         && tx.r == *r
                         && tx.s == *s =>
                     {
-                        Some(inner.hash)
+                        Some(inner)
                     }
                     _ => None,
                 }
             }
             Transaction::EIP2930Transaction(tx) => {
-                let inner = tx.verified_digest.0.get()?;
+                let inner = tx.verified_digest.get_snapshot()?;
                 match &inner.snapshot {
                     VerifiedTxSnapshot::EIP2930 {
                         chain_id,
@@ -2124,13 +2370,13 @@ impl Transaction {
                         && tx.signature_r == *signature_r
                         && tx.signature_s == *signature_s =>
                     {
-                        Some(inner.hash)
+                        Some(inner)
                     }
                     _ => None,
                 }
             }
             Transaction::EIP1559Transaction(tx) => {
-                let inner = tx.verified_digest.0.get()?;
+                let inner = tx.verified_digest.get_snapshot()?;
                 match &inner.snapshot {
                     VerifiedTxSnapshot::EIP1559 {
                         chain_id,
@@ -2158,13 +2404,13 @@ impl Transaction {
                         && tx.signature_r == *signature_r
                         && tx.signature_s == *signature_s =>
                     {
-                        Some(inner.hash)
+                        Some(inner)
                     }
                     _ => None,
                 }
             }
             Transaction::EIP4844Transaction(tx) => {
-                let inner = tx.verified_digest.0.get()?;
+                let inner = tx.verified_digest.get_snapshot()?;
                 match &inner.snapshot {
                     VerifiedTxSnapshot::EIP4844 {
                         chain_id,
@@ -2196,13 +2442,13 @@ impl Transaction {
                         && tx.signature_r == *signature_r
                         && tx.signature_s == *signature_s =>
                     {
-                        Some(inner.hash)
+                        Some(inner)
                     }
                     _ => None,
                 }
             }
             Transaction::EIP7702Transaction(tx) => {
-                let inner = tx.verified_digest.0.get()?;
+                let inner = tx.verified_digest.get_snapshot()?;
                 match &inner.snapshot {
                     VerifiedTxSnapshot::EIP7702 {
                         chain_id,
@@ -2232,13 +2478,13 @@ impl Transaction {
                         && tx.signature_r == *signature_r
                         && tx.signature_s == *signature_s =>
                     {
-                        Some(inner.hash)
+                        Some(inner)
                     }
                     _ => None,
                 }
             }
             Transaction::FeeTokenTransaction(tx) => {
-                let inner = tx.verified_digest.0.get()?;
+                let inner = tx.verified_digest.get_snapshot()?;
                 match &inner.snapshot {
                     VerifiedTxSnapshot::FeeToken {
                         chain_id,
@@ -2268,7 +2514,7 @@ impl Transaction {
                         && tx.signature_r == *signature_r
                         && tx.signature_s == *signature_s =>
                     {
-                        Some(inner.hash)
+                        Some(inner)
                     }
                     _ => None,
                 }
@@ -2277,125 +2523,197 @@ impl Transaction {
         }
     }
 
-    /// Seeds the crate-sealed `verified_digest` from a hash computed directly over canonical bytes
-    /// inside `decode_canonical_seeded`, capturing a lightweight field snapshot (O(1) refcounted
-    /// `Bytes::clone()` for calldata) so subsequent `sender()` recovery on a signer-cache miss
-    /// avoids re-encoding and rehashing while invalidating automatically on any field mutation.
-    fn seed_verified_digest(&self, hash: H256) {
+    fn mark_verified_digest_uncached(&self) {
         match self {
             Transaction::LegacyTransaction(tx) => {
-                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
-                    hash,
-                    snapshot: VerifiedTxSnapshot::Legacy {
-                        nonce: tx.nonce,
-                        gas_price: tx.gas_price,
-                        gas: tx.gas,
-                        to: tx.to.clone(),
-                        value: tx.value,
-                        data: tx.data.clone(),
-                        v: tx.v,
-                        r: tx.r,
-                        s: tx.s,
-                    },
-                }));
+                let _ = tx.verified_digest.0.set(VerifiedTxDigestState::Uncached);
             }
             Transaction::EIP2930Transaction(tx) => {
-                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
-                    hash,
-                    snapshot: VerifiedTxSnapshot::EIP2930 {
-                        chain_id: tx.chain_id,
-                        nonce: tx.nonce,
-                        gas_price: tx.gas_price,
-                        gas_limit: tx.gas_limit,
-                        to: tx.to.clone(),
-                        value: tx.value,
-                        data: tx.data.clone(),
-                        access_list: tx.access_list.clone(),
-                        signature_y_parity: tx.signature_y_parity,
-                        signature_r: tx.signature_r,
-                        signature_s: tx.signature_s,
-                    },
-                }));
+                let _ = tx.verified_digest.0.set(VerifiedTxDigestState::Uncached);
             }
             Transaction::EIP1559Transaction(tx) => {
-                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
-                    hash,
-                    snapshot: VerifiedTxSnapshot::EIP1559 {
-                        chain_id: tx.chain_id,
-                        nonce: tx.nonce,
-                        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                        max_fee_per_gas: tx.max_fee_per_gas,
-                        gas_limit: tx.gas_limit,
-                        to: tx.to.clone(),
-                        value: tx.value,
-                        data: tx.data.clone(),
-                        access_list: tx.access_list.clone(),
-                        signature_y_parity: tx.signature_y_parity,
-                        signature_r: tx.signature_r,
-                        signature_s: tx.signature_s,
-                    },
-                }));
+                let _ = tx.verified_digest.0.set(VerifiedTxDigestState::Uncached);
             }
             Transaction::EIP4844Transaction(tx) => {
-                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
-                    hash,
-                    snapshot: VerifiedTxSnapshot::EIP4844 {
-                        chain_id: tx.chain_id,
-                        nonce: tx.nonce,
-                        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                        max_fee_per_gas: tx.max_fee_per_gas,
-                        gas: tx.gas,
-                        to: tx.to,
-                        value: tx.value,
-                        data: tx.data.clone(),
-                        access_list: tx.access_list.clone(),
-                        max_fee_per_blob_gas: tx.max_fee_per_blob_gas,
-                        blob_versioned_hashes: tx.blob_versioned_hashes.clone(),
-                        signature_y_parity: tx.signature_y_parity,
-                        signature_r: tx.signature_r,
-                        signature_s: tx.signature_s,
-                    },
-                }));
+                let _ = tx.verified_digest.0.set(VerifiedTxDigestState::Uncached);
             }
             Transaction::EIP7702Transaction(tx) => {
-                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
-                    hash,
-                    snapshot: VerifiedTxSnapshot::EIP7702 {
-                        chain_id: tx.chain_id,
-                        nonce: tx.nonce,
-                        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                        max_fee_per_gas: tx.max_fee_per_gas,
-                        gas_limit: tx.gas_limit,
-                        to: tx.to,
-                        value: tx.value,
-                        data: tx.data.clone(),
-                        access_list: tx.access_list.clone(),
-                        authorization_list: tx.authorization_list.clone(),
-                        signature_y_parity: tx.signature_y_parity,
-                        signature_r: tx.signature_r,
-                        signature_s: tx.signature_s,
-                    },
-                }));
+                let _ = tx.verified_digest.0.set(VerifiedTxDigestState::Uncached);
             }
             Transaction::FeeTokenTransaction(tx) => {
-                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
-                    hash,
-                    snapshot: VerifiedTxSnapshot::FeeToken {
-                        chain_id: tx.chain_id,
-                        nonce: tx.nonce,
-                        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                        max_fee_per_gas: tx.max_fee_per_gas,
-                        gas_limit: tx.gas_limit,
-                        to: tx.to.clone(),
-                        value: tx.value,
-                        data: tx.data.clone(),
-                        access_list: tx.access_list.clone(),
-                        fee_token: tx.fee_token,
-                        signature_y_parity: tx.signature_y_parity,
-                        signature_r: tx.signature_r,
-                        signature_s: tx.signature_s,
-                    },
-                }));
+                let _ = tx.verified_digest.0.set(VerifiedTxDigestState::Uncached);
+            }
+            Transaction::PrivilegedL2Transaction(_) | Transaction::FrameTransaction(_) => {}
+        }
+    }
+
+    /// Seeds the crate-sealed `verified_digest` from a hash computed directly over canonical bytes
+    /// inside `decode_canonical_seeded` (plus optional `GLOBAL_SIGNER_CACHE` hit), capturing a
+    /// bounded `Arc`-shared field snapshot so subsequent `hash()`, `sender()`, and canonical-byte
+    /// calls avoid re-encoding, rehashing, and ECDSA while automatically invalidating if any field
+    /// mutates.
+    fn seed_verified_digest(&self, hash: H256, seeded_sender: Option<Address>) {
+        let verified_sender = OnceCell::new();
+        if let Some(addr) = seeded_sender {
+            let _ = verified_sender.set(addr);
+        }
+        let verified_canonical = OnceCell::new();
+        match self {
+            Transaction::LegacyTransaction(tx) => {
+                let _ =
+                    tx.verified_digest
+                        .0
+                        .set(VerifiedTxDigestState::Snapshot(std::sync::Arc::new(
+                            VerifiedTxDigestInner {
+                                hash,
+                                verified_sender,
+                                verified_canonical,
+                                snapshot: VerifiedTxSnapshot::Legacy {
+                                    nonce: tx.nonce,
+                                    gas_price: tx.gas_price,
+                                    gas: tx.gas,
+                                    to: tx.to.clone(),
+                                    value: tx.value,
+                                    data: tx.data.clone(),
+                                    v: tx.v,
+                                    r: tx.r,
+                                    s: tx.s,
+                                },
+                            },
+                        )));
+            }
+            Transaction::EIP2930Transaction(tx) => {
+                let _ =
+                    tx.verified_digest
+                        .0
+                        .set(VerifiedTxDigestState::Snapshot(std::sync::Arc::new(
+                            VerifiedTxDigestInner {
+                                hash,
+                                verified_sender,
+                                verified_canonical,
+                                snapshot: VerifiedTxSnapshot::EIP2930 {
+                                    chain_id: tx.chain_id,
+                                    nonce: tx.nonce,
+                                    gas_price: tx.gas_price,
+                                    gas_limit: tx.gas_limit,
+                                    to: tx.to.clone(),
+                                    value: tx.value,
+                                    data: tx.data.clone(),
+                                    access_list: tx.access_list.clone(),
+                                    signature_y_parity: tx.signature_y_parity,
+                                    signature_r: tx.signature_r,
+                                    signature_s: tx.signature_s,
+                                },
+                            },
+                        )));
+            }
+            Transaction::EIP1559Transaction(tx) => {
+                let _ =
+                    tx.verified_digest
+                        .0
+                        .set(VerifiedTxDigestState::Snapshot(std::sync::Arc::new(
+                            VerifiedTxDigestInner {
+                                hash,
+                                verified_sender,
+                                verified_canonical,
+                                snapshot: VerifiedTxSnapshot::EIP1559 {
+                                    chain_id: tx.chain_id,
+                                    nonce: tx.nonce,
+                                    max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+                                    max_fee_per_gas: tx.max_fee_per_gas,
+                                    gas_limit: tx.gas_limit,
+                                    to: tx.to.clone(),
+                                    value: tx.value,
+                                    data: tx.data.clone(),
+                                    access_list: tx.access_list.clone(),
+                                    signature_y_parity: tx.signature_y_parity,
+                                    signature_r: tx.signature_r,
+                                    signature_s: tx.signature_s,
+                                },
+                            },
+                        )));
+            }
+            Transaction::EIP4844Transaction(tx) => {
+                let _ =
+                    tx.verified_digest
+                        .0
+                        .set(VerifiedTxDigestState::Snapshot(std::sync::Arc::new(
+                            VerifiedTxDigestInner {
+                                hash,
+                                verified_sender,
+                                verified_canonical,
+                                snapshot: VerifiedTxSnapshot::EIP4844 {
+                                    chain_id: tx.chain_id,
+                                    nonce: tx.nonce,
+                                    max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+                                    max_fee_per_gas: tx.max_fee_per_gas,
+                                    gas: tx.gas,
+                                    to: tx.to,
+                                    value: tx.value,
+                                    data: tx.data.clone(),
+                                    access_list: tx.access_list.clone(),
+                                    max_fee_per_blob_gas: tx.max_fee_per_blob_gas,
+                                    blob_versioned_hashes: tx.blob_versioned_hashes.clone(),
+                                    signature_y_parity: tx.signature_y_parity,
+                                    signature_r: tx.signature_r,
+                                    signature_s: tx.signature_s,
+                                },
+                            },
+                        )));
+            }
+            Transaction::EIP7702Transaction(tx) => {
+                let _ =
+                    tx.verified_digest
+                        .0
+                        .set(VerifiedTxDigestState::Snapshot(std::sync::Arc::new(
+                            VerifiedTxDigestInner {
+                                hash,
+                                verified_sender,
+                                verified_canonical,
+                                snapshot: VerifiedTxSnapshot::EIP7702 {
+                                    chain_id: tx.chain_id,
+                                    nonce: tx.nonce,
+                                    max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+                                    max_fee_per_gas: tx.max_fee_per_gas,
+                                    gas_limit: tx.gas_limit,
+                                    to: tx.to,
+                                    value: tx.value,
+                                    data: tx.data.clone(),
+                                    access_list: tx.access_list.clone(),
+                                    authorization_list: tx.authorization_list.clone(),
+                                    signature_y_parity: tx.signature_y_parity,
+                                    signature_r: tx.signature_r,
+                                    signature_s: tx.signature_s,
+                                },
+                            },
+                        )));
+            }
+            Transaction::FeeTokenTransaction(tx) => {
+                let _ =
+                    tx.verified_digest
+                        .0
+                        .set(VerifiedTxDigestState::Snapshot(std::sync::Arc::new(
+                            VerifiedTxDigestInner {
+                                hash,
+                                verified_sender,
+                                verified_canonical,
+                                snapshot: VerifiedTxSnapshot::FeeToken {
+                                    chain_id: tx.chain_id,
+                                    nonce: tx.nonce,
+                                    max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+                                    max_fee_per_gas: tx.max_fee_per_gas,
+                                    gas_limit: tx.gas_limit,
+                                    to: tx.to.clone(),
+                                    value: tx.value,
+                                    data: tx.data.clone(),
+                                    access_list: tx.access_list.clone(),
+                                    fee_token: tx.fee_token,
+                                    signature_y_parity: tx.signature_y_parity,
+                                    signature_r: tx.signature_r,
+                                    signature_s: tx.signature_s,
+                                },
+                            },
+                        )));
             }
             Transaction::PrivilegedL2Transaction(_) | Transaction::FrameTransaction(_) => {}
         }
@@ -2406,19 +2724,27 @@ impl Transaction {
     /// its snapshot, otherwise computes the hash from freshly encoded canonical bytes.
     fn verified_hash(&self, crypto: &dyn Crypto) -> H256 {
         if Self::crypto_allows_tx_cache(crypto)
-            && let Some(hash) = self.verified_decoded_hash()
+            && let Some(inner) = self.verified_decoded_inner()
         {
-            return hash;
+            return inner.hash;
         }
         self.compute_verified_hash(crypto)
     }
 
     pub fn hash(&self, crypto: &dyn Crypto) -> H256 {
-        // Providers that opt out of native/host caching bypass the shared `inner_hash` cell on
-        // every target (host and zkVM) so a custom `keccak256` implementation cannot inherit or
-        // poison another provider's cached hash.
+        // Providers that opt out of native/host caching bypass shared cells on every target
+        // (host and zkVM) so a custom `keccak256` implementation cannot inherit or poison another
+        // provider's cached hash.
         if !Self::crypto_allows_tx_cache(crypto) {
             return self.compute_hash(crypto);
+        }
+        if let Some(inner) = self.verified_decoded_inner() {
+            return inner.hash;
+        }
+        if self.has_verified_digest() {
+            // Seeded transaction whose fields were mutated after decode: compute freshly from
+            // current fields without consulting `inner_hash` or `cached_canonical`.
+            return self.compute_verified_hash(crypto);
         }
         let inner_hash = match self {
             Transaction::LegacyTransaction(tx) => &tx.inner_hash,
@@ -2430,92 +2756,177 @@ impl Transaction {
             Transaction::FeeTokenTransaction(tx) => &tx.inner_hash,
             Transaction::FrameTransaction(tx) => &tx.inner_hash,
         };
-
-        *inner_hash.get_or_init(|| self.compute_hash(crypto))
+        *inner_hash.get_or_init(|| self.compute_verified_hash(crypto))
     }
 
     /// Decodes a canonical transaction from `raw` and, when `crypto` opts into transaction
-    /// caching, seeds `inner_hash` from the exact decoded bytes and (on host builds with
-    /// `uses_global_recovery_cache`) probes `GLOBAL_SIGNER_CACHE` to populate `sender_cache`
-    /// without performing ECDSA recovery. Combining decode and seeding guarantees the cached hash
-    /// and sender lookup are cryptographically bound to the decoded transaction.
+    /// caching, seeds `verified_digest` with the canonical hash computed from `raw` plus any
+    /// `GLOBAL_SIGNER_CACHE` sender hit (never writing directly into `inner_hash` or
+    /// `sender_cache`, so mutating any signed or canonical field afterward on either the original
+    /// or a clone automatically invalidates both the seeded hash and seeded sender).
     pub fn decode_canonical_seeded(
         raw: &[u8],
         crypto: &dyn Crypto,
     ) -> Result<Self, ethrex_rlp::error::RLPDecodeError> {
-        let tx = Self::decode_canonical(raw)?;
+        DecodedTransaction::decode_canonical(raw, crypto).map(DecodedTransaction::into_tx)
+    }
+
+    /// True iff this transaction was decoded via `decode_canonical_seeded*` in uncached mode or
+    /// its seeded snapshot was invalidated by post-decode mutation.
+    pub fn is_verified_digest_uncached(&self) -> bool {
+        self.has_verified_digest() && self.verified_decoded_inner().is_none()
+    }
+
+    /// Crate-sealed helper used by [`crate::types::DecodedBlock`]: probes `GLOBAL_SIGNER_CACHE`
+    /// using a sealed decode-time verified hash without re-encoding `self`, strictly checking
+    /// `crypto` cache eligibility BEFORE returning any embedded sender or reading the global cache.
+    pub(crate) fn probe_global_signer_cache_verified_hash(
+        &self,
+        verified_hash: H256,
+        embedded_sender: Option<Address>,
+        crypto: &dyn Crypto,
+    ) -> Option<Address> {
+        match self {
+            Transaction::PrivilegedL2Transaction(tx) => return Some(tx.from),
+            Transaction::FrameTransaction(tx) => return Some(tx.sender),
+            _ => {}
+        }
+        if !Self::crypto_allows_tx_cache(crypto) || !crypto.uses_global_recovery_cache() {
+            return None;
+        }
+        if let Some(sender) = embedded_sender {
+            return Some(sender);
+        }
+        let sender = Self::lookup_global_signer_cache(verified_hash)?;
+        if let Some(inner) = self.verified_decoded_inner() {
+            let _ = inner.verified_sender.set(sender);
+        }
+        Some(sender)
+    }
+
+    /// Crate-sealed helper used by [`crate::types::DecodedBlock`]: resolves the transaction sender
+    /// using a sealed decode-time verified hash, probing AND populating `GLOBAL_SIGNER_CACHE` on a
+    /// miss without re-encoding or re-hashing canonical transaction bytes.
+    pub(crate) fn recover_sender_with_verified_hash(
+        &self,
+        verified_hash: H256,
+        embedded_sender: Option<Address>,
+        crypto: &dyn Crypto,
+    ) -> Result<Address, CryptoError> {
+        match self {
+            Transaction::PrivilegedL2Transaction(tx) => return Ok(tx.from),
+            Transaction::FrameTransaction(tx) => return Ok(tx.sender),
+            _ => {}
+        }
         if !Self::crypto_allows_tx_cache(crypto) {
-            return Ok(tx);
+            return self.compute_sender(crypto);
         }
-        match &tx {
-            Transaction::LegacyTransaction(inner) => {
-                debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
-                let tx_hash = *inner.inner_hash.get_or_init(|| H256(crypto.keccak256(raw)));
-                if crypto.uses_global_recovery_cache()
-                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
-                {
-                    tx.seed_verified_digest(tx_hash);
-                }
-            }
-            Transaction::EIP2930Transaction(inner) => {
-                debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
-                let tx_hash = *inner.inner_hash.get_or_init(|| H256(crypto.keccak256(raw)));
-                if crypto.uses_global_recovery_cache()
-                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
-                {
-                    tx.seed_verified_digest(tx_hash);
-                }
-            }
-            Transaction::EIP1559Transaction(inner) => {
-                debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
-                let tx_hash = *inner.inner_hash.get_or_init(|| H256(crypto.keccak256(raw)));
-                if crypto.uses_global_recovery_cache()
-                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
-                {
-                    tx.seed_verified_digest(tx_hash);
-                }
-            }
-            Transaction::EIP4844Transaction(inner) => {
-                debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
-                let tx_hash = *inner.inner_hash.get_or_init(|| H256(crypto.keccak256(raw)));
-                if crypto.uses_global_recovery_cache()
-                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
-                {
-                    tx.seed_verified_digest(tx_hash);
-                }
-            }
-            Transaction::EIP7702Transaction(inner) => {
-                debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
-                let tx_hash = *inner.inner_hash.get_or_init(|| H256(crypto.keccak256(raw)));
-                if crypto.uses_global_recovery_cache()
-                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
-                {
-                    tx.seed_verified_digest(tx_hash);
-                }
-            }
-            Transaction::FeeTokenTransaction(inner) => {
-                let tx_hash = *inner
-                    .inner_hash
-                    .get_or_init(|| tx.compute_verified_hash(crypto));
-                if crypto.uses_global_recovery_cache()
-                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
-                {
-                    tx.seed_verified_digest(tx_hash);
-                }
-            }
-            Transaction::FrameTransaction(inner) => {
-                let _ = inner
-                    .inner_hash
-                    .get_or_init(|| tx.compute_verified_hash(crypto));
-            }
-            Transaction::PrivilegedL2Transaction(_) => {}
+        if let Some(sender) = self.cached_sender() {
+            return Ok(sender);
         }
-        Ok(tx)
+        #[cfg(target_os = "zkvm")]
+        {
+            let _ = (verified_hash, embedded_sender);
+            self.compute_sender(crypto)
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            if crypto.uses_global_recovery_cache() {
+                if let Some(sender) = embedded_sender {
+                    if let Some(inner) = self.verified_decoded_inner() {
+                        let _ = inner.verified_sender.set(sender);
+                    }
+                    return Ok(sender);
+                }
+                let shard = signer_cache_shard(&verified_hash);
+                let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(addr) = cache.get(&verified_hash) {
+                    drop(cache);
+                    if let Some(inner) = self.verified_decoded_inner() {
+                        let _ = inner.verified_sender.set(addr);
+                    }
+                    return Ok(addr);
+                }
+                drop(cache);
+                let sender = self.compute_sender(crypto)?;
+                shard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert_probationary(verified_hash, sender);
+                if let Some(inner) = self.verified_decoded_inner() {
+                    let _ = inner.verified_sender.set(sender);
+                }
+                Ok(sender)
+            } else {
+                let sender = self.compute_sender(crypto)?;
+                if let Some(inner) = self.verified_decoded_inner() {
+                    let _ = inner.verified_sender.set(sender);
+                }
+                Ok(sender)
+            }
+        }
+    }
+
+    /// Recovers the transaction sender and, for over-cap `Uncached` transactions without a sealed
+    /// [`crate::types::DecodedBlock`], also returns the verified canonical hash computed during
+    /// the single `GLOBAL_SIGNER_CACHE` probe so block-scoped caches do not re-encode or re-hash.
+    pub fn sender_and_verified_hash(
+        &self,
+        crypto: &dyn Crypto,
+    ) -> Result<(Address, Option<H256>), CryptoError> {
+        if !Self::crypto_allows_tx_cache(crypto)
+            || !self.is_verified_digest_uncached()
+            || matches!(
+                self,
+                Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_)
+            )
+        {
+            return self.sender(crypto).map(|s| (s, None));
+        }
+        #[cfg(target_os = "zkvm")]
+        {
+            self.compute_sender(crypto).map(|s| (s, None))
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            let tx_hash = self.compute_verified_hash(crypto);
+            if crypto.uses_global_recovery_cache() {
+                let shard = signer_cache_shard(&tx_hash);
+                let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(addr) = cache.get(&tx_hash) {
+                    return Ok((addr, Some(tx_hash)));
+                }
+                drop(cache);
+                let sender = self.compute_sender(crypto)?;
+                shard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert_probationary(tx_hash, sender);
+                Ok((sender, Some(tx_hash)))
+            } else {
+                self.compute_sender(crypto).map(|s| (s, Some(tx_hash)))
+            }
+        }
+    }
+
+    fn lookup_global_signer_cache(tx_hash: H256) -> Option<Address> {
+        #[cfg(target_os = "zkvm")]
+        {
+            let _ = tx_hash;
+            None
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            let shard = signer_cache_shard(&tx_hash);
+            let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&tx_hash)
+        }
     }
 
     /// Private helper: probes `GLOBAL_SIGNER_CACHE` for a verified `tx_hash` already bound to
-    /// `self` and, on a hit, populates `sender_cache` without performing ECDSA recovery. Returns
-    /// `true` iff `sender_cache` is populated on return.
+    /// `self` and, on a hit, populates the appropriate verified cell (`verified_sender` on a
+    /// matching seeded snapshot, `sender_cache` on an unseeded transaction, never caching on a
+    /// mutated snapshot) without performing ECDSA recovery.
     fn seed_sender_from_global_cache_inner(&self, tx_hash: H256) -> bool {
         #[cfg(target_os = "zkvm")]
         {
@@ -2524,6 +2935,19 @@ impl Transaction {
         }
         #[cfg(not(target_os = "zkvm"))]
         {
+            if let Some(inner) = self.verified_decoded_inner() {
+                if inner.verified_sender.get().is_some() {
+                    return true;
+                }
+                if let Some(addr) = Self::lookup_global_signer_cache(tx_hash) {
+                    let _ = inner.verified_sender.set(addr);
+                    return true;
+                }
+                return false;
+            }
+            if self.has_verified_digest() {
+                return false;
+            }
             let sender_cache = match self {
                 Transaction::LegacyTransaction(tx) => &tx.sender_cache,
                 Transaction::EIP2930Transaction(tx) => &tx.sender_cache,
@@ -2538,12 +2962,7 @@ impl Transaction {
             if sender_cache.get().is_some() {
                 return true;
             }
-            let shard = signer_cache_shard(&tx_hash);
-            let hit = {
-                let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
-                cache.get(&tx_hash)
-            };
-            if let Some(addr) = hit {
+            if let Some(addr) = Self::lookup_global_signer_cache(tx_hash) {
                 let _ = sender_cache.set(addr);
                 true
             } else {
@@ -2555,6 +2974,12 @@ impl Transaction {
     /// Returns the transaction's already-cached sender without performing ECDSA recovery,
     /// or the explicit sender for frame and privileged L2 transactions.
     pub fn cached_sender(&self) -> Option<Address> {
+        if let Some(inner) = self.verified_decoded_inner() {
+            return inner.verified_sender.get().copied();
+        }
+        if self.has_verified_digest() {
+            return None;
+        }
         match self {
             Transaction::LegacyTransaction(tx) => tx.sender_cache.get().copied(),
             Transaction::EIP2930Transaction(tx) => tx.sender_cache.get().copied(),
@@ -2569,9 +2994,11 @@ impl Transaction {
 
     /// Probes `GLOBAL_SIGNER_CACHE` using this transaction's freshly encoded canonical hash
     /// (never trusting caller-writable `inner_hash` / `cached_canonical` cells) and, on a hit,
-    /// populates `sender_cache` without running ECDSA recovery. No-op when `crypto` does not opt
-    /// into host recovery caching, for explicit-sender transactions, or when `sender_cache` is
-    /// already populated.
+    /// populates the verified sender cell (`verified_sender` on a matching seeded snapshot or
+    /// `sender_cache` on an unseeded transaction) without running ECDSA recovery. No-op when
+    /// `crypto` does not opt into host recovery caching, for explicit-sender transactions, when a
+    /// sender is already cached, or when this transaction is in uncached/mutated-snapshot mode
+    /// (skipping canonical encoding and hashing when no local cell can be populated).
     pub fn seed_sender_from_global_cache_verified(&self, crypto: &dyn Crypto) {
         #[cfg(target_os = "zkvm")]
         {
@@ -2580,17 +3007,78 @@ impl Transaction {
         #[cfg(not(target_os = "zkvm"))]
         {
             if !crypto.uses_global_recovery_cache()
+                || !Self::crypto_allows_tx_cache(crypto)
                 || matches!(
                     self,
                     Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_)
                 )
                 || self.cached_sender().is_some()
+                || (self.has_verified_digest() && self.verified_decoded_inner().is_none())
             {
                 return;
             }
             let tx_hash = self.verified_hash(crypto);
             let _ = self.seed_sender_from_global_cache_inner(tx_hash);
         }
+    }
+
+    /// Computes this transaction's canonical hash and probes any cached or global verified sender
+    /// in a single encoding pass so import-time callers (such as `WarmedTxs`) do not re-encode or
+    /// re-hash over-cap `Uncached` transactions separately for hash lookup and sender caching.
+    pub fn verified_hash_and_cached_sender(&self, crypto: &dyn Crypto) -> (H256, Option<Address>) {
+        if !Self::crypto_allows_tx_cache(crypto) {
+            let explicit = match self {
+                Transaction::PrivilegedL2Transaction(tx) => Some(tx.from),
+                Transaction::FrameTransaction(tx) => Some(tx.sender),
+                _ => None,
+            };
+            return (self.compute_hash(crypto), explicit);
+        }
+        if let Some(inner) = self.verified_decoded_inner() {
+            let sender = inner.verified_sender.get().copied().or_else(|| {
+                if crypto.uses_global_recovery_cache() {
+                    let addr = Self::lookup_global_signer_cache(inner.hash)?;
+                    let _ = inner.verified_sender.set(addr);
+                    Some(addr)
+                } else {
+                    None
+                }
+            });
+            return (inner.hash, sender);
+        }
+        if self.has_verified_digest() {
+            let tx_hash = self.compute_verified_hash(crypto);
+            let sender = if crypto.uses_global_recovery_cache()
+                && !matches!(
+                    self,
+                    Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_)
+                ) {
+                Self::lookup_global_signer_cache(tx_hash)
+            } else {
+                self.cached_sender()
+            };
+            return (tx_hash, sender);
+        }
+        if let Some(sender) = self.cached_sender() {
+            return (self.hash(crypto), Some(sender));
+        }
+        if crypto.uses_global_recovery_cache() {
+            let verified = self.compute_verified_hash(crypto);
+            let _ = self.seed_sender_from_global_cache_inner(verified);
+            let inner_hash = match self {
+                Transaction::LegacyTransaction(tx) => &tx.inner_hash,
+                Transaction::EIP2930Transaction(tx) => &tx.inner_hash,
+                Transaction::EIP1559Transaction(tx) => &tx.inner_hash,
+                Transaction::EIP4844Transaction(tx) => &tx.inner_hash,
+                Transaction::EIP7702Transaction(tx) => &tx.inner_hash,
+                Transaction::PrivilegedL2Transaction(tx) => &tx.inner_hash,
+                Transaction::FeeTokenTransaction(tx) => &tx.inner_hash,
+                Transaction::FrameTransaction(tx) => &tx.inner_hash,
+            };
+            let _ = inner_hash.set(verified);
+            return (verified, self.cached_sender());
+        }
+        (self.hash(crypto), None)
     }
 
     /// Promotes an existing verified entry for this transaction's freshly encoded canonical hash
@@ -7023,5 +7511,124 @@ mod tests {
             got, expected,
             "blob-gas term missing from cost_without_base_fee() for EIP-4844"
         );
+    }
+
+    #[test]
+    fn decoded_block_seals_over_cap_and_frame_tx_hints_and_gates_crypto_opt_out() {
+        use crate::types::{BlockHeader, DecodedBlock, DecodedTransaction};
+        use ethrex_crypto::{Crypto, NativeCrypto};
+        use k256::ecdsa::SigningKey;
+
+        #[derive(Debug)]
+        struct OptOutCrypto;
+        impl Crypto for OptOutCrypto {
+            fn keccak256(&self, _input: &[u8]) -> [u8; 32] {
+                [0xee; 32]
+            }
+            fn is_native_crypto(&self) -> bool {
+                false
+            }
+            fn uses_global_recovery_cache(&self) -> bool {
+                false
+            }
+        }
+
+        // Build an over-cap access-list signed EIP-1559 transaction so decode_canonical uses
+        // Uncached mode and relies on the sealed DecodedBlock hint.
+        let key = SigningKey::from_slice(&[0x42; 32]).unwrap();
+        let mut large_tx = EIP1559Transaction {
+            chain_id: 1,
+            nonce: 9,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 10,
+            gas_limit: 5_000_000,
+            to: TxKind::Call(Address::repeat_byte(0x11)),
+            value: U256::zero(),
+            access_list: (0..=MAX_INLINE_SNAPSHOT_LIST_ENTRIES)
+                .map(|i| (Address::from_low_u64_be(i as u64 + 1), vec![]))
+                .collect(),
+            ..Default::default()
+        };
+        let mut sig_payload = Vec::new();
+        large_tx.encode_payload(&mut sig_payload);
+        let prehash = NativeCrypto.keccak256(&sig_payload);
+        let (sig, recid) = key.sign_prehash_recoverable(&prehash).unwrap();
+        let sig_bytes = sig.to_bytes();
+        large_tx.signature_r = U256::from_big_endian(&sig_bytes[..32]);
+        large_tx.signature_s = U256::from_big_endian(&sig_bytes[32..]);
+        large_tx.signature_y_parity = U256::from(recid.to_byte());
+        let raw_large = Transaction::EIP1559Transaction(large_tx.clone()).encode_canonical_to_vec();
+        let expected_large_hash = H256::from(NativeCrypto.keccak256(&raw_large));
+        let expected_large_sender = Transaction::EIP1559Transaction(large_tx)
+            .sender(&NativeCrypto)
+            .unwrap();
+
+        // Build a FrameTransaction and verify its decode-time hash is sealed too.
+        let frame_tx = FrameTransaction {
+            chain_id: 1,
+            nonce: 7,
+            sender: Address::from_low_u64_be(0xabcd),
+            frames: vec![Frame {
+                mode: FrameMode::Default.into(),
+                flags: 0,
+                target: Some(Address::from_low_u64_be(0x1234)),
+                gas_limit: 40_000,
+                value: U256::zero(),
+                data: Bytes::new(),
+            }],
+            signatures: vec![],
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 10,
+            max_fee_per_blob_gas: U256::zero(),
+            blob_versioned_hashes: vec![],
+            inner_hash: OnceCell::new(),
+            cached_canonical: OnceCell::new(),
+        };
+        let raw_frame = Transaction::FrameTransaction(frame_tx).encode_canonical_to_vec();
+        let expected_frame_hash = H256::from(NativeCrypto.keccak256(&raw_frame));
+
+        let decoded_large =
+            DecodedTransaction::decode_canonical(&raw_large, &NativeCrypto).unwrap();
+        assert!(decoded_large.tx().is_verified_digest_uncached());
+        let decoded_frame =
+            DecodedTransaction::decode_canonical(&raw_frame, &NativeCrypto).unwrap();
+        let decoded_block = DecodedBlock::new(
+            BlockHeader::default(),
+            vec![decoded_large, decoded_frame],
+            vec![],
+            None,
+        );
+
+        assert_eq!(
+            decoded_block.tx_hash_at(0, &NativeCrypto),
+            Some(expected_large_hash)
+        );
+        assert_eq!(
+            decoded_block.tx_hash_at(1, &NativeCrypto),
+            Some(expected_frame_hash)
+        );
+        // Opt-out provider MUST NOT receive any cached/embedded sender or sealed hash hint.
+        assert_eq!(
+            decoded_block.probe_global_signer_cache_at(0, &OptOutCrypto),
+            None
+        );
+        assert_eq!(
+            decoded_block.tx_hash_at(0, &OptOutCrypto),
+            Some(H256::repeat_byte(0xee))
+        );
+        // Native provider recovers via sealed verified hash and populates GLOBAL_SIGNER_CACHE.
+        assert_eq!(
+            decoded_block
+                .recover_sender_at(0, &NativeCrypto)
+                .unwrap()
+                .unwrap(),
+            expected_large_sender
+        );
+        assert_eq!(
+            decoded_block.probe_global_signer_cache_at(0, &NativeCrypto),
+            Some(expected_large_sender)
+        );
+        let (_, hashes) = decoded_block.into_block_and_tx_hashes(&NativeCrypto);
+        assert_eq!(hashes, vec![expected_large_hash, expected_frame_hash]);
     }
 }

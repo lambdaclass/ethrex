@@ -17,8 +17,10 @@ use ethrex_common::H256;
 #[cfg(feature = "rayon")]
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::constants::EMPTY_TRIE_HASH;
+#[cfg(any(feature = "rayon", test))]
+use ethrex_common::seeded_hash::SeededHashMap;
 #[cfg(feature = "rayon")]
-use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
+use ethrex_common::seeded_hash::SeededHashSet;
 #[cfg(feature = "rayon")]
 use ethrex_common::types::TxType;
 use ethrex_common::types::block_access_list::BlockAccessList;
@@ -737,9 +739,21 @@ fn warm_eip7702_authorizations(
 /// uncached indices across Rayon workers so mixed mempool/private blocks load-balance evenly.
 /// Stops scheduling work on cancellation (`Ok(None)`) or for indices above the lowest failing
 /// index while allowing lower indices to finish so error reporting remains deterministic.
-#[cfg(feature = "rayon")]
+#[cfg(all(test, feature = "rayon"))]
 fn recover_tx_slice_senders<'a>(
     txs: &'a [Transaction],
+    crypto: &dyn Crypto,
+    fine_grained: bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<(&'a Transaction, Address)>>, EvmError> {
+    recover_tx_slice_senders_with_cache(txs, 0..txs.len(), None, crypto, fine_grained, should_stop)
+}
+
+#[cfg(feature = "rayon")]
+fn recover_tx_slice_senders_with_cache<'a>(
+    full_txs: &'a [Transaction],
+    range: std::ops::Range<usize>,
+    tx_cache: Option<&BlockTxCache>,
     crypto: &dyn Crypto,
     fine_grained: bool,
     should_stop: &(dyn Fn() -> bool + Sync),
@@ -748,6 +762,8 @@ fn recover_tx_slice_senders<'a>(
     if should_stop() {
         return Ok(None);
     }
+    let base_pos = range.start;
+    let txs = &full_txs[range];
     let use_local_cache = Transaction::crypto_allows_tx_cache(crypto);
     let mut out: Vec<(&'a Transaction, Address)> = Vec::with_capacity(txs.len());
     let mut missing: Vec<usize> = Vec::new();
@@ -755,8 +771,10 @@ fn recover_tx_slice_senders<'a>(
         if idx & 63 == 0 && should_stop() {
             return Ok(None);
         }
+        let slot_pos = base_pos + idx;
         let cached = if use_local_cache {
             tx.cached_sender()
+                .or_else(|| tx_cache.and_then(|c| c.cached_sender_at(slot_pos)))
         } else {
             match tx {
                 Transaction::FrameTransaction(frame_tx) => Some(frame_tx.sender),
@@ -765,6 +783,9 @@ fn recover_tx_slice_senders<'a>(
             }
         };
         if let Some(sender) = cached {
+            if use_local_cache && let Some(c) = tx_cache {
+                c.set_cached_sender_at(slot_pos, sender);
+            }
             out.push((tx, sender));
         } else {
             out.push((tx, Address::zero()));
@@ -774,8 +795,15 @@ fn recover_tx_slice_senders<'a>(
     if should_stop() {
         return Ok(None);
     }
-    let recover_one = |tx: &'a Transaction| -> Result<Address, EvmError> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.sender(crypto))) {
+    let recover_one = |idx: usize, tx: &'a Transaction| -> Result<Address, EvmError> {
+        let slot_pos = base_pos + idx;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(c) = tx_cache {
+                c.tx_sender_at(full_txs, slot_pos, crypto)
+            } else {
+                tx.sender(crypto)
+            }
+        })) {
             Ok(Ok(sender)) => Ok(sender),
             Ok(Err(error)) => Err(EvmError::Transaction(format!(
                 "Couldn't recover addresses with error: {error}"
@@ -793,7 +821,7 @@ fn recover_tx_slice_senders<'a>(
             if should_stop() {
                 return Ok(None);
             }
-            let res = recover_one(&txs[idx]);
+            let res = recover_one(idx, &txs[idx]);
             if should_stop() {
                 return Ok(None);
             }
@@ -819,7 +847,7 @@ fn recover_tx_slice_senders<'a>(
                 if idx >= earliest_err_idx.load(Ordering::Relaxed) {
                     return None;
                 }
-                let res = recover_one(&txs[idx]);
+                let res = recover_one(idx, &txs[idx]);
                 if res.is_err() {
                     earliest_err_idx.fetch_min(idx, Ordering::Relaxed);
                 }
@@ -1077,58 +1105,206 @@ impl PrewarmHeaderEnv {
 /// lock-free without ever holding `PrewarmedTxMap::inner` during scans or `entry.slot` while
 /// Core 0 runs `try_lock`.
 #[cfg(feature = "rayon")]
+#[derive(Clone)]
+struct IdleCoverageSnapshot {
+    /// Quiescent (even) `Store::trie_commit_generation` at which these coverage bits were
+    /// recorded. Readers only consult this snapshot when the live commit generation matches.
+    commit_gen: u64,
+    /// Per-account idle-coverage bitmap (`1 << (i & 63)` in `accounts[i >> 6]`).
+    accounts: Box<[u64]>,
+    /// Per-slot idle-coverage bitmap (`1 << (i & 63)` in `slots[i >> 6]`).
+    slots: Box<[u64]>,
+    all_warmed: bool,
+}
+
+#[cfg(feature = "rayon")]
+impl IdleCoverageSnapshot {
+    #[inline]
+    fn all_bits_set(words: &[u64], len: usize) -> bool {
+        let full_words = len >> 6;
+        if !words[..full_words].iter().all(|&w| w == u64::MAX) {
+            return false;
+        }
+        let rem = len & 63;
+        if rem == 0 {
+            true
+        } else {
+            let mask = (1u64 << rem) - 1;
+            (words[full_words] & mask) == mask
+        }
+    }
+
+    #[inline]
+    fn account_warmed_at(&self, idx: usize) -> bool {
+        (self.accounts[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn slot_warmed_at(&self, idx: usize) -> bool {
+        (self.slots[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+}
+
+#[cfg(feature = "rayon")]
 pub struct PrewarmDirtyKeys {
     accounts: Box<[Address]>,
     /// Sorted by `(address, key)` (copied from `WarmedTx::slots`), enabling O(log N) contract skip
     /// via `partition_point` once the slot budget fills.
     slots: Box<[(Address, H256)]>,
     coinbase_credit: U256,
-    trie_warmed: AtomicBool,
+    /// Atomically published generation-tagged idle coverage snapshot. Replacing the entire
+    /// `Arc<IdleCoverageSnapshot>` on a newer commit generation prevents readers from ever
+    /// mixing bits across generations while allowing newer generations to publish fresh coverage
+    /// after an earlier generation only achieved partial coverage.
+    idle_coverage: std::sync::Mutex<Option<Arc<IdleCoverageSnapshot>>>,
 }
 
 #[cfg(feature = "rayon")]
 impl PrewarmDirtyKeys {
+    fn count_unique_slot_owners(slots: &[SlotWrite]) -> usize {
+        let mut count = 0usize;
+        let mut prev: Option<Address> = None;
+        for s in slots {
+            if prev != Some(s.address) {
+                prev = Some(s.address);
+                count += 1;
+            }
+        }
+        count
+    }
+
     fn estimate_bytes_for(warmed: &WarmedTx) -> usize {
+        // Upper bound on deduplicated account + slot-owner union length (never underestimates,
+        // including the lazily allocated `IdleCoverageSnapshot` bitmaps).
+        let max_accounts = warmed
+            .accounts
+            .len()
+            .saturating_add(Self::count_unique_slot_owners(&warmed.slots));
+        let acct_words = max_accounts.div_ceil(64);
+        let slot_words = warmed.slots.len().div_ceil(64);
         std::mem::size_of::<Self>()
+            + std::mem::size_of::<IdleCoverageSnapshot>()
             + 32
-            + warmed
-                .accounts
-                .len()
-                .saturating_mul(std::mem::size_of::<Address>())
+            + max_accounts.saturating_mul(std::mem::size_of::<Address>())
             + warmed
                 .slots
                 .len()
                 .saturating_mul(std::mem::size_of::<(Address, H256)>())
+            + acct_words
+                .saturating_add(slot_words)
+                .saturating_mul(std::mem::size_of::<u64>())
     }
 
     fn from_warmed(warmed: &WarmedTx) -> Self {
-        let accounts: Box<[Address]> = warmed.accounts.iter().map(|a| a.address).collect();
+        // Include both changed accounts and every dirty slot's owner address in `accounts`
+        // (sorted and deduplicated) so `IdleCoverageSnapshot::accounts` tracks owner coverage
+        // independently and an uncovered slot never re-adds an already-covered owner to the
+        // in-block account budget.
+        let mut acct_vec: Vec<Address> = Vec::with_capacity(
+            warmed
+                .accounts
+                .len()
+                .saturating_add(Self::count_unique_slot_owners(&warmed.slots)),
+        );
+        acct_vec.extend(warmed.accounts.iter().map(|a| a.address));
+        let mut prev_owner: Option<Address> = None;
+        for s in &warmed.slots {
+            if prev_owner != Some(s.address) {
+                prev_owner = Some(s.address);
+                acct_vec.push(s.address);
+            }
+        }
+        acct_vec.sort_unstable();
+        acct_vec.dedup();
+        let accounts: Box<[Address]> = acct_vec.into_boxed_slice();
         let slots: Box<[(Address, H256)]> =
             warmed.slots.iter().map(|s| (s.address, s.key)).collect();
         Self {
             accounts,
             slots,
             coinbase_credit: warmed.coinbase_credit,
-            trie_warmed: AtomicBool::new(false),
+            idle_coverage: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn from_raw_keys(
+        mut slots: Vec<(Address, H256)>,
+        mut accounts: Vec<Address>,
+        coinbase_credit: U256,
+    ) -> Self {
+        slots.sort_unstable();
+        slots.dedup();
+        accounts.extend(slots.iter().map(|(addr, _)| *addr));
+        accounts.sort_unstable();
+        accounts.dedup();
+        Self {
+            accounts: accounts.into_boxed_slice(),
+            slots: slots.into_boxed_slice(),
+            coinbase_credit,
+            idle_coverage: std::sync::Mutex::new(None),
         }
     }
 
     pub fn is_trie_warmed(&self) -> bool {
-        self.trie_warmed.load(Ordering::Acquire)
+        self.idle_coverage
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|c| c.all_warmed))
     }
 
-    /// Marks each live handle in `handles` as `trie_warmed` ONLY when every dirty account and
-    /// storage slot recorded on that handle is covered by `walked_slots` and `walked_accounts`,
-    /// pruning expired (`Weak`) and already-covered handles in place. Runs completely lock-free
-    /// (never acquires `PrewarmedTxMap::inner`) and polls `should_stop` inside every capture so
-    /// `newPayload` seeding can never be blocked. Holding `Weak` references ensures evicted or
-    /// replaced captures are freed immediately under `PrewarmedTxMap`'s byte budget.
+    /// Clones the `Arc<IdleCoverageSnapshot>` iff it was recorded at the currently quiescent
+    /// `current_commit_gen` (even and unchanged since idle warming).
+    fn coverage_snapshot_for(&self, current_commit_gen: u64) -> Option<Arc<IdleCoverageSnapshot>> {
+        if !current_commit_gen.is_multiple_of(2) {
+            return None;
+        }
+        self.idle_coverage
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|cov| cov.commit_gen == current_commit_gen)
+            .map(Arc::clone)
+    }
+
+    /// Records per-key and full idle coverage for each live handle in `handles` at quiescent
+    /// `commit_gen` (`commit_gen.is_multiple_of(2)`), pruning expired (`Weak`) and fully covered
+    /// handles in place. When `commit_gen` advances past an earlier partial stamp, publishes a
+    /// fresh bitmap paired atomically with `commit_gen` so readers never mix bits from different
+    /// generations. Never acquires `PrewarmedTxMap::inner` and polls `should_stop` outside any
+    /// per-handle lock so `newPayload` seeding can never be blocked.
     pub fn mark_weak_if_covered_and_retain(
         handles: &mut Vec<std::sync::Weak<Self>>,
         walked_slots: &SeededHashSet<(Address, H256)>,
         walked_accounts: &SeededHashSet<Address>,
+        commit_gen: u64,
         should_stop: &(dyn Fn() -> bool + Sync),
     ) {
+        Self::mark_weak_if_covered_collecting(
+            handles,
+            None,
+            walked_slots,
+            walked_accounts,
+            commit_gen,
+            should_stop,
+        );
+    }
+
+    /// Like [`Self::mark_weak_if_covered_and_retain`], also pushing live handles that became
+    /// fully covered at `commit_gen` into `newly_covered` so the idle prewarmer can retain
+    /// bounded weak references and re-publish fresh coverage if a later trie commit invalidates
+    /// `commit_gen` and triggers a bounded replay.
+    pub fn mark_weak_if_covered_collecting(
+        handles: &mut Vec<std::sync::Weak<Self>>,
+        mut newly_covered: Option<&mut Vec<std::sync::Weak<Self>>>,
+        walked_slots: &SeededHashSet<(Address, H256)>,
+        walked_accounts: &SeededHashSet<Address>,
+        commit_gen: u64,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) {
+        if !commit_gen.is_multiple_of(2) {
+            return;
+        }
         let mut stopped = false;
         handles.retain(|weak| {
             if stopped {
@@ -1137,49 +1313,163 @@ impl PrewarmDirtyKeys {
             let Some(dirty) = weak.upgrade() else {
                 return false;
             };
-            if dirty.is_trie_warmed() {
-                return false;
+            if let Ok(guard) = dirty.idle_coverage.lock()
+                && let Some(existing) = guard.as_ref()
+            {
+                if existing.commit_gen > commit_gen {
+                    return false;
+                }
+                if existing.commit_gen == commit_gen && existing.all_warmed {
+                    if let Some(out) = newly_covered.as_deref_mut() {
+                        out.push(weak.clone());
+                    }
+                    return false;
+                }
             }
             if should_stop() {
                 stopped = true;
                 return true;
             }
-            let mut covered = true;
+            let mut acct_words = vec![0u64; dirty.accounts.len().div_ceil(64)];
+            let mut slot_words = vec![0u64; dirty.slots.len().div_ceil(64)];
+            let mut any_marked = false;
+            let mut all_covered_now = true;
             for (i, addr) in dirty.accounts.iter().enumerate() {
                 if i & 63 == 0 && should_stop() {
                     stopped = true;
                     return true;
                 }
-                if !walked_accounts.contains(addr) {
-                    covered = false;
-                    break;
+                if walked_accounts.contains(addr) {
+                    acct_words[i >> 6] |= 1u64 << (i & 63);
+                    any_marked = true;
+                } else {
+                    all_covered_now = false;
                 }
             }
-            if covered {
-                for (i, &(addr, key)) in dirty.slots.iter().enumerate() {
-                    if i & 63 == 0 && should_stop() {
-                        stopped = true;
-                        return true;
-                    }
-                    if !walked_slots.contains(&(addr, key)) || !walked_accounts.contains(&addr) {
-                        covered = false;
-                        break;
-                    }
+            for (i, &(addr, key)) in dirty.slots.iter().enumerate() {
+                if i & 63 == 0 && should_stop() {
+                    stopped = true;
+                    return true;
+                }
+                if walked_slots.contains(&(addr, key)) {
+                    slot_words[i >> 6] |= 1u64 << (i & 63);
+                    any_marked = true;
+                } else {
+                    all_covered_now = false;
                 }
             }
-            if covered {
-                dirty.trie_warmed.store(true, Ordering::Release);
-                false
+            let Ok(mut guard) = dirty.idle_coverage.lock() else {
+                return false;
+            };
+            if let Some(existing) = guard.as_mut() {
+                if existing.commit_gen > commit_gen {
+                    return false;
+                }
+                if existing.commit_gen == commit_gen {
+                    if existing.all_warmed {
+                        if let Some(out) = newly_covered.as_deref_mut() {
+                            out.push(weak.clone());
+                        }
+                        return false;
+                    }
+                    if any_marked {
+                        let cov = Arc::make_mut(existing);
+                        for (dst, src) in cov.accounts.iter_mut().zip(acct_words.iter()) {
+                            *dst |= *src;
+                        }
+                        for (dst, src) in cov.slots.iter_mut().zip(slot_words.iter()) {
+                            *dst |= *src;
+                        }
+                        cov.all_warmed =
+                            IdleCoverageSnapshot::all_bits_set(&cov.accounts, dirty.accounts.len())
+                                && IdleCoverageSnapshot::all_bits_set(
+                                    &cov.slots,
+                                    dirty.slots.len(),
+                                );
+                    }
+                    if existing.all_warmed {
+                        if let Some(out) = newly_covered.as_deref_mut() {
+                            out.push(weak.clone());
+                        }
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            // No snapshot yet or `existing.commit_gen < commit_gen`: publish a fresh snapshot for
+            // `commit_gen` atomically (never reusing bits from the superseded generation).
+            if any_marked || all_covered_now {
+                *guard = Some(Arc::new(IdleCoverageSnapshot {
+                    commit_gen,
+                    accounts: acct_words.into_boxed_slice(),
+                    slots: slot_words.into_boxed_slice(),
+                    all_warmed: all_covered_now,
+                }));
+                if all_covered_now {
+                    if let Some(out) = newly_covered.as_deref_mut() {
+                        out.push(weak.clone());
+                    }
+                    return false;
+                }
+                true
             } else {
+                *guard = None;
                 true
             }
         });
+    }
+
+    /// Collects bounded unwarmed dirty trie keys from `hints` at `current_commit_gen` without
+    /// requiring a [`WarmedTxs`] handle, so `SpeculativeTrieBatch`'s async dispatcher can also
+    /// revalidate seeded hints if a trie commit lands while the warm-I/O job is queued or running.
+    pub fn collect_unwarmed_trie_keys(
+        hints: &[Arc<Self>],
+        coinbase: Address,
+        current_commit_gen: u64,
+        remaining_budget: &(dyn Fn() -> (usize, usize) + Sync),
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> (Vec<(Address, H256)>, Vec<Address>) {
+        let (init_slots, init_accounts) = remaining_budget();
+        if hints.is_empty() || (init_slots == 0 && init_accounts == 0) || should_stop() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut slots_out: SeededHashSet<(Address, H256)> = SeededHashSet::default();
+        let mut accounts_out: SeededHashSet<Address> = SeededHashSet::default();
+        let mut visited = 0usize;
+        for dirty in hints {
+            if should_stop() || visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                break;
+            }
+            let (rem_s, rem_a) = remaining_budget();
+            if slots_out.len() >= rem_s && accounts_out.len() >= rem_a {
+                break;
+            }
+            if !dirty.coinbase_credit.is_zero() && accounts_out.len() < rem_a {
+                accounts_out.insert(coinbase);
+            }
+            let coverage = dirty.coverage_snapshot_for(current_commit_gen);
+            if !coverage.as_ref().is_some_and(|c| c.all_warmed) {
+                dirty.extend_unwarmed_capped(
+                    &mut slots_out,
+                    &mut accounts_out,
+                    coverage.as_deref(),
+                    remaining_budget,
+                    &mut visited,
+                    should_stop,
+                );
+            }
+        }
+        (
+            slots_out.into_iter().collect(),
+            accounts_out.into_iter().collect(),
+        )
     }
 
     fn extend_unwarmed_capped(
         &self,
         slots_out: &mut SeededHashSet<(Address, H256)>,
         accounts_out: &mut SeededHashSet<Address>,
+        coverage: Option<&IdleCoverageSnapshot>,
         remaining_budget: &(dyn Fn() -> (usize, usize) + Sync),
         visited: &mut usize,
         should_stop: &(dyn Fn() -> bool + Sync),
@@ -1191,8 +1481,10 @@ impl PrewarmDirtyKeys {
         {
             return;
         }
-        for (i, &addr) in self.accounts.iter().enumerate() {
-            if i & 63 == 0 {
+        let mut acct_idx = 0usize;
+        let mut acct_step = 0usize;
+        while acct_idx < self.accounts.len() {
+            if acct_step & 63 == 0 {
                 if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
                     return;
                 }
@@ -1203,10 +1495,31 @@ impl PrewarmDirtyKeys {
             if accounts_out.len() >= max_accounts || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
                 break;
             }
+            if let Some(cov) = coverage {
+                if (acct_idx & 63) == 0
+                    && acct_idx + 64 <= self.accounts.len()
+                    && cov.accounts[acct_idx >> 6] == u64::MAX
+                {
+                    acct_idx += 64;
+                    *visited += 1;
+                    acct_step += 1;
+                    continue;
+                }
+                if cov.account_warmed_at(acct_idx) {
+                    acct_idx += 1;
+                    *visited += 1;
+                    acct_step += 1;
+                    continue;
+                }
+            }
             *visited += 1;
-            accounts_out.insert(addr);
+            acct_step += 1;
+            accounts_out.insert(self.accounts[acct_idx]);
+            acct_idx += 1;
         }
-        let mut prev_slot_addr: Option<Address> = None;
+        // All changed accounts AND all dirty-slot owners are already covered by the `accounts`
+        // scan above (with independent per-account coverage bitmaps), so the slot scan only emits
+        // uncovered `(addr, key)` pairs and never spends account budget on an already-warmed owner.
         let mut idx = 0usize;
         let mut step = 0usize;
         while idx < self.slots.len() {
@@ -1214,32 +1527,34 @@ impl PrewarmDirtyKeys {
                 if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
                     return;
                 }
-                let (rs, ra) = remaining_budget();
+                let (rs, _) = remaining_budget();
                 max_slots = max_slots.min(rs);
-                max_accounts = max_accounts.min(ra);
             }
-            if (slots_out.len() >= max_slots && accounts_out.len() >= max_accounts)
-                || *visited >= MAX_SPECULATIVE_WRITE_VISITS
-            {
+            if slots_out.len() >= max_slots || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
                 break;
+            }
+            if let Some(cov) = coverage {
+                if (idx & 63) == 0
+                    && idx + 64 <= self.slots.len()
+                    && cov.slots[idx >> 6] == u64::MAX
+                {
+                    idx += 64;
+                    *visited += 1;
+                    step += 1;
+                    continue;
+                }
+                if cov.slot_warmed_at(idx) {
+                    idx += 1;
+                    *visited += 1;
+                    step += 1;
+                    continue;
+                }
             }
             let (addr, key) = self.slots[idx];
             *visited += 1;
             step += 1;
-            if prev_slot_addr != Some(addr) {
-                prev_slot_addr = Some(addr);
-                if accounts_out.len() < max_accounts {
-                    accounts_out.insert(addr);
-                }
-            }
-            if slots_out.len() < max_slots {
-                slots_out.insert((addr, key));
-                idx += 1;
-            } else {
-                let rest = &self.slots[idx..];
-                let skip = rest.partition_point(|&(a, _)| a == addr);
-                idx += skip.max(1);
-            }
+            slots_out.insert((addr, key));
+            idx += 1;
         }
     }
 }
@@ -1462,12 +1777,21 @@ impl AccountReadCheck {
 }
 
 impl WarmedTx {
-    /// Compiles raw `TxReads` into flat, cache-friendly check vectors.
+    /// Compiles raw `TxReads` into flat, cache-friendly check vectors while polling
+    /// `should_stop` across account and storage read loops so cancelled speculative captures
+    /// exit promptly without occupying Rayon workers.
     #[cfg(any(feature = "rayon", test))]
-    fn compile_reads(reads: TxReads, sender: Address) -> CompiledReads {
+    fn compile_reads_with_cancel(
+        reads: TxReads,
+        sender: Address,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<CompiledReads> {
         let sender_nonce = reads.accounts.get(&sender).map(|a| a.info.nonce);
         let mut account_reads = Vec::with_capacity(reads.accounts.len());
-        for (address, before) in reads.accounts {
+        for (idx, (address, before)) in reads.accounts.into_iter().enumerate() {
+            if idx & 63 == 0 && should_stop() {
+                return None;
+            }
             let is_sender = address == sender;
             let exact_balance = reads.balances.contains(&address);
             let min_balance = reads.min_balances.get(&address).copied();
@@ -1483,30 +1807,38 @@ impl WarmedTx {
                 exact_nonce,
             });
         }
-        let mut slots_flat: Vec<((Address, H256), U256)> = reads.slots.into_iter().collect();
-        slots_flat.sort_unstable_by_key(|((addr, _), _)| *addr);
-        let mut slot_reads: AccountSlotReads = Vec::new();
-        for ((addr, key), val) in slots_flat {
-            if let Some(last) = slot_reads.last_mut()
-                && last.0 == addr
-            {
-                last.1.push((key, val));
-            } else {
-                slot_reads.push((addr, vec![(key, val)]));
+        let mut by_addr: SeededHashMap<Address, Vec<(H256, U256)>> = Default::default();
+        for (idx, ((addr, key), val)) in reads.slots.into_iter().enumerate() {
+            if idx & 63 == 0 && should_stop() {
+                return None;
             }
+            by_addr.entry(addr).or_default().push((key, val));
         }
-        CompiledReads {
+        let mut slot_reads: AccountSlotReads = Vec::with_capacity(by_addr.len());
+        for (idx, group) in by_addr.into_iter().enumerate() {
+            if idx & 63 == 0 && should_stop() {
+                return None;
+            }
+            slot_reads.push(group);
+        }
+        Some(CompiledReads {
             sender_nonce,
             account_reads,
             slot_reads,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    fn compile_reads(reads: TxReads, sender: Address) -> CompiledReads {
+        Self::compile_reads_with_cancel(reads, sender, &|| false)
+            .expect("non-cancellable compile_reads")
     }
 
     /// Takes the result of the transaction that just ran on `db` with `db.tx_reads` on, or
     /// `None` when it can't be replayed from its reads: the transaction depended on the
     /// coinbase's exact balance/nonce/code/storage, or touched an account whose storage a
     /// self-destruct cleared.
-    #[cfg(feature = "rayon")]
+    #[cfg(all(feature = "rayon", test))]
     #[allow(clippy::too_many_arguments)]
     fn capture(
         db: &mut GeneralizedDatabase,
@@ -1553,9 +1885,15 @@ impl WarmedTx {
         let mut reads = db.tx_reads.take()?;
         let env_reads = reads.env;
         let cold_checked_addresses: Vec<Address> = if prewarm_env.is_some() {
-            std::mem::take(&mut reads.cold_checked_addresses)
-                .into_iter()
-                .collect()
+            let raw = std::mem::take(&mut reads.cold_checked_addresses);
+            let mut out = Vec::with_capacity(raw.len());
+            for (idx, addr) in raw.into_iter().enumerate() {
+                if idx & 63 == 0 && should_stop() {
+                    return None;
+                }
+                out.push(addr);
+            }
+            out
         } else {
             Vec::new()
         };
@@ -1570,9 +1908,16 @@ impl WarmedTx {
             if coinbase == sender
                 || reads.balances.contains(&coinbase)
                 || reads.nonces.contains(&coinbase)
-                || reads.slots.keys().any(|(addr, _)| *addr == coinbase)
             {
                 return None;
+            }
+            for (idx, &(addr, _)) in reads.slots.keys().enumerate() {
+                if idx & 63 == 0 && should_stop() {
+                    return None;
+                }
+                if addr == coinbase {
+                    return None;
+                }
             }
             let after = db.current_accounts_state.get(&coinbase)?;
             if destroyed(&before.status)
@@ -1621,6 +1966,10 @@ impl WarmedTx {
                 after,
             });
         }
+        // Decline oversized speculative captures before allocating or sorting for every caller
+        // (prewarm, Head, Wave-1, and Wave-2) so a write-heavy tx cannot allocate an unbounded
+        // write buffer or hold a Rayon worker across an uninterruptible sort after cancellation.
+        const MAX_SPECULATIVE_CAPTURE_SORT_SLOTS: usize = 8_192;
         let mut slots = Vec::new();
         for (idx, (&(address, key), &before)) in reads.slots.iter().enumerate() {
             if idx & 63 == 0 && should_stop() {
@@ -1628,6 +1977,9 @@ impl WarmedTx {
             }
             let after = *db.current_accounts_state.get(&address)?.storage.get(&key)?;
             if after != before {
+                if slots.len() >= MAX_SPECULATIVE_CAPTURE_SORT_SLOTS {
+                    return None;
+                }
                 slots.push(SlotWrite {
                     address,
                     key,
@@ -1659,8 +2011,18 @@ impl WarmedTx {
             sender_nonce,
             account_reads,
             slot_reads,
-        } = Self::compile_reads(reads, sender);
-        let logs_bloom = Some(bloom_from_logs(&report.logs, crypto));
+        } = Self::compile_reads_with_cancel(reads, sender, should_stop)?;
+        let mut bloom = Bloom::zero();
+        for log_chunk in report.logs.chunks(32) {
+            if should_stop() {
+                return None;
+            }
+            bloom.accrue_bloom(&bloom_from_logs(log_chunk, crypto));
+        }
+        if should_stop() {
+            return None;
+        }
+        let logs_bloom = Some(bloom);
         // Block replay never reads `report.output`; drop it before storing to bound memory.
         let mut report = report;
         report.output = Bytes::new();
@@ -4548,6 +4910,211 @@ struct WarmedSlot {
 }
 
 #[derive(Default)]
+struct BlockTxSlot {
+    tx_hash: std::sync::OnceLock<H256>,
+    /// Coordinated single-flight sender cell (`Some(addr)` on valid recovery, `None` if an
+    /// invalid signature failed recovery so a second caller can reproduce the exact error).
+    tx_sender: std::sync::OnceLock<Option<Address>>,
+}
+
+/// Block-scoped immutable transaction hash and sender cache, optionally bound by slice pointer
+/// identity to a sealed immutable [`ethrex_common::types::DecodedBlock`]. Shared across prewarm
+/// seeding, parallel sender recovery, warming, and sequential/BAL/witness/non-Rayon execution so
+/// over-cap and frame transactions never re-encode or duplicate ECDSA recovery.
+pub struct BlockTxCache {
+    decoded: Option<Arc<ethrex_common::types::DecodedBlock>>,
+    slots: Box<[BlockTxSlot]>,
+}
+
+impl BlockTxCache {
+    pub fn new(transactions: usize) -> Self {
+        Self {
+            decoded: None,
+            slots: (0..transactions).map(|_| BlockTxSlot::default()).collect(),
+        }
+    }
+
+    pub fn for_decoded_block(decoded: Arc<ethrex_common::types::DecodedBlock>) -> Self {
+        let transactions = decoded.block().body.transactions.len();
+        Self {
+            decoded: Some(decoded),
+            slots: (0..transactions).map(|_| BlockTxSlot::default()).collect(),
+        }
+    }
+
+    #[inline]
+    fn bound_decoded(&self, txs: &[Transaction]) -> Option<&ethrex_common::types::DecodedBlock> {
+        self.decoded.as_deref().filter(|d| {
+            let bound = d.block().body.transactions.as_slice();
+            std::ptr::eq(bound.as_ptr(), txs.as_ptr()) && bound.len() == txs.len()
+        })
+    }
+
+    #[inline]
+    fn matches_bound_slice(&self, txs: &[Transaction]) -> bool {
+        self.decoded.is_none() || self.bound_decoded(txs).is_some()
+    }
+
+    #[cfg(feature = "rayon")]
+    fn cached_sender_at(&self, pos: usize) -> Option<Address> {
+        self.slots.get(pos)?.tx_sender.get().copied().flatten()
+    }
+
+    #[cfg(feature = "rayon")]
+    fn set_cached_sender_at(&self, pos: usize, sender: Address) {
+        if let Some(slot) = self.slots.get(pos) {
+            let _ = slot.tx_sender.set(Some(sender));
+        }
+    }
+
+    pub fn tx_hash_at(&self, txs: &[Transaction], pos: usize, crypto: &dyn Crypto) -> H256 {
+        let tx = &txs[pos];
+        if !Transaction::crypto_allows_tx_cache(crypto) || !self.matches_bound_slice(txs) {
+            return tx.hash(crypto);
+        }
+        if let Some(decoded) = self.bound_decoded(txs)
+            && let Some(hash) = decoded.tx_hash_at(pos, crypto)
+        {
+            return hash;
+        }
+        if let Some(slot) = self.slots.get(pos) {
+            return *slot.tx_hash.get_or_init(|| tx.hash(crypto));
+        }
+        tx.hash(crypto)
+    }
+
+    #[cfg(feature = "rayon")]
+    fn probe_global_signer_cache_at(
+        &self,
+        txs: &[Transaction],
+        pos: usize,
+        crypto: &dyn Crypto,
+    ) -> Option<Address> {
+        let tx = &txs[pos];
+        if !self.matches_bound_slice(txs) {
+            return None;
+        }
+        if !Transaction::crypto_allows_tx_cache(crypto) {
+            return None;
+        }
+        if let Some(sender) = tx.cached_sender().or_else(|| self.cached_sender_at(pos)) {
+            self.set_cached_sender_at(pos, sender);
+            return Some(sender);
+        }
+        if let Some(decoded) = self.bound_decoded(txs) {
+            let sender = decoded.probe_global_signer_cache_at(pos, crypto)?;
+            self.set_cached_sender_at(pos, sender);
+            return Some(sender);
+        }
+        let (verified_hash, sender) = tx.verified_hash_and_cached_sender(crypto);
+        if let Some(slot) = self.slots.get(pos) {
+            let _ = slot.tx_hash.set(verified_hash);
+            if let Some(addr) = sender {
+                let _ = slot.tx_sender.set(Some(addr));
+            }
+        }
+        sender
+    }
+
+    /// Resolves transaction `pos`'s sender with single-flight coordination across warmer and
+    /// executor threads, reusing and populating `GLOBAL_SIGNER_CACHE` via the sealed
+    /// `DecodedBlock` hash when bound so over-cap transactions never re-encode or duplicate ECDSA.
+    pub fn tx_sender_at(
+        &self,
+        txs: &[Transaction],
+        pos: usize,
+        crypto: &dyn Crypto,
+    ) -> Result<Address, ethrex_crypto::CryptoError> {
+        let tx = &txs[pos];
+        if !Transaction::crypto_allows_tx_cache(crypto) || !self.matches_bound_slice(txs) {
+            return tx.sender(crypto);
+        }
+        let Some(slot) = self.slots.get(pos) else {
+            return tx.sender(crypto);
+        };
+        if let Some(Some(addr)) = slot.tx_sender.get() {
+            return Ok(*addr);
+        }
+        if let Some(addr) = tx.cached_sender() {
+            let _ = slot.tx_sender.set(Some(addr));
+            return Ok(addr);
+        }
+        let mut init_err = None;
+        let recovered = *slot.tx_sender.get_or_init(|| {
+            let res = if let Some(decoded) = self.bound_decoded(txs)
+                && let Some(r) = decoded.recover_sender_at(pos, crypto)
+            {
+                r
+            } else if tx.is_verified_digest_uncached() {
+                tx.sender_and_verified_hash(crypto).map(|(s, maybe_hash)| {
+                    if let Some(h) = maybe_hash {
+                        let _ = slot.tx_hash.set(h);
+                    }
+                    s
+                })
+            } else {
+                tx.sender(crypto)
+            };
+            match res {
+                Ok(addr) => Some(addr),
+                Err(err) => {
+                    init_err = Some(err);
+                    None
+                }
+            }
+        });
+        if let Some(addr) = recovered {
+            return Ok(addr);
+        }
+        if let Some(err) = init_err {
+            return Err(err);
+        }
+        if let Some(decoded) = self.bound_decoded(txs)
+            && let Some(r) = decoded.recover_sender_at(pos, crypto)
+        {
+            return r;
+        }
+        tx.sender(crypto)
+    }
+
+    /// Recovers all transaction senders for `txs` (in parallel when `rayon` is enabled) using
+    /// this block-scoped cache so witness and BAL paths also reuse sealed decode-time hints.
+    pub fn recover_all_senders<'a>(
+        &self,
+        txs: &'a [Transaction],
+        crypto: &dyn Crypto,
+    ) -> Result<Vec<(&'a Transaction, Address)>, EvmError> {
+        #[cfg(feature = "rayon")]
+        {
+            recover_tx_slice_senders_with_cache(
+                txs,
+                0..txs.len(),
+                Some(self),
+                crypto,
+                false,
+                &|| false,
+            )
+            .map(|opt| opt.unwrap_or_default())
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            txs.iter()
+                .enumerate()
+                .map(|(pos, tx)| {
+                    self.tx_sender_at(txs, pos, crypto)
+                        .map(|sender| (tx, sender))
+                        .map_err(|error| {
+                            EvmError::Transaction(format!(
+                                "Couldn't recover addresses with error: {error}"
+                            ))
+                        })
+                })
+                .collect()
+        }
+    }
+}
+
+#[derive(Default)]
 struct WarmedSlotEntry {
     slot: Mutex<WarmedSlot>,
     cvar: Condvar,
@@ -4628,6 +5195,9 @@ impl Drop for InFlightGuard<'_> {
 /// One slot per transaction of a block, filled by the warmer and taken by execution.
 pub struct WarmedTxs {
     slots: Box<[WarmedSlotEntry]>,
+    /// Shared per-block transaction hash & sender cache (optionally bound to a sealed
+    /// `DecodedBlock`) coordinated across prewarm seeding, warmer threads, and execution.
+    tx_cache: Arc<BlockTxCache>,
     /// How many of the block's transactions execution has finished.
     executed: AtomicUsize,
     /// Live committed intra-block state published by execution so idle warmer cores can
@@ -4652,12 +5222,19 @@ pub struct WarmedTxs {
 
 impl WarmedTxs {
     pub fn new(transactions: usize) -> Self {
+        Self::new_with_tx_cache(transactions, Arc::new(BlockTxCache::new(transactions)))
+    }
+
+    /// Creates per-block warming slots sharing `tx_cache` with block execution so warmer and
+    /// executor coordinate single-flight sender recovery and reuse sealed `DecodedBlock` hashes.
+    pub fn new_with_tx_cache(transactions: usize, tx_cache: Arc<BlockTxCache>) -> Self {
         #[cfg(feature = "rayon")]
         let overlay = Arc::new(CommittedOverlay::default());
         Self {
             slots: (0..transactions)
                 .map(|_| WarmedSlotEntry::default())
                 .collect(),
+            tx_cache,
             executed: AtomicUsize::new(0),
             #[cfg(feature = "rayon")]
             read_ahead: Arc::new(ReadAhead::new(overlay.clone())),
@@ -4671,6 +5248,10 @@ impl WarmedTxs {
                 u64::try_from(BLOCK_IN_FLIGHT_WAIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
             ),
         }
+    }
+
+    pub fn tx_cache(&self) -> &BlockTxCache {
+        &self.tx_cache
     }
 
     /// Finalizes the per-block cold-store classifier sample after both warming and Core-0
@@ -4748,9 +5329,15 @@ impl WarmedTxs {
         else {
             return (0, Vec::new());
         };
-        // Transaction hashes are already seeded on the dedicated engine-payload pool during
-        // payload decoding; compute any missing hashes outside the `prewarmed.inner` lock.
-        let hashes: Vec<H256> = txs.iter().map(|tx| tx.hash(crypto)).collect();
+        // Match captures by hash first (reusing sealed `DecodedBlock` hashes when bound so
+        // over-cap/frame transactions never re-encode/re-hash) without probing
+        // `GLOBAL_SIGNER_CACHE` for unmatched transactions; only matched captures with missing
+        // cached senders probe `GLOBAL_SIGNER_CACHE` once below, leaving unmatched misses to
+        // parallel sender recovery.
+        let use_local_cache = Transaction::crypto_allows_tx_cache(crypto);
+        let hashes: Vec<H256> = (0..txs.len())
+            .map(|pos| self.tx_cache.tx_hash_at(txs, pos, crypto))
+            .collect();
         let mut matched: Vec<(usize, &Transaction, WarmedTx, Option<Arc<PrewarmDirtyKeys>>)> =
             Vec::new();
         // Bound `prewarmed.inner` lock holds into short batches and stop immediately once the
@@ -4779,13 +5366,15 @@ impl WarmedTxs {
                 break;
             }
         }
-        // Install matched captures and probe `GLOBAL_SIGNER_CACHE` strictly outside
-        // `prewarmed.inner`.
+        // Install matched captures strictly outside `prewarmed.inner`.
         let mut seeded = 0usize;
         let mut hints = Vec::with_capacity(matched.len());
         for (pos, tx, warmed, dirty) in matched {
-            if tx.cached_sender().is_none() {
-                tx.seed_sender_from_global_cache_verified(crypto);
+            if use_local_cache
+                && tx.cached_sender().is_none()
+                && self.tx_cache.cached_sender_at(pos).is_none()
+            {
+                let _ = self.tx_cache.probe_global_signer_cache_at(txs, pos, crypto);
             }
             if warmed.prewarm_env_compatible(header, base_blob_fee_per_gas, tx)
                 && let Some(entry) = self.slots.get(pos)
@@ -4815,44 +5404,16 @@ impl WarmedTxs {
         &self,
         hints: &[Arc<PrewarmDirtyKeys>],
         coinbase: Address,
+        current_commit_gen: u64,
         sink: &dyn WarmWritesSink,
         should_stop: &(dyn Fn() -> bool + Sync),
     ) -> (Vec<(Address, H256)>, Vec<Address>) {
-        let (init_slots, init_accounts) = sink.remaining_budget();
-        if hints.is_empty() || (init_slots == 0 && init_accounts == 0) || should_stop() {
-            return (Vec::new(), Vec::new());
-        }
-        let mut slots_out: SeededHashSet<(Address, H256)> = SeededHashSet::default();
-        let mut accounts_out: SeededHashSet<Address> = SeededHashSet::default();
-        let mut visited = 0usize;
-        let rem_fn = || sink.remaining_budget();
-        for dirty in hints {
-            if should_stop() || visited >= MAX_SPECULATIVE_WRITE_VISITS {
-                break;
-            }
-            let (rem_s, rem_a) = sink.remaining_budget();
-            if slots_out.len() >= rem_s && accounts_out.len() >= rem_a {
-                break;
-            }
-            // `WarmedTx` records the priority-fee credit separately from its account writes, and
-            // prewarm runs against a synthetic coinbase, so include the actual block coinbase once
-            // when any seeded capture has a positive tip.
-            if !dirty.coinbase_credit.is_zero() && accounts_out.len() < rem_a {
-                accounts_out.insert(coinbase);
-            }
-            if !dirty.is_trie_warmed() {
-                dirty.extend_unwarmed_capped(
-                    &mut slots_out,
-                    &mut accounts_out,
-                    &rem_fn,
-                    &mut visited,
-                    should_stop,
-                );
-            }
-        }
-        (
-            slots_out.into_iter().collect(),
-            accounts_out.into_iter().collect(),
+        PrewarmDirtyKeys::collect_unwarmed_trie_keys(
+            hints,
+            coinbase,
+            current_commit_gen,
+            &|| sink.remaining_budget(),
+            should_stop,
         )
     }
 
@@ -5068,7 +5629,7 @@ impl WarmedTxs {
         self.take_or_wait_inner(position, timeout, true)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "rayon"))]
     fn take_or_wait_timeout(
         &self,
         position: usize,
@@ -5716,20 +6277,21 @@ const MAX_TAIL_MONSTER_SCAN_RECOVERIES: usize = 8;
 /// full-tail recovery path surfaces the exact consensus error.
 #[cfg(feature = "rayon")]
 fn select_tail_monster_prelaunch<'a>(
-    tail_txs: &'a [Transaction],
+    full_txs: &'a [Transaction],
     tail_offset: usize,
     head_senders: &FxHashSet<Address>,
+    tx_cache: Option<&BlockTxCache>,
     crypto: &dyn Crypto,
     should_stop: &dyn Fn() -> bool,
 ) -> Option<WarmUnit<'a>> {
-    if should_stop() {
+    if should_stop() || tail_offset >= full_txs.len() {
         return None;
     }
     // Keep only the top MAX_TAIL_MONSTER_SCAN_RECOVERIES candidates in bounded space so large
     // blocks never allocate or sort an unbounded vector before full-tail recovery starts.
     let mut top: Vec<(u64, usize, &'a Transaction)> =
         Vec::with_capacity(MAX_TAIL_MONSTER_SCAN_RECOVERIES + 1);
-    for (offset, tx) in tail_txs.iter().enumerate() {
+    for (offset, tx) in full_txs[tail_offset..].iter().enumerate() {
         if should_stop() {
             return None;
         }
@@ -5753,7 +6315,11 @@ fn select_tail_monster_prelaunch<'a>(
         if should_stop() {
             return None;
         }
-        if let Ok(sender) = tx.sender(crypto)
+        let sender_res = match tx_cache {
+            Some(cache) => cache.tx_sender_at(full_txs, pos, crypto),
+            None => tx.sender(crypto),
+        };
+        if let Ok(sender) = sender_res
             && !head_senders.contains(&sender)
         {
             return Some(WarmUnit {
@@ -7900,6 +8466,36 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         warmed: Option<&WarmedTxs>,
     ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        Self::execute_block_pipeline_with_tx_cache(
+            block,
+            db,
+            vm_type,
+            merkleizer,
+            queue_length,
+            crypto,
+            header_bal,
+            bal_parallel_exec_enabled,
+            stateless_validator,
+            warmed,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_block_pipeline_with_tx_cache(
+        block: &Block,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        merkleizer: Option<Sender<Vec<AccountUpdate>>>,
+        queue_length: &AtomicUsize,
+        crypto: &dyn Crypto,
+        header_bal: Option<Arc<BlockAccessList>>,
+        bal_parallel_exec_enabled: bool,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        warmed: Option<&WarmedTxs>,
+        tx_cache: Option<&BlockTxCache>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        let tx_cache = tx_cache.or_else(|| warmed.map(WarmedTxs::tx_cache));
         let chain_config = db.store.get_chain_config()?;
         let is_amsterdam = chain_config.is_amsterdam_activated(block.header.timestamp);
         let is_lstar = chain_config.is_lstar_activated(block.header.timestamp);
@@ -7954,12 +8550,18 @@ impl LEVM {
                 .map_err(|e| EvmError::Custom(format!("BAL validation failed: {e}")))?;
             validate_header_bal_indices(&bal, block.body.transactions.len())
                 .map_err(|e| EvmError::Custom(e.to_string()))?;
-            let transactions_with_sender = block
-                .body
-                .get_transactions_with_sender(crypto)
-                .map_err(|error| {
-                    EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
-                })?;
+            let transactions_with_sender = if let Some(cache) = tx_cache {
+                cache.recover_all_senders(&block.body.transactions, crypto)?
+            } else {
+                block
+                    .body
+                    .get_transactions_with_sender(crypto)
+                    .map_err(|error| {
+                        EvmError::Transaction(format!(
+                            "Couldn't recover addresses with error: {error}"
+                        ))
+                    })?
+            };
             // Each transaction that loads an account builds its code from the BAL, so an
             // oversized code change must be rejected before any of them run.
             validate_bal_code_sizes(&bal, AMSTERDAM_MAX_CODE_SIZE)
@@ -8002,6 +8604,7 @@ impl LEVM {
                 crypto,
                 Arc::clone(&validation_index),
                 stateless_validator,
+                tx_cache,
             );
 
             // If parallel execution failed (e.g. BAL validation), still check system
@@ -8294,11 +8897,15 @@ impl LEVM {
         };
 
         for (tx_idx, tx) in block.body.transactions.iter().enumerate() {
-            // Senders are recovered as execution reaches them rather than all up front. The
-            // block warmer recovers them in parallel into the same per-transaction cache, so
-            // this is usually a cache read; recovering them here on the rayon pool made
-            // execution wait behind warming for a worker before its first transaction.
-            let tx_sender = tx.sender(crypto).map_err(|error| {
+            // Senders are recovered as execution reaches them rather than all up front. Both the
+            // block warmer and Core-0 execution coordinate through the shared `BlockTxCache` slot
+            // (`OnceLock`), so over-cap transactions neither re-encode nor duplicate ECDSA recovery
+            // and `GLOBAL_SIGNER_CACHE` is always populated on a miss.
+            let tx_sender = match tx_cache {
+                Some(cache) => cache.tx_sender_at(&block.body.transactions, tx_idx, crypto),
+                None => tx.sender(crypto),
+            }
+            .map_err(|error| {
                 EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
             })?;
             // Pre-tx gas limit guard:
@@ -8347,13 +8954,18 @@ impl LEVM {
             let warmed_tx = reusable.and_then(|warmed| warmed.take_or_wait(tx_idx, tx.gas_limit()));
             let (report, precomputed_bloom) = match warmed_tx {
                 Some(warmed_tx)
-                    if warmed_tx.holds(
-                        db,
-                        tx,
-                        &block.header,
-                        base_blob_fee_per_gas,
-                        same_parent_store,
-                    )? =>
+                    // Treat backend read errors during speculative validation as a cache miss and
+                    // fall back to canonical execution so randomized read-check order can never
+                    // turn a stale capture into an import error on an unreachable read.
+                    if warmed_tx
+                        .holds(
+                            db,
+                            tx,
+                            &block.header,
+                            base_blob_fee_per_gas,
+                            same_parent_store,
+                        )
+                        .unwrap_or(false) =>
                 {
                     reused_txs += 1;
                     #[cfg(feature = "rayon")]
@@ -8548,9 +9160,13 @@ impl LEVM {
                     .store(next_executed, Ordering::Release);
             }
 
+            let tx_hash_for_breakdown = tx_cache.map_or_else(
+                || tx.hash(crypto),
+                |cache| cache.tx_hash_at(&block.body.transactions, tx_idx, crypto),
+            );
             tx_gas_breakdowns.push(TxGasBreakdown::from_report(
                 tx_idx,
-                tx.hash(crypto),
+                tx_hash_for_breakdown,
                 &report,
             ));
 
@@ -9167,6 +9783,7 @@ impl LEVM {
         crypto: &dyn Crypto,
         validation_index: Arc<BalAddressIndex>,
         stateless_validator: Option<&dyn StatelessValidator>,
+        tx_cache: Option<&BlockTxCache>,
     ) -> Result<
         (
             Vec<Receipt>,
@@ -9607,11 +10224,11 @@ impl LEVM {
                 )?;
             }
 
-            tx_gas_breakdowns.push(TxGasBreakdown::from_report(
-                *tx_idx,
-                tx.hash(crypto),
-                report,
-            ));
+            let tx_hash = tx_cache.map_or_else(
+                || tx.hash(crypto),
+                |cache| cache.tx_hash_at(&block.body.transactions, *tx_idx, crypto),
+            );
+            tx_gas_breakdowns.push(TxGasBreakdown::from_report(*tx_idx, tx_hash, report));
 
             let tx_state_gas = report.state_gas_used;
             let tx_regular_gas = report.gas_used.saturating_sub(tx_state_gas);
@@ -10923,8 +11540,14 @@ impl LEVM {
             && txs.len() > HEAD_PRE_RECOVER_TXS
             && rayon::current_num_threads() >= 2
         {
-            let Some(head_with_sender) =
-                recover_tx_slice_senders(&txs[..HEAD_PRE_RECOVER_TXS], crypto, true, &should_stop)?
+            let Some(head_with_sender) = recover_tx_slice_senders_with_cache(
+                txs,
+                0..HEAD_PRE_RECOVER_TXS,
+                Some(results.tx_cache()),
+                crypto,
+                true,
+                &should_stop,
+            )?
             else {
                 return Ok(());
             };
@@ -11100,7 +11723,7 @@ impl LEVM {
                         if aborted() {
                             break;
                         }
-                        let _ = tx.hash(crypto);
+                        let _ = results.tx_cache().tx_hash_at(txs, position, crypto);
                         if !keep_results {
                             let _wave1_unchecked_watch = ReadAheadWatch::start_wave1(results, None);
                             let _ = Self::run_tx_in_block_with_cancel(
@@ -11163,7 +11786,7 @@ impl LEVM {
                                 }
                                 let base_is_parent_store = !used_overlay && tx_in_unit_idx == 0;
                                 let captured = coinbase_before.and_then(|cb| {
-                                    WarmedTx::capture(
+                                    WarmedTx::capture_with_cancel(
                                         &mut db,
                                         report,
                                         unit.sender,
@@ -11172,6 +11795,7 @@ impl LEVM {
                                         base_is_parent_store,
                                         None,
                                         crypto,
+                                        &unit_stopped,
                                     )
                                 });
                                 if let Some(guard) = in_flight {
@@ -11300,9 +11924,10 @@ impl LEVM {
                         // or queuing other tail monsters behind it.
                         let tail_monster = if rayon::current_num_threads() >= 4 {
                             select_tail_monster_prelaunch(
-                                &txs[HEAD_PRE_RECOVER_TXS..],
+                                txs,
                                 HEAD_PRE_RECOVER_TXS,
                                 &head_senders,
+                                Some(results.tx_cache()),
                                 crypto,
                                 &head_stopped,
                             )
@@ -11347,8 +11972,10 @@ impl LEVM {
                             });
                         }
 
-                        let Some(tail_with_sender) = (match recover_tx_slice_senders(
-                            &txs[HEAD_PRE_RECOVER_TXS..],
+                        let Some(tail_with_sender) = (match recover_tx_slice_senders_with_cache(
+                            txs,
+                            HEAD_PRE_RECOVER_TXS..txs.len(),
+                            Some(results.tx_cache()),
                             crypto,
                             false,
                             &head_stopped,
@@ -11403,6 +12030,7 @@ impl LEVM {
 
                         Self::warm_units_discovering(
                             tail_units,
+                            txs,
                             &txs_with_sender,
                             &block.header,
                             store.clone(),
@@ -11440,9 +12068,12 @@ impl LEVM {
             }
             scope_result
         } else {
+            let tx_cache_opt = results.map(WarmedTxs::tx_cache);
             let txs_with_sender = if txs.len() > HEAD_PRE_RECOVER_TXS {
-                let Some(mut v) = recover_tx_slice_senders(
-                    &txs[..HEAD_PRE_RECOVER_TXS],
+                let Some(mut v) = recover_tx_slice_senders_with_cache(
+                    txs,
+                    0..HEAD_PRE_RECOVER_TXS,
+                    tx_cache_opt,
                     crypto,
                     true,
                     &should_stop,
@@ -11450,8 +12081,10 @@ impl LEVM {
                 else {
                     return Ok(());
                 };
-                let Some(tail) = recover_tx_slice_senders(
-                    &txs[HEAD_PRE_RECOVER_TXS..],
+                let Some(tail) = recover_tx_slice_senders_with_cache(
+                    txs,
+                    HEAD_PRE_RECOVER_TXS..txs.len(),
+                    tx_cache_opt,
                     crypto,
                     false,
                     &should_stop,
@@ -11462,7 +12095,15 @@ impl LEVM {
                 v.extend(tail);
                 v
             } else {
-                let Some(v) = recover_tx_slice_senders(txs, crypto, false, &should_stop)? else {
+                let Some(v) = recover_tx_slice_senders_with_cache(
+                    txs,
+                    0..txs.len(),
+                    tx_cache_opt,
+                    crypto,
+                    false,
+                    &should_stop,
+                )?
+                else {
                     return Ok(());
                 };
                 v
@@ -11718,6 +12359,7 @@ impl LEVM {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             Self::warm_units_discovering(
                                 units,
+                                txs,
                                 &txs_with_sender,
                                 &block.header,
                                 store.clone(),
@@ -11753,6 +12395,7 @@ impl LEVM {
                 // spare worker exists beyond Wave-1's active worker budget.
                 Self::warm_units_discovering(
                     units,
+                    txs,
                     &txs_with_sender,
                     &block.header,
                     store.clone(),
@@ -12037,6 +12680,7 @@ impl LEVM {
     #[allow(clippy::too_many_arguments)]
     fn warm_units_discovering(
         units: Vec<WarmUnit<'_>>,
+        block_txs: &[Transaction],
         txs_with_sender: &[(&Transaction, Address)],
         header: &BlockHeader,
         store: Arc<dyn Database>,
@@ -12179,10 +12823,15 @@ impl LEVM {
                         completed = false;
                         break;
                     }
-                    // Pre-populate `tx.hash`'s OnceLock on parallel warmer threads so execution
-                    // does not pay serial Keccak hashing for every transaction's breakdown.
+                    // Pre-populate per-block `tx_hash` cache (or `tx.hash`'s OnceLock when no
+                    // `WarmedTxs` is attached) on parallel warmer threads so execution does not
+                    // pay serial Keccak hashing for every transaction's breakdown.
                     if publish {
-                        let _ = tx.hash(crypto);
+                        if let Some(r) = block_results {
+                            let _ = r.tx_cache().tx_hash_at(block_txs, position, crypto);
+                        } else {
+                            let _ = tx.hash(crypto);
+                        }
                     }
                     if keep_results {
                         // The balance check stays on: turning it off also skips charging the
@@ -12252,7 +12901,7 @@ impl LEVM {
                                 let base_is_parent_store =
                                     using_parent_store && tx_in_unit_idx == 0;
                                 let captured = coinbase_before.and_then(|coinbase_before| {
-                                    WarmedTx::capture(
+                                    WarmedTx::capture_with_cancel(
                                         db,
                                         report,
                                         unit.sender,
@@ -12261,6 +12910,7 @@ impl LEVM {
                                         base_is_parent_store,
                                         None,
                                         crypto,
+                                        &run_stopped,
                                     )
                                 });
                                 if let Some(guard) = in_flight {
@@ -12961,7 +13611,7 @@ impl LEVM {
                         );
                         let captured = match result {
                             Ok(Ok(report)) => coinbase_before.and_then(|cb| {
-                                WarmedTx::capture(
+                                WarmedTx::capture_with_cancel(
                                     &mut db,
                                     report,
                                     tx_sender,
@@ -12970,6 +13620,7 @@ impl LEVM {
                                     true,
                                     None,
                                     crypto,
+                                    &stopped,
                                 )
                             }),
                             _ => None,
@@ -16108,6 +16759,7 @@ mod reuse_tests {
     use ethrex_common::types::{
         AccountInfo, AccountState, ChainConfig, CodeMetadata, EIP1559Transaction,
     };
+    use ethrex_levm::db::Database;
     use ethrex_levm::errors::DatabaseError;
 
     fn sender() -> Address {
@@ -20141,11 +20793,17 @@ mod read_ahead_retry_tests {
         let mut head_senders = FxHashSet::default();
         head_senders.insert(head_sender);
 
-        let selected =
-            select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| false)
-                .expect("expected monster selection");
+        let selected = select_tail_monster_prelaunch(
+            &tail_txs,
+            0,
+            &head_senders,
+            None,
+            &NativeCrypto,
+            &|| false,
+        )
+        .expect("expected monster selection");
         assert_eq!(selected.sender, sender_a);
-        assert_eq!(selected.positions, vec![34]);
+        assert_eq!(selected.positions, vec![2]);
 
         // Below-threshold-only slice returns None.
         let small_only = [signed_call(
@@ -20154,8 +20812,15 @@ mod read_ahead_retry_tests {
             TAIL_MONSTER_PRELAUNCH_MIN_GAS - 1,
         )];
         assert!(
-            select_tail_monster_prelaunch(&small_only, 32, &head_senders, &NativeCrypto, &|| false)
-                .is_none()
+            select_tail_monster_prelaunch(
+                &small_only,
+                0,
+                &head_senders,
+                None,
+                &NativeCrypto,
+                &|| false,
+            )
+            .is_none()
         );
 
         // Adversarial scan cap: MAX_TAIL_MONSTER_SCAN_RECOVERIES higher-gas head-sender
@@ -20165,24 +20830,43 @@ mod read_ahead_retry_tests {
             .collect();
         adversarial.push(signed_call(7, Address::zero(), 5_000_000));
         assert!(
-            select_tail_monster_prelaunch(&adversarial, 32, &head_senders, &NativeCrypto, &|| {
-                false
-            },)
+            select_tail_monster_prelaunch(
+                &adversarial,
+                0,
+                &head_senders,
+                None,
+                &NativeCrypto,
+                &|| false,
+            )
             .is_none()
         );
 
         // Cancellation halts selection immediately (both before and mid-scan).
         assert!(
-            select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| true)
-                .is_none()
+            select_tail_monster_prelaunch(
+                &tail_txs,
+                0,
+                &head_senders,
+                None,
+                &NativeCrypto,
+                &|| true,
+            )
+            .is_none()
         );
         let calls = std::cell::Cell::new(0usize);
         assert!(
-            select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| {
-                let n = calls.get();
-                calls.set(n + 1);
-                n >= 2
-            })
+            select_tail_monster_prelaunch(
+                &tail_txs,
+                0,
+                &head_senders,
+                None,
+                &NativeCrypto,
+                &|| {
+                    let n = calls.get();
+                    calls.set(n + 1);
+                    n >= 2
+                },
+            )
             .is_none()
         );
     }
@@ -20847,6 +21531,7 @@ mod read_ahead_retry_tests {
         let (unwarmed_slots, unwarmed_accounts) = slots_a.collect_seeded_unwarmed_trie_keys(
             &hints_a,
             header().coinbase,
+            0,
             &CapSink(64, 32),
             &|| false,
         );
@@ -20903,6 +21588,7 @@ mod read_ahead_retry_tests {
             &mut handles,
             &walked_slots,
             &walked_accounts,
+            0,
             &|| false,
         );
         assert_eq!(handles.len(), 1);
@@ -20913,6 +21599,7 @@ mod read_ahead_retry_tests {
             &mut handles,
             &walked_slots,
             &walked_accounts,
+            0,
             &|| false,
         );
         assert!(handles.is_empty());
@@ -20930,6 +21617,7 @@ mod read_ahead_retry_tests {
         let (warmed_slots, warmed_accounts) = slots_b.collect_seeded_unwarmed_trie_keys(
             &hints_b,
             header().coinbase,
+            0,
             &CapSink(64, 32),
             &|| false,
         );
@@ -20938,6 +21626,17 @@ mod read_ahead_retry_tests {
         // `collect_seeded_unwarmed_trie_keys` skips the already-warmed contract while still
         // surfacing the actual block's `header.coinbase`.
         assert_eq!(warmed_accounts, vec![header().coinbase]);
+        // Advancing the trie commit generation invalidates idle coverage so seeded fallback
+        // re-surfaces the contract and slot for the newly persisted disk generation.
+        let (stale_slots, stale_accounts) = slots_b.collect_seeded_unwarmed_trie_keys(
+            &hints_b,
+            header().coinbase,
+            2,
+            &CapSink(64, 32),
+            &|| false,
+        );
+        assert_eq!(stale_slots, vec![(storage_only_contract, slot_key)]);
+        assert!(stale_accounts.contains(&storage_only_contract));
 
         // 4. Warm-store speculative trie-path prefetch is gated to `>= 24` fast CPUs so `<= 16`-CPU
         // hosts (`nuc6t`, `s6`, `ccd16`) incur zero CPU theft during warm-store execution, while
@@ -21083,5 +21782,46 @@ mod read_ahead_retry_tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn block_tx_cache_binds_decoded_block_by_slice_identity() {
+        use ethrex_common::types::{DecodedBlock, DecodedTransaction};
+
+        let tx_a = signed_call(0x51, Address::from_low_u64_be(0x101), 100_000);
+        let tx_b = signed_call(0x52, Address::from_low_u64_be(0x102), 100_000);
+        let expected_hash_a = tx_a.hash(&NativeCrypto);
+        let expected_sender_a = tx_a.sender(&NativeCrypto).unwrap();
+        let expected_hash_b = tx_b.hash(&NativeCrypto);
+        let expected_sender_b = tx_b.sender(&NativeCrypto).unwrap();
+        assert_ne!(expected_sender_a, expected_sender_b);
+
+        let decoded_a =
+            DecodedTransaction::decode_canonical(&tx_a.encode_canonical_to_vec(), &NativeCrypto)
+                .unwrap();
+        let decoded_block = Arc::new(DecodedBlock::new(header(), vec![decoded_a], vec![], None));
+        let cache = BlockTxCache::for_decoded_block(Arc::clone(&decoded_block));
+
+        let bound_txs = &decoded_block.block().body.transactions;
+        assert_eq!(
+            cache.tx_hash_at(bound_txs, 0, &NativeCrypto),
+            expected_hash_a
+        );
+        assert_eq!(
+            cache.tx_sender_at(bound_txs, 0, &NativeCrypto).unwrap(),
+            expected_sender_a
+        );
+
+        // Passing a different slice (even of identical length) MUST bypass both the bound
+        // `DecodedBlock` hints and cached per-slot sender/hash cells.
+        let other_txs = [tx_b];
+        assert_eq!(
+            cache.tx_hash_at(&other_txs, 0, &NativeCrypto),
+            expected_hash_b
+        );
+        assert_eq!(
+            cache.tx_sender_at(&other_txs, 0, &NativeCrypto).unwrap(),
+            expected_sender_b
+        );
     }
 }

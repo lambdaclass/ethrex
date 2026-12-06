@@ -8,7 +8,7 @@ use crate::{
         BLOB_BASE_COST, DEFAULT_OMMERS_HASH, EMPTY_WITHDRAWALS_HASH, GAS_PER_BLOB,
         MIN_BASE_FEE_PER_BLOB_GAS,
     },
-    types::{Receipt, Transaction},
+    types::{DecodedTransaction, DecodedTxHint, Receipt, Transaction},
 };
 use bytes::Bytes;
 use ethereum_types::Bloom;
@@ -50,6 +50,110 @@ impl Block {
 
     pub fn hash(&self) -> BlockHash {
         self.header.hash()
+    }
+}
+
+/// An immutable [`Block`] assembled directly from validated canonical [`DecodedTransaction`]s,
+/// sealing each transaction with its decode-time verified hash and optional `GLOBAL_SIGNER_CACHE`
+/// hit. Exposes no `&mut Block` or `&mut Transaction` access so hints can never be forged,
+/// reordered, or invalidated by post-decode mutation.
+#[derive(Debug, Clone)]
+pub struct DecodedBlock {
+    block: Block,
+    tx_hints: std::sync::Arc<[Option<DecodedTxHint>]>,
+}
+
+impl DecodedBlock {
+    pub fn new(
+        header: BlockHeader,
+        decoded_transactions: Vec<DecodedTransaction>,
+        ommers: Vec<BlockHeader>,
+        withdrawals: Option<Vec<Withdrawal>>,
+    ) -> Self {
+        let mut transactions = Vec::with_capacity(decoded_transactions.len());
+        let mut tx_hints = Vec::with_capacity(decoded_transactions.len());
+        for decoded in decoded_transactions {
+            let (tx, hint) = decoded.into_parts();
+            transactions.push(tx);
+            tx_hints.push(hint);
+        }
+        Self {
+            block: Block::new(
+                header,
+                BlockBody {
+                    transactions,
+                    ommers,
+                    withdrawals,
+                },
+            ),
+            tx_hints: std::sync::Arc::from(tx_hints),
+        }
+    }
+
+    pub fn block(&self) -> &Block {
+        &self.block
+    }
+
+    pub fn into_block(self) -> Block {
+        self.block
+    }
+
+    /// Returns the verified hash of transaction `pos` without re-encoding or re-hashing when
+    /// `crypto` opts into transaction caching and a decode-time hint is sealed for `pos`.
+    pub fn tx_hash_at(&self, pos: usize, crypto: &dyn Crypto) -> Option<H256> {
+        let tx = self.block.body.transactions.get(pos)?;
+        if Transaction::crypto_allows_tx_cache(crypto)
+            && let Some(Some(hint)) = self.tx_hints.get(pos)
+        {
+            return Some(hint.hash());
+        }
+        Some(tx.hash(crypto))
+    }
+
+    /// Probes `GLOBAL_SIGNER_CACHE` for transaction `pos` using its sealed decode-time verified
+    /// hash (strictly enforcing `crypto` cache eligibility before returning any embedded sender).
+    pub fn probe_global_signer_cache_at(&self, pos: usize, crypto: &dyn Crypto) -> Option<Address> {
+        let tx = self.block.body.transactions.get(pos)?;
+        if let Some(Some(hint)) = self.tx_hints.get(pos) {
+            return tx.probe_global_signer_cache_verified_hash(hint.hash(), hint.sender(), crypto);
+        }
+        None
+    }
+
+    /// Resolves the sender of transaction `pos` using its sealed decode-time verified hash,
+    /// probing and populating `GLOBAL_SIGNER_CACHE` without re-encoding canonical bytes.
+    pub fn recover_sender_at(
+        &self,
+        pos: usize,
+        crypto: &dyn Crypto,
+    ) -> Option<Result<Address, CryptoError>> {
+        let tx = self.block.body.transactions.get(pos)?;
+        if let Some(Some(hint)) = self.tx_hints.get(pos) {
+            return Some(tx.recover_sender_with_verified_hash(hint.hash(), hint.sender(), crypto));
+        }
+        Some(tx.sender(crypto))
+    }
+
+    /// Consumes this sealed decoded block and returns `(Block, Vec<H256>)` with every
+    /// transaction's verified hash precomputed from the sealed hints (zero re-encoding for
+    /// over-cap or frame transactions when `crypto` opts into transaction caching).
+    pub fn into_block_and_tx_hashes(self, crypto: &dyn Crypto) -> (Block, Vec<H256>) {
+        let allow_cache = Transaction::crypto_allows_tx_cache(crypto);
+        let tx_hashes = self
+            .block
+            .body
+            .transactions
+            .iter()
+            .enumerate()
+            .map(|(pos, tx)| {
+                if allow_cache && let Some(Some(hint)) = self.tx_hints.get(pos) {
+                    hint.hash()
+                } else {
+                    tx.hash(crypto)
+                }
+            })
+            .collect();
+        (self.block, tx_hashes)
     }
 }
 

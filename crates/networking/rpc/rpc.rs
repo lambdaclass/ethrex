@@ -89,9 +89,9 @@ use axum::{Json, Router, http::StatusCode, routing::post};
 use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::error::ChainError;
+use ethrex_common::types::BlockHeader;
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::block_execution_witness::ExecutionWitness;
-use ethrex_common::types::{Block, BlockHeader};
 use ethrex_metrics::rpc::{RpcOutcome, record_async_duration, record_rpc_outcome};
 use ethrex_p2p::peer_handler::PeerHandler;
 use ethrex_p2p::sync_manager::SyncManager;
@@ -293,7 +293,7 @@ fn slice_range_in_body(body: &str, slice: &str) -> Option<std::ops::Range<usize>
 /// Channel message type for the block executor worker thread.
 type BlockWorkerMessage = (
     oneshot::Sender<Result<Option<ExecutionWitness>, ChainError>>,
-    Block,
+    ethrex_common::types::DecodedBlock,
     Option<BlockAccessList>,
     bool,
     // The block's parent header when the caller already has it.
@@ -854,11 +854,14 @@ pub fn start_block_executor(
     blockchain: Arc<Blockchain>,
 ) -> (BlockWorkerChannel, std::thread::JoinHandle<()>) {
     let (block_worker_channel, mut block_receiver) = unbounded_channel::<BlockWorkerMessage>();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        blockchain.set_runtime_handle(handle);
+    }
     let prewarmer = ethrex_blockchain::prewarm::MempoolPrewarmer::spawn(blockchain.clone());
     let executor = std::thread::Builder::new()
         .name("block_executor".to_string())
         .spawn(move || {
-            while let Some((notify, block, bal, make_witness, parent_header)) =
+            while let Some((notify, decoded_block, bal, make_witness, parent_header)) =
                 block_receiver.blocking_recv()
             {
                 // Kill any in-flight warming before touching the executor's
@@ -866,12 +869,14 @@ pub fn start_block_executor(
                 if let Some(handle) = &prewarmer {
                     handle.cancel_current();
                 }
-                let imported_header = prewarmer.as_ref().map(|_| block.header.clone());
+                let imported_header = prewarmer
+                    .as_ref()
+                    .map(|_| decoded_block.block().header.clone());
                 // Every block on this channel was assembled from an engine payload
                 // (`engine::payload::enqueue_block` is the only sender), which is what
-                // `add_block_pipeline_from_payload` requires.
-                let result = blockchain.add_block_pipeline_from_payload(
-                    block,
+                // `add_block_pipeline_from_decoded_payload` requires.
+                let result = blockchain.add_block_pipeline_from_decoded_payload(
+                    decoded_block,
                     bal.map(Arc::new),
                     parent_header,
                     make_witness,
@@ -6295,7 +6300,7 @@ mod tests {
         });
         let store = Store::from_backend_for_test(backend, "memory").unwrap();
 
-        let block = Block::default();
+        let block = ethrex_common::types::Block::default();
         let block_hash = block.hash();
         let (write_entered_tx, write_entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
