@@ -638,15 +638,16 @@ impl TrieLayerCache {
     /// Whether a reader at `state_root` should consult the installed overlay.
     ///
     /// The overlay reconstructs the pivot's state ([`Overlay::serves_root`]); the
-    /// new-chain layers built on top of it during replay live in `self.layers`. Only
-    /// those "consuming" roots may see overlay values ; every other reader (an
-    /// eth_call/getProof at the old cache-edge `D`, or any unrelated historical root)
+    /// new-chain layers built on top of it during replay descend from that pivot in
+    /// `self.layers`. Only those "consuming" roots may see overlay values; every other
+    /// reader (an eth_call/getProof at the old cache-edge `D`, a late disk-rooted layer
+    /// whose ancestry does not pass through the pivot, or any unrelated historical root)
     /// must fall through to disk, which still holds that root's canonical state while
     /// the overlay is alive. Returns `false` when no overlay is installed.
     pub fn overlay_serves(&self, state_root: H256) -> bool {
         self.overlay
             .as_ref()
-            .is_some_and(|o| state_root == o.serves_root() || self.layers.contains_key(&state_root))
+            .is_some_and(|o| self.chain_passes_through(state_root, o.serves_root()))
     }
 
     /// Looks up `key` in the installed overlay. Three-state return:
@@ -671,6 +672,14 @@ impl TrieLayerCache {
     /// construction.
     pub fn contains(&self, state_root: H256) -> bool {
         self.layers.contains_key(&state_root)
+    }
+
+    /// Returns true if a layer with `state_root` is present in the cache AND was recorded for
+    /// `block_hash`.
+    pub fn contains_block(&self, state_root: H256, block_hash: H256) -> bool {
+        self.layers
+            .get(&state_root)
+            .is_some_and(|entry| entry.layer.block_hash == block_hash)
     }
 
     /// Returns this cache's commit threshold. Used by the deep-reorg path so a
@@ -1886,6 +1895,8 @@ mod overlay_tests {
         let pivot = h(0xaa);
         let new_chain = h(0xbb);
         let unrelated = h(0xcc);
+        let disk_root = h(0xdd);
+        let disk_child = h(0xee);
 
         let mut cache =
             TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
@@ -1893,13 +1904,21 @@ mod overlay_tests {
         // No overlay installed -> never serves.
         assert!(!cache.overlay_serves(pivot));
 
-        // Register a new-chain layer (simulating a replay commit).
+        // Register a new-chain layer (simulating a replay commit) and a stale disk-rooted layer
+        // whose ancestry does NOT pass through `pivot`.
         cache.put_batch(
             pivot,
             new_chain,
             1,
             h(0xb1),
             vec![(Nibbles::from_bytes(&[0x01]), vec![0x02])],
+        );
+        cache.put_batch(
+            disk_root,
+            disk_child,
+            2,
+            h(0xe1),
+            vec![(Nibbles::from_bytes(&[0x03]), vec![0x04])],
         );
 
         // Install an overlay reconstructing the pivot state.
@@ -1922,6 +1941,10 @@ mod overlay_tests {
         assert!(
             !cache.overlay_serves(unrelated),
             "unrelated root must NOT see the overlay (would leak pivot state over disk)"
+        );
+        assert!(
+            !cache.overlay_serves(disk_child),
+            "disk-rooted cached layer not descending from pivot must NOT see the overlay"
         );
 
         // Clearing the overlay disables consumption for every root.

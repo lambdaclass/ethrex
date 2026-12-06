@@ -3663,12 +3663,35 @@ impl Blockchain {
         parent_header: BlockHeader,
         logger: &DatabaseLogger,
     ) -> Result<ExecutionWitness, ChainError> {
-        // Get state at previous block
-        let trie = self
-            .storage
-            .state_trie(parent_header.hash())
-            .map_err(|_| ChainError::ParentStateNotFound)?
-            .ok_or(ChainError::ParentStateNotFound)?;
+        self.generate_witness_from_account_updates_inner(
+            account_updates,
+            block,
+            parent_header,
+            logger,
+            None,
+        )
+    }
+
+    fn generate_witness_from_account_updates_inner(
+        &self,
+        account_updates: Vec<AccountUpdate>,
+        block: &Block,
+        parent_header: BlockHeader,
+        logger: &DatabaseLogger,
+        trie_ctx: Option<&TrieReadContext>,
+    ) -> Result<ExecutionWitness, ChainError> {
+        // Get state at previous block (reusing the pinned execution/merkleization snapshot when
+        // provided so a competing canonical flush mid-block cannot invalidate witness reads).
+        let trie = match trie_ctx {
+            Some(ctx) => ctx
+                .open_state_trie()
+                .map_err(|_| ChainError::ParentStateNotFound)?,
+            None => self
+                .storage
+                .state_trie(parent_header.hash())
+                .map_err(|_| ChainError::ParentStateNotFound)?
+                .ok_or(ChainError::ParentStateNotFound)?,
+        };
         let initial_state_root = trie.hash_no_commit(&NativeCrypto);
 
         let (trie_witness, trie) = TrieLogger::open_trie(trie);
@@ -3724,24 +3747,50 @@ impl Blockchain {
             .iter()
         {
             // Access the account from the state trie to record the nodes used to access it
-            trie.get(&hash_address(account)).map_err(|_e| {
+            let encoded_account = trie.get(&hash_address(account)).map_err(|_e| {
                 ChainError::WitnessGeneration("Failed to access account from trie".to_string())
             })?;
-            // Get storage trie at before updates
-            if !acc_keys.is_empty()
-                && let Ok(Some(storage_trie)) =
-                    self.storage.storage_trie(parent_header.hash(), *account)
-            {
-                let (storage_trie_witness, storage_trie) = TrieLogger::open_trie(storage_trie);
-                // Access all the keys
-                for storage_key in acc_keys {
-                    let hashed_key = hash_key(storage_key);
-                    storage_trie.get(&hashed_key).map_err(|_e| {
-                        ChainError::WitnessGeneration("Failed to access storage key".to_string())
-                    })?;
+            // Get storage trie before updates (from the shared pinned context when available)
+            if !acc_keys.is_empty() {
+                let storage_trie = match trie_ctx {
+                    Some(ctx) => match encoded_account {
+                        Some(encoded) => {
+                            let acct_state = AccountState::decode(&encoded).map_err(|_e| {
+                                ChainError::WitnessGeneration(
+                                    "Failed to decode account state".to_string(),
+                                )
+                            })?;
+                            Some(
+                                ctx.open_storage_trie(keccak(account), acct_state.storage_root)
+                                    .map_err(|_e| {
+                                        ChainError::WitnessGeneration(
+                                            "Failed to open storage trie".to_string(),
+                                        )
+                                    })?,
+                            )
+                        }
+                        None => None,
+                    },
+                    None => self
+                        .storage
+                        .storage_trie(parent_header.hash(), *account)
+                        .ok()
+                        .flatten(),
+                };
+                if let Some(storage_trie) = storage_trie {
+                    let (storage_trie_witness, storage_trie) = TrieLogger::open_trie(storage_trie);
+                    // Access all the keys
+                    for storage_key in acc_keys {
+                        let hashed_key = hash_key(storage_key);
+                        storage_trie.get(&hashed_key).map_err(|_e| {
+                            ChainError::WitnessGeneration(
+                                "Failed to access storage key".to_string(),
+                            )
+                        })?;
+                    }
+                    // Store the tries to reuse when applying account updates
+                    used_storage_tries.insert(*account, (storage_trie_witness, storage_trie));
                 }
-                // Store the tries to reuse when applying account updates
-                used_storage_tries.insert(*account, (storage_trie_witness, storage_trie));
             }
         }
 
@@ -3763,11 +3812,13 @@ impl Blockchain {
         }
 
         // Apply account updates to the trie recording all the necessary nodes to do so
-        let (storage_tries_after_update, _account_updates_list) =
-            self.storage.apply_account_updates_from_trie_with_witness(
+        let (storage_tries_after_update, _account_updates_list) = self
+            .storage
+            .apply_account_updates_from_trie_with_witness_in_ctx(
                 trie,
                 &account_updates,
                 used_storage_tries,
+                trie_ctx,
             )?;
 
         for (address, (witness, _storage_trie)) in storage_tries_after_update {
@@ -4194,18 +4245,19 @@ impl Blockchain {
         let should_store_witness = self.options.precompute_witnesses && self.is_synced();
         let collect_witness = should_store_witness || force_witness;
 
-        // Pin the parent state snapshot ONCE before execution and share it between the VM
-        // (`StoreVmDatabase::from_state_view`) and merkleization (`TrieReadContext`).
-        // If a competing canonical flush orphans the parent state before pinning, return
-        // `ChainError::ParentStateNotFound` (classified as SYNCING, never INVALID); once pinned,
-        // both execution and merkleization read the exact same consistent parent snapshot even if
-        // another flush advances disk state mid-block.
+        // Pin an extendable parent state snapshot ONCE before execution and share it across
+        // execution (`StoreVmDatabase::from_state_view`), merkleization (`TrieReadContext`), and
+        // witness generation. If the parent state is absent, orphaned, or an unextendable
+        // empty-root fork over non-empty disk, return `ChainError::ParentStateNotFound`; once
+        // pinned, every pipeline stage reads the exact same consistent snapshot regardless of
+        // subsequent flushes.
         let parent_state_view = Arc::new(
             self.storage
-                .unshared_state_view(parent_state_root)?
+                .extendable_state_view(parent_state_root)?
                 .ok_or(ChainError::ParentStateNotFound)?,
         );
         let parent_trie_ctx = parent_state_view.trie_read_context();
+        let witness_trie_ctx = collect_witness.then(|| parent_trie_ctx.clone());
 
         let (mut vm, logger) = if collect_witness {
             // If witness pre-generation is enabled, we wrap the db with a logger
@@ -4280,11 +4332,12 @@ impl Blockchain {
             && let Some(account_updates) = accumulated_updates
         {
             let block_hash = block.hash();
-            let generated_witness = self.generate_witness_from_account_updates(
+            let generated_witness = self.generate_witness_from_account_updates_inner(
                 account_updates,
                 &block,
                 parent_header,
                 &logger,
+                witness_trie_ctx.as_ref(),
             )?;
             match (should_store_witness, force_witness) {
                 (true, true) => {
@@ -6285,17 +6338,55 @@ fn collapse_root_node(
     Ok(Some(collapsed))
 }
 
-/// Collect the state trie shard and send results.
+/// Collect the state trie shard, append flat-KV leaf tombstones for any pre-block storage slots
+/// wiped by `removed` / `removed_storage` and not re-inserted, and send results.
 #[allow(clippy::too_many_arguments)]
 fn collect_and_send(
     index: u8,
+    trie_ctx: &TrieReadContext,
     state_trie: &mut Trie,
     storage_nodes: &mut Vec<(H256, Vec<TrieNode>)>,
     storage_roots: &mut Vec<(H256, H256)>,
     prior_storage_roots: &mut Vec<(H256, H256)>,
     prior_code_hashes: &mut FxHashMap<H256, H256>,
+    wiped_prior_storage_roots: &mut FxHashMap<H256, H256>,
     tx: Sender<CollectedStateMsg>,
 ) -> Result<(), StoreError> {
+    if !wiped_prior_storage_roots.is_empty() {
+        for (prefix, prior_storage_root) in wiped_prior_storage_roots.drain() {
+            let prior_trie = trie_ctx.open_storage_trie(prefix, prior_storage_root)?;
+            let prior_leaves = prior_trie.collect_leaf_paths()?;
+            if prior_leaves.is_empty() {
+                continue;
+            }
+            let mut emitted_leaves: FxHashSet<Nibbles> = Default::default();
+            for (addr, nodes) in storage_nodes.iter() {
+                if *addr == prefix {
+                    for (nib, _) in nodes {
+                        if nib.is_leaf() {
+                            emitted_leaves.insert(nib.clone());
+                        }
+                    }
+                }
+            }
+            let tombstones: Vec<TrieNode> = prior_leaves
+                .into_iter()
+                .filter(|nib| !emitted_leaves.contains(nib))
+                .map(|nib| (nib, Vec::new()))
+                .collect();
+            if !tombstones.is_empty() {
+                if let Some((_, existing)) = storage_nodes
+                    .iter_mut()
+                    .rev()
+                    .find(|(addr, _)| *addr == prefix)
+                {
+                    existing.extend(tombstones);
+                } else {
+                    storage_nodes.push((prefix, tombstones));
+                }
+            }
+        }
+    }
     let (subroot, state_nodes) = collect_trie(index, std::mem::take(state_trie))?;
     tx.send(CollectedStateMsg {
         index,
@@ -6580,6 +6671,9 @@ fn handle_subtrie_inner(
     // from the parent state trie before overwriting `accounts[prefix].storage_root`.
     let mut prior_storage_roots: Vec<(H256, H256)> = vec![];
     let mut recorded_prior_roots: FxHashSet<H256> = Default::default();
+    // Pre-block non-empty storage roots of accounts whose storage was wiped or removed, used at
+    // final collection to emit explicit flat-KV leaf tombstones for any old slot not re-inserted.
+    let mut wiped_prior_storage_roots: FxHashMap<H256, H256> = Default::default();
     // Parent code hashes of accounts whose code changed or carried a code payload, recorded
     // once from the parent state trie before overwriting `accounts[prefix].code_hash`.
     let mut prior_code_hashes: FxHashMap<H256, H256> = Default::default();
@@ -6667,11 +6761,13 @@ fn handle_subtrie_inner(
                 {
                     collect_and_send(
                         index,
+                        &trie_ctx,
                         &mut state_trie,
                         &mut storage_nodes,
                         &mut storage_roots,
                         &mut prior_storage_roots,
                         &mut prior_code_hashes,
+                        &mut wiped_prior_storage_roots,
                         tx,
                     )?;
                     break;
@@ -6840,6 +6936,11 @@ fn handle_subtrie_inner(
 
                 if removed || removed_storage {
                     let acct = accounts.get_mut(&prefix).expect("just loaded");
+                    if acct.storage_root != *EMPTY_TRIE_HASH {
+                        wiped_prior_storage_roots
+                            .entry(prefix)
+                            .or_insert(acct.storage_root);
+                    }
                     if report_storage_roots && recorded_prior_roots.insert(prefix) {
                         prior_storage_roots.push((prefix, acct.storage_root));
                     }
@@ -7179,11 +7280,13 @@ fn handle_subtrie_inner(
                     {
                         collect_and_send(
                             index,
+                            &trie_ctx,
                             &mut state_trie,
                             &mut storage_nodes,
                             &mut storage_roots,
                             &mut prior_storage_roots,
                             &mut prior_code_hashes,
+                            &mut wiped_prior_storage_roots,
                             tx,
                         )?;
                         break;
@@ -7194,11 +7297,13 @@ fn handle_subtrie_inner(
                 if pending_storage_accounts == 0 && !collecting_storages && routing_complete {
                     collect_and_send(
                         index,
+                        &trie_ctx,
                         &mut state_trie,
                         &mut storage_nodes,
                         &mut storage_roots,
                         &mut prior_storage_roots,
                         &mut prior_code_hashes,
+                        &mut wiped_prior_storage_roots,
                         tx,
                     )?;
                     break;
@@ -8526,6 +8631,46 @@ mod tests {
                 genesis_header.state_root,
             )
             .expect("persist seed state");
+        // Flush `parent_header.state_root` to disk and deterministically wait for the flat-KV
+        // generator to finish sweeping it, so every pre-wipe account and storage slot (`1..=6` on
+        // `0x23..=0x27, 0x2b`) is genuinely populated in `ACCOUNT_FLATKEYVALUE` /
+        // `STORAGE_FLATKEYVALUE` before we test post-flush direct and `StateView` reads below.
+        let seed_flush_header = BlockHeader {
+            parent_hash: parent_header.hash(),
+            number: 2,
+            state_root: parent_header.state_root,
+            gas_limit: parent_header.gas_limit,
+            timestamp: parent_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(seed_flush_header.hash(), parent_header.hash());
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    blocks: vec![Block::new(seed_flush_header.clone(), Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                parent_header.state_root,
+            )
+            .expect("flush seed state to disk");
+        // `commit_to_disk` above already sent `Continue` to the FKV generator; wait until it
+        // finishes sweeping the flushed seed state so every pre-wipe slot is in flat-KV.
+        let fkv_deadline = Instant::now() + Duration::from_secs(2);
+        while !store
+            .flatkeyvalue_fully_generated()
+            .expect("check FKV generator status")
+        {
+            assert!(
+                Instant::now() < fkv_deadline,
+                "timed out waiting for FKV generator to finish sweeping seed state"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         // Install trie layer so `open_trie_read_context(parent_header.state_root)` sees it.
         let mut parent_trie = store
             .open_state_trie(parent_header.state_root)
@@ -8924,14 +9069,14 @@ mod tests {
         // to prove every emitted trie node and tombstone is complete on disk.
         // Construct fresh `BlockHeader`s (never cloning after `.hash()`, which preserves `OnceLock`).
         let post_header = BlockHeader {
-            parent_hash: parent_header.hash(),
-            number: 2,
+            parent_hash: seed_flush_header.hash(),
+            number: 3,
             state_root: streamed.state_trie_hash,
-            gas_limit: parent_header.gas_limit,
-            timestamp: parent_header.timestamp + 12,
+            gas_limit: seed_flush_header.gas_limit,
+            timestamp: seed_flush_header.timestamp + 12,
             ..Default::default()
         };
-        assert_ne!(post_header.hash(), parent_header.hash());
+        assert_ne!(post_header.hash(), seed_flush_header.hash());
         let post_block = Block::new(post_header.clone(), Default::default());
         store
             .store_block_updates_with_parent_state_root(
@@ -8950,7 +9095,7 @@ mod tests {
 
         let flush_header = BlockHeader {
             parent_hash: post_header.hash(),
-            number: 3,
+            number: 4,
             state_root: post_header.state_root,
             gas_limit: post_header.gas_limit,
             timestamp: post_header.timestamp + 12,
@@ -9051,9 +9196,15 @@ mod tests {
         assert_eq!(read_slot(0x2b, 300), None);
         assert_eq!(read_slot(0x2b, 403), Some(U256::from(403)));
 
-        // Also exercise direct `Trie::get` against the flushed on-disk state and storage tries
-        // (which hits `ACCOUNT_FLATKEYVALUE` / `STORAGE_FLATKEYVALUE` whenever the FKV cursor
-        // covers the path) to verify flushed values and leaf tombstones match the trie walk.
+        // Also exercise direct `Trie::get` AND pinned `StateView` point/batch reads against the
+        // flushed on-disk state with FKV deterministically active, proving wiped accounts (`0x24`,
+        // `0x25`, `0x2b`), zeroed slots (`0x23` slot 2, `0x27` slots 1..=6), and removed account
+        // `0x26` all tombstone their pre-block flat-KV rows cleanly.
+        assert!(
+            store
+                .flatkeyvalue_fully_generated()
+                .expect("FKV must stay complete after flush")
+        );
         let read_direct_slot = |id: u8, s: u64| -> Option<U256> {
             let hashed_addr = keccak(addr(id));
             let acct_rlp = direct_state
@@ -9074,6 +9225,11 @@ mod tests {
         assert_eq!(read_direct_slot(0x23, 1), Some(U256::from(9999)));
         assert_eq!(read_direct_slot(0x23, 2), None);
         assert_eq!(read_direct_slot(0x23, 38), Some(U256::from(380)));
+        assert_eq!(read_direct_slot(0x24, 1), None);
+        assert_eq!(read_direct_slot(0x24, 51), Some(U256::from(51)));
+        assert_eq!(read_direct_slot(0x25, 1), None);
+        assert_eq!(read_direct_slot(0x25, 60), Some(U256::from(60)));
+        assert_eq!(read_direct_slot(0x25, 99), Some(U256::from(99)));
         assert_eq!(
             direct_state
                 .get(keccak(addr(0x26)).as_bytes())
@@ -9084,6 +9240,49 @@ mod tests {
         assert_eq!(read_direct_slot(0x28, 900), Some(U256::from(900)));
         assert_eq!(read_direct_slot(0x29, 901), Some(U256::from(901)));
         assert_eq!(read_direct_slot(0x2a, 4), Some(U256::from(4)));
+        assert_eq!(read_direct_slot(0x2b, 1), None);
+        assert_eq!(read_direct_slot(0x2b, 300), None);
+        assert_eq!(read_direct_slot(0x2b, 403), Some(U256::from(403)));
+
+        // Pinned `StateView` point + batch reads (taking the flat-KV fast path) MUST agree with
+        // the trie walk for every wiped account (`0x24`, `0x25`, `0x2b`).
+        let post_view = store
+            .unshared_state_view(post_header.state_root)
+            .expect("pin post state")
+            .expect("post state view present");
+        for (id, wiped_s, kept_s, expected_kept) in [
+            (0x24u8, 1u64, 51u64, U256::from(51)),
+            (0x25u8, 1u64, 99u64, U256::from(99)),
+            (0x2bu8, 1u64, 403u64, U256::from(403)),
+        ] {
+            let a = addr(id);
+            let h = keccak(a);
+            let st_root = post_view
+                .account_state(a)
+                .expect("account_state")
+                .expect("account present")
+                .storage_root;
+            assert_eq!(
+                post_view
+                    .storage_at_with_root(a, h, st_root, slot(wiped_s))
+                    .expect("wiped slot point read"),
+                None,
+                "wiped pre-block slot {wiped_s} on 0x{id:02x} must not survive in FKV"
+            );
+            assert_eq!(
+                post_view
+                    .storage_at_with_root(a, h, st_root, slot(kept_s))
+                    .expect("kept slot point read"),
+                Some(expected_kept)
+            );
+            let (batch, _) = post_view
+                .storage_values_batch(
+                    &[(h, st_root, slot(wiped_s)), (h, st_root, slot(kept_s))],
+                    false,
+                )
+                .expect("batch storage read");
+            assert_eq!(batch, vec![None, Some(expected_kept)]);
+        }
     }
 
     /// Deterministically exercises real 16-worker streaming promotion AFTER observing the owner
@@ -9379,7 +9578,7 @@ mod tests {
                     }
                 }
             });
-            let _cancel_guard = cancel_tx;
+            let cancel_guard = cancel_tx;
 
             // Send TX 1 for `addr_promote` (10 slots -> local) and wait deterministically until
             // its owner worker completes an idle flush of that local trie.
@@ -9520,14 +9719,32 @@ mod tests {
             let mut state_updates = Vec::new();
             let mut storage_nodes: FxHashMap<H256, Vec<TrieNode>> = Default::default();
             let mut received = 0usize;
-            for msg in gatherer_rx {
-                received += 1;
-                state_updates.extend(msg.state_nodes);
-                for (prefix, nodes) in msg.storage_nodes {
-                    storage_nodes.insert(prefix, nodes);
+            let collect_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let remaining = collect_deadline.saturating_duration_since(Instant::now());
+                match gatherer_rx.recv_timeout(remaining) {
+                    Ok(msg) => {
+                        received += 1;
+                        state_updates.extend(msg.state_nodes);
+                        for (prefix, nodes) in msg.storage_nodes {
+                            storage_nodes.insert(prefix, nodes);
+                        }
+                        root.choices[msg.index as usize] =
+                            msg.subroot.choices[msg.index as usize].clone();
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Signal watcher to close `shutdown_tx` so blocked peer workers unwind
+                        // cleanly instead of hanging `in_place_scope` exit.
+                        drop(cancel_guard);
+                        panic!(
+                            "timed out waiting for shard workers to report CollectState \
+                             (received {received}/16)"
+                        );
+                    }
                 }
-                root.choices[msg.index as usize] = msg.subroot.choices[msg.index as usize].clone();
             }
+            drop(cancel_guard);
             assert_eq!(
                 watcher_err
                     .lock()

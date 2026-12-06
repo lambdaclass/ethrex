@@ -608,6 +608,45 @@ impl Trie {
         Ok(())
     }
 
+    /// Walks this trie from its root and collects the full leaf-path [`Nibbles`] (ending in the
+    /// leaf flag `16`) of every stored leaf value, returning `Err` on any missing or corrupt node.
+    pub fn collect_leaf_paths(&self) -> Result<Vec<Nibbles>, TrieError> {
+        if !self.root.is_valid() {
+            return Ok(Vec::new());
+        }
+        let mut leaves = Vec::new();
+        let mut stack = vec![(Nibbles::default(), self.root.clone())];
+        while let Some((mut path, node_ref)) = stack.pop() {
+            let Some(node) = node_ref.get_node_checked(self.db.as_ref(), path.clone())? else {
+                let err = match node_ref {
+                    NodeRef::Hash(NodeHash::Hashed(hash)) => {
+                        InconsistentTreeError::RootNotFound(hash)
+                    }
+                    _ => InconsistentTreeError::RootNotFoundNoHash,
+                };
+                return Err(TrieError::InconsistentTree(Box::new(err)));
+            };
+            match node.as_ref() {
+                Node::Branch(branch) => {
+                    for (choice, child) in branch.choices.iter().enumerate().rev() {
+                        if child.is_valid() {
+                            stack.push((path.append_new(choice as u8), child.clone()));
+                        }
+                    }
+                }
+                Node::Extension(ext) => {
+                    path.extend(&ext.prefix);
+                    stack.push((path, ext.child.clone()));
+                }
+                Node::Leaf(leaf) => {
+                    path.extend(&leaf.partial);
+                    leaves.push(path);
+                }
+            }
+        }
+        Ok(leaves)
+    }
+
     /// Computes the nodes that would be added if updating the trie.
     /// Nodes are given with their hash pre-calculated.
     pub fn commit_without_storing(&mut self, crypto: &(impl Crypto + ?Sized)) -> Vec<TrieNode> {
