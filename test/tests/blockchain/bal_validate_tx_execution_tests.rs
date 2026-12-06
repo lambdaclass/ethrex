@@ -636,7 +636,7 @@ fn noop_code_change_absent_account_rejected() {
         &Default::default(),
         &Default::default(),
     );
-    assert_mismatch(&result, "spurious no-op BAL code change");
+    assert_mismatch(&result, "but not in execution state");
 }
 
 /// No-op storage change for a slot absent from execution state → rejected.

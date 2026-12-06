@@ -8297,11 +8297,6 @@ impl LEVM {
                 .map_err(|error| {
                     EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
                 })?;
-            // Each transaction that loads an account builds its code from the BAL, so an
-            // oversized code change must be rejected before any of them run.
-            validate_bal_code_sizes(&bal, AMSTERDAM_MAX_CODE_SIZE)
-                .map_err(|e| EvmError::Custom(format!("BAL validation failed: {e}")))?;
-
             // Shadow-record the system phases: their account cache also holds internal
             // loads the recorder never sees, so it can't say what they touched.
             db.enable_bal_recording();
@@ -8313,38 +8308,47 @@ impl LEVM {
             // Build validation index once — shared across parallel execution and post-exec seeding.
             let validation_index = Arc::new(bal.build_validation_index());
 
-            // Validate supplied-BAL entries at the pre-execution index (0). The
-            // per-tx (`validate_tx_execution`) and withdrawal
-            // (`validate_bal_withdrawal_index`) validators never reach index 0,
-            // so a spurious no-op entry there would otherwise pass the parallel
-            // path (it leaves the state root unchanged). Must run before
-            // `get_state_transitions_tx` drains `current_accounts_state`.
-            Self::validate_bal_pre_exec_index(db, &bal, &validation_index)?;
+            // Validate supplied-BAL code sizes, pre-execution index (0), and parallel execution.
+            // On L1, if any BAL validation check or BAL-seeded transaction check fails (excluding
+            // DB errors and pre-tx block gas-allowance rejections), probe post-block system
+            // contracts via sequential execution from the pinned parent state (never trusting the
+            // rejected BAL's mutations) so `SystemContractCallFailed` keeps precedence over BAL
+            // errors and DB errors remain `EvmError::DB`.
+            let parallel_result = (|| {
+                // Each transaction that loads an account builds its code from the BAL, so an
+                // oversized code change must be rejected before any of them run.
+                validate_bal_code_sizes(&bal, AMSTERDAM_MAX_CODE_SIZE)
+                    .map_err(|e| EvmError::Custom(format!("BAL validation failed: {e}")))?;
 
-            // Drain system call state and snapshot for per-tx db seeding
-            LEVM::get_state_transitions_tx(db)?;
-            db.current_accounts_state.clear();
-            let system_seed = Arc::new(std::mem::take(&mut db.initial_accounts_state));
+                // Validate supplied-BAL entries at the pre-execution index (0). The
+                // per-tx (`validate_tx_execution`) and withdrawal
+                // (`validate_bal_withdrawal_index`) validators never reach index 0,
+                // so a spurious no-op entry there would otherwise pass the parallel
+                // path (it leaves the state root unchanged). Must run before
+                // `get_state_transitions_tx` drains `current_accounts_state`.
+                Self::validate_bal_pre_exec_index(db, &bal, &validation_index)?;
 
-            let parallel_result = Self::execute_block_parallel(
-                block,
-                &transactions_with_sender,
-                db,
-                vm_type,
-                Arc::clone(&bal),
-                merkleizer.as_ref(),
-                queue_length,
-                system_seed,
-                &pre_block_bal,
-                crypto,
-                Arc::clone(&validation_index),
-                stateless_validator,
-            );
+                // Drain system call state and snapshot for per-tx db seeding
+                LEVM::get_state_transitions_tx(db)?;
+                db.current_accounts_state.clear();
+                let system_seed = Arc::new(std::mem::take(&mut db.initial_accounts_state));
 
-            // If parallel execution failed (e.g. BAL validation), still check system
-            // contracts — SystemContractCallFailed takes priority over BAL errors.
-            // The BAL may be inconsistent for blocks that are fundamentally invalid
-            // due to a failing system contract.
+                Self::execute_block_parallel(
+                    block,
+                    &transactions_with_sender,
+                    db,
+                    vm_type,
+                    Arc::clone(&bal),
+                    merkleizer.as_ref(),
+                    queue_length,
+                    system_seed,
+                    &pre_block_bal,
+                    crypto,
+                    Arc::clone(&validation_index),
+                    stateless_validator,
+                )
+            })();
+
             let (
                 receipts,
                 block_gas_used,
@@ -8354,14 +8358,15 @@ impl LEVM {
             ) = match parallel_result {
                 Ok(result) => result,
                 Err(parallel_err) => {
-                    // If parallel execution failed with a BAL validation mismatch on L1, probe
-                    // post-block system contracts via sequential execution from the pinned parent
-                    // state (never trusting the rejected BAL's mutations) so
-                    // `SystemContractCallFailed` keeps precedence over BAL mismatches and DB
-                    // errors remain `EvmError::DB`.
-                    if matches!(vm_type, VMType::L1)
-                        && matches!(&parallel_err, EvmError::Custom(msg) if msg.starts_with("BAL validation"))
-                    {
+                    let should_probe_l1_system_calls = matches!(vm_type, VMType::L1)
+                        && match &parallel_err {
+                            EvmError::Custom(msg) => msg.starts_with("BAL validation"),
+                            EvmError::Transaction(msg) => {
+                                !msg.starts_with("Gas allowance exceeded")
+                            }
+                            _ => false,
+                        };
+                    if should_probe_l1_system_calls {
                         let mut probe_db = GeneralizedDatabase::new(db.store.clone());
                         match Self::execute_block(
                             block,

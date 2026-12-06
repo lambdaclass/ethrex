@@ -2311,15 +2311,12 @@ async fn classify_execution(
             storage.add_block(rebuild_bad_block()?).await?;
             Ok(PayloadStatus::accepted())
         }
-        Err(ChainError::EvmError(ethrex_vm::EvmError::DB(error))) => {
-            warn!(%block_hash, %block_number, "Database error executing block: {error}");
-            Err(RpcErr::Internal(error))
-        }
         // A block already on our canonical chain was validated when it joined it, so a
-        // failed re-execution means the parent state we rebuilt for it is wrong, not that
-        // the block is. Recording it as bad would make us reject our own canonical chain
-        // and everything built on it. Answer as for any known block whose state we
-        // cannot rebuild, as the fast path above does.
+        // failed re-execution (including a DB read error when rebuilding its layer) means the
+        // parent state we rebuilt for it is unavailable/wrong, not that the block is invalid.
+        // Recording it as bad or returning an RPC error on a plain `newPayload` would lose the
+        // canonical `VALID` verdict. When `make_witness` is set, `payload_status_for_existing_block`
+        // still serves a cached witness or propagates an error if none can be produced.
         Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_)))
             if reexecuting_canonical_block =>
         {
@@ -2331,6 +2328,10 @@ async fn classify_execution(
                 make_witness,
             )
             .await
+        }
+        Err(ChainError::EvmError(ethrex_vm::EvmError::DB(error))) => {
+            warn!(%block_hash, %block_number, "Database error executing block: {error}");
+            Err(RpcErr::Internal(error))
         }
         Err(ChainError::InvalidBlock(error)) => {
             warn!(%block_hash, %block_number, "Error executing block: {error}");

@@ -366,14 +366,101 @@ impl LevmDatabase for DatabaseLogger {
     }
 
     fn prefetch_codes(&self, code_hashes: &[CoreH256]) -> Result<u64, DatabaseError> {
-        // Route through the length-checked batch reader so absent hashes are never recorded in
-        // `code_accessed` (which would later abort witness assembly when reloading them), while
-        // still warming the backing code cache for all present bytecodes.
-        let codes = self.get_account_codes_batch(code_hashes)?;
-        let warmed = codes.iter().flatten().fold(0u64, |acc, code| {
-            acc.saturating_add(u64::try_from(code.size()).unwrap_or(u64::MAX))
-        });
+        let (warmed, _) = self.prefetch_codes_batched(code_hashes, false)?;
         Ok(warmed)
+    }
+
+    fn prefetch_codes_batched(
+        &self,
+        code_hashes: &[CoreH256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            u64,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        // Try the backing store's absence-aware batch reader first (using the counted variant
+        // when measurement is enabled so cold multi-get reads are attributed properly). Reject
+        // malformed batch lengths, and fall back to best-effort point reads on error so backends
+        // using the default batch loop still skip absent hashes per `prefetch_codes`'s contract
+        // without recording absent hashes in `code_accessed`.
+        let batch_result = if measure_io {
+            self.store
+                .as_ref()
+                .get_account_codes_batch_counted(code_hashes)
+        } else {
+            self.store
+                .as_ref()
+                .get_account_codes_batch(code_hashes)
+                .map(|codes| {
+                    (
+                        codes,
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+                    )
+                })
+        };
+        match batch_result {
+            Ok((codes, counts)) => {
+                if codes.len() != code_hashes.len() {
+                    return Err(DatabaseError::Custom(format!(
+                        "get_account_codes_batch returned {} codes for {} hashes",
+                        codes.len(),
+                        code_hashes.len()
+                    )));
+                }
+                {
+                    let mut code_accessed = self
+                        .code_accessed
+                        .lock()
+                        .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+                    code_accessed.extend(
+                        code_hashes
+                            .iter()
+                            .zip(codes.iter())
+                            .filter(|(h, code)| code.is_some() && **h != *EMPTY_KECCAK_HASH)
+                            .map(|(h, _)| *h),
+                    );
+                }
+                let warmed = codes.iter().flatten().fold(0u64, |acc, code| {
+                    acc.saturating_add(u64::try_from(code.size()).unwrap_or(u64::MAX))
+                });
+                Ok((warmed, counts))
+            }
+            Err(_) => {
+                let scope =
+                    measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
+                let mut warmed = 0u64;
+                let mut found_hashes = Vec::new();
+                for &hash in code_hashes {
+                    if let Ok(code) = self.store.as_ref().get_account_code(hash) {
+                        if hash != *EMPTY_KECCAK_HASH {
+                            found_hashes.push(hash);
+                        }
+                        warmed =
+                            warmed.saturating_add(u64::try_from(code.size()).unwrap_or(u64::MAX));
+                    }
+                }
+                if !found_hashes.is_empty() {
+                    let mut code_accessed = self
+                        .code_accessed
+                        .lock()
+                        .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+                    code_accessed.extend(found_hashes);
+                }
+                let counts = scope.map_or(
+                    ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+                    |s| {
+                        let (disk, total) = s.take();
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_point_reads(
+                            disk, total,
+                        )
+                    },
+                );
+                Ok((warmed, counts))
+            }
+        }
     }
 
     fn get_code_metadata(&self, code_hash: CoreH256) -> Result<CodeMetadata, DatabaseError> {

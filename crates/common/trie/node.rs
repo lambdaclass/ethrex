@@ -225,12 +225,24 @@ impl NodeRef {
             NodeRef::Hash(hash @ NodeHash::Inline(_)) => {
                 Ok(Some(Arc::new(Node::decode(hash.as_ref())?)))
             }
-            NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
+            NodeRef::Hash(hash @ NodeHash::Hashed(expected)) => {
+                // A short root node (RLP < 32 bytes) is persisted in the DB under its finalized
+                // keccak hash, whereas `compute_hash` returns `NodeHash::Inline` for it. Compare
+                // finalized hashes at the root (`path.is_empty()`) and exact `NodeHash` equality
+                // for child references.
+                let is_root = path.is_empty();
                 db.get(path)?
                     .filter(|rlp| !rlp.is_empty())
                     .and_then(|rlp| match Node::decode(&rlp) {
-                        Ok(node) => (node.compute_hash(&NativeCrypto) == *hash)
-                            .then_some(Ok(Arc::new(node))),
+                        Ok(node) => {
+                            let computed = node.compute_hash(&NativeCrypto);
+                            let matches = if is_root {
+                                computed.finalize(&NativeCrypto) == *expected
+                            } else {
+                                computed == *hash
+                            };
+                            matches.then_some(Ok(Arc::new(node)))
+                        }
                         Err(err) => Some(Err(TrieError::RLPDecode(err))),
                     })
                     .transpose()
