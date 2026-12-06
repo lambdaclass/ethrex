@@ -751,7 +751,7 @@ impl StoreVmDatabase {
             .has_state_root(block_header.state_root)
             .map_err(|e| EvmError::DB(e.to_string()))?
         {
-            return Err(EvmError::DB(format!(
+            return Err(EvmError::MissingState(format!(
                 "state root missing for block {} (state_root {:#x})",
                 block_header.number, block_header.state_root
             )));
@@ -782,7 +782,7 @@ impl StoreVmDatabase {
             .has_state_root(block_header.state_root)
             .map_err(|e| EvmError::DB(e.to_string()))?
         {
-            return Err(EvmError::DB(format!(
+            return Err(EvmError::MissingState(format!(
                 "state root missing for block {} (state_root {:#x})",
                 block_header.number, block_header.state_root
             )));
@@ -898,7 +898,7 @@ impl StoreVmDatabase {
         if let Some(entry) = self
             .account_state_cache
             .read()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?
             .get(&address)
             .copied()
         {
@@ -918,7 +918,7 @@ impl StoreVmDatabase {
         });
         self.account_state_cache
             .write()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?
             .insert(address, cached);
         Ok(cached)
     }
@@ -951,7 +951,7 @@ impl StoreVmDatabase {
             let cache = self
                 .account_state_cache
                 .read()
-                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
             for (i, addr) in addresses.iter().enumerate() {
                 match cache.get(addr) {
                     Some(Some(entry)) => results[i] = Some(entry.state),
@@ -989,7 +989,7 @@ impl StoreVmDatabase {
         let mut cache = self
             .account_state_cache
             .write()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?;
         for ((slot, addr), state) in miss_idx.iter().zip(miss_addrs.iter()).zip(fetched) {
             let cached = state.map(|state| AccountStateCacheEntry {
                 state,
@@ -1036,7 +1036,7 @@ impl StoreVmDatabase {
             let cache = self
                 .account_state_cache
                 .read()
-                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
             for &(addr, _) in keys {
                 if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(addr) {
                     if let Some(&cached) = cache.get(&addr) {
@@ -1055,7 +1055,7 @@ impl StoreVmDatabase {
             let cache = self
                 .account_state_cache
                 .read()
-                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
             for addr in miss_addrs {
                 if let Some(&cached) = cache.get(&addr) {
                     entries.insert(addr, cached);
@@ -1282,7 +1282,7 @@ impl VmDatabase for StoreVmDatabase {
         let mut block_hash_cache = self
             .block_hash_cache
             .lock()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?;
         // Check if we have it cached
         if let Some(block_hash) = block_hash_cache.get(&block_number) {
             return Ok(*block_hash);
@@ -2638,7 +2638,7 @@ mod state_view_tests {
         other.state_root = H256::repeat_byte(0x42);
         let missing =
             StoreVmDatabase::new_with_shared_state_and_block_hash_cache(store, other, known);
-        assert!(matches!(missing, Err(EvmError::DB(_))));
+        assert!(matches!(missing, Err(EvmError::MissingState(_))));
     }
 
     /// A state the node does not hold SHALL be reported as [`StoreVmDatabase::new`] reports
@@ -2650,12 +2650,12 @@ mod state_view_tests {
             state_root: H256::repeat_byte(0x42),
             ..genesis
         };
-        let Err(EvmError::DB(message)) =
+        let Err(EvmError::MissingState(message)) =
             StoreVmDatabase::new_with_state_view(store.clone(), missing.clone())
         else {
             panic!("a missing state opened");
         };
-        let Err(EvmError::DB(expected)) = StoreVmDatabase::new(store, missing) else {
+        let Err(EvmError::MissingState(expected)) = StoreVmDatabase::new(store, missing) else {
             panic!("a missing state opened");
         };
         assert_eq!(message, expected);

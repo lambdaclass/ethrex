@@ -131,10 +131,10 @@ pub fn seed_one_address_info_from_bal(
         db.dirty_accounts.push(addr);
     } else {
         db.get_account(addr)
-            .map_err(|e| InternalError::Custom(format!("seed_db_from_bal load: {e}")))?;
+            .map_err(|e| e.with_context("seed_db_from_bal load"))?;
         let acc = db
             .get_account_mut(addr)
-            .map_err(|e| InternalError::Custom(format!("seed bal: {e}")))?;
+            .map_err(|e| e.with_context("seed bal"))?;
 
         if balance_pos > 0
             && let Some(entry) = acct_changes
@@ -606,7 +606,7 @@ impl GeneralizedDatabase {
             // Restore the cursor before propagating any error or returning.
             self.lazy_bal = cursor_opt;
             if let Some(result) = helper_result {
-                result.map_err(|e| InternalError::Custom(format!("lazy_bal seed: {e}")))?;
+                result.map_err(|e| e.with_context("lazy_bal seed"))?;
                 if let Some(acc) = self.current_accounts_state.get_mut(&address) {
                     if mark_dirty && acc.is_unmodified() {
                         self.dirty_accounts.push(address);

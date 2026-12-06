@@ -73,6 +73,7 @@ hex-literal = "0.4.1"
 hex-literal = "0.4.1"
 tempfile.workspace = true
 tokio-tungstenite = "0.29"
+# `testing` exposes the store's read fault injection to the engine API tests.
 ethrex-storage = { workspace = true, features = ["testing"] }
 
 [lib]

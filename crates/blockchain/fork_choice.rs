@@ -3,7 +3,10 @@ use ethrex_common::{
     types::{BlockHash, BlockHeader, BlockNumber},
 };
 use ethrex_metrics::metrics;
-use ethrex_storage::{Store, error::StoreError, reorg_marker::DeepReorgMarker};
+use ethrex_storage::{
+    Store, error::StoreError, reorg_marker::DeepReorgMarker, store::InstallOverlayError,
+};
+use ethrex_vm::EvmError;
 use std::collections::HashMap;
 use tracing::{error, info, warn};
 
@@ -610,7 +613,7 @@ async fn reorg_apply_deep(
         .install_overlay_for_reorg(edge, to_block, |n| canonical_hashes.get(&n).copied())
         .map_err(|e| {
             error!(error = %e, "deep-reorg: overlay install failed");
-            InvalidForkChoice::StateNotReachable
+            map_overlay_install_error(e)
         })?;
     // The overlay rewinds the state below the flat state cache to the branch point, which
     // can sit deeper than the cache can unwind: start it over.
@@ -863,6 +866,17 @@ impl Drop for AbortReorgGuard<'_> {
     }
 }
 
+/// Maps a failed deep-reorg overlay install to the fork choice answer. A failed read is
+/// answered as a storage error, not taken for missing state: that would start a sync
+/// over a fault of this node. Only a journal that does not lead to the pivot makes the
+/// head's state unreachable.
+fn map_overlay_install_error(error: InstallOverlayError) -> InvalidForkChoice {
+    match error {
+        InstallOverlayError::Store(error) => InvalidForkChoice::StoreError(error),
+        InstallOverlayError::Unreachable(_) => InvalidForkChoice::StateNotReachable,
+    }
+}
+
 /// Maps a [`ChainError`] from a side-chain block execution to the closest
 /// [`InvalidForkChoice`] variant.
 ///
@@ -872,12 +886,17 @@ impl Drop for AbortReorgGuard<'_> {
 /// these to `StateNotReachable` (which responds `SYNCING`) would hide the
 /// verdict and let the CL retry the same invalid branch indefinitely.
 ///
-/// Infrastructure errors (missing parent block/state, DB/trie/RLP faults) are
+/// Infrastructure errors (missing parent block/state, trie/RLP faults) are
 /// NOT a statement about block validity ; they stay `StateNotReachable` so the
-/// FCU is retried rather than the branch wrongly rejected. `EvmError` is treated
-/// as infrastructure here: genuine transaction-level EVM faults are already
-/// reclassified into `ChainError::InvalidBlock` by `From<EvmError>`, so a bare
-/// `EvmError` at this layer is a state/db problem, not an invalid block.
+/// FCU is retried rather than the branch wrongly rejected. A failed database read
+/// (`ChainError::StoreError` or `EvmError::DB`) is not missing state either: it
+/// stays `InvalidForkChoice::StoreError`, which the engine API answers with an
+/// internal error instead of starting a sync. Every other `EvmError` is
+/// treated as infrastructure here, which is conservative: transaction-level faults
+/// are already reclassified into `ChainError::InvalidBlock` by `From<EvmError>`, and
+/// although some remaining ones do prove the block invalid (see
+/// [`ChainError::is_invalid_block`]), the blocks replayed here were accepted when they
+/// were first executed, so a failure is far more likely to be this node's.
 ///
 /// `last_valid_hash` is the failing block's parent ; the deepest block on the
 /// new chain that replayed successfully.
@@ -886,9 +905,12 @@ fn map_chain_error_for_fcu(err: ChainError, last_valid_hash: H256) -> InvalidFor
         ChainError::InvalidBlock(_) | ChainError::InvalidTransaction(_) => {
             InvalidForkChoice::InvalidAncestor(last_valid_hash)
         }
+        ChainError::StoreError(error) => InvalidForkChoice::StoreError(error),
+        ChainError::EvmError(EvmError::DB(message)) => {
+            InvalidForkChoice::StoreError(StoreError::Custom(message))
+        }
         ChainError::ParentNotFound
         | ChainError::ParentStateNotFound
-        | ChainError::StoreError(_)
         | ChainError::TrieError(_)
         | ChainError::RLPDecodeError(_)
         | ChainError::EvmError(_)
@@ -907,6 +929,65 @@ mod tests {
             number,
             ..Default::default()
         }
+    }
+
+    /// A side-chain block whose replay fails on a database read is not invalid and its
+    /// state is not missing: the failure must reach the engine API as a storage error
+    /// (answered -32603), not as `StateNotReachable` (answered SYNCING, starting a sync)
+    /// nor as `InvalidAncestor` (answered INVALID).
+    #[test]
+    fn replay_failure_classification() {
+        let parent = H256::repeat_byte(7);
+        for error in [
+            ChainError::StoreError(StoreError::Custom("read failed".to_string())),
+            ChainError::from(EvmError::DB("read failed".to_string())),
+        ] {
+            let mapped = map_chain_error_for_fcu(error, parent);
+            assert!(
+                matches!(&mapped, InvalidForkChoice::StoreError(_)),
+                "{mapped:?}"
+            );
+        }
+        // A parent whose state the node does not hold, however it is reported, is
+        // missing state: the node syncs it.
+        for error in [
+            ChainError::ParentStateNotFound,
+            ChainError::from(EvmError::MissingState("state root missing".to_string())),
+        ] {
+            let mapped = map_chain_error_for_fcu(error, parent);
+            assert!(
+                matches!(mapped, InvalidForkChoice::StateNotReachable),
+                "{mapped:?}"
+            );
+        }
+        assert!(matches!(
+            map_chain_error_for_fcu(
+                ChainError::from(EvmError::Transaction("nonce too low".to_string())),
+                parent
+            ),
+            InvalidForkChoice::InvalidAncestor(hash) if hash == parent
+        ));
+    }
+
+    /// A failed journal read while building the deep-reorg overlay is answered as a
+    /// storage error (-32603); only a journal that does not reach the pivot starts a
+    /// sync.
+    #[test]
+    fn overlay_install_failure_classification() {
+        let read_failed = map_overlay_install_error(InstallOverlayError::Store(
+            StoreError::Custom("read failed".to_string()),
+        ));
+        assert!(
+            matches!(read_failed, InvalidForkChoice::StoreError(_)),
+            "{read_failed:?}"
+        );
+        let unreachable = map_overlay_install_error(InstallOverlayError::Unreachable(
+            ethrex_storage::store::OverlayError::MissingEntry(7),
+        ));
+        assert!(
+            matches!(unreachable, InvalidForkChoice::StateNotReachable),
+            "{unreachable:?}"
+        );
     }
 
     #[test]

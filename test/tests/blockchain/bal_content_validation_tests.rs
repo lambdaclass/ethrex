@@ -1217,3 +1217,75 @@ async fn parallel_path_names_the_lowest_unaccessed_account() {
         "got: {message}"
     );
 }
+
+// --- forged BAL balance that overflows a later credit ---
+//
+// The parallel path seeds each transaction's state from the supplied BAL. A BAL
+// that declares an absurd intermediate balance (U256::MAX) for an account a later
+// transaction credits makes that credit overflow inside LEVM before any BAL
+// comparison runs. The overflow follows from the block's own BAL, so the block must
+// be rejected as invalid (and with the BAL error text the EEST exception mappers
+// expect), never reported as a local failure the engine API would retry.
+#[tokio::test]
+async fn parallel_path_rejects_forged_bal_balance_that_overflows_a_credit() {
+    let signer: Signer = LocalSigner::new(test_secret_key()).into();
+    let (build_store, chain_id) = setup_store().await;
+    let build_blockchain = parallel_blockchain(build_store.clone());
+    let genesis_header = build_store.get_block_header(0).unwrap().unwrap();
+    for nonce in 0..2 {
+        let tx = sign(
+            eip1559_tx(
+                chain_id,
+                nonce,
+                TxKind::Call(RECIPIENT_ADDRESS),
+                U256::one(),
+                Bytes::new(),
+            ),
+            &signer,
+        )
+        .await;
+        build_blockchain
+            .add_transaction_to_pool(tx)
+            .await
+            .expect("tx should enter pool");
+    }
+    let (block, bal, receipts) =
+        build_block_with_txs(&build_store, &build_blockchain, &genesis_header).await;
+    assert_eq!(
+        block.body.transactions.len(),
+        2,
+        "both transfers must be included"
+    );
+    assert!(receipts.iter().all(|r| r.succeeded), "{receipts:?}");
+
+    // Forge the recipient's balance after tx 0 (index 1) to U256::MAX: tx 1 is
+    // seeded with it and its 1-wei credit overflows.
+    let mut accounts = bal.accounts().to_vec();
+    let recipient = accounts
+        .iter_mut()
+        .find(|a| a.address == RECIPIENT_ADDRESS)
+        .expect("the recipient's balance changes are in the BAL");
+    let mut changes = recipient.balance_changes.clone();
+    let after_tx0 = changes
+        .iter_mut()
+        .find(|c| c.block_access_index == 1)
+        .expect("tx 0 credits the recipient");
+    after_tx0.post_balance = U256::MAX;
+    recipient.balance_changes = changes;
+    let forged_bal = BlockAccessList::from_accounts(accounts);
+
+    let mut forged_block = block.clone();
+    forged_block.header.block_access_list_hash = Some(forged_bal.compute_hash(&NativeCrypto));
+    forged_block.header.state_root = forge_state_root(&build_store, &genesis_header, &forged_bal);
+    forged_block.header.hash = Default::default();
+
+    let (store, _) = setup_store().await;
+    let result =
+        parallel_blockchain(store).add_block_pipeline_bal(forged_block, Some(Arc::new(forged_bal)));
+    let error = result.as_ref().expect_err("a forged BAL must be rejected");
+    assert!(
+        error.is_invalid_block(),
+        "the overflow follows from the BAL, so it must reject the block, got: {error:?}"
+    );
+    assert_content_rejected(&result, "BAL validation failed for tx 1");
+}

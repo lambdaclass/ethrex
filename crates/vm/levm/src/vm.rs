@@ -1571,8 +1571,6 @@ impl<'a> VM<'a> {
     /// Execute a frame transaction (EIP-8141).
     /// This bypasses the normal prepare/finalize hooks and orchestrates per-frame execution.
     fn execute_frame_tx(&mut self) -> Result<ExecutionReport, VMError> {
-        use crate::errors::TxResult;
-
         // EIP-8141 fork gating: reject frame transactions observed in a block or
         // submitted to any non-mempool entry point before Hegota activates.
         if self.env.config.fork < Fork::Hegota {
@@ -1687,6 +1685,27 @@ impl<'a> VM<'a> {
         let tx_level_checkpoint = self
             .state_journal
             .checkpoint(self.db.bal_recorder.as_ref().map(|r| r.checkpoint()));
+
+        // Every error out of the frames, a database failure as much as an invalid
+        // transaction, leaves the shared database as it was before the transaction: a
+        // payload builder that skips the transaction keeps building on it.
+        let result = self.execute_frames(frame_tx, sender, tx_level_checkpoint.clone());
+        if result.is_err() {
+            self.state_journal.rollback(tx_level_checkpoint, self.db)?;
+        }
+        result
+    }
+
+    /// The frames of `frame_tx`, run after [`Self::execute_frame_tx`]'s validation, and
+    /// the transaction's gas finalization. On `Err` the caller rolls the shared database
+    /// back to `tx_level_checkpoint`.
+    fn execute_frames(
+        &mut self,
+        frame_tx: ethrex_common::types::FrameTransaction,
+        sender: Address,
+        tx_level_checkpoint: crate::call_frame::StateJournalCheckpoint,
+    ) -> Result<ExecutionReport, VMError> {
+        use crate::errors::TxResult;
 
         // ENTRY_POINT address used as caller for DEFAULT/VERIFY frames
         let entry_point = ethrex_common::types::frame_tx_entry_point();
@@ -1950,6 +1969,10 @@ impl<'a> VM<'a> {
                             (false, gas_used, Vec::new())
                         }
                     }
+                    // A database failure is a fault of this node, not the frame
+                    // reverting: treating it as one would make a VERIFY frame fail
+                    // and the transaction, and so a valid block, invalid.
+                    Err(e) if e.is_database() => return Err(e),
                     Err(_) => {
                         self.substate.revert_backup();
                         self.state_journal.rollback(frame_checkpoint, self.db)?;
@@ -1993,7 +2016,17 @@ impl<'a> VM<'a> {
                 // restores — fixing the value-leak on a reverting SENDER frame.
                 do_frame_value_transfer!();
 
-                let frame_result = self.run_execution();
+                let frame_result = match self.run_execution() {
+                    // A database failure is a fault of this node, not the frame
+                    // reverting: treating it as one would make a VERIFY frame fail
+                    // and the transaction, and so a valid block, invalid.
+                    Err(e) if e.is_database() => {
+                        self.current_call_frame = saved_call_frame;
+                        self.call_frames = saved_call_frames;
+                        return Err(e);
+                    }
+                    other => other,
+                };
 
                 let result = match frame_result {
                     Ok(ctx_result) => {
@@ -2183,8 +2216,8 @@ impl<'a> VM<'a> {
         if tx_invalid {
             // TX is invalid — Err must leave `db.current_accounts_state`
             // unchanged from before the tx (same contract as non-frame
-            // `execute()`). Roll back every frame's effects to `tx_level_checkpoint`.
-            self.state_journal.rollback(tx_level_checkpoint, self.db)?;
+            // `execute()`). `execute_frame_tx` rolls every frame's effects back to
+            // `tx_level_checkpoint`.
             return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
@@ -2603,6 +2636,7 @@ impl<'a> VM<'a> {
                             (false, gas_used)
                         }
                     }
+                    Err(e) if e.is_database() => return Err(e),
                     Err(_) => {
                         self.substate.revert_backup();
                         self.restore_cache_state()?;
@@ -2639,7 +2673,15 @@ impl<'a> VM<'a> {
                     self.transfer(sender, target, frame.value)?;
                 }
 
-                let frame_result = self.run_execution();
+                let frame_result = match self.run_execution() {
+                    // A database failure must not reject the transaction as invalid.
+                    Err(e) if e.is_database() => {
+                        self.current_call_frame = saved_call_frame;
+                        self.call_frames = saved_call_frames;
+                        return Err(e);
+                    }
+                    other => other,
+                };
 
                 let result = match frame_result {
                     Ok(ctx_result) => {

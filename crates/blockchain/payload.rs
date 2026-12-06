@@ -604,9 +604,14 @@ impl Blockchain {
             // TODO(#5011): this doesn't stop the building task, but only keeps it running in the background,
             //   which wastes CPU resources.
             match cancel_token.run_until_cancelled(building_task).await {
-                Some(Ok(current_res)) => {
-                    res = current_res?;
+                Some(Ok(Ok(current_res))) => {
+                    res = current_res;
                     last_built_seq = seq_before;
+                }
+                // A rebuild that failed (a database read, say) leaves the payload already
+                // built valid: keep returning it, as the final rebuild below does.
+                Some(Ok(Err(err))) => {
+                    warn!(%err, "Payload rebuild failed; keeping the previous result");
                 }
                 Some(Err(err)) => {
                     warn!(%err, "Payload-building task panicked");
@@ -1120,6 +1125,15 @@ impl Blockchain {
 
             match self.apply_tx_to_payload(head_tx, context) {
                 Ok(()) => txs.shift()?,
+                // A failure of this node (a database read) says nothing about the tx, and
+                // it can leave the shared state half applied: a regular tx's sender debit
+                // and nonce increment are not rolled back when execution fails after
+                // preparation. The payload cannot be trusted, so the build stops; the tx
+                // stays pooled.
+                Err(e) if is_local_failure(&e) => {
+                    warn!("Aborting the payload build on a local failure: {e}");
+                    return Err(e);
+                }
                 Err(e) => {
                     // Frame-tx failures are deterministic (signatures bind the
                     // whole tx) EXCEPT nonce mismatches, which are transient
@@ -1482,6 +1496,15 @@ impl Blockchain {
         context.payload.header.logs_bloom = bloom_from_logs(&logs, &NativeCrypto);
         Ok(())
     }
+}
+
+/// Whether a tx's execution failed because of this node (its database, its machinery)
+/// rather than anything about the tx. Such a failure can leave the shared state half
+/// applied, so it aborts the build and keeps the tx pooled. A `StoreError` is not one:
+/// those come from reads before execution (a blob sidecar a replacement removed, say),
+/// which leave nothing behind, so the tx is skipped as before.
+fn is_local_failure(e: &ChainError) -> bool {
+    matches!(e, ChainError::EvmError(error) if error.is_local_failure())
 }
 
 /// Returns true if `e` represents a transaction nonce mismatch.
@@ -1981,6 +2004,26 @@ mod tests {
             !is_nonce_mismatch(&other),
             "is_nonce_mismatch must not match unrelated errors; got: {other}"
         );
+    }
+
+    /// A tx whose execution hit a failed database read aborts the build and stays pooled,
+    /// frame tx or not; one that is invalid, or a store error before execution, does not.
+    #[test]
+    fn local_failures_are_told_from_tx_failures() {
+        use ethrex_levm::errors::{DatabaseError, TxValidationError, VMError};
+        let read_failed: ChainError = EvmError::from(VMError::from(DatabaseError::Custom(
+            "read failed".to_string(),
+        )))
+        .into();
+        assert!(is_local_failure(&read_failed), "{read_failed:?}");
+        // A pre-execution read (a missing blob sidecar) leaves no state behind: skip the
+        // tx, do not abort the build.
+        assert!(!is_local_failure(&ChainError::StoreError(
+            ethrex_storage::error::StoreError::Custom("sidecar missing".to_string())
+        )));
+        let invalid: ChainError =
+            EvmError::from(VMError::from(TxValidationError::InvalidFrameTransaction)).into();
+        assert!(!is_local_failure(&invalid), "{invalid:?}");
     }
 
     #[test]

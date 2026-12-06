@@ -48,6 +48,13 @@ impl VMError {
     pub fn is_revert_opcode(&self) -> bool {
         matches!(self, VMError::RevertOpcode)
     }
+
+    /// Whether this is a failure of the node's database rather than a verdict on the
+    /// transaction. Code that turns execution errors into a revert or an invalid
+    /// transaction must propagate these instead.
+    pub fn is_database(&self) -> bool {
+        matches!(self, VMError::Internal(e) if matches!(e.as_ref(), InternalError::Database(_)))
+    }
 }
 
 impl From<DatabaseError> for VMError {
@@ -226,6 +233,27 @@ pub enum InternalError {
 impl InternalError {
     pub fn msg(msg: &'static str) -> Self {
         Self::Custom(msg.to_owned())
+    }
+
+    /// `fallback`, the verdict the caller gives a failed balance or nonce update, unless
+    /// `self` is a database failure: that is propagated as itself, never recast as a
+    /// verdict on the transaction.
+    pub fn unless_database(self, fallback: impl Into<VMError>) -> VMError {
+        match self {
+            InternalError::Database(_) => self.into(),
+            _ => fallback.into(),
+        }
+    }
+
+    /// `self` with `context` prepended. A database failure stays one, so callers up the
+    /// stack can still tell it from a broken invariant.
+    pub fn with_context(self, context: &str) -> Self {
+        match self {
+            InternalError::Database(DatabaseError::Custom(msg)) => {
+                InternalError::Database(DatabaseError::Custom(format!("{context}: {msg}")))
+            }
+            other => InternalError::Custom(format!("{context}: {other}")),
+        }
     }
 }
 

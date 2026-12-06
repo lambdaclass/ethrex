@@ -6,7 +6,7 @@ use ethrex_blockchain::{
 use ethrex_common::types::{BlockHeader, ELASTICITY_MULTIPLIER};
 use ethrex_p2p::sync::SyncMode;
 use serde_json::{Value, value::RawValue};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     rpc::{RpcApiContext, RpcHandler},
@@ -503,7 +503,18 @@ async fn handle_forkchoice(
                         InvalidForkChoice::InvalidAncestor(last_valid_hash).to_string(),
                     ))
                 }
-                reason => {
+                // A database failure says nothing about the fork choice state. The
+                // execution-apis spec answers errors unrelated to the normal processing
+                // flow of the method with an error object, not INVALID.
+                InvalidForkChoice::StoreError(error) => {
+                    error!("Fork choice update failed on a storage error: {error}");
+                    return Err(RpcErr::Internal(error.to_string()));
+                }
+                reason @ (InvalidForkChoice::InvalidHeadHash
+                | InvalidForkChoice::PreMergeBlock
+                | InvalidForkChoice::Unordered
+                | InvalidForkChoice::InvalidHead
+                | InvalidForkChoice::UnlinkedHead) => {
                     warn!(
                         "Invalid fork choice payload. Reason: {}",
                         reason.to_string()
