@@ -6,15 +6,16 @@
 #   .github/scripts/miri.sh            # everything
 #   .github/scripts/miri.sh trie       # ethrex-trie only
 #   .github/scripts/miri.sh rlp-common # ethrex-rlp and ethrex-common only
+#   .github/scripts/miri.sh guest-keccak # guest-program-v2 crypto: the keccak sponge
 #
-# CI runs the two groups as parallel jobs, so each stays well under 10 minutes.
+# CI runs the three groups as parallel jobs, so each stays well under 10 minutes.
 #
 # Miri cannot call FFI or assembly. Under `cfg(miri)` ethrex-crypto's keccak uses the
 # portable tiny-keccak path instead of its assembly, so tries can be hashed.
 set -euo pipefail
 
 group="${1:-all}"
-case "$group" in all | trie | rlp-common) ;; *) echo "unknown group: $group" >&2; exit 2 ;; esac
+case "$group" in all | trie | rlp-common | guest-keccak) ;; *) echo "unknown group: $group" >&2; exit 2 ;; esac
 toolchain="${MIRI_TOOLCHAIN:-nightly-2026-11-30}"
 cd "$(dirname "$0")/../.."
 
@@ -69,4 +70,22 @@ run "$SB" -p ethrex-rlp --lib
 # drives the same lanes on fewer codes.
 run "$TB" -p ethrex-common --lib -- types::account types::unsync_cell
 run "$SB" -p ethrex-common --lib -- types::account types::unsync_cell
+fi
+
+if want guest-keccak; then
+# guest-program-v2's keccak sponge (crypto/src/parts.rs): its byte views of the u64
+# state, the MaybeUninit states written lane by lane, the capacity copy, and the
+# aligned/misaligned block paths, on resumed, kept and multi-part hashes at the
+# 136-byte rate boundary and at every offset 0-7, against the one-shot host hash. The
+# guest workspace pins its own toolchain and lockfile, hence --manifest-path. Its
+# exhaustive tests take hours under Miri; the `miri_` ones cover the same boundaries.
+# The ZisK target's only differences are two `asm!` blocks (`settled`,
+# `copy_capacity`), which Miri cannot run; every other line is the code tested here.
+# The second Tree Borrows run checks alignment symbolically, so no code may count
+# on where an allocation happens to land.
+guest_manifest=crates/guest-program-v2/Cargo.toml
+run "-Zmiri-tree-borrows" --manifest-path "$guest_manifest" -p crypto --lib parts::tests::miri_
+run "" --manifest-path "$guest_manifest" -p crypto --lib parts::tests::miri_
+align="-Zmiri-tree-borrows -Zmiri-symbolic-alignment-check"
+run "$align" --manifest-path "$guest_manifest" -p crypto --lib parts::tests::miri_
 fi
