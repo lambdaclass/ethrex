@@ -5352,7 +5352,7 @@ impl Store {
                             }
                         }
                         // Build + install the trie layer; clear the read gate.
-                        match apply_trie_phase1(
+                        if let Err(err) = apply_trie_phase1(
                             persist_backend.as_ref(),
                             &persist_trie_cache,
                             &persist_pending_roots,
@@ -5364,31 +5364,13 @@ impl Store {
                             bp.account_updates,
                             bp.storage_updates,
                         ) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                warn!(
-                                    block_number = bp.block_number,
-                                    block_hash = %bp.block_hash,
-                                    parent_state_root = %format!("{:#x}", bp.parent_state_root),
-                                    "persist worker skipped detached trie layer install"
-                                );
-                                if let Some(ack) = bp.ack {
-                                    let _ = ack.send(Err(StoreError::Custom(format!(
-                                        "trie parent state root {:#x} detached before layer install",
-                                        bp.parent_state_root
-                                    ))));
-                                }
-                                continue;
+                            error!("persist worker trie phase-1 failed: {err}");
+                            if let Some(ack) = bp.ack {
+                                let _ = ack.send(Err(err));
+                            } else {
+                                record_flush_error(&persist_last_flush_error, err);
                             }
-                            Err(err) => {
-                                error!("persist worker trie phase-1 failed: {err}");
-                                if let Some(ack) = bp.ack {
-                                    let _ = ack.send(Err(err));
-                                } else {
-                                    record_flush_error(&persist_last_flush_error, err);
-                                }
-                                continue;
-                            }
+                            continue;
                         }
                         // Flush block data + commit bottom trie layer when due.
                         let flushed = flush_block_data(
@@ -5472,7 +5454,7 @@ impl Store {
                                             continue;
                                         }
                                     }
-                                    match apply_trie_phase1(
+                                    if let Err(err) = apply_trie_phase1(
                                         persist_backend.as_ref(),
                                         &persist_trie_cache,
                                         &persist_pending_roots,
@@ -5484,28 +5466,13 @@ impl Store {
                                         bp.account_updates,
                                         bp.storage_updates,
                                     ) {
-                                        Ok(true) => {
-                                            if let Some(block_ack) = bp.ack {
-                                                let _ = block_ack.send(Ok(()));
-                                            }
+                                        if let Some(block_ack) = bp.ack {
+                                            let _ = block_ack.send(Err(err));
+                                        } else {
+                                            record_flush_error(&persist_last_flush_error, err);
                                         }
-                                        Ok(false) => {
-                                            if let Some(block_ack) = bp.ack {
-                                                let _ = block_ack.send(Err(StoreError::Custom(
-                                                    format!(
-                                                        "trie parent state root {:#x} detached before layer install",
-                                                        bp.parent_state_root
-                                                    ),
-                                                )));
-                                            }
-                                        }
-                                        Err(err) => {
-                                            if let Some(block_ack) = bp.ack {
-                                                let _ = block_ack.send(Err(err));
-                                            } else {
-                                                record_flush_error(&persist_last_flush_error, err);
-                                            }
-                                        }
+                                    } else if let Some(block_ack) = bp.ack {
+                                        let _ = block_ack.send(Ok(()));
                                     }
                                 }
                                 PersistMessage::Ping(ping_ack) => {
@@ -5721,6 +5688,28 @@ impl Store {
         let mut ret_storage_updates: Vec<(H256, Vec<ethrex_trie::TrieNode>)> =
             Vec::with_capacity(storage_accounts);
         let mut code_updates = Vec::new();
+        // Acquire layer cache BEFORE opening the storage snapshot (matching `open_storage_trie`)
+        // and BEFORE mutating `state_trie` so an error never leaves `state_trie` partially
+        // modified, while every parallel or serial storage read shares ONE consistent snapshot.
+        let cache = self.gated_snapshot(state_root)?;
+        let read_view = self.backend.begin_snapshot_read()?;
+        let last_written = self.last_written()?;
+        let open_storage_for_batch =
+            |hashed_address: H256, storage_root: H256| -> Result<Trie, StoreError> {
+                if storage_root == EMPTY_TRIE_HASH {
+                    Ok(Trie::new_temp())
+                } else {
+                    self.open_storage_trie_shared(
+                        hashed_address,
+                        state_root,
+                        storage_root,
+                        read_view.clone(),
+                        cache.clone(),
+                        last_written.clone(),
+                    )
+                }
+            };
+
         if all_unique && storage_accounts > 1 {
             let mut storage_work = Vec::with_capacity(storage_accounts);
             for update in updates {
@@ -5754,29 +5743,11 @@ impl Store {
                 }
             }
 
-            // Acquire ONE checked snapshot only if any storage update needs a non-empty prior
-            // storage trie (propagating an error if a competing flush/overlay detached
-            // `state_root`; accounts starting at `EMPTY_TRIE_HASH` need no DB read).
-            let batch_ctx = if storage_work
-                .iter()
-                .any(|(_, acct, _)| acct.storage_root != EMPTY_TRIE_HASH)
-            {
-                Some(self.open_trie_read_context(state_root)?)
-            } else {
-                None
-            };
-
             let computed = storage_work
                 .into_par_iter()
                 .map(|(hashed_address, mut account_state, added_storage)| {
-                    let mut storage_trie = if account_state.storage_root == EMPTY_TRIE_HASH {
-                        Trie::new_temp()
-                    } else {
-                        batch_ctx
-                            .as_ref()
-                            .expect("batch_ctx opened when any storage_root is non-empty")
-                            .open_storage_trie(hashed_address, account_state.storage_root)?
-                    };
+                    let mut storage_trie =
+                        open_storage_for_batch(hashed_address, account_state.storage_root)?;
                     for (storage_key, storage_value) in added_storage {
                         let hashed_key = hash_key_fixed(storage_key);
                         if storage_value.is_zero() {
@@ -5803,14 +5774,20 @@ impl Store {
         } else {
             // Retain live per-account working storage tries across repeated updates to the same
             // address so subsequent updates build on in-batch writes/wipes instead of reopening
-            // uncommitted intermediate roots from the pre-batch DB. Lazily acquire ONE checked
-            // snapshot on the first non-empty storage trie read.
-            let mut batch_ctx: Option<TrieReadContext> = None;
+            // uncommitted intermediate roots from the pre-batch DB. Preserve any explicit slot
+            // deletions (`pending_removal`) drained when a later same-batch wipe replaces a
+            // working trie.
             let mut working_storage_tries: SeededHashMap<H256, Trie> = SeededHashMap::default();
+            let mut preserved_removals: SeededHashMap<H256, Vec<ethrex_trie::TrieNode>> =
+                SeededHashMap::default();
             for update in updates {
                 let hashed_address = hash_address_fixed(&update.address);
                 if update.removed {
-                    working_storage_tries.remove(&hashed_address);
+                    if let Some(mut prev) = working_storage_tries.remove(&hashed_address) {
+                        prev.drain_pending_removals(
+                            preserved_removals.entry(hashed_address).or_default(),
+                        );
+                    }
                     // Remove account from trie
                     state_trie.remove(hashed_address.as_bytes())?;
                     continue;
@@ -5822,7 +5799,13 @@ impl Store {
                     None => AccountState::default(),
                 };
                 if update.removed_storage {
-                    working_storage_tries.insert(hashed_address, Trie::new_temp());
+                    if let Some(mut prev) =
+                        working_storage_tries.insert(hashed_address, Trie::new_temp())
+                    {
+                        prev.drain_pending_removals(
+                            preserved_removals.entry(hashed_address).or_default(),
+                        );
+                    }
                     account_state.storage_root = EMPTY_TRIE_HASH;
                 }
                 if let Some(info) = &update.info {
@@ -5838,20 +5821,10 @@ impl Store {
                 if !update.added_storage.is_empty() {
                     let storage_trie = match working_storage_tries.entry(hashed_address) {
                         Entry::Occupied(e) => e.into_mut(),
-                        Entry::Vacant(e) => {
-                            let trie = if account_state.storage_root == EMPTY_TRIE_HASH {
-                                Trie::new_temp()
-                            } else {
-                                if batch_ctx.is_none() {
-                                    batch_ctx = Some(self.open_trie_read_context(state_root)?);
-                                }
-                                batch_ctx
-                                    .as_ref()
-                                    .expect("just initialized")
-                                    .open_storage_trie(hashed_address, account_state.storage_root)?
-                            };
-                            e.insert(trie)
-                        }
+                        Entry::Vacant(e) => e.insert(open_storage_for_batch(
+                            hashed_address,
+                            account_state.storage_root,
+                        )?),
                     };
                     for (storage_key, storage_value) in &update.added_storage {
                         let hashed_key = hash_key_fixed(storage_key);
@@ -5869,8 +5842,20 @@ impl Store {
                 )?;
             }
             for (hashed_address, mut storage_trie) in working_storage_tries {
-                let (storage_hash, storage_updates) =
+                let (storage_hash, mut storage_updates) =
                     storage_trie.collect_changes_since_last_hash(&NativeCrypto);
+                if let Some(prior_tombstones) = preserved_removals.remove(&hashed_address) {
+                    let emitted: SeededHashSet<Nibbles> = storage_updates
+                        .iter()
+                        .filter(|(nib, _)| nib.is_leaf())
+                        .map(|(nib, _)| nib.clone())
+                        .collect();
+                    storage_updates.extend(
+                        prior_tombstones
+                            .into_iter()
+                            .filter(|(nib, _)| !emitted.contains(nib)),
+                    );
+                }
                 ret_storage_updates.push((hashed_address, storage_updates));
                 let mut account_state = match state_trie.get(hashed_address.as_bytes())? {
                     Some(encoded_state) => AccountState::decode(&encoded_state)?,
@@ -5882,6 +5867,11 @@ impl Store {
                         hashed_address.as_bytes().to_vec(),
                         account_state.encode_to_vec(),
                     )?;
+                }
+            }
+            for (hashed_address, prior_tombstones) in preserved_removals {
+                if !prior_tombstones.is_empty() {
+                    ret_storage_updates.push((hashed_address, prior_tombstones));
                 }
             }
         }
@@ -5919,7 +5909,7 @@ impl Store {
         mut storage_tries: StorageTries,
         trie_ctx: Option<&TrieReadContext>,
     ) -> Result<(StorageTries, AccountUpdatesList), StoreError> {
-        let mut ret_storage_updates = Vec::new();
+        let mut ret_storage_updates: Vec<(H256, Vec<ethrex_trie::TrieNode>)> = Vec::new();
 
         let mut code_updates = Vec::new();
 
@@ -5941,7 +5931,11 @@ impl Store {
                     // Reset the working trie while preserving already-logged pre-state witness nodes.
                     *existing_trie = Trie::new_temp();
                 }
-                ret_storage_updates.retain(|(addr, _)| *addr != acct_hash);
+                for (addr, nodes) in &mut ret_storage_updates {
+                    if *addr == acct_hash {
+                        nodes.retain(|(nib, val)| nib.is_leaf() && val.is_empty());
+                    }
+                }
                 // Remove account from trie
                 state_trie.remove(&hashed_address)?;
 
@@ -5961,7 +5955,11 @@ impl Store {
                     // keeping pre-wipe witness nodes logged in the existing `TrieWitness`.
                     *existing_trie = Trie::new_temp();
                 }
-                ret_storage_updates.retain(|(addr, _)| *addr != acct_hash);
+                for (addr, nodes) in &mut ret_storage_updates {
+                    if *addr == acct_hash {
+                        nodes.retain(|(nib, val)| nib.is_leaf() && val.is_empty());
+                    }
+                }
                 account_state.storage_root = EMPTY_TRIE_HASH;
             }
 
@@ -8702,6 +8700,18 @@ impl Store {
     /// resubmission nor forkchoice can treat it as validated until execution persists it.
     pub fn mark_block_stashed_accepted(&self, block_hash: BlockHash) {
         if let Ok(mut guard) = self.stashed_accepted_blocks.write() {
+            // Never mark an already-validated or already-canonical block as unexecuted even if
+            // a delayed stash races with concurrent execution (`apply_trie_phase1` publishes
+            // `validated_blocks` into `trie_cache` before acquiring `stashed_accepted_blocks`,
+            // so checking under this lock is linearizable and deadlock-free).
+            if self.is_canonical_sync(block_hash).unwrap_or(false)
+                || self
+                    .trie_cache
+                    .read()
+                    .is_ok_and(|t| t.has_validated_block(block_hash))
+            {
+                return;
+            }
             const MAX_STASHED_TRACKED: usize = 16_384;
             let (set, order) = &mut *guard;
             if set.insert(block_hash) {
@@ -8738,11 +8748,11 @@ impl Store {
         block_hash: BlockHash,
         state_root: H256,
     ) -> Result<bool, StoreError> {
-        if self.is_block_stashed_accepted(block_hash) {
-            return Ok(false);
-        }
         if self.get_canonical_block_hash_sync(block_number)? == Some(block_hash) {
             return Ok(true);
+        }
+        if self.is_block_stashed_accepted(block_hash) {
+            return Ok(false);
         }
         self.is_block_state_in_layer_cache(state_root, block_hash)
     }
@@ -10442,10 +10452,6 @@ fn release_off_thread(pinned: Option<Arc<PinnedState>>) {
 /// Build the trie diff-layer, RCU-swap it into `trie_cache`, then clear the
 /// pending root. Swap MUST precede the clear so a woken reader sees the layer.
 /// On swap failure the root is still cleared so gated readers error, not deadlock.
-///
-/// Returns `Ok(true)` if the layer was installed, or `Ok(false)` if a competing flush or
-/// deep-reorg overlay detached `parent_state_root` before installation so no unreachable
-/// orphan layer is published into `trie_cache`.
 #[allow(clippy::too_many_arguments)]
 fn apply_trie_phase1(
     backend: &dyn StorageBackend,
@@ -10458,8 +10464,8 @@ fn apply_trie_phase1(
     block_hash: H256,
     account_updates: TrieNodesUpdate,
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
-) -> Result<bool, StoreError> {
-    let build: Result<bool, StoreError> = (|| {
+) -> Result<(), StoreError> {
+    let build: Result<(), StoreError> = (|| {
         let total_nodes = account_updates.len().saturating_add(
             storage_updates
                 .iter()
@@ -10482,20 +10488,25 @@ fn apply_trie_phase1(
             .read()
             .map_err(|_| StoreError::LockError)?
             .clone();
-        // When a real disk root node or deep-reorg overlay is active, refuse to install a
-        // detached child layer whose parent no longer reaches either `disk_root` or the overlay
-        // (leaving synthetic unit tests with no on-disk root node unaffected).
-        let disk = backend.begin_read()?;
-        let has_disk_root_node = disk.get(ACCOUNT_TRIE_NODES, &[])?.is_some();
-        if has_disk_root_node || trie.overlay().is_some() {
-            let disk_root = disk_state_root(disk.as_ref())?;
-            let parent_reachable = trie.chain_passes_through(parent_state_root, disk_root)
-                || trie.overlay_serves(parent_state_root);
-            if !parent_reachable {
-                return Ok(false);
+        let mut trie_mut = (*trie).clone();
+        // If `child_state_root` is currently occupied by a detached orphan layer while the
+        // incoming `parent_state_root` reaches the current disk root or active overlay, evict
+        // the detached orphan first so the reachable replay is never permanently shadowed.
+        if trie_mut.has_layer(child_state_root) && parent_state_root != child_state_root {
+            let disk = backend.begin_read()?;
+            let has_disk_root_node = disk.get(ACCOUNT_TRIE_NODES, &[])?.is_some();
+            if has_disk_root_node || trie_mut.overlay().is_some() {
+                let disk_root = disk_state_root(disk.as_ref())?;
+                let existing_reachable = trie_mut.chain_passes_through(child_state_root, disk_root)
+                    || trie_mut.overlay_serves(child_state_root);
+                let new_parent_reachable = trie_mut
+                    .chain_passes_through(parent_state_root, disk_root)
+                    || trie_mut.overlay_serves(parent_state_root);
+                if !existing_reachable && new_parent_reachable {
+                    trie_mut.evict_layer(child_state_root);
+                }
             }
         }
-        let mut trie_mut = (*trie).clone();
         trie_mut.put_batch(
             parent_state_root,
             child_state_root,
@@ -10512,7 +10523,7 @@ fn apply_trie_phase1(
                 order.retain(|h| set.contains(h));
             }
         }
-        Ok(true)
+        Ok(())
     })();
     // Always clear the pending root, whether or not the swap succeeded: on success
     // readers see the installed layer; on failure (poisoning) the lock is poisoned

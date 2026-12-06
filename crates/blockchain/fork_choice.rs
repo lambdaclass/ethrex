@@ -599,20 +599,6 @@ async fn reorg_apply_deep(
 
     let store = blockchain.store();
 
-    // Defer journal-backed deep reorgs while the flat-KV generator is still running.
-    // `commit_to_disk` skips journaling flat-KV leaves past the generator frontier, so
-    // journal entries written during (re)generation are missing those pre-images and the
-    // overlay would serve stale flat-KV values. Until generation completes we return SYNCING
-    // and the CL retries once it finishes.
-    // NOTE: this only closes the common case (reorg *during* generation). Entries written
-    // during generation remain permanently incomplete, but reads while an overlay is
-    // installed fall back to the (always journaled) trie nodes, so a later reorg that
-    // unwinds into them is still served correct state.
-    if !store.flatkeyvalue_fully_generated()? {
-        info!(%head_hash, "deferring deep-reorg apply: flat-KV generation still in progress");
-        return Err(InvalidForkChoice::Syncing);
-    }
-
     let head = store
         .get_block_header_by_hash(head_hash)?
         .ok_or(InvalidForkChoice::Syncing)?;
@@ -729,7 +715,7 @@ async fn reorg_apply_deep(
                     .name("stashed-branch-replay".to_string())
                     .stack_size(DEEP_REORG_REPLAY_STACK_SIZE)
                     .spawn_scoped(scope, move || {
-                        run_reorg_replay(&handle, blockchain, store, replay_iter)
+                        run_reorg_replay(&handle, blockchain, store, replay_iter, true)
                     })
                     .map_err(|e| {
                         error!(error = %e, "stashed-branch: failed to spawn replay thread");
@@ -789,6 +775,17 @@ async fn reorg_apply_deep(
     }
     let edge = edge_opt.expect("edge_opt is Some after is_none_or check");
 
+    // Defer journal-backed deep reorgs while the flat-KV generator is still running.
+    // `commit_to_disk` skips journaling flat-KV leaves past the generator frontier, so
+    // journal entries written during (re)generation are missing those pre-images and the
+    // overlay would serve stale flat-KV values. Until generation completes we return SYNCING
+    // and the CL retries once it finishes (checked after the direct stashed-branch replay
+    // path above, which needs no journal overlay).
+    if !store.flatkeyvalue_fully_generated()? {
+        info!(%head_hash, "deferring deep-reorg apply: flat-KV generation still in progress");
+        return Err(InvalidForkChoice::Syncing);
+    }
+
     // Pre-build the OLD canonical chain's hash lookup for journal verification.
     // This must reflect the chain BEFORE we update CANONICAL_BLOCK_HASHES below.
     let mut canonical_hashes: HashMap<BlockNumber, H256> = HashMap::new();
@@ -835,7 +832,7 @@ async fn reorg_apply_deep(
             .name("deep-reorg-replay".to_string())
             .stack_size(DEEP_REORG_REPLAY_STACK_SIZE)
             .spawn_scoped(scope, move || {
-                run_reorg_replay(&handle, blockchain, store, replay_iter)
+                run_reorg_replay(&handle, blockchain, store, replay_iter, false)
             })
             .map_err(|e| {
                 error!(error = %e, "deep-reorg: failed to spawn replay thread");
@@ -951,6 +948,7 @@ fn run_reorg_replay(
     blockchain: &Blockchain,
     store: &Store,
     replay_iter: Vec<(BlockNumber, H256)>,
+    propagate_storage_errors: bool,
 ) -> Result<(), InvalidForkChoice> {
     #[cfg(feature = "metrics")]
     let mut first_block = true;
@@ -971,6 +969,15 @@ fn run_reorg_replay(
         let reconcile_start = first_block.then(std::time::Instant::now);
         if let Err(e) = blockchain.add_block(block) {
             error!(%number, %block_hash, error = %e, "deep-reorg: side-chain block execution failed");
+            if propagate_storage_errors {
+                match e {
+                    ChainError::StoreError(err) => return Err(InvalidForkChoice::StoreError(err)),
+                    ChainError::RLPDecodeError(err) => {
+                        return Err(InvalidForkChoice::StoreError(StoreError::RLPDecode(err)));
+                    }
+                    other => return Err(map_chain_error_for_fcu(other, parent_hash)),
+                }
+            }
             // `parent_hash` is the last block we replayed successfully (or the
             // pivot for the first iteration), i.e. the deepest still-valid head
             // on the new chain ; the correct `latestValidHash` for an INVALID

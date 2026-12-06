@@ -110,13 +110,16 @@ pub fn is_resume_point(store: &Store, header: &BlockHeader) -> Result<bool, Sync
 /// right after `engine_newPayload` executes the block, the follow-up FCU that would
 /// canonicalize it has not been applied yet.
 pub fn sync_head_executed(store: &Store, sync_head: H256) -> Result<bool, SyncError> {
+    // Read the header BEFORE checking `is_block_stashed_accepted` so this matches the
+    // mark-before-persist ordering in `stash_accepted_block`: a concurrent stash that marks
+    // and then writes the header cannot slip between a negative marker check and a header hit.
+    let Some(header) = store.get_block_header_by_hash(sync_head)? else {
+        return Ok(false);
+    };
     if store.is_block_stashed_accepted(sync_head) {
         return Ok(false);
     }
-    match store.get_block_header_by_hash(sync_head)? {
-        Some(header) => Ok(store.has_state_root(header.state_root)?),
-        None => Ok(false),
-    }
+    Ok(store.has_state_root(header.state_root)?)
 }
 
 /// Index of the first resume point in a single newest->oldest header batch, or `None` if the

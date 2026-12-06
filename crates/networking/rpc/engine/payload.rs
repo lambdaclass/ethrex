@@ -2111,14 +2111,13 @@ async fn try_execute_payload(
     // Execute and store the block, unless a request for it is already doing so: a
     // consensus client re-sends a slow payload, and the copy must wait for the running
     // execution instead of queueing the block behind it again.
-    let (parent_hash, parent_beacon_block_root, requests_hash, block_access_list_hash) = (
-        block.header.parent_hash,
+    let (parent_beacon_block_root, requests_hash, block_access_list_hash) = (
         block.header.parent_beacon_block_root,
         block.header.requests_hash,
         block.header.block_access_list_hash,
     );
     let in_flight_payloads = context.block_worker_channel.in_flight();
-    let mut payload_backup = Some(payload_backup);
+    let payload_backup = Arc::new(payload_backup);
     let outcome = match in_flight_payloads.join_or_start(block_hash, || {
         // Reserve a classifier slot *before* sending the block to `block_executor` so once
         // Auth-RPC closes its classifier gate on shutdown, no late connection task can
@@ -2141,14 +2140,11 @@ async fn try_execute_payload(
             enqueued: (classifier_token, force_cancel, execution_result),
         }) => {
             debug!(%block_hash, %block_number, "Executing payload");
-            let Some(payload) = payload_backup.take() else {
-                return Err(RpcErr::Internal("missing payload backup".to_string()));
-            };
             let execution = PayloadExecution {
                 storage: context.storage.clone(),
                 blockchain: context.blockchain.clone(),
                 syncer: syncer.clone(),
-                payload,
+                payload: Arc::clone(&payload_backup),
                 block_hash,
                 block_number,
                 latest_valid_hash,
@@ -2207,25 +2203,14 @@ async fn try_execute_payload(
             })?;
             status.witness = Some(encode_rpc_witness_for_engine_rpc(rpc_witness)?);
         } else {
-            let block = match payload_backup.as_ref() {
-                Some(backup) => Some(backup.rebuild_block(
-                    parent_beacon_block_root,
-                    requests_hash,
-                    block_access_list_hash,
-                )?),
-                None => context.storage.get_block_by_hash(block_hash).await?,
-            };
-            let Some(block) = block else {
-                let parent_available =
-                    match context.storage.get_block_header_by_hash(parent_hash)? {
-                        Some(p) => context.storage.has_state_root(p.state_root)?,
-                        None => false,
-                    };
-                if !parent_available {
-                    return Ok(PayloadStatus::syncing());
-                }
-                return Err(RpcErr::Internal("missing block for witness".to_string()));
-            };
+            // Both leader and follower retain `Arc<PayloadBackup>`, so even a header-only
+            // canonical block can be rebuilt directly from the incoming request to regenerate
+            // a witness (or return SYNCING if parent state is genuinely unavailable).
+            let block = payload_backup.rebuild_block(
+                parent_beacon_block_root,
+                requests_hash,
+                block_access_list_hash,
+            )?;
             match context
                 .blockchain
                 .generate_witness_for_blocks(std::slice::from_ref(&block))
@@ -2280,7 +2265,7 @@ struct PayloadExecution {
     syncer: Arc<SyncManager>,
     /// Without its block access list (or kept as a zero-copy raw JSON slice), for
     /// rebuilding the block only on rare error paths.
-    payload: PayloadBackup,
+    payload: Arc<PayloadBackup>,
     block_hash: H256,
     block_number: BlockNumber,
     latest_valid_hash: H256,

@@ -4347,6 +4347,11 @@ impl Blockchain {
                 &logger,
                 witness_trie_ctx.as_ref(),
             )?;
+            // Re-check parent extendability after witness generation before persisting any
+            // artifact or staging the block.
+            if !self.storage.can_extend_state_root(parent_state_root)? {
+                return Err(ChainError::ParentStateNotFound);
+            }
             match (should_store_witness, force_witness) {
                 (true, true) => {
                     witness = Some(generated_witness.clone());
@@ -4362,7 +4367,14 @@ impl Blockchain {
             }
         };
 
-        // Pre-compute the effective BAL before `block` is moved into storage.
+        // Store any validated witness BEFORE staging the block (matching baseline error timing so
+        // a witness serialization/DB failure fails before staging block data or queuing trie
+        // updates).
+        if let Some(w) = generated_witness_to_store {
+            self.storage.store_witness(block_hash, block_number, w)?;
+        }
+
+        // Pre-compute and persist the validated BAL before `block` is moved into storage.
         let effective_bal = self
             .storage
             .get_chain_config()
@@ -4371,6 +4383,13 @@ impl Blockchain {
             .flatten();
         let encoded_bal = effective_bal.map(RLPEncode::encode_to_vec);
         let _bal_size_bytes = encoded_bal.as_ref().map_or(0, Vec::len);
+        if let Some(encoded) = encoded_bal
+            && let Err(err) = self
+                .storage
+                .store_block_access_list_encoded(block_hash, encoded)
+        {
+            warn!("Failed to store block access list for block {block_hash}: {err}");
+        }
 
         let result = self.store_block_with_depth_and_parent_root(
             block,
@@ -4379,22 +4398,11 @@ impl Blockchain {
             commit_depth,
             Some(parent_state_root),
         );
-        // Only persist witness/BAL artifacts and advance the flat state cache once the block
-        // itself validated and persisted cleanly.
-        if result.is_ok() {
-            if let Some(w) = generated_witness_to_store {
-                self.storage.store_witness(block_hash, block_number, w)?;
-            }
-            if let Some(encoded) = encoded_bal
-                && let Err(err) = self
-                    .storage
-                    .store_block_access_list_encoded(block_hash, encoded)
-            {
-                warn!("Failed to store block access list for block {block_hash}: {err}");
-            }
-            if let Some(changes) = flat_state_changes {
-                self.flat_state.enqueue_internal(changes);
-            }
+        // Only a block whose state root checked out moves the flat state cache.
+        if result.is_ok()
+            && let Some(changes) = flat_state_changes
+        {
+            self.flat_state.enqueue_internal(changes);
         }
 
         let stored = Instant::now();

@@ -540,6 +540,10 @@ struct LayerEntry {
     /// in-place change to the map clears it (see [`TrieLayerCache::clear_chains`]), so a chain
     /// always matches the map it is read from and never keeps alive a layer that map dropped.
     chain: OnceLock<ResolvedChain>,
+    /// Memoized result of whether this layer's ancestry reaches the installed overlay's pivot
+    /// (`Overlay::serves_root()`). Cleared in [`TrieLayerCache::clear_chains`], `set_overlay`,
+    /// and `clear_overlay` so `overlay_serves` is O(1) after the first read per layer.
+    reaches_overlay: OnceLock<bool>,
 }
 
 impl Clone for LayerEntry {
@@ -547,6 +551,7 @@ impl Clone for LayerEntry {
         Self {
             layer: Arc::clone(&self.layer),
             chain: OnceLock::new(),
+            reaches_overlay: OnceLock::new(),
         }
     }
 }
@@ -627,11 +632,13 @@ impl TrieLayerCache {
     /// will consult the overlay before falling through to disk. Replaces any
     /// previously-installed overlay.
     pub fn set_overlay(&mut self, overlay: Arc<Overlay>) {
+        self.clear_chains();
         self.overlay = Some(overlay);
     }
 
     /// Removes any installed overlay. Idempotent.
     pub fn clear_overlay(&mut self) {
+        self.clear_chains();
         self.overlay = None;
     }
 
@@ -650,9 +657,19 @@ impl TrieLayerCache {
     /// must fall through to disk, which still holds that root's canonical state while
     /// the overlay is alive. Returns `false` when no overlay is installed.
     pub fn overlay_serves(&self, state_root: H256) -> bool {
-        self.overlay
-            .as_ref()
-            .is_some_and(|o| self.chain_passes_through(state_root, o.serves_root()))
+        let Some(overlay) = self.overlay.as_ref() else {
+            return false;
+        };
+        let pivot = overlay.serves_root();
+        if state_root == pivot {
+            return true;
+        }
+        let Some(entry) = self.layers.get(&state_root) else {
+            return false;
+        };
+        *entry
+            .reaches_overlay
+            .get_or_init(|| self.chain_passes_through(entry.layer.parent, pivot))
     }
 
     /// Looks up `key` in the installed overlay. Three-state return:
@@ -687,6 +704,24 @@ impl TrieLayerCache {
                 .layers
                 .get(&state_root)
                 .is_some_and(|entry| entry.layer.block_hash == block_hash)
+    }
+
+    /// Returns true if `block_hash` was recorded as validated through `put_batch`.
+    pub fn has_validated_block(&self, block_hash: H256) -> bool {
+        self.validated_blocks.contains_key(&block_hash)
+            || self
+                .layers
+                .values()
+                .any(|entry| entry.layer.block_hash == block_hash)
+    }
+
+    /// Removes and retires a single layer (e.g. a detached orphan layer) so a reachable
+    /// re-execution producing the same `state_root` is never permanently shadowed.
+    pub(crate) fn evict_layer(&mut self, state_root: H256) {
+        self.clear_chains();
+        if let Some(removed) = self.layers.remove(&state_root) {
+            self.index.retire(std::iter::once(removed.layer.as_ref()));
+        }
     }
 
     fn record_validated_block(&mut self, block_hash: H256, state_root: H256) {
@@ -824,6 +859,7 @@ impl TrieLayerCache {
     fn clear_chains(&mut self) {
         for entry in self.layers.values_mut() {
             entry.chain.take();
+            entry.reaches_overlay.take();
         }
     }
 
@@ -957,6 +993,7 @@ impl TrieLayerCache {
             LayerEntry {
                 layer: Arc::new(entry),
                 chain: OnceLock::new(),
+                reaches_overlay: OnceLock::new(),
             },
         );
     }
@@ -1107,6 +1144,8 @@ pub struct TrieWrapper {
     /// For state tries this is None; for storage tries this is
     /// `Nibbles::from_bytes(address.as_bytes()).append_new(17)`.
     prefix_nibbles: Option<Nibbles>,
+    /// Pre-computed `inner.overlay_serves(state_root)` for this fixed snapshot and root.
+    overlay_serves: bool,
 }
 
 impl TrieWrapper {
@@ -1119,11 +1158,13 @@ impl TrieWrapper {
         prefix: Option<H256>,
     ) -> Self {
         let prefix_nibbles = prefix.map(|p| Nibbles::from_bytes(p.as_bytes()).append_new(17));
+        let overlay_serves = inner.overlay_serves(state_root);
         Self {
             state_root,
             inner,
             db,
             prefix_nibbles,
+            overlay_serves,
         }
     }
 }
@@ -1220,7 +1261,7 @@ impl TrieDB for TrieWrapper {
         // and disk flat-KV may hold the generator's value for the chain
         // being reorged away. Force the trie-node read path instead — trie nodes
         // are always journaled, so the overlay reconstructs them completely.
-        if self.inner.overlay_serves(self.state_root) {
+        if self.overlay_serves {
             return false;
         }
         // NOTE: we apply the prefix here, since the underlying TrieDB should
@@ -1233,7 +1274,6 @@ impl TrieDB for TrieWrapper {
     }
 
     fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
-        let overlay_serves = self.inner.overlay_serves(self.state_root);
         let in_mem = with_prefixed_key(self.prefix_nibbles.as_ref(), key.as_ref(), |prefixed| {
             // Read cascade: forward layer cache (new-chain layers above the pivot) ->
             // overlay (reverse-diff bridge to disk during deep reorgs, if installed) ->
@@ -1249,7 +1289,9 @@ impl TrieDB for TrieWrapper {
             // of those layer roots) may see it; an eth_call/getProof at the old cache-edge
             // `D` or an unrelated historical root must fall through to disk, which is
             // unchanged during the overlay window. See [`TrieLayerCache::overlay_serves`].
-            if overlay_serves && let Some(overlay_result) = self.inner.lookup_overlay(prefixed) {
+            if self.overlay_serves
+                && let Some(overlay_result) = self.inner.lookup_overlay(prefixed)
+            {
                 return Some(overlay_result);
             }
             None
