@@ -146,11 +146,9 @@ futures = "0.3.31"
 aligned-sdk = { git = "https://github.com/yetanotherco/aligned_layer", rev = "54ca2471624700536561b6bd369ed9f4d327991e", package = "agg_mode_sdk" }
 # Spawned 0.8.0 is published on crates.io.
 # Keep these direct dependencies on the same release to share actor types.
-# Pinned to a spawned git rev (the 0.9 unified start API) until 0.9.0 is on
-# crates.io; then move these to `version = "0.9.0"`.
-spawned-concurrency = { git = "https://github.com/lambdaclass/spawned", rev = "8a9ace9d7bc5ed6098ab38a1d912f454193286ef" }
-spawned-rt = { git = "https://github.com/lambdaclass/spawned", rev = "8a9ace9d7bc5ed6098ab38a1d912f454193286ef" }
-spawned-test = { git = "https://github.com/lambdaclass/spawned", rev = "8a9ace9d7bc5ed6098ab38a1d912f454193286ef" }
+spawned-concurrency = "0.9.0"
+spawned-rt = "0.9.0"
+spawned-test = "0.9.0"
 lambdaworks-crypto = "0.13.0"
 tui-logger = { version = "0.17.3", features = ["tracing-support"] }
 crossbeam = "0.8.4"
