@@ -5411,7 +5411,7 @@ impl Store {
                             }
                         }
                         // Build + install the trie layer; clear the read gate.
-                        if let Err(err) = apply_trie_phase1(
+                        let needs_durable_stash_clear = match apply_trie_phase1(
                             persist_backend.as_ref(),
                             &persist_trie_cache,
                             &persist_pending_roots,
@@ -5423,14 +5423,17 @@ impl Store {
                             bp.account_updates,
                             bp.storage_updates,
                         ) {
-                            error!("persist worker trie phase-1 failed: {err}");
-                            if let Some(ack) = bp.ack {
-                                let _ = ack.send(Err(err));
-                            } else {
-                                record_flush_error(&persist_last_flush_error, err);
+                            Ok(needs_clear) => needs_clear,
+                            Err(err) => {
+                                error!("persist worker trie phase-1 failed: {err}");
+                                if let Some(ack) = bp.ack {
+                                    let _ = ack.send(Err(err));
+                                } else {
+                                    record_flush_error(&persist_last_flush_error, err);
+                                }
+                                continue;
                             }
-                            continue;
-                        }
+                        };
                         // Flush block data + commit bottom trie layer when due.
                         let flushed = flush_block_data(
                             persist_backend.as_ref(),
@@ -5438,6 +5441,18 @@ impl Store {
                             &persist_recent_headers,
                         )
                         .inspect_err(|err| error!("flush_block_data failed: {err}"))
+                        .and_then(|_| {
+                            if needs_durable_stash_clear {
+                                // Clear any durable ACCEPTED marker AFTER `flush_block_data`
+                                // succeeds (so a crash before block-data flush preserves recovery,
+                                // while an early flush of this block's buffer entry still clears
+                                // any marker written before phase 1 completed).
+                                let mut tx = persist_backend.begin_write()?;
+                                tx.delete(MISC_VALUES, &stashed_accepted_key(bp.block_hash))?;
+                                tx.commit()?;
+                            }
+                            Ok(())
+                        })
                         .and_then(|_| {
                             commit_trie_if_due(
                                 persist_backend.as_ref(),
@@ -5487,6 +5502,7 @@ impl Store {
                         // Drain any in-flight messages that raced into the channel right
                         // before `persist_closed` was observed, so no accepted block is left
                         // unflushed or with an uncleared pending trie root.
+                        let mut shutdown_durable_clears: Vec<BlockHash> = Vec::new();
                         while let Ok(msg) = rx.try_recv() {
                             match msg {
                                 PersistMessage::Block(bp) => {
@@ -5513,7 +5529,7 @@ impl Store {
                                             continue;
                                         }
                                     }
-                                    if let Err(err) = apply_trie_phase1(
+                                    match apply_trie_phase1(
                                         persist_backend.as_ref(),
                                         &persist_trie_cache,
                                         &persist_pending_roots,
@@ -5525,13 +5541,21 @@ impl Store {
                                         bp.account_updates,
                                         bp.storage_updates,
                                     ) {
-                                        if let Some(block_ack) = bp.ack {
-                                            let _ = block_ack.send(Err(err));
-                                        } else {
-                                            record_flush_error(&persist_last_flush_error, err);
+                                        Ok(needs_clear) => {
+                                            if needs_clear {
+                                                shutdown_durable_clears.push(bp.block_hash);
+                                            }
+                                            if let Some(block_ack) = bp.ack {
+                                                let _ = block_ack.send(Ok(()));
+                                            }
                                         }
-                                    } else if let Some(block_ack) = bp.ack {
-                                        let _ = block_ack.send(Ok(()));
+                                        Err(err) => {
+                                            if let Some(block_ack) = bp.ack {
+                                                let _ = block_ack.send(Err(err));
+                                            } else {
+                                                record_flush_error(&persist_last_flush_error, err);
+                                            }
+                                        }
                                     }
                                 }
                                 PersistMessage::Ping(ping_ack) => {
@@ -5551,7 +5575,17 @@ impl Store {
                             persist_backend.as_ref(),
                             &persist_buffer,
                             &persist_recent_headers,
-                        );
+                        )
+                        .and_then(|_| {
+                            if !shutdown_durable_clears.is_empty() {
+                                let mut tx = persist_backend.begin_write()?;
+                                for hash in shutdown_durable_clears {
+                                    tx.delete(MISC_VALUES, &stashed_accepted_key(hash))?;
+                                }
+                                tx.commit()?;
+                            }
+                            Ok(())
+                        });
                         let prior = take_last_flush_error(&persist_last_flush_error);
                         let _ = ack.send(prior.and(result));
                         // No more work will follow a shutdown request.
@@ -8842,27 +8876,26 @@ impl Store {
     /// together with its durable `STASHED_ACCEPTED_PREFIX` marker in `MISC_VALUES` so restarts
     /// never treat an unexecuted stashed block as validated before execution flushes it.
     pub async fn stash_accepted_block(&self, block: Block) -> Result<(), StoreError> {
-        let block_hash = block.hash();
-        let marked = self.mark_block_stashed_accepted_inner(block_hash);
-        let db = self.backend.clone();
-        let stashed = self.stashed_accepted_blocks.clone();
-        let trie_cache = self.trie_cache.clone();
+        let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            // Hold `stashed.read()` across checking unexecuted status and committing the batch so
-            // `apply_trie_phase1` (which publishes `validated_blocks`, acquires `stashed.write()`,
-            // removes `block_hash`, and deletes the durable key) strictly orders either before
-            // this check (causing us to skip writing the marker) or after our commit (causing
-            // `apply_trie_phase1` to delete the marker). Checking `guard.2` (`overflowed`) +
-            // `!has_validated_block` ensures an entry evicted from memory before this write still
-            // persists its durable marker.
-            let guard = stashed.read().map_err(|_| StoreError::LockError)?;
-            let still_unexecuted = marked
-                && (guard.0.contains(&block_hash)
-                    || (guard.2
-                        && !trie_cache
-                            .read()
-                            .is_ok_and(|t| t.has_validated_block(block_hash))));
-            let mut tx = db.begin_write()?;
+            let block_hash = block.hash();
+            // Hold `stashed_accepted_blocks.write()` across checking validated/canonical status,
+            // updating the in-memory set, AND committing `write_block_data` + `MISC_VALUES`.
+            // This strictly serializes with `apply_trie_phase1` (which publishes `validated_blocks`
+            // and drops `trie_cache.write()` BEFORE acquiring `stashed_accepted_blocks.write()`):
+            // no reader can observe the header before the in-memory marker, no concurrent eviction
+            // can drop the marker before commit, and no delayed stash can recreate a marker after
+            // execution clears it (even across an intervening reorg cache replacement).
+            let mut guard = store
+                .stashed_accepted_blocks
+                .write()
+                .map_err(|_| StoreError::LockError)?;
+            let already_validated = store.is_canonical_sync(block_hash).unwrap_or(false)
+                || store
+                    .trie_cache
+                    .read()
+                    .is_ok_and(|t| t.has_validated_block(block_hash));
+            let mut tx = store.backend.begin_write()?;
             write_block_data(
                 tx.as_mut(),
                 block.header.number,
@@ -8870,7 +8903,23 @@ impl Store {
                 &block.header,
                 &block.body,
             )?;
-            if still_unexecuted {
+            if !already_validated {
+                let (set, order, overflowed) = &mut *guard;
+                if set.insert(block_hash) {
+                    order.push_back(block_hash);
+                    if order.len() > MAX_STASHED_TRACKED {
+                        order.retain(|h| set.contains(h));
+                    }
+                    while set.len() > MAX_STASHED_TRACKED {
+                        if let Some(oldest) = order.pop_front() {
+                            if set.remove(&oldest) {
+                                *overflowed = true;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 tx.put(MISC_VALUES, &stashed_accepted_key(block_hash), &[1])?;
             }
             tx.commit()
@@ -10620,6 +10669,9 @@ fn release_off_thread(pinned: Option<Arc<PinnedState>>) {
 /// Build the trie diff-layer, RCU-swap it into `trie_cache`, then clear the
 /// pending root. Swap MUST precede the clear so a woken reader sees the layer.
 /// On swap failure the root is still cleared so gated readers error, not deadlock.
+///
+/// Returns `Ok(true)` if a durable `STASHED_ACCEPTED_PREFIX` marker may exist on disk for
+/// `block_hash` and should be deleted after `flush_block_data` succeeds.
 #[allow(clippy::too_many_arguments)]
 fn apply_trie_phase1(
     backend: &dyn StorageBackend,
@@ -10632,8 +10684,8 @@ fn apply_trie_phase1(
     block_hash: H256,
     account_updates: TrieNodesUpdate,
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
-) -> Result<(), StoreError> {
-    let build: Result<(), StoreError> = (|| {
+) -> Result<bool, StoreError> {
+    let build: Result<bool, StoreError> = (|| {
         let total_nodes = account_updates.len().saturating_add(
             storage_updates
                 .iter()
@@ -10693,17 +10745,7 @@ fn apply_trie_phase1(
         } else {
             true
         };
-        if needs_durable_clear {
-            // Delete the durable marker directly after releasing `stashed.write()` (which waited
-            // for any in-flight `stash_accepted_block` commit to finish, while any later stash
-            // sees `validated_blocks[block_hash]`). Doing this here ensures even a block whose
-            // staged body was flushed early by an earlier persist message never leaves a stale
-            // marker behind in `MISC_VALUES`.
-            let mut tx = backend.begin_write()?;
-            tx.delete(MISC_VALUES, &stashed_accepted_key(block_hash))?;
-            tx.commit()?;
-        }
-        Ok(())
+        Ok(needs_durable_clear)
     })();
     // Always clear the pending root, whether or not the swap succeeded: on success
     // readers see the installed layer; on failure (poisoning) the lock is poisoned

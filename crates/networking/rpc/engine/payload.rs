@@ -2298,22 +2298,11 @@ async fn classify_execution(
         // - Otherwise trigger sync and report SYNCING.
         Err(ChainError::ParentStateNotFound) => {
             if reexecuting_canonical_block {
-                // Parent state is unavailable, so regenerating a witness from the parent would
-                // fail and turn a state miss into an internal RPC error for every follower
-                // sharing this execution (including plain `newPayload` callers). Answer VALID
-                // with a cached witness if one exists; a witness caller on a cache miss falls
-                // back in its own request handler above without poisoning non-witness followers.
-                let mut status = PayloadStatus::valid_with_hash(block_hash);
-                if make_witness
-                    && let Some(json_bytes) =
-                        storage.get_witness_json_bytes(block_number, block_hash)?
-                {
-                    let rpc_witness = serde_json::from_slice(&json_bytes).map_err(|error| {
-                        RpcErr::Internal(format!("Failed to parse cached witness: {error}"))
-                    })?;
-                    status.witness = Some(encode_rpc_witness_for_engine_rpc(rpc_witness)?);
-                }
-                return Ok(status);
+                // Return VALID without touching witness storage inside the shared classifier so
+                // neither a witness cache miss nor a witness read/decode failure can fail plain
+                // `newPayload` followers; witness callers resolve their witness in their own
+                // `try_execute_payload` handler above.
+                return Ok(PayloadStatus::valid_with_hash(block_hash));
             }
             if storage
                 .get_block_header_by_hash(latest_valid_hash)?
@@ -2335,24 +2324,14 @@ async fn classify_execution(
         // A block already on our canonical chain was validated when it joined it, so a
         // failed re-execution means the parent state we rebuilt for it is wrong, not that
         // the block is. Recording it as bad would make us reject our own canonical chain
-        // and everything built on it. Answer VALID (attaching any cached witness) without
-        // letting a witness cache miss poison plain `newPayload` followers with SYNCING;
-        // witness callers fall back in their own `try_execute_payload` handler above.
+        // and everything built on it. Return VALID without reading witness storage inside the
+        // shared classifier so plain `newPayload` followers are never affected by witness cache
+        // errors or missing parent state; witness callers resolve their witness per-request above.
         Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_)))
             if reexecuting_canonical_block =>
         {
             error!(%block_hash, %block_number, "Re-executing a canonical block failed, keeping it: {error}");
-            let mut status = PayloadStatus::valid_with_hash(block_hash);
-            if make_witness
-                && let Some(json_bytes) =
-                    storage.get_witness_json_bytes(block_number, block_hash)?
-            {
-                let rpc_witness = serde_json::from_slice(&json_bytes).map_err(|error| {
-                    RpcErr::Internal(format!("Failed to parse cached witness: {error}"))
-                })?;
-                status.witness = Some(encode_rpc_witness_for_engine_rpc(rpc_witness)?);
-            }
-            Ok(status)
+            Ok(PayloadStatus::valid_with_hash(block_hash))
         }
         Err(ChainError::InvalidBlock(error)) => {
             warn!(%block_hash, %block_number, "Error executing block: {error}");
