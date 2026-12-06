@@ -2022,9 +2022,281 @@ impl ShardedCodeMetadataCache {
     }
 }
 
+type TrieCommitListener = Arc<dyn Fn(u64) + Send + Sync>;
+
+#[derive(Default)]
+struct TrieCommitListeners {
+    next_id: u64,
+    entries: Vec<(u64, TrieCommitListener)>,
+}
+
+/// RAII registration for [`Store::register_trie_commit_listener`]; unregisters on drop.
+pub struct TrieCommitListenerGuard {
+    id: u64,
+    listeners: Arc<Mutex<TrieCommitListeners>>,
+}
+
+impl std::fmt::Debug for TrieCommitListenerGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrieCommitListenerGuard")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl Drop for TrieCommitListenerGuard {
+    fn drop(&mut self) {
+        // Remove the callback under the lock and drop it AFTER unlocking so a callback owning
+        // another registration guard for the same store cannot deadlock on re-entry.
+        let removed = {
+            let mut state = self
+                .listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .entries
+                .iter()
+                .position(|(id, _)| *id == self.id)
+                .map(|idx| state.entries.swap_remove(idx).1)
+        };
+        // Drop outside the lock and contain any destructor panic so unregistering a misbehaving
+        // subscriber never unwinds the caller or aborts during unwinding.
+        let _ = catch_shard_unwind(move || drop(removed));
+    }
+}
+
+/// Block header paired with verified canonical transaction hashes, avoiding cloning or
+/// seeding full block bodies and transactions on post-FCU mempool eviction and maintenance.
+pub type HeaderWithTxHashes = (BlockHeader, Arc<[H256]>);
+
+/// Drop guard returned by [`Store::pause_safe_commit_root_for_reorg_locked`] (and used internally
+/// by `forkchoice_update_inner_with` on direct reorgs). Clears `reorg_flush_paused` on both
+/// commit (`disarm_after_commit` / `disarm_without_reorg`) and rollback (`Drop`), increments
+/// `committed_reorg_epoch` ONLY when an actual reorg commits (`disarm_after_commit(true)`), and
+/// if a reorg is cancelled, fails state reachability (`SYNCING`), or fails its canonical DB write
+/// before disarming, dropping this guard restores the previous `safe_commit_root` (while
+/// `fcu_lock` is still held) and signals the persist worker to flush it without bumping
+/// `committed_reorg_epoch` (so rejected `SYNCING` FCUs never abort concurrent full sync).
+struct SafeCommitRootRollbackInner {
+    safe_commit_root: Arc<RwLock<H256>>,
+    safe_commit_epoch: Arc<std::sync::atomic::AtomicU64>,
+    reorg_flush_paused: Arc<std::sync::atomic::AtomicBool>,
+    committed_reorg_epoch: Arc<std::sync::atomic::AtomicU64>,
+    persist_tx_weak: std::sync::Weak<std::sync::mpsc::SyncSender<PersistMessage>>,
+    pending_commit_retry: Arc<std::sync::atomic::AtomicBool>,
+    prev_root: H256,
+}
+
+pub struct SafeCommitRootRollback {
+    inner: Option<SafeCommitRootRollbackInner>,
+}
+
+impl SafeCommitRootRollback {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        safe_commit_root: Arc<RwLock<H256>>,
+        safe_commit_epoch: Arc<std::sync::atomic::AtomicU64>,
+        reorg_flush_paused: Arc<std::sync::atomic::AtomicBool>,
+        committed_reorg_epoch: Arc<std::sync::atomic::AtomicU64>,
+        persist_tx_weak: std::sync::Weak<std::sync::mpsc::SyncSender<PersistMessage>>,
+        pending_commit_retry: Arc<std::sync::atomic::AtomicBool>,
+        prev_root: H256,
+    ) -> Self {
+        Self {
+            inner: Some(SafeCommitRootRollbackInner {
+                safe_commit_root,
+                safe_commit_epoch,
+                reorg_flush_paused,
+                committed_reorg_epoch,
+                persist_tx_weak,
+                pending_commit_retry,
+                prev_root,
+            }),
+        }
+    }
+
+    fn disarm_after_commit(&mut self, committed_reorg: bool) {
+        if let Some(inner) = self.inner.take() {
+            // Increment `committed_reorg_epoch` STRICTLY BEFORE clearing `reorg_flush_paused`
+            // (Release): any worker checking `paused == false` (Acquire) and then loading
+            // `committed_reorg_epoch` is guaranteed to observe the new committed generation.
+            if committed_reorg {
+                inner.committed_reorg_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            inner.reorg_flush_paused.store(false, Ordering::Release);
+        }
+    }
+
+    fn disarm_without_reorg(&mut self) {
+        self.disarm_after_commit(false);
+    }
+}
+
+impl Drop for SafeCommitRootRollback {
+    fn drop(&mut self) {
+        let Some(SafeCommitRootRollbackInner {
+            safe_commit_root,
+            safe_commit_epoch,
+            reorg_flush_paused,
+            committed_reorg_epoch: _,
+            persist_tx_weak,
+            pending_commit_retry,
+            prev_root,
+        }) = self.inner.take()
+        else {
+            return;
+        };
+        // Rollback / rejected FCU (`SYNCING`): canonical chain did NOT change, so clear the pause
+        // WITHOUT bumping `committed_reorg_epoch`.
+        reorg_flush_paused.store(false, Ordering::Release);
+        if prev_root.is_zero() {
+            return;
+        }
+        let restored = if let Ok(mut guard) = safe_commit_root.write() {
+            if guard.is_zero() {
+                *guard = prev_root;
+                // Bump epoch under `safe_commit_root.write()` so an older failed flush attempt
+                // for the same `prev_root` cannot mistake this restored retry for its own attempt
+                // and clear `safe_commit_root`.
+                safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !restored {
+            return;
+        }
+        // Upgrade the weak sender lock-free (never acquiring `persist_tx`'s mutex, which block
+        // producers hold across blocking `send` on disk backpressure, and never cloning a strong
+        // sender into a detached task that could deadlock store teardown). Setting
+        // `pending_commit_retry` BEFORE `try_send` establishes a strict happens-before edge when
+        // the bounded channel is full: at least one queued message remains in the channel after
+        // `store(true, SeqCst)`, so the persist worker is guaranteed to observe the flag and flush
+        // `safe_commit_root` before parking or acking a subsequent `Ping`.
+        pending_commit_retry.store(true, Ordering::SeqCst);
+        if let Some(tx) = persist_tx_weak.upgrade() {
+            let _ = tx.try_send(PersistMessage::Commit(prev_root));
+        }
+    }
+}
+
+/// RAII guard pausing depth-based (`commit_depth: Some(_)`) trie disk flushes while a forward
+/// fork-choice update validates state reachability and commits canonical pointers under `fcu_lock`.
+///
+/// Never blocks routine FCU safe-commit flushes (`depth_flush_gate` is only taken in `read` mode
+/// by depth-based flushes). Dropping on an early return (e.g. `StateNotReachable`) or commit
+/// failure unpauses depth flushes WITHOUT bumping `committed_reorg_epoch`; on commit success,
+/// `forkchoice_update_inner_with` drops this guard strictly AFTER incrementing
+/// `committed_reorg_epoch`.
+pub struct DepthFlushPauseGuard {
+    pause_count: Option<Arc<AtomicUsize>>,
+}
+
+impl DepthFlushPauseGuard {
+    fn new(pause_count: Arc<AtomicUsize>) -> Self {
+        Self {
+            pause_count: Some(pause_count),
+        }
+    }
+}
+
+impl Drop for DepthFlushPauseGuard {
+    fn drop(&mut self) {
+        if let Some(count) = self.pause_count.take() {
+            count.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Holds the fork-choice commit hook, optional safe-commit rollback, optional depth-flush pause,
+/// and owned `fcu_lock` guard in strict declaration drop order:
+/// 1. `commit_hook` drops FIRST (`on_outcome(false)` runs `AbortReorgGuard::drop` ->
+///    `Store::abort_reorg()` restoring the pre-reorg layer cache and clearing `safe_commit_root`,
+///    then drops `_keep_alive` guards).
+/// 2. `safe_commit_rollback` drops SECOND, restoring `prev_root` and re-queuing
+///    `PersistMessage::Commit(prev_root)` against the restored pre-reorg cache.
+/// 3. `depth_flush_pause` drops THIRD, releasing the depth-flush pause while `fcu_lock` is still
+///    held.
+/// 4. `_fcu_guard` drops LAST, releasing `fcu_lock` only after all rollback work completes.
+struct FcuBlockingCommitScope {
+    commit_hook: Option<FcuCommitHook>,
+    safe_commit_rollback: Option<SafeCommitRootRollback>,
+    depth_flush_pause: Option<DepthFlushPauseGuard>,
+    _fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Cancellation-resistant hook owned by [`Store::forkchoice_update_locked_with_head_and_hook`]'s
+/// blocking commit worker while `fcu_lock` is held.
+///
+/// `on_start` (when provided) runs on the blocking worker right before a database commit begins
+/// (skipped on no-op forkchoice updates where no database state changes). `on_outcome(true)` runs
+/// immediately after the commit succeeds or on a no-op (e.g. disarming a deep-reorg abort guard),
+/// whereas `on_outcome(false)` runs on drop if the commit fails, panics, or returns early — always
+/// before `keep_alive` and `fcu_lock` are released.
+pub struct FcuCommitHook {
+    on_start: Option<Box<dyn FnOnce() + Send>>,
+    on_outcome: Option<Box<dyn FnOnce(bool) + Send>>,
+    _keep_alive: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl FcuCommitHook {
+    pub fn new(
+        on_outcome: impl FnOnce(bool) + Send + 'static,
+        keep_alive: Option<Box<dyn std::any::Any + Send>>,
+    ) -> Self {
+        Self {
+            on_start: None,
+            on_outcome: Some(Box::new(on_outcome)),
+            _keep_alive: keep_alive,
+        }
+    }
+
+    pub fn with_start(
+        on_start: impl FnOnce() + Send + 'static,
+        on_outcome: impl FnOnce(bool) + Send + 'static,
+        keep_alive: Option<Box<dyn std::any::Any + Send>>,
+    ) -> Self {
+        Self {
+            on_start: Some(Box::new(on_start)),
+            on_outcome: Some(Box::new(on_outcome)),
+            _keep_alive: keep_alive,
+        }
+    }
+
+    fn start(&mut self) {
+        if let Some(f) = self.on_start.take() {
+            f();
+        }
+    }
+
+    fn finish(&mut self, committed: bool) {
+        if let Some(f) = self.on_outcome.take() {
+            f(committed);
+        }
+    }
+}
+
+impl Drop for FcuCommitHook {
+    fn drop(&mut self) {
+        if catch_shard_unwind(|| self.finish(false)).is_none() {
+            error!("FCU commit rollback hook panicked during drop");
+        }
+        // Contain panics from unconsumed closures / keep-alive guards so a double panic while
+        // unwinding a failed commit cannot abort the process before Tokio reports the failure.
+        if let Some(on_start) = self.on_start.take() {
+            let _ = catch_shard_unwind(move || drop(on_start));
+        }
+        if let Some(keep_alive) = self._keep_alive.take() {
+            let _ = catch_shard_unwind(move || drop(keep_alive));
+        }
+    }
+}
+
 /// Commits of trie layers to disk, so a reader can tell whether the layer cache it cloned and
 /// the disk it reads describe the same state.
-#[derive(Debug, Default)]
 struct TrieCommits {
     inner: Mutex<TrieCommitMarker>,
     /// Lock-free mirror of `TrieCommitMarker::generation` (even while idle, odd while a commit
@@ -2032,6 +2304,27 @@ struct TrieCommits {
     /// observes an unchanged even generation after reading live state is guaranteed no commit
     /// started before or during that read.
     generation: AtomicU64,
+    /// Shared event-driven subscribers notified on every generation transition (outside `inner`
+    /// and `listeners` locks) so per-block speculative warmers never spawn polling threads.
+    listeners: Arc<Mutex<TrieCommitListeners>>,
+}
+
+impl std::fmt::Debug for TrieCommits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrieCommits")
+            .field("generation", &self.generation.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Default for TrieCommits {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(TrieCommitMarker::default()),
+            generation: AtomicU64::new(0),
+            listeners: Arc::new(Mutex::new(TrieCommitListeners::default())),
+        }
+    }
 }
 
 /// Where commits of trie layers stand, read and changed as one value.
@@ -2054,13 +2347,61 @@ impl TrieCommits {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn notify_listeners(&self, generation: u64) {
+        let callbacks: Vec<TrieCommitListener> = {
+            let state = self
+                .listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.entries.is_empty() {
+                return;
+            }
+            state.entries.iter().map(|(_, cb)| Arc::clone(cb)).collect()
+        };
+        for cb in callbacks {
+            // Contain both listener callback panics (including panicking panic-payload
+            // destructors) and any panic when dropping the final `Arc` reference if the listener
+            // was unregistered during notification, so a misbehaving subscriber can never crash
+            // the persist worker or strand `generation` at an odd value.
+            catch_shard_unwind(|| cb(generation));
+            let _ = catch_shard_unwind(move || drop(cb));
+        }
+    }
+
+    fn register_listener(
+        &self,
+        cb: impl Fn(u64) + Send + Sync + 'static,
+    ) -> TrieCommitListenerGuard {
+        let id = {
+            let mut state = self
+                .listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            state.entries.push((id, Arc::new(cb)));
+            id
+        };
+        TrieCommitListenerGuard {
+            id,
+            listeners: Arc::clone(&self.listeners),
+        }
+    }
+
     /// Marks a commit of the layers up to `root` as in progress until the returned guard drops.
     fn begin(&self, root: H256) -> TrieCommitInProgress<'_> {
-        let mut marker = self.lock();
-        marker.generation += 1;
-        marker.committing = root;
-        self.generation.store(marker.generation, Ordering::Release);
-        TrieCommitInProgress(self)
+        let g = {
+            let mut marker = self.lock();
+            marker.generation += 1;
+            marker.committing = root;
+            let g = marker.generation;
+            self.generation.store(g, Ordering::Release);
+            g
+        };
+        // Arm the guard BEFORE notifying listeners so unwinding can never leave `generation` odd.
+        let guard = TrieCommitInProgress(self);
+        self.notify_listeners(g);
+        guard
     }
 
     fn marker(&self) -> TrieCommitMarker {
@@ -2074,11 +2415,14 @@ impl TrieCommits {
 
 impl Drop for TrieCommitInProgress<'_> {
     fn drop(&mut self) {
-        let mut marker = self.0.lock();
-        marker.generation += 1;
-        self.0
-            .generation
-            .store(marker.generation, Ordering::Release);
+        let g = {
+            let mut marker = self.0.lock();
+            marker.generation += 1;
+            let g = marker.generation;
+            self.0.generation.store(g, Ordering::Release);
+            g
+        };
+        self.0.notify_listeners(g);
     }
 }
 
@@ -2090,6 +2434,44 @@ impl TrieCommitMarker {
     fn binds_one_state(self, end: Self, passes_through: impl FnOnce(H256) -> bool) -> bool {
         self == end && (self.generation.is_multiple_of(2) || passes_through(self.committing))
     }
+}
+
+#[derive(Debug, Default)]
+struct CachedOverlaySize {
+    overlay: std::sync::Weak<Overlay>,
+    len: usize,
+    bytes: usize,
+}
+
+fn reorg_overlay_size_hint_from(
+    trie_cache: &RwLock<Arc<TrieLayerCache>>,
+    overlay_size_cache: &Mutex<CachedOverlaySize>,
+) -> Result<(usize, usize), StoreError> {
+    let overlay = {
+        let guard = trie_cache.read().map_err(|_| StoreError::LockError)?;
+        guard.overlay().cloned()
+    };
+    let Some(ov) = overlay else {
+        return Ok((0, 0));
+    };
+    if let Ok(guard) = overlay_size_cache.lock()
+        && guard
+            .overlay
+            .upgrade()
+            .is_some_and(|cached| Arc::ptr_eq(&cached, &ov))
+    {
+        return Ok((guard.len, guard.bytes));
+    }
+    let len = ov.len();
+    let bytes = ov.byte_size();
+    if let Ok(mut guard) = overlay_size_cache.lock() {
+        *guard = CachedOverlaySize {
+            overlay: Arc::downgrade(&ov),
+            len,
+            bytes,
+        };
+    }
+    Ok((len, bytes))
 }
 
 /// Main storage interface for the ethrex client.
@@ -2117,15 +2499,33 @@ pub struct Store {
     /// `wait_for_persistence_idle` → `PersistMessage::Ping`). Held behind `Mutex<Option<...>>`
     /// so [`Store::shutdown`] atomically closes new submissions and queues `Shutdown` with
     /// respect to concurrent `apply_updates` calls.
-    persist_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<PersistMessage>>>>,
-    /// Deferred error from the most recent asynchronous flush/trie-phase1 on the persist
-    /// worker; drained on the next `apply_updates`, `Ping`, or `Shutdown` so live-path
-    /// disk failures are never silently dropped.
-    last_flush_error: Arc<Mutex<Option<StoreError>>>,
+    persist_tx: Arc<Mutex<Option<Arc<std::sync::mpsc::SyncSender<PersistMessage>>>>>,
+    /// Non-owning weak handle to the persist worker sender so `SafeCommitRootRollback::drop` can
+    /// issue a lock-free `try_send` without acquiring `persist_tx` (which block producers hold
+    /// across blocking sends) and without keeping the channel open across store teardown.
+    persist_tx_weak: std::sync::Weak<std::sync::mpsc::SyncSender<PersistMessage>>,
+    /// Lock-free mirror set to `true` by [`Store::shutdown`] under `fcu_lock` + `persist_tx`
+    /// so async forkchoice and backfill paths can reject writes after shutdown without locking
+    /// the synchronous `persist_tx` mutex on Tokio worker threads.
+    persist_closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Deferred errors from asynchronous flush/trie-phase1 or fork-choice commits on the
+    /// persist worker; drained on the next `apply_updates`, `Ping`, or `Shutdown` so live-path
+    /// disk failures are never silently dropped. Block-persist and fork-choice commit errors are
+    /// tracked independently so retrying a failed trie commit can never mask an unrelated block
+    /// flush failure.
+    last_flush_error: Arc<Mutex<DeferredFlushErrors>>,
     /// Roots whose trie diff-layer is being built but not yet installed in
     /// `trie_cache`. Trie opens block on these so a just-added block's state is
     /// never read as stale before its layer lands.
+    /// Tracks state roots whose trie diff-layer is in flight (building on the persist worker).
     pending_trie_roots: Arc<PendingTrieRoots>,
+
+    /// Bounded in-memory FIFO set of block hashes that have positive local execution evidence
+    /// (executed via `apply_updates` or adopted via `add_blocks`). Combined with canonical chain
+    /// membership (`0..=latest`) and active `DeepReorgMarker` tips, this distinguishes executed
+    /// blocks from unexecuted `ACCEPTED` payloads stashed in `HEADERS` — including legacy blocks
+    /// persisted before this change — with zero `MISC_VALUES` writes or DB locks on `stash`.
+    verified_executed_blocks: Arc<VerifiedExecutedBlocks>,
     /// Cached latest canonical block header. May be slightly stale, which is
     /// acceptable for RPC "latest" queries and sync operations.
     latest_block_header: LatestBlockHeaderCache,
@@ -2158,16 +2558,63 @@ pub struct Store {
     /// [`CodeCache`].
     code_metadata_cache: Arc<ShardedCodeMetadataCache>,
 
-    /// Serializes concurrent `forkchoice_update` callers so that the cache
-    /// update and the DB write transaction remain mutually ordered.
+    /// Serializes concurrent `forkchoice_update` callers (and `add_backfilled_blocks`
+    /// canonical validation/writes) so that cache updates and DB write transactions
+    /// remain mutually ordered.
     fcu_lock: Arc<tokio::sync::Mutex<()>>,
 
     /// Canonical safe-commit state root, computed after each forkchoice update.
     ///
     /// Shared with the [`TrieLayerCache`] so that the Store can update the cell without
     /// replacing the cache Arc. `H256::zero()` means "no safe commit point yet".
+    /// Locked only briefly to read/compare/update the `H256` (and coordinate retryable
+    /// commit-error recording/pruning) — never held across disk I/O so routine non-reorg
+    /// forkchoice updates never wait behind an in-flight RocksDB flush.
     /// Cloning `Store` shares this cell across all clones, which is required and correct.
     safe_commit_root: Arc<RwLock<H256>>,
+
+    /// Monotonic epoch incremented under `safe_commit_root.write()` on every mutation (advance,
+    /// clear, reorg pause, rollback restore, or flush failure) so an older failed flush attempt
+    /// can never clear a newer rollback retry that restored the same `H256`.
+    safe_commit_epoch: Arc<std::sync::atomic::AtomicU64>,
+
+    /// Fence separating in-flight trie layer installs & disk flushes (`read` held by
+    /// `apply_trie_phase1` and `commit_to_disk_gated`) from reorg branch switches & overlay swaps
+    /// (`write` acquired AFTER zeroing `safe_commit_root` and setting `reorg_flush_paused`).
+    /// Routine non-reorg FCUs never acquire this lock.
+    trie_flush_gate: Arc<RwLock<()>>,
+
+    /// Fence held in `read` mode ONLY by depth-based (`commit_depth: Some(_)`) disk flushes
+    /// (never by routine FCU safe-commit flushes) so any canonical head change — including a
+    /// forward Engine extension `H -> B` — can fence an active full-sync depth flush without ever
+    /// blocking on routine FCU RocksDB writes.
+    depth_flush_gate: Arc<RwLock<()>>,
+
+    /// Count of in-flight canonical head commits pausing depth-based (`commit_depth: Some(_)`)
+    /// flushes until `txn.commit()` finishes (incrementing `committed_reorg_epoch` strictly before
+    /// decrementing on commit, or decrementing without bumping on rollback).
+    depth_flush_pause_count: Arc<AtomicUsize>,
+
+    /// Set to `true` under `fcu_lock` while a reorg is evaluating reachability or writing
+    /// canonical pointers, and cleared on commit or rollback. Causes depth-based (`commit_depth:
+    /// Some(_)`) disk flushes to skip cleanly without failing the batch on transient `SYNCING`
+    /// FCUs.
+    reorg_flush_paused: Arc<std::sync::atomic::AtomicBool>,
+
+    /// Monotonic generation incremented ONLY when a canonical head change actually commits to disk
+    /// (reorgs AND forward extensions, strictly BEFORE clearing `reorg_flush_paused` /
+    /// `depth_flush_pause_count`). Depth-based full-sync cycles capture this BEFORE selecting
+    /// blocks/downloading headers, verify it during execution, persistence, layer installation,
+    /// disk flush, and canonical FCU commit, and advance their local copy only to the post-commit
+    /// epoch returned under `fcu_lock` by their own batch commits — rejecting superseded branches
+    /// (including competing forward extensions) without aborting on rejected/rolled-back `SYNCING`
+    /// FCUs.
+    committed_reorg_epoch: Arc<std::sync::atomic::AtomicU64>,
+
+    /// Wakeup flag set by `SafeCommitRootRollback::drop` before `try_send(Commit)` so a full
+    /// persist channel still guarantees the restored `safe_commit_root` is flushed without
+    /// blocking or spawning a detached task holding a cloned `SyncSender`.
+    pending_commit_retry: Arc<std::sync::atomic::AtomicBool>,
 
     /// While set, `forkchoice_update_inner` skips STATE_HISTORY pruning (the
     /// finalized-number update still lands). Set by `Blockchain::enter_reorg` for
@@ -2179,6 +2626,17 @@ pub struct Store {
     /// retry. Pruning catches up on the first finality advance after the pass
     /// ends (the pruned range starts at the lowest entry still present).
     journal_pruning_paused: Arc<std::sync::atomic::AtomicBool>,
+
+    /// Cached `(entry_count, byte_size)` for the currently installed immutable deep-reorg
+    /// `Overlay`, keyed by `Weak<Overlay>` so repeated metrics refreshes stay O(1) and never
+    /// walk the overlay under `trie_cache.read()`.
+    overlay_size_cache: Arc<Mutex<CachedOverlaySize>>,
+
+    /// Snapshot of the previous `TrieLayerCache` displaced by [`Self::install_overlay_for_reorg`].
+    /// Restored by [`Self::abort_reorg`] if the deep reorg fails or is cancelled so the old
+    /// canonical head's uncommitted in-memory layers remain readable, and cleared once the
+    /// deep-reorg fork-choice update commits (or the overlay is cleared).
+    pre_reorg_trie_cache: Arc<Mutex<Option<Arc<TrieLayerCache>>>>,
 
     /// Signalled when an input of the node's sync status may have changed: the
     /// canonical head, the sync target, the executed head or the synced flag.
@@ -2196,8 +2654,109 @@ struct ThreadList {
     list: Vec<JoinHandle<()>>,
 }
 
+/// Lightweight handle for speculative trie-node prefetching and commit-generation observation.
+/// Intentionally omits `Store::background_threads` so commit-listener callbacks and background
+/// warm-I/O jobs can never become the last owner of `ThreadList` or cause a background worker
+/// to join itself on drop.
+#[derive(Clone)]
+pub struct TriePrefetchHandle {
+    backend: Arc<dyn StorageBackend>,
+    trie_commits: Arc<TrieCommits>,
+    trie_cache: Arc<RwLock<Arc<TrieLayerCache>>>,
+    overlay_size_cache: Arc<Mutex<CachedOverlaySize>>,
+}
+
+impl std::fmt::Debug for TriePrefetchHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TriePrefetchHandle")
+            .field("generation", &self.trie_commit_generation())
+            .finish()
+    }
+}
+
+impl TriePrefetchHandle {
+    /// Lock-free commit generation counter for trie-layer disk flushes.
+    pub fn trie_commit_generation(&self) -> u64 {
+        self.trie_commits.generation()
+    }
+
+    /// Registers a non-blocking callback invoked on every trie-layer commit generation transition.
+    pub fn register_trie_commit_listener(
+        &self,
+        cb: impl Fn(u64) + Send + Sync + 'static,
+    ) -> TrieCommitListenerGuard {
+        self.trie_commits.register_listener(cb)
+    }
+
+    /// Returns whether a deep-reorg overlay is currently installed in the layer cache.
+    pub fn has_reorg_overlay(&self) -> bool {
+        self.trie_cache
+            .read()
+            .is_ok_and(|guard| guard.overlay().is_some())
+    }
+
+    /// O(1) cached `(entry_count, byte_size)` of the currently installed deep-reorg overlay, or
+    /// `(0, 0)` when none is installed.
+    pub fn reorg_overlay_size_hint(&self) -> Result<(usize, usize), StoreError> {
+        reorg_overlay_size_hint_from(&self.trie_cache, &self.overlay_size_cache)
+    }
+
+    /// Like [`Store::prefetch_trie_nodes_with_depth_ranges`] without owning `background_threads`.
+    pub fn prefetch_trie_nodes_with_depth_ranges(
+        &self,
+        storage_slots: &[(Address, H256)],
+        accounts: &[Address],
+        storage_depths: std::ops::RangeInclusive<usize>,
+        account_depths: std::ops::RangeInclusive<usize>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<usize, StoreError> {
+        self.prefetch_trie_nodes_with_depth_ranges_checked(
+            storage_slots,
+            accounts,
+            storage_depths,
+            account_depths,
+            cancel,
+            None,
+        )
+        .map(|outcome| outcome.hits)
+    }
+
+    /// Like [`Store::prefetch_trie_nodes_with_depth_ranges_checked`] without owning
+    /// `background_threads`.
+    pub fn prefetch_trie_nodes_with_depth_ranges_checked(
+        &self,
+        storage_slots: &[(Address, H256)],
+        accounts: &[Address],
+        storage_depths: std::ops::RangeInclusive<usize>,
+        account_depths: std::ops::RangeInclusive<usize>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<TrieWarmOutcome, StoreError> {
+        Store::prefetch_trie_nodes_with_depth_ranges_checked_on_backend(
+            &self.backend,
+            storage_slots,
+            accounts,
+            storage_depths,
+            account_depths,
+            cancel,
+            deadline,
+        )
+    }
+}
+
 impl Drop for ThreadList {
     fn drop(&mut self) {
+        let current = std::thread::current().id();
+        if self.list.iter().any(|h| h.thread().id() == current) {
+            // Dropped from one of our own background threads (for example, if an external
+            // trie-commit listener captured a `Store` clone and released the last reference
+            // during notification on the persist worker). Do not join sibling threads from
+            // inside a background thread, because this thread may still hold a channel sender
+            // (such as `flatkeyvalue_control_tx`) that a sibling thread is waiting on; detach
+            // all handles so this thread can unwind and close its channels cleanly.
+            self.list.clear();
+            return;
+        }
         for handle in self.list.drain(..) {
             let _ = handle.join();
         }
@@ -2387,7 +2946,7 @@ impl Store {
     pub async fn wait_for_persistence_idle(&self) -> Result<(), StoreError> {
         let persist_tx = self.persist_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
+            let (ack_tx, ack_rx) = sync_channel::<()>(1);
             {
                 let guard = persist_tx.lock().map_err(|_| StoreError::LockError)?;
                 let tx = guard.as_ref().ok_or_else(|| {
@@ -2395,16 +2954,48 @@ impl Store {
                         "wait_for_persistence_idle send: store is shut down".to_string(),
                     )
                 })?;
-                tx.send(PersistMessage::Ping(ack_tx)).map_err(|e| {
+                tx.send(PersistMessage::Ping { ack: ack_tx }).map_err(|e| {
                     StoreError::Custom(format!("wait_for_persistence_idle send: {e}"))
                 })?;
             }
             ack_rx
                 .recv()
-                .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle ack: {e}")))?
+                .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle ack: {e}")))
         })
         .await
-        .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle join: {e}")))?
+        .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle join: {e}")))??;
+        // Read deferred flush errors only after the async wait completes (never inside the persist
+        // worker) so cancelling `wait_for_persistence_idle` mid-flight cannot consume an error.
+        take_last_flush_error(&self.last_flush_error)
+    }
+
+    /// Like [`Self::wait_for_persistence_idle`], waiting for the persist worker to process all
+    /// previously queued messages, but surfacing ONLY non-retryable block-data flush errors
+    /// (`take_last_block_flush_error`). Used by full-sync fork-choice publication so a retryable
+    /// trie-commit error from an earlier abandoned branch cannot block the fork-choice update that
+    /// replaces and clears it.
+    async fn wait_for_persistence_idle_for_block_errors(&self) -> Result<(), StoreError> {
+        let persist_tx = self.persist_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let (ack_tx, ack_rx) = sync_channel::<()>(1);
+            {
+                let guard = persist_tx.lock().map_err(|_| StoreError::LockError)?;
+                let tx = guard.as_ref().ok_or_else(|| {
+                    StoreError::Custom(
+                        "wait_for_persistence_idle send: store is shut down".to_string(),
+                    )
+                })?;
+                tx.send(PersistMessage::Ping { ack: ack_tx }).map_err(|e| {
+                    StoreError::Custom(format!("wait_for_persistence_idle send: {e}"))
+                })?;
+            }
+            ack_rx
+                .recv()
+                .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle ack: {e}")))
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle join: {e}")))??;
+        take_last_block_flush_error(&self.last_flush_error)
     }
 
     /// Flushes all in-memory state to disk for a clean shutdown.
@@ -2426,11 +3017,17 @@ impl Store {
     /// used for further writes. Idempotent only in the sense that a second call
     /// errors on the closed channel — call it exactly once, on shutdown.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
+        // Serialize shutdown with any in-flight `forkchoice_update` (including a cancelled RPC's
+        // still-running blocking commit) and `add_backfilled_blocks` so no canonical head write
+        // can outlive `persist_tx.take()` or the final `backend.flush()`.
+        let fcu_guard = self.lock_fcu().await;
         // A pinned state holds a database snapshot.
         self.latest_block_header.release_pinned_states(|_| true);
         let persist_tx = self.persist_tx.clone();
+        let persist_closed = self.persist_closed.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
+            let _fcu_guard = fcu_guard;
             let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
             {
                 // Atomically close future submissions and enqueue `Shutdown` under the
@@ -2440,15 +3037,17 @@ impl Store {
                 let tx = guard.take().ok_or_else(|| {
                     StoreError::Custom("shutdown send: store already shut down".to_string())
                 })?;
+                persist_closed.store(true, Ordering::Release);
                 tx.send(PersistMessage::Shutdown { ack: ack_tx })
                     .map_err(|e| StoreError::Custom(format!("shutdown send: {e}")))?;
             }
-            ack_rx
+            let ack_res = ack_rx
                 .recv()
-                .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))??;
-            // Worker has flushed block data to the WAL/memtables; make it durable
-            // and recovery-free.
-            backend.flush()
+                .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))?;
+            // Always flush RocksDB WAL/memtables so accepted writes are durable even if an
+            // earlier asynchronous flush reported an error.
+            let flush_res = backend.flush();
+            ack_res.and(flush_res)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("shutdown join: {e}")))?
@@ -2456,22 +3055,148 @@ impl Store {
 
     /// Add a block in a single transaction.
     /// This will store -> BlockHeader, BlockBody, BlockTransactions, BlockNumber.
+    /// Stores an unexecuted `ACCEPTED` payload in `HEADERS`, `BODIES`, and `BLOCK_NUMBERS` along
+    /// with a durable marker in `MISC_VALUES` inside one atomic DB transaction, serialized with
+    /// execution/flush/snap-sync transitions so:
+    /// Persists an unexecuted `ACCEPTED` payload's header, body, and number without recording
+    /// positive execution evidence in `verified_executed_blocks`.
+    ///
+    /// Never overwrites an already-buffered or already-persisted header, never writes
+    /// `MISC_VALUES`, and never holds a global mutex across DB commits. Because
+    /// `is_block_verified_executed` requires positive execution evidence (in
+    /// `verified_executed_blocks`, canonical `0..=latest`, or active `DeepReorgMarker` old
+    /// tip/pivot), stashed `ACCEPTED` payloads — as well as legacy stashed payloads from upgraded
+    /// databases — are never mistaken for `VALID` executed blocks even if their claimed
+    /// `state_root` matches an existing root.
+    pub async fn stash_unexecuted_accepted_block(&self, block: Block) -> Result<(), StoreError> {
+        let db = self.backend.clone();
+        let buffer = self.block_data_buffer.clone();
+        let verified = self.verified_executed_blocks.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut block = block;
+            block.header.hash = Default::default();
+            let hash = block.header.hash();
+
+            if verified.contains(hash)? {
+                return Ok(());
+            }
+            let in_buffer = buffer
+                .read()
+                .map_err(|_| StoreError::LockError)?
+                .get_buffered_block(&hash)
+                .is_some();
+            if in_buffer {
+                return Ok(());
+            }
+            let hash_key = hash.encode_to_vec();
+            let read = db.begin_read()?;
+            if read.get(HEADERS, &hash_key)?.is_some()
+                && read.get(BODIES, &hash_key)?.is_some()
+                && read.get(BLOCK_NUMBERS, &hash_key)?.is_some()
+            {
+                return Ok(());
+            }
+            drop(read);
+
+            let mut tx = db.begin_write()?;
+            write_block_data(
+                tx.as_mut(),
+                block.header.number,
+                hash,
+                &block.header,
+                &block.body,
+            )?;
+            tx.commit()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    /// Returns whether `(block_hash, block_number)` has positive local execution/adoption evidence:
+    /// 1. Present in the bounded in-memory `verified_executed_blocks` set (O(1) RAM hit for all
+    ///    recently executed blocks, zero DB reads), OR
+    /// 2. Part of the current canonical chain (`block_number <= latest` and
+    ///    `canonical[block_number] == block_hash`, covering genesis, snap-sync `0..=pivot`, and
+    ///    canonical history across restarts), OR
+    /// 3. During an active deep-reorg overlay, matches the `DeepReorgMarker` old on-disk tip or
+    ///    pivot (allowing FCU to return directly to the previously committed disk tip).
+    pub fn is_block_verified_executed(
+        &self,
+        block_hash: BlockHash,
+        block_number: BlockNumber,
+    ) -> Result<bool, StoreError> {
+        if self.verified_executed_blocks.contains(block_hash)? {
+            return Ok(true);
+        }
+        let latest = self.get_latest_block_number()?;
+        if block_number <= latest
+            && self.get_canonical_block_hash_sync(block_number)? == Some(block_hash)
+        {
+            return Ok(true);
+        }
+        if self.has_reorg_overlay()
+            && let Some(marker) = DeepReorgMarker::read(self.backend.begin_read()?.as_ref())?
+            && ((block_number == marker.old_tip_number && block_hash == marker.old_tip_hash)
+                || (block_number == marker.pivot_number && block_hash == marker.pivot_hash))
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Returns whether a block body is stored for `block_hash` (in memory buffer or on disk)
+    /// without copying or RLP-decoding the stored body bytes. Cold disk lookups run on a blocking
+    /// worker thread so async Tokio workers never block on storage I/O.
+    pub async fn has_block_body_by_hash(&self, block_hash: BlockHash) -> Result<bool, StoreError> {
+        if self
+            .block_data_buffer
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .get_buffered_block(&block_hash)
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let db = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            db.get_pinned_with(BODIES, &block_hash.encode_to_vec(), &mut |_| {})
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    /// Marks `block_hash` as verified-executed in memory for synthetic tests that bypass block
+    /// execution (`apply_updates`). Strictly test-only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn mark_block_verified_executed_for_test(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<(), StoreError> {
+        self.verified_executed_blocks.record_batch(&[block_hash])
+    }
+
     pub async fn add_block(&self, block: Block) -> Result<(), StoreError> {
         self.add_blocks(vec![block]).await
     }
 
     /// Add a batch of blocks in a single transaction.
     /// This will store -> BlockHeader, BlockBody, BlockTransactions, BlockNumber.
+    ///
+    /// Note: this is a data-only write and does NOT record positive execution evidence in
+    /// `verified_executed_blocks`. Blocks adopted via `add_block`/`add_blocks` (such as genesis
+    /// or snap-sync pivots) gain canonical evidence when canonicalized via `forkchoice_update`.
     pub async fn add_blocks(&self, blocks: Vec<Block>) -> Result<(), StoreError> {
         let db = self.backend.clone();
         tokio::task::spawn_blocking(move || {
             let mut tx = db.begin_write()?;
 
-            for block in blocks {
+            for mut block in blocks {
+                block.header.hash = Default::default();
+                let hash = block.header.hash();
                 write_block_data(
                     tx.as_mut(),
                     block.header.number,
-                    block.hash(),
+                    hash,
                     &block.header,
                     &block.body,
                 )?;
@@ -2654,7 +3379,7 @@ impl Store {
         block_body: BlockBody,
     ) -> Result<(), StoreError> {
         let hash_key = block_hash.encode_to_vec();
-        let body_value = BlockBodyRLP::from(block_body).into_vec();
+        let body_value = BlockBodyRLP::from_bytes(block_body.encode_verified_to_vec()).into_vec();
         self.write_async(BODIES, hash_key, body_value).await
     }
 
@@ -2680,60 +3405,143 @@ impl Store {
         blocks: Vec<BackfilledBlock>,
         new_earliest: BlockNumber,
     ) -> Result<(), StoreError> {
-        // The frontier block is already stored, and indexed if it is a snap pivot.
-        // `earliest` and the floor are read outside the write transaction: backfill is
-        // their only writer once the node is synced, and it writes one batch at a time.
-        let earliest = self
-            .read_chain_data_block_number(ChainDataIndex::EarliestBlockNumber)
-            .await?
-            .unwrap_or(BlockNumber::MAX);
-        let unindexed_top = blocks
-            .iter()
-            .filter(|block| {
-                !block.index_transactions
-                    && !block.body.transactions.is_empty()
-                    && block.header.number < earliest
-            })
-            .map(|block| block.header.number)
-            .max();
-        let mut tx_index_floor = None;
-        if let Some(top) = unindexed_top {
-            let floor = top.saturating_add(1);
-            let current = self.get_tx_index_floor().await?;
-            tx_index_floor = Some(current.map_or(floor, |current| current.max(floor)));
+        struct PreparedBackfilledBlock {
+            number: BlockNumber,
+            hash: BlockHash,
+            hash_key: Vec<u8>,
+            index_transactions: bool,
+            has_transactions: bool,
+            body_rlp: BlockBodyRLP,
+            tx_hashes: Vec<H256>,
+            encoded_receipts: Vec<Vec<u8>>,
         }
+        // Perform CPU-heavy hashing and RLP/receipt encoding off the async runtime and before
+        // acquiring `fcu_lock` so backfill preparation never stalls concurrent forkchoice updates.
+        let prepared = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(blocks.len());
+            for block in blocks {
+                let number = block.header.number;
+                let hash = block.header.compute_block_hash(&NativeCrypto);
+                let hash_key = hash.encode_to_vec();
+                let index_transactions = block.index_transactions;
+                let has_transactions = !block.body.transactions.is_empty();
+                let (body_bytes, tx_hashes) = if index_transactions {
+                    block.body.encode_verified_and_tx_hashes(&NativeCrypto)
+                } else {
+                    (block.body.encode_verified_to_vec(), Vec::new())
+                };
+                let encoded_receipts = block
+                    .receipts
+                    .iter()
+                    .map(|receipt| receipt.encode_storage())
+                    .collect();
+                out.push(PreparedBackfilledBlock {
+                    number,
+                    hash,
+                    hash_key,
+                    index_transactions,
+                    has_transactions,
+                    body_rlp: BlockBodyRLP::from_bytes(body_bytes),
+                    tx_hashes,
+                    encoded_receipts,
+                });
+            }
+            out
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Backfill prepare task panicked: {e}")))?;
+
+        // Serialize with `forkchoice_update` and `shutdown` from canonical validation through
+        // commit (holding the owned guard inside `spawn_blocking` so cancelling this future cannot
+        // release it early, and rejecting writes once `shutdown()` has closed the store).
+        let fcu_guard = self.fcu_lock.clone().lock_owned().await;
+        let persist_closed = self.persist_closed.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
-            let mut txn = backend.begin_write()?;
-            for block in &blocks {
-                let hash = block.header.hash();
-                let hash_key = hash.encode_to_vec();
-                txn.put(
-                    BODIES,
-                    &hash_key,
-                    &BlockBodyRLP::from(block.body.clone()).into_vec(),
-                )?;
-                for (index, receipt) in block.receipts.iter().enumerate() {
-                    txn.put(
-                        RECEIPTS_V2,
-                        &receipt_key(&hash, index as u64),
-                        &receipt.encode_storage(),
-                    )?;
+            let _fcu_guard = fcu_guard;
+            if persist_closed.load(Ordering::Acquire) {
+                return Err(StoreError::Custom(
+                    "add_backfilled_blocks: store is shut down".to_string(),
+                ));
+            }
+            // Read `earliest`, `tx_index_floor`, and validate every header's recomputed hash
+            // against `CANONICAL_BLOCK_HASHES` (requiring a matching canonical entry for every
+            // height), then drop the read snapshot BEFORE opening the write batch so a mismatch
+            // in a later block never leaves partial writes on `InMemoryBackend` (and avoids COW
+            // snapshots).
+            let (effective_earliest, tx_index_floor) = {
+                let read_txn = backend.begin_read()?;
+                let earliest = read_txn
+                    .get(
+                        CHAIN_DATA,
+                        &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+                    )?
+                    .map(decode_block_number)
+                    .transpose()?
+                    .unwrap_or(BlockNumber::MAX);
+                let effective_earliest = new_earliest.min(earliest);
+                let unindexed_top = prepared
+                    .iter()
+                    .filter(|block| {
+                        !block.index_transactions
+                            && block.has_transactions
+                            && block.number < earliest
+                    })
+                    .map(|block| block.number)
+                    .max();
+                let tx_index_floor = if let Some(top) = unindexed_top {
+                    let floor = top.saturating_add(1);
+                    let current = read_txn
+                        .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::TxIndexFloor))?
+                        .map(decode_block_number)
+                        .transpose()?;
+                    Some(current.map_or(floor, |current| current.max(floor)))
+                } else {
+                    None
+                };
+                for block in &prepared {
+                    let canonical_bytes = read_txn
+                        .get(CANONICAL_BLOCK_HASHES, block.number.to_le_bytes().as_slice())?
+                        .ok_or_else(|| {
+                            StoreError::Custom(format!(
+                                "backfilled block {} has no canonical hash entry",
+                                block.number
+                            ))
+                        })?;
+                    let canonical_hash = H256::decode(&canonical_bytes)?;
+                    if canonical_hash != block.hash {
+                        return Err(StoreError::Custom(format!(
+                            "backfilled block {} hash {:#x} does not match canonical hash {canonical_hash:#x}",
+                            block.number, block.hash
+                        )));
+                    }
                 }
+                (effective_earliest, tx_index_floor)
+            };
+            let mut txn = backend.begin_write()?;
+            for block in prepared {
+                txn.put(BODIES, &block.hash_key, block.body_rlp.bytes())?;
                 if block.index_transactions {
-                    for (index, transaction) in block.body.transactions.iter().enumerate() {
+                    for (index, tx_hash) in block.tx_hashes.iter().enumerate() {
                         txn.merge(
                             TRANSACTION_LOCATIONS,
-                            transaction.hash(&NativeCrypto).as_bytes(),
-                            &encode_tx_location_operand(block.header.number, hash, index as u64),
+                            tx_hash.as_bytes(),
+                            &encode_tx_location_operand(block.number, block.hash, index as u64),
                         )?;
                     }
+                }
+                for (index, receipt_bytes) in block.encoded_receipts.iter().enumerate() {
+                    txn.put(
+                        RECEIPTS_V2,
+                        &receipt_key(&block.hash, index as u64),
+                        receipt_bytes,
+                    )?;
                 }
             }
             txn.put(
                 CHAIN_DATA,
                 &chain_data_key(ChainDataIndex::EarliestBlockNumber),
-                &new_earliest.to_le_bytes(),
+                &effective_earliest.to_le_bytes(),
             )?;
             if let Some(floor) = tx_index_floor {
                 txn.put(
@@ -2830,7 +3638,7 @@ impl Store {
             };
             let mut block_bodies: Vec<Option<BlockBody>> = buffered_blocks
                 .into_iter()
-                .map(|b_opt| b_opt.map(|b| b.body.clone()))
+                .map(|b_opt| b_opt.map(|b| b.body.cloned_body_seeded()))
                 .collect();
 
             let mut fresh_txn = None;
@@ -2899,7 +3707,7 @@ impl Store {
                 return Ok(buffered_handles
                     .into_iter()
                     .flatten()
-                    .map(|b| b.body.clone())
+                    .map(|b| b.body.cloned_body_seeded())
                     .collect());
             }
 
@@ -2907,7 +3715,7 @@ impl Store {
             let mut block_bodies = Vec::with_capacity(hashes.len());
             for (hash, hit) in hashes.into_iter().zip(buffered_handles) {
                 if let Some(buffered) = hit {
-                    block_bodies.push(buffered.body.clone());
+                    block_bodies.push(buffered.body.cloned_body_seeded());
                     continue;
                 }
                 let hash_key = hash.encode_to_vec();
@@ -2936,8 +3744,10 @@ impl Store {
         &self,
         block_hash: BlockHash,
     ) -> Result<Option<BlockBody>, StoreError> {
-        if let Some(b) = self.buffer()?.get_buffered_block(&block_hash) {
-            return Ok(Some(b.body.clone()));
+        // Bound on its own so the buffer's read guard is released before cloning & seeding.
+        let buffered = self.buffer()?.get_buffered_block(&block_hash);
+        if let Some(b) = buffered {
+            return Ok(Some(b.body.cloned_body_seeded()));
         }
         self.read(BODIES, block_hash.encode_to_vec())?
             .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
@@ -2952,7 +3762,7 @@ impl Store {
     ) -> Result<Option<BlockBody>, StoreError> {
         let buffered = self.buffer()?.get_buffered_block(&block_hash);
         if let Some(b) = buffered {
-            return Ok(Some(b.body.clone()));
+            return Ok(Some(b.body.cloned_body_seeded()));
         }
         self.read_async(BODIES, block_hash.encode_to_vec())
             .await?
@@ -3777,8 +4587,10 @@ impl Store {
         index: u64,
     ) -> Result<Option<Transaction>, StoreError> {
         let index: usize = index.try_into()?;
-        if let Some(transaction) = self.buffer()?.get_transaction(&block_hash, index) {
-            return Ok(transaction);
+        // Bound on its own so the buffer's read guard is released before cloning & seeding.
+        let buffered = self.buffer()?.get_buffered_block(&block_hash);
+        if let Some(b) = buffered {
+            return Ok(b.body.cloned_transaction_seeded(index));
         }
         let Some(body) = self.read_async(BODIES, block_hash.encode_to_vec()).await? else {
             return Ok(None);
@@ -3794,8 +4606,10 @@ impl Store {
         index: u64,
     ) -> Result<Option<Transaction>, StoreError> {
         let index: usize = index.try_into()?;
-        if let Some(transaction) = self.buffer()?.get_transaction(&block_hash, index) {
-            return Ok(transaction);
+        // Bound on its own so the buffer's read guard is released before cloning & seeding.
+        let buffered = self.buffer()?.get_buffered_block(&block_hash);
+        if let Some(b) = buffered {
+            return Ok(b.body.cloned_transaction_seeded(index));
         }
         let Some(body) = self.read(BODIES, block_hash.encode_to_vec())? else {
             return Ok(None);
@@ -3855,7 +4669,7 @@ impl Store {
         let transactions = &block.body.transactions;
         let selected = indices
             .iter()
-            .map(|&index| transactions.get(index).cloned())
+            .map(|&index| block.body.cloned_transaction_seeded(index))
             .collect();
         Ok(Some((transactions.len(), selected)))
     }
@@ -3887,6 +4701,56 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(Block::new(header, body)))
+    }
+
+    /// Returns the block's header and verified canonical transaction hashes, reading directly
+    /// from the deferred-persistence buffer without cloning transactions or seeding digest
+    /// snapshots when buffered, and falling back to disk otherwise.
+    pub async fn get_header_and_tx_hashes_by_hash(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<HeaderWithTxHashes>, StoreError> {
+        let buffered = self
+            .block_data_buffer
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .get_buffered_block_with_tx_hashes(&block_hash);
+        if let Some((buffered_block, tx_hashes)) = buffered {
+            return Ok(Some((buffered_block.header.clone(), tx_hashes)));
+        }
+        Ok(self.get_block_by_hash(block_hash).await?.map(|block| {
+            let hashes: Arc<[H256]> = block
+                .body
+                .transactions
+                .iter()
+                .map(|tx| tx.hash(&NativeCrypto))
+                .collect();
+            (block.header, hashes)
+        }))
+    }
+
+    /// Synchronous counterpart to [`Self::get_header_and_tx_hashes_by_hash`].
+    pub fn get_header_and_tx_hashes_by_hash_sync(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<HeaderWithTxHashes>, StoreError> {
+        let buffered = self
+            .block_data_buffer
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .get_buffered_block_with_tx_hashes(&block_hash);
+        if let Some((buffered_block, tx_hashes)) = buffered {
+            return Ok(Some((buffered_block.header.clone(), tx_hashes)));
+        }
+        Ok(self.get_block_by_hash_sync(block_hash)?.map(|block| {
+            let hashes: Arc<[H256]> = block
+                .body
+                .transactions
+                .iter()
+                .map(|tx| tx.hash(&NativeCrypto))
+                .collect();
+            (block.header, hashes)
+        }))
     }
 
     pub async fn get_block_by_number(
@@ -4129,12 +4993,20 @@ impl Store {
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
     ) -> Result<(), StoreError> {
+        let guard = self.lock_fcu().await;
         self.forkchoice_update_inner_with(
+            FcuBlockingCommitScope {
+                commit_hook: None,
+                safe_commit_rollback: None,
+                depth_flush_pause: None,
+                _fcu_guard: guard,
+            },
             new_canonical_blocks,
             head_number,
             head_hash,
             safe,
             finalized,
+            None,
             None,
         )
         .await
@@ -4143,43 +5015,118 @@ impl Store {
 
     /// DB mutation step of `forkchoice_update`.
     ///
-    /// Callers MUST hold `fcu_lock` (only `forkchoice_update` should invoke this).
-    /// The read of `LatestBlockNumber` below happens outside the write
-    /// transaction and would be a TOCTOU window without that serialization.
-    /// Returns the epoch the write advanced the canonical cache to.
-    /// Applies a fork-choice update atomically: writes canonical hashes, latest/safe/
-    /// finalized numbers, and prunes the state-history journal up to the new finalized.
+    /// Callers MUST pass [`FcuBlockingCommitScope`] holding the owned `fcu_lock` guard (only
+    /// `forkchoice_update*` should invoke this). Moving the scope (owned guard, optional
+    /// `commit_hook`, optional `safe_commit_rollback`), safe-commit-root refresh, and flush
+    /// submission into a single `spawn_blocking` closure guarantees that even if the outer async
+    /// future is cancelled:
+    /// - `fcu_lock` stays held until DB commit, `commit_hook` completion/rollback, safe-commit-root
+    ///   refresh + flush submission, and `canonical.set_committed_head` finish; and
+    /// - `canonical.set_committed_head` is only updated after safe-commit-root refresh + flush
+    ///   submission succeed, so a retry can never take the no-op path with a skipped flush.
     ///
-    /// **Concurrency:** This function must be called with exclusive access. In
-    /// production it is gated by `fcu_lock` from [`forkchoice_update`]. The
-    /// pre-finalized read used to decide journal pruning happens outside the write
-    /// transaction; without serialization, two concurrent callers could race on
-    /// `prev_finalized` and double-prune. Tests that call this directly must not
-    /// run concurrently with another FCU.
-    ///
+    /// Returns the store's `committed_reorg_epoch` observed under `fcu_lock` right after commit.
     /// Also writes `reorg_marker` (see [`crate::reorg_marker`]) in the same batch when
     /// it is given.
+    #[allow(clippy::too_many_arguments)]
     async fn forkchoice_update_inner_with(
         &self,
+        commit_scope: FcuBlockingCommitScope,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
+        new_head: Option<BlockHeader>,
     ) -> Result<u64, StoreError> {
+        let store_post = self.clone();
         let db = self.backend.clone();
         let journal_pruning_paused = self.journal_pruning_paused.clone();
         let canonical = self.canonical.clone();
-        // The stored latest and finalized numbers, when kept in memory: the caller holds
-        // `fcu_lock`, and only a forkchoice update writes them while the node runs, so what
-        // the last one committed is what the database holds. Read from the database
-        // otherwise, as on the first update after a start.
-        let known_latest = self.canonical.committed_head_number();
-        let known_finalized = self.canonical.finalized();
+        let latest_block_header = self.latest_block_header.clone();
+        let refresh_safe_commit = new_head.is_some();
         tokio::task::spawn_blocking(move || {
-            // Read in the same hop as the write: the caller holds `fcu_lock`, so no other
-            // forkchoice update moves it in between.
+            struct LatestHeaderRollback {
+                cache: Option<LatestBlockHeaderCache>,
+                prev: Arc<BlockHeader>,
+                depth_flush_gate: Option<Arc<RwLock<()>>>,
+                committed_reorg_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
+            }
+            impl Drop for LatestHeaderRollback {
+                fn drop(&mut self) {
+                    if let Some(cache) = self.cache.take() {
+                        cache.update((*self.prev).clone());
+                        // Any concurrent full-sync cycle that observed the optimistic
+                        // `latest_block_header` before this FCU failed and rolled back must not
+                        // persist or depth-flush descendants of the rolled-back head: bump
+                        // `committed_reorg_epoch` under `depth_flush_gate.write()` strictly after
+                        // restoring `prev` so all such cycles fail before staging any batch.
+                        if let (Some(depth_flush_gate), Some(committed_reorg_epoch)) = (
+                            self.depth_flush_gate.take(),
+                            self.committed_reorg_epoch.take(),
+                        ) {
+                            let _depth_write = depth_flush_gate
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            committed_reorg_epoch.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+            }
+            // Bind `commit_scope` before `rollback` so reverse local drop order on any error or
+            // panic restores `latest_block_header`, then drops `commit_scope.commit_hook`
+            // (running `on_outcome(false)` and dropping `_keep_alive`), and only then drops
+            // `commit_scope._fcu_guard` (`fcu_lock`).
+            let mut commit_scope = commit_scope;
+            // Reject canonical writes once `Store::shutdown()` has closed the store so a late
+            // FCU can never write past the final flush or publish a head whose trie flush cannot
+            // be queued.
+            if store_post.persist_closed.load(Ordering::Acquire) {
+                return Err(StoreError::Custom(
+                    "forkchoice_update: store is shut down".to_string(),
+                ));
+            }
+            // Run `on_start` (e.g. mempool-eviction commit fence) only once this commit is
+            // actually executing on a blocking worker thread, before `latest_block_header`
+            // flips to the incoming head, so a saturated Tokio blocking pool can never
+            // deadlock between a queued commit and a waiting maintenance worker.
+            if let Some(hook) = &mut commit_scope.commit_hook {
+                hook.start();
+            }
+            // Capture `new_head`'s state root before moving `new_head` into `rollback` so we can
+            // detect a canonical switch back to the old disk tip while a deep-reorg overlay is
+            // active (and retire both the overlay and `DeepReorgMarker` atomically with the FCU).
+            let new_head_state_root = match new_head.as_ref() {
+                Some(header) => Some(header.state_root),
+                None => store_post
+                    .get_block_header_by_hash(head_hash)?
+                    .map(|header| header.state_root),
+            };
+            let maybe_retiring_overlay = reorg_marker.is_none()
+                && new_head_state_root
+                    .is_some_and(|sr| store_post.is_state_outside_active_overlay(sr));
+            // Update `latest_block_header` before committing to avoid nonce inconsistencies
+            // (#3927), snapshotting the previous header so any error or panic rolls it back
+            // before `_guard` is dropped.
+            let mut rollback = new_head.map(|header| {
+                let prev = latest_block_header.get();
+                let changed = prev.hash() != header.hash();
+                latest_block_header.update(header);
+                LatestHeaderRollback {
+                    cache: Some(latest_block_header),
+                    prev,
+                    depth_flush_gate: changed.then(|| store_post.depth_flush_gate.clone()),
+                    committed_reorg_epoch: changed
+                        .then(|| store_post.committed_reorg_epoch.clone()),
+                }
+            });
+            // The stored latest and finalized numbers, when kept in memory: only a forkchoice
+            // update writes them while the node runs, so what the last committed one wrote is
+            // what the database holds. Read from the database otherwise (e.g. first update after
+            // startup).
+            let known_latest = canonical.committed_head_number();
+            let known_finalized = canonical.finalized();
             let latest = match known_latest {
                 Some(latest) => latest,
                 None => db
@@ -4192,6 +5139,96 @@ impl Store {
                     .transpose()?
                     .unwrap_or(0),
             };
+            let is_reorg = reorg_marker.is_some()
+                || maybe_retiring_overlay
+                || head_number < latest
+                || (head_number == latest
+                    && rollback.as_ref().is_none_or(|r| r.prev.hash() != head_hash))
+                || new_canonical_blocks.iter().any(|(n, _)| *n <= latest);
+            let canonical_head_changed = is_reorg
+                || head_number != latest
+                || !new_canonical_blocks.is_empty()
+                || rollback.as_ref().is_none_or(|r| r.prev.hash() != head_hash);
+            if (refresh_safe_commit && is_reorg || maybe_retiring_overlay)
+                && commit_scope.safe_commit_rollback.is_none()
+            {
+                // Clear `safe_commit_root` and set `reorg_flush_paused = true` under its write
+                // lock BEFORE committing canonical DB pointers on any direct
+                // `Store::forkchoice_update` reorg: any in-flight `commit_to_disk_gated` finishes
+                // committing + swapping `trie_cache` before we proceed, while any queued FCU or
+                // depth-based flush on the superseded branch sees the pause/epoch and skips
+                // writing to disk. Armed with a rollback guard so if `txn.commit()` fails,
+                // `reorg_flush_paused` clears WITHOUT bumping `committed_reorg_epoch` and the
+                // previous `safe_commit_root` is restored and re-submitted.
+                let prev_safe_root = {
+                    let mut safe_guard = store_post
+                        .safe_commit_root
+                        .write()
+                        .map_err(|_| StoreError::LockError)?;
+                    let prev = *safe_guard;
+                    *safe_guard = H256::zero();
+                    store_post.safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+                    store_post.reorg_flush_paused.store(true, Ordering::Release);
+                    canonical.clear_committed_head();
+                    prev
+                };
+                // Arm the rollback guard BEFORE taking `trie_flush_gate.write()` so even an error
+                // acquiring the gate clears `reorg_flush_paused` and restores `prev_safe_root`.
+                commit_scope.safe_commit_rollback = Some(SafeCommitRootRollback::new(
+                    store_post.safe_commit_root.clone(),
+                    store_post.safe_commit_epoch.clone(),
+                    store_post.reorg_flush_paused.clone(),
+                    store_post.committed_reorg_epoch.clone(),
+                    store_post.persist_tx_weak.clone(),
+                    store_post.pending_commit_retry.clone(),
+                    prev_safe_root,
+                ));
+                // Wait for any in-flight flush (FCU-gated OR depth-based) that passed its check
+                // before we zeroed `safe_commit_root` / set `reorg_flush_paused` to finish its
+                // disk write and `trie_cache` swap.
+                drop(
+                    store_post
+                        .trie_flush_gate
+                        .write()
+                        .map_err(|_| StoreError::LockError)?,
+                );
+            }
+            // Verify disk-root equality AFTER fencing trie flushes (with `safe_commit_rollback`
+            // pausing flushes so on-disk trie state cannot advance underneath us) before deciding
+            // to delete `DEEP_REORG_MARKER_KEY` and retire the active overlay: a block claiming
+            // `EMPTY_TRIE_HASH` or any root other than the actual on-disk root must never discard
+            // the recovery overlay.
+            let retiring_overlay = if maybe_retiring_overlay {
+                let read = db.begin_read()?;
+                let on_disk_root = disk_state_root(read.as_ref())?;
+                new_head_state_root.is_some_and(|sr| {
+                    sr == on_disk_root && store_post.is_state_outside_active_overlay(sr)
+                })
+            } else {
+                false
+            };
+            // For non-reorg canonical head extensions where the caller did not already pre-pause
+            // depth flushes (e.g. direct `Store::forkchoice_update`), pause ONLY depth-based
+            // (`commit_depth: Some(_)`) flushes via `depth_flush_gate` (never touched by routine
+            // FCU flushes) so a concurrent full-sync depth flush on a competing branch off the
+            // previous head cannot commit after this extension lands.
+            if canonical_head_changed
+                && commit_scope.safe_commit_rollback.is_none()
+                && commit_scope.depth_flush_pause.is_none()
+            {
+                store_post
+                    .depth_flush_pause_count
+                    .fetch_add(1, Ordering::AcqRel);
+                commit_scope.depth_flush_pause = Some(DepthFlushPauseGuard::new(
+                    store_post.depth_flush_pause_count.clone(),
+                ));
+                drop(
+                    store_post
+                        .depth_flush_gate
+                        .write()
+                        .map_err(|_| StoreError::LockError)?,
+                );
+            }
             let mut txn = db.begin_write()?;
 
             for (block_number, block_hash) in &new_canonical_blocks {
@@ -4216,9 +5253,14 @@ impl Store {
             txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
 
             // A deep reorg becomes canonical before the state on disk follows it: record
-            // how to get the state back, until the reconciliation commit moves it.
+            // how to get the state back, until the reconciliation commit moves it. Conversely, if
+            // this FCU switches back to the old on-disk tip while an overlay is active, clear the
+            // marker in the exact same DB transaction so startup never resurrects the abandoned
+            // overlay.
             if let Some(marker) = &reorg_marker {
                 txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
+            } else if retiring_overlay {
+                txn.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY)?;
             }
 
             // Update chain data
@@ -4300,6 +5342,7 @@ impl Store {
                     let read = db.begin_read()?;
                     let pinned_from = match &reorg_marker {
                         Some(marker) => Some(marker.pivot_number),
+                        None if retiring_overlay => None,
                         None => DeepReorgMarker::read(read.as_ref())?.map(|m| m.pivot_number),
                     };
                     let prune_upto = pinned_from.map_or(finalized, |pivot| finalized.min(pivot));
@@ -4347,7 +5390,144 @@ impl Store {
             crash_point!(ForkchoiceAfterWrite, Some(head_number), detail);
             let epoch = canonical.committed(written, (head_number + 1)..=latest);
             canonical.set_forkchoice_numbers(safe, finalized);
-            Ok(epoch)
+            // The DB commit succeeded: disarm header & safe-commit rollbacks and notify commit
+            // hook (e.g. disarm deep-reorg `AbortReorgGuard`) before refreshing the safe-commit
+            // root so a failure in post-commit flushing never aborts a committed head.
+            if let Some(rb) = &mut rollback {
+                rb.cache = None;
+            }
+            if let Some(sc_rb) = &mut commit_scope.safe_commit_rollback {
+                if canonical_head_changed {
+                    // Hold `depth_flush_gate.write()` while bumping `committed_reorg_epoch` so
+                    // no depth-based `apply_trie_phase1` can read the old epoch and then publish
+                    // a superseded layer after this commit advances the epoch.
+                    let _depth_write = store_post
+                        .depth_flush_gate
+                        .write()
+                        .map_err(|_| StoreError::LockError)?;
+                    sc_rb.disarm_after_commit(true);
+                } else {
+                    sc_rb.disarm_after_commit(false);
+                }
+            } else if canonical_head_changed {
+                let _depth_write = store_post
+                    .depth_flush_gate
+                    .write()
+                    .map_err(|_| StoreError::LockError)?;
+                store_post
+                    .committed_reorg_epoch
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+            // Drop the depth-flush pause strictly AFTER incrementing `committed_reorg_epoch` so
+            // any waiting depth-based flush immediately observes the new epoch.
+            drop(commit_scope.depth_flush_pause.take());
+            let post_commit_reorg_epoch = store_post.committed_reorg_epoch.load(Ordering::Acquire);
+            // If this FCU switched canonical head back to the on-disk tip outside an active
+            // deep-reorg overlay (having already cleared `DEEP_REORG_MARKER_KEY` inside `txn`),
+            // retire the abandoned overlay and its layers BEFORE publishing `newHeads` or
+            // unlocking `fcu_lock` so subsequent `newPayload` children of the disk tip attach
+            // cleanly instead of stalling behind the retired overlay.
+            let retire_overlay_res = if retiring_overlay {
+                store_post.retire_reorg_overlay_and_layers()
+            } else {
+                Ok(())
+            };
+            // The new canonical head is committed on disk: drop any saved pre-reorg layer cache
+            // snapshot so old-branch layers are freed immediately.
+            *store_post
+                .pre_reorg_trie_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            if let Some(hook) = &mut commit_scope.commit_hook {
+                // Contain any panic (and panicking panic-payload destructors) inside a
+                // post-commit notification callback so safe-commit root refresh, trie flush
+                // submission, and `set_committed_head` still complete once the canonical DB
+                // transaction has already committed.
+                catch_shard_unwind(|| hook.finish(true));
+            }
+            store_post.notify_sync_status_changed();
+            retire_overlay_res?;
+            if refresh_safe_commit {
+                if let Some(root) = store_post.compute_safe_commit_root(head_number)? {
+                    // Hold `safe_commit_root` write lock across the comparison, update,
+                    // abandoned-error cleanup, and `set_committed_head` so the persist worker's
+                    // failure path cannot interleave clearing `safe_commit_root` or recording a
+                    // stale error for an abandoned branch.
+                    let mut safe_guard = store_post
+                        .safe_commit_root
+                        .write()
+                        .map_err(|_| StoreError::LockError)?;
+                    let prev_root = *safe_guard;
+                    if prev_root != root {
+                        *safe_guard = root;
+                        let new_epoch = store_post
+                            .safe_commit_epoch
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1);
+                        if is_reorg {
+                            clear_abandoned_commit_flush_errors(
+                                &store_post.last_flush_error,
+                                &store_post.trie_cache,
+                                root,
+                            );
+                        }
+                        canonical.set_committed_head(head_number, head_hash, epoch);
+                        drop(safe_guard);
+                        let send_ok = store_post
+                            .persist_tx
+                            .lock()
+                            .ok()
+                            .and_then(|guard| {
+                                guard
+                                    .as_ref()
+                                    .map(|tx| tx.send(PersistMessage::Commit(root)).is_ok())
+                            })
+                            .unwrap_or(false);
+                        if !send_ok {
+                            if let Ok(mut rollback_guard) = store_post.safe_commit_root.write() {
+                                if *rollback_guard == root
+                                    && store_post.safe_commit_epoch.load(Ordering::Acquire)
+                                        == new_epoch
+                                {
+                                    *rollback_guard = prev_root;
+                                    store_post.safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+                                }
+                                canonical.clear_committed_head();
+                            } else {
+                                canonical.clear_committed_head();
+                            }
+                            return Err(StoreError::Custom(
+                                "forkchoice_update: failed to submit trie commit flush".to_string(),
+                            ));
+                        }
+                        return Ok(post_commit_reorg_epoch);
+                    }
+                    if is_reorg {
+                        clear_abandoned_commit_flush_errors(
+                            &store_post.last_flush_error,
+                            &store_post.trie_cache,
+                            root,
+                        );
+                    }
+                    canonical.set_committed_head(head_number, head_hash, epoch);
+                    drop(safe_guard);
+                    return Ok(post_commit_reorg_epoch);
+                } else {
+                    // No safe-commit root applies on the new canonical head (e.g. shallow rewind
+                    // below the commit threshold). Clear `safe_commit_root` and abandoned commit
+                    // errors atomically under `safe_commit_root`'s write lock so a failing persist
+                    // worker on the abandoned branch cannot record a stale error afterward.
+                    let mut safe_guard = store_post
+                        .safe_commit_root
+                        .write()
+                        .map_err(|_| StoreError::LockError)?;
+                    *safe_guard = H256::zero();
+                    store_post.safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+                    clear_resolved_commit_flush_errors_with(&store_post.last_flush_error, |_| true);
+                }
+            }
+            canonical.set_committed_head(head_number, head_hash, epoch);
+            Ok(post_commit_reorg_epoch)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -4717,6 +5897,34 @@ impl Store {
     // Helper methods for async operations with spawn_blocking
     // These methods ensure RocksDB I/O doesn't block the tokio runtime
 
+    /// Clears `trie_cache`'s cached `last_committed_root` (under `trie_flush_gate.write()` and a
+    /// `trie_commits` transition) whenever direct writes (such as snap recovery, BAL healing, or
+    /// `open_direct_state_trie`) replace `ACCOUNT_TRIE_NODES` on disk without going through
+    /// `commit_to_disk_gated`.
+    pub fn invalidate_cached_disk_root(&self) -> Result<(), StoreError> {
+        if self
+            .trie_cache
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .last_committed_root()
+            .is_none()
+        {
+            return Ok(());
+        }
+        let _gate = self
+            .trie_flush_gate
+            .write()
+            .map_err(|_| StoreError::LockError)?;
+        let _committing = self.trie_commits.begin(H256::zero());
+        let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
+        if guard.last_committed_root().is_some() {
+            let mut updated = (**guard).clone();
+            updated.clear_last_committed_root();
+            *guard = Arc::new(updated);
+        }
+        Ok(())
+    }
+
     /// Helper method for async writes
     /// Spawns blocking task to avoid blocking tokio runtime
     pub fn write(
@@ -4728,7 +5936,11 @@ impl Store {
         let backend = self.backend.clone();
         let mut txn = backend.begin_write()?;
         txn.put(table, &key, &value)?;
-        txn.commit()
+        txn.commit()?;
+        if table == ACCOUNT_TRIE_NODES {
+            self.invalidate_cached_disk_root()?;
+        }
+        Ok(())
     }
 
     /// Helper method for async writes
@@ -4747,7 +5959,11 @@ impl Store {
             txn.commit()
         })
         .await
-        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))??;
+        if table == ACCOUNT_TRIE_NODES {
+            self.invalidate_cached_disk_root()?;
+        }
+        Ok(())
     }
 
     /// Helper method for async reads
@@ -4791,7 +6007,11 @@ impl Store {
             txn.commit()
         })
         .await
-        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))??;
+        if table == ACCOUNT_TRIE_NODES {
+            self.invalidate_cached_disk_root()?;
+        }
+        Ok(())
     }
 
     /// Helper method for batch writes
@@ -4803,7 +6023,11 @@ impl Store {
         let backend = self.backend.clone();
         let mut txn = backend.begin_write()?;
         txn.put_batch(table, batch_ops)?;
-        txn.commit()
+        txn.commit()?;
+        if table == ACCOUNT_TRIE_NODES {
+            self.invalidate_cached_disk_root()?;
+        }
+        Ok(())
     }
 
     pub async fn add_fullsync_batch(&self, headers: Vec<BlockHeader>) -> Result<(), StoreError> {
@@ -4843,11 +6067,23 @@ impl Store {
     pub fn delete(&self, table: &'static str, key: Vec<u8>) -> Result<(), StoreError> {
         let mut txn = self.backend.begin_write()?;
         txn.delete(table, &key)?;
-        txn.commit()
+        txn.commit()?;
+        if table == ACCOUNT_TRIE_NODES {
+            self.invalidate_cached_disk_root()?;
+        }
+        Ok(())
+    }
+
+    /// Returns the monotonic committed-reorg generation (incremented ONLY when a reorg actually
+    /// commits to disk, never on rejected/rolled-back `SYNCING` FCUs). Full-sync cycles capture
+    /// this BEFORE selecting blocks or downloading headers/BALs and pass it through execution,
+    /// persistence, and the final fork-choice update.
+    pub fn reorg_flush_epoch(&self) -> u64 {
+        self.committed_reorg_epoch.load(Ordering::Acquire)
     }
 
     pub fn store_block_updates(&self, update_batch: UpdateBatch) -> Result<(), StoreError> {
-        self.apply_updates(update_batch, None)
+        self.apply_updates(update_batch, None, None, None)
     }
 
     /// Variant of [`Self::store_block_updates`] when the caller already holds the first
@@ -4858,7 +6094,113 @@ impl Store {
         update_batch: UpdateBatch,
         parent_state_root: H256,
     ) -> Result<(), StoreError> {
-        self.apply_updates(update_batch, Some(parent_state_root))
+        self.apply_updates(update_batch, Some(parent_state_root), None, None)
+    }
+
+    /// Variant of [`Self::store_block_updates_with_parent_state_root`] carrying a pre-execution
+    /// [`Self::reorg_flush_epoch`] snapshot for depth-based (`commit_depth: Some(_)`) writes so
+    /// blocks executed before a concurrent reorg are rejected instead of stamped with the new
+    /// post-reorg epoch.
+    pub fn store_block_updates_with_parent_state_root_and_reorg_epoch(
+        &self,
+        update_batch: UpdateBatch,
+        parent_state_root: H256,
+        expected_reorg_epoch: Option<u64>,
+    ) -> Result<(), StoreError> {
+        self.apply_updates(
+            update_batch,
+            Some(parent_state_root),
+            None,
+            expected_reorg_epoch,
+        )
+    }
+
+    /// Variant of [`Self::store_block_updates`] for a sealed [`ethrex_common::types::DecodedBlock`],
+    /// reusing its decode-time verified transaction hashes for inline staging, blocking persist,
+    /// and disk indexing without re-encoding or re-hashing over-cap/frame transactions.
+    ///
+    /// Rejects non-empty `update_batch.blocks` before staging anything so callers cannot silently
+    /// drop other blocks or receipts from a multi-block batch.
+    pub fn store_decoded_block_updates(
+        &self,
+        update_batch: UpdateBatch,
+        decoded_block: ethrex_common::types::DecodedBlock,
+        parent_state_root: Option<H256>,
+    ) -> Result<(), StoreError> {
+        self.store_decoded_block_updates_with_reorg_epoch(
+            update_batch,
+            decoded_block,
+            parent_state_root,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::store_decoded_block_updates`] carrying a pre-execution
+    /// [`Self::reorg_flush_epoch`] snapshot for depth-based (`commit_depth: Some(_)`) writes.
+    pub fn store_decoded_block_updates_with_reorg_epoch(
+        &self,
+        update_batch: UpdateBatch,
+        decoded_block: ethrex_common::types::DecodedBlock,
+        parent_state_root: Option<H256>,
+        expected_reorg_epoch: Option<u64>,
+    ) -> Result<(), StoreError> {
+        if !update_batch.blocks.is_empty() {
+            return Err(StoreError::Custom(
+                "store_decoded_block_updates requires update_batch.blocks to be empty".to_string(),
+            ));
+        }
+        let verified =
+            crate::block_data_buffer::VerifiedBlockWithTxHashes::from_decoded(decoded_block);
+        self.apply_updates(
+            update_batch,
+            parent_state_root,
+            Some(verified),
+            expected_reorg_epoch,
+        )
+    }
+
+    /// Variant of [`Self::store_block_updates`] for a sealed [`ethrex_common::types::SealedBlock`],
+    /// reusing canonical storage-index transaction hashes populated during warming/execution so
+    /// raw pipeline imports never re-encode or rehash transactions on buffered or blocking paths.
+    ///
+    /// Rejects non-empty `update_batch.blocks` before staging anything so callers cannot silently
+    /// drop other blocks or receipts from a multi-block batch.
+    pub fn store_sealed_block_updates(
+        &self,
+        update_batch: UpdateBatch,
+        sealed_block: ethrex_common::types::SealedBlock,
+        parent_state_root: Option<H256>,
+    ) -> Result<(), StoreError> {
+        self.store_sealed_block_updates_with_reorg_epoch(
+            update_batch,
+            sealed_block,
+            parent_state_root,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::store_sealed_block_updates`] carrying a pre-execution
+    /// [`Self::reorg_flush_epoch`] snapshot for depth-based (`commit_depth: Some(_)`) writes.
+    pub fn store_sealed_block_updates_with_reorg_epoch(
+        &self,
+        update_batch: UpdateBatch,
+        sealed_block: ethrex_common::types::SealedBlock,
+        parent_state_root: Option<H256>,
+        expected_reorg_epoch: Option<u64>,
+    ) -> Result<(), StoreError> {
+        if !update_batch.blocks.is_empty() {
+            return Err(StoreError::Custom(
+                "store_sealed_block_updates requires update_batch.blocks to be empty".to_string(),
+            ));
+        }
+        let verified =
+            crate::block_data_buffer::VerifiedBlockWithTxHashes::from_sealed(sealed_block);
+        self.apply_updates(
+            update_batch,
+            parent_state_root,
+            Some(verified),
+            expected_reorg_epoch,
+        )
     }
 
     /// Compute `(parent_state_root, last_state_root, last_block_number,
@@ -4867,36 +6209,32 @@ impl Store {
     /// number and hash (the identity the journal records for the committed
     /// layer). Used by `apply_updates` for both the live and full-sync paths
     /// (which share the single persist worker).
-    fn batch_state_roots(
+    fn batch_state_roots_from_blocks(
         &self,
-        update_batch: &UpdateBatch,
+        blocks: &[crate::block_data_buffer::VerifiedBlockWithTxHashes],
         parent_state_root_hint: Option<H256>,
     ) -> Result<(H256, H256, BlockNumber, H256), StoreError> {
         let parent_state_root = match parent_state_root_hint {
             Some(root) => {
-                if update_batch.blocks.is_empty() {
+                if blocks.is_empty() {
                     return Err(StoreError::UpdateBatchNoBlocks);
                 }
                 root
             }
             None => self
                 .get_block_header_by_hash(
-                    update_batch
-                        .blocks
+                    blocks
                         .first()
                         .ok_or(StoreError::UpdateBatchNoBlocks)?
-                        .header
+                        .header()
                         .parent_hash,
                 )?
                 .map(|header| header.state_root)
                 .unwrap_or_default(),
         };
-        let last_block = update_batch
-            .blocks
-            .last()
-            .ok_or(StoreError::UpdateBatchNoBlocks)?;
-        let last_state_root = last_block.header.state_root;
-        let last_block_number = last_block.header.number;
+        let last_block = blocks.last().ok_or(StoreError::UpdateBatchNoBlocks)?;
+        let last_state_root = last_block.header().state_root;
+        let last_block_number = last_block.header().number;
         let last_block_hash = last_block.hash();
         Ok((
             parent_state_root,
@@ -4915,10 +6253,14 @@ impl Store {
         &self,
         update_batch: UpdateBatch,
         parent_state_root_hint: Option<H256>,
+        decoded_verified: Option<crate::block_data_buffer::VerifiedBlockWithTxHashes>,
+        expected_reorg_epoch: Option<u64>,
     ) -> Result<(), StoreError> {
-        let (parent_state_root, last_state_root, last_block_number, last_block_hash) =
-            self.batch_state_roots(&update_batch, parent_state_root_hint)?;
-
+        // For depth-based (`commit_depth: Some(_)`) writes carrying an explicit pre-execution
+        // `expected_reorg_epoch` (full sync), reject batches superseded by a committed reorg or
+        // forward canonical head change (`current_reorg_epoch != expected`), while NOT failing
+        // merely because a transient `SYNCING` FCU momentarily paused flushes without committing.
+        let current_reorg_epoch = self.committed_reorg_epoch.load(Ordering::Acquire);
         let UpdateBatch {
             account_updates,
             storage_updates,
@@ -4928,40 +6270,122 @@ impl Store {
             commit_depth,
             wait_for_flush,
         } = update_batch;
+        if commit_depth.is_some()
+            && expected_reorg_epoch.is_some_and(|expected| current_reorg_epoch != expected)
+        {
+            return Err(StoreError::Custom(
+                "depth-based block update superseded by concurrent reorg".to_string(),
+            ));
+        }
 
-        // Pair blocks with receipts. Single-block fast path avoids a HashMap
-        // allocation; full-sync batch joins by hash.
-        let blocks_with_receipts: Vec<(Block, Vec<Receipt>)> = if blocks.len() == 1 {
-            let block = blocks.into_iter().next().expect("len == 1");
-            let hash = block.hash();
-            let r = receipts
-                .into_iter()
-                .find(|(h, _)| *h == hash)
-                .map(|(_, r)| r)
-                .unwrap_or_default();
-            vec![(block, r)]
+        // Precompute canonical transaction hashes strictly BEFORE acquiring `persist_tx` and
+        // `block_data_buffer` write locks (reusing sealed `DecodedBlock` hashes when present) so
+        // BOTH async (`wait_for_flush = false`) and blocking (`wait_for_flush = true`) paths
+        // never re-encode or hash over-cap/frame transactions while holding storage locks.
+        let verified_blocks: Vec<crate::block_data_buffer::VerifiedBlockWithTxHashes> =
+            match decoded_verified {
+                Some(verified) => vec![verified],
+                None => blocks
+                    .into_iter()
+                    .map(crate::block_data_buffer::VerifiedBlockWithTxHashes::from_block)
+                    .collect(),
+            };
+
+        let (parent_state_root, last_state_root, last_block_number, last_block_hash) =
+            self.batch_state_roots_from_blocks(&verified_blocks, parent_state_root_hint)?;
+
+        // Pair blocks with receipts and reject any unmatched or duplicate supplied receipt groups
+        // before staging so recomputed header hashes can never silently drop a block's receipts.
+        let blocks_with_receipts: Vec<(
+            crate::block_data_buffer::VerifiedBlockWithTxHashes,
+            Vec<Receipt>,
+        )> = if verified_blocks.len() == 1 {
+            let verified = verified_blocks.into_iter().next().expect("len == 1");
+            let hash = verified.hash();
+            let mut matched_receipts: Option<Vec<Receipt>> = None;
+            for (h, r) in receipts {
+                if h != hash {
+                    return Err(StoreError::Custom(format!(
+                        "update batch receipt hash {h:#x} does not match block hash {hash:#x}"
+                    )));
+                }
+                if matched_receipts.is_some() {
+                    return Err(StoreError::Custom(format!(
+                        "update batch contains duplicate receipt groups for block hash {hash:#x}"
+                    )));
+                }
+                matched_receipts = Some(r);
+            }
+            vec![(verified, matched_receipts.unwrap_or_default())]
         } else {
             let mut receipts_by_hash: std::collections::HashMap<BlockHash, Vec<Receipt>> =
-                receipts.into_iter().collect();
-            blocks
+                std::collections::HashMap::with_capacity(receipts.len());
+            for (h, r) in receipts {
+                if receipts_by_hash.insert(h, r).is_some() {
+                    return Err(StoreError::Custom(format!(
+                        "update batch contains duplicate receipt groups for block hash {h:#x}"
+                    )));
+                }
+            }
+            let paired: Vec<_> = verified_blocks
                 .into_iter()
-                .map(|b| {
-                    let r = receipts_by_hash.remove(&b.hash()).unwrap_or_default();
-                    (b, r)
+                .map(|v| {
+                    let r = receipts_by_hash.remove(&v.hash()).unwrap_or_default();
+                    (v, r)
                 })
-                .collect()
+                .collect();
+            if let Some((unmatched_hash, _)) = receipts_by_hash.into_iter().next() {
+                return Err(StoreError::Custom(format!(
+                    "update batch receipt hash {unmatched_hash:#x} does not match any block in batch"
+                )));
+            }
+            paired
         };
 
-        if !wait_for_flush {
-            // Surface any deferred failure from the prior async flush before staging new data.
-            take_last_flush_error(&self.last_flush_error)?;
+        let executed_block_hashes: Vec<BlockHash> =
+            blocks_with_receipts.iter().map(|(v, _)| v.hash()).collect();
 
-            // Hold `persist_tx` across staging + enqueue so `shutdown()` cannot close the
-            // channel and enqueue `Shutdown` between staging and sending.
+        if !wait_for_flush {
+            // Surface any deferred failure from the prior async block flush before staging new
+            // data; retryable FCU trie-commit errors stay on the commit / persistence-idle paths
+            // so a transient trie flush failure on an earlier head cannot reject an unrelated
+            // incoming payload.
+            take_last_block_flush_error(&self.last_flush_error)?;
+
+            // Hold `persist_tx` across overlay/epoch validation, staging, and enqueue so neither
+            // `shutdown()` nor `install_overlay_for_reorg()` / `abort_reorg()` can interleave a
+            // cache swap between validation and sending.
             let persist_guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
             let tx = persist_guard.as_ref().ok_or_else(|| {
                 StoreError::Custom("store persist worker is shutting down".to_string())
             })?;
+            if commit_depth.is_some()
+                && expected_reorg_epoch.is_some_and(|expected| {
+                    self.committed_reorg_epoch.load(Ordering::Acquire) != expected
+                })
+            {
+                return Err(StoreError::Custom(
+                    "depth-based block update superseded by concurrent reorg".to_string(),
+                ));
+            }
+            {
+                let trie = self.trie_cache.read().map_err(|_| StoreError::LockError)?;
+                if !is_parent_root_attachable_in(
+                    &trie,
+                    self.backend.as_ref(),
+                    Some(&self.pending_trie_roots),
+                    parent_state_root,
+                )? {
+                    return Err(StoreError::Custom(
+                        if trie.overlay().is_some() {
+                            "cannot persist block layer disconnected from active deep-reorg overlay"
+                        } else {
+                            "cannot persist block layer: parent state root is no longer attachable"
+                        }
+                        .to_string(),
+                    ));
+                }
+            }
 
             // Register before staging and returning so any reader opening `last_state_root`
             // blocks in `gated_snapshot` until the worker installs the trie layer.
@@ -4974,8 +6398,9 @@ impl Store {
             let mut staged_entries: Vec<(BlockHash, Vec<H256>)> = Vec::new();
             if let Err(e) = mutate_block_buffer(&self.block_data_buffer, |b| {
                 let mut codes = Some(code_updates);
-                for (block, receipts) in blocks_with_receipts {
-                    if let Some(entry) = b.insert(block, receipts, codes.take().unwrap_or_default())
+                for (verified, receipts) in blocks_with_receipts {
+                    if let Some(entry) =
+                        b.insert_verified(verified, receipts, codes.take().unwrap_or_default())
                     {
                         staged_entries.push(entry);
                     }
@@ -4985,15 +6410,28 @@ impl Store {
                 return Err(e);
             }
 
+            // For depth-based (`commit_depth: Some(_)`) writes, defer recording verified
+            // execution to the persist worker ONLY if `apply_trie_phase1` actually installs the
+            // layer (not superseded by a concurrent reorg). For live (`commit_depth: None`)
+            // writes, record immediately upon enqueue so the immediately following FCU or child
+            // `newPayload` observes positive execution evidence before the worker finishes.
+            let worker_executed_hashes = if commit_depth.is_some() {
+                executed_block_hashes.clone()
+            } else {
+                Vec::new()
+            };
+
             if let Err(e) = tx.send(PersistMessage::Block(Box::new(BlockPersist {
                 blocks: Vec::new(),
                 codes: Vec::new(),
                 blocks_already_staged: true,
+                executed_block_hashes: worker_executed_hashes,
                 parent_state_root,
                 child_state_root: last_state_root,
                 account_updates,
                 storage_updates,
                 commit_depth,
+                expected_reorg_epoch,
                 wait_for_flush: false,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
@@ -5007,6 +6445,10 @@ impl Store {
                     "failed to send block persist: {e}"
                 )));
             }
+            if commit_depth.is_none() {
+                self.verified_executed_blocks
+                    .record_batch(&executed_block_hashes)?;
+            }
             return Ok(());
         }
 
@@ -5017,16 +6459,45 @@ impl Store {
             let tx = persist_guard.as_ref().ok_or_else(|| {
                 StoreError::Custom("store persist worker is shutting down".to_string())
             })?;
+            if commit_depth.is_some()
+                && expected_reorg_epoch.is_some_and(|expected| {
+                    self.committed_reorg_epoch.load(Ordering::Acquire) != expected
+                })
+            {
+                return Err(StoreError::Custom(
+                    "depth-based block update superseded by concurrent reorg".to_string(),
+                ));
+            }
+            {
+                let trie = self.trie_cache.read().map_err(|_| StoreError::LockError)?;
+                if !is_parent_root_attachable_in(
+                    &trie,
+                    self.backend.as_ref(),
+                    Some(&self.pending_trie_roots),
+                    parent_state_root,
+                )? {
+                    return Err(StoreError::Custom(
+                        if trie.overlay().is_some() {
+                            "cannot persist block layer disconnected from active deep-reorg overlay"
+                        } else {
+                            "cannot persist block layer: parent state root is no longer attachable"
+                        }
+                        .to_string(),
+                    ));
+                }
+            }
             self.pending_trie_roots.register(last_state_root)?;
             if let Err(e) = tx.send(PersistMessage::Block(Box::new(BlockPersist {
                 blocks: blocks_with_receipts,
                 codes: code_updates,
                 blocks_already_staged: false,
+                executed_block_hashes,
                 parent_state_root,
                 child_state_root: last_state_root,
                 account_updates,
                 storage_updates,
                 commit_depth,
+                expected_reorg_epoch,
                 wait_for_flush: true,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
@@ -5205,7 +6676,10 @@ impl Store {
         debug!("Initializing Store with {commit_threshold} in-memory diff-layers");
         let (fkv_tx, fkv_rx) = std::sync::mpsc::sync_channel(0);
         let persist_cap = persist_channel_capacity.max(1); // clamp: 0 would be a rendezvous channel
+        let verified_executed_blocks = Arc::new(VerifiedExecutedBlocks::default());
         let (persist_tx, persist_rx) = std::sync::mpsc::sync_channel(persist_cap);
+        let persist_tx = Arc::new(persist_tx);
+        let persist_tx_weak = Arc::downgrade(&persist_tx);
 
         let (last_written, fkv_is_complete, initial_flushed_upto, initial_has_invalid_chains) = {
             let tx = backend.begin_read()?;
@@ -5249,8 +6723,11 @@ impl Store {
             flatkeyvalue_control_tx: fkv_tx,
             block_data_buffer: Arc::new(RwLock::new(initial_buffer)),
             persist_tx: Arc::new(Mutex::new(Some(persist_tx))),
-            last_flush_error: Arc::new(Mutex::new(None)),
+            persist_tx_weak,
+            persist_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_flush_error: Arc::new(Mutex::new(DeferredFlushErrors::default())),
             pending_trie_roots: Arc::new(PendingTrieRoots::default()),
+            verified_executed_blocks,
             last_computed_flatkeyvalue: Arc::new(RwLock::new(last_written)),
             fkv_complete: Arc::new(std::sync::atomic::AtomicBool::new(fkv_is_complete)),
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -5261,7 +6738,16 @@ impl Store {
             code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
             fcu_lock: Arc::new(tokio::sync::Mutex::new(())),
             safe_commit_root,
+            safe_commit_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            trie_flush_gate: Arc::new(RwLock::new(())),
+            depth_flush_gate: Arc::new(RwLock::new(())),
+            depth_flush_pause_count: Arc::new(AtomicUsize::new(0)),
+            reorg_flush_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            committed_reorg_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pending_commit_retry: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            overlay_size_cache: Arc::new(Mutex::new(CachedOverlaySize::default())),
+            pre_reorg_trie_cache: Arc::new(Mutex::new(None)),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
             canonical: Arc::default(),
             background_threads: Default::default(),
@@ -5299,19 +6785,168 @@ impl Store {
         let persist_trie_cache = store.trie_cache.clone();
         let persist_trie_commits = store.trie_commits.clone();
         let persist_pending_roots = store.pending_trie_roots.clone();
+        let persist_verified_executed = store.verified_executed_blocks.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
+        let persist_safe_commit_root = store.safe_commit_root.clone();
+        let persist_safe_commit_epoch = store.safe_commit_epoch.clone();
+        let persist_trie_flush_gate = store.trie_flush_gate.clone();
+        let persist_depth_flush_gate = store.depth_flush_gate.clone();
+        let persist_depth_flush_pause_count = store.depth_flush_pause_count.clone();
+        let persist_reorg_flush_paused = store.reorg_flush_paused.clone();
+        let persist_committed_reorg_epoch = store.committed_reorg_epoch.clone();
+        let persist_pending_commit_retry = store.pending_commit_retry.clone();
+        let persist_canonical = store.canonical.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = persist_rx;
+            let run_safe_commit = |root: H256| {
+                // Verify `root` is still the current canonical safe-commit root and snapshot its
+                // epoch before touching disk: a competing reorg (or a newer advancing FCU, or a
+                // shallow-reorg rollback restoring the same root) bumps `safe_commit_epoch`, so
+                // skipping superseded roots prevents flushing an orphaned branch and prevents a
+                // failed attempt from cancelling a newer rollback retry for the same root.
+                let Some(attempt_epoch) = persist_safe_commit_root.read().ok().and_then(|guard| {
+                    (*guard == root && !root.is_zero())
+                        .then(|| persist_safe_commit_epoch.load(Ordering::Acquire))
+                }) else {
+                    return;
+                };
+                for _ in 0..2 {
+                    match persist_trie_cache.read() {
+                        Ok(guard) => {
+                            let trie = guard.clone();
+                            drop(guard);
+                            let had_overlay = trie.overlay().is_some();
+                            // Forkchoice-driven flush is the live (non-batch) path, so journaling is
+                            // enabled: pass `is_batch = false`.
+                            match commit_to_disk_gated(
+                                persist_backend.as_ref(),
+                                &persist_fkv_ctl,
+                                &persist_trie_cache,
+                                &persist_trie_commits,
+                                &trie,
+                                root,
+                                false,
+                                Some(&persist_trie_flush_gate),
+                                Some((
+                                    &persist_safe_commit_root,
+                                    &persist_safe_commit_epoch,
+                                    root,
+                                    Some(attempt_epoch),
+                                )),
+                                None,
+                            ) {
+                                Ok(true) => {
+                                    clear_resolved_commit_flush_errors(
+                                        &persist_last_flush_error,
+                                        &persist_trie_cache,
+                                    );
+                                    // If overlay reconciliation committed only the bottom layer,
+                                    // `root` may still have an unflushed layer above it (now with
+                                    // the overlay cleared). Run one follow-up pass while
+                                    // `(root, attempt_epoch)` is still active so `root` drains
+                                    // completely instead of leaving upper layers and any prior
+                                    // retryable flush error stranded behind the committed-head
+                                    // no-op fast path.
+                                    let more_for_root = had_overlay
+                                        && persist_trie_cache
+                                            .read()
+                                            .map(|g| g.has_layer(root))
+                                            .unwrap_or(false);
+                                    if !more_for_root {
+                                        break;
+                                    }
+                                }
+                                Ok(false) => break,
+                                Err((_, err)) => {
+                                    error!("commit_to_disk failed: {err}");
+                                    // Clear `safe_commit_root`, the committed-head no-op cache, and
+                                    // record the retryable flush error atomically under
+                                    // `safe_commit_root`'s write lock ONLY if `(root, attempt_epoch)`
+                                    // is still active — preventing a stale failure from re-appearing
+                                    // after a concurrent reorg superseded `root` or after a cancelled
+                                    // shallow reorg restored `root` at a newer epoch and queued a retry.
+                                    if let Ok(mut safe_guard) = persist_safe_commit_root.write() {
+                                        if *safe_guard == root
+                                            && persist_safe_commit_epoch.load(Ordering::Acquire)
+                                                == attempt_epoch
+                                        {
+                                            *safe_guard = H256::zero();
+                                            persist_safe_commit_epoch
+                                                .fetch_add(1, Ordering::AcqRel);
+                                            persist_canonical.clear_committed_head();
+                                            record_commit_flush_error(
+                                                &persist_last_flush_error,
+                                                root,
+                                                err,
+                                            );
+                                        }
+                                    } else {
+                                        persist_canonical.clear_committed_head();
+                                        record_commit_flush_error(
+                                            &persist_last_flush_error,
+                                            root,
+                                            err,
+                                        );
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            error!("trie cache lock poisoned during commit");
+                            if let Ok(mut safe_guard) = persist_safe_commit_root.write() {
+                                if *safe_guard == root
+                                    && persist_safe_commit_epoch.load(Ordering::Acquire)
+                                        == attempt_epoch
+                                {
+                                    *safe_guard = H256::zero();
+                                    persist_safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+                                    persist_canonical.clear_committed_head();
+                                    record_commit_flush_error(
+                                        &persist_last_flush_error,
+                                        root,
+                                        StoreError::LockError,
+                                    );
+                                }
+                            } else {
+                                persist_canonical.clear_committed_head();
+                                record_commit_flush_error(
+                                    &persist_last_flush_error,
+                                    root,
+                                    StoreError::LockError,
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+            };
+            let drain_pending_commit_retry = || {
+                if persist_pending_commit_retry.swap(false, Ordering::SeqCst)
+                    && let Ok(root) = persist_safe_commit_root.read().map(|g| *g)
+                    && !root.is_zero()
+                {
+                    run_safe_commit(root);
+                }
+            };
             loop {
+                // Drain any rollback commit retry signaled while the bounded channel was full
+                // BEFORE blocking in `rx.recv()` — handles both normal arm completions and early
+                // `continue` error paths identically.
+                drain_pending_commit_retry();
                 match rx.recv() {
                     Ok(PersistMessage::Block(bp)) => {
                         let bp = *bp;
                         if !bp.blocks_already_staged {
                             let staged = mutate_block_buffer(&persist_buffer, move |b| {
                                 let mut codes = Some(bp.codes);
-                                for (block, receipts) in bp.blocks {
-                                    b.insert(block, receipts, codes.take().unwrap_or_default());
+                                for (verified, receipts) in bp.blocks {
+                                    b.insert_verified(
+                                        verified,
+                                        receipts,
+                                        codes.take().unwrap_or_default(),
+                                    );
                                 }
                             });
                             if let Err(e) = staged {
@@ -5324,8 +6959,13 @@ impl Store {
                                 continue;
                             }
                         }
-                        // Build + install the trie layer; clear the read gate.
-                        if let Err(err) = apply_trie_phase1(
+                        // Build + install the trie layer; clear the read gate. Skip installing a
+                        // superseded depth-based layer or a layer disconnected from an active
+                        // deep-reorg overlay so `has_state_root` / `overlay_serves` never observe
+                        // an unreachable state root.
+                        let layer_installed = match apply_trie_phase1(
+                            persist_backend.as_ref(),
+                            &persist_trie_flush_gate,
                             &persist_trie_cache,
                             &persist_pending_roots,
                             bp.parent_state_root,
@@ -5334,24 +6974,45 @@ impl Store {
                             bp.block_hash,
                             bp.account_updates,
                             bp.storage_updates,
+                            bp.commit_depth.and(bp.expected_reorg_epoch).map(|epoch| {
+                                (
+                                    persist_depth_flush_gate.as_ref(),
+                                    persist_committed_reorg_epoch.as_ref(),
+                                    epoch,
+                                )
+                            }),
                         ) {
-                            error!("persist worker trie phase-1 failed: {err}");
-                            if let Some(ack) = bp.ack {
-                                let _ = ack.send(Err(err));
-                            } else {
-                                record_flush_error(&persist_last_flush_error, err);
+                            Ok(installed) => installed,
+                            Err(err) => {
+                                error!("persist worker trie phase-1 failed: {err}");
+                                if let Some(ack) = bp.ack {
+                                    let _ = ack.send(Err(err));
+                                } else {
+                                    record_flush_error(&persist_last_flush_error, err);
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        // Flush block data + commit bottom trie layer when due.
-                        let flushed = flush_block_data(
+                        };
+                        // Flush block data first, then commit bottom trie layer when due. Keep
+                        // block-data flush errors separate from retryable trie-commit errors so a
+                        // later successful commit of `root` (or a descendant) clears a transient
+                        // trie-commit error without rejecting unrelated block imports.
+                        let block_flushed = flush_block_data(
                             persist_backend.as_ref(),
                             &persist_buffer,
                             &persist_recent_headers,
                         )
-                        .inspect_err(|err| error!("flush_block_data failed: {err}"))
-                        .and_then(|_| {
-                            commit_trie_if_due(
+                        .inspect_err(|err| error!("flush_block_data failed: {err}"));
+                        if layer_installed
+                            && block_flushed.is_ok()
+                            && !bp.executed_block_hashes.is_empty()
+                        {
+                            let _ =
+                                persist_verified_executed.record_batch(&bp.executed_block_hashes);
+                        }
+                        let (flushed, retryable_commit_recorded) = match block_flushed {
+                            Ok(()) if !layer_installed => (Ok(()), false),
+                            Ok(()) => match commit_trie_if_due(
                                 persist_backend.as_ref(),
                                 &persist_trie_cache,
                                 &persist_trie_commits,
@@ -5359,46 +7020,117 @@ impl Store {
                                 bp.parent_state_root,
                                 bp.commit_depth,
                                 bp.wait_for_flush,
-                            )
-                        });
-                        // ACK-AFTER-FLUSH: fold in any prior deferred error. Live path
-                        // (`ack: None`): stash any failure for the next caller/ping/shutdown.
+                                &persist_trie_flush_gate,
+                                bp.commit_depth.is_none().then_some((
+                                    &persist_safe_commit_root,
+                                    &persist_safe_commit_epoch,
+                                )),
+                                bp.commit_depth.is_some().then_some((
+                                    &persist_depth_flush_gate,
+                                    &persist_depth_flush_pause_count,
+                                    &persist_reorg_flush_paused,
+                                    &persist_committed_reorg_epoch,
+                                    bp.expected_reorg_epoch,
+                                )),
+                            ) {
+                                Ok(committed) => {
+                                    // Prune resolved retryable commit errors ONLY when a trie
+                                    // flush actually wrote to disk and pruned layers: a no-op
+                                    // during deep-reorg replay (when `safe_commit_root` is paused
+                                    // and `trie_cache` holds a temporary replay cache) must not
+                                    // erase an unresolved flush error belonging to the saved
+                                    // `pre_reorg_trie_cache`.
+                                    if committed {
+                                        clear_resolved_commit_flush_errors(
+                                            &persist_last_flush_error,
+                                            &persist_trie_cache,
+                                        );
+                                    }
+                                    (Ok(()), false)
+                                }
+                                Err((failed_root, attempt_epoch, err)) => {
+                                    error!("commit_trie_if_due failed: {err}");
+                                    if let Some(root) = failed_root {
+                                        let record_retryable =
+                                            bp.ack.is_none() && bp.commit_depth.is_none();
+                                        if let Ok(mut safe_guard) = persist_safe_commit_root.write()
+                                        {
+                                            let epoch_matches = attempt_epoch.is_none_or(|ep| {
+                                                persist_safe_commit_epoch.load(Ordering::Acquire)
+                                                    == ep
+                                            });
+                                            if *safe_guard == root && epoch_matches {
+                                                *safe_guard = H256::zero();
+                                                persist_safe_commit_epoch
+                                                    .fetch_add(1, Ordering::AcqRel);
+                                                persist_canonical.clear_committed_head();
+                                                if record_retryable {
+                                                    record_commit_flush_error(
+                                                        &persist_last_flush_error,
+                                                        root,
+                                                        err,
+                                                    );
+                                                    // Recorded under `safe_guard`; skip fallback below.
+                                                    (Ok(()), true)
+                                                } else {
+                                                    (Err(err), false)
+                                                }
+                                            } else if record_retryable {
+                                                // A concurrent reorg (or rollback retry at a newer
+                                                // epoch) already superseded this attempt.
+                                                (Ok(()), true)
+                                            } else {
+                                                (Err(err), false)
+                                            }
+                                        } else {
+                                            persist_canonical.clear_committed_head();
+                                            if record_retryable {
+                                                record_commit_flush_error(
+                                                    &persist_last_flush_error,
+                                                    root,
+                                                    err,
+                                                );
+                                                (Ok(()), true)
+                                            } else {
+                                                (Err(err), false)
+                                            }
+                                        }
+                                    } else {
+                                        (Err(err), false)
+                                    }
+                                }
+                            },
+                            Err(err) => (Err(err), false),
+                        };
+                        // ACK-AFTER-FLUSH: fold in any prior deferred block error. Live path
+                        // (`ack: None`): FCU-driven (`commit_depth: None`) trie-commit failures
+                        // are recorded atomically under `safe_commit_root`'s write lock above,
+                        // whereas depth-bounded sync/CLI imports (`commit_depth: Some(_)`) and
+                        // block-data flush errors record into `block_error`.
                         if let Some(ack) = bp.ack {
-                            let prior = take_last_flush_error(&persist_last_flush_error);
+                            let prior = take_last_block_flush_error(&persist_last_flush_error);
                             let _ = ack.send(prior.and(flushed));
-                        } else if let Err(err) = flushed {
+                        } else if !retryable_commit_recorded && let Err(err) = flushed {
                             record_flush_error(&persist_last_flush_error, err);
                         }
                     }
-                    Ok(PersistMessage::Commit(root)) => match persist_trie_cache.read() {
-                        Ok(guard) => {
-                            let trie = guard.clone();
-                            drop(guard);
-                            // Forkchoice-driven flush is the live (non-batch) path, so
-                            // journaling is enabled: pass `is_batch = false`.
-                            let _ = commit_to_disk(
-                                persist_backend.as_ref(),
-                                &persist_fkv_ctl,
-                                &persist_trie_cache,
-                                &persist_trie_commits,
-                                &trie,
-                                root,
-                                false,
-                            )
-                            .inspect_err(|err| error!("commit_to_disk failed: {err}"));
-                        }
-                        Err(_) => error!("trie cache lock poisoned during commit"),
-                    },
-                    Ok(PersistMessage::Ping(ack)) => {
-                        // Idle handshake: reached only after all earlier Block
-                        // messages are fully processed. Carry the pending flush
-                        // result so a live-path failure is not silently dropped.
-                        let _ = ack.send(take_last_flush_error(&persist_last_flush_error));
+                    Ok(PersistMessage::Commit(root)) => {
+                        run_safe_commit(root);
+                    }
+                    Ok(PersistMessage::Ping { ack }) => {
+                        // Execute any rollback commit retry signaled while the channel was full
+                        // before acking this idle barrier.
+                        drain_pending_commit_retry();
+                        // Pure FIFO idle barrier: reached only after all earlier Block and Commit
+                        // messages are processed. Callers inspect deferred flush errors after
+                        // receiving the ack so cancelling an async wait can never swallow an error.
+                        let _ = ack.send(());
                     }
                     Ok(PersistMessage::Shutdown { ack }) => {
                         // Drain any in-flight messages that raced into the channel right
                         // before `persist_closed` was observed, so no accepted block is left
                         // unflushed or with an uncleared pending trie root.
+                        let mut shutdown_verified_hashes = Vec::new();
                         while let Ok(msg) = rx.try_recv() {
                             match msg {
                                 PersistMessage::Block(bp) => {
@@ -5407,9 +7139,9 @@ impl Store {
                                         let staged =
                                             mutate_block_buffer(&persist_buffer, move |b| {
                                                 let mut codes = Some(bp.codes);
-                                                for (block, receipts) in bp.blocks {
-                                                    b.insert(
-                                                        block,
+                                                for (verified, receipts) in bp.blocks {
+                                                    b.insert_verified(
+                                                        verified,
                                                         receipts,
                                                         codes.take().unwrap_or_default(),
                                                     );
@@ -5425,7 +7157,9 @@ impl Store {
                                             continue;
                                         }
                                     }
-                                    if let Err(err) = apply_trie_phase1(
+                                    match apply_trie_phase1(
+                                        persist_backend.as_ref(),
+                                        &persist_trie_flush_gate,
                                         &persist_trie_cache,
                                         &persist_pending_roots,
                                         bp.parent_state_root,
@@ -5434,19 +7168,34 @@ impl Store {
                                         bp.block_hash,
                                         bp.account_updates,
                                         bp.storage_updates,
+                                        bp.commit_depth.and(bp.expected_reorg_epoch).map(|epoch| {
+                                            (
+                                                persist_depth_flush_gate.as_ref(),
+                                                persist_committed_reorg_epoch.as_ref(),
+                                                epoch,
+                                            )
+                                        }),
                                     ) {
-                                        if let Some(block_ack) = bp.ack {
-                                            let _ = block_ack.send(Err(err));
-                                        } else {
-                                            record_flush_error(&persist_last_flush_error, err);
+                                        Err(err) => {
+                                            if let Some(block_ack) = bp.ack {
+                                                let _ = block_ack.send(Err(err));
+                                            } else {
+                                                record_flush_error(&persist_last_flush_error, err);
+                                            }
                                         }
-                                    } else if let Some(block_ack) = bp.ack {
-                                        let _ = block_ack.send(Ok(()));
+                                        Ok(installed) => {
+                                            if installed && !bp.executed_block_hashes.is_empty() {
+                                                shutdown_verified_hashes
+                                                    .extend(bp.executed_block_hashes);
+                                            }
+                                            if let Some(block_ack) = bp.ack {
+                                                let _ = block_ack.send(Ok(()));
+                                            }
+                                        }
                                     }
                                 }
-                                PersistMessage::Ping(ping_ack) => {
-                                    let _ = ping_ack
-                                        .send(take_last_flush_error(&persist_last_flush_error));
+                                PersistMessage::Ping { ack: ping_ack } => {
+                                    let _ = ping_ack.send(());
                                 }
                                 PersistMessage::Commit(_) | PersistMessage::Shutdown { .. } => {}
                             }
@@ -5462,6 +7211,10 @@ impl Store {
                             &persist_buffer,
                             &persist_recent_headers,
                         );
+                        if result.is_ok() && !shutdown_verified_hashes.is_empty() {
+                            let _ =
+                                persist_verified_executed.record_batch(&shutdown_verified_hashes);
+                        }
                         let prior = take_last_flush_error(&persist_last_flush_error);
                         let _ = ack.send(prior.and(result));
                         // No more work will follow a shutdown request.
@@ -5952,6 +7705,7 @@ impl Store {
         tx.put_batch(ACCOUNT_TRIE_NODES, account_trie_nodes)?;
         tx.put_batch(STORAGE_TRIE_NODES, storage_trie_nodes)?;
         tx.commit()?;
+        self.invalidate_cached_disk_root()?;
 
         Ok(state_root)
     }
@@ -6435,9 +8189,12 @@ impl Store {
     /// Acquires the forkchoice serialization lock so callers (such as
     /// `ethrex_blockchain::fork_choice`) can run ancestry validation, head
     /// invalidation, and `forkchoice_update_locked` atomically with respect to
-    /// concurrent forkchoice updates.
-    pub async fn lock_fcu(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.fcu_lock.lock().await
+    /// concurrent forkchoice updates. Returns an owned guard so it can be moved
+    /// into `forkchoice_update_locked*`'s `spawn_blocking` commit worker and stay
+    /// held through DB commit + canonical-cache update even if the caller's future
+    /// is cancelled.
+    pub async fn lock_fcu(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.fcu_lock.clone().lock_owned().await
     }
 
     /// Updates the canonical chain while the caller already holds [`Self::lock_fcu`].
@@ -6446,7 +8203,7 @@ impl Store {
     /// All operations are performed in a single database transaction.
     pub async fn forkchoice_update_locked(
         &self,
-        guard: &tokio::sync::MutexGuard<'_, ()>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
@@ -6471,7 +8228,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub async fn forkchoice_update_locked_with_marker(
         &self,
-        guard: &tokio::sync::MutexGuard<'_, ()>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
@@ -6528,7 +8285,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub async fn forkchoice_update_locked_with_head(
         &self,
-        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
@@ -6537,83 +8294,153 @@ impl Store {
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<(), StoreError> {
-        if reorg_marker.is_none()
-            && self.forkchoice_update_is_noop(
-                &new_canonical_blocks,
-                head_number,
-                head_hash,
-                safe,
-                finalized,
-            )
-        {
-            self.notify_sync_status_changed();
-            return Ok(());
-        }
-        // Updates first the latest_block_header to avoid nonce inconsistencies #3927.
-        // Snapshot the previous header so we can roll the cache back if the DB
-        // write fails — otherwise the cache would point at a block the DB does
-        // not consider canonical.
-        let previous_head = self.latest_block_header.get();
-        self.latest_block_header.update(new_head);
-        let epoch = match self
-            .forkchoice_update_inner_with(
+        self.forkchoice_update_locked_with_head_and_hook(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+            reorg_marker,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::forkchoice_update_locked_with_head`] taking a cancellation-resistant
+    /// [`FcuCommitHook`] and optional [`SafeCommitRootRollback`] that move into the blocking
+    /// commit worker alongside `guard`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forkchoice_update_locked_with_head_and_hook(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        new_head: BlockHeader,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
+        commit_hook: Option<FcuCommitHook>,
+        safe_commit_rollback: Option<SafeCommitRootRollback>,
+    ) -> impl std::future::Future<Output = Result<(), StoreError>> + Send + '_ {
+        self.forkchoice_update_locked_with_head_and_hook_with_depth_pause(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+            reorg_marker,
+            commit_hook,
+            safe_commit_rollback,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::forkchoice_update_locked_with_head_and_hook`] that also accepts a
+    /// pre-acquired [`DepthFlushPauseGuard`] spanning state-reachability validation through the
+    /// canonical DB write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forkchoice_update_locked_with_head_and_hook_with_depth_pause(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        new_head: BlockHeader,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
+        commit_hook: Option<FcuCommitHook>,
+        safe_commit_rollback: Option<SafeCommitRootRollback>,
+        depth_flush_pause: Option<DepthFlushPauseGuard>,
+    ) -> impl std::future::Future<Output = Result<(), StoreError>> + Send + '_ {
+        let fut = self.forkchoice_update_locked_with_head_and_hook_epoch(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+            reorg_marker,
+            commit_hook,
+            safe_commit_rollback,
+            depth_flush_pause,
+        );
+        async move { fut.await.map(|_| ()) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forkchoice_update_locked_with_head_and_hook_epoch(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        new_head: BlockHeader,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
+        commit_hook: Option<FcuCommitHook>,
+        safe_commit_rollback: Option<SafeCommitRootRollback>,
+        depth_flush_pause: Option<DepthFlushPauseGuard>,
+    ) -> impl std::future::Future<Output = Result<u64, StoreError>> + Send + '_ {
+        // Pack into `FcuBlockingCommitScope` synchronously before entering the async block so
+        // even if the returned future is dropped before its first poll (or returns early on
+        // `persist_closed`), `commit_hook` always drops BEFORE `safe_commit_rollback` and
+        // `depth_flush_pause`, which always drop BEFORE `_fcu_guard`.
+        let mut commit_scope = FcuBlockingCommitScope {
+            commit_hook,
+            safe_commit_rollback,
+            depth_flush_pause,
+            _fcu_guard: guard,
+        };
+        async move {
+            if self.persist_closed.load(Ordering::Acquire) {
+                return Err(StoreError::Custom(
+                    "forkchoice_update: store is shut down".to_string(),
+                ));
+            }
+            if reorg_marker.is_none()
+                && !self.is_on_disk_state_outside_active_overlay(new_head.state_root)?
+                && self.forkchoice_update_is_noop(
+                    &new_canonical_blocks,
+                    head_number,
+                    head_hash,
+                    safe,
+                    finalized,
+                )
+            {
+                if let Some(sc_rb) = &mut commit_scope.safe_commit_rollback {
+                    sc_rb.disarm_without_reorg();
+                }
+                // No DB write or canonical head change occurs on a no-op FCU, so skip
+                // `hook.start()` (which takes a synchronous eviction mutex on blocking commits)
+                // and run only the completion hook without blocking an Auth-RPC executor thread.
+                if let Some(hook) = &mut commit_scope.commit_hook {
+                    catch_shard_unwind(|| hook.finish(true));
+                }
+                let post_epoch = self.committed_reorg_epoch.load(Ordering::Acquire);
+                self.notify_sync_status_changed();
+                return Ok(post_epoch);
+            }
+            self.forkchoice_update_inner_with(
+                commit_scope,
                 new_canonical_blocks,
                 head_number,
                 head_hash,
                 safe,
                 finalized,
                 reorg_marker,
+                Some(new_head),
             )
             .await
-        {
-            Ok(epoch) => epoch,
-            Err(err) => {
-                self.latest_block_header.update((*previous_head).clone());
-                return Err(err);
-            }
-        };
-        self.canonical
-            .set_committed_head(head_number, head_hash, epoch);
-        self.notify_sync_status_changed();
-
-        // Refresh the canonical safe-commit root now that the canonical tables reflect the new
-        // head. `None` (chain shorter than the threshold, e.g. genesis init at head 0) leaves the
-        // cell unchanged so genesis-on-disk is never gated away.
-        // No `latest_block_header` rollback on error here (unlike the `inner` failure above): the
-        // only error is a poisoned safe-commit `RwLock`, which is an unrecoverable process state.
-        if let Some(root) = self.compute_safe_commit_root(head_number)? {
-            // Advancing the cell alone does not flush: the commit step (Phase 2) only runs
-            // while blocks execute, so an execute-all-then-one-forkchoice flow (e.g. block
-            // import) would accumulate every layer and never persist. When the safe-commit
-            // root advances, poke the worker to flush the now-committable backlog up to it.
-            if self.set_safe_commit_root(root)? {
-                // Queued without blocking when the worker's queue has room, which it
-                // nearly always has; only a full queue waits for room off the async workers.
-                let full = match self.persist_tx.lock() {
-                    Ok(guard) => match guard.as_ref() {
-                        Some(tx) => match tx.try_send(PersistMessage::Commit(root)) {
-                            Err(std::sync::mpsc::TrySendError::Full(message)) => Some(message),
-                            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => None,
-                        },
-                        None => None,
-                    },
-                    Err(_) => None,
-                };
-                if let Some(message) = full {
-                    let persist_tx = self.persist_tx.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(guard) = persist_tx.lock()
-                            && let Some(tx) = guard.as_ref()
-                        {
-                            let _ = tx.send(message);
-                        }
-                    })
-                    .await;
-                }
-            }
         }
-
-        Ok(())
     }
 
     /// Updates the canonical chain.
@@ -6628,21 +8455,239 @@ impl Store {
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
     ) -> Result<(), StoreError> {
-        // Serialize concurrent forkchoice updates. Without this, two callers
-        // could interleave their `latest_block_header` cache updates with each
-        // other's DB writes, leaving the cache inconsistent with the DB or
-        // letting a later caller's write reorder relative to the cache update
-        // order (see the TOCTOU discussion around canonical/latest drift).
-        let guard = self.fcu_lock.lock().await;
-        self.forkchoice_update_locked(
-            &guard,
+        self.forkchoice_update_with_hook(
             new_canonical_blocks,
             head_number,
             head_hash,
             safe,
             finalized,
+            None,
         )
         .await
+    }
+
+    /// Variant of [`Self::forkchoice_update`] taking a cancellation-resistant [`FcuCommitHook`]
+    /// so callers such as full sync can fence mempool evictions atomically across the head flip.
+    pub async fn forkchoice_update_with_hook(
+        &self,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        commit_hook: Option<FcuCommitHook>,
+    ) -> Result<(), StoreError> {
+        self.forkchoice_update_with_hook_and_reorg_epoch(
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+            commit_hook,
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Variant of [`Self::forkchoice_update_with_hook`] that verifies `expected_reorg_epoch`
+    /// under `fcu_lock` before publishing canonical pointers and returns the post-commit
+    /// `committed_reorg_epoch` observed while `fcu_lock` is still held, preventing a full-sync
+    /// cycle superseded by a concurrent Engine reorg from overwriting the newer canonical branch.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forkchoice_update_with_hook_and_reorg_epoch(
+        &self,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        commit_hook: Option<FcuCommitHook>,
+        expected_reorg_epoch: Option<u64>,
+    ) -> Result<u64, StoreError> {
+        // Serialize concurrent forkchoice updates. Without this, two callers
+        // could interleave their `latest_block_header` cache updates with each
+        // other's DB writes, leaving the cache inconsistent with the DB or
+        // letting a later caller's write reorder relative to the cache update
+        // order (see the TOCTOU discussion around canonical/latest drift).
+        let guard = self.lock_fcu().await;
+        if let Some(expected_epoch) = expected_reorg_epoch {
+            let current_epoch = self.committed_reorg_epoch.load(Ordering::Acquire);
+            if current_epoch != expected_epoch {
+                return Err(StoreError::Custom(
+                    "forkchoice_update superseded by concurrent reorg".to_string(),
+                ));
+            }
+            // Wait for the persist worker to finish installing all already-enqueued
+            // `PersistMessage::Block` updates from this full-sync batch BEFORE committing its
+            // fork choice (which bumps `committed_reorg_epoch`). Holding `fcu_lock` across this
+            // barrier prevents any concurrent Engine FCU from changing the epoch while the batch's
+            // own head trie layer installs, while ignoring retryable trie-commit errors on an
+            // abandoned branch so this update can replace and clear them.
+            self.wait_for_persistence_idle_for_block_errors().await?;
+            // Verify under `fcu_lock` (where no concurrent Engine FCU commit can be in flight)
+            // that the lowest block being canonicalized attaches directly to the current canonical
+            // chain (`first_number - 1 <= latest && canonical[first_number - 1] == parent_hash`).
+            // This closes the edge case where full sync selected a resume point from a tentative
+            // `latest_block_header` published by an in-flight Engine FCU whose DB commit then
+            // failed and rolled back without bumping `committed_reorg_epoch`.
+            let latest = self.get_latest_block_number()?;
+            if let Some(&(first_number, first_hash)) =
+                new_canonical_blocks.iter().min_by_key(|(num, _)| *num)
+            {
+                if first_number > 0 {
+                    let first_header = self
+                        .get_block_header_by_hash(first_hash)?
+                        .ok_or(StoreError::MissingLatestBlockNumber)?;
+                    let expected_parent = (first_number - 1 <= latest)
+                        .then(|| self.get_canonical_block_hash_sync(first_number - 1))
+                        .transpose()?
+                        .flatten();
+                    if expected_parent != Some(first_header.parent_hash) {
+                        return Err(StoreError::Custom(
+                            "forkchoice_update parent does not match canonical chain".to_string(),
+                        ));
+                    }
+                }
+            } else if head_number > 0 {
+                let expected_head = (head_number <= latest)
+                    .then(|| self.get_canonical_block_hash_sync(head_number))
+                    .transpose()?
+                    .flatten();
+                let head_header = self
+                    .get_block_header_by_hash(head_hash)?
+                    .ok_or(StoreError::MissingLatestBlockNumber)?;
+                let expected_parent = (head_number - 1 <= latest)
+                    .then(|| self.get_canonical_block_hash_sync(head_number - 1))
+                    .transpose()?
+                    .flatten();
+                if expected_head != Some(head_hash)
+                    && expected_parent != Some(head_header.parent_hash)
+                {
+                    return Err(StoreError::Custom(
+                        "forkchoice_update head does not attach to canonical chain".to_string(),
+                    ));
+                }
+            }
+        }
+        let new_head = self
+            .get_block_header_by_hash(head_hash)?
+            .ok_or_else(|| StoreError::MissingLatestBlockNumber)?;
+        if expected_reorg_epoch.is_some() && !self.has_state_root(new_head.state_root)? {
+            return Err(StoreError::Custom(
+                "forkchoice_update head state root is no longer reachable".to_string(),
+            ));
+        }
+        self.forkchoice_update_locked_with_head_and_hook_epoch(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+            None,
+            commit_hook,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Pauses ONLY depth-based (`commit_depth: Some(_)`) trie disk flushes BEFORE a forward
+    /// Engine fork-choice update validates state reachability, draining any in-flight depth flush
+    /// so a competing full-sync flush cannot advance disk and prune the Engine candidate's layer
+    /// between `has_state_root_memoized` and `txn.commit()`.
+    ///
+    /// Fast path (when no depth-based flush is active): uncontended `try_write()`, zero
+    /// `spawn_blocking` overhead, and never blocks on routine FCU safe-commit flushes.
+    /// Returns `(pause_guard, guard)` in that exact tuple order so future cancellation drops
+    /// `pause_guard` FIRST while `guard` still holds `fcu_lock`.
+    pub async fn pause_depth_flushes_locked(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(DepthFlushPauseGuard, tokio::sync::OwnedMutexGuard<()>), StoreError> {
+        self.depth_flush_pause_count.fetch_add(1, Ordering::AcqRel);
+        let pause_guard = DepthFlushPauseGuard::new(self.depth_flush_pause_count.clone());
+        let acquired_fast = match self.depth_flush_gate.try_write() {
+            Ok(write_guard) => {
+                drop(write_guard);
+                true
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(StoreError::LockError),
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        };
+        if acquired_fast {
+            return Ok((pause_guard, guard));
+        }
+        let depth_flush_gate = self.depth_flush_gate.clone();
+        tokio::task::spawn_blocking(move || {
+            drop(
+                depth_flush_gate
+                    .write()
+                    .map_err(|_| StoreError::LockError)?,
+            );
+            Ok((pause_guard, guard))
+        })
+        .await
+        .map_err(|err| {
+            StoreError::Custom(format!("pause_depth_flushes_locked task panicked: {err}"))
+        })?
+    }
+
+    /// Pauses `safe_commit_root` (clearing it and the committed-head no-op cache under its write
+    /// lock) before a reorg evaluates state reachability, holding the caller's owned
+    /// [`Self::lock_fcu`] guard inside the blocking task so cancelling the calling future cannot
+    /// release `fcu_lock` before the pause finishes.
+    ///
+    /// Returns `(rollback, guard)` in that exact tuple order so if the awaiting future is
+    /// cancelled while the blocking task completes, `rollback` drops FIRST (restoring the previous
+    /// `safe_commit_root` and re-queuing its flush) while `guard` still holds `fcu_lock`.
+    pub async fn pause_safe_commit_root_for_reorg_locked(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(SafeCommitRootRollback, tokio::sync::OwnedMutexGuard<()>), StoreError> {
+        let safe_commit_root = self.safe_commit_root.clone();
+        let safe_commit_epoch = self.safe_commit_epoch.clone();
+        let trie_flush_gate = self.trie_flush_gate.clone();
+        let reorg_flush_paused = self.reorg_flush_paused.clone();
+        let committed_reorg_epoch = self.committed_reorg_epoch.clone();
+        let persist_tx_weak = self.persist_tx_weak.clone();
+        let pending_commit_retry = self.pending_commit_retry.clone();
+        let canonical = self.canonical.clone();
+        tokio::task::spawn_blocking(move || {
+            let prev_root = {
+                let mut safe_guard = safe_commit_root
+                    .write()
+                    .map_err(|_| StoreError::LockError)?;
+                let prev = *safe_guard;
+                *safe_guard = H256::zero();
+                safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+                reorg_flush_paused.store(true, Ordering::Release);
+                canonical.clear_committed_head();
+                prev
+            };
+            // Arm the rollback guard BEFORE taking `trie_flush_gate.write()` so even an error
+            // acquiring the gate clears `reorg_flush_paused` and restores `prev_root`.
+            let rollback = SafeCommitRootRollback::new(
+                safe_commit_root,
+                safe_commit_epoch,
+                reorg_flush_paused,
+                committed_reorg_epoch,
+                persist_tx_weak,
+                pending_commit_retry,
+                prev_root,
+            );
+            // Wait for any in-flight `commit_to_disk_gated` (FCU-gated OR depth-based full sync)
+            // that passed its gate check before we paused to complete its disk write and
+            // `trie_cache` swap.
+            drop(trie_flush_gate.write().map_err(|_| StoreError::LockError)?);
+            Ok((rollback, guard))
+        })
+        .await
+        .map_err(|e| {
+            StoreError::Custom(format!("pause_safe_commit_root_for_reorg_locked join: {e}"))
+        })?
     }
 
     /// Updates the dedicated safe-commit-root cell with the given state root,
@@ -6652,13 +8697,17 @@ impl Store {
     /// and is disjoint from the trie-cache Arc (no cache clone or replacement).
     /// Crate-private: only `forkchoice_update` (post-canonicalization) may set it,
     /// preserving the invariant that the cell only ever holds a canonical state root.
+    #[cfg(test)]
     pub(crate) fn set_safe_commit_root(&self, root: H256) -> Result<bool, StoreError> {
         let mut guard = self
             .safe_commit_root
             .write()
             .map_err(|_| StoreError::LockError)?;
         let changed = *guard != root;
-        *guard = root;
+        if changed {
+            *guard = root;
+            self.safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(changed)
     }
 
@@ -7504,6 +9553,26 @@ impl Store {
         cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
         deadline: Option<std::time::Instant>,
     ) -> Result<TrieWarmOutcome, StoreError> {
+        Self::prefetch_trie_nodes_with_depth_ranges_checked_on_backend(
+            &self.backend,
+            storage_slots,
+            accounts,
+            storage_depths,
+            account_depths,
+            cancel,
+            deadline,
+        )
+    }
+
+    fn prefetch_trie_nodes_with_depth_ranges_checked_on_backend(
+        backend: &Arc<dyn StorageBackend>,
+        storage_slots: &[(Address, H256)],
+        accounts: &[Address],
+        storage_depths: std::ops::RangeInclusive<usize>,
+        account_depths: std::ops::RangeInclusive<usize>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<TrieWarmOutcome, StoreError> {
         let expiry = SpeculativeExpiry::from_parts(cancel, deadline);
         if expiry.is_expired() {
             return Ok(TrieWarmOutcome {
@@ -7575,7 +9644,8 @@ impl Store {
                         }
                     }
                 }
-                let out = self.warm_trie_node_keys_with_expiry(
+                let out = Self::warm_trie_node_keys_with_expiry_on_backend(
+                    backend,
                     STORAGE_TRIE_NODES,
                     storage_keys,
                     &expiry,
@@ -7620,7 +9690,8 @@ impl Store {
                         }
                     }
                 }
-                let out = self.warm_trie_node_keys_with_expiry(
+                let out = Self::warm_trie_node_keys_with_expiry_on_backend(
+                    backend,
                     ACCOUNT_TRIE_NODES,
                     account_keys,
                     &expiry,
@@ -7657,12 +9728,17 @@ impl Store {
         table: &'static str,
         keys: Vec<Vec<u8>>,
     ) -> Result<usize, StoreError> {
-        self.warm_trie_node_keys_with_expiry(table, keys, &SpeculativeExpiry::default())
-            .map(|out| out.hits)
+        Self::warm_trie_node_keys_with_expiry_on_backend(
+            &self.backend,
+            table,
+            keys,
+            &SpeculativeExpiry::default(),
+        )
+        .map(|out| out.hits)
     }
 
-    fn warm_trie_node_keys_with_expiry(
-        &self,
+    fn warm_trie_node_keys_with_expiry_on_backend(
+        backend: &Arc<dyn StorageBackend>,
         table: &'static str,
         mut keys: Vec<Vec<u8>>,
         expiry: &SpeculativeExpiry,
@@ -7688,7 +9764,7 @@ impl Store {
             });
         }
 
-        let Some(read_view_res) = catch_shard_unwind(|| self.backend.begin_read()) else {
+        let Some(read_view_res) = catch_shard_unwind(|| backend.begin_read()) else {
             return Ok(TrieWarmOutcome {
                 hits: 0,
                 completed: false,
@@ -8032,6 +10108,9 @@ impl Store {
     /// Doesn't check if the state root is valid
     /// Used for internal store operations
     pub fn open_direct_state_trie(&self, state_root: H256) -> Result<Trie, StoreError> {
+        // Direct disk trie writes (e.g. snap sync / healing / genesis) bypass
+        // `commit_to_disk_gated`, so invalidate any cached `last_committed_root`.
+        self.invalidate_cached_disk_root()?;
         Ok(Trie::open(
             Box::new(BackendTrieDB::new_for_accounts(
                 self.backend.clone(),
@@ -8077,11 +10156,36 @@ impl Store {
         Ok(Trie::open(Box::new(trie_db), storage_root))
     }
 
+    /// Returns a lightweight non-owning handle for speculative trie prefetching and commit
+    /// generation observation without owning `Store::background_threads`.
+    pub fn trie_prefetch_handle(&self) -> TriePrefetchHandle {
+        TriePrefetchHandle {
+            backend: Arc::clone(&self.backend),
+            trie_commits: Arc::clone(&self.trie_commits),
+            trie_cache: Arc::clone(&self.trie_cache),
+            overlay_size_cache: Arc::clone(&self.overlay_size_cache),
+        }
+    }
+
     /// Lock-free commit generation counter for trie-layer disk flushes: even when no commit is
     /// in progress, odd while a commit is writing to disk, monotonically incremented on every
     /// commit start and completion.
     pub fn trie_commit_generation(&self) -> u64 {
         self.trie_commits.generation()
+    }
+
+    /// Registers a non-blocking callback invoked on every trie-layer commit generation transition
+    /// (start and completion), outside internal locks. Dropping the returned guard immediately
+    /// unregisters the listener.
+    ///
+    /// Callbacks run on the store's persist thread; prefer capturing a [`TriePrefetchHandle`]
+    /// (from [`Self::trie_prefetch_handle`]) rather than a full [`Store`] clone so callbacks do
+    /// not extend background-thread ownership.
+    pub fn register_trie_commit_listener(
+        &self,
+        cb: impl Fn(u64) + Send + Sync + 'static,
+    ) -> TrieCommitListenerGuard {
+        self.trie_commits.register_listener(cb)
     }
 
     /// Acquire shared read resources for opening multiple state and storage tries at
@@ -8254,29 +10358,98 @@ impl Store {
         Ok(Trie::open(Box::new(trie_db), storage_root))
     }
 
+    fn has_reachable_state_root(
+        &self,
+        state_root: H256,
+        allow_disk_outside_overlay: bool,
+    ) -> Result<bool, StoreError> {
+        let gen_before = self.trie_commits.generation();
+        let cache = self.gated_snapshot(state_root)?;
+        let base = cache.chain_base(state_root);
+        if let Some(overlay) = cache.overlay() {
+            let pivot = overlay.serves_root();
+            if state_root == pivot || base == Some(pivot) {
+                return Ok(true);
+            }
+            if !allow_disk_outside_overlay {
+                return Ok(false);
+            }
+            if state_root == EMPTY_TRIE_HASH {
+                return Ok(true);
+            }
+            // Outside an active overlay, only the exact on-disk state root is readable (layers in
+            // `cache` belong to the overlay branch, not disk).
+            let disk_root = disk_state_root(self.backend.begin_read()?.as_ref())?;
+            return Ok(state_root == disk_root);
+        }
+        // Accept both `EMPTY_TRIE_HASH` itself and any in-memory layer chain rooted at
+        // `EMPTY_TRIE_HASH` (matching `open_trie_read_context`, `pin_state`, and
+        // `is_parent_root_attachable_in`), even when disk holds an unrelated nonempty trie.
+        if base == Some(EMPTY_TRIE_HASH) {
+            return Ok(true);
+        }
+        // Zero-DB-read O(1) fast path: when no trie commit overlapped our snapshot and
+        // `state_root`'s layer chain reaches the cache's last committed disk root, it is
+        // guaranteed reachable in memory without opening any backend reader or snapshot.
+        if gen_before.is_multiple_of(2)
+            && self.trie_commits.generation() == gen_before
+            && cache
+                .last_committed_root()
+                .is_some_and(|committed| base == Some(committed))
+        {
+            return Ok(true);
+        }
+        // Single point-read fallback (`ACCOUNT_TRIE_NODES[""]`, no backend snapshot and no sleep
+        // loop): verify `state_root`'s layer chain reaches the current on-disk root. If a commit
+        // transitioned concurrently, re-check once against the fresh snapshot.
+        let disk_root = disk_state_root(self.backend.begin_read()?.as_ref())?;
+        if base == Some(disk_root)
+            || (cache.has_layer(disk_root) && cache.chain_passes_through(state_root, disk_root))
+        {
+            return Ok(true);
+        }
+        if self.trie_commits.generation() != gen_before {
+            let fresh_cache = self.gated_snapshot(state_root)?;
+            let fresh_base = fresh_cache.chain_base(state_root);
+            if let Some(overlay) = fresh_cache.overlay() {
+                let pivot = overlay.serves_root();
+                if state_root == pivot || fresh_base == Some(pivot) {
+                    return Ok(true);
+                }
+                if !allow_disk_outside_overlay {
+                    return Ok(false);
+                }
+                let fresh_disk_root = disk_state_root(self.backend.begin_read()?.as_ref())?;
+                return Ok(state_root == fresh_disk_root);
+            }
+            if fresh_base == Some(EMPTY_TRIE_HASH) {
+                return Ok(true);
+            }
+            let fresh_disk_root = disk_state_root(self.backend.begin_read()?.as_ref())?;
+            return Ok(fresh_base == Some(fresh_disk_root)
+                || (fresh_cache.has_layer(fresh_disk_root)
+                    && fresh_cache.chain_passes_through(state_root, fresh_disk_root)));
+        }
+        Ok(false)
+    }
+
+    /// Whether `state_root` can currently serve as the parent of a new diff layer in
+    /// `trie_cache`.
+    ///
+    /// Requires the layer chain for `state_root` to actually reach the active base —
+    /// `overlay.serves_root()` while a deep-reorg overlay is active, or the current on-disk root
+    /// otherwise — so an orphaned side-branch layer whose parent was pruned by a commit can never
+    /// be treated as attachable or readable.
+    pub fn has_attachable_state_root(&self, state_root: H256) -> Result<bool, StoreError> {
+        self.has_reachable_state_root(state_root, false)
+    }
+
     pub fn has_state_root(&self, state_root: H256) -> Result<bool, StoreError> {
         // Empty state trie is always available
         if state_root == EMPTY_TRIE_HASH {
             return Ok(true);
         }
-        // Fast path: wait for any in-flight layer install for `state_root`, then check the
-        // in-memory `TrieLayerCache` directly before opening a RocksDB read transaction and
-        // RLP-decoding + hashing the root node.
-        let cache = self.gated_snapshot(state_root)?;
-        if cache.contains(state_root) {
-            return Ok(true);
-        }
-        let trie_db = TrieWrapper::new(
-            state_root,
-            cache,
-            Box::new(BackendTrieDB::new_for_accounts(
-                self.backend.clone(),
-                self.last_written()?,
-            )?),
-            None,
-        );
-        let trie = Trie::open(Box::new(trie_db), state_root);
-        trie_holds_root(&trie, state_root)
+        self.has_reachable_state_root(state_root, true)
     }
 
     /// Opens a [`StateView`] of `state_root`, or `None` when the node does not
@@ -8368,11 +10541,14 @@ impl Store {
     /// The database snapshot and trie layers that read `state_root`, or `None` when the
     /// node does not hold that state.
     fn pin_state(&self, state_root: H256) -> Result<Option<PinnedState>, StoreError> {
-        // The empty state holds no accounts or slots; never consult the flat-KV tables or
-        // disk layers for it (disk may hold a newer, non-empty state).
-        if state_root == EMPTY_TRIE_HASH {
-            let read_view = self.backend.begin_snapshot_read()?;
-            let cache = self.gated_snapshot(state_root)?;
+        // The empty state (and any in-memory layer chain rooted directly at `EMPTY_TRIE_HASH`)
+        // holds all of its nodes in memory without consulting disk or flat-KV tables (which may
+        // hold an unrelated nonempty state).
+        let cache = self.gated_snapshot(state_root)?;
+        if state_root == EMPTY_TRIE_HASH
+            || (cache.overlay().is_none() && cache.chain_base(state_root) == Some(EMPTY_TRIE_HASH))
+        {
+            let read_view: Arc<dyn StorageReadView> = Arc::new(EmptyReadView);
             let last_written = Vec::new();
             let state_trie = self.open_state_trie_shared(
                 state_root,
@@ -8380,6 +10556,9 @@ impl Store {
                 cache.clone(),
                 last_written.clone(),
             )?;
+            if state_root != EMPTY_TRIE_HASH && !trie_holds_root(&state_trie, state_root)? {
+                return Ok(None);
+            }
             return Ok(Some(PinnedState {
                 id: NEXT_PINNED_STATE_ID.fetch_add(1, Ordering::Relaxed),
                 state_root,
@@ -8571,11 +10750,63 @@ impl Store {
         fresh.set_overlay(Arc::new(overlay));
 
         // Wait for the persist worker to be idle before swapping the cache (see
-        // [`Self::rendezvous_persist_worker`]).
-        self.rendezvous_persist_worker("install_overlay_for_reorg")?;
+        // [`Self::rendezvous_persist_worker_split`]). Ignore retryable trie-commit errors on the
+        // abandoned chain so a transient flush failure cannot block a reachable deep reorg, while
+        // still failing on non-retryable block-data flush errors.
+        self.rendezvous_persist_worker_split("install_overlay_for_reorg")??;
+        // Acquire `persist_tx` and run a second idle barrier while holding it so no concurrent
+        // `apply_updates` can validate against the pre-overlay cache and enqueue a
+        // `PersistMessage::Block` that lands after we swap in the overlay (the persist worker
+        // never acquires `persist_tx`, so this cannot deadlock).
+        let persist_guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
+        let tx = persist_guard.as_ref().ok_or_else(|| {
+            StoreError::Custom(
+                "install_overlay_for_reorg: store persist worker is shutting down".to_string(),
+            )
+        })?;
+        let (ack_tx, ack_rx) = sync_channel(1);
+        tx.send(PersistMessage::Ping { ack: ack_tx }).map_err(|e| {
+            StoreError::Custom(format!(
+                "install_overlay_for_reorg: failed to rendezvous persist worker: {e}"
+            ))
+        })?;
+        ack_rx.recv().map_err(|e| {
+            StoreError::Custom(format!(
+                "install_overlay_for_reorg: persist worker rendezvous ack failed: {e}"
+            ))
+        })?;
+        take_last_block_flush_error(&self.last_flush_error)?;
+        // Hold `trie_flush_gate.write()` across the journal-edge check and `trie_cache` swap so
+        // any in-flight `apply_trie_phase1` or flush has finished before installing the overlay.
+        let _gate = self
+            .trie_flush_gate
+            .write()
+            .map_err(|_| StoreError::LockError)?;
+        // Verify no depth-based or FCU-driven commit advanced the journal edge past `from_block`
+        // between building `overlay` and draining the persist worker; installing an overlay whose
+        // top entry lags on-disk state would omit the newer disk writes.
+        if self.highest_state_history_block_number()? != Some(from_block) {
+            return Err(StoreError::Custom(format!(
+                "install_overlay_for_reorg: journal edge moved past {from_block}"
+            )));
+        }
 
-        let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
-        *guard = Arc::new(fresh);
+        {
+            let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
+            let prev = std::mem::replace(&mut *guard, Arc::new(fresh));
+            *self
+                .pre_reorg_trie_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(prev);
+        }
+        if let Ok(mut safe_guard) = self.safe_commit_root.write() {
+            *safe_guard = H256::zero();
+            self.safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        // Defer pruning deferred trie-commit flush errors until the deep-reorg canonical switch
+        // actually commits: if this reorg aborts and restores `pre_reorg_trie_cache`, any
+        // unresolved flush failure on the restored cache must remain visible to
+        // `wait_for_persistence_idle` and `shutdown`.
         Ok(())
     }
 
@@ -8600,6 +10831,11 @@ impl Store {
         self.install_overlay_for_reorg(marker.old_tip_number, marker.pivot_number + 1, |n| {
             hashes.get(&n).copied()
         })?;
+        // Startup recovery is not a rollbackable live reorg; discard the empty pre-swap snapshot.
+        *self
+            .pre_reorg_trie_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         info!(
             pivot = marker.pivot_number,
             old_tip = marker.old_tip_number,
@@ -8620,33 +10856,39 @@ impl Store {
     /// `rx.recv()`. This is the synchronous core of [`wait_for_persistence_idle`];
     /// we inline it here because callers are not async. The caller's subsequent
     /// `trie_cache.write()` serialising any future RCU makes the swap safe.
-    fn rendezvous_persist_worker(&self, caller: &str) -> Result<(), StoreError> {
-        let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
+    fn rendezvous_persist_worker_split(
+        &self,
+        caller: &str,
+    ) -> Result<Result<(), StoreError>, StoreError> {
+        let (ack_tx, ack_rx) = sync_channel::<()>(1);
         {
             let guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
             let tx = guard.as_ref().ok_or_else(|| {
                 StoreError::Custom(format!("{caller}: persist worker is shut down"))
             })?;
-            tx.send(PersistMessage::Ping(ack_tx)).map_err(|e| {
+            tx.send(PersistMessage::Ping { ack: ack_tx }).map_err(|e| {
                 StoreError::Custom(format!("{caller}: failed to ping persist worker: {e}"))
             })?;
         }
         ack_rx.recv().map_err(|e| {
             StoreError::Custom(format!("{caller}: persist worker ping ack failed: {e}"))
-        })??;
-        Ok(())
+        })?;
+        Ok(take_last_block_flush_error(&self.last_flush_error))
+    }
+
+    /// Returns whether a deep-reorg overlay is currently installed in the live layer cache.
+    pub fn has_reorg_overlay(&self) -> bool {
+        self.trie_cache
+            .read()
+            .is_ok_and(|cache| cache.overlay().is_some())
     }
 
     /// Returns `(entry_count, byte_size)` of the currently installed overlay, or
     /// `(0, 0)` when no overlay is installed. Used by the observability layer in
-    /// `fork_choice.rs` immediately after `install_overlay_for_reorg` to emit
-    /// `ethrex_reorg_overlay_entries` / `ethrex_reorg_overlay_bytes`.
+    /// `fork_choice.rs` to emit `ethrex_reorg_overlay_entries` / `ethrex_reorg_overlay_bytes`
+    /// in O(1) without holding `trie_cache.read()` across an overlay scan.
     pub fn reorg_overlay_size_hint(&self) -> Result<(usize, usize), StoreError> {
-        let guard = self.trie_cache.read().map_err(|_| StoreError::LockError)?;
-        match guard.overlay() {
-            Some(ov) => Ok((ov.len(), ov.byte_size())),
-            None => Ok((0, 0)),
-        }
+        reorg_overlay_size_hint_from(&self.trie_cache, &self.overlay_size_cache)
     }
 
     /// Pauses or resumes STATE_HISTORY pruning at finality advance (see the
@@ -8657,38 +10899,166 @@ impl Store {
             .store(paused, std::sync::atomic::Ordering::Release);
     }
 
+    /// Returns `true` when an active deep-reorg overlay is installed and `head_state_root`
+    /// matches the actual state root persisted on disk (outside the overlay branch), meaning a
+    /// fork-choice update back to `head` can retire the overlay and adopt disk directly without
+    /// needing pruned intermediate ancestor states between the pivot and the disk tip.
+    pub fn is_on_disk_state_outside_active_overlay(
+        &self,
+        head_state_root: H256,
+    ) -> Result<bool, StoreError> {
+        if !self.is_state_outside_active_overlay(head_state_root) {
+            return Ok(false);
+        }
+        let read = self.backend.begin_read()?;
+        Ok(disk_state_root(read.as_ref())? == head_state_root)
+    }
+
+    /// Returns `true` when a deep-reorg overlay is active in `trie_cache` AND `state_root` is
+    /// outside the overlay's branch (neither `overlay.serves_root()` nor a layer chained on top of
+    /// it — e.g. the old on-disk tip `D`).
+    fn is_state_outside_active_overlay(&self, state_root: H256) -> bool {
+        self.trie_cache
+            .read()
+            .ok()
+            .and_then(|cache| {
+                cache.overlay().map(|overlay| {
+                    state_root != overlay.serves_root() && !cache.has_layer(state_root)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Retires an active deep-reorg overlay AND discards its abandoned overlay-branch layers when
+    /// a fork-choice update switches canonical head back to the on-disk tip `D` (whose
+    /// `DeepReorgMarker` was cleared in the same DB transaction).
+    fn retire_reorg_overlay_and_layers(&self) -> Result<(), StoreError> {
+        let persist_guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
+        if let Some(tx) = persist_guard.as_ref() {
+            let (ack_tx, ack_rx) = sync_channel(1);
+            if tx.send(PersistMessage::Ping { ack: ack_tx }).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+        let _gate = self
+            .trie_flush_gate
+            .write()
+            .map_err(|_| StoreError::LockError)?;
+        // Emit a trie-commit transition around retiring the overlay so `TrieCommits` listeners
+        // (including the reorg overlay gauge updater and speculative warmers) observe the
+        // retirement even if the caller's FCU async future was cancelled/dropped mid-commit.
+        let _committing = self.trie_commits.begin(H256::zero());
+        {
+            let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
+            let threshold = guard.commit_threshold();
+            *guard = Arc::new(TrieLayerCache::new_with_safe_commit(
+                threshold,
+                self.safe_commit_root.clone(),
+            ));
+        }
+        if let Ok(mut safe_guard) = self.safe_commit_root.write() {
+            *safe_guard = H256::zero();
+            self.safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        clear_resolved_commit_flush_errors(&self.last_flush_error, &self.trie_cache);
+        drop(_committing);
+        drop(_gate);
+        Ok(())
+    }
+
     /// Removes any installed overlay from the layer cache. Called by the
     /// reconciliation path after the first new-chain commit folds
     /// the overlay into disk. Idempotent.
     pub fn clear_reorg_overlay(&self) -> Result<(), StoreError> {
+        let _gate = self
+            .trie_flush_gate
+            .write()
+            .map_err(|_| StoreError::LockError)?;
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         let mut updated = (**guard).clone();
         updated.clear_overlay();
         *guard = Arc::new(updated);
+        *self
+            .pre_reorg_trie_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
 
-    /// Aborts an in-progress deep reorg and resets the layer cache to a fresh
-    /// empty state with the same commit threshold. Both the overlay and any
-    /// partially-built new-chain layers are discarded. On-disk state is
-    /// untouched (still at the OLD chain's `D`), so subsequent FCU evaluations
-    /// start from a clean foundation.
+    /// Aborts an in-progress deep reorg: discards both the overlay and any
+    /// partially-built new-chain layers, and restores the pre-reorg layer cache
+    /// captured by [`Self::install_overlay_for_reorg`] (or a fresh empty cache
+    /// with the same commit threshold if none was saved). On-disk state is
+    /// untouched (still at the OLD chain's `D`), so restoring the pre-reorg
+    /// layers keeps the existing canonical head's state readable and flushes
+    /// cleanly for subsequent FCU evaluations.
     pub fn abort_reorg(&self) -> Result<(), StoreError> {
         // Rendezvous with the persist worker before swapping, exactly like
         // `install_overlay_for_reorg`: the live-path ack fires BEFORE
         // `apply_trie_phase1` installs the layer, so the worker can still be
         // mid-flight with a pre-abort RCU snapshot. Without the rendezvous its
-        // write-back could install a side-chain layer into the fresh cache with
+        // write-back could install a side-chain layer into the restored cache with
         // no overlay underneath — reads at that root would then cascade into
         // old-chain disk state.
-        self.rendezvous_persist_worker("abort_reorg")?;
-        let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
-        let threshold = guard.commit_threshold();
-        *guard = Arc::new(TrieLayerCache::new_with_safe_commit(
-            threshold,
-            self.safe_commit_root.clone(),
-        ));
-        Ok(())
+        //
+        // Separate the idle acknowledgement from any previously recorded deferred
+        // flush error so rollback ALWAYS clears the failed branch's overlay and
+        // layers once the worker is idle, while still surfacing the deferred error.
+        let mut deferred_res = self.rendezvous_persist_worker_split("abort_reorg")?;
+        let swap_res = (|| -> Result<(), StoreError> {
+            // Hold `persist_tx` and run a second idle barrier when the worker is still live so no
+            // racing `apply_updates` from the aborted branch can sneak in between the first `Ping`
+            // and restoring `pre_reorg_trie_cache`.
+            let persist_guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
+            if let Some(tx) = persist_guard.as_ref() {
+                let (ack_tx, ack_rx) = sync_channel(1);
+                if tx.send(PersistMessage::Ping { ack: ack_tx }).is_ok() {
+                    let _ = ack_rx.recv();
+                    if deferred_res.is_ok() {
+                        deferred_res = take_last_block_flush_error(&self.last_flush_error);
+                    }
+                }
+            }
+            // Serialize the cache swap against any in-flight `apply_trie_phase1` or flush.
+            let _gate = self
+                .trie_flush_gate
+                .write()
+                .map_err(|_| StoreError::LockError)?;
+            let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
+            let prev = self
+                .pre_reorg_trie_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(prev_cache) = prev {
+                *guard = prev_cache;
+            } else {
+                let threshold = guard.commit_threshold();
+                *guard = Arc::new(TrieLayerCache::new_with_safe_commit(
+                    threshold,
+                    self.safe_commit_root.clone(),
+                ));
+            }
+            drop(guard);
+            // Advance `committed_reorg_epoch` under `depth_flush_gate.write()` after discarding
+            // temporary deep-reorg overlay layers so any concurrent full-sync cycle that built on
+            // the aborted overlay is invalidated before persisting or publishing a discarded head.
+            let _depth_write = self
+                .depth_flush_gate
+                .write()
+                .map_err(|_| StoreError::LockError)?;
+            self.committed_reorg_epoch.fetch_add(1, Ordering::AcqRel);
+            drop(_depth_write);
+            if let Ok(mut safe_guard) = self.safe_commit_root.write() {
+                *safe_guard = H256::zero();
+                self.safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(())
+        })();
+        if swap_res.is_ok() {
+            clear_resolved_commit_flush_errors(&self.last_flush_error, &self.trie_cache);
+        }
+        swap_res.and(deferred_res)
     }
 
     /// Takes a block hash and returns an iterator to its ancestors. Block headers are returned
@@ -9218,19 +11588,112 @@ fn mutate_block_buffer(
     Ok(())
 }
 
-fn take_last_flush_error(slot: &Mutex<Option<StoreError>>) -> Result<(), StoreError> {
+const MAX_DEFERRED_COMMIT_ERRORS: usize = 128;
+
+#[derive(Debug, Default)]
+struct DeferredFlushErrors {
+    /// First non-retryable asynchronous persist error (e.g. block-data flush or trie phase-1).
+    /// Never cleared by a subsequent fork-choice trie-commit retry.
+    block_error: Option<StoreError>,
+    /// Pending retryable forkchoice-triggered `PersistMessage::Commit(root)` errors, keyed by
+    /// target root in FIFO order. Any entry whose layer is no longer uncommitted in `trie_cache`
+    /// (whether retried directly or flushed as an ancestor of a later commit) is cleared.
+    commit_errors: std::collections::VecDeque<(H256, StoreError)>,
+}
+
+fn take_last_block_flush_error(slot: &Mutex<DeferredFlushErrors>) -> Result<(), StoreError> {
     let mut guard = slot.lock().map_err(|_| StoreError::LockError)?;
-    match guard.take() {
+    match guard.block_error.take() {
         Some(err) => Err(err),
         None => Ok(()),
     }
 }
 
-fn record_flush_error(slot: &Mutex<Option<StoreError>>, err: StoreError) {
+fn take_last_flush_error(slot: &Mutex<DeferredFlushErrors>) -> Result<(), StoreError> {
+    let mut guard = slot.lock().map_err(|_| StoreError::LockError)?;
+    if let Some(err) = guard.block_error.take() {
+        return Err(err);
+    }
+    // Peek without popping: an unresolved retryable trie-commit failure must remain visible to
+    // subsequent `wait_for_persistence_idle` and `shutdown` calls until
+    // `clear_resolved_commit_flush_errors` confirms its layer was actually flushed (or reset).
+    if let Some((_, err)) = guard.commit_errors.front() {
+        return Err(StoreError::Custom(err.to_string()));
+    }
+    Ok(())
+}
+
+fn record_flush_error(slot: &Mutex<DeferredFlushErrors>, err: StoreError) {
     if let Ok(mut guard) = slot.lock()
-        && guard.is_none()
+        && guard.block_error.is_none()
     {
-        *guard = Some(err);
+        guard.block_error = Some(err);
+    }
+}
+
+fn record_commit_flush_error(slot: &Mutex<DeferredFlushErrors>, root: H256, err: StoreError) {
+    if let Ok(mut guard) = slot.lock() {
+        if let Some((_, existing)) = guard
+            .commit_errors
+            .iter_mut()
+            .find(|(failed_root, _)| *failed_root == root)
+        {
+            *existing = err;
+        } else if guard.commit_errors.len() < MAX_DEFERRED_COMMIT_ERRORS {
+            guard.commit_errors.push_back((root, err));
+        }
+    }
+}
+
+fn clear_resolved_commit_flush_errors(
+    slot: &Mutex<DeferredFlushErrors>,
+    trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+) {
+    let has_pending = slot
+        .lock()
+        .is_ok_and(|guard| !guard.commit_errors.is_empty());
+    if !has_pending {
+        return;
+    }
+    let trie = {
+        let Ok(guard) = trie_cache.read() else {
+            return;
+        };
+        guard.clone()
+    };
+    clear_resolved_commit_flush_errors_with(slot, |failed_root| !trie.has_layer(failed_root));
+}
+
+fn clear_abandoned_commit_flush_errors(
+    slot: &Mutex<DeferredFlushErrors>,
+    trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+    new_safe_root: H256,
+) {
+    let has_pending = slot
+        .lock()
+        .is_ok_and(|guard| !guard.commit_errors.is_empty());
+    if !has_pending {
+        return;
+    }
+    let trie = {
+        let Ok(guard) = trie_cache.read() else {
+            return;
+        };
+        guard.clone()
+    };
+    clear_resolved_commit_flush_errors_with(slot, |failed_root| {
+        !trie.has_layer(failed_root) || !trie.chain_passes_through(new_safe_root, failed_root)
+    });
+}
+
+fn clear_resolved_commit_flush_errors_with(
+    slot: &Mutex<DeferredFlushErrors>,
+    mut is_resolved: impl FnMut(H256) -> bool,
+) {
+    if let Ok(mut guard) = slot.lock() {
+        guard
+            .commit_errors
+            .retain(|(failed_root, _)| !is_resolved(*failed_root));
     }
 }
 
@@ -9242,14 +11705,26 @@ const DEFAULT_PERSIST_CHANNEL_CAPACITY: usize = 2;
 /// = canonical safe-commit root, `Some(depth)` = commit layers deeper than `depth`).
 /// `wait_for_flush` selects whether the caller blocks on `ack` until flush completes.
 struct BlockPersist {
-    blocks: Vec<(Block, Vec<Receipt>)>,
+    blocks: Vec<(
+        crate::block_data_buffer::VerifiedBlockWithTxHashes,
+        Vec<Receipt>,
+    )>,
     codes: Vec<(H256, Code)>,
     blocks_already_staged: bool,
+    /// Block hashes to record in `Store::verified_executed_blocks` once the persist worker
+    /// actually installs this batch's trie layer (`layer_installed == true`) and flushes block
+    /// data. Empty when already recorded eagerly in `apply_updates` (`commit_depth: None,
+    /// wait_for_flush: false`).
+    executed_block_hashes: Vec<BlockHash>,
     parent_state_root: H256,
     child_state_root: H256,
     account_updates: TrieNodesUpdate,
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
     commit_depth: Option<usize>,
+    /// Optional `Store::committed_reorg_epoch` snapshot supplied by full sync when this batch
+    /// entered `apply_updates`. Depth-based writes (`commit_depth: Some(_)`) carrying `Some(epoch)`
+    /// skip installing/flushing if a concurrent canonical head change advanced the epoch.
+    expected_reorg_epoch: Option<u64>,
     wait_for_flush: bool,
     /// Number of the block whose layer this update represents (the last block in
     /// the batch, matching `child_state_root`). Threaded into the trie layer so
@@ -9279,7 +11754,9 @@ enum PersistMessage {
     /// execute-all-then-one-forkchoice flow (e.g. block import) would accumulate every
     /// layer and never persist anything to disk.
     Commit(H256),
-    Ping(std::sync::mpsc::SyncSender<Result<(), StoreError>>),
+    Ping {
+        ack: std::sync::mpsc::SyncSender<()>,
+    },
     /// Graceful-shutdown handshake. Handled only after every earlier `Block`
     /// (FIFO), so it both drains in-flight work and force-flushes the block-data
     /// buffer to disk. The trie diff-layers are deliberately left in memory (see
@@ -9293,6 +11770,11 @@ enum PersistMessage {
 /// Shared by [`Store::add_blocks`] (sync import) and [`flush_block_data`]
 /// (deferred flush) so the on-disk encoding stays in lockstep. Receipts and codes
 /// are written by callers that need them (only `flush_block_data` does).
+enum BlockBodyWriteRef<'a> {
+    Raw(&'a BlockBody),
+    Verified(&'a ethrex_common::types::VerifiedBlockBody),
+}
+
 fn write_block_data(
     tx: &mut dyn StorageWriteBatch,
     number: BlockNumber,
@@ -9300,24 +11782,64 @@ fn write_block_data(
     header: &BlockHeader,
     body: &BlockBody,
 ) -> Result<(), StoreError> {
+    write_block_data_with_tx_hashes(tx, number, hash, header, BlockBodyWriteRef::Raw(body), None)
+}
+
+fn write_block_data_with_tx_hashes(
+    tx: &mut dyn StorageWriteBatch,
+    number: BlockNumber,
+    hash: BlockHash,
+    header: &BlockHeader,
+    body: BlockBodyWriteRef<'_>,
+    precomputed_tx_hashes: Option<&[H256]>,
+) -> Result<(), StoreError> {
     let hash_key = hash.encode_to_vec();
     tx.put(
         HEADERS,
         &hash_key,
         BlockHeaderRLP::from(header.clone()).bytes(),
     )?;
-    tx.put(
-        BODIES,
-        &hash_key,
-        BlockBodyRLP::from_bytes(body.encode_to_vec()).bytes(),
-    )?;
     tx.put(BLOCK_NUMBERS, &hash_key, &number.to_le_bytes())?;
-    for (index, transaction) in body.transactions.iter().enumerate() {
-        tx.merge(
-            TRANSACTION_LOCATIONS,
-            transaction.hash(&NativeCrypto).as_bytes(),
-            &encode_tx_location_operand(number, hash, index as u64),
+    let raw_body = match body {
+        BlockBodyWriteRef::Raw(raw) => raw,
+        BlockBodyWriteRef::Verified(verified) => verified.body(),
+    };
+    if let Some(tx_hashes) =
+        precomputed_tx_hashes.filter(|hashes| hashes.len() == raw_body.transactions.len())
+    {
+        let encoded_bytes = match body {
+            BlockBodyWriteRef::Verified(verified) => verified.encode_verified_to_vec(),
+            BlockBodyWriteRef::Raw(raw) => raw.encode_verified_to_vec(),
+        };
+        tx.put(
+            BODIES,
+            &hash_key,
+            BlockBodyRLP::from_bytes(encoded_bytes).bytes(),
         )?;
+        for (index, tx_hash) in tx_hashes.iter().enumerate() {
+            tx.merge(
+                TRANSACTION_LOCATIONS,
+                tx_hash.as_bytes(),
+                &encode_tx_location_operand(number, hash, index as u64),
+            )?;
+        }
+    } else {
+        // Derive both the body RLP and transaction-location index hashes in a single field-derived
+        // pass (ignoring caller-writable `cached_canonical` / `inner_hash` cells) so persisted
+        // bodies and indexes can never disagree.
+        let (body_bytes, tx_hashes) = raw_body.encode_verified_and_tx_hashes(&NativeCrypto);
+        tx.put(
+            BODIES,
+            &hash_key,
+            BlockBodyRLP::from_bytes(body_bytes).bytes(),
+        )?;
+        for (index, tx_hash) in tx_hashes.iter().enumerate() {
+            tx.merge(
+                TRANSACTION_LOCATIONS,
+                tx_hash.as_bytes(),
+                &encode_tx_location_operand(number, hash, index as u64),
+            )?;
+        }
     }
     Ok(())
 }
@@ -9329,6 +11851,49 @@ fn write_block_data(
 ///
 /// The headers written are kept among the recent headers before they leave the buffer, so
 /// a read finds them in memory throughout.
+const MAX_VERIFIED_EXECUTED_BLOCKS: usize = 4096;
+
+#[derive(Debug, Default)]
+struct VerifiedExecutedSet {
+    set: HashSet<BlockHash>,
+    order: std::collections::VecDeque<BlockHash>,
+}
+
+/// Bounded in-memory FIFO set of block hashes with positive local execution/adoption evidence.
+#[derive(Debug, Default)]
+struct VerifiedExecutedBlocks {
+    inner: RwLock<VerifiedExecutedSet>,
+}
+
+impl VerifiedExecutedBlocks {
+    fn contains(&self, hash: BlockHash) -> Result<bool, StoreError> {
+        Ok(self
+            .inner
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .set
+            .contains(&hash))
+    }
+
+    fn record_batch(&self, hashes: &[BlockHash]) -> Result<(), StoreError> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.write().map_err(|_| StoreError::LockError)?;
+        for &hash in hashes {
+            if guard.set.insert(hash) {
+                guard.order.push_back(hash);
+                while guard.order.len() > MAX_VERIFIED_EXECUTED_BLOCKS {
+                    if let Some(evicted) = guard.order.pop_front() {
+                        guard.set.remove(&evicted);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn flush_block_data(
     backend: &dyn StorageBackend,
     buffer: &Arc<RwLock<BlockDataBuffer>>,
@@ -9336,11 +11901,11 @@ fn flush_block_data(
 ) -> Result<(), StoreError> {
     let (to_flush, hashes, codes, mut max_number) = {
         let guard = buffer.read().map_err(|_| StoreError::LockError)?;
-        let to_flush = guard.flushable();
+        let to_flush = guard.flushable_with_tx_hashes();
         if to_flush.is_empty() {
             return Ok(());
         }
-        let hashes: Vec<BlockHash> = to_flush.iter().map(|b| b.header.hash()).collect();
+        let hashes: Vec<BlockHash> = to_flush.iter().map(|(b, _)| b.header.hash()).collect();
         let codes = guard.codes_for(&hashes);
         let max_number = guard.flushed_upto();
         (to_flush, hashes, codes, max_number)
@@ -9350,9 +11915,16 @@ fn flush_block_data(
     let prev_flushed = max_number;
 
     let mut tx = backend.begin_write()?;
-    for b in &to_flush {
+    for (b, tx_hashes) in &to_flush {
         let hash = b.header.hash();
-        write_block_data(tx.as_mut(), b.number, hash, &b.header, &b.body)?;
+        write_block_data_with_tx_hashes(
+            tx.as_mut(),
+            b.number,
+            hash,
+            &b.header,
+            BlockBodyWriteRef::Verified(&b.body),
+            Some(tx_hashes.as_ref()),
+        )?;
         for (index, receipt) in b.receipts.iter().enumerate() {
             tx.put(
                 RECEIPTS_V2,
@@ -9376,7 +11948,7 @@ fn flush_block_data(
     let detail = || {
         let blocks: Vec<String> = to_flush
             .iter()
-            .map(|b| format!("{}:{:#x}", b.number, b.header.hash()))
+            .map(|(b, _)| format!("{}:{:#x}", b.number, b.header.hash()))
             .collect();
         format!("prev_flushed={prev_flushed} blocks={}", blocks.join(","))
     };
@@ -9384,7 +11956,7 @@ fn flush_block_data(
     tx.commit()?;
     crash_point!(BlockDataAfterWrite, Some(max_number), detail);
 
-    for b in &to_flush {
+    for (b, _) in &to_flush {
         recent_headers.insert(Arc::new(b.header.clone()));
     }
 
@@ -9398,14 +11970,14 @@ type TrieNodesUpdate = Vec<(Nibbles, Vec<u8>)>;
 
 /// Tracks state roots whose trie diff-layer is in-flight (building but not yet
 /// installed in `trie_cache`). `apply_updates` registers a root *before*
-/// returning; the worker clears it *after* swapping the layer in. This ordering
-/// is mandatory: a reader opening a trie at a pending root blocks until the
-/// layer is installed, preventing stale on-disk reads.
+/// returning; the worker clears it *after* swapping the layer in. Per-root
+/// reference counts ensure a skipped stale job sharing a child root with a
+/// newer job never releases readers before the active job finishes.
 #[derive(Debug, Default)]
 struct PendingTrieRoots {
     /// Fast-path: when zero, nothing is in flight and readers skip the lock.
     count: AtomicUsize,
-    roots: Mutex<HashSet<H256>>,
+    roots: Mutex<HashMap<H256, usize>>,
     ready: Condvar,
 }
 
@@ -9415,13 +11987,13 @@ impl PendingTrieRoots {
     /// can advance to `root` (so any reader that can reference it sees it pending).
     fn register(&self, root: H256) -> Result<(), StoreError> {
         let mut roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
-        if roots.insert(root) {
-            self.count.fetch_add(1, Ordering::Release);
-        }
+        *roots.entry(root).or_insert(0) += 1;
+        self.count.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
-    /// Mark `root` as installed and wake any waiting readers. MUST be called only
+    /// Decrement `root`'s in-flight count and wake waiting readers only once the
+    /// last outstanding registration for `root` completes. MUST be called only
     /// after the layer is swapped into `trie_cache`, so a woken reader sees it.
     /// Best-effort: a poisoned lock means a reader's `wait_until_ready` also errors,
     /// so no reader deadlocks.
@@ -9429,10 +12001,23 @@ impl PendingTrieRoots {
         let Ok(mut roots) = self.roots.lock() else {
             return;
         };
-        if roots.remove(&root) {
+        if let Some(in_flight) = roots.get_mut(&root) {
+            *in_flight -= 1;
             self.count.fetch_sub(1, Ordering::Release);
-            self.ready.notify_all();
+            if *in_flight == 0 {
+                roots.remove(&root);
+                self.ready.notify_all();
+            }
         }
+    }
+
+    /// Returns whether `root` is currently registered as an in-flight trie build.
+    fn is_pending(&self, root: H256) -> Result<bool, StoreError> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Ok(false);
+        }
+        let roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
+        Ok(roots.contains_key(&root))
     }
 
     /// Block until `root` is no longer in-flight (its layer is installed). Returns
@@ -9442,7 +12027,7 @@ impl PendingTrieRoots {
             return Ok(());
         }
         let mut roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
-        while roots.contains(&root) {
+        while roots.contains_key(&root) {
             roots = self.ready.wait(roots).map_err(|_| StoreError::LockError)?;
         }
         Ok(())
@@ -10110,8 +12695,61 @@ fn release_off_thread(pinned: Option<Arc<PinnedState>>) {
 /// Build the trie diff-layer, RCU-swap it into `trie_cache`, then clear the
 /// pending root. Swap MUST precede the clear so a woken reader sees the layer.
 /// On swap failure the root is still cleared so gated readers error, not deadlock.
+/// Checks in O(1) whether `parent_state_root` is currently attachable in `trie` (its chain's
+/// cached `base_root` matches `overlay.serves_root()` when an overlay is active, or
+/// `EMPTY_TRIE_HASH` / `H256::zero()` / `last_committed_root` / `disk_state_root` otherwise).
+/// Prevents installing a diff-layer on top of either a parent discarded by an overlay swap/retire
+/// OR an orphaned side-branch layer whose ancestor was pruned by a trie commit, without quadratic
+/// ancestry walks during deep-reorg replay.
+fn is_parent_root_attachable_in(
+    trie: &TrieLayerCache,
+    backend: &dyn StorageBackend,
+    pending_roots: Option<&PendingTrieRoots>,
+    parent_state_root: H256,
+) -> Result<bool, StoreError> {
+    let is_pending = match pending_roots {
+        Some(pending) => pending.is_pending(parent_state_root)?,
+        None => false,
+    };
+    if is_pending {
+        return Ok(true);
+    }
+    let base = trie.chain_base(parent_state_root);
+    if let Some(overlay) = trie.overlay() {
+        let pivot = overlay.serves_root();
+        return Ok(parent_state_root == pivot || base == Some(pivot));
+    }
+    // Accept roots directly at or chaining onto `EMPTY_TRIE_HASH` (matching
+    // `open_trie_read_context`, which isolates and serves descendants of `EMPTY_TRIE_HASH` via
+    // `EmptyReadView` even when disk holds an unrelated nonempty state) or `H256::zero()`
+    // (synthetic test chains).
+    if matches!(base, Some(b) if b == EMPTY_TRIE_HASH || b.is_zero()) {
+        return Ok(true);
+    }
+    if let Some(committed) = trie.last_committed_root()
+        && base == Some(committed)
+    {
+        return Ok(true);
+    }
+    let disk_root = disk_state_root(backend.begin_read()?.as_ref())?;
+    Ok(base == Some(disk_root)
+        || (trie.has_layer(disk_root) && trie.chain_passes_through(parent_state_root, disk_root)))
+}
+
+/// Phase 1 of persisting a block: build the new trie diff-layer, install it into
+/// `trie_cache`, and clear `pending_roots` for `child_state_root`.
+///
+/// The layer is built from `account_updates` and `storage_updates`, which are
+/// already in memory — no disk I/O runs here. Called on the persist worker after
+/// staging block data and before flushing to disk so readers blocked on the
+/// pending root unblock immediately.
+///
+/// Always clears `pending_roots` for `child_state_root` before returning so a
+/// failing swap never leaves a reader blocked forever.
 #[allow(clippy::too_many_arguments)]
 fn apply_trie_phase1(
+    backend: &dyn StorageBackend,
+    trie_flush_gate: &RwLock<()>,
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
     pending_roots: &PendingTrieRoots,
     parent_state_root: H256,
@@ -10120,8 +12758,9 @@ fn apply_trie_phase1(
     block_hash: H256,
     account_updates: TrieNodesUpdate,
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
-) -> Result<(), StoreError> {
-    let build: Result<(), StoreError> = (|| {
+    depth_reorg_check: Option<(&RwLock<()>, &std::sync::atomic::AtomicU64, u64)>,
+) -> Result<bool, StoreError> {
+    let build: Result<bool, StoreError> = (|| {
         let total_nodes = account_updates.len().saturating_add(
             storage_updates
                 .iter()
@@ -10140,10 +12779,42 @@ fn apply_trie_phase1(
             }
         }
         new_layer.extend(account_updates);
+        // Hold `trie_flush_gate.read()` across the `trie_cache` RCU read-modify-swap (readers of
+        // `trie_cache` never touch `trie_flush_gate`) so a concurrent `install_overlay_for_reorg`
+        // or `abort_reorg` (`trie_flush_gate.write()`) can never race between reading the old
+        // snapshot and writing back `trie_mut`.
+        let _gate = trie_flush_gate.read().map_err(|_| StoreError::LockError)?;
+        // For depth-based (`commit_depth: Some(_)`) writes, also hold `depth_flush_gate.read()`
+        // across the epoch check AND `trie_cache` publication so a forward FCU commit (which
+        // increments `committed_reorg_epoch` under `depth_flush_gate.write()`) can never advance
+        // the epoch between our check and publishing the layer.
+        let _depth_gate = if let Some((depth_gate, epoch_cell, expected_epoch)) = depth_reorg_check
+        {
+            let depth_guard = depth_gate.read().map_err(|_| StoreError::LockError)?;
+            if epoch_cell.load(Ordering::Acquire) != expected_epoch {
+                return Ok(false);
+            }
+            Some(depth_guard)
+        } else {
+            None
+        };
         let trie = trie_cache
             .read()
             .map_err(|_| StoreError::LockError)?
             .clone();
+        // Refuse to install (and NEVER silently drop as `Ok`) any disconnected layer whose parent
+        // is neither attachable to the active overlay nor present in `trie_cache` / on disk (for
+        // example after a concurrent FCU retired an overlay and discarded its abandoned layers).
+        if !is_parent_root_attachable_in(&trie, backend, None, parent_state_root)? {
+            return Err(StoreError::Custom(
+                if trie.overlay().is_some() {
+                    "trie layer parent disconnected from active deep-reorg overlay"
+                } else {
+                    "trie layer parent state root is no longer attachable"
+                }
+                .to_string(),
+            ));
+        }
         let mut trie_mut = (*trie).clone();
         trie_mut.put_batch(
             parent_state_root,
@@ -10153,7 +12824,7 @@ fn apply_trie_phase1(
             new_layer,
         );
         *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
-        Ok(())
+        Ok(true)
     })();
     // Always clear the pending root, whether or not the swap succeeded: on success
     // readers see the installed layer; on failure (poisoning) the lock is poisoned
@@ -10187,6 +12858,22 @@ fn apply_trie_phase1(
 /// the full-sync and import tails, and it would leave the journal discontiguous with the
 /// on-disk root: surviving entries below a non-journaled commit describe pre-images
 /// relative to a root the disk has already moved past.
+type SafeCommitCheck<'a> = (
+    &'a RwLock<H256>,
+    &'a std::sync::atomic::AtomicU64,
+    H256,
+    Option<u64>,
+);
+
+type DepthReorgCheck<'a> = (
+    &'a RwLock<()>,
+    &'a AtomicUsize,
+    &'a std::sync::atomic::AtomicBool,
+    &'a std::sync::atomic::AtomicU64,
+    Option<u64>,
+);
+
+#[allow(clippy::too_many_arguments)]
 fn commit_trie_if_due(
     backend: &dyn StorageBackend,
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
@@ -10195,21 +12882,52 @@ fn commit_trie_if_due(
     parent_state_root: H256,
     commit_depth: Option<usize>,
     is_batch: bool,
-) -> Result<(), StoreError> {
-    let trie = trie_cache
-        .read()
-        .map_err(|_| StoreError::LockError)?
-        .clone();
-    // Phase 2 + 3: flush and prune the committable backlog.
-    let commitable = match commit_depth {
-        Some(depth) => trie.get_commitable_by_depth(parent_state_root, depth),
-        None => trie.get_commitable(parent_state_root),
-    };
-    let Some(root) = commitable else {
-        // Nothing to commit to disk, move on.
-        return Ok(());
-    };
-    commit_to_disk(backend, fkv_ctl, trie_cache, commits, &trie, root, is_batch)
+    trie_flush_gate: &RwLock<()>,
+    safe_commit: Option<(&RwLock<H256>, &std::sync::atomic::AtomicU64)>,
+    depth_reorg_check: Option<DepthReorgCheck<'_>>,
+) -> Result<bool, (Option<H256>, Option<u64>, StoreError)> {
+    let mut committed_any = false;
+    for _ in 0..2 {
+        let trie = trie_cache
+            .read()
+            .map_err(|_| (None, None, StoreError::LockError))?
+            .clone();
+        let had_overlay = trie.overlay().is_some();
+        // Phase 2 + 3: flush and prune the committable backlog.
+        let commitable = match commit_depth {
+            Some(depth) => trie.get_commitable_by_depth(parent_state_root, depth),
+            None => trie.get_commitable(parent_state_root),
+        };
+        let Some(root) = commitable else {
+            // Nothing to commit to disk, move on.
+            return Ok(committed_any);
+        };
+        let committed = commit_to_disk_gated(
+            backend,
+            fkv_ctl,
+            trie_cache,
+            commits,
+            &trie,
+            root,
+            is_batch,
+            Some(trie_flush_gate),
+            safe_commit.map(|(cell, epoch)| (cell, epoch, root, None)),
+            depth_reorg_check,
+        )
+        .map_err(|(attempt_epoch, err)| (Some(root), attempt_epoch, err))?;
+        committed_any |= committed;
+        if !(committed && had_overlay && safe_commit.is_some()) {
+            break;
+        }
+        let more_for_root = trie_cache
+            .read()
+            .map(|g| g.has_layer(root))
+            .unwrap_or(false);
+        if !more_for_root {
+            break;
+        }
+    }
+    Ok(committed_any)
 }
 
 /// Flush the layer at `root` and all older ancestors to disk, then prune them from the
@@ -10221,6 +12939,7 @@ fn commit_trie_if_due(
 /// Reused by both the per-block path ([`commit_trie_if_due`]) and the forkchoice-driven
 /// flush ([`PersistMessage::Commit`]): without the latter, an execute-all-then-one-forkchoice
 /// flow (block import) would never persist, because the commit step only runs while blocks execute.
+#[cfg(test)]
 fn commit_to_disk(
     backend: &dyn StorageBackend,
     fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
@@ -10230,6 +12949,102 @@ fn commit_to_disk(
     root: H256,
     is_batch: bool,
 ) -> Result<(), StoreError> {
+    commit_to_disk_gated(
+        backend, fkv_ctl, trie_cache, commits, trie, root, is_batch, None, None, None,
+    )
+    .map(|_| ())
+    .map_err(|(_, err)| err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_to_disk_gated(
+    backend: &dyn StorageBackend,
+    fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
+    trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+    commits: &TrieCommits,
+    trie: &Arc<TrieLayerCache>,
+    root: H256,
+    is_batch: bool,
+    trie_flush_gate: Option<&RwLock<()>>,
+    safe_commit_check: Option<SafeCommitCheck<'_>>,
+    depth_reorg_check: Option<DepthReorgCheck<'_>>,
+) -> Result<bool, (Option<u64>, StoreError)> {
+    // Hold `trie_flush_gate.read()` (NOT `safe_commit_root.read()`) across EVERY live flush —
+    // both FCU-gated (`safe_commit_check = Some`) and depth-based (`depth_reorg_check = Some`,
+    // e.g. full sync) — from BEFORE the first index retirement (`trie_mut.commit`) and BEFORE
+    // the first backend write all the way through `write_tx.commit()` and the `trie_cache` swap:
+    // - Routine non-reorg FCUs only acquire `safe_commit_root.write()` briefly to compare/advance
+    //   the target root and never block on an in-flight RocksDB flush.
+    // - Reorg FCUs zero `safe_commit_root` and set `reorg_flush_paused = true` (incrementing
+    //   `committed_reorg_epoch` strictly before clearing the pause on actual commit, and leaving
+    //   `committed_reorg_epoch` unchanged on rollback/`SYNCING`), then acquire+drop
+    //   `trie_flush_gate.write()`, so any in-flight flush completes before the reorg checks
+    //   reachability or commits canonical pointers, while any pre-reorg queued flush skips
+    //   cleanly both during the pause and after a committed reorg.
+    let mut attempt_epoch = None;
+    let _flush_guard = if let Some(flush_gate) = trie_flush_gate {
+        let flush_guard = flush_gate
+            .read()
+            .map_err(|_| (None, StoreError::LockError))?;
+        if let Some((safe_cell, epoch_cell, expected_root, expected_epoch)) = safe_commit_check {
+            let (is_current, observed_epoch) = safe_cell
+                .read()
+                .map_err(|_| (None, StoreError::LockError))
+                .map(|guard| {
+                    let observed = epoch_cell.load(Ordering::Acquire);
+                    let ok = *guard == expected_root
+                        && !expected_root.is_zero()
+                        && expected_epoch.is_none_or(|exp| observed == exp);
+                    (ok, observed)
+                })?;
+            if !is_current {
+                return Ok(false);
+            }
+            attempt_epoch = Some(observed_epoch);
+        }
+        let _depth_guard = if let Some((
+            depth_gate,
+            depth_pause_count,
+            paused_cell,
+            committed_epoch_cell,
+            expected_reorg_epoch,
+        )) = depth_reorg_check
+        {
+            let depth_guard = depth_gate
+                .read()
+                .map_err(|_| (None, StoreError::LockError))?;
+            // Check pause flags (Acquire) BEFORE `committed_epoch_cell` (Acquire) to pair with
+            // `forkchoice_update_inner_with` / `disarm_after_commit` incrementing
+            // `committed_reorg_epoch` strictly before clearing the pause flag.
+            if paused_cell.load(Ordering::Acquire)
+                || depth_pause_count.load(Ordering::Acquire) > 0
+                || expected_reorg_epoch.is_some_and(|expected| {
+                    committed_epoch_cell.load(Ordering::Acquire) != expected
+                })
+            {
+                return Ok(false);
+            }
+            Some(depth_guard)
+        } else {
+            None
+        };
+        Some((flush_guard, _depth_guard))
+    } else {
+        None
+    };
+    commit_to_disk_inner(backend, fkv_ctl, trie_cache, commits, trie, root, is_batch)
+        .map_err(|err| (attempt_epoch, err))
+}
+
+fn commit_to_disk_inner(
+    backend: &dyn StorageBackend,
+    fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
+    trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+    commits: &TrieCommits,
+    trie: &Arc<TrieLayerCache>,
+    root: H256,
+    is_batch: bool,
+) -> Result<bool, StoreError> {
     // `root` need not have a layer: the forkchoice `PersistMessage::Commit(root)` path
     // forwards the safe-commit root without consulting the cache, and `put_batch` skips
     // blocks whose state root equals their parent's. Bail before the side effects below.
@@ -10241,7 +13056,7 @@ fn commit_to_disk(
             "Skipping trie commit: state root has no in-memory layer. Expected when the block \
              did not change the state root (empty L2 blocks) or the root was already flushed."
         );
-        return Ok(());
+        return Ok(false);
     }
 
     // Stop the flat-key-value generator thread, as the underlying trie is about to change.
@@ -10669,7 +13484,7 @@ fn commit_to_disk(
     // swapping `trie_cache`, so no concurrent RCU can race the write-back here.
     // See the Ping comment in `install_overlay_for_reorg`.
     *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
-    Ok(())
+    Ok(true)
 }
 
 /// Highest block number whose layer [`commit_to_disk`] may commit without a journal
@@ -13104,6 +15919,239 @@ mod state_history_tests {
         );
     }
 
+    #[tokio::test]
+    async fn failed_deep_reorg_fcu_restores_pre_reorg_layers_and_safe_commit_root() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+
+        let old_safe = H256::repeat_byte(0x11);
+        let old_head_root = H256::repeat_byte(0xaa);
+        let new_branch_root = H256::repeat_byte(0xbb);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                H256::zero(),
+                old_head_root,
+                5,
+                H256::repeat_byte(0xa5),
+                vec![],
+            );
+            *guard = Arc::new(updated);
+        }
+        *store.safe_commit_root.write().unwrap() = old_safe;
+
+        seed_journal_entries(&backend, &[3, 4]);
+        let fcu_guard = store.lock_fcu().await;
+        let (safe_commit_rollback, fcu_guard) = store
+            .pause_safe_commit_root_for_reorg_locked(fcu_guard)
+            .await
+            .unwrap();
+        store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                H256::zero(),
+                new_branch_root,
+                4,
+                H256::repeat_byte(0xb4),
+                vec![],
+            );
+            *guard = Arc::new(updated);
+        }
+
+        // Force `forkchoice_update_inner_with` to fail before DB commit while persist worker is
+        // still alive, so `commit_hook` runs `abort_reorg()` before `safe_commit_rollback` drops.
+        store.persist_closed.store(true, Ordering::Release);
+        let store_for_hook = store.clone();
+        let hook = FcuCommitHook::new(
+            move |committed| {
+                if !committed {
+                    store_for_hook.abort_reorg().unwrap();
+                }
+            },
+            None,
+        );
+        let err = store
+            .forkchoice_update_locked_with_head_and_hook(
+                fcu_guard,
+                vec![],
+                4,
+                H256::repeat_byte(0xb4),
+                BlockHeader::default(),
+                None,
+                None,
+                None,
+                Some(hook),
+                Some(safe_commit_rollback),
+            )
+            .await
+            .expect_err("closed store must fail FCU commit");
+        assert!(err.to_string().contains("shut down"));
+
+        assert!(
+            store.is_state_in_layer_cache(old_head_root).unwrap(),
+            "failed deep reorg must restore the pre-reorg canonical head's in-memory layers"
+        );
+        assert!(
+            !store.is_state_in_layer_cache(new_branch_root).unwrap(),
+            "partial new-chain layers must be discarded on abort"
+        );
+        assert!(
+            store.trie_cache.read().unwrap().overlay().is_none(),
+            "overlay must be cleared on abort"
+        );
+        assert_eq!(
+            *store.safe_commit_root.read().unwrap(),
+            old_safe,
+            "safe_commit_rollback must restore old safe_commit_root AFTER abort_reorg runs"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborted_deep_reorg_preserves_unresolved_pre_reorg_commit_flush_error() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+
+        let old_head_root = H256::repeat_byte(0xaa);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                H256::zero(),
+                old_head_root,
+                5,
+                H256::repeat_byte(0xa5),
+                vec![],
+            );
+            *guard = Arc::new(updated);
+        }
+        // Simulate a prior retryable trie-commit flush failure on the old head (which zeroed
+        // `safe_commit_root` and recorded the error on `old_head_root`).
+        *store.safe_commit_root.write().unwrap() = H256::zero();
+        record_commit_flush_error(
+            &store.last_flush_error,
+            old_head_root,
+            StoreError::Custom("unresolved old-head commit error".into()),
+        );
+
+        seed_journal_entries(&backend, &[3, 4]);
+        store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+        // Simulate a replayed side-chain block arriving on the persist worker while
+        // `safe_commit_root` is paused: `commit_trie_if_due` is a no-op (`Ok(false)`) and must
+        // NOT clear the unresolved commit error belonging to the saved `pre_reorg_trie_cache`.
+        let replay_block = Block::new(
+            BlockHeader {
+                number: 4,
+                state_root: H256::repeat_byte(0xcc),
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        store
+            .apply_updates(
+                UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    blocks: vec![replay_block],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: None,
+                    wait_for_flush: true,
+                },
+                Some(H256::zero()),
+                None,
+                None,
+            )
+            .unwrap();
+        store.abort_reorg().unwrap();
+
+        assert!(
+            store.is_state_in_layer_cache(old_head_root).unwrap(),
+            "old head layer must be restored on abort"
+        );
+        let err = store
+            .wait_for_persistence_idle()
+            .await
+            .expect_err("unresolved pre-reorg commit error must survive an aborted deep reorg");
+        assert!(err.to_string().contains("unresolved old-head commit error"));
+    }
+
+    #[tokio::test]
+    async fn abort_reorg_clears_overlay_even_when_deferred_flush_error_is_pending() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        seed_journal_entries(&backend, &[3, 4]);
+        store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+        record_flush_error(
+            &store.last_flush_error,
+            StoreError::Custom("prior deferred disk error".into()),
+        );
+
+        let err = store
+            .abort_reorg()
+            .expect_err("deferred flush error should still be surfaced");
+        assert!(err.to_string().contains("prior deferred disk error"));
+        assert!(
+            store.trie_cache.read().unwrap().overlay().is_none(),
+            "abort_reorg must still clear the failed branch's overlay once persist worker is idle"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_overlay_for_reorg_succeeds_when_retryable_commit_errors_are_pending() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        seed_journal_entries(&backend, &[3, 4]);
+        record_commit_flush_error(
+            &store.last_flush_error,
+            H256::repeat_byte(0x11),
+            StoreError::Custom("retryable commit error 1".into()),
+        );
+        record_commit_flush_error(
+            &store.last_flush_error,
+            H256::repeat_byte(0x22),
+            StoreError::Custom("retryable commit error 2".into()),
+        );
+
+        store
+            .install_overlay_for_reorg(4, 3, |_| None)
+            .expect("retryable old-chain commit errors must not block deep-reorg overlay install");
+        assert!(
+            store.trie_cache.read().unwrap().overlay().is_some(),
+            "overlay must be installed on the first attempt"
+        );
+    }
+
     /// `clear_reorg_overlay` SHALL remove an installed overlay and SHALL be
     /// idempotent (safe to call when no overlay is installed).
     #[tokio::test]
@@ -14069,6 +17117,76 @@ mod backfill_write_tests {
             99,
             "frontier must be lowered atomically with the data write"
         );
+
+        // A backfilled block whose recomputed header hash disagrees with the canonical hash at
+        // that height must abort the entire batch without writing earlier blocks or advancing
+        // `EarliestBlockNumber`.
+        let header_98 = test_header(98);
+        let canonical_hash_98 = header_98.hash();
+        let header_97 = test_header(97);
+        let canonical_hash_97 = header_97.hash();
+        store
+            .add_block_headers(vec![header_98.clone(), header_97.clone()])
+            .await
+            .unwrap();
+        store
+            .forkchoice_update(
+                vec![(98, canonical_hash_98), (97, canonical_hash_97)],
+                99,
+                hash,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut tampered_header = header_97;
+        tampered_header.nonce = 0xdead_beef;
+        // Cached `header.hash` still holds `canonical_hash_97`, while current fields hash differently.
+        let err = store
+            .add_backfilled_blocks(
+                vec![
+                    BackfilledBlock {
+                        header: header_98,
+                        body: BlockBody {
+                            transactions: vec![],
+                            ommers: vec![],
+                            withdrawals: Some(vec![]),
+                        },
+                        receipts: vec![],
+                        index_transactions: false,
+                    },
+                    BackfilledBlock {
+                        header: tampered_header,
+                        body: BlockBody {
+                            transactions: vec![],
+                            ommers: vec![],
+                            withdrawals: Some(vec![]),
+                        },
+                        receipts: vec![],
+                        index_transactions: false,
+                    },
+                ],
+                97,
+            )
+            .await
+            .expect_err("mismatched canonical hash must abort backfill batch");
+        assert!(
+            err.to_string().contains("does not match canonical hash"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            store
+                .get_block_body_by_hash(canonical_hash_98)
+                .await
+                .unwrap()
+                .is_none(),
+            "failed backfill batch must not leave partial writes for earlier blocks"
+        );
+        assert_eq!(
+            store.get_earliest_block_number().await.unwrap(),
+            99,
+            "failed backfill batch must not advance EarliestBlockNumber"
+        );
         assert!(
             store.get_block_body_by_hash(hash).await.unwrap().is_some(),
             "body must be stored"
@@ -14151,6 +17269,15 @@ mod backfill_write_tests {
     async fn tx_index_floor_tracks_highest_unindexed_block() {
         let store = Store::new("", EngineType::InMemory).expect("in-memory store");
         store.update_earliest_block_number(100).await.unwrap();
+        let headers: Vec<BlockHeader> = (95..=100).map(test_header).collect();
+        let canonical: Vec<(BlockNumber, BlockHash)> =
+            headers.iter().map(|h| (h.number, h.hash())).collect();
+        let head = canonical.last().copied().unwrap();
+        store.add_block_headers(headers).await.unwrap();
+        store
+            .forkchoice_update(canonical, head.0, head.1, None, None)
+            .await
+            .unwrap();
         let backfilled = |number: u64, index_transactions: bool| BackfilledBlock {
             header: test_header(number),
             body: BlockBody {
@@ -14204,6 +17331,15 @@ mod backfill_write_tests {
         };
         let store = Store::new("", EngineType::InMemory).expect("in-memory store");
         store.update_earliest_block_number(99).await.unwrap();
+        let headers2: Vec<BlockHeader> = (97..=98).map(test_header).collect();
+        let canonical2: Vec<(BlockNumber, BlockHash)> =
+            headers2.iter().map(|h| (h.number, h.hash())).collect();
+        let head2 = canonical2.last().copied().unwrap();
+        store.add_block_headers(headers2).await.unwrap();
+        store
+            .forkchoice_update(canonical2, head2.0, head2.1, None, None)
+            .await
+            .unwrap();
         store
             .add_backfilled_blocks(vec![empty, backfilled(97, false)], 97)
             .await
@@ -14291,6 +17427,15 @@ mod backfill_write_tests {
     async fn resume_fills_contiguously_without_gaps() {
         let store = Store::new("", EngineType::InMemory).expect("in-memory store");
         store.update_earliest_block_number(100).await.unwrap();
+        let headers: Vec<BlockHeader> = (80..100).map(test_header).collect();
+        let canonical: Vec<(BlockNumber, BlockHash)> =
+            headers.iter().map(|h| (h.number, h.hash())).collect();
+        let head = canonical.last().copied().unwrap();
+        store.add_block_headers(headers).await.unwrap();
+        store
+            .forkchoice_update(canonical, head.0, head.1, None, None)
+            .await
+            .unwrap();
 
         let make_batch = |range: std::ops::Range<u64>| -> Vec<BackfilledBlock> {
             range
@@ -19871,5 +23016,1600 @@ mod canonical_cache_tests {
                 .unwrap(),
             Some(2)
         );
+    }
+
+    #[test]
+    fn store_block_updates_rejects_mismatched_receipt_hash_before_staging() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let mut header = BlockHeader {
+            number: 1,
+            nonce: 1,
+            state_root: EMPTY_TRIE_HASH,
+            ..Default::default()
+        };
+        // Prime cached header hash, then mutate a header field so the caller's receipt key is stale.
+        let stale_hash = header.hash();
+        header.nonce = 2;
+        let block = Block::new(header, BlockBody::default());
+        let real_hash = block.header.compute_block_hash(&NativeCrypto);
+        assert_ne!(stale_hash, real_hash);
+
+        let err = store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![block],
+                    receipts: vec![(
+                        stale_hash,
+                        vec![Receipt::new(
+                            ethrex_common::types::TxType::Legacy,
+                            true,
+                            21_000,
+                            Vec::new(),
+                        )],
+                    )],
+                    code_updates: Vec::new(),
+                    commit_depth: None,
+                    wait_for_flush: true,
+                },
+                EMPTY_TRIE_HASH,
+            )
+            .expect_err("stale receipt hash must be rejected rather than silently dropped");
+        assert!(
+            err.to_string().contains("does not match"),
+            "unexpected error: {err}"
+        );
+        assert!(store.get_block_header_by_hash(real_hash).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn add_blocks_derives_body_and_tx_location_index_from_same_current_fields() {
+        use ethrex_common::types::EIP1559Transaction;
+
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            nonce: 1,
+            ..Default::default()
+        });
+        let old_hash = tx.hash(&NativeCrypto);
+        let _ = tx.encode_to_vec();
+        if let Transaction::EIP1559Transaction(ref mut inner) = tx {
+            inner.nonce = 42;
+        }
+        let expected_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            nonce: 42,
+            ..Default::default()
+        });
+        let expected_hash = expected_tx.hash(&NativeCrypto);
+        assert_ne!(old_hash, expected_hash);
+
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody {
+                transactions: vec![tx],
+                ..Default::default()
+            },
+        );
+        let block_hash = block.hash();
+        store.add_blocks(vec![block]).await.unwrap();
+        store
+            .forkchoice_update(vec![(1, block_hash)], 1, block_hash, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.get_transaction_location(old_hash).await.unwrap(),
+            None,
+            "stale cached_canonical hash must not be indexed by Store::add_blocks"
+        );
+        assert_eq!(
+            store.get_transaction_location(expected_hash).await.unwrap(),
+            Some((1, block_hash, 0))
+        );
+        let persisted_body = store
+            .get_block_body_by_hash(block_hash)
+            .await
+            .unwrap()
+            .expect("body persisted");
+        assert_eq!(persisted_body.transactions[0].nonce(), 42);
+    }
+
+    #[test]
+    fn commit_retry_clear_does_not_mask_independent_block_flush_error() {
+        let slot = Mutex::new(DeferredFlushErrors::default());
+        let root_a = H256::repeat_byte(0xAA);
+        let root_b = H256::repeat_byte(0xAB);
+        record_commit_flush_error(
+            &slot,
+            root_a,
+            StoreError::Custom("trie commit A failed".into()),
+        );
+        record_commit_flush_error(
+            &slot,
+            root_b,
+            StoreError::Custom("trie commit B failed".into()),
+        );
+        record_flush_error(&slot, StoreError::Custom("block flush failed".into()));
+        // Resolving A (e.g. via descendant flush) clears A without hiding B or the block error.
+        clear_resolved_commit_flush_errors_with(&slot, |failed| failed == root_a);
+
+        let err = take_last_flush_error(&slot)
+            .expect_err("clearing retried trie commit error must preserve block flush error");
+        assert!(
+            err.to_string().contains("block flush failed"),
+            "unexpected error: {err}"
+        );
+        let err_b = take_last_flush_error(&slot)
+            .expect_err("subsequent root B error must not be dropped while A occupied slot");
+        assert!(
+            err_b.to_string().contains("trie commit B failed"),
+            "unexpected error: {err_b}"
+        );
+        // Unresolved commit error persists across repeated checks until resolved.
+        let err_b_again = take_last_flush_error(&slot)
+            .expect_err("unresolved root B error must persist across repeated checks");
+        assert!(
+            err_b_again.to_string().contains("trie commit B failed"),
+            "unexpected error: {err_b_again}"
+        );
+        clear_resolved_commit_flush_errors_with(&slot, |failed| failed == root_b);
+        assert!(take_last_flush_error(&slot).is_ok());
+    }
+
+    #[test]
+    fn descendant_trie_commit_clears_ancestor_commit_error_when_layer_is_flushed() {
+        let slot = Mutex::new(DeferredFlushErrors::default());
+        let root_a = H256::repeat_byte(0xA1);
+        let root_b = H256::repeat_byte(0xB2);
+        let root_c = H256::repeat_byte(0xC3);
+        record_commit_flush_error(&slot, root_a, StoreError::Custom("root A failed".into()));
+        record_commit_flush_error(&slot, root_c, StoreError::Custom("root C failed".into()));
+
+        // Simulate descendant B flushing A's layer (so A is no longer in `trie_cache`), while
+        // C still has an uncommitted layer in `trie_cache`.
+        let remaining_in_cache = [root_c];
+        clear_resolved_commit_flush_errors_with(&slot, |failed| {
+            failed == root_b || !remaining_in_cache.contains(&failed)
+        });
+
+        let err = take_last_flush_error(&slot).expect_err("unflushed root C error must remain");
+        assert!(
+            err.to_string().contains("root C failed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            take_last_flush_error(&slot).is_err(),
+            "unresolved root C error must stay recorded until C is flushed"
+        );
+        clear_resolved_commit_flush_errors_with(&slot, |failed| failed == root_c);
+        assert!(take_last_flush_error(&slot).is_ok());
+    }
+
+    #[test]
+    fn take_last_flush_error_preserves_commit_error_when_returning_block_error() {
+        let slot = Mutex::new(DeferredFlushErrors::default());
+        let root = H256::repeat_byte(0xBB);
+        record_flush_error(&slot, StoreError::Custom("block flush failed".into()));
+        record_commit_flush_error(&slot, root, StoreError::Custom("trie commit failed".into()));
+
+        let first = take_last_flush_error(&slot).expect_err("first read returns block error");
+        assert!(
+            first.to_string().contains("block flush failed"),
+            "unexpected first error: {first}"
+        );
+        let second =
+            take_last_flush_error(&slot).expect_err("second read must still surface commit error");
+        assert!(
+            second.to_string().contains("trie commit failed"),
+            "unexpected second error: {second}"
+        );
+        let third = take_last_flush_error(&slot)
+            .expect_err("unresolved commit error must survive repeated reads");
+        assert!(
+            third.to_string().contains("trie commit failed"),
+            "unexpected third error: {third}"
+        );
+        clear_resolved_commit_flush_errors_with(&slot, |failed| failed == root);
+        assert!(take_last_flush_error(&slot).is_ok());
+    }
+
+    #[tokio::test]
+    async fn queued_commit_is_skipped_when_safe_commit_root_is_superseded() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let parent_root = *ethrex_common::constants::EMPTY_TRIE_HASH;
+        let root_a = H256::repeat_byte(0x1A);
+        let root_b = H256::repeat_byte(0x2B);
+        apply_trie_phase1(
+            store.backend.as_ref(),
+            &store.trie_flush_gate,
+            &store.trie_cache,
+            &store.pending_trie_roots,
+            parent_root,
+            root_a,
+            1,
+            H256::repeat_byte(0x01),
+            TrieNodesUpdate::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert!(store.trie_cache.read().unwrap().has_layer(root_a));
+
+        // Simulate a shallow reorg moving `safe_commit_root` to a competing branch `root_b`
+        // (or clearing it to zero) before a queued `PersistMessage::Commit(root_a)` executes.
+        *store.safe_commit_root.write().unwrap() = root_b;
+        store
+            .persist_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send(PersistMessage::Commit(root_a))
+            .unwrap();
+        store.wait_for_persistence_idle().await.unwrap();
+        assert!(
+            store.trie_cache.read().unwrap().has_layer(root_a),
+            "superseded queued Commit(root_a) must not flush or prune root_a"
+        );
+    }
+
+    #[test]
+    fn trie_commit_listener_drop_panic_is_contained_during_notify() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("listener captured state panicked on drop");
+            }
+        }
+
+        let commits = TrieCommits::default();
+        let guard_slot: Arc<Mutex<Option<TrieCommitListenerGuard>>> = Arc::new(Mutex::new(None));
+        let guard_slot_cb = Arc::clone(&guard_slot);
+        let bomb = PanicOnDrop;
+        let guard = commits.register_listener(move |_gen| {
+            let _keep_bomb = &bomb;
+            // Unregister while `notify_listeners` holds the sole remaining `Arc`.
+            let _ = guard_slot_cb.lock().unwrap().take();
+        });
+        *guard_slot.lock().unwrap() = Some(guard);
+
+        {
+            let _in_progress = commits.begin(H256::repeat_byte(0xCC));
+        }
+        assert_eq!(
+            commits.generation() % 2,
+            0,
+            "contained listener drop panic must not strand trie commit generation at an odd value"
+        );
+    }
+
+    #[test]
+    fn fcu_commit_hook_drop_contains_rollback_panic_during_unwind() {
+        let result = std::panic::catch_unwind(|| {
+            let _hook = FcuCommitHook::new(
+                |committed| {
+                    assert!(!committed);
+                    panic!("rollback callback panicked");
+                },
+                None,
+            );
+            panic!("commit failed");
+        });
+        assert!(
+            result.is_err(),
+            "outer commit panic must unwind cleanly instead of aborting on rollback panic"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_backfilled_blocks_does_not_move_earliest_frontier_forward() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let h1 = BlockHeader {
+            number: 1,
+            state_root: EMPTY_TRIE_HASH,
+            ..Default::default()
+        };
+        let h2 = BlockHeader {
+            number: 2,
+            parent_hash: h1.hash(),
+            state_root: EMPTY_TRIE_HASH,
+            ..Default::default()
+        };
+        store
+            .add_blocks(vec![
+                Block::new(h1.clone(), BlockBody::default()),
+                Block::new(h2.clone(), BlockBody::default()),
+            ])
+            .await
+            .unwrap();
+        store
+            .forkchoice_update(
+                vec![(1, h1.hash()), (2, h2.hash())],
+                2,
+                h2.hash(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Deeper batch sets earliest to 1.
+        store
+            .add_backfilled_blocks(
+                vec![BackfilledBlock {
+                    header: h1,
+                    body: BlockBody::default(),
+                    receipts: Vec::new(),
+                    index_transactions: true,
+                }],
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get_earliest_block_number().await.unwrap(), 1);
+
+        // Stale shallower batch targeting block 2 must NOT regress earliest forward to 2.
+        store
+            .add_backfilled_blocks(
+                vec![BackfilledBlock {
+                    header: h2,
+                    body: BlockBody::default(),
+                    receipts: Vec::new(),
+                    index_transactions: true,
+                }],
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get_earliest_block_number().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn noop_forkchoice_update_skips_on_start_and_runs_on_outcome() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let h1 = BlockHeader {
+            number: 1,
+            state_root: EMPTY_TRIE_HASH,
+            ..Default::default()
+        };
+        store
+            .add_blocks(vec![Block::new(h1.clone(), BlockBody::default())])
+            .await
+            .unwrap();
+        store
+            .forkchoice_update(vec![(1, h1.hash())], 1, h1.hash(), None, None)
+            .await
+            .unwrap();
+
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let hook = FcuCommitHook::with_start(
+            {
+                let started = Arc::clone(&started);
+                move || started.store(true, Ordering::SeqCst)
+            },
+            {
+                let finished = Arc::clone(&finished);
+                move |committed| {
+                    assert!(committed);
+                    finished.store(true, Ordering::SeqCst);
+                }
+            },
+            None,
+        );
+        let guard = store.lock_fcu().await;
+        store
+            .forkchoice_update_locked_with_head_and_hook(
+                guard,
+                Vec::new(),
+                1,
+                h1.hash(),
+                h1,
+                None,
+                None,
+                None,
+                Some(hook),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "no-op FCU must skip blocking on_start fence"
+        );
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "no-op FCU must still invoke on_outcome(true)"
+        );
+    }
+
+    #[tokio::test]
+    async fn retryable_commit_flush_error_does_not_reject_unrelated_block_import() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let failed_root = H256::repeat_byte(0xEE);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                EMPTY_TRIE_HASH,
+                failed_root,
+                1,
+                H256::repeat_byte(0xE1),
+                vec![],
+            );
+            *guard = Arc::new(updated);
+        }
+        record_commit_flush_error(
+            &store.last_flush_error,
+            failed_root,
+            StoreError::Custom("transient trie commit error".into()),
+        );
+
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let block_hash = block.hash();
+        store
+            .store_block_updates(UpdateBatch {
+                account_updates: Vec::new(),
+                storage_updates: Vec::new(),
+                blocks: vec![block],
+                receipts: vec![(block_hash, Vec::new())],
+                code_updates: Vec::new(),
+                commit_depth: None,
+                wait_for_flush: false,
+            })
+            .expect("retryable FCU trie-commit error must not reject unrelated payload staging");
+
+        let err = store
+            .wait_for_persistence_idle()
+            .await
+            .expect_err("unresolved commit error must still surface on persistence idle check");
+        assert!(err.to_string().contains("transient trie commit error"));
+    }
+
+    #[tokio::test]
+    async fn pre_reorg_depth_flush_skips_after_reorg_completes() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let root_a = H256::repeat_byte(0xA1);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(EMPTY_TRIE_HASH, root_a, 1, H256::repeat_byte(0xB1), vec![]);
+            *guard = Arc::new(updated);
+        }
+
+        // Snapshot epoch BEFORE a reorg starts (simulating a depth-based full-sync batch
+        // enqueued prior to a rewind).
+        let pre_reorg_epoch = store.reorg_flush_epoch();
+
+        // A rejected / rolled-back FCU (`SYNCING`) pauses flushes briefly and then drops the
+        // rollback guard WITHOUT bumping `committed_reorg_epoch`.
+        let fcu_guard = store.lock_fcu().await;
+        let (rejected_rollback, fcu_guard) = store
+            .pause_safe_commit_root_for_reorg_locked(fcu_guard)
+            .await
+            .unwrap();
+        assert!(store.reorg_flush_paused.load(Ordering::Acquire));
+        drop(rejected_rollback);
+        drop(fcu_guard);
+        assert!(!store.reorg_flush_paused.load(Ordering::Acquire));
+        assert_eq!(
+            store.reorg_flush_epoch(),
+            pre_reorg_epoch,
+            "rejected/aborted FCU must not bump committed_reorg_epoch"
+        );
+
+        // Simulate a committed reorg (`disarm_after_commit(true)`), advancing the epoch.
+        let fcu_guard = store.lock_fcu().await;
+        let (mut rollback, fcu_guard) = store
+            .pause_safe_commit_root_for_reorg_locked(fcu_guard)
+            .await
+            .unwrap();
+        assert!(store.reorg_flush_paused.load(Ordering::Acquire));
+        rollback.disarm_after_commit(true);
+        drop(fcu_guard);
+        assert!(!store.reorg_flush_paused.load(Ordering::Acquire));
+        let post_reorg_epoch = store.reorg_flush_epoch();
+        assert_ne!(post_reorg_epoch, pre_reorg_epoch);
+
+        // Now the pre-reorg depth-based job reaches `commit_to_disk_gated` AFTER the reorg
+        // unpaused: it must skip flushing `root_a` and keep the layer intact in memory.
+        let trie = store.trie_cache.read().unwrap().clone();
+        let committed = commit_to_disk_gated(
+            store.backend.as_ref(),
+            &store.flatkeyvalue_control_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            &trie,
+            root_a,
+            false,
+            Some(&store.trie_flush_gate),
+            None,
+            Some((
+                &store.depth_flush_gate,
+                &store.depth_flush_pause_count,
+                &store.reorg_flush_paused,
+                &store.committed_reorg_epoch,
+                Some(pre_reorg_epoch),
+            )),
+        )
+        .unwrap();
+        assert!(
+            !committed,
+            "depth-based flush queued before a reorg must skip after the reorg completes"
+        );
+        assert!(
+            store.trie_cache.read().unwrap().has_layer(root_a),
+            "skipped pre-reorg depth flush must not prune trie layers"
+        );
+
+        // A superseded depth-based `apply_trie_phase1` must NOT install an unreachable layer.
+        let stale_child = H256::repeat_byte(0xA9);
+        let installed = apply_trie_phase1(
+            store.backend.as_ref(),
+            &store.trie_flush_gate,
+            &store.trie_cache,
+            &store.pending_trie_roots,
+            root_a,
+            stale_child,
+            2,
+            H256::repeat_byte(0xB9),
+            TrieNodesUpdate::default(),
+            Vec::new(),
+            Some((
+                &store.depth_flush_gate,
+                &store.committed_reorg_epoch,
+                pre_reorg_epoch,
+            )),
+        )
+        .unwrap();
+        assert!(!installed, "superseded depth-based layer must not install");
+        assert!(
+            !store.has_state_root(stale_child).unwrap(),
+            "superseded depth-based state root must not appear reachable via has_state_root"
+        );
+
+        // A post-reorg depth-based batch capturing `post_reorg_epoch` flushes normally.
+        let committed_post = commit_to_disk_gated(
+            store.backend.as_ref(),
+            &store.flatkeyvalue_control_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            &trie,
+            root_a,
+            false,
+            Some(&store.trie_flush_gate),
+            None,
+            Some((
+                &store.depth_flush_gate,
+                &store.depth_flush_pause_count,
+                &store.reorg_flush_paused,
+                &store.committed_reorg_epoch,
+                Some(post_reorg_epoch),
+            )),
+        )
+        .unwrap();
+        assert!(
+            committed_post,
+            "depth-based flush submitted after a reorg must still flush normally"
+        );
+    }
+
+    #[tokio::test]
+    async fn safe_commit_retry_drains_upper_layer_above_overlay_and_clears_error() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let pivot = EMPTY_TRIE_HASH;
+        let root_bottom = H256::repeat_byte(0xC1);
+        let root_upper = H256::repeat_byte(0xC2);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.set_overlay(Arc::new(crate::layering::Overlay::default()));
+            updated.put_batch(pivot, root_bottom, 0, H256::repeat_byte(0xD1), vec![]);
+            updated.put_batch(root_bottom, root_upper, 1, H256::repeat_byte(0xD2), vec![]);
+            *guard = Arc::new(updated);
+        }
+        record_commit_flush_error(
+            &store.last_flush_error,
+            root_upper,
+            StoreError::Custom("transient upper-layer flush failure".into()),
+        );
+        {
+            let mut safe = store.safe_commit_root.write().unwrap();
+            *safe = root_upper;
+            store.safe_commit_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        store
+            .persist_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send(PersistMessage::Commit(root_upper))
+            .unwrap();
+
+        // A single retry of `PersistMessage::Commit(root_upper)` must reconcile the bottom layer
+        // (clearing the overlay) AND drain `root_upper` in the follow-up pass so the retryable
+        // error for `root_upper` is cleared rather than left stranded.
+        store
+            .wait_for_persistence_idle()
+            .await
+            .expect("retry above overlay must drain upper safe_commit_root and clear prior error");
+        let cache = store.trie_cache.read().unwrap();
+        assert!(cache.overlay().is_none(), "overlay must be cleared");
+        assert!(!cache.has_layer(root_bottom), "bottom layer must be pruned");
+        assert!(!cache.has_layer(root_upper), "upper layer must be pruned");
+    }
+
+    #[tokio::test]
+    async fn depth_based_update_with_pre_reorg_epoch_is_rejected_after_reorg() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let pre_reorg_epoch = store.reorg_flush_epoch();
+
+        // Simulate a concurrent reorg completing while a full-sync block was executing on the old
+        // branch, advancing `committed_reorg_epoch`.
+        let fcu_guard = store.lock_fcu().await;
+        let (mut rollback, fcu_guard) = store
+            .pause_safe_commit_root_for_reorg_locked(fcu_guard)
+            .await
+            .unwrap();
+        rollback.disarm_after_commit(true);
+        drop(fcu_guard);
+        assert_ne!(store.reorg_flush_epoch(), pre_reorg_epoch);
+
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: H256::repeat_byte(0xAA),
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let block_hash = block.hash();
+        let err = store
+            .store_block_updates_with_parent_state_root_and_reorg_epoch(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![block],
+                    receipts: vec![(block_hash, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: Some(1),
+                    wait_for_flush: false,
+                },
+                EMPTY_TRIE_HASH,
+                Some(pre_reorg_epoch),
+            )
+            .expect_err("depth-based write carrying a pre-reorg epoch must be rejected");
+        assert!(err.to_string().contains("superseded by concurrent reorg"));
+
+        let fcu_err = store
+            .forkchoice_update_with_hook_and_reorg_epoch(
+                vec![(1, block_hash)],
+                1,
+                block_hash,
+                None,
+                None,
+                None,
+                Some(pre_reorg_epoch),
+            )
+            .await
+            .expect_err("full-sync forkchoice_update carrying a pre-reorg epoch must be rejected");
+        assert!(
+            fcu_err
+                .to_string()
+                .contains("superseded by concurrent reorg")
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_canonical_extension_rejects_stale_full_sync_epoch() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let genesis = Block::new(
+            BlockHeader {
+                number: 0,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let genesis_hash = genesis.hash();
+        store.add_block(genesis).await.unwrap();
+        store
+            .forkchoice_update(vec![(0, genesis_hash)], 0, genesis_hash, None, None)
+            .await
+            .unwrap();
+
+        // Full sync snapshots the epoch at canonical head `genesis` (block 0).
+        let sync_epoch = store.reorg_flush_epoch();
+
+        // Engine commits a direct forward child `B` (block 1, `reorg_depth == 0`).
+        let block_b = Block::new(
+            BlockHeader {
+                number: 1,
+                parent_hash: genesis_hash,
+                state_root: H256::repeat_byte(0x1B),
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let hash_b = block_b.hash();
+        store.add_block(block_b).await.unwrap();
+        store
+            .forkchoice_update(vec![(1, hash_b)], 1, hash_b, None, None)
+            .await
+            .unwrap();
+        assert_ne!(
+            store.reorg_flush_epoch(),
+            sync_epoch,
+            "forward canonical extension must advance committed_reorg_epoch"
+        );
+
+        // Competing sync branch `A` (also a child of `genesis`) carrying `sync_epoch` must be
+        // rejected for both depth-based persistence and fork-choice publication.
+        let block_a = Block::new(
+            BlockHeader {
+                number: 1,
+                parent_hash: genesis_hash,
+                state_root: H256::repeat_byte(0x1A),
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let hash_a = block_a.hash();
+        let update_err = store
+            .store_block_updates_with_parent_state_root_and_reorg_epoch(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![block_a.clone()],
+                    receipts: vec![(hash_a, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: Some(1),
+                    wait_for_flush: false,
+                },
+                EMPTY_TRIE_HASH,
+                Some(sync_epoch),
+            )
+            .expect_err("competing depth-based sync batch must fail after forward extension");
+        assert!(
+            update_err
+                .to_string()
+                .contains("superseded by concurrent reorg")
+        );
+
+        store.add_block(block_a).await.unwrap();
+        let fcu_err = store
+            .forkchoice_update_with_hook_and_reorg_epoch(
+                vec![(1, hash_a)],
+                1,
+                hash_a,
+                None,
+                None,
+                None,
+                Some(sync_epoch),
+            )
+            .await
+            .expect_err("stale full-sync FCU must not overwrite forward Engine extension");
+        assert!(
+            fcu_err
+                .to_string()
+                .contains("superseded by concurrent reorg")
+        );
+        assert_eq!(store.get_latest_block_header().hash(), hash_b);
+    }
+
+    #[tokio::test]
+    async fn active_overlay_rejects_disconnected_parent_layer_and_reports_unattachable() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        // Install an overlay and use its `serves_root()` as the active pivot, while an unrelated
+        // non-overlay root `old_tip_root` is outside the overlay branch.
+        let overlay = Arc::new(crate::layering::Overlay::default());
+        let pivot = overlay.serves_root();
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.set_overlay(overlay);
+            *guard = Arc::new(updated);
+        }
+        let old_tip_root = H256::repeat_byte(0xDD);
+        let child_root = H256::repeat_byte(0xEE);
+
+        assert!(
+            store.has_attachable_state_root(pivot).unwrap(),
+            "overlay pivot root must be attachable"
+        );
+        assert!(
+            !store.has_attachable_state_root(old_tip_root).unwrap(),
+            "root outside active overlay branch must not be attachable"
+        );
+
+        // `apply_updates` must synchronously reject persisting a child of `old_tip_root` while the
+        // overlay is active instead of returning `Ok(())` and dropping its trie layer on the worker.
+        let child_block = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: child_root,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let child_hash = child_block.hash();
+        let err = store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![child_block],
+                    receipts: vec![(child_hash, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: None,
+                    wait_for_flush: false,
+                },
+                old_tip_root,
+            )
+            .expect_err("disconnected parent on active overlay must error synchronously");
+        assert!(
+            err.to_string()
+                .contains("disconnected from active deep-reorg overlay")
+        );
+
+        // Defense in depth: `apply_trie_phase1` must also return `Err` rather than `Ok(false)`.
+        let phase1_err = apply_trie_phase1(
+            store.backend.as_ref(),
+            &store.trie_flush_gate,
+            &store.trie_cache,
+            &store.pending_trie_roots,
+            old_tip_root,
+            child_root,
+            1,
+            child_hash,
+            TrieNodesUpdate::default(),
+            Vec::new(),
+            None,
+        )
+        .expect_err("apply_trie_phase1 must never silently drop a disconnected overlay layer");
+        assert!(
+            phase1_err
+                .to_string()
+                .contains("disconnected from active deep-reorg overlay")
+        );
+    }
+
+    #[tokio::test]
+    async fn full_sync_fcu_waits_for_its_own_head_layer_before_advancing_epoch() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let genesis = Block::new(
+            BlockHeader {
+                number: 0,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let genesis_hash = genesis.hash();
+        store.add_block(genesis).await.unwrap();
+        store
+            .forkchoice_update(vec![(0, genesis_hash)], 0, genesis_hash, None, None)
+            .await
+            .unwrap();
+
+        let sync_epoch = store.reorg_flush_epoch();
+        let head_state = H256::repeat_byte(0x55);
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                parent_hash: genesis_hash,
+                state_root: head_state,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let block_hash = block.hash();
+
+        // Enqueue an async depth-based update (exactly like full sync's final batch block) and
+        // immediately publish its fork choice with the same `sync_epoch`.
+        store
+            .store_block_updates_with_parent_state_root_and_reorg_epoch(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![block],
+                    receipts: vec![(block_hash, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: Some(128),
+                    wait_for_flush: false,
+                },
+                EMPTY_TRIE_HASH,
+                Some(sync_epoch),
+            )
+            .unwrap();
+        let post_epoch = store
+            .forkchoice_update_with_hook_and_reorg_epoch(
+                vec![(1, block_hash)],
+                1,
+                block_hash,
+                None,
+                None,
+                None,
+                Some(sync_epoch),
+            )
+            .await
+            .expect("full-sync FCU must drain and publish its own batch cleanly");
+        assert_ne!(post_epoch, sync_epoch);
+        assert!(
+            store.is_state_in_layer_cache(head_state).unwrap(),
+            "full-sync FCU must not advance epoch before its own head trie layer installs"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_sync_fcu_not_blocked_by_retryable_commit_error_on_abandoned_branch() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let genesis = Block::new(
+            BlockHeader {
+                number: 0,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let genesis_hash = genesis.hash();
+        store.add_block(genesis).await.unwrap();
+        store
+            .forkchoice_update(vec![(0, genesis_hash)], 0, genesis_hash, None, None)
+            .await
+            .unwrap();
+
+        let sync_epoch = store.reorg_flush_epoch();
+        let abandoned_root = H256::repeat_byte(0xEE);
+        record_commit_flush_error(
+            &store.last_flush_error,
+            abandoned_root,
+            StoreError::Custom("retryable trie commit error on abandoned branch".into()),
+        );
+
+        let head_state = H256::repeat_byte(0x56);
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                parent_hash: genesis_hash,
+                state_root: head_state,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let block_hash = block.hash();
+        store
+            .store_block_updates_with_parent_state_root_and_reorg_epoch(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![block],
+                    receipts: vec![(block_hash, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: Some(128),
+                    wait_for_flush: false,
+                },
+                EMPTY_TRIE_HASH,
+                Some(sync_epoch),
+            )
+            .unwrap();
+
+        store
+            .forkchoice_update_with_hook_and_reorg_epoch(
+                vec![(1, block_hash)],
+                1,
+                block_hash,
+                None,
+                None,
+                None,
+                Some(sync_epoch),
+            )
+            .await
+            .expect("retryable commit error on an abandoned branch must not block full-sync FCU");
+        assert!(store.is_state_in_layer_cache(head_state).unwrap());
+    }
+
+    #[tokio::test]
+    async fn full_sync_fcu_rejects_disconnected_parent_under_fcu_lock() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let genesis = Block::new(
+            BlockHeader {
+                number: 0,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let genesis_hash = genesis.hash();
+        store.add_block(genesis).await.unwrap();
+        store
+            .forkchoice_update(vec![(0, genesis_hash)], 0, genesis_hash, None, None)
+            .await
+            .unwrap();
+
+        // Simulate a batch built atop a rolled-back tentative block at height 1 whose hash is NOT
+        // canonical at height 1 (canonical chain is still at height 0), carrying the unchanged
+        // `sync_epoch`.
+        let sync_epoch = store.reorg_flush_epoch();
+        let disconnected = Block::new(
+            BlockHeader {
+                number: 2,
+                parent_hash: H256::repeat_byte(0xAB),
+                state_root: H256::repeat_byte(0x57),
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let disconnected_hash = disconnected.hash();
+        store.add_block(disconnected).await.unwrap();
+
+        let err = store
+            .forkchoice_update_with_hook_and_reorg_epoch(
+                vec![(2, disconnected_hash)],
+                2,
+                disconnected_hash,
+                None,
+                None,
+                None,
+                Some(sync_epoch),
+            )
+            .await
+            .expect_err("full-sync FCU with disconnected parent must be rejected under fcu_lock");
+        assert!(
+            err.to_string()
+                .contains("parent does not match canonical chain")
+        );
+        assert_eq!(store.get_latest_block_header().hash(), genesis_hash);
+    }
+
+    #[tokio::test]
+    async fn fcu_returning_to_old_disk_tip_retires_active_overlay_and_marker() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let disk_tip = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let disk_tip_hash = disk_tip.hash();
+        store.add_block(disk_tip).await.unwrap();
+
+        // Install an active overlay (serving `H256::zero()`) plus an overlay-branch layer AND a
+        // persisted `DeepReorgMarker`, simulating a deep rewind while disk still holds `disk_tip`.
+        let overlay = Arc::new(crate::layering::Overlay::default());
+        let overlay_pivot = overlay.serves_root();
+        let overlay_child = H256::repeat_byte(0x77);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.set_overlay(overlay);
+            updated.put_batch(
+                overlay_pivot,
+                overlay_child,
+                1,
+                H256::repeat_byte(0x88),
+                vec![],
+            );
+            *guard = Arc::new(updated);
+        }
+        {
+            let mut txn = store.backend.begin_write().unwrap();
+            let marker = DeepReorgMarker {
+                old_tip_number: 1,
+                old_tip_hash: disk_tip_hash,
+                pivot_number: 0,
+                pivot_hash: H256::zero(),
+            };
+            txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(store.has_reorg_overlay());
+        assert!(
+            !store.has_attachable_state_root(EMPTY_TRIE_HASH).unwrap(),
+            "disk tip outside active overlay must initially be unattachable"
+        );
+
+        // Selecting `disk_tip` as canonical head must retire BOTH the overlay (and its abandoned
+        // layers) AND `DeepReorgMarker` so `disk_tip` can immediately accept new child layers.
+        store
+            .forkchoice_update(vec![(1, disk_tip_hash)], 1, disk_tip_hash, None, None)
+            .await
+            .unwrap();
+        assert!(
+            !store.has_reorg_overlay(),
+            "switching back to old disk tip must retire active deep-reorg overlay"
+        );
+        assert!(
+            !store.is_state_in_layer_cache(overlay_child).unwrap(),
+            "abandoned overlay layers must be discarded when returning to old disk tip"
+        );
+        let marker_after =
+            DeepReorgMarker::read(store.backend.begin_read().unwrap().as_ref()).unwrap();
+        assert!(
+            marker_after.is_none(),
+            "DeepReorgMarker must be deleted atomically when returning to old disk tip"
+        );
+        assert!(
+            store.has_attachable_state_root(EMPTY_TRIE_HASH).unwrap(),
+            "old disk tip must be attachable again after retiring the overlay"
+        );
+    }
+
+    #[tokio::test]
+    async fn fcu_outside_overlay_whose_root_differs_from_disk_does_not_retire_overlay_or_marker() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        // Disk holds `EMPTY_TRIE_HASH`; create a block claiming a different root `other_root` that
+        // is outside the active overlay (which serves `H256::zero()`).
+        let other_root = H256::repeat_byte(0x99);
+        let non_disk_block = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: other_root,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let non_disk_hash = non_disk_block.hash();
+        store.add_block(non_disk_block).await.unwrap();
+
+        let overlay = Arc::new(crate::layering::Overlay::default());
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.set_overlay(overlay);
+            *guard = Arc::new(updated);
+        }
+        {
+            let mut txn = store.backend.begin_write().unwrap();
+            let marker = DeepReorgMarker {
+                old_tip_number: 1,
+                old_tip_hash: H256::repeat_byte(0xAA),
+                pivot_number: 0,
+                pivot_hash: H256::zero(),
+            };
+            txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())
+                .unwrap();
+            txn.commit().unwrap();
+        }
+
+        assert!(
+            !store
+                .is_on_disk_state_outside_active_overlay(other_root)
+                .unwrap(),
+            "root differing from disk_state_root must not match on-disk retirement predicate"
+        );
+        store
+            .forkchoice_update(vec![(1, non_disk_hash)], 1, non_disk_hash, None, None)
+            .await
+            .unwrap();
+        assert!(
+            store.has_reorg_overlay(),
+            "overlay must remain active when head root does not match disk_state_root"
+        );
+        let marker_after =
+            DeepReorgMarker::read(store.backend.begin_read().unwrap().as_ref()).unwrap();
+        assert!(
+            marker_after.is_some(),
+            "DeepReorgMarker must remain on disk when head root does not match disk_state_root"
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_executed_blocks_distinguishes_stashed_and_legacy_unexecuted_blocks() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let stashed = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let hash = stashed.hash();
+        store
+            .stash_unexecuted_accepted_block(stashed.clone())
+            .await
+            .unwrap();
+        assert!(
+            !store.is_block_verified_executed(hash, 1).unwrap(),
+            "stashed ACCEPTED block must NOT report verified-executed even if state_root is EMPTY_TRIE_HASH"
+        );
+
+        // Simulate a legacy unexecuted ACCEPTED block written directly into HEADERS by an older
+        // binary (no marker, never executed, non-canonical): positive-evidence check must still
+        // report false.
+        let legacy = Block::new(
+            BlockHeader {
+                number: 1,
+                timestamp: 99,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let legacy_hash = legacy.hash();
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            write_block_data(tx.as_mut(), 1, legacy_hash, &legacy.header, &legacy.body).unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(
+            !store.is_block_verified_executed(legacy_hash, 1).unwrap(),
+            "legacy stashed block in HEADERS without execution evidence must not report verified"
+        );
+
+        // Once executed and persisted via `apply_updates`, positive execution evidence is recorded.
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![stashed.clone()],
+                    receipts: vec![(hash, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: None,
+                    wait_for_flush: true,
+                },
+                EMPTY_TRIE_HASH,
+            )
+            .unwrap();
+        assert!(
+            store.is_block_verified_executed(hash, 1).unwrap(),
+            "executing and flushing a stashed block must record positive execution evidence"
+        );
+
+        // A delayed stash arriving AFTER execution must NOT regress execution evidence.
+        store
+            .stash_unexecuted_accepted_block(stashed.clone())
+            .await
+            .unwrap();
+        assert!(
+            store.is_block_verified_executed(hash, 1).unwrap(),
+            "delayed stash must never regress an already-executed block"
+        );
+
+        // Data-only `add_block` alone must NOT forge execution evidence; positive evidence comes
+        // from execution (`apply_updates`) or explicit canonicalization (e.g. snap-sync
+        // `finish_snap_sync` calling `forkchoice_update`).
+        let pivot = Block::new(
+            BlockHeader {
+                number: 2,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let pivot_hash = pivot.hash();
+        store
+            .stash_unexecuted_accepted_block(pivot.clone())
+            .await
+            .unwrap();
+        assert!(!store.is_block_verified_executed(pivot_hash, 2).unwrap());
+        store.add_block(pivot).await.unwrap();
+        assert!(
+            !store.is_block_verified_executed(pivot_hash, 2).unwrap(),
+            "data-only add_block must not forge execution evidence before canonicalization"
+        );
+        store
+            .forkchoice_update(vec![(2, pivot_hash)], 2, pivot_hash, None, None)
+            .await
+            .unwrap();
+        assert!(
+            store.is_block_verified_executed(pivot_hash, 2).unwrap(),
+            "canonicalizing an adopted snap-sync pivot must satisfy positive execution evidence"
+        );
+    }
+
+    #[test]
+    fn pending_trie_roots_refcounts_overlapping_registrations() {
+        let pending = PendingTrieRoots::default();
+        let root = H256::repeat_byte(0x42);
+        pending.register(root).unwrap();
+        pending.register(root).unwrap();
+        assert!(pending.is_pending(root).unwrap());
+        // Clearing one stale registration must keep the barrier active for the newer one.
+        pending.clear(root);
+        assert!(
+            pending.is_pending(root).unwrap(),
+            "clearing one overlapping registration must not release another job's barrier"
+        );
+        pending.clear(root);
+        assert!(!pending.is_pending(root).unwrap());
+    }
+
+    #[tokio::test]
+    async fn live_update_rejects_parent_discarded_by_overlay_retirement() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        // Disk holds `EMPTY_TRIE_HASH`. Simulate an overlay-backed parent `discarded_parent`
+        // whose layer was wiped when FCU retired the overlay and returned to the old disk tip.
+        let discarded_parent = H256::repeat_byte(0xC1);
+        let child_root = H256::repeat_byte(0xC2);
+        let child = Block::new(
+            BlockHeader {
+                number: 2,
+                state_root: child_root,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let child_hash = child.hash();
+
+        let err = store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![child],
+                    receipts: vec![(child_hash, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: None,
+                    wait_for_flush: false,
+                },
+                discarded_parent,
+            )
+            .expect_err("live update on discarded parent must be rejected");
+        assert!(err.to_string().contains("no longer attachable"));
+        assert!(
+            !store.is_state_in_layer_cache(child_root).unwrap(),
+            "disconnected child layer must not be installed in trie_cache"
+        );
+        assert!(
+            !store.is_block_verified_executed(child_hash, 2).unwrap(),
+            "rejected update must not mark child as verified-executed"
+        );
+    }
+
+    #[tokio::test]
+    async fn stash_unexecuted_accepted_block_writes_body_when_only_header_exists() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let header = BlockHeader {
+            number: 5,
+            state_root: EMPTY_TRIE_HASH,
+            ..Default::default()
+        };
+        let block = Block::new(header.clone(), BlockBody::default());
+        let hash = block.hash();
+
+        // Simulate snap sync storing a non-canonical header without its body.
+        store.add_block_header(hash, header).await.unwrap();
+        assert!(store.get_block_header_by_hash(hash).unwrap().is_some());
+        assert!(store.get_block_body_by_hash(hash).await.unwrap().is_none());
+
+        // Stashing the supplied ACCEPTED payload must still persist its body & block number
+        // without marking it verified-executed.
+        store
+            .stash_unexecuted_accepted_block(block.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_block_body_by_hash(hash).await.unwrap(),
+            Some(block.body)
+        );
+        assert_eq!(store.get_block_number_sync(hash).unwrap(), Some(5));
+        assert!(
+            !store.is_block_verified_executed(hash, 5).unwrap(),
+            "stashed header+body must remain unexecuted until actually executed"
+        );
+    }
+
+    #[tokio::test]
+    async fn orphaned_side_branch_layer_is_not_reachable_or_attachable() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        // Build a side branch `EMPTY -> S1 -> S2`, then simulate `commit()` pruning `S1` while
+        // `S2` (having a higher layer id) remains in `trie_cache.layers` with a dangling parent.
+        let s1 = H256::repeat_byte(0xD1);
+        let s2 = H256::repeat_byte(0xD2);
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(s1, s2, 2, H256::repeat_byte(0xD3), vec![]);
+            *guard = Arc::new(updated);
+        }
+        assert!(store.is_state_in_layer_cache(s2).unwrap());
+        assert!(
+            !store.has_state_root(s2).unwrap(),
+            "orphaned side-branch layer whose parent was pruned must not pass has_state_root"
+        );
+        assert!(
+            !store.has_attachable_state_root(s2).unwrap(),
+            "orphaned side-branch layer whose parent was pruned must not be attachable"
+        );
+        let child = Block::new(
+            BlockHeader {
+                number: 3,
+                state_root: H256::repeat_byte(0xD4),
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let child_hash = child.hash();
+        let err = store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![child],
+                    receipts: vec![(child_hash, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: None,
+                    wait_for_flush: false,
+                },
+                s2,
+            )
+            .expect_err("cannot attach new layer onto orphaned side-branch layer");
+        assert!(err.to_string().contains("no longer attachable"));
+    }
+
+    #[tokio::test]
+    async fn empty_trie_branch_extends_multi_block_over_nonempty_disk() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        // Write a nonempty state root directly onto disk.
+        let mut trie = store.open_direct_state_trie(EMPTY_TRIE_HASH).unwrap();
+        trie.insert(vec![0xaa; 32], vec![1, 2, 3]).unwrap();
+        let disk_root = trie.hash(&NativeCrypto).unwrap();
+        assert_ne!(disk_root, EMPTY_TRIE_HASH);
+
+        // Extend a 2-block branch rooted at `EMPTY_TRIE_HASH` (`EMPTY -> c1 -> c2`): both blocks
+        // must attach cleanly despite disk holding an unrelated nonempty root.
+        let c1_root = H256::repeat_byte(0xE1);
+        let c1 = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: c1_root,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let c1_hash = c1.hash();
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![c1],
+                    receipts: vec![(c1_hash, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: None,
+                    wait_for_flush: true,
+                },
+                EMPTY_TRIE_HASH,
+            )
+            .unwrap();
+
+        let c2_root = H256::repeat_byte(0xE2);
+        let c2 = Block::new(
+            BlockHeader {
+                number: 2,
+                parent_hash: c1_hash,
+                state_root: c2_root,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let c2_hash = c2.hash();
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![c2],
+                    receipts: vec![(c2_hash, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: None,
+                    wait_for_flush: true,
+                },
+                c1_root,
+            )
+            .expect("child of EMPTY_TRIE_HASH-rooted branch must attach cleanly");
+        assert!(store.is_state_in_layer_cache(c2_root).unwrap());
+        assert!(
+            store.has_attachable_state_root(c1_root).unwrap(),
+            "parent on EMPTY_TRIE_HASH-rooted branch must satisfy has_attachable_state_root"
+        );
+        assert!(
+            store.has_state_root(c2_root).unwrap(),
+            "descendant on EMPTY_TRIE_HASH-rooted branch must satisfy has_state_root"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_disk_trie_write_invalidates_cached_last_committed_root() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        // Build `root_a` (block 1) and a descendant `root_a_child` (block 2), then commit with
+        // `commit_depth: Some(0)` on block 2 so `root_a` is actually flushed to disk and
+        // `last_committed_root` becomes `Some(root_a)` while `root_a_child` stays layered on top.
+        let mut trie = store.open_direct_state_trie(EMPTY_TRIE_HASH).unwrap();
+        trie.insert(vec![0x11; 32], vec![1, 2, 3]).unwrap();
+        let (root_a, nodes_a) = trie.collect_changes_since_last_hash(&NativeCrypto);
+        trie.insert(vec![0x12; 32], vec![7, 8, 9]).unwrap();
+        let (root_a_child, nodes_a_child) = trie.collect_changes_since_last_hash(&NativeCrypto);
+        let block_a = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: root_a,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let hash_a = block_a.hash();
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: nodes_a,
+                    storage_updates: Vec::new(),
+                    blocks: vec![block_a],
+                    receipts: vec![(hash_a, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: None,
+                    wait_for_flush: true,
+                },
+                EMPTY_TRIE_HASH,
+            )
+            .unwrap();
+        let block_a_child = Block::new(
+            BlockHeader {
+                number: 2,
+                parent_hash: hash_a,
+                state_root: root_a_child,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let hash_a_child = block_a_child.hash();
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: nodes_a_child,
+                    storage_updates: Vec::new(),
+                    blocks: vec![block_a_child],
+                    receipts: vec![(hash_a_child, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                root_a,
+            )
+            .unwrap();
+        assert!(!store.is_state_in_layer_cache(root_a).unwrap());
+        assert_eq!(
+            store.trie_cache.read().unwrap().last_committed_root(),
+            Some(root_a)
+        );
+        assert!(store.has_state_root(root_a).unwrap());
+        assert!(store.has_state_root(root_a_child).unwrap());
+
+        // Simulate snap recovery replacing the on-disk state trie directly via
+        // `open_direct_state_trie`: the old `root_a` (and its uncommitted descendant) must no
+        // longer report reachable.
+        let mut direct = store.open_direct_state_trie(EMPTY_TRIE_HASH).unwrap();
+        direct.insert(vec![0x22; 32], vec![4, 5, 6]).unwrap();
+        let root_b = direct.hash(&NativeCrypto).unwrap();
+        assert_ne!(root_a, root_b);
+        assert_eq!(store.trie_cache.read().unwrap().last_committed_root(), None);
+        assert!(
+            !store.has_state_root(root_a).unwrap(),
+            "old disk root must not remain reachable after direct disk trie replacement"
+        );
+        assert!(
+            !store.has_state_root(root_a_child).unwrap(),
+            "descendant of replaced disk root must not remain reachable"
+        );
+        assert!(store.has_state_root(root_b).unwrap());
     }
 }

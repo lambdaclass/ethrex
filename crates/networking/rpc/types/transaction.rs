@@ -60,8 +60,7 @@ impl RpcTransaction {
         block_hash: Option<BlockHash>,
         transaction_index: Option<usize>,
     ) -> Result<Self, RpcErr> {
-        let from = tx.sender(&NativeCrypto)?;
-        let hash = tx.hash(&NativeCrypto);
+        let (from, hash) = tx.sender_and_hash(&NativeCrypto)?;
         let transaction_index = transaction_index.map(|n| n as u64);
         Ok(RpcTransaction {
             tx,

@@ -14,9 +14,52 @@ use rustc_hash::{FxHashMap, FxHashSet};
 #[derive(Debug, Clone)]
 pub struct BufferedBlock {
     pub header: BlockHeader,
-    pub body: BlockBody,
+    pub body: ethrex_common::types::VerifiedBlockBody,
     pub number: BlockNumber,
     pub receipts: Vec<Receipt>,
+}
+
+/// Crate-sealed pairing of a block's header, immutable [`ethrex_common::types::VerifiedBlockBody`],
+/// and exact verified canonical transaction hashes, constructible only from a sealed
+/// [`ethrex_common::types::DecodedBlock`] / [`ethrex_common::types::SealedBlock`] or by sealing
+/// a raw block with [`NativeCrypto`].
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedBlockWithTxHashes {
+    header: BlockHeader,
+    body: ethrex_common::types::VerifiedBlockBody,
+}
+
+impl VerifiedBlockWithTxHashes {
+    pub(crate) fn from_decoded(decoded: ethrex_common::types::DecodedBlock) -> Self {
+        let header_hash = decoded.block().hash();
+        let (header, body) = decoded.into_storage_parts(&NativeCrypto);
+        let _ = header.hash.set(header_hash);
+        Self { header, body }
+    }
+
+    pub(crate) fn from_sealed(sealed: ethrex_common::types::SealedBlock) -> Self {
+        let header_hash = sealed.block().hash();
+        let (header, body) = sealed.into_storage_parts(&NativeCrypto);
+        let _ = header.hash.set(header_hash);
+        Self { header, body }
+    }
+
+    pub(crate) fn from_block(block: Block) -> Self {
+        Self::from_sealed(ethrex_common::types::SealedBlock::new(block))
+    }
+
+    pub(crate) fn header(&self) -> &BlockHeader {
+        &self.header
+    }
+
+    pub(crate) fn hash(&self) -> BlockHash {
+        self.header.hash()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BufferedEntry {
+    block: Arc<BufferedBlock>,
 }
 
 /// Compact storage for transaction locations in [`BlockDataBuffer`].
@@ -74,7 +117,7 @@ impl TxLocations {
 /// a brief write lock without cloning the buffer.
 #[derive(Debug, Clone)]
 pub struct BlockDataBuffer {
-    by_hash: FxHashMap<BlockHash, Arc<BufferedBlock>>,
+    by_hash: FxHashMap<BlockHash, BufferedEntry>,
     by_number: FxHashMap<BlockNumber, Vec<BlockHash>>,
     tx_index: FxHashMap<H256, TxLocations>,
     /// Content-addressed code introduced by buffered blocks, with the block
@@ -118,14 +161,32 @@ impl BlockDataBuffer {
         receipts: Vec<Receipt>,
         codes: Vec<(H256, Code)>,
     ) -> Option<(BlockHash, Vec<H256>)> {
-        let hash = block.hash();
-        let number = block.header.number;
+        self.insert_verified(
+            VerifiedBlockWithTxHashes::from_block(block),
+            receipts,
+            codes,
+        )
+    }
+
+    /// Crate-private insertion path taking a [`VerifiedBlockWithTxHashes`] constructed either
+    /// from a sealed [`ethrex_common::types::DecodedBlock`] or by hashing that exact block
+    /// outside storage locks.
+    pub(crate) fn insert_verified(
+        &mut self,
+        verified: VerifiedBlockWithTxHashes,
+        receipts: Vec<Receipt>,
+        codes: Vec<(H256, Code)>,
+    ) -> Option<(BlockHash, Vec<H256>)> {
+        let VerifiedBlockWithTxHashes { header, body } = verified;
+        let hash = header.hash();
+        let number = header.number;
         if self.by_hash.contains_key(&hash) {
             return None; // duplicate guard
         }
-        for (index, tx) in block.body.transactions.iter().enumerate() {
+        debug_assert_eq!(body.tx_hashes().len(), body.transactions.len());
+        for (index, &tx_hash) in body.tx_hashes().iter().enumerate() {
             let loc = (number, hash, index as u64);
-            match self.tx_index.entry(tx.hash(&NativeCrypto)) {
+            match self.tx_index.entry(tx_hash) {
                 std::collections::hash_map::Entry::Vacant(e) => {
                     e.insert(TxLocations::One(loc));
                 }
@@ -142,15 +203,16 @@ impl BlockDataBuffer {
             }
         }
         self.by_number.entry(number).or_default().push(hash);
-        let Block { header, body } = block;
         self.by_hash.insert(
             hash,
-            Arc::new(BufferedBlock {
-                header,
-                body,
-                number,
-                receipts,
-            }),
+            BufferedEntry {
+                block: Arc::new(BufferedBlock {
+                    header,
+                    body,
+                    number,
+                    receipts,
+                }),
+            },
         );
         self.unflushed.push_back(hash);
         Some((hash, inserted_codes))
@@ -160,15 +222,15 @@ impl BlockDataBuffer {
     /// the batch to the persist worker failed, without advancing `flushed_upto`.
     pub fn rollback_staged(&mut self, staged: &[(BlockHash, Vec<H256>)]) {
         for (h, code_hashes) in staged {
-            if let Some(b) = self.by_hash.remove(h) {
-                if let Some(v) = self.by_number.get_mut(&b.number) {
+            if let Some(entry) = self.by_hash.remove(h) {
+                let number = entry.block.number;
+                if let Some(v) = self.by_number.get_mut(&number) {
                     v.retain(|x| x != h);
                     if v.is_empty() {
-                        self.by_number.remove(&b.number);
+                        self.by_number.remove(&number);
                     }
                 }
-                for tx in b.body.transactions.iter() {
-                    let tx_hash = tx.hash(&NativeCrypto);
+                for &tx_hash in entry.block.body.tx_hashes().iter() {
                     let empty = self
                         .tx_index
                         .get_mut(&tx_hash)
@@ -186,15 +248,17 @@ impl BlockDataBuffer {
     }
 
     pub fn get_header(&self, hash: &BlockHash) -> Option<BlockHeader> {
-        self.by_hash.get(hash).map(|b| b.header.clone())
+        self.by_hash.get(hash).map(|e| e.block.header.clone())
     }
 
     pub fn get_buffered_block(&self, hash: &BlockHash) -> Option<Arc<BufferedBlock>> {
-        self.by_hash.get(hash).cloned()
+        self.by_hash.get(hash).map(|e| Arc::clone(&e.block))
     }
 
     pub fn get_body(&self, hash: &BlockHash) -> Option<BlockBody> {
-        self.by_hash.get(hash).map(|b| b.body.clone())
+        self.by_hash
+            .get(hash)
+            .map(|e| e.block.body.cloned_body_seeded())
     }
 
     /// The transaction at `index` of a buffered block's body: `None` if the block
@@ -202,21 +266,33 @@ impl BlockDataBuffer {
     pub fn get_transaction(&self, hash: &BlockHash, index: usize) -> Option<Option<Transaction>> {
         self.by_hash
             .get(hash)
-            .map(|b| b.body.transactions.get(index).cloned())
+            .map(|e| e.block.body.cloned_transaction_seeded(index))
     }
 
     pub fn get_number(&self, hash: &BlockHash) -> Option<BlockNumber> {
-        self.by_hash.get(hash).map(|b| b.number)
+        self.by_hash.get(hash).map(|e| e.block.number)
+    }
+
+    /// Returns the shared buffered block and its pre-verified transaction hashes when `hash` is
+    /// currently buffered, allowing callers to clone header/body fields after releasing the
+    /// buffer lock and avoiding re-encoding/rehashing transactions on post-FCU mempool eviction.
+    pub fn get_buffered_block_with_tx_hashes(
+        &self,
+        hash: &BlockHash,
+    ) -> Option<(Arc<BufferedBlock>, Arc<[H256]>)> {
+        self.by_hash
+            .get(hash)
+            .map(|e| (Arc::clone(&e.block), Arc::clone(e.block.body.tx_hashes())))
     }
 
     pub fn get_receipt(&self, hash: &BlockHash, index: u64) -> Option<Receipt> {
         self.by_hash
             .get(hash)
-            .and_then(|b| b.receipts.get(index as usize).cloned())
+            .and_then(|e| e.block.receipts.get(index as usize).cloned())
     }
 
     pub fn get_receipts(&self, hash: &BlockHash) -> Option<Vec<Receipt>> {
-        self.by_hash.get(hash).map(|b| b.receipts.clone())
+        self.by_hash.get(hash).map(|e| e.block.receipts.clone())
     }
 
     pub fn get_code(&self, code_hash: &H256) -> Option<Code> {
@@ -243,9 +319,26 @@ impl BlockDataBuffer {
         let mut out: Vec<Arc<BufferedBlock>> = self
             .unflushed
             .iter()
-            .filter_map(|h| self.by_hash.get(h).cloned())
+            .filter_map(|h| self.by_hash.get(h).map(|e| Arc::clone(&e.block)))
             .collect();
         out.sort_by_key(|b| b.number);
+        out
+    }
+
+    /// Like [`Self::flushable`], also returning each block's paired verified transaction hashes
+    /// so the disk flusher avoids re-encoding or consulting caller-writable `cached_canonical`
+    /// cells (splicing any pre-encoded bytes carried on `BufferedBlock::body`).
+    pub(crate) fn flushable_with_tx_hashes(&self) -> Vec<(Arc<BufferedBlock>, Arc<[H256]>)> {
+        let mut out = self
+            .unflushed
+            .iter()
+            .filter_map(|h| {
+                self.by_hash
+                    .get(h)
+                    .map(|e| (Arc::clone(&e.block), Arc::clone(e.block.body.tx_hashes())))
+            })
+            .collect::<Vec<_>>();
+        out.sort_by_key(|(b, _)| b.number);
         out
     }
 
@@ -274,15 +367,15 @@ impl BlockDataBuffer {
     ) {
         self.set_flushed_upto(new_flushed_upto);
         for h in flushed_hashes {
-            if let Some(b) = self.by_hash.remove(h) {
-                if let Some(v) = self.by_number.get_mut(&b.number) {
+            if let Some(entry) = self.by_hash.remove(h) {
+                let number = entry.block.number;
+                if let Some(v) = self.by_number.get_mut(&number) {
                     v.retain(|x| x != h);
                     if v.is_empty() {
-                        self.by_number.remove(&b.number);
+                        self.by_number.remove(&number);
                     }
                 }
-                for tx in b.body.transactions.iter() {
-                    let tx_hash = tx.hash(&NativeCrypto);
+                for &tx_hash in entry.block.body.tx_hashes().iter() {
                     let empty = self
                         .tx_index
                         .get_mut(&tx_hash)
@@ -305,7 +398,7 @@ impl BlockDataBuffer {
         let drop_hashes: Vec<BlockHash> = self
             .by_hash
             .iter()
-            .filter(|(_, b)| b.number <= new_flushed_upto)
+            .filter(|(_, entry)| entry.block.number <= new_flushed_upto)
             .map(|(h, _)| *h)
             .collect();
         let drop_codes: Vec<H256> = self
@@ -399,5 +492,108 @@ mod tests {
         assert!(buf.get_code(&shared_code).is_some());
         assert_eq!(buf.get_tx_locations(&tx_hash), vec![(5, existing_hash, 0)]);
         assert_eq!(buf.flushed_upto(), 0);
+    }
+
+    #[test]
+    fn verified_from_block_normalizes_stale_tx_canonical_cache() {
+        use ethrex_common::types::EIP1559Transaction;
+        use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+
+        let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            nonce: 1,
+            ..Default::default()
+        });
+        // Prime public canonical/hash caches before mutating fields in place.
+        let old_hash = tx.hash(&NativeCrypto);
+        let _old_rlp = tx.encode_to_vec();
+        if let Transaction::EIP1559Transaction(inner) = &mut tx {
+            inner.nonce = 42;
+        }
+
+        let expected = Transaction::EIP1559Transaction(EIP1559Transaction {
+            nonce: 42,
+            ..Default::default()
+        });
+        let expected_hash = expected.hash(&NativeCrypto);
+        assert_ne!(old_hash, expected_hash);
+
+        let block = dummy_block(12, 1, vec![tx]);
+        let verified = VerifiedBlockWithTxHashes::from_block(block);
+        assert_eq!(verified.body.tx_hashes().as_ref(), &[expected_hash]);
+        assert_eq!(
+            verified.body.transactions[0].hash(&NativeCrypto),
+            expected_hash
+        );
+        // P2-5: Even if a consumer inspects the shared `Arc<BufferedBlock>` via
+        // `get_buffered_block` and pokes a poisoned `cached_canonical` onto an unseeded typed tx,
+        // verified body serialization ignores it and stays in lockstep with `tx_hashes`.
+        let block_hash = verified.hash();
+        let mut buf = BlockDataBuffer::new();
+        buf.insert_verified(verified, vec![], vec![]);
+        let shared = buf.get_buffered_block(&block_hash).unwrap();
+        if let Transaction::EIP1559Transaction(ref inner) = shared.body.transactions[0] {
+            let _ = inner.cached_canonical.set(vec![0x02, 0xc0]);
+            let _ = inner.inner_hash.set(H256::repeat_byte(0xaa));
+            let _ = inner
+                .sender_cache
+                .set(ethrex_common::Address::repeat_byte(0xbb));
+        }
+        assert_eq!(
+            shared.body.transactions[0].hash(&NativeCrypto),
+            expected_hash,
+            "shared BufferedBlock transaction hash must ignore caller-poked inner_hash"
+        );
+        assert_eq!(
+            shared.body.transactions[0].encode_to_vec(),
+            expected.encode_to_vec(),
+            "shared BufferedBlock transaction encoding must ignore caller-poked cached_canonical"
+        );
+        let read_tx = buf
+            .get_transaction(&block_hash, 0)
+            .expect("buffered block")
+            .expect("tx 0");
+        assert!(
+            !read_tx.is_verified_digest_uncached(),
+            "get_transaction must lazily seed inline snapshot digest from verified tx_hashes"
+        );
+        assert_eq!(
+            read_tx.hash(&NativeCrypto),
+            expected_hash,
+            "get_transaction must agree with the verified tx_index even after public-cell pokes"
+        );
+        assert_eq!(
+            read_tx.encode_to_vec(),
+            expected.encode_to_vec(),
+            "get_transaction encoding must ignore caller-poked cached_canonical"
+        );
+        let read_body = buf.get_body(&block_hash).expect("buffered body");
+        assert_eq!(
+            read_body.transactions[0].hash(&NativeCrypto),
+            expected_hash,
+            "get_body must agree with the verified tx_index even after public-cell pokes"
+        );
+        let flushable = buf.flushable_with_tx_hashes();
+        let (flushed_block, flushed_hashes) = &flushable[0];
+        assert_eq!(flushed_hashes.as_ref(), &[expected_hash]);
+        assert!(
+            flushed_block.body.has_preencoded(),
+            "sealed typed-tx import should carry deferred canonical bytes for zero-reencode flush"
+        );
+        let encoded_body = flushed_block.body.encode_verified_to_vec();
+        assert_eq!(
+            encoded_body,
+            flushed_block.body.body().encode_verified_to_vec(),
+            "deferred verified body encoding must match encode_verified_to_vec byte-for-byte"
+        );
+        let decoded_body = BlockBody::decode(&encoded_body).expect("decode body");
+        assert_eq!(decoded_body.transactions[0].nonce(), 42);
+        assert_eq!(
+            decoded_body.transactions[0].hash(&NativeCrypto),
+            expected_hash
+        );
+        // Also verify `BlockBody::encode_verified_to_vec` itself ignores the poisoned cache.
+        let direct_body = BlockBody::decode(&flushed_block.body.body().encode_verified_to_vec())
+            .expect("decode direct body");
+        assert_eq!(direct_body.transactions[0].nonce(), 42);
     }
 }

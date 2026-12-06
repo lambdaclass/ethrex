@@ -1,6 +1,9 @@
 use ethrex_blockchain::{
     error::{ChainError, InvalidForkChoice},
-    fork_choice::apply_fork_choice_with_deep_reorg_given_head,
+    fork_choice::{
+        EngineForkChoiceMaintenance, EngineForkChoiceOutcome, FcuPoolMaintenanceMode,
+        apply_fork_choice_with_deep_reorg_for_engine,
+    },
     payload::{BuildPayloadArgs, create_payload},
 };
 use ethrex_common::types::{BlockHeader, ELASTICITY_MULTIPLIER};
@@ -144,7 +147,9 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
             self.payload_attributes.is_some(),
         )
         .await?;
-        if let (Some(head_block), Some(attributes)) = (head_block_opt, &self.payload_attributes) {
+        if let (Some((head_block, build_generation)), Some(attributes)) =
+            (head_block_opt, &self.payload_attributes)
+        {
             let chain_config = context.storage.get_chain_config();
             if chain_config.is_cancun_activated(attributes.timestamp) {
                 return Err(RpcErr::UnsupportedFork(
@@ -152,8 +157,18 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
                 ));
             }
             validate_attributes_v1(attributes, &head_block)?;
-            let payload_id = build_payload(attributes, context, &self.fork_choice_state, 1).await?;
-            response.set_id(payload_id);
+            if let Some(fcu_generation) = build_generation
+                && let Some(payload_id) = build_payload(
+                    attributes,
+                    context,
+                    &self.fork_choice_state,
+                    1,
+                    fcu_generation,
+                )
+                .await?
+            {
+                response.set_id(payload_id);
+            }
         }
         Ok(ForkChoiceResponseSortedKeys(response))
     }
@@ -193,7 +208,9 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
             self.payload_attributes.is_some(),
         )
         .await?;
-        if let (Some(head_block), Some(attributes)) = (head_block_opt, &self.payload_attributes) {
+        if let (Some((head_block, build_generation)), Some(attributes)) =
+            (head_block_opt, &self.payload_attributes)
+        {
             let chain_config = context.storage.get_chain_config();
             if chain_config.is_cancun_activated(attributes.timestamp) {
                 return Err(RpcErr::UnsupportedFork(
@@ -204,8 +221,18 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
             } else {
                 validate_attributes_v2_pre_shanghai(attributes, &head_block)?;
             }
-            let payload_id = build_payload(attributes, context, &self.fork_choice_state, 2).await?;
-            response.set_id(payload_id);
+            if let Some(fcu_generation) = build_generation
+                && let Some(payload_id) = build_payload(
+                    attributes,
+                    context,
+                    &self.fork_choice_state,
+                    2,
+                    fcu_generation,
+                )
+                .await?
+            {
+                response.set_id(payload_id);
+            }
         }
         Ok(ForkChoiceResponseSortedKeys(response))
     }
@@ -257,10 +284,22 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
             self.payload_attributes.is_some(),
         )
         .await?;
-        if let (Some(head_block), Some(attributes)) = (head_block_opt, &self.payload_attributes) {
+        if let (Some((head_block, build_generation)), Some(attributes)) =
+            (head_block_opt, &self.payload_attributes)
+        {
             validate_attributes_v3(attributes, &head_block, &context)?;
-            let payload_id = build_payload(attributes, context, &self.fork_choice_state, 3).await?;
-            response.set_id(payload_id);
+            if let Some(fcu_generation) = build_generation
+                && let Some(payload_id) = build_payload(
+                    attributes,
+                    context,
+                    &self.fork_choice_state,
+                    3,
+                    fcu_generation,
+                )
+                .await?
+            {
+                response.set_id(payload_id);
+            }
         }
         Ok(ForkChoiceResponseSortedKeys(response))
     }
@@ -327,10 +366,17 @@ impl TypedRpcHandler for ForkChoiceUpdatedV4 {
             self.payload_attributes.is_some(),
         )
         .await?;
-        if let (Some(head_block), Some(attributes)) = (head_block_opt, &self.payload_attributes) {
+        if let (Some((head_block, build_generation)), Some(attributes)) =
+            (head_block_opt, &self.payload_attributes)
+        {
             validate_attributes_v4(attributes, &head_block, &context)?;
-            let payload_id = build_payload_v4(attributes, context, &self.fork_choice_state).await?;
-            response.set_id(payload_id);
+            if let Some(fcu_generation) = build_generation
+                && let Some(payload_id) =
+                    build_payload_v4(attributes, context, &self.fork_choice_state, fcu_generation)
+                        .await?
+            {
+                response.set_id(payload_id);
+            }
         }
         Ok(ForkChoiceResponseSortedKeys(response))
     }
@@ -387,7 +433,7 @@ async fn handle_forkchoice(
     context: RpcApiContext,
     version: usize,
     has_payload_attributes: bool,
-) -> Result<(Option<BlockHeader>, ForkChoiceResponse), RpcErr> {
+) -> Result<(Option<(BlockHeader, Option<u64>)>, ForkChoiceResponse), RpcErr> {
     let Some(syncer) = &context.syncer else {
         return Err(RpcErr::Internal(
             "Fork choice requested but syncer is not initialized".to_string(),
@@ -460,68 +506,110 @@ async fn handle_forkchoice(
         return Ok((None, PayloadStatus::syncing().into()));
     }
 
-    // The canonical head before this update, so that an update that keeps it (one that
-    // only moves the safe or finalized block, or repeats the last one) does not notify it
-    // again. A reorg always changes the head's hash, even at the same height.
-    let previous_head_hash = context.storage.get_latest_block_header().hash();
-    match apply_fork_choice_with_deep_reorg_given_head(
+    let maintenance_mode = if has_payload_attributes {
+        FcuPoolMaintenanceMode::CallerPayloadBuild
+    } else {
+        FcuPoolMaintenanceMode::DeferredHash
+    };
+    // Publish `set_synced` and `newHeads` inside the serialized FCU commit hook under
+    // `Store::lock_fcu` (comparing against the previous canonical head read under the same
+    // lock) so events never arrive out of commit order and cancellation mid-commit cannot
+    // drop a head notification.
+    let blockchain_for_hook = std::sync::Arc::clone(&context.blockchain);
+    let ws_for_hook = context.ws.clone();
+    let on_committed = Box::new(
+        move |committed_head: &BlockHeader,
+              previous_head_hash: Option<ethrex_common::types::BlockHash>| {
+            // Marked before newHeads goes out, so a subscriber that asks eth_syncing as soon
+            // as it hears of the first head already finds the node synced.
+            blockchain_for_hook.set_synced();
+            if let Some(ws) = &ws_for_hook
+                && previous_head_hash != Some(committed_head.hash())
+            {
+                let _ = ws.subscription_manager.new_head(committed_head.clone());
+            }
+        },
+    );
+    match apply_fork_choice_with_deep_reorg_for_engine(
         &context.blockchain,
         fork_choice_state.head_block_hash,
         head_block,
         fork_choice_state.safe_block_hash,
         fork_choice_state.finalized_block_hash,
+        maintenance_mode,
+        Some(on_committed),
     )
     .await
     {
-        Ok(head) => {
-            // Fork Choice was succesful, the node is up to date with the current chain.
-            // Marked before newHeads goes out, so a subscriber that asks eth_syncing as soon
-            // as it hears of the first head already finds the node synced.
-            context.blockchain.set_synced();
-            // Notify all eth_subscribe("newHeads") subscribers as soon as a new head is
-            // canonical, before the mempool housekeeping below reads the block back.
-            if let Some(ws) = &context.ws
-                && head.hash() != previous_head_hash
-            {
-                let _ = ws.subscription_manager.new_head(head.clone());
-            }
-            // Capture the post-transition generation (invalidating again in case a concurrent
-            // FCU raced) before scheduling background mempool housekeeping for this head.
-            let fcu_generation = context.blockchain.invalidate_fcu_pool_maintenance();
-            // Without a payload to build on this head, reading its block and removing its
-            // transactions from the pool are left to the background housekeeping too, so
-            // the response waits for neither. A failure there is logged, not answered.
-            if !has_payload_attributes {
-                context
-                    .blockchain
-                    .enqueue_fcu_pool_maintenance_by_hash(fcu_generation, head.hash());
-                return Ok((
-                    Some(head),
-                    ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
-                        fork_choice_state.head_block_hash,
-                    )),
-                ));
-            }
+        Ok(EngineForkChoiceOutcome { head, maintenance }) => {
+            let (fcu_generation, maintenance_guard) = match maintenance {
+                // Without a payload to build on this head, reading its block and removing its
+                // transactions from the pool were already scheduled atomically in the FCU
+                // commit hook under `Store::lock_fcu`, so the response waits for neither.
+                EngineForkChoiceMaintenance::ScheduledInCommitHook => {
+                    return Ok((
+                        None,
+                        ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
+                            fork_choice_state.head_block_hash,
+                        )),
+                    ));
+                }
+                EngineForkChoiceMaintenance::CallerPayloadBuild { generation, guard } => {
+                    (generation, guard)
+                }
+            };
             // Remove included transactions from the mempool after we accept the fork choice
             // TODO(#797): The remove of transactions from the mempool could be incomplete (i.e. REORGS)
-            match context.storage.get_block_by_hash(head.hash()).await {
-                Ok(Some(block)) => {
-                    // Remove executed transactions from mempool under a single write lock.
-                    context
+            let build_target = match context
+                .storage
+                .get_header_and_tx_hashes_by_hash(head.hash())
+                .await
+            {
+                Ok(Some((head_header, tx_hashes))) => {
+                    // Remove executed transactions from mempool under a single write lock,
+                    // guarded by the FCU generation assigned in the commit hook so a
+                    // superseded FCU can never evict transactions after a newer reorg. If a
+                    // concurrent FCU commit is momentarily in flight, await its outcome
+                    // asynchronously before starting payload building so a rolled-back commit
+                    // cannot leave already-mined transactions in the builder's snapshot.
+                    let target = if let Some(active_generation) = context
                         .blockchain
-                        .remove_block_transactions_from_pool(&block)?;
-                    // Run full-pool stale-nonce pruning and EIP-8141 frame-tx revalidation
-                    // on a single bounded latest-head background worker (generation-guarded
-                    // against reorgs) so FCU responds immediately without awaiting full-pool
-                    // RocksDB batch reads or EVM frame re-simulations.
-                    context
-                        .blockchain
-                        .enqueue_fcu_pool_maintenance(fcu_generation, block);
+                        .wait_and_remove_tx_hashes_from_pool_for_generation(
+                            head_header.hash(),
+                            &tx_hashes,
+                            fcu_generation,
+                        )
+                        .await?
+                    {
+                        // Run full-pool stale-nonce pruning and EIP-8141 frame-tx revalidation
+                        // on a single bounded latest-head background worker (generation-guarded
+                        // against reorgs) so FCU responds immediately without awaiting full-pool
+                        // RocksDB batch reads or EVM frame re-simulations.
+                        context
+                            .blockchain
+                            .enqueue_fcu_pool_maintenance(active_generation, head_header);
+                        Some((head, Some(active_generation)))
+                    } else {
+                        // A newer fork choice superseded `fcu_generation`: still return the
+                        // committed `head` so payload-attribute validation runs and rejects
+                        // invalid attributes, while passing `None` for the generation so we skip
+                        // starting a superseded payload build.
+                        Some((head, None))
+                    };
+                    maintenance_guard.disarm();
+                    target
                 }
                 Ok(None) => {
+                    maintenance_guard.disarm();
                     warn!(
                         "Couldn't get block by hash to remove transactions from the mempool. This is expected in a reconstruted network"
-                    )
+                    );
+                    let active_generation = context
+                        .blockchain
+                        .wait_is_fcu_generation_active_for_head(head.hash(), fcu_generation)
+                        .await
+                        .then_some(fcu_generation);
+                    Some((head, active_generation))
                 }
                 Err(_) => {
                     return Err(RpcErr::Internal(
@@ -532,7 +620,7 @@ async fn handle_forkchoice(
             };
 
             Ok((
-                Some(head),
+                build_target,
                 ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
                     fork_choice_state.head_block_hash,
                 )),
@@ -592,6 +680,10 @@ async fn handle_forkchoice(
                         last_valid_hash,
                         InvalidForkChoice::InvalidAncestor(last_valid_hash).to_string(),
                     ))
+                }
+                InvalidForkChoice::StoreError(err) => {
+                    warn!("Internal storage error during fork choice update: {err}");
+                    return Err(RpcErr::Internal(err.to_string()));
                 }
                 reason => {
                     warn!(
@@ -692,7 +784,15 @@ async fn build_payload(
     context: RpcApiContext,
     fork_choice_state: &ForkChoiceState,
     version: u8,
-) -> Result<u64, RpcErr> {
+    fcu_generation: u64,
+) -> Result<Option<u64>, RpcErr> {
+    if !context
+        .blockchain
+        .wait_is_fcu_generation_active_for_head(fork_choice_state.head_block_hash, fcu_generation)
+        .await
+    {
+        return Ok(None);
+    }
     let args = BuildPayloadArgs {
         parent: fork_choice_state.head_block_hash,
         timestamp: attributes.timestamp,
@@ -720,11 +820,11 @@ async fn build_payload(
         // so the only errors that may be returned are internal storage errors
         Err(error) => return Err(RpcErr::Internal(error.to_string())),
     };
-    context
+    let started = context
         .blockchain
-        .initiate_payload_build(payload, payload_id)
+        .initiate_payload_build_for_generation(payload, payload_id, fcu_generation)
         .await;
-    Ok(payload_id)
+    Ok(started.then_some(payload_id))
 }
 
 pub(crate) fn parse_v4(
@@ -803,7 +903,15 @@ async fn build_payload_v4(
     attributes: &PayloadAttributesV4,
     context: RpcApiContext,
     fork_choice_state: &ForkChoiceState,
-) -> Result<u64, RpcErr> {
+    fcu_generation: u64,
+) -> Result<Option<u64>, RpcErr> {
+    if !context
+        .blockchain
+        .wait_is_fcu_generation_active_for_head(fork_choice_state.head_block_hash, fcu_generation)
+        .await
+    {
+        return Ok(None);
+    }
     // execution-apis#796: use the CL-supplied target gas limit (required on V4).
     let gas_ceil = attributes.target_gas_limit;
     let args = BuildPayloadArgs {
@@ -833,11 +941,11 @@ async fn build_payload_v4(
         Err(ChainError::EvmError(error)) => return Err(error.into()),
         Err(error) => return Err(RpcErr::Internal(error.to_string())),
     };
-    context
+    let started = context
         .blockchain
-        .initiate_payload_build(payload, payload_id)
+        .initiate_payload_build_for_generation(payload, payload_id, fcu_generation)
         .await;
-    Ok(payload_id)
+    Ok(started.then_some(payload_id))
 }
 
 #[cfg(test)]
@@ -1023,7 +1131,20 @@ mod tests {
             },
         );
         let head = block.hash();
-        store.add_block(block).await.unwrap();
+        store
+            .store_block_updates_with_parent_state_root(
+                ethrex_storage::UpdateBatch {
+                    account_updates: Vec::new(),
+                    storage_updates: Vec::new(),
+                    blocks: vec![block],
+                    receipts: vec![(head, Vec::new())],
+                    code_updates: Vec::new(),
+                    commit_depth: None,
+                    wait_for_flush: true,
+                },
+                genesis.state_root,
+            )
+            .unwrap();
         let context = default_context_with_storage(store).await;
         let sender = Address::repeat_byte(0x5e);
         context

@@ -83,12 +83,12 @@ use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
     AccountInfo, AccountState, AccountUpdate, BalSynthesisItem, Block, BlockHash, BlockHeader,
-    BlockNumber, Code, Transaction, WrappedEIP4844Transaction, synthesize_bal_updates,
-    validate_block_body,
+    BlockNumber, Code, DecodedBlock, SealedBlock, Transaction, WrappedEIP4844Transaction,
+    synthesize_bal_updates,
 };
 use ethrex_common::types::{EIP7702_DELEGATED_CODE_LEN, is_eip7702_delegation};
 use ethrex_common::types::{ELASTICITY_MULTIPLIER, P2PTransaction};
-use ethrex_common::types::{Fork, MempoolTransaction};
+use ethrex_common::types::{Fork, VerifiedTransaction};
 use ethrex_common::utils::keccak;
 use ethrex_common::validate_block_access_list_size;
 use ethrex_common::{Address, H256, U256};
@@ -428,7 +428,7 @@ pub struct Blockchain {
     /// and journal pruning in `forkchoice_update_inner` defers until the apply
     /// pass clears it. Managed via [`enter_reorg`](Self::enter_reorg) which
     /// returns a [`ReorgGuard`] RAII that clears the flag on drop.
-    reorg_in_progress: AtomicBool,
+    reorg_in_progress: Arc<AtomicBool>,
     /// Configuration options for blockchain behavior.
     pub options: BlockchainOptions,
     /// Cache of recently built payloads.
@@ -451,23 +451,69 @@ pub struct Blockchain {
     /// Account states and storage slots kept across blocks at the state after the last block
     /// applied to it; see [`FlatStateCache`].
     flat_state: Arc<FlatStateCache>,
+    /// Bounds concurrent active blocking payload builds to `MAX_PAYLOADS` (permits reclaimed
+    /// immediately on cancellation/eviction).
+    payload_build_permits: Arc<tokio::sync::Semaphore>,
+    /// Bounds total queued + running payload-build closures in Tokio's blocking pool (even under
+    /// sustained cancellation while the blocking pool is saturated).
+    payload_blocking_submissions: Arc<tokio::sync::Semaphore>,
     /// Single bounded latest-head coalesced worker for post-FCU mempool housekeeping
     /// (`remove_stale_txs` + EIP-8141 frame-tx revalidation), keeping full-pool scans off
     /// the synchronous `engine_forkchoiceUpdated` response path.
-    fcu_maintenance: FcuPoolMaintenance,
+    fcu_maintenance: Arc<FcuPoolMaintenance>,
+    /// Refreshes `METRICS_REORG` overlay gauges immediately when deep-reorg reconciliation
+    /// commits and clears the overlay on the store's persist thread.
+    #[cfg(feature = "metrics")]
+    _reorg_overlay_metrics_listener: ethrex_storage::TrieCommitListenerGuard,
+}
+
+/// Result of a non-blocking, generation-guarded inline FCU transaction removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FcuTxRemovalOutcome {
+    /// Transactions were removed for `expected_generation`.
+    Removed,
+    /// A newer FCU already committed; transactions were left untouched.
+    Superseded,
+    /// A newer FCU commit is currently in flight; caller should not block an async worker
+    /// on the DB commit and may defer maintenance to the background worker instead.
+    CommitInFlight,
 }
 
 #[derive(Default)]
-struct FcuMaintenanceState {
+pub(crate) struct FcuMaintenanceState {
     generation: u64,
+    /// Canonical head hash committed by the most recent FCU transition (cleared on untagged
+    /// invalidation). Allows a payload-building FCU caller to still perform inline removal for
+    /// its head if a duplicate FCU repeated the same head without changing canonical tip.
+    committed_head: Option<BlockHash>,
+    /// True while a fork-choice commit is in flight under `Store::lock_fcu`.
+    /// Evictions wait on `commit_condvar` while this is true so no stale worker can evict
+    /// mempool transactions after `latest_block_header` flips to the incoming head, while
+    /// a failed commit clears `committing` without bumping `generation` or discarding
+    /// pending maintenance for the still-canonical head.
+    committing: bool,
     pending: Option<(u64, FcuMaintenanceWork)>,
     running: bool,
 }
 
+impl FcuMaintenanceState {
+    pub(crate) fn is_committing(&self) -> bool {
+        self.committing
+    }
+
+    pub(crate) fn matches_generation_or_head(
+        &self,
+        head_hash: BlockHash,
+        expected_generation: u64,
+    ) -> bool {
+        self.generation == expected_generation || self.committed_head == Some(head_hash)
+    }
+}
+
 /// The new head a post-FCU mempool housekeeping pass runs for.
 pub(crate) enum FcuMaintenanceWork {
-    /// The head block, whose transactions the FCU already removed from the pool.
-    Block(Box<Block>),
+    /// The head block's header, whose transactions the FCU already removed from the pool.
+    Header(Box<BlockHeader>),
     /// The head block's hash: the pass reads the block and removes its transactions from
     /// the pool first, so the FCU answers without reading the body or locking the pool.
     ///
@@ -484,9 +530,160 @@ pub(crate) enum FcuMaintenanceWork {
 }
 
 #[derive(Default)]
-struct FcuPoolMaintenance {
+pub(crate) struct FcuPoolMaintenance {
     eviction_lock: std::sync::Mutex<()>,
     state: std::sync::Mutex<FcuMaintenanceState>,
+    commit_condvar: std::sync::Condvar,
+    commit_notify: tokio::sync::Notify,
+}
+
+impl FcuPoolMaintenance {
+    pub(crate) fn commit_notify(&self) -> &tokio::sync::Notify {
+        &self.commit_notify
+    }
+
+    pub(crate) fn lock_state(&self) -> std::sync::MutexGuard<'_, FcuMaintenanceState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_eviction(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.eviction_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wakes synchronous waiters parked on `commit_condvar` (e.g. an evicted payload builder
+    /// waiting inside `remove_transaction_from_pool_for_parent_head`) after their cancellation
+    /// token is signalled. Acquires and drops `self.state` before notifying so no waiter can miss
+    /// the wakeup between checking cancellation under `self.state` and entering `wait_timeout`.
+    pub(crate) fn wake_commit_waiters(&self) {
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.commit_condvar.notify_all();
+    }
+
+    /// Fences concurrent mempool evictions while a fork-choice DB commit is in flight
+    /// (called under `Store::lock_fcu`). Any in-flight eviction completes before this
+    /// returns; subsequent evictions wait until either [`Self::finish_commit`] or
+    /// [`Self::abort_commit`] runs in the commit hook.
+    pub(crate) fn begin_commit(&self) {
+        let _evict = self.lock_eviction();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.committing = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_committing(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .committing
+    }
+
+    /// Completes a failed fork-choice commit without advancing `generation` or dropping
+    /// pending maintenance for the previous canonical head, unblocking any waiting
+    /// evictions.
+    pub(crate) fn abort_commit(&self) {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.committing = false;
+            self.commit_condvar.notify_all();
+        }
+        self.commit_notify.notify_waiters();
+    }
+
+    /// Completes a successful fork-choice commit: advances `generation`, records `head_hash`,
+    /// drops any stale pending work, optionally enqueues new work for the committed head
+    /// atomically under `state`, clears `committing`, unblocks waiting evictions (which will now
+    /// see the newer generation and skip unless targeting the same canonical head), and returns
+    /// the assigned generation.
+    pub(crate) fn finish_commit(
+        &self,
+        head_hash: Option<BlockHash>,
+        enqueue: Option<(&Arc<Blockchain>, FcuMaintenanceWork)>,
+    ) -> u64 {
+        let (generation, spawn_blockchain) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.committing = false;
+            state.generation = state.generation.wrapping_add(1);
+            state.committed_head = head_hash;
+            let generation = state.generation;
+            state.pending = None;
+            let spawn_blockchain = if let Some((blockchain, work)) = enqueue {
+                state.pending = Some((generation, work));
+                if state.running {
+                    None
+                } else {
+                    state.running = true;
+                    Some(Arc::clone(blockchain))
+                }
+            } else {
+                None
+            };
+            self.commit_condvar.notify_all();
+            (generation, spawn_blockchain)
+        };
+        self.commit_notify.notify_waiters();
+        if let Some(blockchain) = spawn_blockchain {
+            spawn_fcu_maintenance_worker(blockchain);
+        }
+        generation
+    }
+}
+
+fn spawn_fcu_maintenance_worker(blockchain: Arc<Blockchain>) {
+    // Ensure `running` resets if the runtime shuts down or thread spawn fails before the
+    // worker loop starts.
+    struct RunningResetGuard {
+        maintenance: Arc<FcuPoolMaintenance>,
+        disarmed: bool,
+    }
+    impl RunningResetGuard {
+        fn disarm(mut self) {
+            self.disarmed = true;
+        }
+    }
+    impl Drop for RunningResetGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let mut state = self
+                    .maintenance
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.running = false;
+            }
+        }
+    }
+    let reset_guard = RunningResetGuard {
+        maintenance: Arc::clone(&blockchain.fcu_maintenance),
+        disarmed: false,
+    };
+    let task = move || {
+        reset_guard.disarm();
+        blockchain.run_fcu_pool_maintenance_loop();
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(task);
+    } else if let Err(err) = std::thread::Builder::new()
+        .name("fcu-pool-maint".to_string())
+        .spawn(task)
+    {
+        warn!("Failed to spawn FCU mempool maintenance thread: {err}");
+    }
 }
 
 impl std::fmt::Debug for FcuPoolMaintenance {
@@ -528,7 +725,7 @@ const SPECULATIVE_TRIE_CHUNK_ACCOUNTS: usize = 32;
 
 #[cfg(feature = "rayon")]
 fn dispatch_trie_warm_job(
-    storage: Store,
+    storage: ethrex_storage::TriePrefetchHandle,
     slots: Vec<(Address, H256)>,
     accounts: Vec<Address>,
     storage_depths: std::ops::RangeInclusive<usize>,
@@ -554,40 +751,538 @@ fn dispatch_trie_warm_job(
 }
 
 #[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_FAILED_RETRIES: u32 = 2;
+#[cfg(feature = "rayon")]
+const MAX_SEEDED_HINT_REVALIDATIONS: u32 = 2;
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_OVERLAP_REQUEUES: u32 = 2;
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_COMMIT_REPLAYS: u32 = 2;
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_COMMIT_WAKEUPS: u32 = 8;
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES: u32 = 4;
+#[cfg(feature = "rayon")]
+const MAX_SPECULATIVE_RETRY_TIMER_ENTRIES: usize = 64;
+
+#[cfg(feature = "rayon")]
+struct SeededTrieHintsState {
+    /// Weak reference so queued `warm-bg` closures and commit watchers never retain dirty-key
+    /// summaries past the block's execution lifetime. Strong ownership lives in the block-scoped
+    /// execution frame.
+    hints: std::sync::Weak<Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>>,
+    coinbase: Address,
+    collected_gen: u64,
+    revalidations: u32,
+}
+
+#[cfg(feature = "rayon")]
 #[derive(Default)]
 struct SpeculativeTrieBatchState {
+    /// Monotonic block-wide admission sets capping total distinct keys submitted for I/O per
+    /// block (`MAX_SPECULATIVE_TRIE_SLOTS` / `MAX_SPECULATIVE_TRIE_ACCOUNTS`). Capacity is
+    /// released only for work rejected *before* dispatch (`enqueued == false`), never after I/O
+    /// has been issued.
     /// Seeded: contracts control raw storage slot keys.
-    seen_slots: SeededHashSet<(Address, H256)>,
-    seen_accounts: SeededHashSet<Address>,
-    pending_slots: Vec<(Address, H256)>,
-    pending_accounts: Vec<Address>,
+    admitted_slots: SeededHashSet<(Address, H256)>,
+    admitted_accounts: SeededHashSet<Address>,
+    /// Generation-local coverage of keys whose sweep completed cleanly at `warmed_commit_gen`.
+    warmed_slots: SeededHashSet<(Address, H256)>,
+    warmed_accounts: SeededHashSet<Address>,
+    warmed_commit_gen: Option<u64>,
+    /// Deduplicated keys queued to be swept by the single `warm-bg` dispatcher, split into
+    /// disjoint sets for:
+    /// - fresh admissions (`pending_fresh_*`) that have never been popped for I/O yet, so
+    ///   `discard_pending` can release pre-dispatch capacity and `has_fresh_pending_ready` /
+    ///   post-cap fresh draining stay O(1) / O(|fresh|) without scanning preserved replay keys;
+    /// - previously dispatched replay/retry/overlap keys (`pending_replay_*`), whose admission
+    ///   capacity stays monotonic and which never hitchhike after retry exhaustion.
+    pending_fresh_slots: SeededHashSet<(Address, H256)>,
+    pending_fresh_accounts: SeededHashSet<Address>,
+    pending_replay_slots: SeededHashSet<(Address, H256)>,
+    pending_replay_accounts: SeededHashSet<Address>,
+    /// Keys currently being swept by the single `warm-bg` dispatcher.
+    in_flight_slots: SeededHashSet<(Address, H256)>,
+    in_flight_accounts: SeededHashSet<Address>,
+    /// Prewarm-seeded dirty-key hints retained via `Weak` so the async dispatcher can revalidate
+    /// if a trie commit advances while queued or overlaps a sweep.
+    seeded_hints: Option<SeededTrieHintsState>,
     flush_requested: bool,
+    /// Separate explicit-flush flag for fresh producer keys (`value == true` in `pending_*`) so
+    /// an earlier preserved retry's `flush_requested = true` can never make a single sub-threshold
+    /// fresh key bypass `MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES`.
+    fresh_flush_requested: bool,
     worker_scheduled: bool,
+    /// Bounded count of automatic retries of failed in-flight sweeps (independent of duplicate
+    /// producer submissions, so saturated batches still retry on transient failure).
+    failed_retries: u32,
+    /// Bounded count of automatic requeues when a sweep overlaps a trie commit.
+    overlap_requeues: u32,
+    /// Bounded count of distinct trie commits that may directly requeue warmed keys for replay
+    /// (independent of first-admission budget so saturated blocks still replay after a commit).
+    commit_replays: u32,
+    /// Commit epoch (`gen_now.div_ceil(2)`) of the most recent commit-replay charge so a single
+    /// commit's odd/even transition can never consume two replay allowances.
+    last_replay_commit_epoch: Option<u64>,
+    /// Bounded count of backoff re-enqueue attempts after warm-I/O queue saturation preserves
+    /// previously dispatched replay/retry keys or pending seeded-hint revalidation.
+    enqueue_retries: u32,
+    /// True once a backoff retry attempt has been charged (`enqueue_retries += 1`) until the
+    /// dispatcher either consumes the reserved retryable work or queue rejection discards the
+    /// attempt. Keeping this in shared state preserves the final retry reservation across an
+    /// intervening odd-generation trie commit deferral.
+    retry_dispatch_reserved: bool,
+    enqueue_retry_scheduled: bool,
+    /// Earliest instant at which a queue-saturated batch may attempt dispatch again so producers,
+    /// commit listeners, and retry timers all honor the same backoff deadline.
+    retry_not_before: Option<Instant>,
+    /// Monotonic block-scoped count of commit-triggered dispatches so a commit storm cannot cause
+    /// unbounded re-sweeps within a single block.
+    commit_wakeups: u32,
 }
 
 #[cfg(feature = "rayon")]
 impl SpeculativeTrieBatchState {
-    fn has_ready_batch(&self) -> bool {
-        if self.pending_slots.is_empty() && self.pending_accounts.is_empty() {
-            return false;
+    fn invalidate_stale_warmed(&mut self, gen_now: u64) {
+        if self.warmed_commit_gen.is_some_and(|g| g != gen_now) {
+            let commit_epoch = gen_now.div_ceil(2);
+            let same_commit = self.last_replay_commit_epoch == Some(commit_epoch);
+            if (!self.warmed_slots.is_empty() || !self.warmed_accounts.is_empty())
+                && (same_commit || self.commit_replays < MAX_SPECULATIVE_TRIE_COMMIT_REPLAYS)
+            {
+                if !same_commit {
+                    self.commit_replays = self.commit_replays.saturating_add(1);
+                    self.last_replay_commit_epoch = Some(commit_epoch);
+                }
+                let slots = std::mem::take(&mut self.warmed_slots);
+                let accounts = std::mem::take(&mut self.warmed_accounts);
+                for slot in slots {
+                    if !self.in_flight_slots.contains(&slot) {
+                        self.pending_fresh_slots.remove(&slot);
+                        self.pending_replay_slots.insert(slot);
+                    }
+                }
+                for account in accounts {
+                    if !self.in_flight_accounts.contains(&account) {
+                        self.pending_fresh_accounts.remove(&account);
+                        self.pending_replay_accounts.insert(account);
+                    }
+                }
+                if self.has_any_pending() {
+                    self.flush_requested = true;
+                }
+            } else {
+                self.warmed_slots.clear();
+                self.warmed_accounts.clear();
+            }
+            self.warmed_commit_gen = None;
         }
-        self.flush_requested
-            || self.pending_slots.len() >= SPECULATIVE_TRIE_CHUNK_SLOTS
-            || self.pending_accounts.len() >= SPECULATIVE_TRIE_CHUNK_ACCOUNTS
     }
 
-    /// Explicitly discards unscheduled pending keys and releases their deduplication claims so
-    /// queue-capacity rejection or worker unwind never strands pending flushes or leaks budget.
-    fn discard_pending(&mut self, budget: &SpeculativeTrieBatchBudget) {
-        for slot in self.pending_slots.drain(..) {
-            self.seen_slots.remove(&slot);
+    fn has_any_pending(&self) -> bool {
+        !self.pending_fresh_slots.is_empty()
+            || !self.pending_fresh_accounts.is_empty()
+            || !self.pending_replay_slots.is_empty()
+            || !self.pending_replay_accounts.is_empty()
+    }
+
+    fn has_pending_ready(&self) -> bool {
+        self.has_any_pending()
+            && (self.flush_requested
+                || self.pending_fresh_slots.len() + self.pending_replay_slots.len()
+                    >= SPECULATIVE_TRIE_CHUNK_SLOTS
+                || self.pending_fresh_accounts.len() + self.pending_replay_accounts.len()
+                    >= SPECULATIVE_TRIE_CHUNK_ACCOUNTS)
+    }
+
+    fn has_seeded_revalidation(&self, gen_now: u64) -> bool {
+        (self.admitted_slots.len() < MAX_SPECULATIVE_TRIE_SLOTS
+            || self.admitted_accounts.len() < MAX_SPECULATIVE_TRIE_ACCOUNTS)
+            && self.seeded_hints.as_ref().is_some_and(|h| {
+                h.revalidations < MAX_SEEDED_HINT_REVALIDATIONS
+                    && gen_now != h.collected_gen
+                    && h.hints.strong_count() > 0
+            })
+    }
+
+    /// True iff work is ready to execute immediately on `warm-bg` (requires a quiescent even
+    /// commit generation so sweeps are not launched into an active RocksDB trie commit).
+    fn has_ready_batch_at(&self, gen_now: u64) -> bool {
+        gen_now.is_multiple_of(2)
+            && (self.has_pending_ready() || self.has_seeded_revalidation(gen_now))
+    }
+
+    /// True iff ready or revalidation work is waiting for an active (odd) trie commit to finish.
+    #[cfg(test)]
+    fn has_deferred_work_for_odd_gen(&self, gen_now: u64) -> bool {
+        !gen_now.is_multiple_of(2)
+            && (self.has_pending_ready() || self.has_seeded_revalidation(gen_now))
+    }
+
+    /// True iff any previously dispatched replay/retry keys remain pending after queue saturation.
+    fn has_preserved_replay_pending(&self) -> bool {
+        !self.pending_replay_slots.is_empty() || !self.pending_replay_accounts.is_empty()
+    }
+
+    /// True iff fresh producer keys alone satisfy a ready batch threshold (independent of
+    /// preserved retry keys or preserved `flush_requested`). O(1) under the batch mutex.
+    fn has_fresh_pending_ready(&self) -> bool {
+        let fresh_slots = self.pending_fresh_slots.len();
+        let fresh_accounts = self.pending_fresh_accounts.len();
+        if fresh_slots == 0 && fresh_accounts == 0 {
+            return false;
         }
-        for account in self.pending_accounts.drain(..) {
-            self.seen_accounts.remove(&account);
+        self.fresh_flush_requested
+            || fresh_slots >= SPECULATIVE_TRIE_CHUNK_SLOTS
+            || fresh_accounts >= SPECULATIVE_TRIE_CHUNK_ACCOUNTS
+    }
+
+    /// True iff queue-rejected replay work or commit-triggered seeded-hint revalidation remains
+    /// eligible for bounded backoff retry.
+    fn has_retryable_work(&self, gen_now: u64) -> bool {
+        self.has_preserved_replay_pending() || self.has_seeded_revalidation(gen_now)
+    }
+
+    /// True iff preserved replay/retry work and seeded-hint revalidation are currently permitted
+    /// to dispatch (either under the retry cap or carrying an unconsumed final retry reservation).
+    fn allows_retryable_dispatch(&self) -> bool {
+        self.enqueue_retries < MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES || self.retry_dispatch_reserved
+    }
+
+    /// Shared dispatch eligibility predicate enforced by producers, watchers, retry timers, and
+    /// shutdown handoff so none can bypass enqueue backoff or the bounded retry cap.
+    fn can_dispatch_now(&self, gen_now: u64, now: Instant) -> bool {
+        if self.worker_scheduled || !self.has_ready_batch_at(gen_now) {
+            return false;
         }
+        if self.enqueue_retry_scheduled
+            || self.retry_not_before.is_some_and(|deadline| now < deadline)
+        {
+            return false;
+        }
+        if !self.allows_retryable_dispatch() {
+            return self.has_fresh_pending_ready();
+        }
+        true
+    }
+
+    /// Decides whether to launch the `warm-bg` dispatcher while already holding the batch lock so
+    /// sub-threshold producer batches never reacquire the lock or clone `Store`/`Arc` handles.
+    fn take_dispatch_action(&mut self, gen_now: u64) -> bool {
+        self.take_dispatch_action_at(gen_now, Instant::now())
+    }
+
+    fn take_dispatch_action_at(&mut self, gen_now: u64, now: Instant) -> bool {
+        self.invalidate_stale_warmed(gen_now);
+        if self.can_dispatch_now(gen_now, now) {
+            if self.retry_not_before.take().is_some() && self.has_retryable_work(gen_now) {
+                self.enqueue_retries = self.enqueue_retries.saturating_add(1);
+                self.retry_dispatch_reserved = true;
+            }
+            self.worker_scheduled = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_for_shutdown(&mut self) {
+        self.pending_fresh_slots.clear();
+        self.pending_fresh_accounts.clear();
+        self.pending_replay_slots.clear();
+        self.pending_replay_accounts.clear();
+        self.in_flight_slots.clear();
+        self.in_flight_accounts.clear();
+        self.seeded_hints = None;
         self.flush_requested = false;
+        self.fresh_flush_requested = false;
+        self.retry_dispatch_reserved = false;
         self.worker_scheduled = false;
-        budget.sync_from_seen(self.seen_slots.len(), self.seen_accounts.len());
+    }
+
+    /// Discards unscheduled fresh admissions (releasing distinct-key capacity only for work that
+    /// was never dispatched for I/O) while preserving previously dispatched replay/retry keys
+    /// (`pending_replay_*`) so queue saturation never permanently drops replay work.
+    /// Returns `true` iff previously dispatched replay/retry keys remain pending.
+    fn discard_pending(&mut self, budget: &SpeculativeTrieBatchBudget) -> bool {
+        for slot in std::mem::take(&mut self.pending_fresh_slots) {
+            if !self.warmed_slots.contains(&slot) && !self.in_flight_slots.contains(&slot) {
+                self.admitted_slots.remove(&slot);
+            }
+        }
+        for account in std::mem::take(&mut self.pending_fresh_accounts) {
+            if !self.warmed_accounts.contains(&account)
+                && !self.in_flight_accounts.contains(&account)
+            {
+                self.admitted_accounts.remove(&account);
+            }
+        }
+        self.in_flight_slots.clear();
+        self.in_flight_accounts.clear();
+        let has_preserved = self.has_preserved_replay_pending();
+        self.flush_requested = has_preserved;
+        self.fresh_flush_requested = false;
+        self.retry_dispatch_reserved = false;
+        self.worker_scheduled = false;
+        budget.sync_from_seen(self.admitted_slots.len(), self.admitted_accounts.len());
+        has_preserved
+    }
+
+    /// Records the result of an in-flight sweep.
+    /// - Clean completion at an unchanged quiescent generation stamps generation-local coverage.
+    /// - Commit overlap requeues the batch automatically under `MAX_SPECULATIVE_TRIE_OVERLAP_REQUEUES`.
+    /// - Transient non-overlap failure retries the failed batch automatically under
+    ///   `MAX_SPECULATIVE_TRIE_FAILED_RETRIES` (independent of duplicate submissions, so
+    ///   saturated batches still retry) without reopening block-wide distinct-key admission caps.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_sweep(
+        &mut self,
+        flush_slots: &[(Address, H256)],
+        flush_accounts: &[Address],
+        outcome_completed: bool,
+        gen_before: u64,
+        gen_after: u64,
+        trie_warm_done: bool,
+    ) -> bool {
+        self.in_flight_slots.clear();
+        self.in_flight_accounts.clear();
+
+        let commit_overlapped = !gen_before.is_multiple_of(2) || gen_before != gen_after;
+        let completed = outcome_completed && !commit_overlapped;
+        if completed {
+            self.invalidate_stale_warmed(gen_before);
+            self.warmed_commit_gen = Some(gen_before);
+            self.warmed_slots.extend(flush_slots.iter().copied());
+            self.warmed_accounts.extend(flush_accounts.iter().copied());
+            return false;
+        }
+        if trie_warm_done {
+            return false;
+        }
+        self.invalidate_stale_warmed(gen_after);
+        if commit_overlapped && self.overlap_requeues < MAX_SPECULATIVE_TRIE_OVERLAP_REQUEUES {
+            self.overlap_requeues = self.overlap_requeues.saturating_add(1);
+            for &slot in flush_slots {
+                self.pending_fresh_slots.remove(&slot);
+                self.pending_replay_slots.insert(slot);
+            }
+            for &account in flush_accounts {
+                self.pending_fresh_accounts.remove(&account);
+                self.pending_replay_accounts.insert(account);
+            }
+            if self.has_any_pending() {
+                self.flush_requested = true;
+                return true;
+            }
+            return false;
+        }
+        if !commit_overlapped && self.failed_retries < MAX_SPECULATIVE_TRIE_FAILED_RETRIES {
+            self.failed_retries = self.failed_retries.saturating_add(1);
+            for &slot in flush_slots {
+                self.pending_fresh_slots.remove(&slot);
+                self.pending_replay_slots.insert(slot);
+            }
+            for &account in flush_accounts {
+                self.pending_fresh_accounts.remove(&account);
+                self.pending_replay_accounts.insert(account);
+            }
+            if self.has_any_pending() {
+                self.flush_requested = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(feature = "rayon")]
+struct ScheduledRetryEntry {
+    deadline: Instant,
+    seq: u64,
+    callback: Box<dyn FnOnce() + Send>,
+}
+
+#[cfg(feature = "rayon")]
+impl PartialEq for ScheduledRetryEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl Eq for ScheduledRetryEntry {}
+
+#[cfg(feature = "rayon")]
+impl PartialOrd for ScheduledRetryEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl Ord for ScheduledRetryEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reverse order for min-heap via `BinaryHeap`.
+        other
+            .deadline
+            .cmp(&self.deadline)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+#[cfg(feature = "rayon")]
+struct SpeculativeRetrySchedulerState {
+    next_seq: u64,
+    heap: std::collections::BinaryHeap<ScheduledRetryEntry>,
+}
+
+/// Process-wide lazy timer thread used ONLY on rare `warm-bg` queue saturation to fire bounded
+/// retry callbacks without spawning a thread per retry or depending on a Tokio timer driver.
+/// Sleeps indefinitely on its `Condvar` (zero wakeups) when no retry is scheduled.
+#[cfg(feature = "rayon")]
+struct SpeculativeRetryScheduler {
+    state: Arc<(
+        std::sync::Mutex<SpeculativeRetrySchedulerState>,
+        std::sync::Condvar,
+    )>,
+}
+
+#[cfg(feature = "rayon")]
+impl SpeculativeRetryScheduler {
+    fn global() -> Option<&'static Self> {
+        static SCHEDULER: OnceLock<Option<SpeculativeRetryScheduler>> = OnceLock::new();
+        SCHEDULER
+            .get_or_init(|| {
+                let state = Arc::new((
+                    std::sync::Mutex::new(SpeculativeRetrySchedulerState {
+                        next_seq: 0,
+                        heap: std::collections::BinaryHeap::new(),
+                    }),
+                    std::sync::Condvar::new(),
+                ));
+                let worker_state = Arc::clone(&state);
+                std::thread::Builder::new()
+                    .name("spec-trie-retry".to_string())
+                    .spawn(move || {
+                        let (lock, cv) = &*worker_state;
+                        loop {
+                            let due_callbacks = {
+                                let mut guard = lock
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                loop {
+                                    let Some(next_deadline) =
+                                        guard.heap.peek().map(|entry| entry.deadline)
+                                    else {
+                                        guard = cv
+                                            .wait(guard)
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        continue;
+                                    };
+                                    let now = Instant::now();
+                                    if now >= next_deadline {
+                                        let mut ready = Vec::new();
+                                        while let Some(top) = guard.heap.peek() {
+                                            if top.deadline <= now {
+                                                ready.push(
+                                                    guard
+                                                        .heap
+                                                        .pop()
+                                                        .expect("peeked entry")
+                                                        .callback,
+                                                );
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        break ready;
+                                    }
+                                    let (next_guard, _) = cv
+                                        .wait_timeout(guard, next_deadline - now)
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    guard = next_guard;
+                                }
+                            };
+                            for cb in due_callbacks {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+                            }
+                        }
+                    })
+                    .ok()
+                    .map(|_| SpeculativeRetryScheduler { state })
+            })
+            .as_ref()
+    }
+
+    fn schedule(&self, deadline: Instant, callback: impl FnOnce() + Send + 'static) -> bool {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.heap.len() >= MAX_SPECULATIVE_RETRY_TIMER_ENTRIES {
+            return false;
+        }
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        let notify = guard.heap.peek().is_none_or(|top| deadline < top.deadline);
+        guard.heap.push(ScheduledRetryEntry {
+            deadline,
+            seq,
+            callback: Box::new(callback),
+        });
+        if notify {
+            cv.notify_one();
+        }
+        true
+    }
+}
+
+/// Shared cancellation token and RAII commit-listener registration for one block's speculative
+/// trie-path warming. Dropping [`TrieWarmDoneGuard`] sets `done = true` and immediately drops
+/// the store's [`ethrex_storage::TrieCommitListenerGuard`], unregistering the per-block callback
+/// with zero polling threads or Tokio tasks.
+#[cfg(feature = "rayon")]
+struct TrieWarmControl {
+    done: Arc<AtomicBool>,
+    commit_listener: std::sync::Mutex<Option<ethrex_storage::TrieCommitListenerGuard>>,
+}
+
+#[cfg(feature = "rayon")]
+impl TrieWarmControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Arc::new(AtomicBool::new(false)),
+            commit_listener: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn cancel(&self) {
+        self.done.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.commit_listener.lock() {
+            let _ = guard.take();
+        }
+    }
+
+    fn install_listener(&self, listener: ethrex_storage::TrieCommitListenerGuard) {
+        if self.done.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = self.commit_listener.lock() {
+            if self.done.load(Ordering::Acquire) {
+                return;
+            }
+            *guard = Some(listener);
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
+struct TrieWarmDoneGuard(Arc<TrieWarmControl>);
+
+#[cfg(feature = "rayon")]
+impl Drop for TrieWarmDoneGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -609,11 +1304,11 @@ impl SpeculativeTrieBatchBudget {
     fn sync_from_seen(&self, seen_slots: usize, seen_accounts: usize) {
         self.remaining_slots.store(
             MAX_SPECULATIVE_TRIE_SLOTS.saturating_sub(seen_slots),
-            Ordering::Relaxed,
+            Ordering::Release,
         );
         self.remaining_accounts.store(
             MAX_SPECULATIVE_TRIE_ACCOUNTS.saturating_sub(seen_accounts),
-            Ordering::Relaxed,
+            Ordering::Release,
         );
     }
 }
@@ -627,18 +1322,146 @@ impl SpeculativeTrieBatchBudget {
 struct SpeculativeTrieBatch {
     state: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
     budget: Arc<SpeculativeTrieBatchBudget>,
-    storage: Store,
+    storage: ethrex_storage::TriePrefetchHandle,
     trie_warm_done: Arc<AtomicBool>,
+    /// Keeps the per-block [`TrieWarmControl`] alive for the lifetime of this batch (so direct
+    /// unit tests without an outer [`TrieWarmDoneGuard`] keep the listener registered until drop
+    /// and unregister automatically on drop without creating an `Arc` cycle).
+    _control: Arc<TrieWarmControl>,
 }
 
 #[cfg(feature = "rayon")]
 impl SpeculativeTrieBatch {
-    fn new(storage: Store, trie_warm_done: Arc<AtomicBool>) -> Self {
+    fn new(storage: ethrex_storage::TriePrefetchHandle, control: Arc<TrieWarmControl>) -> Self {
+        let state = Arc::new(std::sync::Mutex::new(SpeculativeTrieBatchState::default()));
+        let budget = Arc::new(SpeculativeTrieBatchBudget::new());
+        let trie_warm_done = Arc::clone(&control.done);
+        if !trie_warm_done.load(Ordering::Acquire) {
+            let shared_cb = Arc::clone(&state);
+            let budget_cb = Arc::clone(&budget);
+            let storage_cb = storage.clone();
+            let done_cb = Arc::clone(&trie_warm_done);
+            let wakeup_queued = Arc::new(AtomicBool::new(false));
+            let wakeup_retries = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let listener = storage.register_trie_commit_listener(move |commit_gen| {
+                // Never acquire `SpeculativeTrieBatch`'s mutex or rehash keys on the persist
+                // worker thread: odd generations (before disk write) return immediately, and
+                // even generations (after disk write) coalesce at most one lightweight wakeup
+                // task onto `warm-bg` (with bounded timer retry if both warm queues are full).
+                if !commit_gen.is_multiple_of(2) || done_cb.load(Ordering::Acquire) {
+                    return;
+                }
+                if wakeup_queued.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                Self::enqueue_commit_wakeup(
+                    Arc::clone(&shared_cb),
+                    Arc::clone(&budget_cb),
+                    storage_cb.clone(),
+                    Arc::clone(&done_cb),
+                    Arc::clone(&wakeup_queued),
+                    Arc::clone(&wakeup_retries),
+                );
+            });
+            control.install_listener(listener);
+        }
         Self {
-            state: Arc::new(std::sync::Mutex::new(SpeculativeTrieBatchState::default())),
-            budget: Arc::new(SpeculativeTrieBatchBudget::new()),
+            state,
+            budget,
             storage,
             trie_warm_done,
+            _control: control,
+        }
+    }
+
+    /// Enqueues a single coalesced commit-wakeup task onto `warm-bg` (caller MUST hold the
+    /// `wakeup_queued` claim). If both `warm-bg` queues are transiently full, schedules a bounded
+    /// exponential-backoff retry via [`SpeculativeRetryScheduler`] so a parked batch is not lost
+    /// when no further producers or commits arrive.
+    fn enqueue_commit_wakeup(
+        shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+        budget: Arc<SpeculativeTrieBatchBudget>,
+        storage: ethrex_storage::TriePrefetchHandle,
+        done: Arc<AtomicBool>,
+        wakeup_queued: Arc<AtomicBool>,
+        wakeup_retries: Arc<std::sync::atomic::AtomicU32>,
+    ) {
+        struct ClearWakeupFlag(Arc<AtomicBool>);
+        impl Drop for ClearWakeupFlag {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let clear_flag = ClearWakeupFlag(Arc::clone(&wakeup_queued));
+        let shared_bg = Arc::clone(&shared);
+        let budget_bg = Arc::clone(&budget);
+        let storage_bg = storage.clone();
+        let done_bg = Arc::clone(&done);
+        let enqueued = ethrex_vm::backends::levm::spawn_warm_io_expiring_retriable(
+            Arc::clone(&done),
+            move || {
+                // Release the coalescing flag once BEFORE locking `shared_bg` so a newer commit
+                // finishing while we inspect state can still schedule a follow-up wakeup without
+                // clobbering it when this task finishes.
+                drop(clear_flag);
+                if done_bg.load(Ordering::Acquire) {
+                    return;
+                }
+                let run_now = {
+                    let Ok(mut st) = shared_bg.lock() else {
+                        return;
+                    };
+                    let gen_now = storage_bg.trie_commit_generation();
+                    st.invalidate_stale_warmed(gen_now);
+                    let now = Instant::now();
+                    if st.can_dispatch_now(gen_now, now)
+                        && st.commit_wakeups < MAX_SPECULATIVE_TRIE_COMMIT_WAKEUPS
+                    {
+                        st.commit_wakeups = st.commit_wakeups.saturating_add(1);
+                        if st.retry_not_before.take().is_some() && st.has_retryable_work(gen_now) {
+                            st.enqueue_retries = st.enqueue_retries.saturating_add(1);
+                            st.retry_dispatch_reserved = true;
+                        }
+                        st.worker_scheduled = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if run_now {
+                    Self::run_dispatcher_loop(shared_bg, budget_bg, storage_bg, done_bg);
+                }
+            },
+        );
+        if !enqueued && !done.load(Ordering::Acquire) {
+            // The rejected closure was dropped above, releasing `wakeup_queued`. Arm at most one
+            // bounded backoff retry via `SpeculativeRetryScheduler` without touching `shared` on
+            // the persist worker thread.
+            let attempt = wakeup_retries.fetch_add(1, Ordering::AcqRel);
+            if attempt < MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES
+                && !wakeup_queued.swap(true, Ordering::AcqRel)
+            {
+                let timer_clear = ClearWakeupFlag(Arc::clone(&wakeup_queued));
+                let delay = Duration::from_millis(1u64 << attempt.min(3));
+                let _ = SpeculativeRetryScheduler::global().is_some_and(|scheduler| {
+                    scheduler.schedule(Instant::now() + delay, move || {
+                        drop(timer_clear);
+                        if done.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if !wakeup_queued.swap(true, Ordering::AcqRel) {
+                            Self::enqueue_commit_wakeup(
+                                shared,
+                                budget,
+                                storage,
+                                done,
+                                wakeup_queued,
+                                wakeup_retries,
+                            );
+                        }
+                    })
+                });
+            }
         }
     }
 
@@ -648,9 +1471,72 @@ impl SpeculativeTrieBatch {
 
     /// Deduplicates, caps, and immediately dispatches unwarmed trie keys from prewarm-seeded
     /// transactions using the in-block `3..=8` depth bounds for both storage and account tries
-    /// (keeping full `0..=8` shallow-storage probing exclusively in the 12s idle-slot prewarmer).
-    fn record_and_flush_seeded(&self, slots: Vec<(Address, H256)>, accounts: Vec<Address>) {
-        self.record_inner(slots, accounts, true);
+    /// (keeping full `0..=8` shallow-storage probing exclusively in the 12s idle-slot prewarmer),
+    /// while retaining a weak reference to the seeded hints and collection generation so the async
+    /// dispatcher can revalidate if a trie commit advances while queued or overlaps a sweep
+    /// without retaining dirty-key summaries past block completion.
+    fn record_and_flush_seeded_with_hints(
+        &self,
+        slots: Vec<(Address, H256)>,
+        accounts: Vec<Address>,
+        hints: std::sync::Weak<Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>>,
+        coinbase: Address,
+        collected_gen: u64,
+    ) {
+        if self.trie_warm_done.load(Ordering::Acquire) {
+            return;
+        }
+        let spawn_dispatcher = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let gen_now = self.storage.trie_commit_generation();
+            state.seeded_hints = Some(SeededTrieHintsState {
+                hints,
+                coinbase,
+                collected_gen,
+                revalidations: 0,
+            });
+            Self::insert_keys_locked(&mut state, slots, accounts, true, gen_now, &self.budget);
+            state.take_dispatch_action(gen_now)
+        };
+        if spawn_dispatcher {
+            self.launch_dispatcher();
+        }
+    }
+
+    fn insert_keys_locked(
+        state: &mut SpeculativeTrieBatchState,
+        slots: Vec<(Address, H256)>,
+        accounts: Vec<Address>,
+        force_flush: bool,
+        gen_now: u64,
+        budget: &SpeculativeTrieBatchBudget,
+    ) {
+        state.invalidate_stale_warmed(gen_now);
+        for slot in slots {
+            if state.admitted_slots.len() >= MAX_SPECULATIVE_TRIE_SLOTS {
+                break;
+            }
+            if state.admitted_slots.insert(slot) {
+                state.pending_fresh_slots.insert(slot);
+            }
+        }
+        for account in accounts {
+            if state.admitted_accounts.len() >= MAX_SPECULATIVE_TRIE_ACCOUNTS {
+                break;
+            }
+            if state.admitted_accounts.insert(account) {
+                state.pending_fresh_accounts.insert(account);
+            }
+        }
+        budget.sync_from_seen(state.admitted_slots.len(), state.admitted_accounts.len());
+        if force_flush && state.has_any_pending() {
+            state.flush_requested = true;
+            if !state.pending_fresh_slots.is_empty() || !state.pending_fresh_accounts.is_empty() {
+                state.fresh_flush_requested = true;
+            }
+        }
     }
 
     fn record_inner(&self, slots: Vec<(Address, H256)>, accounts: Vec<Address>, force_flush: bool) {
@@ -662,38 +1548,19 @@ impl SpeculativeTrieBatch {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            for slot in slots {
-                if state.seen_slots.len() >= MAX_SPECULATIVE_TRIE_SLOTS {
-                    break;
-                }
-                if state.seen_slots.insert(slot) {
-                    state.pending_slots.push(slot);
-                }
-            }
-            for account in accounts {
-                if state.seen_accounts.len() >= MAX_SPECULATIVE_TRIE_ACCOUNTS {
-                    break;
-                }
-                if state.seen_accounts.insert(account) {
-                    state.pending_accounts.push(account);
-                }
-            }
-            self.budget
-                .sync_from_seen(state.seen_slots.len(), state.seen_accounts.len());
-            if force_flush
-                && (!state.pending_slots.is_empty() || !state.pending_accounts.is_empty())
-            {
-                state.flush_requested = true;
-            }
-            if !state.worker_scheduled && state.has_ready_batch() {
-                state.worker_scheduled = true;
-                true
-            } else {
-                false
-            }
+            let gen_now = self.storage.trie_commit_generation();
+            Self::insert_keys_locked(
+                &mut state,
+                slots,
+                accounts,
+                force_flush,
+                gen_now,
+                &self.budget,
+            );
+            state.take_dispatch_action(gen_now)
         };
         if spawn_dispatcher {
-            self.spawn_dispatcher();
+            self.launch_dispatcher();
         }
     }
 
@@ -705,91 +1572,431 @@ impl SpeculativeTrieBatch {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            if state.pending_slots.is_empty() && state.pending_accounts.is_empty() {
-                return;
+            if state.has_any_pending() {
+                state.flush_requested = true;
+                if !state.pending_fresh_slots.is_empty() || !state.pending_fresh_accounts.is_empty()
+                {
+                    state.fresh_flush_requested = true;
+                }
             }
-            state.flush_requested = true;
-            if !state.worker_scheduled {
-                state.worker_scheduled = true;
-                true
-            } else {
-                false
-            }
+            let gen_now = self.storage.trie_commit_generation();
+            state.take_dispatch_action(gen_now)
         };
         if spawn_dispatcher {
-            self.spawn_dispatcher();
+            self.launch_dispatcher();
         }
+    }
+
+    fn run_dispatcher_loop(
+        shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+        budget: Arc<SpeculativeTrieBatchBudget>,
+        storage: ethrex_storage::TriePrefetchHandle,
+        trie_warm_done: Arc<AtomicBool>,
+    ) {
+        struct ResetWorkerGuard {
+            shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+            budget: Arc<SpeculativeTrieBatchBudget>,
+            active: bool,
+        }
+        impl Drop for ResetWorkerGuard {
+            fn drop(&mut self) {
+                if self.active
+                    && let Ok(mut state) = self.shared.lock()
+                {
+                    let _ = state.discard_pending(&self.budget);
+                }
+            }
+        }
+        let mut guard = ResetWorkerGuard {
+            shared: Arc::clone(&shared),
+            budget: Arc::clone(&budget),
+            active: true,
+        };
+        let mut admitted_retry_sweep = false;
+        loop {
+            if trie_warm_done.load(Ordering::Acquire) {
+                if let Ok(mut state) = shared.lock() {
+                    state.clear_for_shutdown();
+                    guard.active = false;
+                }
+                return;
+            }
+            type SeededHintsArc = Arc<Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>>;
+            struct RevalJob {
+                hints: SeededHintsArc,
+                coinbase: Address,
+                collect_budget: (usize, usize),
+                exclude_slots: Option<SeededHashSet<(Address, H256)>>,
+                exclude_accounts: Option<SeededHashSet<Address>>,
+            }
+            enum RevalStep {
+                Exit,
+                RunReval(Option<RevalJob>),
+            }
+            let step = {
+                let Ok(mut state) = shared.lock() else {
+                    return;
+                };
+                let gen_before_reval = storage.trie_commit_generation();
+                state.invalidate_stale_warmed(gen_before_reval);
+                let allow_retryable = state.allows_retryable_dispatch() || admitted_retry_sweep;
+                let ready = if allow_retryable {
+                    state.has_ready_batch_at(gen_before_reval)
+                } else {
+                    gen_before_reval.is_multiple_of(2) && state.has_fresh_pending_ready()
+                };
+                if !ready {
+                    // Never hold a `warm-bg` I/O worker slot while waiting on commit transitions:
+                    // release `worker_scheduled` immediately; the store's event-driven commit
+                    // listener will re-dispatch on the next even gen. Note:
+                    // `retry_dispatch_reserved` is deliberately preserved (or restored if an
+                    // already-admitted retry was overlap-requeued) on odd generations so the
+                    // final reserved retry survives commit deferral.
+                    if gen_before_reval.is_multiple_of(2) {
+                        state.retry_dispatch_reserved = false;
+                    } else if admitted_retry_sweep {
+                        state.retry_dispatch_reserved = true;
+                    }
+                    state.worker_scheduled = false;
+                    guard.active = false;
+                    RevalStep::Exit
+                } else if !allow_retryable {
+                    RevalStep::RunReval(None)
+                } else {
+                    // `invalidate_stale_warmed` already queued any invalidated replays directly
+                    // into `pending_*` independently of first-admission budget, so
+                    // `collect_unwarmed_trie_keys` only runs for classes with remaining
+                    // first-admission room.
+                    let mut drop_hints = false;
+                    let collect_budget = (
+                        MAX_SPECULATIVE_TRIE_SLOTS.saturating_sub(state.admitted_slots.len()),
+                        MAX_SPECULATIVE_TRIE_ACCOUNTS.saturating_sub(state.admitted_accounts.len()),
+                    );
+                    let reval = if collect_budget.0 == 0 && collect_budget.1 == 0 {
+                        // First-admission budget is monotonically full for this block; drop
+                        // `seeded_hints` without scanning or charging a retry.
+                        drop_hints = true;
+                        None
+                    } else {
+                        let state_ref = &mut *state;
+                        let admitted_slots = &state_ref.admitted_slots;
+                        let admitted_accounts = &state_ref.admitted_accounts;
+                        state_ref
+                            .seeded_hints
+                            .as_mut()
+                            .filter(|h| {
+                                h.revalidations < MAX_SEEDED_HINT_REVALIDATIONS
+                                    && gen_before_reval != h.collected_gen
+                            })
+                            .and_then(|h| match h.hints.upgrade() {
+                                Some(hints_arc) => {
+                                    h.revalidations = h.revalidations.saturating_add(1);
+                                    h.collected_gen = gen_before_reval;
+                                    if h.revalidations >= MAX_SEEDED_HINT_REVALIDATIONS {
+                                        drop_hints = true;
+                                    }
+                                    let exclude_slots =
+                                        (collect_budget.0 > 0).then(|| admitted_slots.clone());
+                                    let exclude_accounts =
+                                        (collect_budget.1 > 0).then(|| admitted_accounts.clone());
+                                    Some(RevalJob {
+                                        hints: hints_arc,
+                                        coinbase: h.coinbase,
+                                        collect_budget,
+                                        exclude_slots,
+                                        exclude_accounts,
+                                    })
+                                }
+                                None => {
+                                    drop_hints = true;
+                                    None
+                                }
+                            })
+                    };
+                    if drop_hints {
+                        state.seeded_hints = None;
+                    }
+                    RevalStep::RunReval(reval)
+                }
+            };
+            let reval_job = match step {
+                RevalStep::Exit => return,
+                RevalStep::RunReval(job) => job,
+            };
+            if let Some(RevalJob {
+                hints,
+                coinbase,
+                collect_budget,
+                exclude_slots,
+                exclude_accounts,
+            }) = reval_job
+                && !trie_warm_done.load(Ordering::Acquire)
+                && (collect_budget.0 > 0 || collect_budget.1 > 0)
+            {
+                let (reval_slots, reval_accounts) =
+                    ethrex_vm::backends::levm::PrewarmDirtyKeys::collect_unwarmed_trie_keys_excluding(
+                        &hints,
+                        coinbase,
+                        u64::MAX,
+                        exclude_slots.as_ref(),
+                        exclude_accounts.as_ref(),
+                        &|| collect_budget,
+                        &|| trie_warm_done.load(Ordering::Acquire),
+                    );
+                drop(hints);
+                if (!reval_slots.is_empty() || !reval_accounts.is_empty())
+                    && !trie_warm_done.load(Ordering::Acquire)
+                    && let Ok(mut state) = shared.lock()
+                {
+                    let gen_insert = storage.trie_commit_generation();
+                    Self::insert_keys_locked(
+                        &mut state,
+                        reval_slots,
+                        reval_accounts,
+                        true,
+                        gen_insert,
+                        &budget,
+                    );
+                }
+            }
+            if trie_warm_done.load(Ordering::Acquire) {
+                if let Ok(mut state) = shared.lock() {
+                    state.clear_for_shutdown();
+                    guard.active = false;
+                }
+                return;
+            }
+            enum PopResult {
+                Continue,
+                Exit,
+                Sweep(u64, Vec<(Address, H256)>, Vec<Address>),
+            }
+            let pop = {
+                let Ok(mut state) = shared.lock() else {
+                    return;
+                };
+                let gen_before = storage.trie_commit_generation();
+                state.invalidate_stale_warmed(gen_before);
+                let retries_exhausted = !state.allows_retryable_dispatch() && !admitted_retry_sweep;
+                if !gen_before.is_multiple_of(2) {
+                    if admitted_retry_sweep {
+                        state.retry_dispatch_reserved = true;
+                    }
+                    state.worker_scheduled = false;
+                    guard.active = false;
+                    PopResult::Exit
+                } else if !retries_exhausted && state.has_seeded_revalidation(gen_before) {
+                    PopResult::Continue
+                } else if retries_exhausted {
+                    if !state.has_fresh_pending_ready() {
+                        state.worker_scheduled = false;
+                        guard.active = false;
+                        PopResult::Exit
+                    } else {
+                        // Drain ONLY fresh producer keys once the enqueue retry cap has been
+                        // exhausted so preserved retry work cannot hitchhike.
+                        state.fresh_flush_requested = false;
+                        let flush_slots: Vec<(Address, H256)> =
+                            std::mem::take(&mut state.pending_fresh_slots)
+                                .into_iter()
+                                .collect();
+                        let flush_accounts: Vec<Address> =
+                            std::mem::take(&mut state.pending_fresh_accounts)
+                                .into_iter()
+                                .collect();
+                        state.in_flight_slots.clear();
+                        state.in_flight_accounts.clear();
+                        state.in_flight_slots.extend(flush_slots.iter().copied());
+                        state
+                            .in_flight_accounts
+                            .extend(flush_accounts.iter().copied());
+                        PopResult::Sweep(gen_before, flush_slots, flush_accounts)
+                    }
+                } else if !state.has_ready_batch_at(gen_before) || !state.has_any_pending() {
+                    state.retry_dispatch_reserved = false;
+                    state.worker_scheduled = false;
+                    guard.active = false;
+                    PopResult::Exit
+                } else {
+                    state.flush_requested = false;
+                    state.fresh_flush_requested = false;
+                    if state.retry_dispatch_reserved {
+                        admitted_retry_sweep = true;
+                        state.retry_dispatch_reserved = false;
+                    }
+                    let flush_slots: Vec<(Address, H256)> =
+                        std::mem::take(&mut state.pending_fresh_slots)
+                            .into_iter()
+                            .chain(std::mem::take(&mut state.pending_replay_slots))
+                            .collect();
+                    let flush_accounts: Vec<Address> =
+                        std::mem::take(&mut state.pending_fresh_accounts)
+                            .into_iter()
+                            .chain(std::mem::take(&mut state.pending_replay_accounts))
+                            .collect();
+                    state.in_flight_slots.clear();
+                    state.in_flight_accounts.clear();
+                    state.in_flight_slots.extend(flush_slots.iter().copied());
+                    state
+                        .in_flight_accounts
+                        .extend(flush_accounts.iter().copied());
+                    PopResult::Sweep(gen_before, flush_slots, flush_accounts)
+                }
+            };
+            let (gen_before, mut flush_slots, flush_accounts) = match pop {
+                PopResult::Continue => continue,
+                PopResult::Exit => return,
+                PopResult::Sweep(g, s, a) => (g, s, a),
+            };
+            // Restore per-contract address locality after draining the hash map so
+            // `prefetch_trie_nodes_with_depth_ranges_checked`'s `last_addr` cache hits across
+            // consecutive slots for the same contract.
+            if flush_slots.len() > 1 {
+                flush_slots.sort_unstable_by_key(|(addr, _)| *addr);
+            }
+            let outcome = storage.prefetch_trie_nodes_with_depth_ranges_checked(
+                &flush_slots,
+                &flush_accounts,
+                SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
+                SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
+                Some(&trie_warm_done),
+                None,
+            );
+            let outcome_completed = matches!(outcome, Ok(o) if o.completed);
+            let done = trie_warm_done.load(Ordering::Acquire);
+            // Sample completion generation under the batch lock so a producer cannot observe a
+            // commit and invalidate coverage before `finish_sweep` publishes a stale generation
+            // stamp.
+            if let Ok(mut state) = shared.lock() {
+                let gen_after = storage.trie_commit_generation();
+                let requeued = state.finish_sweep(
+                    &flush_slots,
+                    &flush_accounts,
+                    outcome_completed,
+                    gen_before,
+                    gen_after,
+                    done,
+                );
+                admitted_retry_sweep = admitted_retry_sweep && requeued;
+            }
+        }
+    }
+
+    fn launch_dispatcher(&self) {
+        Self::spawn_dispatcher_from(
+            Arc::clone(&self.state),
+            Arc::clone(&self.budget),
+            self.storage.clone(),
+            Arc::clone(&self.trie_warm_done),
+        );
     }
 
     /// Spawns the single bounded dispatcher loop on `warm-bg` (with bounded retry-lane admission
     /// if the primary best-effort queue is temporarily saturated). Pending keys remain owned by
-    /// `self.state` until popped by the dispatcher, avoiding concurrent flush/reinsertion races
-    /// and coalescing concurrent producers into single sorted parallel `shard-read` sweeps.
-    fn spawn_dispatcher(&self) {
-        let shared = Arc::clone(&self.state);
-        let shared_fallback = Arc::clone(&self.state);
-        let budget = Arc::clone(&self.budget);
-        let storage = self.storage.clone();
-        let trie_warm_done = Arc::clone(&self.trie_warm_done);
-        let expired = Arc::clone(&self.trie_warm_done);
+    /// `shared` until popped by the dispatcher, avoiding concurrent flush/reinsertion races and
+    /// coalescing concurrent producers into single sorted parallel `shard-read` sweeps.
+    fn spawn_dispatcher_from(
+        shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+        budget: Arc<SpeculativeTrieBatchBudget>,
+        storage: ethrex_storage::TriePrefetchHandle,
+        trie_warm_done: Arc<AtomicBool>,
+    ) {
+        let shared_fallback = Arc::clone(&shared);
+        let budget_fallback = Arc::clone(&budget);
+        let storage_fallback = storage.clone();
+        let done_fallback = Arc::clone(&trie_warm_done);
+        let expired = Arc::clone(&trie_warm_done);
         let enqueued =
             ethrex_vm::backends::levm::spawn_warm_io_expiring_retriable(expired, move || {
-                struct ResetWorkerGuard {
-                    shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
-                    budget: Arc<SpeculativeTrieBatchBudget>,
-                    active: bool,
+                Self::run_dispatcher_loop(shared, budget, storage, trie_warm_done)
+            });
+        if !enqueued {
+            let retry_deadline = {
+                let Ok(mut state) = shared_fallback.lock() else {
+                    return;
+                };
+                let has_preserved = state.discard_pending(&budget_fallback);
+                let gen_now = storage_fallback.trie_commit_generation();
+                let has_retryable = has_preserved || state.has_seeded_revalidation(gen_now);
+                if has_retryable
+                    && !done_fallback.load(Ordering::Acquire)
+                    && state.enqueue_retries < MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES
+                {
+                    let now = Instant::now();
+                    let delay = Duration::from_millis(1u64 << state.enqueue_retries.min(3));
+                    let deadline = now + delay;
+                    state.retry_not_before = Some(deadline);
+                    if !state.enqueue_retry_scheduled {
+                        state.enqueue_retry_scheduled = true;
+                        Some(deadline)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
-                impl Drop for ResetWorkerGuard {
+            };
+            if let Some(deadline) = retry_deadline {
+                struct RetryFlagGuard {
+                    shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+                    cleared: bool,
+                }
+                impl Drop for RetryFlagGuard {
                     fn drop(&mut self) {
-                        if self.active
+                        if !self.cleared
                             && let Ok(mut state) = self.shared.lock()
                         {
-                            state.discard_pending(&self.budget);
+                            state.enqueue_retry_scheduled = false;
                         }
                     }
                 }
-                let mut guard = ResetWorkerGuard {
-                    shared: Arc::clone(&shared),
-                    budget: Arc::clone(&budget),
-                    active: true,
+                impl RetryFlagGuard {
+                    fn disarm_locked(mut self, state: &mut SpeculativeTrieBatchState) {
+                        state.enqueue_retry_scheduled = false;
+                        self.cleared = true;
+                    }
+                }
+                let flag_guard = RetryFlagGuard {
+                    shared: Arc::clone(&shared_fallback),
+                    cleared: false,
                 };
-                loop {
-                    if trie_warm_done.load(Ordering::Acquire) {
-                        if let Ok(mut state) = shared.lock() {
-                            state.pending_slots.clear();
-                            state.pending_accounts.clear();
-                            state.flush_requested = false;
-                            state.worker_scheduled = false;
-                            guard.active = false;
-                        }
-                        return;
-                    }
-                    let (flush_slots, flush_accounts) = {
-                        let Ok(mut state) = shared.lock() else {
+                let scheduled = SpeculativeRetryScheduler::global().is_some_and(|scheduler| {
+                    scheduler.schedule(deadline, move || {
+                        if done_fallback.load(Ordering::Acquire) {
+                            drop(flag_guard);
                             return;
+                        }
+                        let spawn_dispatcher = {
+                            let Ok(mut state) = shared_fallback.lock() else {
+                                drop(flag_guard);
+                                return;
+                            };
+                            flag_guard.disarm_locked(&mut state);
+                            // Keep `retry_not_before` pending as an elapsed deadline until a
+                            // scheduling path actually claims dispatch, so waking during an odd
+                            // commit generation cannot drop the retry charge before the commit
+                            // listener dispatches.
+                            if state.retry_not_before.is_some() {
+                                state.retry_not_before = Some(Instant::now());
+                            }
+                            let gen_now = storage_fallback.trie_commit_generation();
+                            state.take_dispatch_action(gen_now)
                         };
-                        if !state.has_ready_batch() {
-                            state.worker_scheduled = false;
-                            guard.active = false;
-                            return;
+                        if spawn_dispatcher {
+                            Self::spawn_dispatcher_from(
+                                shared_fallback,
+                                budget_fallback,
+                                storage_fallback,
+                                done_fallback,
+                            );
                         }
-                        state.flush_requested = false;
-                        (
-                            std::mem::take(&mut state.pending_slots),
-                            std::mem::take(&mut state.pending_accounts),
-                        )
-                    };
-                    let _ = storage.prefetch_trie_nodes_with_depth_ranges(
-                        &flush_slots,
-                        &flush_accounts,
-                        SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
-                        SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
-                        Some(&trie_warm_done),
-                    );
+                    })
+                });
+                if !scheduled {
+                    // `flag_guard` dropped when closure was not scheduled (or scheduler unavailable),
+                    // clearing `enqueue_retry_scheduled` automatically.
                 }
-            });
-        if !enqueued && let Ok(mut state) = shared_fallback.lock() {
-            state.discard_pending(&self.budget);
+            }
         }
     }
 }
@@ -867,6 +2074,21 @@ impl Drop for ReorgGuard<'_> {
         self.blockchain
             .reorg_in_progress
             .store(false, Ordering::Release);
+    }
+}
+
+/// Owned (`'static + Send`) variant of [`ReorgGuard`] returned by [`Blockchain::enter_reorg_owned`]
+/// so deep-reorg commit paths can move the guard into [`ethrex_storage::FcuCommitHook`] and keep
+/// `reorg_in_progress` and `journal_pruning_paused` held through cancellation-resistant DB commit.
+pub(crate) struct OwnedReorgGuard {
+    storage: Store,
+    reorg_in_progress: Arc<AtomicBool>,
+}
+
+impl Drop for OwnedReorgGuard {
+    fn drop(&mut self) {
+        self.storage.set_journal_pruning_paused(false);
+        self.reorg_in_progress.store(false, Ordering::Release);
     }
 }
 
@@ -1159,6 +2381,86 @@ enum BodyCheck {
     DerivedFromBody,
 }
 
+enum PipelineBlock {
+    Raw(Arc<SealedBlock>),
+    Decoded(Arc<DecodedBlock>),
+}
+
+impl PipelineBlock {
+    fn raw(block: Block) -> Self {
+        Self::Raw(Arc::new(SealedBlock::new(block)))
+    }
+
+    fn sealed(block: SealedBlock) -> Self {
+        Self::Raw(Arc::new(block))
+    }
+
+    fn block(&self) -> &Block {
+        match self {
+            Self::Raw(sealed) => sealed.block(),
+            Self::Decoded(decoded) => decoded.block(),
+        }
+    }
+
+    fn build_tx_cache(&self) -> ethrex_vm::backends::levm::BlockTxCache {
+        match self {
+            Self::Raw(sealed) => {
+                ethrex_vm::backends::levm::BlockTxCache::for_sealed_block(Arc::clone(sealed))
+            }
+            Self::Decoded(decoded) => {
+                ethrex_vm::backends::levm::BlockTxCache::for_decoded_block(Arc::clone(decoded))
+            }
+        }
+    }
+
+    fn validate_body(
+        &self,
+        crypto: &dyn ethrex_crypto::Crypto,
+    ) -> Result<(), ethrex_common::types::InvalidBlockBodyError> {
+        match self {
+            Self::Raw(sealed) => sealed.validate_body(crypto),
+            Self::Decoded(decoded) => decoded.validate_body(crypto),
+        }
+    }
+
+    fn validate_pre_execution(
+        &self,
+        parent_header: &BlockHeader,
+        chain_config: &ethrex_common::types::ChainConfig,
+        elasticity_multiplier: u64,
+    ) -> Result<(), InvalidBlockError> {
+        match self {
+            Self::Raw(sealed) => ethrex_common::validation::validate_sealed_block_pre_execution(
+                sealed,
+                parent_header,
+                chain_config,
+                elasticity_multiplier,
+            ),
+            Self::Decoded(decoded) => {
+                ethrex_common::validation::validate_decoded_block_pre_execution(
+                    decoded,
+                    parent_header,
+                    chain_config,
+                    elasticity_multiplier,
+                )
+            }
+        }
+    }
+
+    fn into_block(self) -> Block {
+        match self {
+            Self::Raw(arc) => match Arc::try_unwrap(arc) {
+                Ok(sealed) => sealed.into_block(),
+                Err(arc) => arc.block().clone(),
+            },
+            Self::Decoded(arc) => match Arc::try_unwrap(arc) {
+                Ok(decoded) => decoded.into_block(),
+                Err(arc) => arc.block().clone(),
+            },
+        }
+    }
+}
+
 impl Blockchain {
     /// Build a fresh 17-thread merkleization pool.
     ///
@@ -1205,19 +2507,45 @@ impl Blockchain {
             Mempool::new(blockchain_opts.max_mempool_size)
         };
         let flat_state_budget = store.flat_state_cache_budget();
+        #[cfg(feature = "metrics")]
+        let reorg_overlay_metrics_listener = Self::register_reorg_overlay_metrics_listener(&store);
         Self {
             storage: store,
             mempool,
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
-            reorg_in_progress: AtomicBool::new(false),
+            reorg_in_progress: Arc::new(AtomicBool::new(false)),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: blockchain_opts,
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
-            fcu_maintenance: FcuPoolMaintenance::default(),
+            payload_build_permits: Arc::new(tokio::sync::Semaphore::new(MAX_PAYLOADS)),
+            payload_blocking_submissions: Arc::new(tokio::sync::Semaphore::new(MAX_PAYLOADS * 2)),
+            fcu_maintenance: Arc::new(FcuPoolMaintenance::default()),
+            #[cfg(feature = "metrics")]
+            _reorg_overlay_metrics_listener: reorg_overlay_metrics_listener,
         }
+    }
+
+    #[cfg(feature = "metrics")]
+    fn register_reorg_overlay_metrics_listener(
+        store: &Store,
+    ) -> ethrex_storage::TrieCommitListenerGuard {
+        let handle = store.trie_prefetch_handle();
+        let listener_handle = handle.clone();
+        let reconciling_overlay = AtomicBool::new(false);
+        handle.register_trie_commit_listener(move |generation| {
+            if !generation.is_multiple_of(2) {
+                if listener_handle.has_reorg_overlay() {
+                    reconciling_overlay.store(true, Ordering::Release);
+                }
+            } else if reconciling_overlay.swap(false, Ordering::AcqRel) {
+                crate::fork_choice::publish_reorg_overlay_metrics(|| {
+                    listener_handle.reorg_overlay_size_hint()
+                });
+            }
+        })
     }
 
     /// `Blockchain` for a test harness that builds many short-lived instances.
@@ -1231,12 +2559,14 @@ impl Blockchain {
     /// instance *does* merkleize, so laziness saves nothing.
     pub fn for_test_harness(store: Store) -> Self {
         let flat_state_budget = store.flat_state_cache_budget();
+        #[cfg(feature = "metrics")]
+        let reorg_overlay_metrics_listener = Self::register_reorg_overlay_metrics_listener(&store);
         Self {
             storage: store,
             mempool: Mempool::new(MAX_MEMPOOL_SIZE_DEFAULT),
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
-            reorg_in_progress: AtomicBool::new(false),
+            reorg_in_progress: Arc::new(AtomicBool::new(false)),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: BlockchainOptions {
                 // No test exercises prewarming, and its threads would outlive the
@@ -1247,7 +2577,11 @@ impl Blockchain {
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
-            fcu_maintenance: FcuPoolMaintenance::default(),
+            payload_build_permits: Arc::new(tokio::sync::Semaphore::new(MAX_PAYLOADS)),
+            payload_blocking_submissions: Arc::new(tokio::sync::Semaphore::new(MAX_PAYLOADS * 2)),
+            fcu_maintenance: Arc::new(FcuPoolMaintenance::default()),
+            #[cfg(feature = "metrics")]
+            _reorg_overlay_metrics_listener: reorg_overlay_metrics_listener,
         }
     }
 
@@ -1289,18 +2623,24 @@ impl Blockchain {
             ..BlockchainOptions::default()
         };
         let flat_state_budget = store.flat_state_cache_budget();
+        #[cfg(feature = "metrics")]
+        let reorg_overlay_metrics_listener = Self::register_reorg_overlay_metrics_listener(&store);
         Self {
             storage: store,
             mempool: Mempool::new(MAX_MEMPOOL_SIZE_DEFAULT),
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
-            reorg_in_progress: AtomicBool::new(false),
+            reorg_in_progress: Arc::new(AtomicBool::new(false)),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
-            fcu_maintenance: FcuPoolMaintenance::default(),
+            payload_build_permits: Arc::new(tokio::sync::Semaphore::new(MAX_PAYLOADS)),
+            payload_blocking_submissions: Arc::new(tokio::sync::Semaphore::new(MAX_PAYLOADS * 2)),
+            fcu_maintenance: Arc::new(FcuPoolMaintenance::default()),
+            #[cfg(feature = "metrics")]
+            _reorg_overlay_metrics_listener: reorg_overlay_metrics_listener,
         }
     }
 
@@ -1429,6 +2769,19 @@ impl Blockchain {
             })
     }
 
+    pub(crate) fn enter_reorg_owned(&self) -> Option<OwnedReorgGuard> {
+        self.reorg_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then(|| {
+                self.storage.set_journal_pruning_paused(true);
+                OwnedReorgGuard {
+                    storage: self.storage.clone(),
+                    reorg_in_progress: Arc::clone(&self.reorg_in_progress),
+                }
+            })
+    }
+
     /// Executes a block withing a new vm instance and state
     fn execute_block(
         &self,
@@ -1519,30 +2872,38 @@ impl Blockchain {
         skip_all,
         fields(namespace = "block_execution")
     )]
+    #[allow(clippy::too_many_arguments)]
     fn execute_block_pipeline(
         &self,
-        block: &Block,
+        pipeline_block: &PipelineBlock,
         parent_header: &BlockHeader,
         vm: &mut Evm,
         bal: Option<Arc<BlockAccessList>>,
         collect_witness: bool,
         body_check: BodyCheck,
     ) -> Result<BlockExecutionPipelineResult, ChainError> {
+        let block = pipeline_block.block();
         let start_instant = Instant::now();
 
         let chain_config = self.storage.get_chain_config();
 
-        // Validate the block pre-execution
-        validate_block_pre_execution(block, parent_header, &chain_config, ELASTICITY_MULTIPLIER)?;
+        // Validate the block pre-execution (reusing sealed/decoded per-tx canonical lengths so
+        // Osaka block-size validation never re-encodes already-encoded transactions).
+        pipeline_block.validate_pre_execution(
+            parent_header,
+            &chain_config,
+            ELASTICITY_MULTIPLIER,
+        )?;
         self.validate_l1_transaction_types(block)?;
         match body_check {
-            BodyCheck::Verify => validate_block_body(&block.header, &block.body, &NativeCrypto)
+            BodyCheck::Verify => pipeline_block
+                .validate_body(&NativeCrypto)
                 .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?,
             // The header's body commitments were computed from this body, so they
             // match by construction. Debug builds still compare them, so a caller
             // that marks a block assembled any other way fails loudly in tests.
             BodyCheck::DerivedFromBody => debug_assert!(
-                validate_block_body(&block.header, &block.body, &NativeCrypto).is_ok(),
+                pipeline_block.validate_body(&NativeCrypto).is_ok(),
                 "a block whose header was built from its body does not match that header"
             ),
         }
@@ -1652,17 +3013,42 @@ impl Blockchain {
         let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> =
             Arc::new(block_cache.direct_flat_view());
 
+        // Block-scoped tx hash/sender cache permanently bound by slice pointer identity to the
+        // immutable `Arc<Block>` or `Arc<DecodedBlock>`. Shared across prewarm seeding, parallel
+        // sender recovery, warming (including sequential BAL warming), and
+        // sequential/BAL/witness/non-Rayon execution so over-cap and frame transactions never
+        // re-encode or duplicate ECDSA recovery.
+        let block_tx_cache = Arc::new(pipeline_block.build_tx_cache());
+        #[cfg(feature = "rayon")]
+        let block_tx_cache_ref = block_tx_cache.as_ref();
         // Execution recovers senders one at a time as it reaches them, relying on the warmer
         // to recover them all in parallel first. Witness collection runs no warmer, so recover
-        // them in parallel here instead; a failure is reported by execution.
+        // them in parallel here instead when `rayon` is enabled; without `rayon`, let the
+        // sequential executor fill `block_tx_cache` lazily so an early failing transaction does
+        // not pay serial ECDSA recovery for the entire tail. A failure is reported by execution.
+        #[cfg(feature = "rayon")]
         if collect_witness {
-            let _ = block.body.get_transactions_with_sender(&NativeCrypto);
+            let _ = block_tx_cache.recover_all_senders(&block.body.transactions, &NativeCrypto);
         }
-        // Without a BAL, execution takes the warmer's result for each transaction that read
-        // nothing an earlier transaction changed. Witness collection runs no warmer.
-        let warmed_owned = (bal.is_none() && !collect_witness)
-            .then(|| ethrex_vm::backends::levm::WarmedTxs::new(block.body.transactions.len()));
+        // Without a BAL, L1 execution takes the warmer's result for each transaction that read
+        // nothing an earlier transaction changed. Witness collection runs no warmer, L2 execution
+        // skips `WarmedTxs` because L2 warmers never publish reusable captures, and builds without
+        // `rayon` compile out the warmer completely (so skip allocating empty replay slots while
+        // still passing `block_tx_cache` independently into `execute_block_pipeline_with_tx_cache`).
+        #[cfg(feature = "rayon")]
+        let warmed_owned = (bal.is_none()
+            && !collect_witness
+            && matches!(vm.vm_type, crate::VMType::L1))
+        .then(|| {
+            ethrex_vm::backends::levm::WarmedTxs::new_with_tx_cache(
+                block.body.transactions.len(),
+                Arc::clone(&block_tx_cache),
+            )
+        });
+        #[cfg(feature = "rayon")]
         let warmed = warmed_owned.as_ref();
+        #[cfg(not(feature = "rayon"))]
+        let warmed: Option<&ethrex_vm::backends::levm::WarmedTxs> = None;
         // Register parent store identity synchronously BEFORE spawning the warmer or starting
         // execution so `same_parent_store` is guaranteed true from TX 0 even without prewarm.
         #[cfg(feature = "rayon")]
@@ -1670,45 +3056,39 @@ impl Blockchain {
             warmed.set_parent_store(&caching_store);
         }
         #[cfg(feature = "rayon")]
-        let seeded_trie_hints: Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>> =
-            if let (Some(warmed), Some(prewarmed_txs)) = (warmed, prewarmed_txs.as_deref())
-                && block_fork < Fork::Amsterdam
-            {
-                let (seeded, hints) = warmed.seed_from_prewarmed_with_trie_hints(
-                    &block.body.transactions,
-                    &block.header,
-                    &chain_config,
-                    prewarmed_txs,
-                    &NativeCrypto,
-                );
-                if seeded > 0 {
-                    debug!(
-                        block = block.header.number,
-                        seeded,
-                        total = block.body.transactions.len(),
-                        "Seeded WarmedTxs from mempool prewarmer"
+        let seeded_trie_hints: Arc<Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>> =
+            Arc::new(
+                if let (Some(warmed), Some(prewarmed_txs)) = (warmed, prewarmed_txs.as_deref())
+                    && block_fork < Fork::Amsterdam
+                {
+                    let (seeded, hints) = warmed.seed_from_prewarmed_with_trie_hints(
+                        &block.body.transactions,
+                        &block.header,
+                        &chain_config,
+                        prewarmed_txs,
+                        &NativeCrypto,
                     );
-                }
-                hints
-            } else {
-                Vec::new()
-            };
+                    if seeded > 0 {
+                        debug!(
+                            block = block.header.number,
+                            seeded,
+                            total = block.body.transactions.len(),
+                            "Seeded WarmedTxs from mempool prewarmer"
+                        );
+                    }
+                    hints
+                } else {
+                    Vec::new()
+                },
+            );
         // Replace the VM's store with the caching version
         vm.db.store = caching_store.clone();
 
-        let cancelled = AtomicBool::new(false);
+        let cancelled = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "rayon")]
-        let trie_warm_done = Arc::new(AtomicBool::new(false));
+        let trie_warm_control = TrieWarmControl::new();
         #[cfg(feature = "rayon")]
-        struct TrieWarmDoneGuard(Arc<AtomicBool>);
-        #[cfg(feature = "rayon")]
-        impl Drop for TrieWarmDoneGuard {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        #[cfg(feature = "rayon")]
-        let _trie_warm_done_guard = TrieWarmDoneGuard(trie_warm_done.clone());
+        let _trie_warm_done_guard = TrieWarmDoneGuard(Arc::clone(&trie_warm_control));
         // Set once the block warmer is done; until then merkle workers leave storage slots
         // buffered, so their trie reads don't compete with warming for the disk and cores.
         let warming_done = AtomicBool::new(!cfg!(feature = "rayon"));
@@ -1867,28 +3247,32 @@ impl Blockchain {
         // Each thread that captures `bal` needs its own Arc clone (cheap pointer bump).
         #[cfg(feature = "rayon")]
         let bal_warmer = bal.clone();
-        // When a BAL block runs sequential warming without `WarmedTxs` reuse (`--no-bal-prefetch`
-        // + `--no-bal-parallel-exec`), share a block classifier sampler across the warmer and
-        // sequential executor and commit it only after both threads finish.
+        // When warming runs without `WarmedTxs` reuse (such as L2 blocks or BAL sequential
+        // warming with `--no-bal-prefetch` + `--no-bal-parallel-exec`), share a standalone block
+        // classifier sampler across the warmer and sequential executor and commit it only after
+        // both threads finish.
         #[cfg(feature = "rayon")]
-        let bal_cold_sampler = (!collect_witness
+        let external_cold_sampler = (!collect_witness
             && warmed.is_none()
-            && bal_warmer.is_some()
-            && !self.options.bal_prefetch_enabled
-            && !bal_parallel_exec_enabled)
+            && (bal_warmer.is_none()
+                || (!self.options.bal_prefetch_enabled && !bal_parallel_exec_enabled)))
             .then(|| ethrex_vm::backends::levm::ColdBlockSampler::new(block.header.number));
         #[cfg(feature = "rayon")]
-        let bal_cold_sampler_ref = bal_cold_sampler.as_ref();
+        let external_cold_sampler_ref = external_cold_sampler.as_ref();
 
         let block_cache_ref = block_cache.as_ref();
         let (execution_result, merkleization_result, warmer_duration) = std::thread::scope(
             |s| -> Result<_, ChainError> {
                 #[cfg(feature = "rayon")]
                 let vm_type = vm.vm_type;
-                let cancelled_ref = &cancelled;
+                let cancelled_ref = cancelled.as_ref();
                 #[cfg(feature = "rayon")]
-                let trie_warm_done_for_warmer = trie_warm_done.clone();
+                let cancelled_for_warmer = Arc::clone(&cancelled);
+                #[cfg(feature = "rayon")]
+                let trie_warm_control_for_warmer = Arc::clone(&trie_warm_control);
                 let warming_done_ref = &warming_done;
+                #[cfg(feature = "rayon")]
+                let seeded_trie_hints_ref = &seeded_trie_hints;
                 #[cfg(feature = "rayon")]
                 let bal_prefetch_enabled = self.options.bal_prefetch_enabled;
                 #[cfg(feature = "rayon")]
@@ -1931,17 +3315,19 @@ impl Blockchain {
                                             // Warming is best-effort (non-fatal): a warm tx hitting the
                                             // EXECUTE precompile without a validator just fails and is
                                             // logged; the real execution path carries the validator.
-                                            if let Err(e) = LEVM::warm_block(
+                                            if let Err(e) = LEVM::warm_block_with_tx_cache(
                                                 block,
                                                 caching_store,
                                                 vm_type,
                                                 &NativeCrypto,
                                                 cancelled_ref,
+                                                Some(Arc::clone(&cancelled_for_warmer)),
                                                 None,
                                                 None,
+                                                Some(block_tx_cache_ref),
                                                 false,
                                                 None,
-                                                bal_cold_sampler_ref,
+                                                external_cold_sampler_ref,
                                             ) {
                                                 debug!("Block warming failed (non-fatal): {e}");
                                             }
@@ -1955,42 +3341,79 @@ impl Blockchain {
                                         // would trigger full-DB `Arc::make_mut` clones.
                                         let trie_batch = self.storage.has_read_cache().then(|| {
                                             SpeculativeTrieBatch::new(
-                                                self.storage.clone(),
-                                                trie_warm_done_for_warmer,
+                                                self.storage.trie_prefetch_handle(),
+                                                trie_warm_control_for_warmer,
                                             )
                                         });
                                         if let Some(ref batch) = trie_batch
-                                            && !seeded_trie_hints.is_empty()
+                                            && !seeded_trie_hints_ref.is_empty()
                                             && ethrex_vm::backends::levm::should_speculative_trie_prefetch()
                                             && let Some(warmed) = warmed
                                         {
-                                            let (slots, accounts) = warmed
-                                                .collect_seeded_unwarmed_trie_keys(
-                                                    &seeded_trie_hints,
+                                            let commit_gen_before =
+                                                self.storage.trie_commit_generation();
+                                            let (mut slots, mut accounts) = warmed
+                                                .collect_seeded_unwarmed_trie_keys_at(
+                                                    seeded_trie_hints_ref,
                                                     block.header.coinbase,
+                                                    commit_gen_before,
                                                     batch,
                                                     &|| cancelled_ref.load(Ordering::Acquire),
                                                 );
-                                            batch.record_and_flush_seeded(slots, accounts);
+                                            let commit_gen_after =
+                                                self.storage.trie_commit_generation();
+                                            let mut collected_gen = commit_gen_before;
+                                            if commit_gen_before.is_multiple_of(2)
+                                                && commit_gen_after != commit_gen_before
+                                                && !cancelled_ref.load(Ordering::Acquire)
+                                            {
+                                                // A trie commit started or finished while collecting
+                                                // hints; run one bounded rescan with idle coverage
+                                                // disabled (`u64::MAX`) so newly persisted disk rows
+                                                // are not skipped.
+                                                (slots, accounts) = warmed
+                                                    .collect_seeded_unwarmed_trie_keys_at(
+                                                        seeded_trie_hints_ref,
+                                                        block.header.coinbase,
+                                                        u64::MAX,
+                                                        batch,
+                                                        &|| cancelled_ref.load(Ordering::Acquire),
+                                                    );
+                                                collected_gen = commit_gen_after;
+                                            }
+                                            batch.record_and_flush_seeded_with_hints(
+                                                slots,
+                                                accounts,
+                                                Arc::downgrade(seeded_trie_hints_ref),
+                                                block.header.coinbase,
+                                                collected_gen,
+                                            );
                                         }
                                         let writes_sink: Option<
                                             &dyn ethrex_vm::backends::levm::WarmWritesSink,
                                         > = trie_batch
                                             .as_ref()
                                             .map(|b| b as &dyn ethrex_vm::backends::levm::WarmWritesSink);
-                                        if let Err(e) = LEVM::warm_block(
+                                        if let Err(e) = LEVM::warm_block_with_tx_cache(
                                             block,
                                             caching_store,
                                             vm_type,
                                             &NativeCrypto,
                                             cancelled_ref,
+                                            Some(Arc::clone(&cancelled_for_warmer)),
                                             writes_sink,
                                             warmed,
+                                            Some(block_tx_cache_ref),
                                             discovery,
                                             Some(warming_done_ref),
-                                            None,
+                                            external_cold_sampler_ref,
                                         ) {
                                             debug!("Block warming failed (non-fatal): {e}");
+                                        }
+                                        if let Some(ref batch) = trie_batch
+                                            && !cancelled_ref.load(Ordering::Acquire)
+                                        {
+                                            batch.flush_remaining();
                                         }
                                     }
                                 })) {
@@ -2043,12 +3466,12 @@ impl Blockchain {
                 #[cfg(feature = "rayon")]
                 if let Some((slots, accounts)) = trie_prefetch_input {
                     let _ = dispatch_trie_warm_job(
-                        self.storage.clone(),
+                        self.storage.trie_prefetch_handle(),
                         slots,
                         accounts,
                         0..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
                         0..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
-                        trie_warm_done.clone(),
+                        Arc::clone(&trie_warm_control.done),
                     );
                 }
 
@@ -2091,12 +3514,12 @@ impl Blockchain {
                     StoreError,
                 >;
                 #[cfg(feature = "rayon")]
-                let merkle_trie_warm_done = Arc::clone(&trie_warm_done);
+                let merkle_trie_warm_control = Arc::clone(&trie_warm_control);
                 let merkleize_handle = std::thread::Builder::new()
                     .name("block_executor_merkleizer".to_string())
                     .spawn_scoped(s, move || -> MerkleResult {
                         #[cfg(feature = "rayon")]
-                        let _merkle_trie_warm_guard = TrieWarmDoneGuard(merkle_trie_warm_done);
+                        let _merkle_trie_warm_guard = TrieWarmDoneGuard(merkle_trie_warm_control);
                         let merkle_start_instant = Instant::now();
                         // Merkleizer behavior MUST match the channel-creation decision above:
                         // a channel is created whenever `runs_sequential` or `!optimistic_updates`,
@@ -2178,18 +3601,20 @@ impl Blockchain {
                         let _pcore_pin =
                             runs_sequential.then(ethrex_common::utils::HybridPCorePinGuard::enter);
                         #[cfg(feature = "rayon")]
-                        let bal_exec_scope = bal_cold_sampler_ref
+                        let external_exec_scope = external_cold_sampler_ref
                             .map(|_| ethrex_common::utils::backend_read_metrics::Scope::enter());
-                        let result = vm.execute_block_pipeline(
+                        let result = vm.execute_block_pipeline_with_tx_cache(
                             block,
                             tx,
                             queue_length_ref,
                             bal,
                             bal_parallel_exec_enabled,
                             warmed,
+                            Some(&block_tx_cache),
                         );
                         #[cfg(feature = "rayon")]
-                        if let (Some(sampler), Some(scope)) = (bal_cold_sampler_ref, bal_exec_scope)
+                        if let (Some(sampler), Some(scope)) =
+                            (external_cold_sampler_ref, external_exec_scope)
                         {
                             let (disk, total) = scope.take();
                             sampler.record_execution_reads(disk, total);
@@ -2269,7 +3694,7 @@ impl Blockchain {
                     ))
                 });
                 #[cfg(feature = "rayon")]
-                trie_warm_done.store(true, Ordering::Release);
+                trie_warm_control.cancel();
                 #[cfg(feature = "rayon")]
                 let warmer_duration = warm_handle
                     .map(|handle| match handle.join() {
@@ -2290,7 +3715,7 @@ impl Blockchain {
                 #[cfg(feature = "rayon")]
                 if let Some(warmed) = warmed {
                     warmed.finish_cold_classifier();
-                } else if let Some(sampler) = bal_cold_sampler_ref {
+                } else if let Some(sampler) = external_cold_sampler_ref {
                     sampler.finish();
                 }
                 #[cfg(not(feature = "rayon"))]
@@ -2298,11 +3723,20 @@ impl Blockchain {
                 Ok((execution_result, merkleization_result, warmer_duration))
             },
         )?;
-        // Offload dropping `WarmedTxs` (hundreds of tx read/write sets + overlay maps) off the
-        // `engine_newPayload` critical path.
-        if let Some(warmed_owned) = warmed_owned {
+        // Drop the block-scoped strong `Arc` immediately so any expired `warm-bg` job or commit
+        // waiter holding a `Weak` reference releases dirty-key summaries right at block end.
+        #[cfg(feature = "rayon")]
+        drop(seeded_trie_hints);
+        // Release `BlockTxCache`'s strong `Arc<Block>` / `Arc<DecodedBlock>` ownership
+        // synchronously BEFORE offloading the heavy `WarmedTxs` slot maps to the background drop
+        // thread so `store_pipeline_block_with_depth_and_parent_root` always unwraps `DecodedBlock`
+        // uniquely with zero cloning or rehashing.
+        #[cfg(feature = "rayon")]
+        if let Some(mut warmed_owned) = warmed_owned {
+            warmed_owned.detach_tx_cache();
             defer_drop(warmed_owned);
         }
+        drop(block_tx_cache);
         let (
             account_updates_list,
             streaming_witness,
@@ -2573,25 +4007,24 @@ impl Blockchain {
 
                     for (index, (update, has_code)) in batch.iter().zip(update_has_code).enumerate()
                     {
-                        let (hashed_address, parent_state) = match hashed_address_cache
-                            .entry(update.address)
-                        {
-                            Entry::Occupied(e) => (*e.get(), None),
-                            Entry::Vacant(e) => {
-                                let hashed = keccak(update.address);
-                                e.insert(hashed);
-                                (
-                                    hashed,
-                                    ethrex_vm::backends::LevmDatabase::cached_account_state(
-                                        block_cache,
-                                        update.address,
+                        let (hashed_address, parent_state) =
+                            match hashed_address_cache.entry(update.address) {
+                                Entry::Occupied(e) => (*e.get(), None),
+                                Entry::Vacant(e) => {
+                                    let hashed = keccak(update.address);
+                                    e.insert(hashed);
+                                    (
+                                        hashed,
+                                        ethrex_vm::backends::LevmDatabase::cached_account_state(
+                                            block_cache,
+                                            update.address,
+                                        )
+                                        .filter(|_| {
+                                            trie_ctx.live_reads_consistent_since(cache_commit_gen)
+                                        }),
                                     )
-                                    .filter(|_| {
-                                        trie_ctx.live_reads_consistent_since(cache_commit_gen)
-                                    }),
-                                )
-                            }
-                        };
+                                }
+                            };
 
                         let (info, storage) = if update.removed {
                             (Some(Default::default()), ProcessAccountStorage::Empty)
@@ -2626,25 +4059,24 @@ impl Blockchain {
                     }
                 } else {
                     for update in updates {
-                        let (hashed_address, parent_state) = match hashed_address_cache
-                            .entry(update.address)
-                        {
-                            Entry::Occupied(e) => (*e.get(), None),
-                            Entry::Vacant(e) => {
-                                let hashed = keccak(update.address);
-                                e.insert(hashed);
-                                (
-                                    hashed,
-                                    ethrex_vm::backends::LevmDatabase::cached_account_state(
-                                        block_cache,
-                                        update.address,
+                        let (hashed_address, parent_state) =
+                            match hashed_address_cache.entry(update.address) {
+                                Entry::Occupied(e) => (*e.get(), None),
+                                Entry::Vacant(e) => {
+                                    let hashed = keccak(update.address);
+                                    e.insert(hashed);
+                                    (
+                                        hashed,
+                                        ethrex_vm::backends::LevmDatabase::cached_account_state(
+                                            block_cache,
+                                            update.address,
+                                        )
+                                        .filter(|_| {
+                                            trie_ctx.live_reads_consistent_since(cache_commit_gen)
+                                        }),
                                     )
-                                    .filter(|_| {
-                                        trie_ctx.live_reads_consistent_since(cache_commit_gen)
-                                    }),
-                                )
-                            }
-                        };
+                                }
+                            };
 
                         let (info, code, storage) = if update.removed {
                             (Some(Default::default()), None, ProcessAccountStorage::Empty)
@@ -3867,6 +5299,80 @@ impl Blockchain {
         )
     }
 
+    fn store_pipeline_block_with_depth_and_parent_root(
+        &self,
+        block: PipelineBlock,
+        account_updates_list: AccountUpdatesList,
+        execution_result: BlockExecutionResult,
+        commit_depth: Option<usize>,
+        parent_state_root: Option<H256>,
+        expected_reorg_epoch: Option<u64>,
+    ) -> Result<(), ChainError> {
+        // Check state root matches the one in block header
+        validate_state_root(&block.block().header, account_updates_list.state_trie_hash)?;
+
+        match block {
+            PipelineBlock::Decoded(arc) => match Arc::try_unwrap(arc) {
+                Ok(decoded) => {
+                    let update_batch = UpdateBatch {
+                        account_updates: account_updates_list.state_updates,
+                        storage_updates: account_updates_list.storage_updates,
+                        receipts: vec![(decoded.block().hash(), execution_result.receipts)],
+                        blocks: Vec::new(),
+                        code_updates: account_updates_list.code_updates,
+                        commit_depth,
+                        wait_for_flush: false,
+                    };
+                    self.storage
+                        .store_decoded_block_updates_with_reorg_epoch(
+                            update_batch,
+                            decoded,
+                            parent_state_root,
+                            expected_reorg_epoch,
+                        )
+                        .map_err(|e| e.into())
+                }
+                Err(arc) => self.store_block_with_depth_and_parent_root_and_reorg_epoch(
+                    arc.block().clone(),
+                    account_updates_list,
+                    execution_result,
+                    commit_depth,
+                    parent_state_root,
+                    expected_reorg_epoch,
+                ),
+            },
+            PipelineBlock::Raw(arc) => match Arc::try_unwrap(arc) {
+                Ok(sealed) => {
+                    let update_batch = UpdateBatch {
+                        account_updates: account_updates_list.state_updates,
+                        storage_updates: account_updates_list.storage_updates,
+                        receipts: vec![(sealed.block().hash(), execution_result.receipts)],
+                        blocks: Vec::new(),
+                        code_updates: account_updates_list.code_updates,
+                        commit_depth,
+                        wait_for_flush: false,
+                    };
+                    self.storage
+                        .store_sealed_block_updates_with_reorg_epoch(
+                            update_batch,
+                            sealed,
+                            parent_state_root,
+                            expected_reorg_epoch,
+                        )
+                        .map_err(|e| e.into())
+                }
+                Err(arc) => self.store_block_with_depth_and_parent_root_and_reorg_epoch(
+                    arc.block().clone(),
+                    account_updates_list,
+                    execution_result,
+                    commit_depth,
+                    parent_state_root,
+                    expected_reorg_epoch,
+                ),
+            },
+        }
+    }
+
     fn store_block_with_depth_and_parent_root(
         &self,
         block: Block,
@@ -3874,6 +5380,25 @@ impl Blockchain {
         execution_result: BlockExecutionResult,
         commit_depth: Option<usize>,
         parent_state_root: Option<H256>,
+    ) -> Result<(), ChainError> {
+        self.store_block_with_depth_and_parent_root_and_reorg_epoch(
+            block,
+            account_updates_list,
+            execution_result,
+            commit_depth,
+            parent_state_root,
+            None,
+        )
+    }
+
+    fn store_block_with_depth_and_parent_root_and_reorg_epoch(
+        &self,
+        block: Block,
+        account_updates_list: AccountUpdatesList,
+        execution_result: BlockExecutionResult,
+        commit_depth: Option<usize>,
+        parent_state_root: Option<H256>,
+        expected_reorg_epoch: Option<u64>,
     ) -> Result<(), ChainError> {
         // Check state root matches the one in block header
         validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
@@ -3893,7 +5418,11 @@ impl Blockchain {
         match parent_state_root {
             Some(root) => self
                 .storage
-                .store_block_updates_with_parent_state_root(update_batch, root),
+                .store_block_updates_with_parent_state_root_and_reorg_epoch(
+                    update_batch,
+                    root,
+                    expected_reorg_epoch,
+                ),
             None => self.storage.store_block_updates(update_batch),
         }
         .map_err(|e| e.into())
@@ -3941,8 +5470,15 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<(), ChainError> {
-        let (_, _, result) =
-            self.add_block_pipeline_inner(block, bal, false, None, None, BodyCheck::Verify)?;
+        let (_, _, result) = self.add_block_pipeline_inner(
+            PipelineBlock::raw(block),
+            bal,
+            false,
+            None,
+            None,
+            BodyCheck::Verify,
+            None,
+        )?;
         result
     }
 
@@ -3960,52 +5496,93 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
         commit_depth: usize,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        self.add_block_pipeline_bounded_with_body_check(block, bal, commit_depth, BodyCheck::Verify)
+        self.add_sealed_block_pipeline_bounded(SealedBlock::new(block), bal, commit_depth)
     }
 
-    /// Same as [`add_block_pipeline_bounded`] for callers that have already verified
-    /// `validate_block_body(&block.header, &block.body, &NativeCrypto)` (such as
-    /// `ethrex import` / `import-bench`), avoiding a second full transaction/withdrawal
-    /// trie rebuild.
+    /// Same as [`add_block_pipeline_bounded`]; always validates the sealed body before import so
+    /// a raw `Block` with stale public caches cannot bypass body commitment checks. Callers that
+    /// already validated an immutable [`SealedBlock`] via [`SealedBlock::new_validated`] can use
+    /// [`Self::add_sealed_block_pipeline_bounded`] to avoid rebuilding the transactions trie.
     pub fn add_block_pipeline_bounded_verified(
         &self,
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
         commit_depth: usize,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        self.add_block_pipeline_bounded_with_body_check(
-            block,
-            bal,
-            commit_depth,
-            BodyCheck::DerivedFromBody,
-        )
+        self.add_sealed_block_pipeline_bounded(SealedBlock::new(block), bal, commit_depth)
     }
 
-    fn add_block_pipeline_bounded_with_body_check(
+    /// Bounded pipeline import for a [`SealedBlock`], skipping body re-validation only when the
+    /// immutable [`SealedBlock`] itself carries a [`SealedBlock::new_validated`] proof, and
+    /// reusing its private canonical transaction encodings across hashing and storage persistence.
+    /// Returns the store's current parity-encoded reorg flush generation so full-sync batch
+    /// callers can snapshot it before executing a batch and pass it to
+    /// [`Self::add_block_pipeline_bounded_with_reorg_epoch`].
+    pub fn reorg_flush_epoch(&self) -> u64 {
+        self.storage.reorg_flush_epoch()
+    }
+
+    /// Same as [`add_block_pipeline_bounded`], pinning the entire import to a pre-captured
+    /// [`Store::reorg_flush_epoch`] so a multi-block full-sync batch aborts immediately if a
+    /// concurrent reorg switches branches mid-batch.
+    pub fn add_block_pipeline_bounded_with_reorg_epoch(
         &self,
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
         commit_depth: usize,
-        body_check: BodyCheck,
+        expected_reorg_epoch: u64,
     ) -> Result<Option<BlockAccessList>, ChainError> {
+        self.add_sealed_block_pipeline_bounded_with_reorg_epoch(
+            SealedBlock::new(block),
+            bal,
+            commit_depth,
+            Some(expected_reorg_epoch),
+        )
+    }
+
+    pub fn add_sealed_block_pipeline_bounded(
+        &self,
+        block: SealedBlock,
+        bal: Option<Arc<BlockAccessList>>,
+        commit_depth: usize,
+    ) -> Result<Option<BlockAccessList>, ChainError> {
+        self.add_sealed_block_pipeline_bounded_with_reorg_epoch(block, bal, commit_depth, None)
+    }
+
+    fn add_sealed_block_pipeline_bounded_with_reorg_epoch(
+        &self,
+        block: SealedBlock,
+        bal: Option<Arc<BlockAccessList>>,
+        commit_depth: usize,
+        expected_reorg_epoch: Option<u64>,
+    ) -> Result<Option<BlockAccessList>, ChainError> {
+        let body_check = if block.is_body_verified() {
+            BodyCheck::DerivedFromBody
+        } else {
+            BodyCheck::Verify
+        };
         let fallback_block = bal.as_ref().map(|_| block.clone());
         let (produced_bal, _, result) = match self.add_block_pipeline_inner(
-            block,
+            PipelineBlock::sealed(block),
             bal,
             false,
             Some(commit_depth),
             None,
             body_check,
+            expected_reorg_epoch,
         ) {
             Ok(outcome) => outcome,
             Err(ChainError::EvmError(EvmError::Custom(_))) if fallback_block.is_some() => {
                 let (produced_bal, _, result) = self.add_block_pipeline_inner(
-                    fallback_block.expect("fallback block was checked above"),
+                    PipelineBlock::sealed(
+                        fallback_block.expect("fallback block was checked above"),
+                    ),
                     None,
                     false,
                     Some(commit_depth),
                     None,
                     body_check,
+                    expected_reorg_epoch,
                 )?;
                 result?;
                 return Ok(produced_bal);
@@ -4027,27 +5604,28 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        let (produced_bal, _, result) =
-            self.add_block_pipeline_inner(block, bal, false, None, None, BodyCheck::Verify)?;
+        let (produced_bal, _, result) = self.add_block_pipeline_inner(
+            PipelineBlock::raw(block),
+            bal,
+            false,
+            None,
+            None,
+            BodyCheck::Verify,
+            None,
+        )?;
         result?;
         Ok(produced_bal)
     }
 
-    /// Pipeline entry for `engine_newPayload`: the caller has already looked the
-    /// parent up, so it is passed in instead of read again. Returns the witness only
-    /// when one was requested.
+    /// Pipeline entry for payload callers passing a raw [`Block`]: the caller has already looked
+    /// the parent up, so it is passed in instead of read again. Returns the witness only when one
+    /// was requested.
     ///
-    /// The block must have been assembled from the payload with
-    /// `ExecutionPayload::into_block`, which computes the header's transactions
-    /// root, withdrawals root and empty ommers from the payload's own body, after
-    /// which the engine handler checks the payload's block hash against that
-    /// header. Checking the body against the header again would rebuild both
-    /// tries on the executor thread, before execution can start, only to compare
-    /// their roots with themselves, so this entry point skips that one check.
-    /// Everything else (pre-execution header rules, execution, receipts,
-    /// requests, state root) runs exactly as for any other block. A block whose
-    /// header came from anywhere else must go through one of the other entry
-    /// points.
+    /// Because a raw mutable [`Block`] carries no type-level proof that its header commitments
+    /// were derived from its body, this entry point always runs full [`BodyCheck::Verify`].
+    /// Engine RPC callers wanting to reuse decode-time hashes and skip re-hashing the derived
+    /// transactions/withdrawals tries should pass a sealed [`DecodedBlock`] to
+    /// [`Self::add_block_pipeline_from_decoded_payload`].
     pub fn add_block_pipeline_from_payload(
         &self,
         block: Block,
@@ -4056,12 +5634,51 @@ impl Blockchain {
         collect_witness: bool,
     ) -> Result<Option<ExecutionWitness>, ChainError> {
         let (_, witness, result) = self.add_block_pipeline_inner(
-            block,
+            PipelineBlock::raw(block),
             bal,
             collect_witness,
             None,
             parent_header,
-            BodyCheck::DerivedFromBody,
+            BodyCheck::Verify,
+            None,
+        )?;
+        result?;
+        if !collect_witness {
+            return Ok(None);
+        }
+        witness.map(Some).ok_or_else(|| {
+            ChainError::Custom("Block executed with witness collection but produced none".into())
+        })
+    }
+
+    /// Same as [`add_block_pipeline_from_payload`] for a sealed immutable [`DecodedBlock`],
+    /// preserving decode-time verified transaction hashes across prewarm seeding, sender
+    /// recovery, execution, and storage staging without allowing caller-supplied mismatched hints.
+    ///
+    /// Skips re-hashing the transactions/withdrawals tries ONLY when `decoded_block` was built via
+    /// [`DecodedBlock::from_header_and_derived_body_with_trie`], which derives those commitments
+    /// directly from the exact body it seals; publicly constructed `DecodedBlock::new` blocks
+    /// always undergo full [`BodyCheck::Verify`].
+    pub fn add_block_pipeline_from_decoded_payload(
+        &self,
+        decoded_block: DecodedBlock,
+        bal: Option<Arc<BlockAccessList>>,
+        parent_header: Option<BlockHeader>,
+        collect_witness: bool,
+    ) -> Result<Option<ExecutionWitness>, ChainError> {
+        let body_check = if decoded_block.body_commitments_derived() {
+            BodyCheck::DerivedFromBody
+        } else {
+            BodyCheck::Verify
+        };
+        let (_, witness, result) = self.add_block_pipeline_inner(
+            PipelineBlock::Decoded(Arc::new(decoded_block)),
+            bal,
+            collect_witness,
+            None,
+            parent_header,
+            body_check,
+            None,
         )?;
         result?;
         if !collect_witness {
@@ -4079,8 +5696,15 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<ExecutionWitness, ChainError> {
-        let (_, witness, result) =
-            self.add_block_pipeline_inner(block, bal, true, None, None, BodyCheck::Verify)?;
+        let (_, witness, result) = self.add_block_pipeline_inner(
+            PipelineBlock::raw(block),
+            bal,
+            true,
+            None,
+            None,
+            BodyCheck::Verify,
+            None,
+        )?;
         result?;
         witness.ok_or_else(|| {
             ChainError::WitnessGeneration(
@@ -4097,30 +5721,53 @@ impl Blockchain {
     ///   even when storage fails, so callers like `add_block_pipeline_bal` can
     ///   retrieve it. Note: if *execution* itself fails (outer `Result`), the
     ///   BAL is not available.
+    #[allow(clippy::too_many_arguments)]
     fn add_block_pipeline_inner(
         &self,
-        block: Block,
+        pipeline_block: PipelineBlock,
         bal: Option<Arc<BlockAccessList>>,
         force_witness: bool,
         commit_depth: Option<usize>,
         parent_header: Option<BlockHeader>,
         body_check: BodyCheck,
+        expected_reorg_epoch: Option<u64>,
     ) -> Result<AddBlockPipelineInnerResult, ChainError> {
+        // For depth-based (`commit_depth: Some(_)`) imports, snapshot `reorg_flush_epoch` BEFORE
+        // reading state or executing the block so a concurrent reorg that commits while the block
+        // executes causes persistence to reject the superseded branch instead of stamping it with
+        // the post-reorg epoch. Rejected/rolled-back `SYNCING` FCUs do not bump this epoch.
+        let pre_exec_reorg_epoch = commit_depth
+            .map(|_| expected_reorg_epoch.unwrap_or_else(|| self.storage.reorg_flush_epoch()));
+        if let Some(epoch) = pre_exec_reorg_epoch
+            && self.storage.reorg_flush_epoch() != epoch
+        {
+            return Err(StoreError::Custom(
+                "depth-based block import superseded by concurrent reorg".to_string(),
+            )
+            .into());
+        }
         // Validate if it can be the new head and find the parent. The engine path has
         // already read the parent while deciding whether the block is executable, so
-        // it hands it over rather than having it read again here; anything it passes
-        // is verified against the block's own parent hash before being trusted.
-        let parent_header = match parent_header {
-            Some(header) if header.hash() == block.header.parent_hash => header,
-            _ => match find_parent_header(&block.header, &self.storage) {
+        // it hands it over rather than having it read again here; recompute the supplied
+        // parent header's digest directly from its current fields (bypassing any stale
+        // cached `header.hash` OnceCell) before trusting it, and fall back to storage on
+        // mismatch.
+        let parent_header = match parent_header.and_then(|mut header| {
+            header.hash = Default::default();
+            (header.hash() == pipeline_block.block().header.parent_hash).then_some(header)
+        }) {
+            Some(header) => header,
+            None => match find_parent_header(&pipeline_block.block().header, &self.storage) {
                 Ok(header) => header,
                 Err(_) => {
                     // If the parent is not present, we store it as pending.
-                    self.storage.add_pending_block(block)?;
+                    self.storage
+                        .add_pending_block(pipeline_block.into_block())?;
                     return Err(ChainError::ParentNotFound);
                 }
             },
         };
+        let block = pipeline_block.block();
 
         // Decided before execution because `parent_header` is moved below; the banner
         // itself is only logged once the block is stored.
@@ -4184,7 +5831,7 @@ impl Blockchain {
             flat_state_changes,
         ) = {
             self.execute_block_pipeline(
-                &block,
+                &pipeline_block,
                 &parent_header,
                 &mut vm,
                 bal,
@@ -4208,7 +5855,7 @@ impl Blockchain {
             let block_hash = block.hash();
             let generated_witness = self.generate_witness_from_account_updates(
                 account_updates,
-                &block,
+                block,
                 parent_header,
                 &logger,
             )?;
@@ -4254,12 +5901,13 @@ impl Blockchain {
             }
         }
 
-        let result = self.store_block_with_depth_and_parent_root(
-            block,
+        let result = self.store_pipeline_block_with_depth_and_parent_root(
+            pipeline_block,
             account_updates_list,
             res,
             commit_depth,
             Some(parent_state_root),
+            pre_exec_reorg_epoch,
         );
         // Only a block whose state root checked out moves the flat state cache.
         if result.is_ok()
@@ -4573,28 +6221,87 @@ impl Blockchain {
         bals: &[Option<BlockAccessList>],
         cancellation_token: CancellationToken,
     ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
-        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::Verify)
-            .await
+        self.add_blocks_in_batch_lazy(
+            blocks,
+            bals,
+            cancellation_token,
+            None,
+            |b| b.header.parent_hash,
+            SealedBlock::new,
+        )
+        .await
     }
 
-    /// Same as [`add_blocks_in_batch`] for callers that already ran `validate_block_body`
-    /// on every block in `blocks`.
+    /// Same as [`Self::add_blocks_in_batch`], pinning the batch to a caller-captured
+    /// [`Store::reorg_flush_epoch`] so the caller can pass the same epoch into its subsequent
+    /// [`Self::forkchoice_update_with_pool_fence_and_reorg_epoch`] call.
+    pub async fn add_blocks_in_batch_with_reorg_epoch(
+        &self,
+        blocks: Vec<Block>,
+        bals: &[Option<BlockAccessList>],
+        cancellation_token: CancellationToken,
+        expected_reorg_epoch: u64,
+    ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
+        self.add_blocks_in_batch_lazy(
+            blocks,
+            bals,
+            cancellation_token,
+            Some(expected_reorg_epoch),
+            |b| b.header.parent_hash,
+            SealedBlock::new,
+        )
+        .await
+    }
+
+    /// Same as [`add_blocks_in_batch`]; raw mutable `Block` inputs always undergo full body
+    /// commitment verification so a caller cannot bypass `transactions_root` / `withdrawals_root`
+    /// checks in release builds. Callers that already validated immutable [`SealedBlock`]s via
+    /// [`SealedBlock::new_validated`] should call [`Self::add_sealed_blocks_in_batch`] to skip
+    /// rebuilding the transactions trie.
     pub async fn add_blocks_in_batch_verified(
         &self,
         blocks: Vec<Block>,
         bals: &[Option<BlockAccessList>],
         cancellation_token: CancellationToken,
     ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
-        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::DerivedFromBody)
-            .await
+        self.add_blocks_in_batch_lazy(
+            blocks,
+            bals,
+            cancellation_token,
+            None,
+            |b| b.header.parent_hash,
+            SealedBlock::new,
+        )
+        .await
     }
 
-    async fn add_blocks_in_batch_inner(
+    /// Batch pipeline import for [`SealedBlock`]s, skipping redundant body commitment checks ONLY
+    /// for blocks constructed via [`SealedBlock::new_validated`].
+    pub async fn add_sealed_blocks_in_batch(
         &self,
-        blocks: Vec<Block>,
+        blocks: Vec<SealedBlock>,
         bals: &[Option<BlockAccessList>],
         cancellation_token: CancellationToken,
-        body_check: BodyCheck,
+    ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
+        self.add_blocks_in_batch_lazy(
+            blocks,
+            bals,
+            cancellation_token,
+            None,
+            |b| b.block().header.parent_hash,
+            |b| b,
+        )
+        .await
+    }
+
+    async fn add_blocks_in_batch_lazy<B>(
+        &self,
+        blocks: Vec<B>,
+        bals: &[Option<BlockAccessList>],
+        cancellation_token: CancellationToken,
+        expected_reorg_epoch: Option<u64>,
+        parent_hash_of: impl Fn(&B) -> BlockHash,
+        mut into_sealed: impl FnMut(B) -> SealedBlock,
     ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
         debug_assert!(
             bals.is_empty() || bals.len() == blocks.len(),
@@ -4603,10 +6310,9 @@ impl Blockchain {
             blocks.len(),
         );
 
-        let mut last_valid_hash = blocks
-            .first()
-            .map(|block| block.header.parent_hash)
-            .unwrap_or_default();
+        let batch_reorg_epoch =
+            expected_reorg_epoch.unwrap_or_else(|| self.storage.reorg_flush_epoch());
+        let mut last_valid_hash = blocks.first().map(&parent_hash_of).unwrap_or_default();
         let blocks_len = blocks.len();
         let mut total_gas_used = 0u64;
         let mut transactions_count = 0usize;
@@ -4619,12 +6325,15 @@ impl Blockchain {
                 info!("Received shutdown signal, aborting");
                 return Err((ChainError::Custom(String::from("shutdown signal")), None));
             }
+            // Seal raw blocks lazily after checking cancellation so a cancelled batch never pays
+            // upfront header hashing or per-transaction cell allocation for unreached blocks.
+            let block = into_sealed(block);
 
-            let block_hash = block.hash();
-            let block_number = block.header.number;
-            let block_gas_limit = block.header.gas_limit;
-            let block_gas_used = block.header.gas_used;
-            let block_tx_count = block.body.transactions.len();
+            let block_hash = block.block().hash();
+            let block_number = block.block().header.number;
+            let block_gas_limit = block.block().header.gas_limit;
+            let block_gas_used = block.block().header.gas_used;
+            let block_tx_count = block.block().body.transactions.len();
 
             // Pass the peer-provided BAL only if it is the one the header commits to, in
             // canonical order: on the pipeline path it drives parallel execution and is
@@ -4636,7 +6345,7 @@ impl Blockchain {
                 .filter(|bal| {
                     validate_supplied_block_access_list(
                         bal,
-                        block.header.block_access_list_hash,
+                        block.block().header.block_access_list_hash,
                         &NativeCrypto,
                     )
                     .is_ok()
@@ -4648,11 +6357,11 @@ impl Blockchain {
             // stays bounded (~DB_COMMIT_THRESHOLD) instead of growing with the sync range.
             // The now per-block granularity is why this uses DB_COMMIT_THRESHOLD (128), not
             // the batch-layer threshold.
-            if let Err(err) = self.add_block_pipeline_bounded_with_body_check(
+            if let Err(err) = self.add_sealed_block_pipeline_bounded_with_reorg_epoch(
                 block,
                 bal,
                 DB_COMMIT_THRESHOLD,
-                body_check,
+                Some(batch_reorg_epoch),
             ) {
                 return Err((
                     err,
@@ -4746,8 +6455,8 @@ impl Blockchain {
     ) -> Result<H256, MempoolError> {
         let fork = self.current_fork()?;
 
-        let transaction = Transaction::EIP4844Transaction(transaction);
-        let hash = transaction.hash(&NativeCrypto);
+        let verified_tx = VerifiedTransaction::new(Transaction::EIP4844Transaction(transaction));
+        let hash = verified_tx.hash();
         if self.mempool.contains_tx(hash)? {
             if !broadcast {
                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
@@ -4761,7 +6470,7 @@ impl Blockchain {
         // and the bundle in separate structs, so sum the two encoded sizes
         // (the ±few bytes of outer list framing are rounding error at this
         // scale).
-        let wrapper_len = transaction.encode_canonical_len() + blobs_bundle.length();
+        let wrapper_len = verified_tx.transaction().encode_canonical_len() + blobs_bundle.length();
         if wrapper_len > MAX_BLOB_TX_SIZE {
             return Err(MempoolError::TxSizeExceeded {
                 actual: wrapper_len,
@@ -4774,7 +6483,9 @@ impl Blockchain {
         // (which can take 30–130 ms on Fulu/Osaka 128-cell proofs) to `spawn_blocking` under a
         // bounded concurrency semaphore so Tokio workers never stall Auth-RPC or P2P tasks and a
         // burst of blob txs cannot saturate all CPU cores.
-        let blobs_bundle = if let Transaction::EIP4844Transaction(transaction) = &transaction {
+        let blobs_bundle = if let Transaction::EIP4844Transaction(transaction) =
+            verified_tx.transaction()
+        {
             // eth/72 elided bundles carry commitments + cell proofs but no blobs;
             // full KZG verification is deferred until cells are fetched via GetCells.
             if blobs_bundle.blobs.is_empty() && !blobs_bundle.commitments.is_empty() {
@@ -4798,7 +6509,7 @@ impl Blockchain {
             blobs_bundle
         };
 
-        let sender = transaction.sender(&NativeCrypto)?;
+        let sender = verified_tx.transaction().sender(&NativeCrypto)?;
 
         // Re-check for a concurrent duplicate that landed while KZG verification was
         // running off-thread, before `validate_transaction` counts the pooled copy
@@ -4815,7 +6526,7 @@ impl Blockchain {
         // which also re-checks duplicate hashes and inserts the blobs bundle + tx
         // under a single write lock so concurrent submissions cannot strip the sidecar.
         let (frame_reservation, sender_admission) = match self
-            .validate_transaction(&transaction, sender)
+            .validate_transaction_with_hash(verified_tx.transaction(), sender, Some(hash))
             .await
         {
             Ok(validated) => validated,
@@ -4830,7 +6541,7 @@ impl Blockchain {
             }
         };
 
-        let mempool_tx = MempoolTransaction::new(transaction, sender);
+        let mempool_tx = verified_tx.into_mempool_transaction(sender);
         if broadcast {
             self.mempool.add_blob_transaction(
                 hash,
@@ -4900,14 +6611,15 @@ impl Blockchain {
                 limit: MAX_TX_SIZE,
             });
         }
-        let hash = transaction.hash(&NativeCrypto);
+        let verified_tx = VerifiedTransaction::new(transaction);
+        let hash = verified_tx.hash();
         if self.mempool.contains_tx(hash)? {
             if !broadcast {
                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
             }
             return Ok(hash);
         }
-        let sender = transaction.sender(&NativeCrypto)?;
+        let sender = verified_tx.transaction().sender(&NativeCrypto)?;
         // Validate transaction. The returned `sender_admission` carries the
         // per-sender gate inputs, re-checked atomically inside `add_transaction`,
         // which also removes whatever occupies the sender's nonce slot (any tx
@@ -4915,11 +6627,12 @@ impl Blockchain {
         // removal, and the insert are one atomic scope (#6938). For a frame tx
         // the removal happens only after the locked paymaster re-check, so a
         // rejected fee-bump leaves the original pending tx intact.
-        let (frame_reservation, sender_admission) =
-            self.validate_transaction(&transaction, sender).await?;
+        let (frame_reservation, sender_admission) = self
+            .validate_transaction_with_hash(verified_tx.transaction(), sender, Some(hash))
+            .await?;
 
         // Add transaction to storage
-        let mempool_tx = MempoolTransaction::new(transaction, sender);
+        let mempool_tx = verified_tx.into_mempool_transaction(sender);
         if broadcast {
             self.mempool.add_transaction(
                 hash,
@@ -4958,57 +6671,490 @@ impl Blockchain {
         self.mempool.remove_included_transactions(hashes)
     }
 
+    /// Same as [`Self::remove_block_transactions_from_pool`], but guarded against a newer
+    /// committed fork-choice transition (`expected_generation`) without blocking on a
+    /// concurrent FCU DB commit.
+    ///
+    /// Returns:
+    /// - [`FcuTxRemovalOutcome::Removed`] if the transactions were removed for this generation;
+    /// - [`FcuTxRemovalOutcome::Superseded`] if a newer FCU already committed;
+    /// - [`FcuTxRemovalOutcome::CommitInFlight`] if a newer FCU is mid-commit so an async
+    ///   Auth-RPC worker does not block on the DB commit.
+    pub fn remove_block_transactions_from_pool_for_generation(
+        &self,
+        block: &Block,
+        expected_generation: u64,
+    ) -> Result<FcuTxRemovalOutcome, StoreError> {
+        let mut cached_hashes = None;
+        let block_hash = block.hash();
+        Ok(self
+            .remove_tx_hashes_from_pool_for_generation_cached(
+                Some(block),
+                block_hash,
+                expected_generation,
+                &mut cached_hashes,
+            )?
+            .0)
+    }
+
+    /// Async counterpart to [`Self::remove_block_transactions_from_pool_for_generation`] for
+    /// payload-building FCU callers: if a newer FCU commit is momentarily in flight, awaits its
+    /// completion asynchronously (without blocking a Tokio worker thread or consuming a
+    /// `spawn_blocking` slot) so neither a rolled-back concurrent FCU nor a duplicate FCU
+    /// repeating the same canonical head can cause the payload builder to snapshot already-mined
+    /// transactions.
+    ///
+    /// Returns `Ok(Some(active_generation))` if the transactions were removed while `block` is
+    /// still the canonical head, or `Ok(None)` if a newer FCU committed a different head and
+    /// superseded `expected_generation`.
+    pub async fn wait_and_remove_block_transactions_from_pool_for_generation(
+        self: &Arc<Blockchain>,
+        block: &Block,
+        expected_generation: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let hashes: Vec<H256> = block
+            .body
+            .transactions
+            .iter()
+            .map(|tx| tx.hash(&NativeCrypto))
+            .collect();
+        self.wait_and_remove_tx_hashes_from_pool_for_generation(
+            block.hash(),
+            &hashes,
+            expected_generation,
+        )
+        .await
+    }
+
+    /// Waits for any in-flight FCU commit to settle (never reading an optimistically flipped
+    /// uncommitted head header) and returns whether `expected_generation` (or a same-head refresh
+    /// on `head_hash`) is still the active canonical head for starting a payload build.
+    pub async fn wait_is_fcu_generation_active_for_head(
+        &self,
+        head_hash: BlockHash,
+        expected_generation: u64,
+    ) -> bool {
+        loop {
+            let commit_notified = self.fcu_maintenance.commit_notify().notified();
+            tokio::pin!(commit_notified);
+            commit_notified.as_mut().enable();
+
+            let active = {
+                let state = self.fcu_maintenance.lock_state();
+                if state.is_committing() {
+                    None
+                } else {
+                    Some(
+                        state.matches_generation_or_head(head_hash, expected_generation)
+                            && self.storage.get_latest_block_header().hash() == head_hash,
+                    )
+                }
+            };
+            match active {
+                Some(is_active) => return is_active,
+                None => commit_notified.await,
+            }
+        }
+    }
+
+    /// Like [`Self::wait_and_remove_block_transactions_from_pool_for_generation`], taking the
+    /// head hash and pre-verified transaction hashes directly so buffered blocks avoid cloning
+    /// full bodies, transactions, or digest snapshots on the FCU path.
+    ///
+    /// Never blocks the calling Tokio worker thread on either an in-flight FCU commit, the
+    /// eviction fence (`eviction_lock`), or the mempool's blocking write lock (which can contend
+    /// with a concurrent payload builder's full-pool read scan): FCU commits are awaited via
+    /// `commit_notify`, and the fenced mempool removal runs on `tokio::task::spawn_blocking`.
+    pub async fn wait_and_remove_tx_hashes_from_pool_for_generation(
+        self: &Arc<Blockchain>,
+        block_hash: BlockHash,
+        tx_hashes: &[H256],
+        expected_generation: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        enum PreCheck {
+            Ready,
+            EmptyDone(u64),
+            Superseded,
+            CommitInFlight,
+        }
+        let mut cached_hashes = Some(tx_hashes.to_vec());
+        loop {
+            let commit_notified = self.fcu_maintenance.commit_notify.notified();
+            tokio::pin!(commit_notified);
+            // Register before inspecting `state.committing` so an `abort_commit` / `finish_commit`
+            // completing after our check cannot miss this waiter.
+            commit_notified.as_mut().enable();
+
+            let pre = {
+                let state = self
+                    .fcu_maintenance
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.generation != expected_generation
+                    && state.committed_head != Some(block_hash)
+                {
+                    PreCheck::Superseded
+                } else if state.committing {
+                    PreCheck::CommitInFlight
+                } else if self.storage.get_latest_block_header().hash() != block_hash {
+                    PreCheck::Superseded
+                } else if cached_hashes.as_ref().is_none_or(Vec::is_empty) {
+                    PreCheck::EmptyDone(state.generation)
+                } else {
+                    PreCheck::Ready
+                }
+            };
+            match pre {
+                PreCheck::Superseded => return Ok(None),
+                PreCheck::EmptyDone(active_generation) => return Ok(Some(active_generation)),
+                PreCheck::CommitInFlight => {
+                    commit_notified.await;
+                    continue;
+                }
+                PreCheck::Ready => {}
+            }
+
+            let blockchain = Arc::clone(self);
+            let hashes = cached_hashes.take().unwrap_or_default();
+            let (outcome, returned_hashes) = tokio::task::spawn_blocking(move || {
+                let mut hashes_slot = Some(hashes);
+                let res = blockchain.remove_tx_hashes_from_pool_for_generation_cached(
+                    None,
+                    block_hash,
+                    expected_generation,
+                    &mut hashes_slot,
+                );
+                (res, hashes_slot)
+            })
+            .await
+            .map_err(|err| {
+                StoreError::Custom(format!("FCU mempool removal task panicked: {err}"))
+            })?;
+            cached_hashes = returned_hashes;
+
+            match outcome? {
+                (FcuTxRemovalOutcome::Removed, Some(active_generation)) => {
+                    return Ok(Some(active_generation));
+                }
+                (FcuTxRemovalOutcome::Removed, None) | (FcuTxRemovalOutcome::Superseded, _) => {
+                    return Ok(None);
+                }
+                (FcuTxRemovalOutcome::CommitInFlight, _) => {
+                    commit_notified.await;
+                }
+            }
+        }
+    }
+
+    fn remove_tx_hashes_from_pool_for_generation_cached(
+        &self,
+        block: Option<&Block>,
+        block_hash: BlockHash,
+        expected_generation: u64,
+        cached_hashes: &mut Option<Vec<H256>>,
+    ) -> Result<(FcuTxRemovalOutcome, Option<u64>), StoreError> {
+        {
+            let state = self
+                .fcu_maintenance
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation != expected_generation && state.committed_head != Some(block_hash) {
+                return Ok((FcuTxRemovalOutcome::Superseded, None));
+            }
+            if state.committing {
+                return Ok((FcuTxRemovalOutcome::CommitInFlight, None));
+            }
+            // Check the live store head ONLY after verifying no FCU commit is in flight: a
+            // committing FCU optimistically publishes its tentative header before `txn.commit()`,
+            // and if it rolls back we must wait and complete cleanup for the still-canonical head
+            // rather than falsely treating it as superseded.
+            if self.storage.get_latest_block_header().hash() != block_hash {
+                return Ok((FcuTxRemovalOutcome::Superseded, None));
+            }
+        }
+        if cached_hashes.is_none() {
+            *cached_hashes = Some(
+                block
+                    .map(|b| {
+                        b.body
+                            .transactions
+                            .iter()
+                            .map(|tx| tx.hash(&NativeCrypto))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            );
+        }
+        let _evict = self.fcu_maintenance.lock_eviction();
+        let active_generation = {
+            let state = self
+                .fcu_maintenance
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation != expected_generation && state.committed_head != Some(block_hash) {
+                return Ok((FcuTxRemovalOutcome::Superseded, None));
+            }
+            if state.committing {
+                return Ok((FcuTxRemovalOutcome::CommitInFlight, None));
+            }
+            // Check the live store head ONLY after verifying no FCU commit is in flight: a
+            // committing FCU optimistically publishes its tentative header before `txn.commit()`,
+            // and if it rolls back we must wait and complete cleanup for the still-canonical head
+            // rather than falsely treating it as superseded.
+            if self.storage.get_latest_block_header().hash() != block_hash {
+                return Ok((FcuTxRemovalOutcome::Superseded, None));
+            }
+            state.generation
+        };
+        let hashes = cached_hashes.take().unwrap_or_default();
+        self.mempool.remove_included_transactions(hashes)?;
+        Ok((FcuTxRemovalOutcome::Removed, Some(active_generation)))
+    }
+
     /// Advances the FCU mempool-maintenance generation immediately upon a canonical head
     /// transition (holding `eviction_lock` so any in-flight sweep from an older head cannot
     /// evict transactions after a reorg) and drops any stale queued maintenance work.
     pub fn invalidate_fcu_pool_maintenance(&self) -> u64 {
-        let (generation, _) = self.invalidate_fcu_pool_maintenance_returning_pending();
-        generation
+        loop {
+            {
+                let mut state = self
+                    .fcu_maintenance
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while state.committing {
+                    state = self
+                        .fcu_maintenance
+                        .commit_condvar
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+            let _evict = self.fcu_maintenance.lock_eviction();
+            let mut state = self
+                .fcu_maintenance
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.committing {
+                continue;
+            }
+            state.generation = state.generation.wrapping_add(1);
+            state.committed_head = None;
+            state.pending = None;
+            return state.generation;
+        }
     }
 
-    pub(crate) fn invalidate_fcu_pool_maintenance_returning_pending(
+    pub(crate) fn fcu_pool_maintenance_handle(&self) -> Arc<FcuPoolMaintenance> {
+        Arc::clone(&self.fcu_maintenance)
+    }
+
+    /// Runs [`Store::forkchoice_update_with_hook`] fenced against [`FcuPoolMaintenance`] so
+    /// non-Engine callers that advance the canonical head (such as full sync) atomically drain
+    /// in-flight mempool sweeps and advance the FCU generation across the canonical head flip.
+    pub async fn forkchoice_update_with_pool_fence(
         &self,
-    ) -> (u64, Option<FcuMaintenanceWork>) {
-        let _evict = self
-            .fcu_maintenance
-            .eviction_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut state = self
-            .fcu_maintenance
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.generation = state.generation.wrapping_add(1);
-        let prev_pending = state.pending.take().map(|(_, work)| work);
-        (state.generation, prev_pending)
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
+        self.forkchoice_update_with_pool_fence_and_reorg_epoch(
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
-    pub(crate) fn restore_fcu_pool_maintenance_if_unchanged(
+    /// Variant of [`Self::forkchoice_update_with_pool_fence`] carrying a pre-cycle
+    /// [`Store::reorg_flush_epoch`] snapshot verified under `fcu_lock` and returning the
+    /// post-commit epoch observed before `fcu_lock` is released, preventing a full-sync cycle
+    /// superseded by a concurrent Engine reorg from overwriting the newer canonical branch.
+    pub async fn forkchoice_update_with_pool_fence_and_reorg_epoch(
+        &self,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        expected_reorg_epoch: Option<u64>,
+    ) -> Result<u64, StoreError> {
+        let pool_maint_start = self.fcu_pool_maintenance_handle();
+        let pool_maint = Arc::clone(&pool_maint_start);
+        let storage_for_start = self.storage.clone();
+        // Only engage the eviction fence and advance the FCU generation when `on_start` actually
+        // runs under `fcu_lock` AND the canonical head changes — a no-op or same-head full-sync
+        // FCU must never discard queued mempool maintenance for the already-current head.
+        let head_changed = Arc::new(AtomicBool::new(false));
+        let head_changed_finish = Arc::clone(&head_changed);
+        let commit_hook = ethrex_storage::FcuCommitHook::with_start(
+            move || {
+                if storage_for_start.get_latest_block_header().hash() != head_hash {
+                    head_changed.store(true, Ordering::Release);
+                    pool_maint_start.begin_commit();
+                }
+            },
+            move |committed| {
+                if !head_changed_finish.load(Ordering::Acquire) {
+                    return;
+                }
+                if committed {
+                    let _ = pool_maint.finish_commit(Some(head_hash), None);
+                } else {
+                    pool_maint.abort_commit();
+                }
+            },
+            None,
+        );
+        self.storage
+            .forkchoice_update_with_hook_and_reorg_epoch(
+                new_canonical_blocks,
+                head_number,
+                head_hash,
+                safe,
+                finalized,
+                Some(commit_hook),
+                expected_reorg_epoch,
+            )
+            .await
+    }
+
+    /// Removes `tx_hash` from the mempool during payload building ONLY while `parent_hash` is
+    /// still the store's current canonical head and `abort_token` (when provided) has not been
+    /// cancelled, fenced under `eviction_lock` (and awaiting any in-flight Engine FCU commit) so a
+    /// superseded or evicted payload builder — whether superseded by an Engine FCU, cancelled on
+    /// eviction, or superseded by a store-only head update such as `debug_setHead` — cannot stay
+    /// parked holding its build permit or evict transactions that remain valid on the live head.
+    pub(crate) fn remove_transaction_from_pool_for_parent_head(
+        &self,
+        tx_hash: &H256,
+        parent_hash: BlockHash,
+        abort_token: Option<&CancellationToken>,
+    ) -> Result<(), StoreError> {
+        loop {
+            if abort_token.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(());
+            }
+            {
+                let mut state = self
+                    .fcu_maintenance
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while state.committing {
+                    if abort_token.is_some_and(CancellationToken::is_cancelled) {
+                        return Ok(());
+                    }
+                    state = if abort_token.is_some() {
+                        self.fcu_maintenance
+                            .commit_condvar
+                            .wait_timeout(state, Duration::from_millis(5))
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0
+                    } else {
+                        self.fcu_maintenance
+                            .commit_condvar
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    };
+                }
+                if abort_token.is_some_and(CancellationToken::is_cancelled) {
+                    return Ok(());
+                }
+                if self.storage.get_latest_block_header().hash() != parent_hash {
+                    return Ok(());
+                }
+            }
+            let _evict = self.fcu_maintenance.lock_eviction();
+            let state = self
+                .fcu_maintenance
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if abort_token.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(());
+            }
+            if state.committing {
+                continue;
+            }
+            if self.storage.get_latest_block_header().hash() != parent_hash {
+                return Ok(());
+            }
+            drop(state);
+            return self.mempool.remove_transaction(tx_hash);
+        }
+    }
+
+    /// Runs `evict` under `eviction_lock` only if `expected_generation` is still the current
+    /// committed FCU generation AND `expected_head_hash` is still the store's canonical head,
+    /// waiting outside `eviction_lock` whenever an FCU commit is momentarily in flight so no
+    /// caller ever holds `eviction_lock` across a DB commit.
+    fn run_eviction_for_generation<T>(
         &self,
         expected_generation: u64,
-        work: FcuMaintenanceWork,
-    ) {
-        let mut state = self
-            .fcu_maintenance
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.generation == expected_generation && state.pending.is_none() && state.running {
-            state.pending = Some((expected_generation, work));
+        expected_head_hash: BlockHash,
+        evict: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        loop {
+            {
+                let mut state = self
+                    .fcu_maintenance
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while state.committing {
+                    state = self
+                        .fcu_maintenance
+                        .commit_condvar
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                if state.generation != expected_generation
+                    || self.storage.get_latest_block_header().hash() != expected_head_hash
+                {
+                    return Ok(None);
+                }
+            }
+            let _evict = self.fcu_maintenance.lock_eviction();
+            let state = self
+                .fcu_maintenance
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.committing {
+                continue;
+            }
+            if state.generation != expected_generation
+                || self.storage.get_latest_block_header().hash() != expected_head_hash
+            {
+                return Ok(None);
+            }
+            drop(state);
+            return evict().map(Some);
         }
     }
 
     /// Schedules best-effort post-FCU mempool housekeeping (`remove_stale_txs` and EIP-8141
     /// frame-tx revalidation) on a single coalesced background blocking worker for the head
-    /// transition identified by `generation` (obtained from [`Self::invalidate_fcu_pool_maintenance`]).
+    /// transition identified by `generation` (obtained from the FCU commit hook or
+    /// [`Self::invalidate_fcu_pool_maintenance`]).
     ///
     /// Ignores stale generations so an older enqueue can never overwrite a newer head, and
     /// guarantees at most one worker is ever running concurrently.
-    pub fn enqueue_fcu_pool_maintenance(self: &Arc<Self>, generation: u64, block: Block) {
+    pub fn enqueue_fcu_pool_maintenance(self: &Arc<Self>, generation: u64, header: BlockHeader) {
         self.enqueue_fcu_pool_maintenance_work(
             generation,
-            FcuMaintenanceWork::Block(Box::new(block)),
+            FcuMaintenanceWork::Header(Box::new(header)),
         );
     }
 
@@ -5050,8 +7196,7 @@ impl Blockchain {
             }
         };
         if should_spawn {
-            let blockchain = Arc::clone(self);
-            tokio::task::spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
+            spawn_fcu_maintenance_worker(Arc::clone(self));
         }
     }
 
@@ -5103,11 +7248,11 @@ impl Blockchain {
             let Some((generation, work)) = next else {
                 return;
             };
-            let block = match work {
-                FcuMaintenanceWork::Block(block) => *block,
+            let header = match work {
+                FcuMaintenanceWork::Header(header) => *header,
                 FcuMaintenanceWork::DeferredHash(head_hash) => {
                     match self.remove_head_transactions_for_generation(head_hash, generation) {
-                        Ok(Some(block)) => block,
+                        Ok(Some(header)) => header,
                         Ok(None) => continue,
                         Err(err) => {
                             warn!(
@@ -5119,14 +7264,13 @@ impl Blockchain {
                 }
             };
 
-            if let Err(err) = self.remove_stale_txs_for_generation(&block.header, Some(generation))
-            {
+            if let Err(err) = self.remove_stale_txs_for_generation(&header, Some(generation)) {
                 warn!("Failed to prune stale txs from mempool after fork choice: {err}");
             }
             if self.current_fcu_generation() != generation {
                 continue;
             }
-            if let Err(err) = self.revalidate_frame_txs_for_generation(&block, Some(generation)) {
+            if let Err(err) = self.revalidate_frame_txs_for_generation(&header, Some(generation)) {
                 warn!(
                     "Failed to revalidate pending frame txs from mempool after fork choice: {err}"
                 );
@@ -5136,39 +7280,35 @@ impl Blockchain {
 
     /// Reads head block `head_hash` and removes its transactions from the pool, as
     /// [`Self::remove_block_transactions_from_pool`] does, unless the head changed since
-    /// `generation`. Returns the block, or `None` when it is not stored (expected in a
+    /// `generation`. Returns the header, or `None` when it is not stored (expected in a
     /// reconstructed network) or the head changed.
     fn remove_head_transactions_for_generation(
         &self,
         head_hash: BlockHash,
         generation: u64,
-    ) -> Result<Option<Block>, StoreError> {
+    ) -> Result<Option<BlockHeader>, StoreError> {
         if self.current_fcu_generation() != generation {
             return Ok(None);
         }
-        let Some(block) = self.storage.get_block_by_hash_sync(head_hash)? else {
+        let Some((header, tx_hashes)) = self
+            .storage
+            .get_header_and_tx_hashes_by_hash_sync(head_hash)?
+        else {
             warn!(
                 "Couldn't get block by hash to remove transactions from the mempool. This is expected in a reconstruted network"
             );
             return Ok(None);
         };
-        // Hashed before taking the eviction lock, which an FCU waits on.
-        let hashes: Vec<H256> = block
-            .body
-            .transactions
-            .iter()
-            .map(|tx| tx.hash(&NativeCrypto))
-            .collect();
-        let _evict = self
-            .fcu_maintenance
-            .eviction_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.current_fcu_generation() != generation {
+        let hashes = tx_hashes.to_vec();
+        if self
+            .run_eviction_for_generation(generation, head_hash, || {
+                self.mempool.remove_included_transactions(hashes)
+            })?
+            .is_none()
+        {
             return Ok(None);
         }
-        self.mempool.remove_included_transactions(hashes)?;
-        Ok(Some(block))
+        Ok(Some(header))
     }
 
     /// Drop pool txs with nonce below the sender's on-chain nonce at `head`.
@@ -5217,15 +7357,10 @@ impl Blockchain {
             return Ok(());
         }
         if let Some(expected_gen) = expected_generation {
-            let _evict = self
-                .fcu_maintenance
-                .eviction_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.current_fcu_generation() != expected_gen {
-                return Ok(());
-            }
-            return self.mempool.remove_txs_below_nonce(&stale);
+            let _ = self.run_eviction_for_generation(expected_gen, head.hash(), || {
+                self.mempool.remove_txs_below_nonce(&stale)
+            })?;
+            return Ok(());
         }
         self.mempool.remove_txs_below_nonce(&stale)
     }
@@ -5252,12 +7387,12 @@ impl Blockchain {
     /// reconstructed (ties to existing TODO #797). A subsequent re-submission
     /// re-runs full admission and re-reserves.
     pub fn revalidate_frame_txs_after_block(&self, block: &Block) -> Result<(), StoreError> {
-        self.revalidate_frame_txs_for_generation(block, None)
+        self.revalidate_frame_txs_for_generation(&block.header, None)
     }
 
     fn revalidate_frame_txs_for_generation(
         &self,
-        block: &Block,
+        header: &BlockHeader,
         expected_generation: Option<u64>,
     ) -> Result<(), StoreError> {
         let pending = self.mempool.pending_frame_txs()?;
@@ -5290,7 +7425,7 @@ impl Blockchain {
         // cache, so the per-tx simulations stay isolated. If the head state can't
         // be opened we keep the simulation step disabled (None) but still apply
         // the expiry and structural drops below, which don't need state.
-        let vm_db = match StoreVmDatabase::new(self.storage.clone(), block.header.clone()) {
+        let vm_db = match StoreVmDatabase::new(self.storage.clone(), header.clone()) {
             Ok(vm_db) => Some(vm_db),
             Err(err) => {
                 warn!("Failed to build head-state VM for frame-tx revalidation: {err}");
@@ -5298,18 +7433,14 @@ impl Blockchain {
             }
         };
 
+        let block_hash = header.hash();
         let remove_if_current = |hash: &H256| -> Result<bool, StoreError> {
             if let Some(expected_gen) = expected_generation {
-                let _evict = self
-                    .fcu_maintenance
-                    .eviction_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if self.current_fcu_generation() != expected_gen {
-                    return Ok(false);
-                }
-                self.mempool.remove_transaction(hash)?;
-                Ok(true)
+                Ok(self
+                    .run_eviction_for_generation(expected_gen, block_hash, || {
+                        self.mempool.remove_transaction(hash)
+                    })?
+                    .is_some())
             } else {
                 self.mempool.remove_transaction(hash)?;
                 Ok(true)
@@ -5333,7 +7464,7 @@ impl Blockchain {
             // Drop a tx whose expiry deadline is now behind the new head.
             if frame_tx
                 .expiry_deadline()
-                .is_some_and(|deadline| deadline < block.header.timestamp)
+                .is_some_and(|deadline| deadline < header.timestamp)
             {
                 if !remove_if_current(&hash)? {
                     return Ok(());
@@ -5361,7 +7492,7 @@ impl Blockchain {
             };
             let evict = match self.new_evm(vm_db.clone()) {
                 Ok(mut vm) => {
-                    match vm.simulate_frame_validation_prefix(&tx, &block.header, &prefix, None) {
+                    match vm.simulate_frame_validation_prefix(&tx, header, &prefix, None) {
                         // Simulation passed for this tx in isolation. The
                         // per-tx validation prefix only catches a single-tx
                         // drain (its own APPROVE underflows). N txs sharing one
@@ -5458,6 +7589,15 @@ impl Blockchain {
         &self,
         tx: &Transaction,
         sender: Address,
+    ) -> Result<(Option<FramePaymasterReservation>, Option<SenderAdmission>), MempoolError> {
+        self.validate_transaction_with_hash(tx, sender, None).await
+    }
+
+    async fn validate_transaction_with_hash(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+        tx_hash: Option<H256>,
     ) -> Result<(Option<FramePaymasterReservation>, Option<SenderAdmission>), MempoolError> {
         let nonce = tx.nonce();
 
@@ -5622,7 +7762,7 @@ impl Blockchain {
         if fork >= Fork::Osaka && tx.gas_limit() > total_gas_cap {
             // https://eips.ethereum.org/EIPS/eip-7825, https://eips.ethereum.org/EIPS/eip-8037
             return Err(MempoolError::TxMaxGasLimitExceededError(
-                tx.hash(&NativeCrypto),
+                tx_hash.unwrap_or_else(|| tx.hash(&NativeCrypto)),
                 tx.gas_limit(),
             ));
         }
@@ -5784,10 +7924,11 @@ impl Blockchain {
 
         // Check the nonce of pendings TXs in the mempool from the same sender
         // If it exists check if the new tx has higher fees
-        let tx_to_replace_hash = self.mempool.find_tx_to_replace(
+        let tx_to_replace_hash = self.mempool.find_tx_to_replace_with_hash(
             sender,
             nonce,
             tx,
+            tx_hash,
             self.options.price_bump_percent,
             self.options.blob_price_bump_percent,
         )?;
@@ -10227,8 +12368,8 @@ mod reorg_guard_tests {
     #[test]
     fn speculative_trie_batch_dedups_caps_flushes_and_honors_cancel() {
         let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
-        let done = Arc::new(AtomicBool::new(false));
-        let batch = SpeculativeTrieBatch::new(store, done.clone());
+        let control = TrieWarmControl::new();
+        let batch = SpeculativeTrieBatch::new(store.trie_prefetch_handle(), Arc::clone(&control));
 
         let addr = Address::from_low_u64_be(0x5555);
         let slot_a = H256::from_low_u64_be(1);
@@ -10242,10 +12383,10 @@ mod reorg_guard_tests {
         );
         {
             let state = batch.state.lock().unwrap();
-            assert_eq!(state.seen_slots.len(), 2);
-            assert_eq!(state.pending_slots.len(), 2);
-            assert_eq!(state.seen_accounts.len(), 1);
-            assert_eq!(state.pending_accounts.len(), 1);
+            assert_eq!(state.admitted_slots.len(), 2);
+            assert_eq!(state.pending_fresh_slots.len(), 2);
+            assert_eq!(state.admitted_accounts.len(), 1);
+            assert_eq!(state.pending_fresh_accounts.len(), 1);
         }
 
         let wait_drained = |batch: &SpeculativeTrieBatch| {
@@ -10253,7 +12394,7 @@ mod reorg_guard_tests {
             while Instant::now() < deadline {
                 let drained = {
                     let state = batch.state.lock().unwrap();
-                    state.pending_slots.is_empty() && state.pending_accounts.is_empty()
+                    !state.has_any_pending()
                 };
                 if drained {
                     return;
@@ -10275,10 +12416,10 @@ mod reorg_guard_tests {
         wait_drained(&batch);
         {
             let state = batch.state.lock().unwrap();
-            assert_eq!(state.seen_slots.len(), 2 + SPECULATIVE_TRIE_CHUNK_SLOTS);
+            assert_eq!(state.admitted_slots.len(), 2 + SPECULATIVE_TRIE_CHUNK_SLOTS);
         }
 
-        // Per-block cap bounds `seen_slots` / `seen_accounts` before prefix expansion.
+        // Per-block cap bounds `admitted_slots` / `admitted_accounts` before prefix expansion.
         let overflow_slots: Vec<(Address, H256)> = (0..(MAX_SPECULATIVE_TRIE_SLOTS + 64))
             .map(|i| (addr, H256::from_low_u64_be(10_000 + i as u64)))
             .collect();
@@ -10288,22 +12429,427 @@ mod reorg_guard_tests {
         batch.record(overflow_slots, overflow_accounts);
         {
             let state = batch.state.lock().unwrap();
-            assert_eq!(state.seen_slots.len(), MAX_SPECULATIVE_TRIE_SLOTS);
-            assert_eq!(state.seen_accounts.len(), MAX_SPECULATIVE_TRIE_ACCOUNTS);
+            assert_eq!(state.admitted_slots.len(), MAX_SPECULATIVE_TRIE_SLOTS);
+            assert_eq!(state.admitted_accounts.len(), MAX_SPECULATIVE_TRIE_ACCOUNTS);
         }
 
         // Once cancelled (`trie_warm_done = true`), further records are ignored immediately.
-        let done_batch = SpeculativeTrieBatch::new(
-            Store::new("", ethrex_storage::EngineType::InMemory).unwrap(),
-            Arc::new(AtomicBool::new(true)),
-        );
+        let done_control = TrieWarmControl::new();
+        done_control.cancel();
+        let done_store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let done_batch = SpeculativeTrieBatch::new(done_store.trie_prefetch_handle(), done_control);
         done_batch.record(vec![(addr, slot_a)], vec![addr]);
         {
             let state = done_batch.state.lock().unwrap();
-            assert!(state.seen_slots.is_empty());
-            assert!(state.seen_accounts.is_empty());
+            assert!(state.admitted_slots.is_empty());
+            assert!(state.admitted_accounts.is_empty());
         }
-        done.store(true, Ordering::Release);
+        control.cancel();
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn speculative_trie_batch_retries_failed_saturated_sweeps_and_replays_after_commit() {
+        let addr_a = Address::from_low_u64_be(0x6101);
+        let addr_b = Address::from_low_u64_be(0x6102);
+        let slot_a = H256::from_low_u64_be(1);
+        let slot_b = H256::from_low_u64_be(2);
+
+        let budget = SpeculativeTrieBatchBudget::new();
+        let mut state = SpeculativeTrieBatchState::default();
+        // Wave-1 submits slot_a and slot_b, then pops them into an in-flight sweep.
+        SpeculativeTrieBatch::insert_keys_locked(
+            &mut state,
+            vec![(addr_a, slot_a), (addr_b, slot_b)],
+            vec![addr_a, addr_b],
+            true,
+            10,
+            &budget,
+        );
+        let flush_slots: Vec<_> = std::mem::take(&mut state.pending_fresh_slots)
+            .into_iter()
+            .collect();
+        let flush_accounts: Vec<_> = std::mem::take(&mut state.pending_fresh_accounts)
+            .into_iter()
+            .collect();
+        state.flush_requested = false;
+        state.in_flight_slots.extend(flush_slots.iter().copied());
+        state
+            .in_flight_accounts
+            .extend(flush_accounts.iter().copied());
+
+        // Even with zero duplicate submissions from later waves, transient failure automatically
+        // retries the failed in-flight batch under `MAX_SPECULATIVE_TRIE_FAILED_RETRIES`.
+        state.finish_sweep(&flush_slots, &flush_accounts, false, 10, 10, false);
+        assert!(state.pending_replay_slots.contains(&(addr_a, slot_a)));
+        assert!(state.pending_replay_slots.contains(&(addr_b, slot_b)));
+        assert!(state.pending_replay_accounts.contains(&addr_a));
+        assert!(state.pending_replay_accounts.contains(&addr_b));
+        assert!(state.flush_requested);
+        assert_eq!(state.failed_retries, 1);
+
+        // Clean completion at gen 10 stamps generation-local coverage (`warmed_*`).
+        let retry_slots: Vec<_> = std::mem::take(&mut state.pending_replay_slots)
+            .into_iter()
+            .collect();
+        let retry_accounts: Vec<_> = std::mem::take(&mut state.pending_replay_accounts)
+            .into_iter()
+            .collect();
+        state.flush_requested = false;
+        state.finish_sweep(&retry_slots, &retry_accounts, true, 10, 10, false);
+        assert_eq!(state.warmed_commit_gen, Some(10));
+        assert!(state.warmed_slots.contains(&(addr_a, slot_a)));
+        assert!(state.warmed_accounts.contains(&addr_a));
+
+        // When a trie commit starts (gen 11), `invalidate_stale_warmed` moves warmed keys directly
+        // into `pending_replay_*` with `flush_requested = true` — even with ZERO producer
+        // resubmission — deferring them until gen 12 without reopening admission capacity.
+        state.invalidate_stale_warmed(11);
+        assert!(state.pending_replay_slots.contains(&(addr_a, slot_a)));
+        assert!(state.pending_replay_slots.contains(&(addr_b, slot_b)));
+        assert!(state.pending_replay_accounts.contains(&addr_a));
+        assert!(state.pending_replay_accounts.contains(&addr_b));
+        assert!(state.has_deferred_work_for_odd_gen(11));
+        assert!(!state.has_ready_batch_at(11));
+        assert_eq!(state.admitted_slots.len(), 2);
+        assert_eq!(state.admitted_accounts.len(), 2);
+        assert_eq!(state.commit_replays, 1);
+
+        // Once gen 12 arrives and the replay is popped and exhausts retries, capacity is NOT
+        // reopened (`admitted_*` stays monotonic) and duplicate submission cannot re-enqueue it.
+        let overlap_slots: Vec<_> = std::mem::take(&mut state.pending_replay_slots)
+            .into_iter()
+            .collect();
+        let overlap_accounts: Vec<_> = std::mem::take(&mut state.pending_replay_accounts)
+            .into_iter()
+            .collect();
+        state.flush_requested = false;
+        state.failed_retries = MAX_SPECULATIVE_TRIE_FAILED_RETRIES;
+        state.finish_sweep(&overlap_slots, &overlap_accounts, false, 12, 12, false);
+        assert!(!state.has_any_pending());
+        assert_eq!(state.admitted_slots.len(), 2);
+        assert_eq!(state.admitted_accounts.len(), 2);
+        SpeculativeTrieBatch::insert_keys_locked(
+            &mut state,
+            vec![(addr_a, slot_a)],
+            vec![addr_a],
+            true,
+            12,
+            &budget,
+        );
+        assert!(!state.has_any_pending());
+
+        // Same commit transitioning odd (11) -> even (12) shares commit epoch 6 and must NOT
+        // charge a second replay allowance even if stale warmed keys are invalidated again.
+        state.warmed_commit_gen = Some(10);
+        state.warmed_slots.insert((addr_b, slot_b));
+        state.invalidate_stale_warmed(12);
+        assert_eq!(state.commit_replays, 1);
+
+        // An overlapping trie commit (gen 12 -> 13, still odd!) requeues the batch as deferred
+        // work for the odd generation. On queue rejection (`discard_pending`), previously
+        // dispatched replay/retry keys stay preserved in `pending_replay_*` (with
+        // `flush_requested = true` and monotonic `admitted_*`), while rejected fresh admissions
+        // release their admission capacity so later producer waves can resubmit them.
+        state.finish_sweep(&overlap_slots, &overlap_accounts, true, 12, 13, false);
+        let fresh_addr = Address::from_low_u64_be(0x6199);
+        let fresh_slot = H256::from_low_u64_be(99);
+        SpeculativeTrieBatch::insert_keys_locked(
+            &mut state,
+            vec![(fresh_addr, fresh_slot)],
+            vec![fresh_addr],
+            true,
+            13,
+            &budget,
+        );
+        assert!(state.pending_replay_slots.contains(&(addr_a, slot_a)));
+        assert!(
+            state
+                .pending_fresh_slots
+                .contains(&(fresh_addr, fresh_slot))
+        );
+        assert!(state.has_deferred_work_for_odd_gen(13));
+        assert!(!state.has_ready_batch_at(13));
+        assert_eq!(state.overlap_requeues, 1);
+        let has_preserved = state.discard_pending(&budget);
+        assert!(has_preserved);
+        assert!(state.flush_requested);
+        assert!(state.pending_replay_slots.contains(&(addr_a, slot_a)));
+        assert!(state.pending_replay_accounts.contains(&addr_a));
+        assert!(
+            !state
+                .pending_fresh_slots
+                .contains(&(fresh_addr, fresh_slot))
+        );
+        assert!(!state.admitted_slots.contains(&(fresh_addr, fresh_slot)));
+        assert!(!state.admitted_accounts.contains(&fresh_addr));
+        assert_eq!(state.admitted_slots.len(), 2);
+        assert_eq!(state.admitted_accounts.len(), 2);
+
+        // Producer calls must honor enqueue backoff (`retry_not_before` / `enqueue_retry_scheduled`)
+        // and the bounded retry cap (`MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES`), and adding a single
+        // sub-threshold fresh key when a preserved retry set `flush_requested` must NEVER bypass
+        // the retry cap.
+        let mut retry_state = SpeculativeTrieBatchState::default();
+        retry_state.pending_replay_slots.insert((addr_a, slot_a));
+        retry_state.flush_requested = true;
+        retry_state.retry_not_before = Some(Instant::now() + Duration::from_secs(60));
+        assert!(!retry_state.take_dispatch_action(10));
+        retry_state.retry_not_before = None;
+        retry_state.enqueue_retry_scheduled = true;
+        assert!(!retry_state.take_dispatch_action(10));
+        retry_state.enqueue_retry_scheduled = false;
+        retry_state.enqueue_retries = MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES;
+        assert!(!retry_state.take_dispatch_action(10));
+        retry_state
+            .pending_fresh_slots
+            .insert((fresh_addr, fresh_slot));
+        assert!(
+            !retry_state.has_fresh_pending_ready(),
+            "sub-threshold fresh key must not inherit preserved flush_requested"
+        );
+        assert!(!retry_state.take_dispatch_action(10));
+
+        // Seeded-hint revalidation after a commit is treated as retryable work when no keys
+        // are in `pending_*`, so queue saturation schedules a retry even without further commits.
+        let dummy_hints: Arc<Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>> =
+            Arc::new(Vec::new());
+        let mut seeded_retry = SpeculativeTrieBatchState {
+            seeded_hints: Some(SeededTrieHintsState {
+                hints: Arc::downgrade(&dummy_hints),
+                coinbase: Address::zero(),
+                collected_gen: 10,
+                revalidations: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(seeded_retry.has_retryable_work(12));
+        seeded_retry.retry_not_before = Some(Instant::now() + Duration::from_secs(60));
+        assert!(!seeded_retry.take_dispatch_action(12));
+        drop(dummy_hints);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn speculative_trie_batch_commit_listener_replays_without_tokio_or_polling_threads() {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let gen0 = store.trie_commit_generation();
+        let control = TrieWarmControl::new();
+        let batch = SpeculativeTrieBatch::new(store.trie_prefetch_handle(), Arc::clone(&control));
+        let addr = Address::from_low_u64_be(0x7301);
+        let slot = H256::from_low_u64_be(0xaa);
+        {
+            let mut state = batch.state.lock().unwrap();
+            state.admitted_slots.insert((addr, slot));
+            state.warmed_commit_gen = Some(gen0);
+            state.warmed_slots.insert((addr, slot));
+        }
+
+        // Advance the store's trie commit generation via a real persisted update batch (with no
+        // Tokio runtime active at all!) and verify the registered event-driven commit listener
+        // catches the transition and replays the warmed slot immediately.
+        let root1 = H256::from_low_u64_be(0x7301);
+        let root2 = H256::from_low_u64_be(0x7302);
+        let block1 = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: root1,
+                ..Default::default()
+            },
+            ethrex_common::types::BlockBody::default(),
+        );
+        let block2 = Block::new(
+            BlockHeader {
+                number: 2,
+                parent_hash: block1.hash(),
+                state_root: root2,
+                ..Default::default()
+            },
+            ethrex_common::types::BlockBody::default(),
+        );
+        store
+            .store_block_updates_with_parent_state_root(
+                ethrex_storage::UpdateBatch {
+                    account_updates: vec![(ethrex_trie::Nibbles::default(), vec![0x80])],
+                    storage_updates: Vec::new(),
+                    blocks: vec![block1],
+                    receipts: Vec::new(),
+                    code_updates: Vec::new(),
+                    commit_depth: None,
+                    wait_for_flush: true,
+                },
+                *ethrex_common::constants::EMPTY_TRIE_HASH,
+            )
+            .unwrap();
+        store
+            .store_block_updates_with_parent_state_root(
+                ethrex_storage::UpdateBatch {
+                    account_updates: vec![(ethrex_trie::Nibbles::default(), vec![0x80])],
+                    storage_updates: Vec::new(),
+                    blocks: vec![block2],
+                    receipts: Vec::new(),
+                    code_updates: Vec::new(),
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                root1,
+            )
+            .unwrap();
+        let gen_after = store.trie_commit_generation();
+        assert!(
+            gen_after > gen0,
+            "expected trie commit generation to advance"
+        );
+        let replay_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let replayed = {
+                let state = batch.state.lock().unwrap();
+                state.warmed_commit_gen == Some(gen_after)
+                    && state.commit_replays >= 1
+                    && !state.has_any_pending()
+                    && !state.worker_scheduled
+            };
+            if replayed {
+                break;
+            }
+            assert!(
+                Instant::now() < replay_deadline,
+                "commit listener did not replay warmed keys after trie commit"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Cancelling `TrieWarmControl` immediately drops the store listener registration.
+        control.cancel();
+        assert!(control.commit_listener.lock().unwrap().is_none());
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn speculative_trie_batch_revalidates_seeded_hints_after_commit_gen_change() {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let control = TrieWarmControl::new();
+        let batch = SpeculativeTrieBatch::new(store.trie_prefetch_handle(), Arc::clone(&control));
+
+        let addr = Address::from_low_u64_be(0x7101);
+        let slot = H256::from_low_u64_be(0x42);
+        let coinbase = Address::from_low_u64_be(0x7199);
+
+        let hint = Arc::new(ethrex_vm::backends::levm::PrewarmDirtyKeys::from_raw_keys(
+            vec![(addr, slot)],
+            vec![addr],
+            U256::one(),
+        ));
+        let hints_owner = Arc::new(vec![hint]);
+        let gen_now = store.trie_commit_generation();
+        assert!(gen_now.is_multiple_of(2));
+        // Pretend hints were collected at an earlier even generation (`gen_now + 2`), so
+        // `gen_now != collected_gen` triggers dispatcher revalidation even though initial
+        // `slots`/`accounts` were empty!
+        batch.record_and_flush_seeded_with_hints(
+            Vec::new(),
+            Vec::new(),
+            Arc::downgrade(&hints_owner),
+            coinbase,
+            gen_now.wrapping_add(2),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let revalidated = {
+                let state = batch.state.lock().unwrap();
+                state.admitted_slots.contains(&(addr, slot))
+                    && state.admitted_accounts.contains(&addr)
+                    && state.admitted_accounts.contains(&coinbase)
+                    && state.warmed_commit_gen == Some(gen_now)
+                    && !state.has_any_pending()
+                    && !state.worker_scheduled
+            };
+            if revalidated {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "dispatcher did not revalidate seeded hints after commit generation mismatch"
+            );
+            std::thread::yield_now();
+        }
+        // Dropping `hints_owner` immediately releases all dirty-key summaries even while `batch`
+        // still exists (Weak reference only inside `SpeculativeTrieBatchState`).
+        let weak_check = Arc::downgrade(&hints_owner);
+        drop(hints_owner);
+        assert_eq!(weak_check.strong_count(), 0);
+        control.cancel();
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn speculative_trie_batch_retry_cap_persists_across_odd_commit() {
+        let mut state = SpeculativeTrieBatchState::default();
+        let slot = (Address::from_low_u64_be(0xaa), H256::from_low_u64_be(0xbb));
+        state.pending_replay_slots.insert(slot);
+        state.flush_requested = true;
+
+        // Simulate MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES retry wakeups that each hit an odd commit
+        // generation first before dispatching at the subsequent even generation.
+        for expected_attempt in 1..=MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES {
+            state.retry_not_before = Some(Instant::now());
+            // Odd generation: dispatch is ineligible, `retry_not_before` MUST remain armed so the
+            // commit listener still charges `enqueue_retries` once the commit finishes.
+            assert!(!state.take_dispatch_action(1));
+            assert!(state.retry_not_before.is_some());
+            assert_eq!(state.enqueue_retries, expected_attempt - 1);
+
+            // Even generation: dispatch claims worker and atomically consumes + charges retry.
+            assert!(state.take_dispatch_action(2));
+            assert!(state.retry_not_before.is_none());
+            assert_eq!(state.enqueue_retries, expected_attempt);
+            assert!(state.retry_dispatch_reserved);
+            // Simulate queue rejection consuming this retry attempt.
+            assert!(state.discard_pending(&SpeculativeTrieBatchBudget::new()));
+            assert!(!state.retry_dispatch_reserved);
+        }
+
+        // Attempt beyond MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES must be rejected.
+        state.retry_not_before = Some(Instant::now());
+        assert!(!state.take_dispatch_action(2));
+        assert_eq!(state.enqueue_retries, MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES);
+
+        // Final reserved enqueue retry (`enqueue_retries = MAX - 1 -> MAX`) retains
+        // `retry_dispatch_reserved = true` in shared state across an intervening odd-generation
+        // commit deferral so the preserved keys still dispatch once the commit finishes, and once
+        // consumed, only fresh work can dispatch thereafter.
+        let mut final_retry_state = SpeculativeTrieBatchState::default();
+        final_retry_state.pending_replay_slots.insert(slot);
+        final_retry_state.flush_requested = true;
+        final_retry_state.enqueue_retries = MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES - 1;
+        final_retry_state.retry_not_before = Some(Instant::now() - Duration::from_millis(1));
+        assert!(final_retry_state.take_dispatch_action(2));
+        assert!(final_retry_state.retry_dispatch_reserved);
+        assert!(final_retry_state.allows_retryable_dispatch());
+        assert_eq!(
+            final_retry_state.enqueue_retries,
+            MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES
+        );
+        // Simulate an odd commit interrupting before the dispatcher sweeps: `worker_scheduled`
+        // releases while `retry_dispatch_reserved` stays armed for the post-commit even gen.
+        final_retry_state.worker_scheduled = false;
+        assert!(!final_retry_state.take_dispatch_action(3));
+        assert!(final_retry_state.retry_dispatch_reserved);
+        assert!(final_retry_state.take_dispatch_action(4));
+        assert_eq!(
+            final_retry_state.enqueue_retries,
+            MAX_SPECULATIVE_TRIE_ENQUEUE_RETRIES
+        );
+        // Once the dispatcher consumes the reservation, only fresh keys remain eligible.
+        final_retry_state.worker_scheduled = false;
+        final_retry_state.retry_dispatch_reserved = false;
+        assert!(!final_retry_state.allows_retryable_dispatch());
+        assert!(!final_retry_state.take_dispatch_action(4));
+        let fresh_slot = (Address::from_low_u64_be(0x7402), H256::from_low_u64_be(2));
+        final_retry_state.pending_fresh_slots.insert(fresh_slot);
+        final_retry_state.fresh_flush_requested = true;
+        assert!(final_retry_state.take_dispatch_action(4));
+        assert!(!final_retry_state.allows_retryable_dispatch());
     }
 }
 
@@ -10342,7 +12888,12 @@ mod fcu_pool_maintenance_tests {
                 withdrawals: Some(vec![]),
             },
         );
+        let block_hash = block.hash();
         store.add_block(block.clone()).await.unwrap();
+        store
+            .forkchoice_update(vec![(1, block_hash)], 1, block_hash, None, None)
+            .await
+            .unwrap();
         let blockchain = Arc::new(Blockchain::default_with_store(store));
         let sender = Address::repeat_byte(0x5e);
         let hashes = transactions
@@ -10422,32 +12973,262 @@ mod fcu_pool_maintenance_tests {
         assert_eq!(pooled(&blockchain, &hashes), 0);
     }
 
-    /// A pass by hash taken back when its forkchoice update's write fails SHALL be put
-    /// back as it was, while the worker that would run it still runs.
+    /// An aborted fork-choice commit SHALL preserve the previous generation and pending
+    /// deferred-hash maintenance, while a successful commit SHALL advance the generation
+    /// and atomically enqueue new maintenance work.
     #[test]
-    fn a_pass_by_hash_is_restored_as_it_was() {
+    fn aborted_commit_preserves_pending_and_committed_commit_advances_and_enqueues() {
         let store = Store::new("", EngineType::InMemory).unwrap();
-        let blockchain = Blockchain::default_with_store(store);
-        let head = H256::repeat_byte(0x42);
+        let blockchain = Arc::new(Blockchain::default_with_store(store));
+        let prev_head = H256::repeat_byte(0x42);
+        let next_head = H256::repeat_byte(0x43);
         let generation = {
             let mut state = blockchain.fcu_maintenance.state.lock().unwrap();
             state.generation += 1;
             state.running = true;
-            state.pending = Some((state.generation, FcuMaintenanceWork::DeferredHash(head)));
+            state.pending = Some((
+                state.generation,
+                FcuMaintenanceWork::DeferredHash(prev_head),
+            ));
             state.generation
         };
-        let (taken_generation, taken) =
-            blockchain.invalidate_fcu_pool_maintenance_returning_pending();
-        assert_eq!(taken_generation, generation + 1);
-        let taken = taken.unwrap();
-        assert!(matches!(taken, FcuMaintenanceWork::DeferredHash(hash) if hash == head));
 
-        blockchain.restore_fcu_pool_maintenance_if_unchanged(taken_generation, taken);
+        let maintenance = blockchain.fcu_pool_maintenance_handle();
+        maintenance.begin_commit();
+        maintenance.abort_commit();
+        {
+            let state = blockchain.fcu_maintenance.state.lock().unwrap();
+            assert!(!state.committing);
+            assert_eq!(state.generation, generation);
+            assert!(matches!(
+                state.pending,
+                Some((gen_id, FcuMaintenanceWork::DeferredHash(hash)))
+                    if gen_id == generation && hash == prev_head
+            ));
+        }
+
+        maintenance.begin_commit();
+        let next_gen = maintenance.finish_commit(
+            Some(next_head),
+            Some((&blockchain, FcuMaintenanceWork::DeferredHash(next_head))),
+        );
+        assert_eq!(next_gen, generation + 1);
         let state = blockchain.fcu_maintenance.state.lock().unwrap();
+        assert!(!state.committing);
         assert!(matches!(
             state.pending,
-            Some((restored, FcuMaintenanceWork::DeferredHash(hash)))
-                if restored == taken_generation && hash == head
+            Some((gen_id, FcuMaintenanceWork::DeferredHash(hash)))
+                if gen_id == next_gen && hash == next_head
         ));
+    }
+
+    /// Generation-guarded inline removal SHALL skip a superseded generation, return
+    /// `CommitInFlight` without blocking while a newer commit is active, and remove
+    /// transactions only for the current committed generation.
+    #[tokio::test]
+    async fn inline_removal_respects_fcu_generation() {
+        let (blockchain, block, hashes) =
+            blockchain_with_pooled_block(vec![transaction(0), transaction(1)]).await;
+        let superseded = blockchain.invalidate_fcu_pool_maintenance();
+        let current = blockchain.invalidate_fcu_pool_maintenance();
+
+        assert_eq!(
+            blockchain
+                .remove_block_transactions_from_pool_for_generation(&block, superseded)
+                .unwrap(),
+            FcuTxRemovalOutcome::Superseded
+        );
+        assert_eq!(pooled(&blockchain, &hashes), 2);
+
+        let maintenance = blockchain.fcu_pool_maintenance_handle();
+        maintenance.begin_commit();
+        assert_eq!(
+            blockchain
+                .remove_block_transactions_from_pool_for_generation(&block, current)
+                .unwrap(),
+            FcuTxRemovalOutcome::CommitInFlight
+        );
+        assert_eq!(pooled(&blockchain, &hashes), 2);
+        maintenance.abort_commit();
+
+        assert_eq!(
+            blockchain
+                .remove_block_transactions_from_pool_for_generation(&block, current)
+                .unwrap(),
+            FcuTxRemovalOutcome::Removed
+        );
+        assert_eq!(pooled(&blockchain, &hashes), 0);
+        assert_eq!(blockchain.mempool.settled_txs(&hashes).unwrap(), hashes);
+    }
+
+    #[tokio::test]
+    async fn wait_and_remove_completes_after_rolled_back_commit_and_skips_after_superseding_commit()
+    {
+        // Case 1: Concurrent FCU rolls back -> waiter resumes and removes transactions before
+        // payload building starts.
+        let (blockchain, block, hashes) =
+            blockchain_with_pooled_block(vec![transaction(0), transaction(1)]).await;
+        let current = blockchain.invalidate_fcu_pool_maintenance();
+        let maintenance = blockchain.fcu_pool_maintenance_handle();
+        maintenance.begin_commit();
+
+        let waiter = tokio::spawn({
+            let blockchain = Arc::clone(&blockchain);
+            let block = block.clone();
+            async move {
+                blockchain
+                    .wait_and_remove_block_transactions_from_pool_for_generation(&block, current)
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        maintenance.abort_commit();
+        assert_eq!(waiter.await.unwrap(), Some(current));
+        assert_eq!(pooled(&blockchain, &hashes), 0);
+
+        // Case 2: Concurrent FCU commits a different head -> waiter resumes and skips removal
+        // without touching the pool.
+        let (blockchain2, block2, hashes2) =
+            blockchain_with_pooled_block(vec![transaction(0), transaction(1)]).await;
+        let current2 = blockchain2.invalidate_fcu_pool_maintenance();
+        let maintenance2 = blockchain2.fcu_pool_maintenance_handle();
+        maintenance2.begin_commit();
+
+        let waiter2 = tokio::spawn({
+            let blockchain = Arc::clone(&blockchain2);
+            let block = block2.clone();
+            async move {
+                blockchain
+                    .wait_and_remove_block_transactions_from_pool_for_generation(&block, current2)
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter2.is_finished());
+        let other_head = H256::repeat_byte(0x99);
+        let _ = maintenance2.finish_commit(Some(other_head), None);
+        assert_eq!(waiter2.await.unwrap(), None);
+        assert_eq!(pooled(&blockchain2, &hashes2), 2);
+
+        // Case 3: Duplicate FCU repeats the same head without payload attributes -> generation
+        // advances, but inline removal still removes the canonical head's transactions before
+        // payload building starts and returns the newer generation.
+        let (blockchain3, block3, hashes3) =
+            blockchain_with_pooled_block(vec![transaction(0), transaction(1)]).await;
+        let maintenance3 = blockchain3.fcu_pool_maintenance_handle();
+        maintenance3.begin_commit();
+        let first_gen = maintenance3.finish_commit(Some(block3.hash()), None);
+        maintenance3.begin_commit();
+        let duplicate_gen = maintenance3.finish_commit(Some(block3.hash()), None);
+        assert_ne!(first_gen, duplicate_gen);
+        assert_eq!(
+            blockchain3
+                .wait_and_remove_block_transactions_from_pool_for_generation(&block3, first_gen)
+                .await
+                .unwrap(),
+            Some(duplicate_gen)
+        );
+        assert_eq!(pooled(&blockchain3, &hashes3), 0);
+
+        // Case 4: Payload builder mempool eviction is fenced by the store's canonical head —
+        // covering both Engine FCU transitions and store-only head updates (e.g. `debug_setHead`).
+        let (blockchain4, block4_a, hashes4) =
+            blockchain_with_pooled_block(vec![transaction(0), transaction(1)]).await;
+        let head_a = block4_a.hash();
+        let block4_b = Block::new(
+            BlockHeader {
+                number: 2,
+                parent_hash: head_a,
+                state_root: H256::repeat_byte(0x5f),
+                ..Default::default()
+            },
+            BlockBody {
+                transactions: vec![],
+                ommers: vec![],
+                withdrawals: Some(vec![]),
+            },
+        );
+        let head_b = block4_b.hash();
+        blockchain4.storage.add_block(block4_b).await.unwrap();
+        // Simulate an Engine FCU committing head_a, followed by a store-only rewind/advance to
+        // head_b that does not touch `FcuPoolMaintenance`.
+        blockchain4
+            .storage
+            .forkchoice_update(vec![(1, head_a)], 1, head_a, None, None)
+            .await
+            .unwrap();
+        let maintenance4 = blockchain4.fcu_pool_maintenance_handle();
+        maintenance4.begin_commit();
+        let gen4 = maintenance4.finish_commit(Some(head_a), None);
+        // Simulate a concurrent FCU B starting a commit and optimistically flipping the store's
+        // latest header before rolling back: while `committing` is true, A must observe
+        // `CommitInFlight` rather than `Superseded` so a rolled-back B cannot skip A's cleanup.
+        maintenance4.begin_commit();
+        blockchain4
+            .storage
+            .forkchoice_update(vec![(2, head_b)], 2, head_b, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            blockchain4
+                .remove_block_transactions_from_pool_for_generation(&block4_a, gen4)
+                .unwrap(),
+            FcuTxRemovalOutcome::CommitInFlight,
+            "in-flight committing FCU with tentative header flip must return CommitInFlight"
+        );
+        maintenance4.abort_commit();
+        assert_eq!(
+            blockchain4
+                .remove_block_transactions_from_pool_for_generation(&block4_a, gen4)
+                .unwrap(),
+            FcuTxRemovalOutcome::Superseded,
+            "inline FCU eviction must check live store head even after a store-only head update"
+        );
+        blockchain4
+            .remove_transaction_from_pool_for_parent_head(&hashes4[0], head_a, None)
+            .unwrap();
+        assert_eq!(
+            pooled(&blockchain4, &hashes4),
+            2,
+            "superseded payload builder must not evict live mempool transactions even after store-only head update"
+        );
+        blockchain4
+            .remove_transaction_from_pool_for_parent_head(&hashes4[0], head_b, None)
+            .unwrap();
+        assert_eq!(
+            pooled(&blockchain4, &hashes4),
+            1,
+            "builder on current store canonical head may evict invalid transactions even after store-only head update"
+        );
+
+        // An evicted payload builder parked on `commit_condvar` must unblock immediately when its
+        // `abort_token` is cancelled and must NOT evict from the mempool even if the FCU rolls back.
+        let abort_token = CancellationToken::new();
+        maintenance4.begin_commit();
+        let bc_clone = Arc::clone(&blockchain4);
+        let hash_remaining = hashes4[1];
+        let abort_clone = abort_token.clone();
+        let waiter = std::thread::spawn(move || {
+            bc_clone
+                .remove_transaction_from_pool_for_parent_head(
+                    &hash_remaining,
+                    head_b,
+                    Some(&abort_clone),
+                )
+                .unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        abort_token.cancel();
+        maintenance4.wake_commit_waiters();
+        waiter.join().expect("cancelled builder wait must exit");
+        maintenance4.abort_commit();
+        assert_eq!(
+            pooled(&blockchain4, &hashes4),
+            1,
+            "cancelled builder must not evict mempool transaction after FCU rollback"
+        );
     }
 }

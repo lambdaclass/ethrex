@@ -540,6 +540,10 @@ struct LayerEntry {
     /// in-place change to the map clears it (see [`TrieLayerCache::clear_chains`]), so a chain
     /// always matches the map it is read from and never keeps alive a layer that map dropped.
     chain: OnceLock<ResolvedChain>,
+    /// Bottom non-layer ancestor of this layer's chain in `layers`, or `None` if this layer sits
+    /// on a cycle. Maintained in O(1) for in-order inserts (`put_batch`) and refreshed once per
+    /// `commit()` so reachability and attachability checks run in O(1) without ancestry walks.
+    base_root: Option<H256>,
 }
 
 impl Clone for LayerEntry {
@@ -547,6 +551,7 @@ impl Clone for LayerEntry {
         Self {
             layer: Arc::clone(&self.layer),
             chain: OnceLock::new(),
+            base_root: self.base_root,
         }
     }
 }
@@ -581,6 +586,13 @@ pub struct TrieLayerCache {
     /// `H256::zero()` means "no safe commit point yet". Read by
     /// [`get_commitable`](Self::get_commitable) to gate disk commits.
     pub(crate) safe_commit_root: Arc<RwLock<H256>>,
+    /// State root of the most recent layer committed through [`Self::commit`], if any.
+    /// Used by attachability checks to recognize layers chaining onto the just-committed base
+    /// without a DB round-trip (and even in synthetic tests whose fake commits omit the root row).
+    last_committed_root: Option<H256>,
+    /// Counts how many entries in `layers` currently have each `base_root`, so `put_batch` can
+    /// detect out-of-order parent insertions in O(1) and refresh `base_root`s only when needed.
+    base_root_counts: FxHashMap<H256, usize>,
 }
 
 impl fmt::Debug for TrieLayerCache {
@@ -595,6 +607,7 @@ impl fmt::Debug for TrieLayerCache {
             .field("layers", &self.layers)
             .field("overlay", &self.overlay)
             .field("safe_commit_root", &safe_commit)
+            .field("last_committed_root", &self.last_committed_root)
             .finish()
     }
 }
@@ -615,6 +628,70 @@ impl TrieLayerCache {
             commit_threshold,
             overlay: None,
             safe_commit_root,
+            last_committed_root: None,
+            base_root_counts: Default::default(),
+        }
+    }
+
+    pub(crate) fn last_committed_root(&self) -> Option<H256> {
+        self.last_committed_root
+    }
+
+    pub(crate) fn clear_last_committed_root(&mut self) {
+        self.last_committed_root = None;
+    }
+
+    /// Returns the bottom non-layer ancestor of `state_root`'s layer chain in O(1), or `None` if
+    /// `state_root` sits on a cycle. Returns `Some(state_root)` when `state_root` is not itself a
+    /// layer in this cache.
+    #[inline]
+    pub(crate) fn chain_base(&self, state_root: H256) -> Option<H256> {
+        match self.layers.get(&state_root) {
+            Some(entry) => entry.base_root,
+            None => Some(state_root),
+        }
+    }
+
+    fn recompute_base_roots(&mut self) {
+        self.base_root_counts.clear();
+        let keys: Vec<H256> = self.layers.keys().copied().collect();
+        // Three-state memoization: absent = unvisited, None = active DFS path (cycle),
+        // Some(base) = resolved base root (`None` if cyclic, `Some(root)` if acyclic).
+        // Visits every retained layer at most once: strict Θ(n) time without recursion.
+        let mut memo: FxHashMap<H256, Option<Option<H256>>> =
+            FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+        let mut path: Vec<H256> = Vec::new();
+        for start in keys {
+            if memo.contains_key(&start) {
+                continue;
+            }
+            path.clear();
+            let mut cur = start;
+            let resolved: Option<H256> = loop {
+                if let Some(state) = memo.get(&cur) {
+                    break state.flatten();
+                }
+                match self.layers.get(&cur) {
+                    Some(entry) => {
+                        memo.insert(cur, None);
+                        path.push(cur);
+                        cur = entry.layer.parent;
+                    }
+                    None => break Some(cur),
+                }
+            };
+            for node in path.drain(..) {
+                memo.insert(node, Some(resolved));
+            }
+        }
+        for (key, state) in memo {
+            let base = state.flatten();
+            if let Some(entry) = self.layers.get_mut(&key) {
+                entry.base_root = base;
+            }
+            if let Some(base_root) = base {
+                *self.base_root_counts.entry(base_root).or_insert(0) += 1;
+            }
         }
     }
 
@@ -920,6 +997,10 @@ impl TrieLayerCache {
             block_number,
             block_hash,
         };
+        let base_root = match self.layers.get(&parent) {
+            Some(existing) => existing.base_root,
+            None => Some(parent),
+        };
         // The new layer can be the missing parent of a layer inserted before it.
         self.clear_chains();
         self.layers.insert(
@@ -927,8 +1008,14 @@ impl TrieLayerCache {
             LayerEntry {
                 layer: Arc::new(entry),
                 chain: OnceLock::new(),
+                base_root,
             },
         );
+        if self.base_root_counts.contains_key(&state_root) {
+            self.recompute_base_roots();
+        } else if let Some(base) = base_root {
+            *self.base_root_counts.entry(base).or_insert(0) += 1;
+        }
     }
 
     /// Whether `ancestor` is `state_root` or one of the layers below it in this cache.
@@ -1009,6 +1096,7 @@ impl TrieLayerCache {
         // `layers_to_commit` is built by walking parent links from `state_root`,
         // so `.first()` is the newest layer (the one at `state_root` itself).
         let top_layer_id = layers_to_commit.first()?.id;
+        self.last_committed_root = Some(state_root);
         // older layers are useless
         let mut orphans = Vec::new();
         self.layers.retain(|_, entry| {
@@ -1018,6 +1106,7 @@ impl TrieLayerCache {
             }
             keep
         });
+        self.recompute_base_roots();
         // Snapshots taken before this commit, including the one still published while this
         // clone writes to disk, keep the removed layers: retiring them makes their lookups
         // probe those layers directly once the index no longer names them.

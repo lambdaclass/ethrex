@@ -64,6 +64,14 @@ impl OrderedTrie {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
     /// The hash of the leaf holding item `index`, with `value` its encoding.
     ///
     /// Panics if `index` is not below the number of items the shape was built for.

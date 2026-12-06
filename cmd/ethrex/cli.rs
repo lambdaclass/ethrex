@@ -17,7 +17,7 @@ use ethrex_blockchain::{
     DEFAULT_PRICE_BUMP_PERCENT, L2Config,
     error::{ChainError, InvalidBlockError},
 };
-use ethrex_common::types::{Block, DEFAULT_BUILDER_GAS_CEIL, Genesis, validate_block_body};
+use ethrex_common::types::{Block, DEFAULT_BUILDER_GAS_CEIL, Genesis, SealedBlock};
 use ethrex_p2p::{
     discovery::INITIAL_LOOKUP_INTERVAL_MS,
     peer_table::TARGET_PEERS,
@@ -1428,11 +1428,15 @@ async fn add_chain_blocks(
     blocks: Vec<Block>,
 ) -> Result<(), ChainError> {
     const IMPORT_BATCH_SIZE: usize = 1024;
+    // Cap retained canonical-encoding bytes across queued `SealedBlock`s so calldata-heavy
+    // imports drain well before accumulating 1,024 blocks of duplicate transaction bytes.
+    const IMPORT_BATCH_MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
     // This value is higher than the spec (128) as the latter block's state nodes will be kept in memory and not committed when using rocksdb
     // This means we need to run some extra-blocks to ensure we commit their state and don't need to regenerate the full block range upon node restart
     const MIN_FULL_BLOCKS: usize = 132;
 
-    let mut block_batch: Vec<Block> = vec![];
+    let mut block_batch: Vec<SealedBlock> = vec![];
+    let mut queued_cached_bytes: usize = 0;
     let size = blocks.len();
     // Execute block by block
     let mut last_progress_log = Instant::now();
@@ -1454,21 +1458,31 @@ async fn add_chain_blocks(
             continue;
         }
 
-        if let Err(err) = check_before_adding(store, &block, &block_batch).await {
-            add_queued_blocks(blockchain, &mut block_batch).await?;
-            return Err(err);
-        }
+        let sealed_block = match check_before_adding(store, block, &block_batch).await {
+            Ok(sealed) => sealed,
+            Err(err) => {
+                add_queued_blocks(blockchain, &mut block_batch).await?;
+                return Err(err);
+            }
+        };
 
         if index + MIN_FULL_BLOCKS < size {
-            block_batch.push(block);
-            if block_batch.len() >= IMPORT_BATCH_SIZE {
+            queued_cached_bytes =
+                queued_cached_bytes.saturating_add(sealed_block.cached_canonical_bytes());
+            block_batch.push(sealed_block);
+            if block_batch.len() >= IMPORT_BATCH_SIZE
+                || queued_cached_bytes >= IMPORT_BATCH_MAX_CACHED_BYTES
+            {
                 add_queued_blocks(blockchain, &mut block_batch).await?;
+                queued_cached_bytes = 0;
             }
         } else {
             // We need to have the state of the latest 128 blocks
             add_queued_blocks(blockchain, &mut block_batch).await?;
+            queued_cached_bytes = 0;
+            let hash = sealed_block.block().hash();
             blockchain
-                .add_block_pipeline_bounded_verified(block, None, DB_COMMIT_THRESHOLD)
+                .add_sealed_block_pipeline_bounded(sealed_block, None, DB_COMMIT_THRESHOLD)
                 .inspect_err(|_| warn!("Failed to add block {number} with hash {hash:#x}"))?;
         }
     }
@@ -1486,15 +1500,15 @@ async fn add_chain_blocks(
 /// for each of its blocks.
 async fn check_before_adding(
     store: &Store,
-    block: &Block,
-    queued: &[Block],
-) -> Result<(), ChainError> {
+    block: Block,
+    queued: &[SealedBlock],
+) -> Result<SealedBlock, ChainError> {
     let parent_hash = block.header.parent_hash;
     // The last queued block first: it is the parent in a chain without branches.
     let parent_is_known = queued
         .iter()
         .rev()
-        .any(|queued| queued.hash() == parent_hash)
+        .any(|queued| queued.block().hash() == parent_hash)
         || store.get_block_number(parent_hash).await?.is_some();
     if !parent_is_known {
         if block.header.number == 1 {
@@ -1505,21 +1519,20 @@ async fn check_before_adding(
         }
         return Err(ChainError::ParentNotFound);
     }
-    validate_block_body(&block.header, &block.body, &ethrex_crypto::NativeCrypto)
-        .map_err(InvalidBlockError::InvalidBody)?;
-    Ok(())
+    SealedBlock::new_validated(block, &ethrex_crypto::NativeCrypto)
+        .map_err(|err| InvalidBlockError::InvalidBody(err).into())
 }
 
 /// Adds the queued blocks of a chain to the store, in a batch.
 async fn add_queued_blocks(
     blockchain: &Blockchain,
-    queued: &mut Vec<Block>,
+    queued: &mut Vec<SealedBlock>,
 ) -> Result<(), ChainError> {
     if queued.is_empty() {
         return Ok(());
     }
     blockchain
-        .add_blocks_in_batch_verified(mem::take(queued), &[], CancellationToken::new())
+        .add_sealed_blocks_in_batch(mem::take(queued), &[], CancellationToken::new())
         .await
         .map_err(|(err, _)| err)
 }
@@ -1640,13 +1653,16 @@ pub async fn import_blocks_bench(
                 continue;
             }
 
-            validate_block_body(&block.header, &block.body, &ethrex_crypto::NativeCrypto)
-                .map_err(InvalidBlockError::InvalidBody)?;
+            let sealed_block = ethrex_common::types::SealedBlock::new_validated(
+                block,
+                &ethrex_crypto::NativeCrypto,
+            )
+            .map_err(InvalidBlockError::InvalidBody)?;
 
             // Look up preloaded BAL for this block (if --with-bal was provided).
             // BALs are only produced for Amsterdam+ blocks, so use a separate counter
             // that only advances for blocks that have a BAL hash in the header.
-            let bal = if block.header.block_access_list_hash.is_some() {
+            let bal = if sealed_block.block().header.block_access_list_hash.is_some() {
                 let b = preloaded_bals
                     .as_ref()
                     .and_then(|bals| bals.get(bal_index))
@@ -1660,7 +1676,7 @@ pub async fn import_blocks_bench(
             if export_bal_path.is_some() {
                 // Sequential path: execute and capture the produced BAL
                 let produced_bal = blockchain
-                    .add_block_pipeline_bounded_verified(block, None, DB_COMMIT_THRESHOLD)
+                    .add_sealed_block_pipeline_bounded(sealed_block, None, DB_COMMIT_THRESHOLD)
                     .inspect_err(|err| match err {
                         ChainError::ParentNotFound if number == 1 => warn!("The chain file is not compatible with the genesis file. Are you sure you selected the correct network?"),
                         _ => warn!("Failed to add block {number} with hash {hash:#x}"),
@@ -1672,7 +1688,7 @@ pub async fn import_blocks_bench(
             } else {
                 // Normal path (or parallel if BAL was loaded)
                 blockchain
-                    .add_block_pipeline_bounded_verified(block, bal, DB_COMMIT_THRESHOLD)
+                    .add_sealed_block_pipeline_bounded(sealed_block, bal, DB_COMMIT_THRESHOLD)
                     .inspect_err(|err| match err {
                         ChainError::ParentNotFound if number == 1 => warn!("The chain file is not compatible with the genesis file. Are you sure you selected the correct network?"),
                         _ => warn!("Failed to add block {number} with hash {hash:#x}"),

@@ -683,6 +683,7 @@ pub async fn snap_sync(
     finish_snap_sync(
         peers,
         store,
+        &blockchain,
         block_sync_state,
         &pivot_header,
         code_hash_collector,
@@ -754,6 +755,7 @@ async fn snap2_sync(
     finish_snap_sync(
         peers,
         store,
+        &blockchain,
         block_sync_state,
         &pivot_header,
         code_hash_collector,
@@ -795,9 +797,11 @@ async fn discard_partial_state(flat: FlatState, datadir: &Path, err: SyncError) 
 ///
 /// Shared by snap/1 and snap/2: both arrive here with the state at `pivot_header`
 /// on disk, however they reconciled it.
+#[allow(clippy::too_many_arguments)]
 async fn finish_snap_sync(
     peers: &mut PeerHandler,
     store: &Store,
+    blockchain: &Blockchain,
     block_sync_state: &SnapBlockSyncState,
     pivot_header: &BlockHeader,
     code_hash_collector: CodeHashCollector,
@@ -883,6 +887,9 @@ async fn finish_snap_sync(
         .ok_or(SyncError::CorruptDB)?;
 
     store.add_block(block).await?;
+    // Snap recovery wrote the new state trie directly to disk; invalidate any cached
+    // `last_committed_root` from before snap sync before publishing the pivot as canonical.
+    store.invalidate_cached_disk_root()?;
 
     let numbers_and_hashes = block_sync_state
         .block_hashes
@@ -892,8 +899,8 @@ async fn finish_snap_sync(
         .map(|(i, hash)| (pivot_header.number - i as u64, *hash))
         .collect::<Vec<_>>();
 
-    store
-        .forkchoice_update(
+    blockchain
+        .forkchoice_update_with_pool_fence(
             numbers_and_hashes,
             pivot_header.number,
             pivot_header.hash(),

@@ -47,9 +47,13 @@ impl OpcodeHandler for OpBlockHashHandler {
                     && vm.env.block_number - block_number <= LAST_AVAILABLE_BLOCK_LIMIT
             })
         {
+            let block_hash = vm.db.store.get_block_hash(block_number)?;
+            if let Some(reads) = vm.db.tx_reads.as_mut() {
+                reads.observe_block_hash(block_number, vm.env.block_number, block_hash);
+            }
             #[expect(unsafe_code, reason = "safe")]
             vm.current_call_frame.stack.push(unsafe {
-                let mut bytes = vm.db.store.get_block_hash(block_number)?.0;
+                let mut bytes = block_hash.0;
                 bytes.reverse();
                 U256(mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes))
             })?;

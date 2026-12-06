@@ -16,11 +16,14 @@ use ethrex_blockchain::{
 use ethrex_common::{
     H160, H256,
     types::{
-        Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, InvalidBlockBodyError,
+        Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, DecodedBlock, ELASTICITY_MULTIPLIER,
+        InvalidBlockBodyError, SealedBlock,
     },
 };
+use ethrex_crypto::NativeCrypto;
 use ethrex_rpc::types::payload::ExecutionPayload;
 use ethrex_storage::{EngineType, Store};
+use tokio_util::sync::CancellationToken;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -84,6 +87,27 @@ fn through_payload(block: &Block) -> Block {
     assembled
 }
 
+/// The sealed block the engine handler hands the executor for `block`: encoded as
+/// an execution payload, then assembled back with `to_decoded_block`, which derives
+/// the header's body commitments from the body and seals the proof inside `DecodedBlock`.
+fn through_decoded_payload(block: &Block) -> DecodedBlock {
+    let payload = ExecutionPayload::from_block(block.clone(), None);
+    let claimed_hash = payload.block_hash;
+    let assembled = payload
+        .to_decoded_block(
+            block.header.parent_beacon_block_root,
+            block.header.requests_hash,
+            block.header.block_access_list_hash,
+        )
+        .expect("payload decodes");
+    assert_eq!(
+        assembled.block().hash(),
+        claimed_hash,
+        "the engine handler would reject this payload"
+    );
+    assembled
+}
+
 fn assert_transactions_root_mismatch(result: Result<(), ChainError>) {
     match result {
         Err(ChainError::InvalidBlock(InvalidBlockError::InvalidBody(
@@ -108,6 +132,37 @@ async fn non_payload_imports_reject_a_body_that_does_not_match_its_header() {
             .add_block_pipeline_bounded(block.clone(), None, 128)
             .map(|_| ()),
     );
+    assert_transactions_root_mismatch(
+        blockchain
+            .add_block_pipeline_bounded_verified(block.clone(), None, 128)
+            .map(|_| ()),
+    );
+    assert_transactions_root_mismatch(
+        blockchain
+            .add_block_pipeline_from_payload(block.clone(), None, None, false)
+            .map(|_| ()),
+    );
+    assert_transactions_root_mismatch(
+        blockchain
+            .add_blocks_in_batch_verified(vec![block.clone()], &[], CancellationToken::new())
+            .await
+            .map_err(|(err, _)| err),
+    );
+    assert_transactions_root_mismatch(
+        blockchain
+            .add_block_pipeline_from_decoded_payload(
+                DecodedBlock::new(
+                    block.header.clone(),
+                    Vec::new(),
+                    block.body.ommers.clone(),
+                    block.body.withdrawals.clone(),
+                ),
+                None,
+                None,
+                false,
+            )
+            .map(|_| ()),
+    );
     assert_transactions_root_mismatch(blockchain.add_block_pipeline_bal(block, None).map(|_| ()));
 }
 
@@ -128,33 +183,34 @@ async fn payload_assembled_blocks_import_through_the_engine_entry_point() {
         "block 1 is stored"
     );
 
-    let block_2 = through_payload(&build_block(&store, &block_1.header));
+    let block_2 = through_decoded_payload(&build_block(&store, &block_1.header));
+    let block_2_hash = block_2.block().hash();
+    let block_2_header = block_2.block().header.clone();
     let witness = blockchain
-        .add_block_pipeline_from_payload(block_2.clone(), None, None, true)
+        .add_block_pipeline_from_decoded_payload(block_2, None, None, true)
         .expect("block 2 imports");
     assert!(witness.is_some(), "a witness was requested");
     assert!(
         store
-            .get_block_header_by_hash(block_2.hash())
+            .get_block_header_by_hash(block_2_hash)
             .unwrap()
             .is_some(),
         "block 2 is stored"
     );
-}
 
-/// The engine entry point only skips the check for blocks whose header was built
-/// from their body. Debug builds still run it, so passing any other block there
-/// fails loudly instead of importing a block that does not match its header.
-#[cfg(debug_assertions)]
-#[tokio::test]
-#[should_panic(expected = "does not match that header")]
-async fn the_engine_entry_point_catches_misuse_in_debug_builds() {
-    let store = test_store().await;
-    let genesis = store.get_block_header(0).unwrap().unwrap();
-    let blockchain = Blockchain::default_with_store(store.clone());
-
-    let mut block = build_block(&store, &genesis);
-    block.header.transactions_root = H256::repeat_byte(0x11);
-
-    let _ = blockchain.add_block_pipeline_from_payload(block, None, None, false);
+    // Validated `SealedBlock` imports cleanly through `add_sealed_blocks_in_batch`.
+    let block_3 = build_block(&store, &block_2_header);
+    let block_3_hash = block_3.hash();
+    let sealed_3 = SealedBlock::new_validated(block_3, &NativeCrypto).expect("block 3 validates");
+    blockchain
+        .add_sealed_blocks_in_batch(vec![sealed_3], &[], CancellationToken::new())
+        .await
+        .expect("sealed batch imports");
+    assert!(
+        store
+            .get_block_header_by_hash(block_3_hash)
+            .unwrap()
+            .is_some(),
+        "block 3 is stored"
+    );
 }

@@ -95,20 +95,22 @@ async fn request_bodies_with_retry(
 /// on them fails forever with `state root missing`, so full sync must keep and re-execute
 /// them rather than skip them as "already canonical".
 pub fn is_resume_point(store: &Store, header: &BlockHeader) -> Result<bool, SyncError> {
-    Ok(store.is_canonical_sync(header.hash())? && store.has_state_root(header.state_root)?)
+    let hash = header.hash();
+    Ok(store.is_canonical_sync(hash)? && store.has_state_root(header.state_root)?)
 }
 
-/// Whether the forkchoice head is already executed locally: its header is known and its
-/// post-state is on disk. When true there is nothing left for a full-sync cycle to do —
-/// the block arrived through `engine_newPayload`, typically racing the FCU that triggered
-/// the cycle. Post-ePBS consensus clients move their forkchoice head to a payload hash
-/// learned from a bid before the payload itself is delivered to the EL, so this race is a
-/// steady-state occurrence, not a corner case. Canonicality is deliberately not required:
-/// right after `engine_newPayload` executes the block, the follow-up FCU that would
-/// canonicalize it has not been applied yet.
+/// Whether the forkchoice head is already executed locally: its header is known, it has positive
+/// execution evidence, and its post-state is available. When true there is nothing left for a
+/// full-sync cycle to do — the block arrived through `engine_newPayload`, typically racing the FCU
+/// that triggered the cycle. Post-ePBS consensus clients move their forkchoice head to a payload
+/// hash learned from a bid before the payload itself is delivered to the EL, so this race is a
+/// steady-state occurrence, not a corner case. Canonicality is deliberately not required: right
+/// after `engine_newPayload` executes the block, the follow-up FCU that would canonicalize it has
+/// not been applied yet.
 pub fn sync_head_executed(store: &Store, sync_head: H256) -> Result<bool, SyncError> {
     match store.get_block_header_by_hash(sync_head)? {
-        Some(header) => Ok(store.has_state_root(header.state_root)?),
+        Some(header) => Ok(store.is_block_verified_executed(sync_head, header.number)?
+            && store.has_state_root(header.state_root)?),
         None => Ok(false),
     }
 }
@@ -166,6 +168,12 @@ pub async fn sync_cycle_full(
     store: Store,
     diagnostics: &Arc<RwLock<SyncDiagnostics>>,
 ) -> Result<(), SyncError> {
+    // Snapshot the store's canonical-commit epoch ONCE before inspecting canonical state,
+    // collecting pending blocks, or downloading headers/bodies/BALs, and carry it through every
+    // batch import and fork-choice update in this cycle so ANY concurrent Engine head change
+    // (reorg OR forward extension) prevents this cycle from persisting or publishing a branch
+    // selected before that commit.
+    let mut cycle_reorg_epoch = blockchain.reorg_flush_epoch();
     let local_head = store.get_latest_block_number()?;
     let eth_capable_peers = peers.eth_capable_peer_count().await;
     info!(
@@ -189,49 +197,173 @@ pub async fn sync_cycle_full(
         return Ok(());
     }
 
-    // Check if the sync_head is a pending block, if so, gather all pending blocks belonging to its chain
-    let mut pending_blocks = vec![];
-    while let Some(block) = store.get_pending_block(sync_head).await? {
-        if store.is_canonical_sync(block.hash())? {
-            // Ignore canonical blocks still in pending
-            break;
-        }
-        sync_head = block.header.parent_hash;
-        pending_blocks.insert(0, block);
+    /// Maximum number of locally stashed/pending metadata entries retained in memory per pass.
+    /// When a local chain exceeds this window, the ring buffer keeps the OLDEST 4,096 blocks
+    /// closest to the canonical chain, executes them in `EXECUTE_BATCH_SIZE` chunks, and loops
+    /// again from `fcu_head_hash` so even a deep local backlog makes steady bounded-memory
+    /// progress without stalling or relying on peers.
+    const MAX_LOCAL_PENDING_CHAIN: usize = 4096;
+
+    #[derive(Clone, Copy)]
+    struct PendingLocalBlock {
+        hash: H256,
+        parent_hash: H256,
+        number: u64,
+        timestamp: u64,
+        from_pending_table: bool,
     }
 
-    // If the gap to the forkchoice head is entirely covered by pending blocks (delivered
-    // via engine_newPayload), the rewound sync_head is already on our canonical chain with
-    // its post-state on disk: no peer data is needed. Skip the header/body download and
-    // execute the pending blocks directly. Without this, a node that receives every block
-    // through newPayload stalls behind head whenever peers don't serve headers: the
-    // header-fetch abort below returns without executing `pending_blocks`, each retry runs
-    // against a head that has moved further ahead, and the node trails the chain
-    // indefinitely, never reporting synced and answering every newPayload with SYNCING.
-    if !pending_blocks.is_empty() && store.is_canonical_sync(sync_head)? {
-        let parent_has_state = match store.get_block_header_by_hash(sync_head)? {
-            Some(parent) => store.has_state_root(parent.state_root)?,
-            None => false,
-        };
-        if parent_has_state {
-            info!(
-                "Executing {} pending blocks for full sync (gap fully covered by blocks from the consensus client, no peer download needed). First block hash: {:#?} Last block hash: {:#?}",
-                pending_blocks.len(),
-                pending_blocks.first().ok_or(SyncError::NoBlocks)?.hash(),
-                pending_blocks.last().ok_or(SyncError::NoBlocks)?.hash()
-            );
+    async fn execute_local_pending_blocks(
+        blockchain: Arc<Blockchain>,
+        cancel_token: CancellationToken,
+        pending_blocks: &[PendingLocalBlock],
+        store: &Store,
+        peers: &mut PeerHandler,
+        cycle_reorg_epoch: &mut u64,
+        is_tail_to_fcu_head: bool,
+    ) -> Result<(), SyncError> {
+        let batch_size = (*EXECUTE_BATCH_SIZE).max(1);
+        let total_chunks = pending_blocks.len().div_ceil(batch_size);
+        for (chunk_idx, chunk) in pending_blocks.chunks(batch_size).enumerate() {
+            if cancel_token.is_cancelled() {
+                info!("Received shutdown signal, aborting");
+                return Err(SyncError::Chain(ChainError::Custom(String::from(
+                    "shutdown signal",
+                ))));
+            }
+            let mut batch = Vec::with_capacity(chunk.len());
+            for entry in chunk {
+                let block = if entry.from_pending_table {
+                    match store.get_pending_block(entry.hash).await? {
+                        Some(b) => Some(b),
+                        None => store.get_block_by_hash(entry.hash).await?,
+                    }
+                } else {
+                    store.get_block_by_hash(entry.hash).await?
+                };
+                batch.push(block.ok_or(SyncError::CorruptDB)?);
+            }
+            let is_final = is_tail_to_fcu_head && chunk_idx + 1 == total_chunks;
             add_blocks_in_batch(
                 blockchain.clone(),
                 cancel_token.clone(),
-                pending_blocks,
-                true,
+                batch,
+                is_final,
                 store.clone(),
                 peers,
+                cycle_reorg_epoch,
             )
             .await?;
-            store.clear_fullsync_headers().await?;
-            return Ok(());
         }
+        Ok(())
+    }
+
+    // Gather lightweight metadata (no decoded bodies retained in memory) for any locally known
+    // unexecuted chain leading up to `sync_head` — checking both `PENDING_BLOCKS` (from
+    // `ParentNotFound`) and stashed `ACCEPTED` blocks stored in `HEADERS`/`BODIES` (e.g. payloads
+    // delivered while their parent was outside an active deep-reorg overlay or whose state was
+    // later restored). When the entire gap to `fcu_head_hash` is stored locally and exceeds
+    // `MAX_LOCAL_PENDING_CHAIN`, execute the oldest window first and loop again so we make
+    // bounded-memory forward progress all the way to `fcu_head_hash` without stalling.
+    let pending_blocks: Vec<PendingLocalBlock>;
+    let local_tail_truncated: bool;
+    loop {
+        let mut walk_hash = fcu_head_hash;
+        let mut window: std::collections::VecDeque<PendingLocalBlock> =
+            std::collections::VecDeque::new();
+        let mut prev_number: Option<u64> = None;
+        let mut truncated = false;
+        loop {
+            if cancel_token.is_cancelled() {
+                info!("Received shutdown signal, aborting");
+                return Err(SyncError::Chain(ChainError::Custom(String::from(
+                    "shutdown signal",
+                ))));
+            }
+            if store.is_canonical_sync(walk_hash)? {
+                break;
+            }
+            let meta = if let Some(block) = store.get_pending_block(walk_hash).await? {
+                Some(PendingLocalBlock {
+                    hash: walk_hash,
+                    parent_hash: block.header.parent_hash,
+                    number: block.header.number,
+                    timestamp: block.header.timestamp,
+                    from_pending_table: true,
+                })
+            } else if let Some(header) = store.get_block_header_by_hash(walk_hash)?
+                && store.has_block_body_by_hash(walk_hash).await?
+            {
+                Some(PendingLocalBlock {
+                    hash: walk_hash,
+                    parent_hash: header.parent_hash,
+                    number: header.number,
+                    timestamp: header.timestamp,
+                    from_pending_table: false,
+                })
+            } else {
+                None
+            };
+            let Some(meta) = meta else {
+                break;
+            };
+            // Strictly decreasing block numbers guarantee cycle-free termination in O(1) memory.
+            if prev_number.is_some_and(|prev| meta.number >= prev) {
+                break;
+            }
+            prev_number = Some(meta.number);
+            walk_hash = meta.parent_hash;
+            if window.len() == MAX_LOCAL_PENDING_CHAIN {
+                window.pop_front();
+                truncated = true;
+            }
+            window.push_back(meta);
+        }
+
+        sync_head = walk_hash;
+        let mut entries: Vec<PendingLocalBlock> = window.into_iter().collect();
+        entries.reverse();
+
+        // If the gap to the forkchoice head is covered by local blocks down to a canonical
+        // stateful ancestor, execute this oldest window directly without peer downloads. If the
+        // local chain exceeded `MAX_LOCAL_PENDING_CHAIN`, loop to pick up the next window until
+        // `fcu_head_hash` is reached.
+        if !entries.is_empty() && store.is_canonical_sync(sync_head)? {
+            let parent_has_state = match store.get_block_header_by_hash(sync_head)? {
+                Some(parent) => {
+                    store.is_block_verified_executed(sync_head, parent.number)?
+                        && store.has_attachable_state_root(parent.state_root)?
+                }
+                None => false,
+            };
+            if parent_has_state {
+                info!(
+                    "Executing {} pending blocks for full sync (gap covered by local blocks, no peer download needed). First block hash: {:#?} Last block hash: {:#?}",
+                    entries.len(),
+                    entries.first().ok_or(SyncError::NoBlocks)?.hash,
+                    entries.last().ok_or(SyncError::NoBlocks)?.hash
+                );
+                execute_local_pending_blocks(
+                    blockchain.clone(),
+                    cancel_token.clone(),
+                    &entries,
+                    &store,
+                    peers,
+                    &mut cycle_reorg_epoch,
+                    !truncated,
+                )
+                .await?;
+                if truncated {
+                    continue;
+                }
+                store.clear_fullsync_headers().await?;
+                return Ok(());
+            }
+        }
+
+        pending_blocks = entries;
+        local_tail_truncated = truncated;
+        break;
     }
 
     // The consensus-provided forkchoice head, captured before `sync_head` is rewound
@@ -239,7 +371,7 @@ pub async fn sync_cycle_full(
     // actual head rather than the rewound ancestor we end up requesting headers from.
     let fcu_head = pending_blocks
         .last()
-        .map(|block| (block.header.number, block.header.timestamp));
+        .map(|block| (block.number, block.timestamp));
 
     // Request all block headers between the sync head and our local chain
     // We will begin from the sync head so that we download the latest state first, ensuring we follow the correct chain
@@ -471,6 +603,16 @@ pub async fn sync_cycle_full(
     // Clone resources for the background download task
     let mut download_peers = peers.clone();
     let download_store = store.clone();
+    let download_cancel = cancel_token.child_token();
+    let download_cancel_task = download_cancel.clone();
+
+    struct CancelDownloadOnDrop(CancellationToken);
+    impl Drop for CancelDownloadOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let _download_cancel_guard = CancelDownloadOnDrop(download_cancel.clone());
 
     let download_task = tokio::spawn(async move {
         // If single_batch, we already have headers in memory — send them as the one and only batch.
@@ -479,9 +621,21 @@ pub async fn sync_cycle_full(
             let mut batch_headers = headers;
             let mut blocks = Vec::new();
             while !batch_headers.is_empty() {
+                if download_cancel_task.is_cancelled() {
+                    return;
+                }
                 let end = min(MAX_BLOCK_BODIES_TO_REQUEST, batch_headers.len());
                 let header_batch = &batch_headers[..end];
-                match request_bodies_with_retry(&mut download_peers, header_batch).await {
+                let Some(bodies_res) = download_cancel_task
+                    .run_until_cancelled(request_bodies_with_retry(
+                        &mut download_peers,
+                        header_batch,
+                    ))
+                    .await
+                else {
+                    return;
+                };
+                match bodies_res {
                     Ok(Some(bodies)) => {
                         debug!("Obtained: {} block bodies", bodies.len());
                         let block_batch = batch_headers
@@ -502,19 +656,26 @@ pub async fn sync_cycle_full(
                         return;
                     }
                     Err(e) => {
-                        let _ = body_tx.send(Err(e)).await;
+                        let _ = download_cancel_task
+                            .run_until_cancelled(body_tx.send(Err(e)))
+                            .await;
                         return;
                     }
                 }
             }
             if !blocks.is_empty() {
-                let _ = body_tx.send(Ok((blocks, final_batch))).await;
+                let _ = download_cancel_task
+                    .run_until_cancelled(body_tx.send(Ok((blocks, final_batch))))
+                    .await;
             }
             return;
         }
 
         // Multi-batch path: iterate through all batches, download bodies, and send them.
         for start in (start_block_number..end_block_number).step_by(*EXECUTE_BATCH_SIZE) {
+            if download_cancel_task.is_cancelled() {
+                return;
+            }
             let batch_size = EXECUTE_BATCH_SIZE.min((end_block_number - start) as usize);
             let final_batch = end_block_number == start + batch_size as u64;
 
@@ -524,7 +685,9 @@ pub async fn sync_cycle_full(
             {
                 Ok(h) => h,
                 Err(e) => {
-                    let _ = body_tx.send(Err(e.into())).await;
+                    let _ = download_cancel_task
+                        .run_until_cancelled(body_tx.send(Err(e.into())))
+                        .await;
                     return;
                 }
             };
@@ -535,16 +698,30 @@ pub async fn sync_cycle_full(
             {
                 Ok(h) => h,
                 Err(e) => {
-                    let _ = body_tx.send(Err(e)).await;
+                    let _ = download_cancel_task
+                        .run_until_cancelled(body_tx.send(Err(e)))
+                        .await;
                     return;
                 }
             };
 
             let mut blocks = Vec::new();
             while !batch_headers.is_empty() {
+                if download_cancel_task.is_cancelled() {
+                    return;
+                }
                 let end = min(MAX_BLOCK_BODIES_TO_REQUEST, batch_headers.len());
                 let header_batch = &batch_headers[..end];
-                match request_bodies_with_retry(&mut download_peers, header_batch).await {
+                let Some(bodies_res) = download_cancel_task
+                    .run_until_cancelled(request_bodies_with_retry(
+                        &mut download_peers,
+                        header_batch,
+                    ))
+                    .await
+                else {
+                    return;
+                };
+                match bodies_res {
                     Ok(Some(bodies)) => {
                         debug!("Obtained: {} block bodies", bodies.len());
                         let block_batch = batch_headers
@@ -565,14 +742,22 @@ pub async fn sync_cycle_full(
                         return;
                     }
                     Err(e) => {
-                        let _ = body_tx.send(Err(e)).await;
+                        let _ = download_cancel_task
+                            .run_until_cancelled(body_tx.send(Err(e)))
+                            .await;
                         return;
                     }
                 }
             }
-            if !blocks.is_empty() && body_tx.send(Ok((blocks, final_batch))).await.is_err() {
-                // Receiver dropped (execution loop stopped), stop downloading
-                return;
+            if !blocks.is_empty() {
+                match download_cancel_task
+                    .run_until_cancelled(body_tx.send(Ok((blocks, final_batch))))
+                    .await
+                {
+                    Some(Ok(())) => {}
+                    // Cancelled or receiver dropped (execution loop stopped): stop downloading.
+                    None | Some(Err(_)) => return,
+                }
             }
         }
     });
@@ -582,30 +767,48 @@ pub async fn sync_cycle_full(
     // returns without sending the final batch), it stays false so we don't falsely report
     // catching up to the consensus head below.
     let mut reached_target = false;
+    let mut loop_result: Result<(), SyncError> = Ok(());
     while let Some(result) = body_rx.recv().await {
-        let (blocks, final_batch) = result?;
+        let (blocks, final_batch) = match result {
+            Ok(batch) => batch,
+            Err(e) => {
+                loop_result = Err(e);
+                break;
+            }
+        };
         debug!(
             "Executing {} blocks for full sync. First block hash: {:#?} Last block hash: {:#?}",
             blocks.len(),
             blocks.first().ok_or(SyncError::NoBlocks)?.hash(),
             blocks.last().ok_or(SyncError::NoBlocks)?.hash()
         );
-        add_blocks_in_batch(
+        if let Err(e) = add_blocks_in_batch(
             blockchain.clone(),
             cancel_token.clone(),
             blocks,
             final_batch,
             store.clone(),
             peers,
+            &mut cycle_reorg_epoch,
         )
-        .await?;
+        .await
+        {
+            loop_result = Err(e);
+            break;
+        }
         if final_batch {
             reached_target = true;
         }
     }
 
-    // Ensure the download task completes and propagate any panics
-    download_task.await?;
+    // Always cancel, drop `body_rx`, and join the downloader before returning (even on epoch
+    // supersession or batch errors) so a superseded cycle never leaves a detached peer-retry task
+    // running in the background.
+    download_cancel.cancel();
+    drop(body_rx);
+    let join_res = download_task.await;
+    loop_result?;
+    join_res?;
 
     // Execute pending blocks, but only if the downloaded chain they build on was fully
     // executed first. The oldest pending block's parent is the rewound `sync_head`, i.e. the
@@ -614,11 +817,10 @@ pub async fn sync_cycle_full(
     // presence rather than `reached_target`: the common follow-head case has no gap to download
     // (nothing is sent, so `reached_target` stays false) yet the parent state is already on disk.
     if let Some(oldest_pending) = pending_blocks.first() {
-        let parent_has_state =
-            match store.get_block_header_by_hash(oldest_pending.header.parent_hash)? {
-                Some(parent) => store.has_state_root(parent.state_root)?,
-                None => false,
-            };
+        let parent_has_state = match store.get_block_header_by_hash(oldest_pending.parent_hash)? {
+            Some(parent) => store.has_state_root(parent.state_root)?,
+            None => false,
+        };
         if !parent_has_state {
             let local_head = store.get_latest_block_number()?;
             warn!(
@@ -630,19 +832,20 @@ pub async fn sync_cycle_full(
             info!(
                 "Executing {} blocks for full sync. First block hash: {:#?} Last block hash: {:#?}",
                 pending_blocks.len(),
-                pending_blocks.first().ok_or(SyncError::NoBlocks)?.hash(),
-                pending_blocks.last().ok_or(SyncError::NoBlocks)?.hash()
+                pending_blocks.first().ok_or(SyncError::NoBlocks)?.hash,
+                pending_blocks.last().ok_or(SyncError::NoBlocks)?.hash
             );
-            add_blocks_in_batch(
+            execute_local_pending_blocks(
                 blockchain.clone(),
                 cancel_token.clone(),
-                pending_blocks,
-                true,
-                store.clone(),
+                &pending_blocks,
+                &store,
                 peers,
+                &mut cycle_reorg_epoch,
+                !local_tail_truncated,
             )
             .await?;
-            reached_target = true;
+            reached_target = !local_tail_truncated;
         }
     }
 
@@ -674,6 +877,7 @@ async fn add_blocks_in_batch(
     final_batch: bool,
     store: Store,
     peers: &mut PeerHandler,
+    cycle_reorg_epoch: &mut u64,
 ) -> Result<(), SyncError> {
     let execution_start = Instant::now();
     // Copy some values for later
@@ -720,9 +924,17 @@ async fn add_blocks_in_batch(
             vec![None; blocks.len()]
         }
     };
+    let batch_reorg_epoch = *cycle_reorg_epoch;
     // Run the batch
-    if let Err((err, batch_failure)) =
-        add_blocks(blockchain.clone(), blocks, bals, final_batch, cancel_token).await
+    if let Err((err, batch_failure)) = add_blocks(
+        blockchain.clone(),
+        blocks,
+        bals,
+        final_batch,
+        cancel_token,
+        batch_reorg_epoch,
+    )
+    .await
     {
         if let Some(batch_failure) = batch_failure {
             warn!("Failed to add block during FullSync: {err}");
@@ -747,15 +959,20 @@ async fn add_blocks_in_batch(
         return Err(err.into());
     }
 
-    store
-        .forkchoice_update(
+    let post_commit_epoch = blockchain
+        .forkchoice_update_with_pool_fence_and_reorg_epoch(
             numbers_and_hashes,
             last_block_number,
             last_block_hash,
             None,
             None,
+            Some(batch_reorg_epoch),
         )
         .await?;
+    // Advance `cycle_reorg_epoch` ONLY to the epoch observed under `fcu_lock` right after THIS
+    // batch's own commit, so subsequent batches in the same sync cycle continue cleanly while any
+    // concurrent Engine reorg or forward canonical extension is still caught.
+    *cycle_reorg_epoch = post_commit_epoch;
 
     let execution_time: f64 = execution_start.elapsed().as_millis() as f64 / 1000.0;
     let blocks_per_second = blocks_len as f64 / execution_time;
@@ -785,12 +1002,14 @@ async fn add_blocks(
     bals: Vec<Option<BlockAccessList>>,
     sync_head_found: bool,
     cancel_token: CancellationToken,
+    batch_reorg_epoch: u64,
 ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
     if sync_head_found {
-        return run_blocks_pipeline(blockchain, blocks, bals).await;
+        return run_blocks_pipeline(blockchain, blocks, bals, cancel_token, batch_reorg_epoch)
+            .await;
     }
     blockchain
-        .add_blocks_in_batch(blocks, &bals, cancel_token)
+        .add_blocks_in_batch_with_reorg_epoch(blocks, &bals, cancel_token, batch_reorg_epoch)
         .await
 }
 
@@ -798,16 +1017,31 @@ async fn run_blocks_pipeline(
     blockchain: Arc<Blockchain>,
     blocks: Vec<Block>,
     bals: Vec<Option<BlockAccessList>>,
+    cancel_token: CancellationToken,
+    batch_reorg_epoch: u64,
 ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
+    if cancel_token.is_cancelled() {
+        info!("Received shutdown signal, aborting");
+        return Err((ChainError::Custom(String::from("shutdown signal")), None));
+    }
     tokio::task::spawn_blocking(move || {
         let mut last_valid_hash = blocks
             .first()
             .map(|block| block.header.parent_hash)
             .unwrap_or_default();
         for (block, bal) in blocks.into_iter().zip(bals) {
+            if cancel_token.is_cancelled() {
+                info!("Received shutdown signal, aborting");
+                return Err((ChainError::Custom(String::from("shutdown signal")), None));
+            }
             let block_hash = block.hash();
             blockchain
-                .add_block_pipeline_bounded(block, bal.map(Arc::new), DB_COMMIT_THRESHOLD)
+                .add_block_pipeline_bounded_with_reorg_epoch(
+                    block,
+                    bal.map(Arc::new),
+                    DB_COMMIT_THRESHOLD,
+                    batch_reorg_epoch,
+                )
                 .map(|_| ())
                 .map_err(|e| {
                     (

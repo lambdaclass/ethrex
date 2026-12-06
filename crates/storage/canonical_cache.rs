@@ -167,6 +167,16 @@ impl CanonicalChainCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((number, hash, epoch));
     }
 
+    /// Clears the committed-head no-op fast path (for example if an asynchronous trie flush
+    /// triggered by that forkchoice update fails), so a subsequent identical forkchoice update
+    /// retries instead of short-circuiting.
+    pub(crate) fn clear_committed_head(&self) {
+        *self
+            .committed_head
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     /// Whether `(number, hash)` is the head the last forkchoice update this process
     /// committed wrote, with no write to the canonical table since.
     pub(crate) fn is_committed_head(&self, number: BlockNumber, hash: BlockHash) -> bool {

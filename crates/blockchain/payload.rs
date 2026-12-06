@@ -18,7 +18,7 @@ use ethrex_common::{
         block_access_list::BlockAccessList,
         bloom_from_logs, calc_excess_blob_gas, calculate_base_fee_per_blob_gas,
         calculate_base_fee_per_gas, compute_receipts_root, compute_transactions_root,
-        compute_withdrawals_root,
+        compute_transactions_root_and_encoded, compute_withdrawals_root,
         requests::{EncodedRequests, compute_requests_hash},
     },
 };
@@ -40,7 +40,7 @@ use ethrex_metrics::transactions::{METRICS_TX, MetricsTxType};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Blockchain, BlockchainType, MAX_PAYLOADS,
+    Blockchain, BlockchainType, FcuPoolMaintenance, MAX_PAYLOADS,
     constants::{GAS_LIMIT_BOUND_DIVISOR, MIN_GAS_LIMIT, TX_GAS_COST},
     error::{ChainError, InvalidBlockError},
     mempool::PendingTxFilter,
@@ -52,13 +52,67 @@ use ethrex_vm::TX_BASE_COST_AMSTERDAM;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-#[derive(Debug)]
 pub struct PayloadBuildTask {
-    task: tokio::task::JoinHandle<Result<PayloadBuildResult, ChainError>>,
+    task: Option<tokio::task::JoinHandle<Result<PayloadBuildResult, ChainError>>>,
+    /// Signalled on both `finish()` (`get_payload` claims best-so-far) and `Drop` (eviction).
     cancel: CancellationToken,
+    /// Signalled ONLY on `Drop` (eviction / shutdown) so an evicted build stops cooperatively
+    /// inside `spawn_blocking` and releases its permit without aborting a first build claimed by
+    /// `get_payload`.
+    abort: CancellationToken,
+    /// Used to wake a blocking builder immediately if it is parked on `commit_condvar` inside
+    /// `remove_transaction_from_pool_for_parent_head` when evicted.
+    fcu_maintenance: Arc<FcuPoolMaintenance>,
+    /// Set to `true` once the background build task exits with an error or panic so a retried
+    /// identical FCU replaces a failed unclaimed task with a fresh build instead of reusing it.
+    failed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::fmt::Debug for PayloadBuildTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayloadBuildTask")
+            .field("task", &self.task)
+            .field("cancel", &self.cancel)
+            .field("abort", &self.abort)
+            .finish()
+    }
 }
 
 static NEXT_FINISHING_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+type FinishingPayloadOutcome = Result<(Arc<PayloadBuildResult>, Option<Arc<[Bytes]>>), String>;
+
+/// Cancels a `Finishing` payload build's cooperative `abort` token if the entry is evicted from
+/// `Blockchain::payloads` (or dropped on shutdown) before completing, preventing detached
+/// finishers from outliving eviction or accumulating beyond `MAX_PAYLOADS`.
+pub struct FinishingEvictGuard(Option<(CancellationToken, Arc<FcuPoolMaintenance>)>);
+
+impl std::fmt::Debug for FinishingEvictGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FinishingEvictGuard")
+            .field(&self.0.as_ref().map(|(tok, _)| tok))
+            .finish()
+    }
+}
+
+impl FinishingEvictGuard {
+    fn new(abort: CancellationToken, fcu_maintenance: Arc<FcuPoolMaintenance>) -> Self {
+        Self(Some((abort, fcu_maintenance)))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for FinishingEvictGuard {
+    fn drop(&mut self) {
+        if let Some((abort, fcu_maintenance)) = self.0.take() {
+            abort.cancel();
+            fcu_maintenance.wake_commit_waiters();
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum PayloadOrTask {
@@ -68,17 +122,40 @@ pub enum PayloadOrTask {
     /// Waiters clone this watch receiver and await it outside `Blockchain::payloads` lock.
     Finishing {
         token: u64,
-        rx: tokio::sync::watch::Receiver<Option<Result<Arc<PayloadBuildResult>, String>>>,
+        rx: tokio::sync::watch::Receiver<Option<FinishingPayloadOutcome>>,
+        evict_abort: FinishingEvictGuard,
+        failed: Arc<std::sync::atomic::AtomicBool>,
     },
 }
 
 impl PayloadBuildTask {
-    /// Finishes the current payload build process and returns its result
-    pub async fn finish(self) -> Result<PayloadBuildResult, ChainError> {
+    /// Finishes the current payload build process and returns its result.
+    ///
+    /// Keeps `self.task` in place until `await` resolves so dropping a cancelled `finish()`
+    /// future still runs `Drop`'s cooperative abort + task abort path instead of detaching an
+    /// in-flight build holding a semaphore permit.
+    pub async fn finish(mut self) -> Result<PayloadBuildResult, ChainError> {
         self.cancel.cancel();
-        self.task
+        let task = self
+            .task
+            .as_mut()
+            .ok_or_else(|| ChainError::Custom("Payload build task already consumed".to_string()))?;
+        let res = task
             .await
-            .map_err(|_| ChainError::Custom("Failed to join task".to_string()))?
+            .map_err(|_| ChainError::Custom("Failed to join task".to_string()))?;
+        self.task = None;
+        res
+    }
+}
+
+impl Drop for PayloadBuildTask {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            self.abort.cancel();
+            self.fcu_maintenance.wake_commit_waiters();
+            task.abort();
+        }
     }
 }
 
@@ -88,17 +165,39 @@ impl PayloadOrTask {
     pub async fn to_payload(self) -> Result<Self, ChainError> {
         Ok(match self {
             PayloadOrTask::Payload(_) => self,
-            PayloadOrTask::Task(task) => PayloadOrTask::Payload(Arc::new(task.finish().await?)),
-            PayloadOrTask::Finishing { mut rx, .. } => loop {
-                if let Some(res) = rx.borrow().clone() {
-                    return res.map(PayloadOrTask::Payload).map_err(ChainError::Custom);
+            PayloadOrTask::Task(task) => {
+                let mut finished = task.finish().await?;
+                finished.encoded_transactions = None;
+                PayloadOrTask::Payload(Arc::new(finished))
+            }
+            PayloadOrTask::Finishing {
+                mut rx,
+                mut evict_abort,
+                ..
+            } => {
+                evict_abort.disarm();
+                loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res
+                            .map(|(p, _)| PayloadOrTask::Payload(p))
+                            .map_err(ChainError::Custom);
+                    }
+                    if rx.changed().await.is_err() {
+                        return Err(ChainError::UnknownPayload);
+                    }
                 }
-                if rx.changed().await.is_err() {
-                    return Err(ChainError::UnknownPayload);
-                }
-            },
+            }
         })
     }
+}
+
+/// Outcome of [`Blockchain::spawn_bounded_payload_build`], keeping blocking-task panics distinct
+/// from normal `ChainError`s and eviction aborts so the rebuild loop can preserve an already-built
+/// payload if a subsequent rebuild panics.
+enum BoundedPayloadBuildOutcome {
+    Built(Result<Box<PayloadBuildResult>, ChainError>),
+    Panicked(tokio::task::JoinError),
+    Aborted,
 }
 
 pub struct BuildPayloadArgs {
@@ -274,6 +373,12 @@ pub struct PayloadBuildContext {
     pub payload_size: u64,
     /// Block Access List for EIP-7928
     pub block_access_list: Option<BlockAccessList>,
+    /// Verified canonical transaction encodings produced during `finalize_payload` alongside
+    /// `transactions_root` so `engine_getPayload*` avoids re-encoding block transactions.
+    encoded_transactions: Option<Arc<[Bytes]>>,
+    /// Cooperative abort token signalled only when an unclaimed or superseded payload build is
+    /// evicted/discarded so blocking workers stop immediately without finishing an unused block.
+    abort_token: Option<CancellationToken>,
     /// Set when building from an explicit transaction list (`testing_buildBlockV1`),
     /// which carries no blob sidecars. Lets the blob path derive blob gas from the
     /// tx's versioned hashes instead of a mempool bundle.
@@ -354,6 +459,8 @@ impl PayloadBuildContext {
             account_updates: Vec::new(),
             payload_size,
             block_access_list: None,
+            encoded_transactions: None,
+            abort_token: None,
             explicit_build: false,
         })
     }
@@ -405,6 +512,17 @@ pub struct PayloadBuildResult {
     pub payload: Block,
     /// Block Access List for EIP-7928
     pub block_access_list: Option<BlockAccessList>,
+    /// Pre-encoded verified canonical transaction bytes captured when `finalize_payload` computed
+    /// `payload.header.transactions_root`, reused by `engine_getPayload*` without re-encoding.
+    encoded_transactions: Option<Arc<[Bytes]>>,
+}
+
+impl PayloadBuildResult {
+    /// Returns the pre-encoded canonical EIP-2718 bytes for `self.payload.body.transactions` when
+    /// captured during `finalize_payload`.
+    pub fn encoded_transactions(&self) -> Option<&Arc<[Bytes]>> {
+        self.encoded_transactions.as_ref()
+    }
 }
 
 impl From<PayloadBuildContext> for PayloadBuildResult {
@@ -417,6 +535,7 @@ impl From<PayloadBuildContext> for PayloadBuildResult {
             account_updates,
             payload,
             block_access_list,
+            encoded_transactions,
             ..
         } = value;
 
@@ -428,6 +547,7 @@ impl From<PayloadBuildContext> for PayloadBuildResult {
             account_updates,
             payload,
             block_access_list,
+            encoded_transactions,
         }
     }
 }
@@ -451,13 +571,23 @@ impl Blockchain {
                 match &guard[idx].1 {
                     PayloadOrTask::Payload(payload) => return Ok((**payload).clone()),
                     PayloadOrTask::Finishing { rx, .. } => (None, None, 0, Some(rx.clone())),
-                    PayloadOrTask::Task(_) => {
+                    PayloadOrTask::Task(task) => {
                         let token =
                             NEXT_FINISHING_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let (tx, rx) = tokio::sync::watch::channel(None);
+                        let evict_abort = FinishingEvictGuard::new(
+                            task.abort.clone(),
+                            Arc::clone(&task.fcu_maintenance),
+                        );
+                        let failed = Arc::clone(&task.failed);
                         let prev = std::mem::replace(
                             &mut guard[idx].1,
-                            PayloadOrTask::Finishing { token, rx },
+                            PayloadOrTask::Finishing {
+                                token,
+                                rx,
+                                evict_abort,
+                                failed,
+                            },
                         );
                         let PayloadOrTask::Task(task) = prev else {
                             unreachable!("matched PayloadOrTask::Task above")
@@ -470,7 +600,13 @@ impl Blockchain {
             if let Some(mut rx) = waiter_rx.take() {
                 loop {
                     if let Some(res) = rx.borrow().clone() {
-                        return res.map(|p| (*p).clone()).map_err(ChainError::Custom);
+                        return res
+                            .map(|(p, encoded)| {
+                                let mut out = (*p).clone();
+                                out.encoded_transactions = encoded;
+                                out
+                            })
+                            .map_err(ChainError::Custom);
                     }
                     if rx.changed().await.is_err() {
                         return Err(ChainError::UnknownPayload);
@@ -481,19 +617,37 @@ impl Blockchain {
             let task = task_to_finish.expect("either waiter or task");
             let tx = notify_tx.expect("notifier accompanies task");
             match task.finish().await {
-                Ok(finished) => {
-                    let shared = Arc::new(finished);
+                Ok(mut finished) => {
+                    // Hand the pre-encoded canonical tx bytes to the immediate `get_payload`
+                    // caller (and any concurrent waiters joining this same finish), then strip
+                    // them from the long-lived `PayloadOrTask::Payload` cache entry so completed
+                    // payloads never retain a duplicate serialized copy until cache eviction.
+                    let encoded_for_response = finished.encoded_transactions.take();
+                    let cached = Arc::new(finished);
                     {
                         let mut guard = payloads.lock().await;
                         if let Some((_, entry)) = guard.iter_mut().find(|(id, entry)| {
                             *id == payload_id
                                 && matches!(entry, PayloadOrTask::Finishing { token, .. } if *token == my_token)
                         }) {
-                            *entry = PayloadOrTask::Payload(Arc::clone(&shared));
+                            if let PayloadOrTask::Finishing { evict_abort, .. } = entry {
+                                evict_abort.disarm();
+                            }
+                            *entry = PayloadOrTask::Payload(Arc::clone(&cached));
                         }
                     }
-                    let _ = tx.send(Some(Ok(Arc::clone(&shared))));
-                    Ok((*shared).clone())
+                    if tx.receiver_count() > 0 {
+                        let _ = tx.send(Some(Ok((
+                            Arc::clone(&cached),
+                            encoded_for_response.clone(),
+                        ))));
+                    }
+                    let mut response = match Arc::try_unwrap(cached) {
+                        Ok(owned) => owned,
+                        Err(shared) => (*shared).clone(),
+                    };
+                    response.encoded_transactions = encoded_for_response;
+                    Ok(response)
                 }
                 Err(err) => {
                     {
@@ -502,6 +656,10 @@ impl Blockchain {
                             *id == payload_id
                                 && matches!(entry, PayloadOrTask::Finishing { token, .. } if *token == my_token)
                         }) {
+                            if let PayloadOrTask::Finishing { evict_abort, .. } = &mut guard[idx].1
+                            {
+                                evict_abort.disarm();
+                            }
                             guard.remove(idx);
                         }
                     }
@@ -517,42 +675,349 @@ impl Blockchain {
     /// Starts a payload build process. The built payload can be retrieved by calling `get_payload`.
     /// The build process will run for the full block building timeslot or until `get_payload` is called
     pub async fn initiate_payload_build(self: Arc<Blockchain>, payload: Block, payload_id: u64) {
-        // EIP-8070: a node that builds payloads SHOULD permanently act as an eager
-        // provider, so it holds complete blob data for every blob tx it may include.
-        // Inert unless blob sampling is enabled.
-        self.mempool.latch_eager_provider();
-        let self_clone = self.clone();
-        let cancel_token = CancellationToken::new();
-        let cancel_token_clone = cancel_token.clone();
-        let payload_build_task = tokio::task::spawn(async move {
-            // The first build runs on the blocking pool like every rebuild, so a
-            // forkchoiceUpdated with payload attributes never holds an async worker
-            // thread for a whole block build.
-            let start = Instant::now();
-            let last_built_seq = self_clone.mempool.tx_seq();
-            let blockchain = self_clone.clone();
-            let first_payload = payload.clone();
-            let res = tokio::task::spawn_blocking(move || blockchain.build_payload(first_payload))
-                .await
-                .map_err(|err| {
-                    ChainError::Custom(format!("Payload-building task panicked: {err}"))
-                })??;
-            self_clone
-                .rebuild_payload_until_done(payload, cancel_token_clone, start, last_built_seq, res)
-                .await
-        });
-        let mut payloads = self.payloads.lock().await;
-        if payloads.len() >= MAX_PAYLOADS {
-            // Remove oldest unclaimed payload
-            payloads.remove(0);
+        let _ = self
+            .initiate_payload_build_inner(payload, payload_id, None)
+            .await;
+    }
+
+    /// Starts a payload build process only if `expected_generation` (or a same-head refresh on
+    /// `payload.header.parent_hash`) is still the active canonical head. Returns `false` without
+    /// spawning a builder or touching the bounded payload registry if a newer fork choice
+    /// superseded this request.
+    pub async fn initiate_payload_build_for_generation(
+        self: Arc<Blockchain>,
+        payload: Block,
+        payload_id: u64,
+        expected_generation: u64,
+    ) -> bool {
+        self.initiate_payload_build_inner(payload, payload_id, Some(expected_generation))
+            .await
+    }
+
+    async fn initiate_payload_build_inner(
+        self: Arc<Blockchain>,
+        payload: Block,
+        payload_id: u64,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        enum RegisterOutcome {
+            CommitInFlight,
+            Superseded,
+            Registered(Vec<(u64, PayloadOrTask)>),
         }
-        payloads.push((
-            payload_id,
-            PayloadOrTask::Task(PayloadBuildTask {
-                task: payload_build_task,
-                cancel: cancel_token,
-            }),
-        ));
+        // Keep `fcu_maintenance.state` strictly inside a synchronous closure so the returned
+        // `Future` remains `Send` while still serializing the final committed-head check and
+        // registry insertion atomically with FCU commit transitions.
+        let try_register_locked = |payloads: &mut Vec<(u64, PayloadOrTask)>,
+                                   payload_slot: &mut Option<Block>|
+         -> RegisterOutcome {
+            let state_guard = if let Some(expected_generation) = expected_generation {
+                let state = self.fcu_maintenance.lock_state();
+                if state.is_committing() {
+                    return RegisterOutcome::CommitInFlight;
+                }
+                let parent_hash = payload_slot
+                    .as_ref()
+                    .expect("payload present before registration")
+                    .header
+                    .parent_hash;
+                if !state.matches_generation_or_head(parent_hash, expected_generation)
+                    || self.storage.get_latest_block_header().hash() != parent_hash
+                {
+                    return RegisterOutcome::Superseded;
+                }
+                Some(state)
+            } else {
+                None
+            };
+            // EIP-8070: a node that builds payloads SHOULD permanently act as an eager
+            // provider, so it holds complete blob data for every blob tx it may include.
+            // Inert unless blob sampling is enabled.
+            self.mempool.latch_eager_provider();
+            // Defer dropping any evicted `PayloadOrTask` until AFTER `state_guard` and `payloads`
+            // are released: `PayloadBuildTask::drop` calls `fcu_maintenance.wake_commit_waiters()`,
+            // which locks `fcu_maintenance.state`.
+            let mut evicted_entries = Vec::new();
+            // Per Engine API, identical `(parent, attributes)` produce the same deterministic
+            // `payload_id`: reuse any existing in-progress, finishing, or completed entry rather
+            // than appending duplicates that could evict and abort an active `getPayload` for the
+            // same ID. If an earlier unclaimed task already exited with an error or panic
+            // (`failed == true`), replace it so a retried FCU can recover from a transient build
+            // failure.
+            if let Some(pos) = payloads.iter().position(|(id, _)| *id == payload_id) {
+                let replace_failed = match &payloads[pos].1 {
+                    PayloadOrTask::Task(task) => {
+                        task.failed.load(std::sync::atomic::Ordering::Acquire)
+                    }
+                    PayloadOrTask::Finishing { rx, failed, .. } => {
+                        failed.load(std::sync::atomic::Ordering::Acquire)
+                            || rx.borrow().as_ref().is_some_and(Result::is_err)
+                    }
+                    PayloadOrTask::Payload(_) => false,
+                };
+                if !replace_failed {
+                    drop(state_guard);
+                    return RegisterOutcome::Registered(evicted_entries);
+                }
+                evicted_entries.push(payloads.remove(pos));
+            }
+            let payload = payload_slot
+                .take()
+                .expect("payload present before spawning build task");
+            let self_clone = self.clone();
+            let cancel_token = CancellationToken::new();
+            let cancel_token_clone = cancel_token.clone();
+            let abort_token = CancellationToken::new();
+            let abort_token_clone = abort_token.clone();
+            let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let failed_for_task = Arc::clone(&failed);
+            let payload_build_task = tokio::task::spawn(async move {
+                struct MarkFailedOnExit {
+                    failed: Arc<std::sync::atomic::AtomicBool>,
+                    succeeded: bool,
+                }
+                impl Drop for MarkFailedOnExit {
+                    fn drop(&mut self) {
+                        if !self.succeeded {
+                            self.failed
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
+                let mut exit_guard = MarkFailedOnExit {
+                    failed: failed_for_task,
+                    succeeded: false,
+                };
+                // The first build runs on the blocking pool like every rebuild, so a
+                // forkchoiceUpdated with payload attributes never holds an async worker
+                // thread for a whole block build. Race against parent supersession so a head
+                // change immediately cancels a queued/running initial build and frees its permit
+                // for the new head.
+                let start = Instant::now();
+                let last_built_seq = self_clone.mempool.tx_seq();
+                let parent_hash = payload.header.parent_hash;
+                let initial_build = self_clone
+                    .spawn_bounded_payload_build(payload.clone(), abort_token_clone.clone());
+                let initial_outcome = if let Some(generation) = expected_generation {
+                    tokio::select! {
+                        biased;
+                        // Poll the completed build first so an already-finished first build is
+                        // never discarded if supersession became ready concurrently.
+                        outcome = initial_build => outcome,
+                        _ = self_clone.wait_until_payload_parent_superseded(
+                            parent_hash,
+                            generation,
+                        ) => BoundedPayloadBuildOutcome::Aborted,
+                    }
+                } else {
+                    initial_build.await
+                };
+                let res = match initial_outcome {
+                    BoundedPayloadBuildOutcome::Built(res) => *res?,
+                    BoundedPayloadBuildOutcome::Panicked(err) => {
+                        return Err(ChainError::Custom(format!(
+                            "Payload-building task panicked: {err}"
+                        )));
+                    }
+                    BoundedPayloadBuildOutcome::Aborted => {
+                        return Err(ChainError::Custom("Payload build aborted".to_string()));
+                    }
+                };
+                let built = self_clone
+                    .rebuild_payload_until_done(
+                        payload,
+                        cancel_token_clone,
+                        abort_token_clone,
+                        start,
+                        last_built_seq,
+                        res,
+                        expected_generation,
+                    )
+                    .await?;
+                exit_guard.succeeded = true;
+                Ok(built)
+            });
+            if payloads.len() >= MAX_PAYLOADS {
+                // Prefer evicting the oldest non-`Finishing` entry (completed `Payload` or
+                // unclaimed `Task`) so a new FCU never aborts an active `engine_getPayload` while
+                // reclaimable slots exist; only fall back to index 0 if every slot is actively
+                // `Finishing`.
+                let evict_idx = payloads
+                    .iter()
+                    .position(|(_, entry)| !matches!(entry, PayloadOrTask::Finishing { .. }))
+                    .unwrap_or(0);
+                evicted_entries.push(payloads.remove(evict_idx));
+            }
+            payloads.push((
+                payload_id,
+                PayloadOrTask::Task(PayloadBuildTask {
+                    task: Some(payload_build_task),
+                    cancel: cancel_token,
+                    abort: abort_token,
+                    fcu_maintenance: self.fcu_pool_maintenance_handle(),
+                    failed,
+                }),
+            ));
+            drop(state_guard);
+            RegisterOutcome::Registered(evicted_entries)
+        };
+
+        let mut payload_slot = Some(payload);
+        loop {
+            let commit_notified = self.fcu_maintenance.commit_notify().notified();
+            tokio::pin!(commit_notified);
+            commit_notified.as_mut().enable();
+
+            // Acquire the payload registry lock BEFORE spawning the build task so cancelling this
+            // async FCU caller while awaiting the lock can never detach an unregistered payload
+            // builder outside `MAX_PAYLOADS`.
+            let outcome = {
+                let mut payloads = self.payloads.lock().await;
+                try_register_locked(&mut payloads, &mut payload_slot)
+            };
+            match outcome {
+                RegisterOutcome::CommitInFlight => {
+                    commit_notified.await;
+                }
+                RegisterOutcome::Superseded => return false,
+                RegisterOutcome::Registered(evicted_entries) => {
+                    drop(evicted_entries);
+                    return true;
+                }
+            }
+        }
+    }
+
+    /// Runs one blocking payload build under `self.payload_build_permits` (capped at
+    /// `MAX_PAYLOADS`) and `self.payload_blocking_submissions` (capped at `2 * MAX_PAYLOADS`),
+    /// aborting immediately without touching the blocking pool or EVM when `abort_token` is
+    /// cancelled on eviction.
+    ///
+    /// Moves the entire job (`Arc<Blockchain>`, `Block`, per-job `CancellationToken`, and active
+    /// `OwnedSemaphorePermit`) through a shared `QueuedBuildJob` slot paired with a per-job child
+    /// cancellation token (`job_abort`). If `abort_token` cancels OR the outer future is dropped
+    /// (e.g. `run_until_cancelled` or Auth-RPC runtime teardown):
+    /// - `ReleaseQueuedJob::drop` cancels `job_abort`, cooperatively stopping even a blocking
+    ///   worker that already claimed the job so it releases its permit and `Arc<Blockchain>`
+    ///   promptly, AND
+    /// - drains `queued_job` immediately on the async side if the closure is still queued in a
+    ///   saturated blocking pool, while `payload_blocking_submissions` strictly caps the total
+    ///   empty stub closures that can sit in Tokio's blocking queue.
+    async fn spawn_bounded_payload_build(
+        self: &Arc<Blockchain>,
+        payload: Block,
+        abort_token: CancellationToken,
+    ) -> BoundedPayloadBuildOutcome {
+        let permit = tokio::select! {
+            biased;
+            _ = abort_token.cancelled() => {
+                return BoundedPayloadBuildOutcome::Aborted;
+            }
+            permit = Arc::clone(&self.payload_build_permits).acquire_owned() => {
+                match permit {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return BoundedPayloadBuildOutcome::Built(Err(ChainError::Custom(
+                            "Payload build semaphore closed".to_string(),
+                        )));
+                    }
+                }
+            }
+        };
+        let queue_slot = tokio::select! {
+            biased;
+            _ = abort_token.cancelled() => {
+                return BoundedPayloadBuildOutcome::Aborted;
+            }
+            slot = Arc::clone(&self.payload_blocking_submissions).acquire_owned() => {
+                match slot {
+                    Ok(slot) => slot,
+                    Err(_) => {
+                        return BoundedPayloadBuildOutcome::Built(Err(ChainError::Custom(
+                            "Payload build queue semaphore closed".to_string(),
+                        )));
+                    }
+                }
+            }
+        };
+        if abort_token.is_cancelled() {
+            return BoundedPayloadBuildOutcome::Aborted;
+        }
+        struct QueuedBuildJob {
+            blockchain: Arc<Blockchain>,
+            payload: Block,
+            job_abort: CancellationToken,
+            _permit: tokio::sync::OwnedSemaphorePermit,
+        }
+        struct ReleaseQueuedJob {
+            queued_job: Arc<std::sync::Mutex<Option<QueuedBuildJob>>>,
+            job_abort: CancellationToken,
+            fcu_maintenance: Arc<FcuPoolMaintenance>,
+        }
+        impl Drop for ReleaseQueuedJob {
+            fn drop(&mut self) {
+                // Always signal the per-job token and wake any FCU commit-condvar waiter so a
+                // blocking worker that already claimed `queued_job` still exits cooperatively if
+                // this future is dropped (e.g. during `run_until_cancelled` or runtime teardown).
+                self.job_abort.cancel();
+                self.fcu_maintenance.wake_commit_waiters();
+                drop(
+                    self.queued_job
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take(),
+                );
+            }
+        }
+        let job_abort = abort_token.child_token();
+        let queued_job = Arc::new(std::sync::Mutex::new(Some(QueuedBuildJob {
+            blockchain: Arc::clone(self),
+            payload,
+            job_abort: job_abort.clone(),
+            _permit: permit,
+        })));
+        let _release_on_drop = ReleaseQueuedJob {
+            queued_job: Arc::clone(&queued_job),
+            job_abort: job_abort.clone(),
+            fcu_maintenance: self.fcu_pool_maintenance_handle(),
+        };
+        let job_for_blocking = Arc::clone(&queued_job);
+        let handle = tokio::task::spawn_blocking(move || {
+            let _queue_slot = queue_slot;
+            // Claim the job only if the async caller has not already aborted and reclaimed its
+            // payload, `Arc<Blockchain>`, and active permit while this closure was queued.
+            let Some(job) = job_for_blocking
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            else {
+                return Err(ChainError::Custom("Payload build aborted".to_string()));
+            };
+            if job.job_abort.is_cancelled() {
+                return Err(ChainError::Custom("Payload build aborted".to_string()));
+            }
+            job.blockchain
+                .build_payload_inner(job.payload, None, true, Some(job.job_abort))
+        });
+        tokio::select! {
+            biased;
+            _ = abort_token.cancelled() => {
+                job_abort.cancel();
+                drop(
+                    queued_job
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take(),
+                );
+                BoundedPayloadBuildOutcome::Aborted
+            }
+            res = handle => {
+                match res {
+                    Ok(res) => BoundedPayloadBuildOutcome::Built(res.map(Box::new)),
+                    Err(err) => BoundedPayloadBuildOutcome::Panicked(err),
+                }
+            }
+        }
     }
 
     /// Build the given payload and keep on rebuilding it until either the time slot
@@ -567,49 +1032,149 @@ impl Blockchain {
         // Snapshot the mempool sequence *before* the build so any tx that lands
         // during the build is seen as newer than the current `res`.
         let last_built_seq = self.mempool.tx_seq();
-        let res = self.build_payload(payload.clone())?;
-        self.rebuild_payload_until_done(payload, cancel_token, start, last_built_seq, res)
-            .await
+        let res = self.build_payload_inner(payload.clone(), None, true, None)?;
+        self.rebuild_payload_until_done(
+            payload,
+            cancel_token,
+            CancellationToken::new(),
+            start,
+            last_built_seq,
+            res,
+            None,
+        )
+        .await
+    }
+
+    fn is_payload_parent_superseded(
+        &self,
+        parent_hash: BlockHash,
+        expected_generation: u64,
+    ) -> bool {
+        let state = self.fcu_maintenance.lock_state();
+        if state.is_committing() {
+            return false;
+        }
+        !state.matches_generation_or_head(parent_hash, expected_generation)
+            || self.storage.get_latest_block_header().hash() != parent_hash
+    }
+
+    async fn wait_until_payload_parent_superseded(
+        &self,
+        parent_hash: BlockHash,
+        expected_generation: u64,
+    ) {
+        let mut head_changes = self.storage.sync_status_changes();
+        loop {
+            let commit_notified = self.fcu_maintenance.commit_notify().notified();
+            tokio::pin!(commit_notified);
+            commit_notified.as_mut().enable();
+            if self.is_payload_parent_superseded(parent_hash, expected_generation) {
+                return;
+            }
+            tokio::select! {
+                _ = commit_notified => {}
+                res = head_changes.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     /// The part of [`Self::build_payload_loop`] after the first build: rebuilds `payload`
-    /// as new transactions arrive until the slot that began at `start` ends or
-    /// `cancel_token` is cancelled, starting from `res`, the first build, which saw the
-    /// mempool up to `last_built_seq`.
+    /// as new transactions arrive until the slot that began at `start` ends, `cancel_token` is
+    /// cancelled, or (when `expected_generation` is supplied) a newer fork choice supersedes
+    /// `payload.header.parent_hash`, starting from `res`, the first build, which saw the mempool
+    /// up to `last_built_seq`.
+    #[allow(clippy::too_many_arguments)]
     async fn rebuild_payload_until_done(
         self: Arc<Blockchain>,
         payload: Block,
         cancel_token: CancellationToken,
+        abort_token: CancellationToken,
         start: Instant,
         mut last_built_seq: u64,
         mut res: PayloadBuildResult,
+        expected_generation: Option<u64>,
     ) -> Result<PayloadBuildResult, ChainError> {
         const SECONDS_PER_SLOT: Duration = Duration::from_secs(12);
+        let parent_hash = payload.header.parent_hash;
+        let mut head_changes = self.storage.sync_status_changes();
         // Attempt to rebuild the payload as many times within the given timeframe to maximize fee revenue
         while start.elapsed() < SECONDS_PER_SLOT && !cancel_token.is_cancelled() {
-            // Wait for new transactions, cancellation, or slot deadline before rebuilding
+            let commit_notified = self.fcu_maintenance.commit_notify().notified();
+            tokio::pin!(commit_notified);
+            if expected_generation.is_some() {
+                commit_notified.as_mut().enable();
+            }
+            if expected_generation.is_some_and(|generation| {
+                self.is_payload_parent_superseded(parent_hash, generation)
+            }) {
+                break;
+            }
+            // Wait for new transactions, cancellation, head supersession, or slot deadline before rebuilding
             let remaining = SECONDS_PER_SLOT.saturating_sub(start.elapsed());
             let notified = self.mempool.tx_added().notified();
             tokio::select! {
                 _ = notified => {}
+                _ = commit_notified, if expected_generation.is_some() => {
+                    if expected_generation.is_some_and(|generation| {
+                        self.is_payload_parent_superseded(parent_hash, generation)
+                    }) {
+                        break;
+                    }
+                    continue;
+                }
+                res = head_changes.changed(), if expected_generation.is_some() => {
+                    if res.is_err()
+                        || expected_generation.is_some_and(|generation| {
+                            self.is_payload_parent_superseded(parent_hash, generation)
+                        })
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                _ = abort_token.cancelled() => {
+                    return Err(ChainError::Custom("Payload build aborted".to_string()));
+                }
                 _ = cancel_token.cancelled() => break,
                 _ = tokio::time::sleep(remaining) => break,
             }
-            let payload = payload.clone();
-            let self_clone = self.clone();
+            if expected_generation.is_some_and(|generation| {
+                self.is_payload_parent_superseded(parent_hash, generation)
+            }) {
+                break;
+            }
             let seq_before = self.mempool.tx_seq();
             let building_task =
-                tokio::task::spawn_blocking(move || self_clone.build_payload(payload));
-            // Cancel the current build process and return the previous payload if it is requested earlier
-            // TODO(#5011): this doesn't stop the building task, but only keeps it running in the background,
-            //   which wastes CPU resources.
-            match cancel_token.run_until_cancelled(building_task).await {
-                Some(Ok(current_res)) => {
-                    res = current_res?;
+                self.spawn_bounded_payload_build(payload.clone(), abort_token.clone());
+            // Cancel the current rebuild if `get_payload` arrives early OR if a newer fork choice
+            // supersedes this builder's parent: dropping `building_task` fires
+            // `ReleaseQueuedJob::drop`, which cancels the per-job token so the blocking worker
+            // releases its semaphore permit and thread promptly while retaining the last completed
+            // `res` for this `payload_id`.
+            let rebuild_outcome = if let Some(generation) = expected_generation {
+                tokio::select! {
+                    biased;
+                    outcome = building_task => Some(outcome),
+                    _ = cancel_token.cancelled() => None,
+                    _ = self.wait_until_payload_parent_superseded(parent_hash, generation) => None,
+                }
+            } else {
+                cancel_token.run_until_cancelled(building_task).await
+            };
+            match rebuild_outcome {
+                Some(BoundedPayloadBuildOutcome::Built(current_res)) => {
+                    res = *current_res?;
                     last_built_seq = seq_before;
                 }
-                Some(Err(err)) => {
+                Some(BoundedPayloadBuildOutcome::Panicked(err)) => {
                     warn!(%err, "Payload-building task panicked");
+                }
+                Some(BoundedPayloadBuildOutcome::Aborted) => {
+                    return Err(ChainError::Custom("Payload build aborted".to_string()));
                 }
                 None => {}
             }
@@ -643,16 +1208,42 @@ impl Blockchain {
         // slot-timeout rebuild is in flight waits for it to finish. Bounding
         // either needs a time-boxed or partial build, not a guard here.
         if self.mempool.tx_seq() > last_built_seq
+            && !abort_token.is_cancelled()
+            && !expected_generation.is_some_and(|generation| {
+                self.is_payload_parent_superseded(parent_hash, generation)
+            })
             && (!cancel_token.is_cancelled() || res.payload.body.transactions.is_empty())
         {
-            let blockchain = self.clone();
-            match tokio::task::spawn_blocking(move || blockchain.build_payload(payload)).await {
-                Ok(Ok(final_res)) => res = final_res,
-                Ok(Err(err)) => {
+            let final_build = self.spawn_bounded_payload_build(payload, abort_token.clone());
+            let final_outcome = if let Some(generation) = expected_generation {
+                tokio::select! {
+                    biased;
+                    outcome = final_build => Some(outcome),
+                    _ = self.wait_until_payload_parent_superseded(parent_hash, generation) => None,
+                }
+            } else {
+                Some(final_build.await)
+            };
+            match final_outcome {
+                Some(BoundedPayloadBuildOutcome::Built(Ok(final_res))) => res = *final_res,
+                Some(BoundedPayloadBuildOutcome::Built(Err(err))) => {
                     warn!(%err, "Final payload rebuild failed; returning previous result")
                 }
-                Err(err) => warn!(%err, "Final payload rebuild task panicked"),
+                Some(BoundedPayloadBuildOutcome::Panicked(err)) => {
+                    warn!(%err, "Final payload rebuild task panicked")
+                }
+                Some(BoundedPayloadBuildOutcome::Aborted) => {
+                    return Err(ChainError::Custom("Payload build aborted".to_string()));
+                }
+                None => {}
             }
+        }
+
+        if !cancel_token.is_cancelled() {
+            // Slot elapsed without `get_payload` claiming this build: drop the pre-encoded
+            // canonical transaction copy so unclaimed completed tasks in `Blockchain::payloads`
+            // do not retain duplicate serialized transaction bytes until cache eviction.
+            res.encoded_transactions = None;
         }
 
         self.log_glamsterdam_banner_if_first_amsterdam_block(&res.payload.header);
@@ -689,7 +1280,7 @@ impl Blockchain {
     /// Completes the payload building process, return the block value.
     /// Transactions are pulled from the mempool.
     pub fn build_payload(&self, payload: Block) -> Result<PayloadBuildResult, ChainError> {
-        self.build_payload_inner(payload, None)
+        self.build_payload_inner(payload, None, false, None)
     }
 
     /// Builds a payload from an explicit, ordered list of transactions instead of the
@@ -701,7 +1292,7 @@ impl Blockchain {
         payload: Block,
         transactions: Vec<Transaction>,
     ) -> Result<PayloadBuildResult, ChainError> {
-        self.build_payload_inner(payload, Some(transactions))
+        self.build_payload_inner(payload, Some(transactions), false, None)
     }
 
     /// Builds a payload for the t8n tool from an explicit, ordered list of
@@ -812,7 +1403,7 @@ impl Blockchain {
                 tx: MempoolTransaction::new(tx, sender),
                 tip,
             };
-            let hash = head.tx.hash(&NativeCrypto);
+            let hash = head.tx.tx_hash();
             if let Err(error) = self.apply_tx_to_payload(head, &mut context) {
                 rejected.push(T8nRejectedTransaction {
                     index,
@@ -867,12 +1458,21 @@ impl Blockchain {
         &self,
         payload: Block,
         explicit_transactions: Option<Vec<Transaction>>,
+        retain_encoded_transactions: bool,
+        abort_token: Option<CancellationToken>,
     ) -> Result<PayloadBuildResult, ChainError> {
+        if abort_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(ChainError::Custom("Payload build aborted".to_string()));
+        }
         let since = Instant::now();
 
         debug!("Building payload");
         let base_fee = payload.header.base_fee_per_gas.unwrap_or_default();
         let mut context = PayloadBuildContext::new(payload, &self.storage, &self.options.r#type)?;
+        context.abort_token = abort_token;
 
         if let BlockchainType::L1 = self.options.r#type {
             self.apply_system_operations(&mut context)?;
@@ -899,9 +1499,21 @@ impl Blockchain {
                 recorder.extend_touched_addresses(withdrawals.iter().map(|w| w.address));
             }
         }
+        let check_aborted = |abort_token: &Option<CancellationToken>| -> Result<(), ChainError> {
+            if abort_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(ChainError::Custom("Payload build aborted".to_string()));
+            }
+            Ok(())
+        };
+        check_aborted(&context.abort_token)?;
         self.apply_withdrawals(&mut context)?;
+        check_aborted(&context.abort_token)?;
         self.extract_requests(&mut context)?;
-        self.finalize_payload(&mut context)?;
+        check_aborted(&context.abort_token)?;
+        self.finalize_payload_inner(&mut context, retain_encoded_transactions)?;
 
         let interval = Instant::now().duration_since(since).as_millis();
 
@@ -1019,6 +1631,13 @@ impl Blockchain {
             TX_GAS_COST
         };
         loop {
+            if context
+                .abort_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(ChainError::Custom("Payload build aborted".to_string()));
+            }
             // Check if we have enough gas to run more transactions
             if context.remaining_gas < lowest_transaction_gas {
                 debug!("No more gas to run transactions");
@@ -1056,7 +1675,7 @@ impl Blockchain {
             if context.remaining_gas < tx_gas_reservation {
                 debug!(
                     "Skipping transaction: {}, no gas left",
-                    head_tx.tx.hash(&NativeCrypto)
+                    head_tx.tx.tx_hash()
                 );
                 // We don't have enough gas left for the transaction, so we skip all txs from this account
                 txs.pop();
@@ -1077,8 +1696,7 @@ impl Blockchain {
             }
             context.payload_size = potential_rlp_block_size;
 
-            // TODO: maybe fetch hash too when filtering mempool so we don't have to compute it here (we can do this in the same refactor as adding timestamp)
-            let tx_hash = head_tx.tx.hash(&NativeCrypto);
+            let tx_hash = head_tx.tx.tx_hash();
 
             // Check whether the tx is replay-protected
             if head_tx.tx.protected() && !chain_config.is_eip155_activated(context.block_number()) {
@@ -1086,7 +1704,11 @@ impl Blockchain {
                 // Pull transaction from the mempool
                 debug!("Ignoring replay-protected transaction: {}", tx_hash);
                 txs.pop();
-                self.remove_transaction_from_pool(&tx_hash)?;
+                self.remove_transaction_from_pool_for_parent_head(
+                    &tx_hash,
+                    context.payload.header.parent_hash,
+                    context.abort_token.as_ref(),
+                )?;
                 continue;
             }
 
@@ -1098,7 +1720,11 @@ impl Blockchain {
             {
                 debug!("Skipping frame transaction before Hegota fork: {}", tx_hash);
                 txs.pop();
-                self.remove_transaction_from_pool(&tx_hash)?;
+                self.remove_transaction_from_pool_for_parent_head(
+                    &tx_hash,
+                    context.payload.header.parent_hash,
+                    context.abort_token.as_ref(),
+                )?;
                 continue;
             }
 
@@ -1112,7 +1738,11 @@ impl Blockchain {
             {
                 debug!("Skipping expired frame transaction: {}", tx_hash);
                 txs.pop();
-                self.remove_transaction_from_pool(&tx_hash)?;
+                self.remove_transaction_from_pool_for_parent_head(
+                    &tx_hash,
+                    context.payload.header.parent_hash,
+                    context.abort_token.as_ref(),
+                )?;
                 continue;
             }
 
@@ -1121,6 +1751,16 @@ impl Blockchain {
             match self.apply_tx_to_payload(head_tx, context) {
                 Ok(()) => txs.shift()?,
                 Err(e) => {
+                    // Never mistake a cooperative build-abort cancellation (including mid-tx EVM
+                    // cancellation) for a transaction validation/execution failure that could
+                    // evict a valid transaction from the mempool.
+                    if context
+                        .abort_token
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(ChainError::Custom("Payload build aborted".to_string()));
+                    }
                     // Frame-tx failures are deterministic (signatures bind the
                     // whole tx) EXCEPT nonce mismatches, which are transient
                     // queue-ordering artifacts — keep those pooled for a later
@@ -1146,7 +1786,11 @@ impl Blockchain {
                         // failure, a regular tx only for a deterministic one), so
                         // naming either reason here would mislabel the other.
                         debug!("Evicting transaction {tx_hash} from the pool: {e}");
-                        self.remove_transaction_from_pool(&tx_hash)?;
+                        self.remove_transaction_from_pool_for_parent_head(
+                            &tx_hash,
+                            context.payload.header.parent_hash,
+                            context.abort_token.as_ref(),
+                        )?;
                     }
                     txs.pop()
                 }
@@ -1209,7 +1853,7 @@ impl Blockchain {
         head: HeadTransaction,
         context: &mut PayloadBuildContext,
     ) -> Result<(), ChainError> {
-        let tx_hash = head.tx.hash(&NativeCrypto);
+        let tx_hash = head.tx.tx_hash();
 
         // EIP-8037 (Amsterdam+, PR #2703): per-tx 2D inclusion check against
         // running block totals. Run BEFORE we touch the BAL recorder so a
@@ -1258,13 +1902,22 @@ impl Blockchain {
                 receipt
             }
             Err(e) => {
-                debug!("Failed to execute transaction: {tx_hash:x}, {e}");
-                metrics!(METRICS_TX.inc_tx_errors(e.to_metric()));
                 if let (Some(recorder), Some(checkpoint)) =
                     (context.vm.db.bal_recorder_mut(), bal_checkpoint)
                 {
                     recorder.tx_restore(checkpoint);
                 }
+                // Classify cooperative payload-build cancellation (e.g. `getPayload` stopping an
+                // in-progress rebuild mid-EVM) BEFORE logging or bumping transaction error metrics.
+                if context
+                    .abort_token
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(ChainError::Custom("Payload build aborted".to_string()));
+                }
+                debug!("Failed to execute transaction: {tx_hash:x}, {e}");
+                metrics!(METRICS_TX.inc_tx_errors(e.to_metric()));
                 return Err(e);
             }
         };
@@ -1295,7 +1948,7 @@ impl Blockchain {
         context: &mut PayloadBuildContext,
     ) -> Result<Receipt, ChainError> {
         // Fetch blobs bundle
-        let tx_hash = head.tx.hash(&NativeCrypto);
+        let tx_hash = head.tx.tx_hash();
         let max_blob_number_per_block = self.effective_max_blobs(context);
         // The blob count drives blob-gas accounting. Normally it comes from the
         // mempool sidecar; for an explicit build (`testing_buildBlockV1`) there is
@@ -1353,7 +2006,11 @@ impl Blockchain {
                 .chain_config()
                 .is_osaka_activated(context.payload.header.timestamp)
         {
-            self.remove_transaction_from_pool(&tx_hash)?;
+            self.remove_transaction_from_pool_for_parent_head(
+                &tx_hash,
+                context.payload.header.parent_hash,
+                context.abort_token.as_ref(),
+            )?;
             return Err(EvmError::Custom(format!(
                 "dropping blob tx {tx_hash}: pre-Osaka (v0) blob sidecar is invalid post-Osaka"
             ))
@@ -1400,23 +2057,56 @@ impl Blockchain {
     }
 
     pub fn finalize_payload(&self, context: &mut PayloadBuildContext) -> Result<(), ChainError> {
+        self.finalize_payload_inner(context, false)
+    }
+
+    fn finalize_payload_inner(
+        &self,
+        context: &mut PayloadBuildContext,
+        retain_encoded_transactions: bool,
+    ) -> Result<(), ChainError> {
+        let check_aborted = |abort_token: &Option<CancellationToken>| -> Result<(), ChainError> {
+            if abort_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(ChainError::Custom("Payload build aborted".to_string()));
+            }
+            Ok(())
+        };
         // Take BAL from VM before getting state transitions (which clears state)
+        check_aborted(&context.abort_token)?;
         let block_access_list = context.vm.take_bal();
 
         let account_updates = context.vm.get_state_transitions()?;
+        check_aborted(&context.abort_token)?;
 
         let ret_acount_updates_list = self
             .storage
             .apply_account_updates_batch(context.parent_hash(), &account_updates)?
             .ok_or(ChainError::ParentStateNotFound)?;
+        check_aborted(&context.abort_token)?;
 
         let state_root = ret_acount_updates_list.state_trie_hash;
 
         context.payload.header.state_root = state_root;
-        context.payload.header.transactions_root =
-            compute_transactions_root(&context.payload.body.transactions, &NativeCrypto);
+        if retain_encoded_transactions {
+            let (transactions_root, encoded_transactions) = compute_transactions_root_and_encoded(
+                &context.payload.body.transactions,
+                &NativeCrypto,
+            );
+            context.payload.header.transactions_root = transactions_root;
+            context.encoded_transactions =
+                (!encoded_transactions.is_empty()).then(|| Arc::from(encoded_transactions));
+        } else {
+            context.payload.header.transactions_root =
+                compute_transactions_root(&context.payload.body.transactions, &NativeCrypto);
+            context.encoded_transactions = None;
+        }
+        check_aborted(&context.abort_token)?;
         context.payload.header.receipts_root =
             compute_receipts_root(&context.receipts, &NativeCrypto);
+        check_aborted(&context.abort_token)?;
         context.payload.header.requests_hash = context
             .requests
             .as_ref()
@@ -1438,6 +2128,7 @@ impl Blockchain {
             .as_ref()
             .map(|bal| bal.compute_hash(&NativeCrypto));
         context.block_access_list = block_access_list;
+        check_aborted(&context.abort_token)?;
 
         // EIP-8079 (LStar+): compute and set burned_fees in block header.
         // Uses the same helper and identical inputs as the verification path
@@ -1574,11 +2265,19 @@ pub fn apply_plain_transaction(
     head: &HeadTransaction,
     context: &mut PayloadBuildContext,
 ) -> Result<Receipt, ChainError> {
-    let (receipt, report) = context.vm.execute_tx(
+    let cancel_cb = context
+        .abort_token
+        .clone()
+        .map(|token| move || token.is_cancelled());
+    let cancel_check = cancel_cb
+        .as_ref()
+        .map(|cb| cb as &(dyn Fn() -> bool + Sync));
+    let (receipt, report) = context.vm.execute_tx_with_cancel(
         &head.tx,
         &context.payload.header,
         &mut context.cumulative_gas_spent,
         head.tx.sender(),
+        cancel_check,
     )?;
 
     // EIP-8037 (Amsterdam+): track regular and state gas separately
@@ -2081,5 +2780,242 @@ mod tests {
             "L1GasReservationTooLow and IntrinsicGasTooLow must not share a Display \
              string, or the transient case becomes unclassifiable"
         );
+    }
+
+    #[tokio::test]
+    async fn initiate_payload_build_for_superseded_generation_skips_and_preserves_registry() {
+        use ethrex_storage::{EngineType, Store};
+
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+
+        let head_old = Block::new(
+            BlockHeader {
+                number: 1,
+                timestamp: 10,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let head_new = Block::new(
+            BlockHeader {
+                number: 2,
+                parent_hash: head_old.hash(),
+                timestamp: 20,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        store.add_block(head_old.clone()).await.unwrap();
+        store.add_block(head_new.clone()).await.unwrap();
+        store
+            .forkchoice_update(
+                vec![(1, head_old.hash()), (2, head_new.hash())],
+                2,
+                head_new.hash(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let old_gen = blockchain
+            .fcu_pool_maintenance_handle()
+            .finish_commit(Some(head_old.hash()), None);
+        let _new_gen = blockchain
+            .fcu_pool_maintenance_handle()
+            .finish_commit(Some(head_new.hash()), None);
+
+        // Pre-populate the payload registry to `MAX_PAYLOADS` with completed payloads so any
+        // accepted superseded build would evict entry `0`.
+        {
+            let mut payloads = blockchain.payloads.lock().await;
+            for id in 0..MAX_PAYLOADS as u64 {
+                payloads.push((
+                    id,
+                    PayloadOrTask::Payload(Arc::new(PayloadBuildResult {
+                        payload: Block::default(),
+                        block_value: U256::zero(),
+                        blobs_bundle: BlobsBundle::default(),
+                        requests: Vec::new(),
+                        block_access_list: None,
+                        account_updates: Vec::new(),
+                        receipts: Vec::new(),
+                        encoded_transactions: None,
+                    })),
+                ));
+            }
+        }
+
+        let stale_template = Block::new(
+            BlockHeader {
+                number: 2,
+                parent_hash: head_old.hash(),
+                timestamp: 12,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let started = Arc::clone(&blockchain)
+            .initiate_payload_build_for_generation(stale_template, 999, old_gen)
+            .await;
+        assert!(
+            !started,
+            "superseded FCU generation must not start a payload build"
+        );
+        let payloads = blockchain.payloads.lock().await;
+        assert_eq!(payloads.len(), MAX_PAYLOADS);
+        assert!(
+            payloads.iter().all(|(id, _)| *id != 999),
+            "superseded FCU must not insert into payload registry or evict active entries"
+        );
+        assert_eq!(payloads[0].0, 0, "oldest active payload must stay intact");
+    }
+
+    #[tokio::test]
+    async fn initiate_payload_build_waits_for_inflight_fcu_commit_outcome() {
+        use ethrex_storage::{EngineType, Store};
+
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+
+        let head = Block::new(
+            BlockHeader {
+                number: 1,
+                timestamp: 10,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        store.add_block(head.clone()).await.unwrap();
+        store
+            .forkchoice_update(vec![(1, head.hash())], 1, head.hash(), None, None)
+            .await
+            .unwrap();
+        let active_gen = blockchain
+            .fcu_pool_maintenance_handle()
+            .finish_commit(Some(head.hash()), None);
+
+        // Simulate a concurrent FCU commit in flight (`committing == true`) that ultimately rolls
+        // back (`abort_commit()`). `initiate_payload_build_for_generation` must wait for the
+        // outcome instead of reading uncommitted state, then succeed once the rollback completes.
+        blockchain.fcu_pool_maintenance_handle().begin_commit();
+        let bc_for_build = Arc::clone(&blockchain);
+        let template = Block::new(
+            BlockHeader {
+                number: 2,
+                parent_hash: head.hash(),
+                timestamp: 12,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let build_handle = tokio::spawn(async move {
+            bc_for_build
+                .initiate_payload_build_for_generation(template, 777, active_gen)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !build_handle.is_finished(),
+            "payload registration must wait while an FCU commit is in flight"
+        );
+        blockchain.fcu_pool_maintenance_handle().abort_commit();
+        let started = build_handle.await.unwrap();
+        assert!(
+            started,
+            "still-current FCU must start its payload build after concurrent commit rolls back"
+        );
+    }
+
+    #[tokio::test]
+    async fn superseded_payload_builder_stops_rebuilding_and_retains_last_result() {
+        use ethrex_storage::{EngineType, Store};
+
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+
+        let head_1 = Block::new(
+            BlockHeader {
+                number: 1,
+                timestamp: 10,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let head_2 = Block::new(
+            BlockHeader {
+                number: 2,
+                parent_hash: head_1.hash(),
+                timestamp: 20,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        store.add_block(head_1.clone()).await.unwrap();
+        store.add_block(head_2.clone()).await.unwrap();
+        store
+            .forkchoice_update(vec![(1, head_1.hash())], 1, head_1.hash(), None, None)
+            .await
+            .unwrap();
+        let gen_1 = blockchain
+            .fcu_pool_maintenance_handle()
+            .finish_commit(Some(head_1.hash()), None);
+
+        let template = Block::new(
+            BlockHeader {
+                number: 2,
+                parent_hash: head_1.hash(),
+                timestamp: 12,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let initial_res = PayloadBuildResult {
+            payload: template.clone(),
+            block_value: U256::from(42u64),
+            blobs_bundle: BlobsBundle::default(),
+            requests: Vec::new(),
+            block_access_list: None,
+            account_updates: Vec::new(),
+            receipts: Vec::new(),
+            encoded_transactions: None,
+        };
+        let cancel = CancellationToken::new();
+        let abort = CancellationToken::new();
+        let bc_for_loop = Arc::clone(&blockchain);
+        let loop_handle = tokio::spawn(async move {
+            bc_for_loop
+                .rebuild_payload_until_done(
+                    template,
+                    cancel,
+                    abort,
+                    Instant::now(),
+                    0,
+                    initial_res,
+                    Some(gen_1),
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !loop_handle.is_finished(),
+            "active payload builder should remain waiting for mempool updates"
+        );
+
+        // Advance canonical head to `head_2` via a direct store-only `Store::forkchoice_update`
+        // (without touching `FcuPoolMaintenance`, e.g. `debug_setHead`): the old builder must exit
+        // immediately instead of waiting out the 12s slot, retaining its last completed result.
+        store
+            .forkchoice_update(vec![(2, head_2.hash())], 2, head_2.hash(), None, None)
+            .await
+            .unwrap();
+
+        let retained = tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("superseded payload builder must stop rebuilding promptly")
+            .unwrap()
+            .expect("superseded builder must retain its completed payload result");
+        assert_eq!(retained.block_value, U256::from(42u64));
     }
 }

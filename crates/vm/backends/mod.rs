@@ -165,7 +165,35 @@ impl Evm {
         bal_parallel_exec_enabled: bool,
         warmed: Option<&levm::WarmedTxs>,
     ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
-        LEVM::execute_block_pipeline(
+        self.execute_block_pipeline_with_tx_cache(
+            block,
+            merkleizer,
+            queue_length,
+            bal,
+            bal_parallel_exec_enabled,
+            warmed,
+            None,
+        )
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Block execution",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_block_pipeline_with_tx_cache(
+        &mut self,
+        block: &Block,
+        merkleizer: Option<Sender<Vec<AccountUpdate>>>,
+        queue_length: &AtomicUsize,
+        bal: Option<Arc<BlockAccessList>>,
+        bal_parallel_exec_enabled: bool,
+        warmed: Option<&levm::WarmedTxs>,
+        tx_cache: Option<&levm::BlockTxCache>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        LEVM::execute_block_pipeline_with_tx_cache(
             block,
             &mut self.db,
             self.vm_type,
@@ -176,6 +204,7 @@ impl Evm {
             bal_parallel_exec_enabled,
             self.stateless_validator.as_deref(),
             warmed,
+            tx_cache,
         )
     }
 
@@ -191,7 +220,20 @@ impl Evm {
         cumulative_gas_spent: &mut u64,
         sender: Address,
     ) -> Result<(Receipt, ExecutionReport), EvmError> {
-        let mut execution_report = LEVM::execute_tx(
+        self.execute_tx_with_cancel(tx, block_header, cumulative_gas_spent, sender, None)
+    }
+
+    /// Like [`Evm::execute_tx`], checking `cancel_check` at the interpreter's cancellation points
+    /// (`JUMP`/`JUMPI`) so evicted or superseded payload builds exit promptly mid-transaction.
+    pub fn execute_tx_with_cancel(
+        &mut self,
+        tx: &Transaction,
+        block_header: &BlockHeader,
+        cumulative_gas_spent: &mut u64,
+        sender: Address,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<(Receipt, ExecutionReport), EvmError> {
+        let mut execution_report = LEVM::execute_tx_with_cancel(
             tx,
             sender,
             block_header,
@@ -199,6 +241,7 @@ impl Evm {
             self.vm_type,
             self.crypto.as_ref(),
             self.stateless_validator.as_deref(),
+            cancel_check,
         )?;
 
         // Track cumulative post-refund gas for receipt

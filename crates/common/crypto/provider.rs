@@ -9,7 +9,7 @@ use ethereum_types::Address;
 use sha2::Digest as _;
 
 /// Errors from crypto operations. Opaque — does not leak library-specific types.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum CryptoError {
     #[error("invalid signature")]
     InvalidSignature,

@@ -2409,8 +2409,27 @@ impl Mempool {
         price_bump_percent: u64,
         blob_price_bump_percent: u64,
     ) -> Result<Option<H256>, MempoolError> {
-        let Some(tx_in_pool) = self.contains_sender_nonce(sender, nonce, tx.hash(&NativeCrypto))?
-        else {
+        self.find_tx_to_replace_with_hash(
+            sender,
+            nonce,
+            tx,
+            None,
+            price_bump_percent,
+            blob_price_bump_percent,
+        )
+    }
+
+    pub fn find_tx_to_replace_with_hash(
+        &self,
+        sender: Address,
+        nonce: u64,
+        tx: &Transaction,
+        tx_hash: Option<H256>,
+        price_bump_percent: u64,
+        blob_price_bump_percent: u64,
+    ) -> Result<Option<H256>, MempoolError> {
+        let tx_hash = tx_hash.unwrap_or_else(|| tx.hash(&NativeCrypto));
+        let Some(tx_in_pool) = self.contains_sender_nonce(sender, nonce, tx_hash)? else {
             return Ok(None);
         };
 
@@ -2493,7 +2512,7 @@ impl Mempool {
             return Err(MempoolError::UnderpricedReplacement);
         }
 
-        Ok(Some(tx_in_pool.hash(&NativeCrypto)))
+        Ok(Some(tx_in_pool.tx_hash()))
     }
 
     /// Current reserved max-cost total for `paymaster` across pending frame txs

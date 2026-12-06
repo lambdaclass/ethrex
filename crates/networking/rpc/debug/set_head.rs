@@ -1,4 +1,4 @@
-use ethrex_blockchain::fork_choice::apply_fork_choice;
+use ethrex_blockchain::fork_choice::apply_fork_choice_for_blockchain;
 use ethrex_common::types::BlockNumber;
 use serde_json::{Value, value::RawValue};
 
@@ -54,9 +54,15 @@ impl RpcHandler for SetHeadRequest {
         // number. Surface this as ServerError (-32000) so callers know they passed
         // an invalid target rather than interpreting it as a server bug (-32603).
         // `None`: use the finality-bounded default reorg cap (no operator override).
-        apply_fork_choice(&context.storage, block_hash, block_hash, block_hash, None)
-            .await
-            .map_err(|err| RpcErr::ServerError(format!("cannot set head: {err}")))?;
+        apply_fork_choice_for_blockchain(
+            &context.blockchain,
+            block_hash,
+            block_hash,
+            block_hash,
+            None,
+        )
+        .await
+        .map_err(|err| RpcErr::ServerError(format!("cannot set head: {err}")))?;
 
         Ok(Value::Null)
     }

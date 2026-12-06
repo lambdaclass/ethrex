@@ -62,6 +62,16 @@ impl RLPEncode for AuthorizationTuple {
             .encode_field(&self.s_signature)
             .finish();
     }
+
+    fn length(&self) -> usize {
+        let payload_len = self.chain_id.length()
+            + self.address.length()
+            + self.nonce.length()
+            + self.y_parity.length()
+            + self.r_signature.length()
+            + self.s_signature.length();
+        ethrex_rlp::encode::list_length(payload_len)
+    }
 }
 
 impl RLPDecode for AuthorizationTuple {

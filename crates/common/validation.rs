@@ -8,12 +8,12 @@ use crate::errors::InvalidBlockError;
 use crate::types::block_access_list::BlockAccessList;
 use crate::types::requests::{EncodedRequests, Requests, compute_requests_hash};
 use crate::types::{
-    Block, BlockHeader, ChainConfig, EIP4844Transaction, Receipt, Transaction,
-    compute_receipts_root_and_logs_bloom, validate_block_header, validate_cancun_header_fields,
-    validate_prague_header_fields, validate_pre_cancun_header_fields,
+    Block, BlockHeader, ChainConfig, DecodedBlock, EIP4844Transaction, Receipt, SealedBlock,
+    Transaction, compute_receipts_root_and_logs_bloom, validate_block_header,
+    validate_cancun_header_fields, validate_prague_header_fields,
+    validate_pre_cancun_header_fields,
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
-use ethrex_rlp::encode::RLPEncode;
 
 /// Performs pre-execution validation of the block's header values in reference to the parent_header.
 /// Verifies that blob gas fields in the header are correct in reference to the block's body.
@@ -31,11 +31,61 @@ pub fn validate_block_pre_execution(
     chain_config: &ChainConfig,
     elasticity_multiplier: u64,
 ) -> Result<(), InvalidBlockError> {
+    validate_block_pre_execution_with_size(
+        block,
+        || block.verified_rlp_length(),
+        parent_header,
+        chain_config,
+        elasticity_multiplier,
+    )
+}
+
+/// Same as [`validate_block_pre_execution`] for a [`SealedBlock`], reusing any already-populated
+/// private canonical transaction lengths for the Osaka RLP size check without re-encoding.
+pub fn validate_sealed_block_pre_execution(
+    block: &SealedBlock,
+    parent_header: &BlockHeader,
+    chain_config: &ChainConfig,
+    elasticity_multiplier: u64,
+) -> Result<(), InvalidBlockError> {
+    validate_block_pre_execution_with_size(
+        block.block(),
+        || block.verified_rlp_length(),
+        parent_header,
+        chain_config,
+        elasticity_multiplier,
+    )
+}
+
+/// Same as [`validate_block_pre_execution`] for a [`DecodedBlock`], reusing any already-populated
+/// private canonical transaction lengths for the Osaka RLP size check without re-encoding.
+pub fn validate_decoded_block_pre_execution(
+    block: &DecodedBlock,
+    parent_header: &BlockHeader,
+    chain_config: &ChainConfig,
+    elasticity_multiplier: u64,
+) -> Result<(), InvalidBlockError> {
+    validate_block_pre_execution_with_size(
+        block.block(),
+        || block.verified_rlp_length(),
+        parent_header,
+        chain_config,
+        elasticity_multiplier,
+    )
+}
+
+fn validate_block_pre_execution_with_size(
+    block: &Block,
+    compute_rlp_size: impl FnOnce() -> usize,
+    parent_header: &BlockHeader,
+    chain_config: &ChainConfig,
+    elasticity_multiplier: u64,
+) -> Result<(), InvalidBlockError> {
     // Verify initial header validity against parent
     validate_block_header(&block.header, parent_header, elasticity_multiplier)?;
 
     if chain_config.is_osaka_activated(block.header.timestamp) {
-        let block_rlp_size = block.length();
+        let block_rlp_size = compute_rlp_size();
         if block_rlp_size > MAX_RLP_BLOCK_SIZE as usize {
             return Err(InvalidBlockError::MaximumRlpSizeExceeded(
                 MAX_RLP_BLOCK_SIZE,

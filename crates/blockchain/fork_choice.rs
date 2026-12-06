@@ -4,13 +4,340 @@ use ethrex_common::{
 };
 use ethrex_metrics::metrics;
 use ethrex_storage::{Store, error::StoreError, reorg_marker::DeepReorgMarker};
+use std::any::Any;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tracing::{error, info, warn};
 
 use crate::{
-    Blockchain,
+    Blockchain, FcuMaintenanceWork,
     error::{ChainError, ForkChoiceElement, InvalidForkChoice},
 };
+
+/// How post-commit mempool maintenance is scheduled for an engine fork-choice update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FcuPoolMaintenanceMode {
+    /// No payload is being built on this head: assign the FCU generation and enqueue
+    /// deferred hash-based maintenance atomically inside the successful commit hook while
+    /// `Store::lock_fcu` is held.
+    DeferredHash,
+    /// A payload will be built on this head: assign the FCU generation inside the
+    /// successful commit hook and return it with a [`PayloadBuildMaintenanceGuard`] so the
+    /// caller can run generation-guarded inline transaction removal and enqueue block
+    /// maintenance (falling back to deferred hash-based maintenance if dropped before handoff).
+    CallerPayloadBuild,
+}
+
+/// Outcome of [`apply_fork_choice_with_deep_reorg_for_engine`].
+pub struct EngineForkChoiceOutcome {
+    pub head: BlockHeader,
+    pub maintenance: EngineForkChoiceMaintenance,
+}
+
+/// Post-commit mempool maintenance handoff for an applied engine FCU.
+pub enum EngineForkChoiceMaintenance {
+    /// Deferred hash-based maintenance was already scheduled atomically inside the
+    /// successful FCU commit hook under `Store::lock_fcu`.
+    ScheduledInCommitHook,
+    /// Caller owns generation-guarded inline transaction removal and block maintenance
+    /// enqueueing for `generation`, backed by a cancellation-safe fallback `guard`.
+    CallerPayloadBuild {
+        generation: u64,
+        guard: PayloadBuildMaintenanceGuard,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadBuildCallerStatus {
+    Active,
+    Handled,
+    Cancelled,
+}
+
+struct PayloadBuildHandoff {
+    committed_generation: Option<u64>,
+    caller: PayloadBuildCallerStatus,
+}
+
+/// RAII fallback guard for [`FcuPoolMaintenanceMode::CallerPayloadBuild`].
+///
+/// If the caller is cancelled or errors before handing maintenance off (or disarming when
+/// the block body is absent), dropping this guard ensures deferred hash-based maintenance
+/// is still scheduled for the committed generation (or immediately by the commit hook if
+/// dropped mid-commit).
+pub struct PayloadBuildMaintenanceGuard {
+    blockchain: Arc<Blockchain>,
+    head_hash: BlockHash,
+    handoff: Arc<Mutex<PayloadBuildHandoff>>,
+}
+
+impl PayloadBuildMaintenanceGuard {
+    /// Marks maintenance as handled by the caller so dropping this guard does not enqueue
+    /// fallback deferred-hash maintenance.
+    pub fn disarm(self) {
+        let mut handoff = self
+            .handoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        handoff.caller = PayloadBuildCallerStatus::Handled;
+    }
+}
+
+impl Drop for PayloadBuildMaintenanceGuard {
+    fn drop(&mut self) {
+        let fallback_gen = {
+            let mut handoff = self
+                .handoff
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if handoff.caller != PayloadBuildCallerStatus::Active {
+                return;
+            }
+            handoff.caller = PayloadBuildCallerStatus::Cancelled;
+            handoff.committed_generation
+        };
+        if let Some(generation) = fallback_gen {
+            self.blockchain
+                .enqueue_fcu_pool_maintenance_by_hash(generation, self.head_hash);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CommitMaintenance<'a> {
+    /// Non-engine caller (`&Blockchain`): fence commits and advance generation on success
+    /// without scheduling background maintenance.
+    InvalidateOnly(&'a Blockchain),
+    /// Engine FCU without payload attributes.
+    DeferredHash(&'a Arc<Blockchain>),
+    /// Engine FCU with payload attributes.
+    CallerPayloadBuild(&'a Arc<Blockchain>),
+}
+
+struct PreparedFcuCommit {
+    commit_hook: Option<ethrex_storage::FcuCommitHook>,
+    payload_build_handoff: Option<(
+        Arc<Mutex<PayloadBuildHandoff>>,
+        PayloadBuildMaintenanceGuard,
+    )>,
+}
+
+/// Optional callback invoked strictly inside the successful FCU commit hook while
+/// `Store::lock_fcu` is held, receiving the committed head header and the previous canonical
+/// head hash read under that same lock.
+pub type FcuOnCommittedCallback = Box<dyn FnOnce(&BlockHeader, Option<BlockHash>) + Send>;
+
+fn publish_head_height_metric(
+    #[cfg_attr(not(feature = "metrics"), allow(unused_variables))] head_number: BlockNumber,
+) {
+    metrics!(
+        use ethrex_metrics::blocks::METRICS_BLOCKS;
+
+        METRICS_BLOCKS.set_head_height(head_number);
+    );
+}
+
+fn abort_reorg_and_release_fence(
+    abort_guard: Option<AbortReorgGuard>,
+    pool_maint: &crate::FcuPoolMaintenance,
+) {
+    // Release the FCU eviction fence in a drop guard so `abort_commit()` always runs AFTER
+    // `abort_guard` finishes rolling back, even if rollback panics during unwinding.
+    struct ReleaseFenceGuard<'a>(&'a crate::FcuPoolMaintenance);
+    impl Drop for ReleaseFenceGuard<'_> {
+        fn drop(&mut self) {
+            self.0.abort_commit();
+        }
+    }
+    let _release_fence = ReleaseFenceGuard(pool_maint);
+    drop(abort_guard);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_fcu_commit(
+    maintenance: Option<CommitMaintenance<'_>>,
+    head: &BlockHeader,
+    head_hash: BlockHash,
+    previous_head_hash: Option<BlockHash>,
+    on_committed: &mut Option<FcuOnCommittedCallback>,
+    mut abort_guard: Option<AbortReorgGuard>,
+    keep_alive: Option<Box<dyn Any + Send>>,
+) -> PreparedFcuCommit {
+    let head_number = head.number;
+    let on_committed = on_committed.take().map(|cb| (cb, head.clone()));
+    let run_committed_callbacks = move |cb: Option<(FcuOnCommittedCallback, BlockHeader)>| {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            publish_head_height_metric(head_number);
+            if let Some((cb, committed_head)) = cb {
+                cb(&committed_head, previous_head_hash);
+            }
+        }))
+        .is_err()
+        {
+            warn!(head_number, %head_hash, "FCU post-commit notification callback panicked");
+        }
+    };
+    match maintenance {
+        None => {
+            let commit_hook = if abort_guard.is_some()
+                || keep_alive.is_some()
+                || on_committed.is_some()
+                || cfg!(feature = "metrics")
+            {
+                Some(ethrex_storage::FcuCommitHook::new(
+                    move |committed| {
+                        if committed {
+                            if let Some(guard) = &mut abort_guard {
+                                guard.disarm();
+                            }
+                            run_committed_callbacks(on_committed);
+                        }
+                    },
+                    keep_alive,
+                ))
+            } else {
+                None
+            };
+            PreparedFcuCommit {
+                commit_hook,
+                payload_build_handoff: None,
+            }
+        }
+        Some(CommitMaintenance::InvalidateOnly(blockchain)) => {
+            let pool_maint_start = blockchain.fcu_pool_maintenance_handle();
+            let pool_maint = Arc::clone(&pool_maint_start);
+            let head_changed = previous_head_hash != Some(head_hash);
+            let commit_hook = ethrex_storage::FcuCommitHook::with_start(
+                move || {
+                    if head_changed {
+                        pool_maint_start.begin_commit();
+                    }
+                },
+                move |committed| {
+                    if committed {
+                        if let Some(guard) = &mut abort_guard {
+                            guard.disarm();
+                        }
+                        if head_changed {
+                            let _ = pool_maint.finish_commit(Some(head_hash), None);
+                        }
+                        run_committed_callbacks(on_committed);
+                    } else if head_changed {
+                        abort_reorg_and_release_fence(abort_guard.take(), &pool_maint);
+                    } else {
+                        drop(abort_guard.take());
+                    }
+                },
+                keep_alive,
+            );
+            PreparedFcuCommit {
+                commit_hook: Some(commit_hook),
+                payload_build_handoff: None,
+            }
+        }
+        Some(CommitMaintenance::DeferredHash(blockchain)) => {
+            let pool_maint_start = blockchain.fcu_pool_maintenance_handle();
+            let pool_maint = Arc::clone(&pool_maint_start);
+            let hook_blockchain = Arc::clone(blockchain);
+            let commit_hook = ethrex_storage::FcuCommitHook::with_start(
+                move || pool_maint_start.begin_commit(),
+                move |committed| {
+                    if committed {
+                        if let Some(guard) = &mut abort_guard {
+                            guard.disarm();
+                        }
+                        let _ = pool_maint.finish_commit(
+                            Some(head_hash),
+                            Some((
+                                &hook_blockchain,
+                                FcuMaintenanceWork::DeferredHash(head_hash),
+                            )),
+                        );
+                        run_committed_callbacks(on_committed);
+                    } else {
+                        abort_reorg_and_release_fence(abort_guard.take(), &pool_maint);
+                    }
+                },
+                keep_alive,
+            );
+            PreparedFcuCommit {
+                commit_hook: Some(commit_hook),
+                payload_build_handoff: None,
+            }
+        }
+        Some(CommitMaintenance::CallerPayloadBuild(blockchain)) => {
+            let pool_maint_start = blockchain.fcu_pool_maintenance_handle();
+            let pool_maint = Arc::clone(&pool_maint_start);
+            let handoff = Arc::new(Mutex::new(PayloadBuildHandoff {
+                committed_generation: None,
+                caller: PayloadBuildCallerStatus::Active,
+            }));
+            let guard = PayloadBuildMaintenanceGuard {
+                blockchain: Arc::clone(blockchain),
+                head_hash,
+                handoff: Arc::clone(&handoff),
+            };
+            let hook_blockchain = Arc::clone(blockchain);
+            let hook_handoff = Arc::clone(&handoff);
+            let commit_hook = ethrex_storage::FcuCommitHook::with_start(
+                move || pool_maint_start.begin_commit(),
+                move |committed| {
+                    if committed {
+                        if let Some(guard) = &mut abort_guard {
+                            guard.disarm();
+                        }
+                        {
+                            let mut state = hook_handoff
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let enqueue = (state.caller == PayloadBuildCallerStatus::Cancelled)
+                                .then_some((
+                                    &hook_blockchain,
+                                    FcuMaintenanceWork::DeferredHash(head_hash),
+                                ));
+                            let generation = pool_maint.finish_commit(Some(head_hash), enqueue);
+                            state.committed_generation = Some(generation);
+                        }
+                        run_committed_callbacks(on_committed);
+                    } else {
+                        abort_reorg_and_release_fence(abort_guard.take(), &pool_maint);
+                    }
+                },
+                keep_alive,
+            );
+            PreparedFcuCommit {
+                commit_hook: Some(commit_hook),
+                payload_build_handoff: Some((handoff, guard)),
+            }
+        }
+    }
+}
+
+fn finalize_maintenance_handoff(
+    payload_build_handoff: Option<(
+        Arc<Mutex<PayloadBuildHandoff>>,
+        PayloadBuildMaintenanceGuard,
+    )>,
+) -> Result<EngineForkChoiceMaintenance, InvalidForkChoice> {
+    match payload_build_handoff {
+        None => Ok(EngineForkChoiceMaintenance::ScheduledInCommitHook),
+        Some((handoff, guard)) => {
+            let committed_generation = handoff
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .committed_generation
+                .ok_or_else(|| {
+                    StoreError::Custom(
+                        "FCU commit hook did not record a committed generation".to_string(),
+                    )
+                })?;
+            Ok(EngineForkChoiceMaintenance::CallerPayloadBuild {
+                generation: committed_generation,
+                guard,
+            })
+        }
+    }
+}
 
 /// Whether `block_hash` is the canonical block at `block_number`, read on the calling
 /// thread: the head and the recent heights the store keeps in memory answer without
@@ -90,7 +417,8 @@ pub async fn apply_fork_choice(
     finalized_hash: H256,
     max_reorg_depth: Option<u64>,
 ) -> Result<BlockHeader, InvalidForkChoice> {
-    apply_fork_choice_with_hook(
+    let mut on_committed = None;
+    let outcome = apply_fork_choice_with_hook(
         store,
         head_hash,
         None,
@@ -98,8 +426,35 @@ pub async fn apply_fork_choice(
         finalized_hash,
         max_reorg_depth,
         None,
+        &mut on_committed,
     )
-    .await
+    .await?;
+    Ok(outcome.head)
+}
+
+/// Like [`apply_fork_choice`], synchronized with `blockchain`'s FCU mempool-eviction fence
+/// (`CommitMaintenance::InvalidateOnly`) so callers such as `debug_setHead` cannot race active
+/// payload builders or stale background mempool-maintenance passes across a canonical head change.
+pub async fn apply_fork_choice_for_blockchain(
+    blockchain: &Blockchain,
+    head_hash: H256,
+    safe_hash: H256,
+    finalized_hash: H256,
+    max_reorg_depth: Option<u64>,
+) -> Result<BlockHeader, InvalidForkChoice> {
+    let mut on_committed = None;
+    let outcome = apply_fork_choice_with_hook(
+        &blockchain.storage,
+        head_hash,
+        None,
+        safe_hash,
+        finalized_hash,
+        max_reorg_depth,
+        Some(CommitMaintenance::InvalidateOnly(blockchain)),
+        &mut on_committed,
+    )
+    .await?;
+    Ok(outcome.head)
 }
 
 /// `known_head`, when given, is the header of `head_hash`, read by the caller.
@@ -111,8 +466,9 @@ async fn apply_fork_choice_with_hook(
     safe_hash: H256,
     finalized_hash: H256,
     max_reorg_depth: Option<u64>,
-    before_commit: Option<&Blockchain>,
-) -> Result<BlockHeader, InvalidForkChoice> {
+    maintenance: Option<CommitMaintenance<'_>>,
+    on_committed: &mut Option<FcuOnCommittedCallback>,
+) -> Result<EngineForkChoiceOutcome, InvalidForkChoice> {
     if head_hash.is_zero() {
         return Err(InvalidForkChoice::InvalidHeadHash);
     }
@@ -155,10 +511,9 @@ async fn apply_fork_choice_with_hook(
     // Check the committed `CANONICAL_BLOCK_HASHES` mapping rather than `get_block_header(latest)`
     // (which can read an optimistic `latest_block_header` cache entry published before a concurrent
     // FCU's DB transaction commits).
+    let previous_head_hash = store.get_canonical_block_hash_sync(latest)?;
     let direct_child_of_latest = head.number == latest.saturating_add(1)
-        && store
-            .get_canonical_block_hash_sync(latest)?
-            .is_some_and(|latest_hash| latest_hash == head.parent_hash);
+        && previous_head_hash.is_some_and(|latest_hash| latest_hash == head.parent_hash);
 
     let (head_is_canonical, new_canonical_blocks) = if direct_child_of_latest {
         // Common Engine API path (normal head extension): `head` is a direct child of the
@@ -281,10 +636,54 @@ async fn apply_fork_choice_with_hook(
         &read_link_header
     };
 
+    // On any reorg (`reorg_depth > 0`), pause the store's safe-commit root under its write lock
+    // BEFORE checking `has_state_root_memoized`, moving `fcu_guard` into the blocking task so
+    // cancellation cannot release `fcu_lock` before the pause finishes. On forward FCUs
+    // (`reorg_depth == 0`), pause ONLY depth-based (`commit_depth: Some(_)`) flushes via
+    // `pause_depth_flushes_locked` BEFORE checking reachability so a competing full-sync depth
+    // flush cannot advance disk and prune the Engine candidate's layer between validation and
+    // commit (zero contention with routine FCU safe-commit flushes). Bind `fcu_guard` BEFORE the
+    // pause/rollback guards so on any early return (e.g. `StateNotReachable`) or cancellation,
+    // the pause/rollback guard drops FIRST while `fcu_guard` still holds `fcu_lock`.
+    let (fcu_guard, safe_commit_rollback, depth_flush_pause) = if reorg_depth > 0 {
+        let (rollback, guard) = store
+            .pause_safe_commit_root_for_reorg_locked(fcu_guard)
+            .await?;
+        (guard, Some(rollback), None)
+    } else {
+        let (depth_pause, guard) = store.pause_depth_flushes_locked(fcu_guard).await?;
+        (guard, None, Some(depth_pause))
+    };
+    let safe_commit_rollback = safe_commit_rollback;
+    let depth_flush_pause = depth_flush_pause;
+
     // If the state can't be constructed from the DB, the caller starts a sync
     // toward the head instead of ignoring the FCU.
+    //
+    // Special case for returning to the old on-disk tip while a deep-reorg overlay is active:
+    // if `head.state_root` matches the actual state root already persisted on disk (outside the
+    // overlay branch), `forkchoice_update_inner_with` retires the overlay + `DeepReorgMarker` and
+    // adopts disk directly — we do NOT need pruned intermediate ancestor states between the pivot
+    // and the old disk tip. Otherwise, verify BOTH the link block's state AND the requested
+    // `head`'s own state root when `link_block_hash != head_hash` so a descendant whose
+    // header/body were stashed as `ACCEPTED` or whose superseded depth-based trie layer was
+    // skipped is never published without state.
     // TODO(#5564): handle arbitrary reorgs
-    if !store.has_state_root_memoized(link_header.state_root)? {
+    // Require positive execution evidence for `head` (matching `sync_head_executed` so fork choice
+    // and full sync never disagree when an older non-canonical ancestor ages out of the bounded
+    // `verified_executed_blocks` FIFO). Any block executed via `newPayload` or `full.rs` can only
+    // receive positive execution evidence after its entire ancestor chain was executed, so an
+    // unexecuted `ACCEPTED` payload (including a legacy stashed block from an upgraded DB) always
+    // routes through `StateNotReachable` even if its claimed `state_root` matches an existing root.
+    let head_verified = store.is_block_verified_executed(head_hash, head.number)?;
+    let returning_to_disk_tip =
+        head_verified && store.is_on_disk_state_outside_active_overlay(head.state_root)?;
+    let head_state_missing =
+        link_block_hash != head_hash && !store.has_state_root_memoized(head.state_root)?;
+    if !head_verified
+        || (!returning_to_disk_tip
+            && (!store.has_state_root_memoized(link_header.state_root)? || head_state_missing))
+    {
         warn!(
             link_block=%link_block_hash,
             link_number=%link_header.number,
@@ -294,18 +693,33 @@ async fn apply_fork_choice_with_hook(
         return Err(InvalidForkChoice::StateNotReachable);
     }
 
-    // Finished all validations. Invalidate any in-flight mempool maintenance for the old
-    // canonical head right before committing the new head (never on rejected FCUs), and
-    // restore any queued sweep if the DB write fails and rolls back the head.
-    let saved_maintenance =
-        before_commit.map(Blockchain::invalidate_fcu_pool_maintenance_returning_pending);
+    // Finished all validations. Fence any in-flight mempool evictions right before
+    // committing the new head (never on rejected FCUs); the commit hook advances the
+    // generation and schedules deferred maintenance only if the canonical DB write
+    // succeeds, or clears the commit fence without disturbing the previous head's
+    // maintenance if the write fails.
+    let PreparedFcuCommit {
+        commit_hook,
+        payload_build_handoff,
+    } = prepare_fcu_commit(
+        maintenance,
+        &head,
+        head_hash,
+        previous_head_hash,
+        on_committed,
+        None,
+        None,
+    );
+
+    #[cfg(feature = "metrics")]
+    let had_overlay = store.has_reorg_overlay();
 
     // The header in hand is the head's: the store need not read it again. An update that
     // changes nothing on disk (the committed head confirmed again with the same safe and
     // finalized blocks) skips the write there.
-    if let Err(err) = store
-        .forkchoice_update_locked_with_head(
-            &fcu_guard,
+    store
+        .forkchoice_update_locked_with_head_and_hook_with_depth_pause(
+            fcu_guard,
             new_canonical_blocks,
             head.number,
             head_hash,
@@ -313,33 +727,47 @@ async fn apply_fork_choice_with_hook(
             safe_res.map(|h| h.number),
             finalized_res.map(|h| h.number),
             None,
+            commit_hook,
+            safe_commit_rollback,
+            depth_flush_pause,
         )
-        .await
-    {
-        if let (Some(blockchain), Some((generation, Some(prev_work)))) =
-            (before_commit, saved_maintenance)
-        {
-            blockchain.restore_fcu_pool_maintenance_if_unchanged(generation, prev_work);
-        }
-        return Err(err.into());
-    }
+        .await?;
 
+    let maintenance = finalize_maintenance_handoff(payload_build_handoff)?;
+
+    // Keep the journal-length and overlay gauges current in steady state (retiring an active
+    // overlay on a switch back to the old disk tip clears the overlay gauges immediately).
     metrics!(
-        use ethrex_metrics::blocks::METRICS_BLOCKS;
-
-        METRICS_BLOCKS.set_head_height(head.number);
+        if had_overlay && !store.has_reorg_overlay() {
+            publish_reorg_overlay_metrics(|| store.reorg_overlay_size_hint());
+        }
+        refresh_journal_length_metric(store);
     );
 
-    // Keep the journal-length gauge current in steady state (it shrinks as
-    // finality pruning runs), not just after deep reorgs.
-    metrics!(refresh_journal_length_metric(store););
-
-    Ok(head)
+    Ok(EngineForkChoiceOutcome { head, maintenance })
 }
 
 /// Sets the journal-length gauge on a blocking thread, off the forkchoice path: it reads
 /// the journal's first and last keys, two iterator seeks. One refresh runs at a time; an
 /// update that commits while one runs is reflected by a later update's refresh.
+/// Serializes reading `reorg_overlay_size_hint()` and updating `METRICS_REORG`'s overlay gauges
+/// so a concurrent background FCU refresh can never sample a pre-reconciliation overlay and
+/// overwrite the post-reconciliation `(0, 0)` published by the persist worker's commit listener.
+#[cfg(feature = "metrics")]
+pub(crate) fn publish_reorg_overlay_metrics(
+    size_hint: impl FnOnce() -> Result<(usize, usize), ethrex_storage::error::StoreError>,
+) {
+    static OVERLAY_METRICS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = OVERLAY_METRICS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok((ov_entries, ov_bytes)) = size_hint() {
+        use ethrex_metrics::reorg::METRICS_REORG;
+        METRICS_REORG.overlay_entries.set(ov_entries as i64);
+        METRICS_REORG.overlay_bytes.set(ov_bytes as i64);
+    }
+}
+
 #[cfg(feature = "metrics")]
 fn refresh_journal_length_metric(store: &Store) {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -374,6 +802,7 @@ fn refresh_journal_length_metric(store: &Store) {
             _ => 0,
         };
         METRICS_REORG.journal_length.set(journal_len);
+        publish_reorg_overlay_metrics(|| store.reorg_overlay_size_hint());
     });
 }
 
@@ -516,6 +945,59 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
     safe_hash: H256,
     finalized_hash: H256,
 ) -> Result<BlockHeader, InvalidForkChoice> {
+    let outcome = apply_fork_choice_with_deep_reorg_inner(
+        blockchain,
+        head_hash,
+        head,
+        safe_hash,
+        finalized_hash,
+        CommitMaintenance::InvalidateOnly(blockchain),
+        None,
+    )
+    .await?;
+    Ok(outcome.head)
+}
+
+/// Engine API entry point for [`apply_fork_choice_with_deep_reorg_given_head`] that assigns
+/// the FCU mempool-maintenance generation, runs `on_committed` (e.g. `set_synced` + `newHeads`
+/// publication), and (for [`FcuPoolMaintenanceMode::DeferredHash`]) enqueues deferred
+/// maintenance atomically inside the successful commit hook while `Store::lock_fcu` is held.
+pub async fn apply_fork_choice_with_deep_reorg_for_engine(
+    blockchain: &Arc<Blockchain>,
+    head_hash: H256,
+    head: Option<BlockHeader>,
+    safe_hash: H256,
+    finalized_hash: H256,
+    maintenance_mode: FcuPoolMaintenanceMode,
+    on_committed: Option<FcuOnCommittedCallback>,
+) -> Result<EngineForkChoiceOutcome, InvalidForkChoice> {
+    let maintenance = match maintenance_mode {
+        FcuPoolMaintenanceMode::DeferredHash => CommitMaintenance::DeferredHash(blockchain),
+        FcuPoolMaintenanceMode::CallerPayloadBuild => {
+            CommitMaintenance::CallerPayloadBuild(blockchain)
+        }
+    };
+    apply_fork_choice_with_deep_reorg_inner(
+        blockchain,
+        head_hash,
+        head,
+        safe_hash,
+        finalized_hash,
+        maintenance,
+        on_committed,
+    )
+    .await
+}
+
+async fn apply_fork_choice_with_deep_reorg_inner(
+    blockchain: &Blockchain,
+    head_hash: H256,
+    head: Option<BlockHeader>,
+    safe_hash: H256,
+    finalized_hash: H256,
+    maintenance: CommitMaintenance<'_>,
+    mut on_committed: Option<FcuOnCommittedCallback>,
+) -> Result<EngineForkChoiceOutcome, InvalidForkChoice> {
     // Short-circuit when a previous deep-reorg apply is still in flight. The CL
     // retries on SYNCING; once the in-progress reorg completes, the next FCU
     // is processed normally.
@@ -532,14 +1014,23 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
         safe_hash,
         finalized_hash,
         max_reorg_depth,
-        Some(blockchain),
+        Some(maintenance),
+        &mut on_committed,
     )
     .await
     {
-        Ok(header) => Ok(header),
+        Ok(outcome) => Ok(outcome),
         Err(InvalidForkChoice::StateNotReachable) => {
             info!(%head_hash, "head state not reachable from disk; attempting deep-reorg apply");
-            reorg_apply_deep(blockchain, head_hash, safe_hash, finalized_hash).await
+            reorg_apply_deep(
+                blockchain,
+                head_hash,
+                safe_hash,
+                finalized_hash,
+                maintenance,
+                &mut on_committed,
+            )
+            .await
         }
         Err(e) => Err(e),
     }
@@ -565,14 +1056,16 @@ async fn reorg_apply_deep(
     head_hash: H256,
     safe_hash: H256,
     finalized_hash: H256,
-) -> Result<BlockHeader, InvalidForkChoice> {
+    maintenance: CommitMaintenance<'_>,
+    on_committed: &mut Option<FcuOnCommittedCallback>,
+) -> Result<EngineForkChoiceOutcome, InvalidForkChoice> {
     // Atomically claim the reorg slot. If another FCU is already mid-apply, the
     // test-and-set fails and we short-circuit to SYNCING rather than racing on
     // the shared overlay/layer cache. The guard clears the flag on every exit
     // path (success, error, panic via unwinding). The pre-check in
     // `apply_fork_choice_with_deep_reorg` is only a cheap fast-path; this is the
     // authoritative gate.
-    let Some(_reorg_guard) = blockchain.enter_reorg() else {
+    let Some(reorg_guard) = blockchain.enter_reorg_owned() else {
         return Err(InvalidForkChoice::Syncing);
     };
 
@@ -604,6 +1097,8 @@ async fn reorg_apply_deep(
     // Hold `Store::lock_fcu` across canonical-chain inspection, overlay install,
     // replay, and commit so no concurrent FCU can mutate canonical hashes underneath.
     let fcu_guard = store.lock_fcu().await;
+    let previous_latest = store.get_latest_block_number()?;
+    let previous_head_hash = store.get_canonical_block_hash_sync(previous_latest)?;
 
     // `find_link_with_canonical_chain` returns an empty branch in two distinct
     // cases that must NOT be conflated for replay purposes:
@@ -637,15 +1132,39 @@ async fn reorg_apply_deep(
         None => head.number.saturating_sub(1),
     };
 
+    // Re-check the reorg depth ceiling under `fcu_guard`: a concurrent FCU could have advanced
+    // `latest` between the shallow attempt releasing `fcu_lock` and this deep attempt reacquiring
+    // it, pushing the rewind past `--max-reorg-depth` or physical journal reach.
+    let reorg_depth = previous_latest.saturating_sub(pivot_number);
+    if reorg_depth > 0 {
+        let ceiling =
+            compute_reorg_ceiling(store, previous_latest, blockchain.options.max_reorg_depth)
+                .await?;
+        if reorg_depth > ceiling {
+            return Err(InvalidForkChoice::TooDeepReorg {
+                reorg_depth,
+                limit: ceiling,
+            });
+        }
+    }
+
     metrics!(
         use ethrex_metrics::reorg::METRICS_REORG;
-        // Reverted depth (old-chain blocks unwound), matching the TooDeepReorg
-        // gate's definition. `head - pivot` would report ~0/1 for the
-        // canonical-head case no matter how deep the unwind.
-        let latest = store.get_latest_block_number().unwrap_or(head.number);
-        let reorg_depth = latest.saturating_sub(pivot_number);
         METRICS_REORG.reorg_depth_hist.observe(reorg_depth as f64);
     );
+
+    // Pause `safe_commit_root` under `fcu_guard` BEFORE reading `edge` from `STATE_HISTORY`
+    // and installing the overlay: any in-flight `commit_to_disk_gated` finishes writing its
+    // journal entry before we read `edge`, and no queued old-branch flush can advance disk
+    // between reading `edge` and installing the overlay. Bind `fcu_guard` BEFORE
+    // `safe_commit_rollback` (and `abort_guard` below) so on any error or cancellation,
+    // `abort_guard` runs first, then `safe_commit_rollback` restores the old safe root while
+    // `fcu_guard` is still held, and only then does `fcu_guard` release `fcu_lock`.
+    let (safe_commit_rollback, fcu_guard) = store
+        .pause_safe_commit_root_for_reorg_locked(fcu_guard)
+        .await?;
+    let (fcu_guard, safe_commit_rollback) = (fcu_guard, Some(safe_commit_rollback));
+    let safe_commit_rollback = safe_commit_rollback;
 
     // Overlay range is `[pivot+1, edge]` where `edge` is the highest committed
     // block (= highest journal entry).
@@ -689,17 +1208,14 @@ async fn reorg_apply_deep(
 
     // Emit overlay size metrics (O(N) over entries, but only once at install time).
     metrics!(
-        use ethrex_metrics::reorg::METRICS_REORG;
-        let (ov_entries, ov_bytes) = store.reorg_overlay_size_hint().unwrap_or((0, 0));
-        METRICS_REORG.overlay_entries.set(ov_entries as i64);
-        METRICS_REORG.overlay_bytes.set(ov_bytes as i64);
+        publish_reorg_overlay_metrics(|| store.reorg_overlay_size_hint());
     );
 
     // From this point on, any error must reset the layer cache to a fresh
     // empty state; a half-installed overlay + partial new-chain layers would
     // leak into subsequent FCU evaluations. The guard fires `abort_reorg`
     // on drop unless `disarm()` is called below after success.
-    let mut abort_guard = AbortReorgGuard::new(store, blockchain);
+    let abort_guard = AbortReorgGuard::new(store.clone(), blockchain.flat_state_cache().clone());
 
     // Execute side-chain blocks in chain order (oldest first), including head.
     // `find_link_with_canonical_chain` returns the branch in descending order
@@ -776,52 +1292,72 @@ async fn reorg_apply_deep(
         }
     };
 
-    // Invalidate any in-flight mempool maintenance right before committing the reorged head,
-    // restoring any pending sweep if the DB commit fails.
-    let (saved_gen, saved_pending) = blockchain.invalidate_fcu_pool_maintenance_returning_pending();
+    // Publish deep-reorg success metrics and reset overlay gauges from the commit hook under
+    // `Store::lock_fcu` so cancelling the RPC future mid-commit cannot leave gauges stale after
+    // the blocking worker completes the canonical write.
+    #[cfg(feature = "metrics")]
+    let mut on_committed_with_metrics: Option<FcuOnCommittedCallback> = {
+        let caller_on_committed = on_committed.take();
+        let store_for_metrics = store.clone();
+        Some(Box::new(
+            move |committed_head: &BlockHeader, previous_head: Option<BlockHash>| {
+                use ethrex_metrics::reorg::METRICS_REORG;
+                METRICS_REORG.deep_reorg_success_total.inc();
+                // Reflect the actual installed overlay state rather than prematurely zeroing
+                // before reconciliation commits and clears the overlay.
+                publish_reorg_overlay_metrics(|| store_for_metrics.reorg_overlay_size_hint());
+                // Emit updated journal length (O(1) via first_key / last_key).
+                let journal_len = match (
+                    store_for_metrics.lowest_state_history_block_number(),
+                    store_for_metrics.highest_state_history_block_number(),
+                ) {
+                    (Ok(Some(lo)), Ok(Some(hi))) => hi.saturating_sub(lo).saturating_add(1) as i64,
+                    _ => 0,
+                };
+                METRICS_REORG.journal_length.set(journal_len);
+                if let Some(cb) = caller_on_committed {
+                    cb(committed_head, previous_head);
+                }
+            },
+        ))
+    };
+    #[cfg(not(feature = "metrics"))]
+    let mut on_committed_with_metrics = on_committed.take();
 
-    if let Err(err) = store
-        .forkchoice_update_locked_with_marker(
-            &fcu_guard,
+    // Move `fcu_guard`, `abort_guard`, `reorg_guard`, and mempool-maintenance commit
+    // completion together into the store's blocking commit worker so cancelling this
+    // future while the write is pending can neither run `abort_reorg()` against a
+    // committing head nor release `fcu_lock` / `reorg_in_progress` before commit or
+    // rollback completes.
+    let PreparedFcuCommit {
+        commit_hook,
+        payload_build_handoff,
+    } = prepare_fcu_commit(
+        Some(maintenance),
+        &head,
+        head_hash,
+        previous_head_hash,
+        &mut on_committed_with_metrics,
+        Some(abort_guard),
+        Some(Box::new(reorg_guard)),
+    );
+
+    store
+        .forkchoice_update_locked_with_head_and_hook(
+            fcu_guard,
             new_canonical_blocks,
             head.number,
             head_hash,
+            head.clone(),
             safe_res.map(|h| h.number),
             finalized_res.map(|h| h.number),
             Some(reorg_marker),
+            commit_hook,
+            safe_commit_rollback,
         )
-        .await
-    {
-        if let Some(prev_work) = saved_pending {
-            blockchain.restore_fcu_pool_maintenance_if_unchanged(saved_gen, prev_work);
-        }
-        return Err(err.into());
-    }
+        .await?;
 
-    // forkchoice_update succeeded; new chain is canonical. Disarm the abort
-    // guard so the cache (now correct) is preserved on return.
-    abort_guard.disarm();
-
-    metrics!(
-        use ethrex_metrics::blocks::METRICS_BLOCKS;
-        METRICS_BLOCKS.set_head_height(head.number);
-    );
-    metrics!(
-        use ethrex_metrics::reorg::METRICS_REORG;
-        METRICS_REORG.deep_reorg_success_total.inc();
-        // Overlay has been folded into disk by reconciliation; reset gauges.
-        METRICS_REORG.overlay_entries.set(0);
-        METRICS_REORG.overlay_bytes.set(0);
-        // Emit updated journal length (O(1) via first_key / last_key).
-        let journal_len = match (
-            store.lowest_state_history_block_number(),
-            store.highest_state_history_block_number(),
-        ) {
-            (Ok(Some(lo)), Ok(Some(hi))) => hi.saturating_sub(lo).saturating_add(1) as i64,
-            _ => 0,
-        };
-        METRICS_REORG.journal_length.set(journal_len);
-    );
+    let maintenance = finalize_maintenance_handoff(payload_build_handoff)?;
 
     info!(
         head_number = head.number,
@@ -830,7 +1366,7 @@ async fn reorg_apply_deep(
         "deep-reorg apply succeeded"
     );
 
-    Ok(head)
+    Ok(EngineForkChoiceOutcome { head, maintenance })
 }
 
 /// Stack size for the dedicated deep-reorg replay thread. Block execution (EVM +
@@ -895,19 +1431,23 @@ fn run_reorg_replay(
 /// Armed by [`reorg_apply_deep`] immediately after `install_overlay_for_reorg`
 /// succeeds, so any subsequent failure (side-chain execution error, missing
 /// block body, fork-choice update error, panic via unwinding) leaves the
-/// store recoverable for the next FCU.
-struct AbortReorgGuard<'a> {
-    store: &'a Store,
+/// store recoverable for the next FCU. Owned (`'static + Send`) so it moves into
+/// [`ethrex_storage::FcuCommitHook`] for the cancellation-resistant DB commit.
+struct AbortReorgGuard {
+    store: Store,
     /// Its flat state cache followed the replayed branch, which the abort drops.
-    blockchain: &'a Blockchain,
+    flat_state: std::sync::Arc<crate::flat_state_cache::FlatStateCache>,
     armed: bool,
 }
 
-impl<'a> AbortReorgGuard<'a> {
-    fn new(store: &'a Store, blockchain: &'a Blockchain) -> Self {
+impl AbortReorgGuard {
+    fn new(
+        store: Store,
+        flat_state: std::sync::Arc<crate::flat_state_cache::FlatStateCache>,
+    ) -> Self {
         Self {
             store,
-            blockchain,
+            flat_state,
             armed: true,
         }
     }
@@ -917,19 +1457,18 @@ impl<'a> AbortReorgGuard<'a> {
     }
 }
 
-impl Drop for AbortReorgGuard<'_> {
+impl Drop for AbortReorgGuard {
     fn drop(&mut self) {
         if self.armed {
-            metrics!(
-                use ethrex_metrics::reorg::METRICS_REORG;
-                METRICS_REORG.deep_reorg_aborts_total.inc();
-                METRICS_REORG.overlay_entries.set(0);
-                METRICS_REORG.overlay_bytes.set(0);
-            );
             if let Err(e) = self.store.abort_reorg() {
                 error!(error = %e, "AbortReorgGuard: abort_reorg failed during cleanup");
             }
-            self.blockchain.clear_flat_state_cache();
+            metrics!(
+                use ethrex_metrics::reorg::METRICS_REORG;
+                METRICS_REORG.deep_reorg_aborts_total.inc();
+                publish_reorg_overlay_metrics(|| self.store.reorg_overlay_size_hint());
+            );
+            self.flat_state.clear();
         }
     }
 }
@@ -1020,5 +1559,34 @@ mod tests {
                 .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn abort_reorg_and_release_fence_unblocks_committing_even_on_panic() {
+        struct PanicRollback;
+        impl Drop for PanicRollback {
+            fn drop(&mut self) {
+                panic!("simulated rollback panic");
+            }
+        }
+        let pool_maint = crate::FcuPoolMaintenance::default();
+        pool_maint.begin_commit();
+        assert!(pool_maint.is_committing());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            struct ReleaseFenceGuard<'a>(&'a crate::FcuPoolMaintenance);
+            impl Drop for ReleaseFenceGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.abort_commit();
+                }
+            }
+            let _release_fence = ReleaseFenceGuard(&pool_maint);
+            let _rollback = PanicRollback;
+        }));
+        assert!(result.is_err());
+        assert!(
+            !pool_maint.is_committing(),
+            "FCU maintenance eviction fence must be released even when rollback panics"
+        );
     }
 }

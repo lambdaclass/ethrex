@@ -27,7 +27,9 @@ use ethrex_blockchain::{
 };
 use ethrex_common::{
     H160, H256,
-    types::{Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis},
+    types::{
+        Block, BlockBody, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis,
+    },
 };
 use ethrex_p2p::sync::{BackfillConfig, HistoryChain, SyncMode, sync_head_executed};
 use ethrex_p2p::sync_manager::SyncManager;
@@ -121,18 +123,40 @@ async fn sync_head_executed_reflects_local_state() {
         state_root: H256::from_low_u64_be(0xdead),
         ..Default::default()
     };
-    // Header known, state present (the empty trie root always "exists"): executed.
+    // Header known, state present (the empty trie root always "exists"): executed when it has
+    // positive execution evidence, but NOT when merely stored via data-only `add_blocks` or
+    // stashed as an unexecuted ACCEPTED payload.
     let stateful = BlockHeader {
         number: 2,
         state_root: EMPTY_TRIE_HASH,
         ..Default::default()
     };
+    let unexecuted_stashed = BlockHeader {
+        number: 3,
+        state_root: EMPTY_TRIE_HASH,
+        ..Default::default()
+    };
     store
-        .add_block_headers(vec![stateless.clone(), stateful.clone()])
+        .add_blocks(vec![
+            Block::new(stateless.clone(), BlockBody::default()),
+            Block::new(stateful.clone(), BlockBody::default()),
+        ])
+        .await
+        .unwrap();
+    store
+        .stash_unexecuted_accepted_block(Block::new(
+            unexecuted_stashed.clone(),
+            BlockBody::default(),
+        ))
         .await
         .unwrap();
     assert!(!sync_head_executed(&store, stateless.hash()).unwrap());
+    assert!(!sync_head_executed(&store, stateful.hash()).unwrap());
+    store
+        .mark_block_verified_executed_for_test(stateful.hash())
+        .unwrap();
     assert!(sync_head_executed(&store, stateful.hash()).unwrap());
+    assert!(!sync_head_executed(&store, unexecuted_stashed.hash()).unwrap());
 }
 
 /// The production race: a node at the tip gets an FCU for a head whose payload

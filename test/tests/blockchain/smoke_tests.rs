@@ -351,8 +351,9 @@ async fn unfinalized_reorg_deeper_than_32_is_allowed() {
 // Reorg cap tests (physical ceiling = retention + journal reach).
 // ---------------------------------------------------------------------------
 
-/// Stores a fake (empty, EVM-less) block header whose state_root is the empty
-/// trie hash so that `Store::has_state_root` accepts it. Returns the block hash.
+/// Stores a fake (empty, EVM-less) block whose state_root is the empty
+/// trie hash so that `Store::has_state_root` and positive-execution checks
+/// accept it. Returns the block hash.
 async fn store_fake_block(store: &Store, number: u64, parent_hash: H256) -> H256 {
     let header = BlockHeader {
         number,
@@ -361,9 +362,10 @@ async fn store_fake_block(store: &Store, number: u64, parent_hash: H256) -> H256
         timestamp: number * 12,
         ..Default::default()
     };
-    let block = Block::new(header.clone(), BlockBody::default());
+    let block = Block::new(header, BlockBody::default());
     let hash = block.hash();
-    store.add_block_header(hash, header).await.unwrap();
+    store.add_block(block).await.unwrap();
+    store.mark_block_verified_executed_for_test(hash).unwrap();
     hash
 }
 

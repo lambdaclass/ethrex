@@ -203,7 +203,7 @@ fn filter_delta_warm_set(
                 && group
                     .iter()
                     .zip(prev.iter())
-                    .all(|((mtx, _), h)| mtx.transaction().hash(&NativeCrypto) == *h)
+                    .all(|((mtx, _), h)| mtx.tx_hash() == *h)
         });
         if unchanged {
             group.clear();
@@ -236,7 +236,7 @@ fn record_warmed_senders(
         }
         let hashes: Vec<H256> = warm_set[idx..end]
             .iter()
-            .map(|(mtx, _)| mtx.transaction().hash(&NativeCrypto))
+            .map(|(mtx, _)| mtx.tx_hash())
             .collect();
         warmed_senders.insert(sender, hashes);
         idx = end;
@@ -598,20 +598,18 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // keyed by tx hash to dedup across the re-warming delta passes. Not
     // load-bearing for warming control.
     let mut warmed_union: SeededHashMap<H256, u64> = SeededHashMap::default();
-    // Slot-level dedup and cap for dirty trie-path warming (see `warm_dirty_trie_nodes`).
-    // Seeded: pending transactions choose the keys.
-    let mut walked_accounts: SeededHashSet<Address> = Default::default();
-    let mut walked_slots: SeededHashSet<(Address, H256)> = Default::default();
-    // Bounded retry queue for dirty keys/handles whose trie-node prefetch errored or did not
-    // complete cleanly, retried with finer chunking, backoff, and a hard slot-wide attempt cap
-    // while leaving `trie_warmed == false` for in-block fallback if retries fail or the slot ends.
-    // Handles are `Weak` so replaced or evicted captures are freed immediately under
-    // `PrewarmedTxMap`'s byte budget.
-    let mut retry_slots: Vec<(Address, H256)> = Vec::new();
-    let mut retry_accounts: Vec<Address> = Vec::new();
-    let mut retry_handles: Vec<std::sync::Weak<ethrex_vm::backends::levm::PrewarmDirtyKeys>> =
-        Vec::new();
-    let mut retry_attempts: u32 = 0;
+    // Slot-wide monotonic first-attempt admission sets capping total distinct keys admitted
+    // during this slot (never cleared on commit transitions so mempool churn after commits
+    // cannot reopen first-attempt capacity).
+    let mut admitted_accounts: SeededHashSet<Address> = Default::default();
+    let mut admitted_slots: SeededHashSet<(Address, H256)> = Default::default();
+    let mut trie_coverage = IdleTrieCoverage::default();
+    // Track generation changes separately from `walked_commit_gen` (which stays `None` if every
+    // chunk failed), while enforcing a hard slot-wide retry cap that generation changes never
+    // reset.
+    let mut last_seen_commit_gen: u64 = blockchain.storage.trie_commit_generation();
+    let mut gen_retry_attempts: u32 = 0;
+    let mut total_retry_attempts: u32 = 0;
     let mut next_retry_at: Option<Instant> = None;
     let cancel_flag = req.cancel.cancel_flag();
     let mut merkle_paths: u64 = 0;
@@ -624,48 +622,80 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         if should_stop() {
             break;
         }
-        // Retry previously failed trie-warm keys with finer chunk granularity, exponential
-        // backoff, and a hard slot-wide cap so persistent read errors never replay healthy
-        // prefixes or repeatedly consume the slot's speculative I/O budget.
-        if (!retry_slots.is_empty() || !retry_accounts.is_empty())
+        // When the commit generation advances past `walked_commit_gen`, move invalidated walked
+        // keys into the bounded retry sets and restore bounded weak handles for previously covered
+        // captures back into `partial_handles` so a successful replay re-publishes fresh coverage
+        // while `admitted_*` and `total_retry_attempts` stay strictly monotonic for the slot.
+        let cur_commit_gen = blockchain.storage.trie_commit_generation();
+        trie_coverage.invalidate_if_stale(cur_commit_gen);
+        if cur_commit_gen != last_seen_commit_gen {
+            last_seen_commit_gen = cur_commit_gen;
+            gen_retry_attempts = 0;
+            next_retry_at = None;
+        }
+        // Retry previously failed or commit-invalidated trie-warm keys with finer chunk
+        // granularity, exponential backoff, and per-generation + hard slot-wide caps so
+        // persistent read errors never replay healthy prefixes or repeatedly consume I/O budget.
+        let can_retry = gen_retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_GEN
+            && total_retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT;
+        if (!trie_coverage.retry_slots.is_empty() || !trie_coverage.retry_accounts.is_empty())
             && blockchain.storage.has_read_cache()
-            && retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT
+            && cur_commit_gen.is_multiple_of(2)
+            && can_retry
             && next_retry_at.is_none_or(|at| Instant::now() >= at)
         {
-            retry_attempts = retry_attempts.saturating_add(1);
-            let pending_slots = std::mem::take(&mut retry_slots);
-            let pending_accounts = std::mem::take(&mut retry_accounts);
-            let (new_slots, new_accounts, _) = filter_unwalked_dirty_trie_keys(
-                pending_slots,
-                pending_accounts,
-                &walked_slots,
-                &walked_accounts,
-            );
+            let mut new_slots: Vec<(Address, H256)> =
+                std::mem::take(&mut trie_coverage.retry_slots)
+                    .into_iter()
+                    .filter(|s| !trie_coverage.walked_slots.contains(s))
+                    .collect();
+            if new_slots.len() > 1 {
+                new_slots.sort_unstable_by_key(|(addr, _)| *addr);
+            }
+            let new_accounts: Vec<Address> = std::mem::take(&mut trie_coverage.retry_accounts)
+                .into_iter()
+                .filter(|a| !trie_coverage.walked_accounts.contains(a))
+                .collect();
+            let prev_walked_gen = trie_coverage.walked_commit_gen;
+            let prev_walked_slots = trie_coverage.walked_slots.len();
+            let prev_walked_accounts = trie_coverage.walked_accounts.len();
             if !new_slots.is_empty() || !new_accounts.is_empty() {
-                let (nodes, prefetch_ok) = warm_dirty_trie_nodes_chunked(
+                let (nodes, prefetch_ok, attempted_io) = warm_dirty_trie_nodes_chunked(
                     &blockchain.storage,
                     &new_slots,
                     &new_accounts,
                     PREWARM_TRIE_RETRY_CHUNK_SLOTS,
                     PREWARM_TRIE_RETRY_CHUNK_ACCOUNTS,
-                    &mut walked_slots,
-                    &mut walked_accounts,
+                    Some(cur_commit_gen),
+                    &mut trie_coverage,
                     &cancel_flag,
                     deadline_instant,
                     &should_stop,
                 );
                 merkle_paths += nodes;
-                if !prefetch_ok && !should_stop() {
-                    if retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT {
-                        retry_slots
-                            .extend(new_slots.into_iter().filter(|s| !walked_slots.contains(s)));
-                        retry_accounts.extend(
-                            new_accounts
-                                .into_iter()
-                                .filter(|a| !walked_accounts.contains(a)),
-                        );
+                // Charge retry budgets ONLY when at least one chunk actually issued backend I/O;
+                // deferring before the first chunk due to an overlapping commit start must not
+                // consume the slot-wide retry budget.
+                if attempted_io {
+                    gen_retry_attempts = gen_retry_attempts.saturating_add(1);
+                    total_retry_attempts = total_retry_attempts.saturating_add(1);
+                }
+                let gen_after_sweep = blockchain.storage.trie_commit_generation();
+                trie_coverage.invalidate_if_stale(gen_after_sweep);
+                if (!prefetch_ok || trie_coverage.walked_commit_gen != Some(gen_after_sweep))
+                    && !should_stop()
+                {
+                    // Retain uncovered keys in `retry_slots` / `retry_accounts` using only
+                    // coverage still valid at `gen_after_sweep`, even after retry attempts are
+                    // exhausted, so earlier chunks invalidated by a late commit transition are
+                    // never dropped.
+                    trie_coverage.requeue_uncovered(new_slots, new_accounts);
+                    if attempted_io
+                        && gen_retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_GEN
+                        && total_retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT
+                    {
                         let backoff = PREWARM_TRIE_RETRY_BASE_COOLDOWN
-                            .saturating_mul(1u32 << retry_attempts.min(3));
+                            .saturating_mul(1u32 << gen_retry_attempts.min(3));
                         next_retry_at = Instant::now().checked_add(backoff);
                     } else {
                         next_retry_at = None;
@@ -676,18 +706,16 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             } else {
                 next_retry_at = None;
             }
-            if !should_stop() && !retry_handles.is_empty() {
-                ethrex_vm::backends::levm::PrewarmDirtyKeys::mark_weak_if_covered_and_retain(
-                    &mut retry_handles,
-                    &walked_slots,
-                    &walked_accounts,
-                    &should_stop,
-                );
-                if (retry_slots.is_empty() && retry_accounts.is_empty())
-                    || retry_attempts >= MAX_PREWARM_TRIE_RETRIES_PER_SLOT
-                {
-                    retry_handles.clear();
-                }
+            let retry_coverage_grew = trie_coverage.walked_commit_gen != prev_walked_gen
+                || trie_coverage.walked_slots.len() > prev_walked_slots
+                || trie_coverage.walked_accounts.len() > prev_walked_accounts;
+            if !should_stop()
+                && retry_coverage_grew
+                && !trie_coverage.partial_handles.is_empty()
+                && let Some(commit_gen) = trie_coverage.walked_commit_gen
+                && commit_gen == blockchain.storage.trie_commit_generation()
+            {
+                trie_coverage.mark_partial_at(commit_gen, &should_stop);
             }
         }
         let seq = blockchain.mempool.tx_seq();
@@ -725,7 +753,16 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                     break;
                 }
                 let tx = mtx.transaction();
-                let key = tx.hash(&NativeCrypto);
+                // Explicit-sender transactions (`FrameTransaction` / `PrivilegedL2Transaction`)
+                // never use ECDSA `GLOBAL_SIGNER_CACHE`; skip them completely so large frame
+                // payloads never churn the signer-record map or trigger re-hashing.
+                if matches!(
+                    tx,
+                    Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_)
+                ) {
+                    continue;
+                }
+                let key = mtx.tx_hash();
                 if let Some(cached) = verified_signers.get(&key) {
                     if let Some(rec) = cached {
                         rec.refresh_in_global_cache();
@@ -742,7 +779,13 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                             if p_idx & 63 == 0 && should_stop() {
                                 break;
                             }
-                            active_keys.insert(p_mtx.transaction().hash(&NativeCrypto));
+                            if !matches!(
+                                p_mtx.transaction(),
+                                Transaction::FrameTransaction(_)
+                                    | Transaction::PrivilegedL2Transaction(_)
+                            ) {
+                                active_keys.insert(p_mtx.tx_hash());
+                            }
                         }
                         if should_stop() {
                             break;
@@ -762,32 +805,30 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             if !warm_set.is_empty() {
                 for (mtx, _) in &warm_set {
                     let tx = mtx.transaction();
-                    let tx_hash = tx.hash(&NativeCrypto);
-                    warmed_union.insert(tx_hash, tx.gas_limit());
+                    warmed_union.insert(mtx.tx_hash(), tx.gas_limit());
                 }
-                // `warm_txs_capturing_with_writes` takes borrowed transactions directly from the
-                // `Arc`, caps concurrency to `max_workers` on the existing global Rayon pool, and
-                // streams each finished unit's dirty accounts/storage slots into `dirty_writes`
-                // without locking `CachingDatabase`.
-                let view: Vec<(&Transaction, Address)> = warm_set
-                    .iter()
-                    .map(|(mtx, s)| (mtx.transaction(), *s))
-                    .collect();
+                // `warm_mempool_txs_capturing_with_writes` reuses precomputed admission hashes
+                // from `MempoolTransaction::tx_hash()`, caps concurrency to `max_workers` on the
+                // existing global Rayon pool, and streams each finished unit's dirty
+                // accounts/storage slots into `dirty_writes` without locking `CachingDatabase`.
                 let warm_trie = blockchain.storage.has_read_cache();
+                // Enforce the monotonic slot-wide first-attempt admission budget (`admitted_*`),
+                // independent of generation-local `walked_*` coverage, so commit transitions can
+                // never reopen admission capacity and every failed key always fits in `retry_*`.
                 let remaining_slots = if warm_trie {
-                    MAX_PREWARM_TRIE_SLOTS.saturating_sub(walked_slots.len())
+                    MAX_PREWARM_TRIE_SLOTS.saturating_sub(admitted_slots.len())
                 } else {
                     0
                 };
                 let remaining_accounts = if warm_trie {
-                    MAX_PREWARM_TRIE_ACCOUNTS.saturating_sub(walked_accounts.len())
+                    MAX_PREWARM_TRIE_ACCOUNTS.saturating_sub(admitted_accounts.len())
                 } else {
                     0
                 };
                 let dirty_sink = warm_trie.then(|| {
                     PassDirtyTrieSink::new(
-                        &walked_slots,
-                        &walked_accounts,
+                        &admitted_slots,
+                        &admitted_accounts,
                         remaining_slots,
                         remaining_accounts,
                     )
@@ -796,8 +837,8 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                     dirty_sink
                         .as_ref()
                         .map(|s| s as &dyn ethrex_vm::backends::levm::WarmWritesSink);
-                let result = LEVM::warm_txs_capturing_with_writes(
-                    &view,
+                let result = LEVM::warm_mempool_txs_capturing_with_writes(
+                    &warm_set,
                     &header,
                     cache_dyn.clone(),
                     VMType::L1,
@@ -820,74 +861,73 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                     let raw_slots: Vec<(Address, H256)> = buf.slots.drain().collect();
                     let raw_accounts: Vec<Address> = buf.accounts.drain().collect();
                     let mut captured_handles = std::mem::take(&mut buf.captured_handles);
-                    let (new_slots, new_accounts, _cap_hit) = filter_unwalked_dirty_trie_keys(
+                    let (mut new_slots, new_accounts, _cap_hit) = filter_unadmitted_dirty_trie_keys(
                         raw_slots,
                         raw_accounts,
-                        &walked_slots,
-                        &walked_accounts,
+                        &admitted_slots,
+                        &admitted_accounts,
                     );
-                    let mut prefetch_ok = true;
+                    if new_slots.len() > 1 {
+                        new_slots.sort_unstable_by_key(|(addr, _)| *addr);
+                    }
+                    admitted_slots.extend(new_slots.iter().copied());
+                    admitted_accounts.extend(new_accounts.iter().copied());
+                    let prev_walked_slots = trie_coverage.walked_slots.len();
+                    let prev_walked_accounts = trie_coverage.walked_accounts.len();
+                    let prev_walked_gen = trie_coverage.walked_commit_gen;
                     if !new_slots.is_empty() || !new_accounts.is_empty() {
                         let (nodes, ok) = warm_dirty_trie_nodes(
                             &blockchain.storage,
                             &new_slots,
                             &new_accounts,
-                            &mut walked_slots,
-                            &mut walked_accounts,
+                            &mut trie_coverage,
                             &cancel_flag,
                             deadline_instant,
                             &should_stop,
                         );
                         merkle_paths += nodes;
-                        prefetch_ok = ok;
-                        if !ok
-                            && !should_stop()
-                            && retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT
-                        {
-                            let s_room = MAX_PREWARM_TRIE_SLOTS.saturating_sub(retry_slots.len());
-                            retry_slots.extend(
-                                new_slots
-                                    .into_iter()
-                                    .filter(|s| !walked_slots.contains(s))
-                                    .take(s_room),
-                            );
-                            let a_room =
-                                MAX_PREWARM_TRIE_ACCOUNTS.saturating_sub(retry_accounts.len());
-                            retry_accounts.extend(
-                                new_accounts
-                                    .into_iter()
-                                    .filter(|a| !walked_accounts.contains(a))
-                                    .take(a_room),
-                            );
-                            if (!retry_slots.is_empty() || !retry_accounts.is_empty())
+                        let gen_after_sweep = blockchain.storage.trie_commit_generation();
+                        trie_coverage.invalidate_if_stale(gen_after_sweep);
+                        let prefetch_ok =
+                            ok && trie_coverage.walked_commit_gen == Some(gen_after_sweep);
+                        if !prefetch_ok && !should_stop() {
+                            trie_coverage.requeue_uncovered(new_slots, new_accounts);
+                            if (!trie_coverage.retry_slots.is_empty()
+                                || !trie_coverage.retry_accounts.is_empty())
+                                && gen_retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_GEN
+                                && total_retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT
                                 && next_retry_at.is_none()
                             {
                                 let backoff = PREWARM_TRIE_RETRY_BASE_COOLDOWN
-                                    .saturating_mul(1u32 << retry_attempts.min(3));
+                                    .saturating_mul(1u32 << gen_retry_attempts.min(3));
                                 next_retry_at = Instant::now().checked_add(backoff);
                             }
                         }
                     }
-                    // Mark each captured entry `trie_warmed` completely lock-free using the
-                    // `Weak<PrewarmDirtyKeys>` handles returned at insertion time — never locking
-                    // `PrewarmedTxMap::inner` so `newPayload` seeding can never be blocked, and
-                    // pruning expired or covered handles so retries never pin evicted summaries.
-                    if !should_stop() && !captured_handles.is_empty() {
-                        ethrex_vm::backends::levm::PrewarmDirtyKeys::mark_weak_if_covered_and_retain(
-                            &mut captured_handles,
-                            &walked_slots,
-                            &walked_accounts,
-                            &should_stop,
-                        );
-                        if !prefetch_ok
-                            && !captured_handles.is_empty()
-                            && retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT
+                    // Mark per-key and full idle coverage lock-free at the verified quiescent
+                    // commit generation for both newly captured handles and any previously
+                    // partially covered handles whenever generation-local coverage grew, while
+                    // retaining bounded weak references to covered handles so a subsequent commit
+                    // replay can re-publish fresh coverage without pinning evicted summaries.
+                    let coverage_grew = trie_coverage.walked_commit_gen != prev_walked_gen
+                        || trie_coverage.walked_slots.len() > prev_walked_slots
+                        || trie_coverage.walked_accounts.len() > prev_walked_accounts;
+                    if !should_stop() {
+                        let live_commit_gen = trie_coverage
+                            .walked_commit_gen
+                            .filter(|&g| g == blockchain.storage.trie_commit_generation());
+                        if let Some(commit_gen) = live_commit_gen
+                            && coverage_grew
+                            && !trie_coverage.partial_handles.is_empty()
                         {
-                            const MAX_RETRY_HANDLES: usize = 4_096;
-                            retry_handles
-                                .retain(|w| w.upgrade().is_some_and(|h| !h.is_trie_warmed()));
-                            let h_room = MAX_RETRY_HANDLES.saturating_sub(retry_handles.len());
-                            retry_handles.extend(captured_handles.into_iter().take(h_room));
+                            trie_coverage.mark_partial_at(commit_gen, &should_stop);
+                        }
+                        if !captured_handles.is_empty() {
+                            trie_coverage.mark_and_track_captured(
+                                &mut captured_handles,
+                                live_commit_gen,
+                                &should_stop,
+                            );
                         }
                     }
                 }
@@ -948,7 +988,9 @@ const PREWARM_TRIE_RETRY_CHUNK_SLOTS: usize = 16;
 #[cfg(feature = "rayon")]
 const PREWARM_TRIE_RETRY_CHUNK_ACCOUNTS: usize = 16;
 #[cfg(feature = "rayon")]
-const MAX_PREWARM_TRIE_RETRIES_PER_SLOT: u32 = 3;
+const MAX_PREWARM_TRIE_RETRIES_PER_GEN: u32 = 3;
+#[cfg(feature = "rayon")]
+const MAX_PREWARM_TRIE_RETRIES_PER_SLOT: u32 = 6;
 #[cfg(feature = "rayon")]
 const PREWARM_TRIE_RETRY_BASE_COOLDOWN: Duration = Duration::from_secs(1);
 
@@ -974,8 +1016,8 @@ struct PassDirtyTrieKeys {
 #[cfg(feature = "rayon")]
 struct PassDirtyTrieSink<'a> {
     buf: Mutex<PassDirtyTrieKeys>,
-    walked_slots: &'a SeededHashSet<(Address, H256)>,
-    walked_accounts: &'a SeededHashSet<Address>,
+    admitted_slots: &'a SeededHashSet<(Address, H256)>,
+    admitted_accounts: &'a SeededHashSet<Address>,
     slot_cap: usize,
     account_cap: usize,
     remaining_slots: std::sync::atomic::AtomicUsize,
@@ -985,15 +1027,15 @@ struct PassDirtyTrieSink<'a> {
 #[cfg(feature = "rayon")]
 impl<'a> PassDirtyTrieSink<'a> {
     fn new(
-        walked_slots: &'a SeededHashSet<(Address, H256)>,
-        walked_accounts: &'a SeededHashSet<Address>,
+        admitted_slots: &'a SeededHashSet<(Address, H256)>,
+        admitted_accounts: &'a SeededHashSet<Address>,
         slot_cap: usize,
         account_cap: usize,
     ) -> Self {
         Self {
             buf: Mutex::new(PassDirtyTrieKeys::default()),
-            walked_slots,
-            walked_accounts,
+            admitted_slots,
+            admitted_accounts,
             slot_cap,
             account_cap,
             remaining_slots: std::sync::atomic::AtomicUsize::new(slot_cap),
@@ -1016,7 +1058,7 @@ impl ethrex_vm::backends::levm::WarmWritesSink for PassDirtyTrieSink<'_> {
                         if buf.slots.len() >= self.slot_cap {
                             break;
                         }
-                        if !self.walked_slots.contains(&slot) {
+                        if !self.admitted_slots.contains(&slot) {
                             buf.slots.insert(slot);
                         }
                     }
@@ -1024,7 +1066,7 @@ impl ethrex_vm::backends::levm::WarmWritesSink for PassDirtyTrieSink<'_> {
                         if buf.accounts.len() >= self.account_cap {
                             break;
                         }
-                        if !self.walked_accounts.contains(&account) {
+                        if !self.admitted_accounts.contains(&account) {
                             buf.accounts.insert(account);
                         }
                     }
@@ -1059,23 +1101,22 @@ impl ethrex_vm::backends::levm::WarmWritesSink for PassDirtyTrieSink<'_> {
 }
 
 /// Deduplicates and caps newly discovered dirty `(address, slot)` pairs and accounts against the
-/// slot's already-walked sets before prefix expansion without mutating `walked_slots` /
-/// `walked_accounts` until each prefetch chunk actually succeeds. Returns `(new_slots,
-/// new_accounts, truncated)`, where `truncated` is `true` iff any unseen key had to be dropped
-/// due to the cap.
+/// slot's monotonic admission sets before prefix expansion. Returns `(new_slots, new_accounts,
+/// truncated)`, where `truncated` is `true` iff any unadmitted key had to be dropped due to the
+/// slot-wide cap.
 #[cfg(feature = "rayon")]
-fn filter_unwalked_dirty_trie_keys(
+fn filter_unadmitted_dirty_trie_keys(
     raw_slots: Vec<(Address, H256)>,
     raw_accounts: Vec<Address>,
-    walked_slots: &SeededHashSet<(Address, H256)>,
-    walked_accounts: &SeededHashSet<Address>,
+    admitted_slots: &SeededHashSet<(Address, H256)>,
+    admitted_accounts: &SeededHashSet<Address>,
 ) -> (Vec<(Address, H256)>, Vec<Address>, bool) {
-    let slot_budget = MAX_PREWARM_TRIE_SLOTS.saturating_sub(walked_slots.len());
+    let slot_budget = MAX_PREWARM_TRIE_SLOTS.saturating_sub(admitted_slots.len());
     let mut seen_slots: SeededHashSet<(Address, H256)> = SeededHashSet::default();
     let mut new_slots = Vec::new();
     let mut truncated = false;
     for slot in raw_slots {
-        if walked_slots.contains(&slot) || seen_slots.contains(&slot) {
+        if admitted_slots.contains(&slot) || seen_slots.contains(&slot) {
             continue;
         }
         if new_slots.len() >= slot_budget {
@@ -1085,11 +1126,11 @@ fn filter_unwalked_dirty_trie_keys(
         seen_slots.insert(slot);
         new_slots.push(slot);
     }
-    let account_budget = MAX_PREWARM_TRIE_ACCOUNTS.saturating_sub(walked_accounts.len());
+    let account_budget = MAX_PREWARM_TRIE_ACCOUNTS.saturating_sub(admitted_accounts.len());
     let mut seen_accounts: SeededHashSet<Address> = SeededHashSet::default();
     let mut new_accounts = Vec::new();
     for account in raw_accounts {
-        if walked_accounts.contains(&account) || seen_accounts.contains(&account) {
+        if admitted_accounts.contains(&account) || seen_accounts.contains(&account) {
             continue;
         }
         if new_accounts.len() >= account_budget {
@@ -1105,33 +1146,497 @@ fn filter_unwalked_dirty_trie_keys(
 /// Prefetches the backend trie-node CFs (`STORAGE_TRIE_NODES` depths `0..=8`, `ACCOUNT_TRIE_NODES`
 /// depths `3..=8`) for dynamically discovered dirty mempool writes in bounded, cancellable and
 /// deadline-bounded chunks via `Store::prefetch_trie_nodes_with_depth_ranges_checked`. Records
-/// keys into `walked_slots` / `walked_accounts` only after each chunk completes cleanly
-/// (`outcome.completed && !should_stop()`) so failed, panicked, expired, or cancelled chunks
-/// remain retryable and eligible for in-block fallback. Returns `(warmed_nodes, completed_ok)`.
+/// keys into `walked_slots` / `walked_accounts` and stamps `walked_commit_gen` only after each
+/// chunk completes cleanly across an unchanged quiescent trie commit generation
+/// (`gen_before.is_multiple_of(2) && gen_before == gen_after`), so failed, panicked, expired,
+/// cancelled, or commit-overlapping chunks remain eligible for retry or in-block fallback.
+#[cfg(feature = "rayon")]
+const MAX_TRACKED_DIRTY_HANDLES: usize = 4_096;
+/// Hard ceiling on total inverted-waitlist handle references across all uncovered keys so
+/// repeated churn of large-slot captures compacts dead waitlists well before memory grows.
+#[cfg(feature = "rayon")]
+const MAX_WAITLIST_ENTRIES: usize = 65_536;
+
+#[cfg(feature = "rayon")]
+#[derive(Default)]
+struct IdleTrieCoverage {
+    /// Generation-local walked coverage stamped at `walked_commit_gen`; moved into `retry_*`
+    /// whenever `walked_commit_gen` becomes stale so a trie commit never leaves already-warmed
+    /// keys permanently cold while `admitted_*` stays strictly monotonic.
+    walked_accounts: SeededHashSet<Address>,
+    walked_slots: SeededHashSet<(Address, H256)>,
+    walked_commit_gen: Option<u64>,
+    /// Keys newly inserted into `walked_*` since the last `mark_partial_at` update so incremental
+    /// coverage growth only touches the partial handles actually waiting on those keys.
+    pending_delta_slots: Vec<(Address, H256)>,
+    pending_delta_accounts: Vec<Address>,
+    /// Bounded, deduplicated pending-retry sets (always subsets of `admitted_*`) for dirty keys
+    /// whose sweep failed, overlapped a commit, or was invalidated by a subsequent commit.
+    retry_slots: SeededHashSet<(Address, H256)>,
+    retry_accounts: SeededHashSet<Address>,
+    next_handle_id: u64,
+    /// Bounded, deduplicated `Weak` handles not yet fully covered at `walked_commit_gen`.
+    partial_handles:
+        SeededHashMap<u64, std::sync::Weak<ethrex_vm::backends::levm::PrewarmDirtyKeys>>,
+    partial_ptrs: SeededHashSet<usize>,
+    /// Inverted waitlists mapping still-uncovered keys to `(handle_id, key_index)` pairs so
+    /// incremental delta updates flip only the newly warmed bits in O(|delta|) time without
+    /// rescanning each affected capture's full key slices.
+    waiting_by_slot: SeededHashMap<(Address, H256), Vec<(u64, u32)>>,
+    waiting_by_account: SeededHashMap<Address, Vec<(u64, u32)>>,
+    /// Total ID entries currently stored across `waiting_by_slot` and `waiting_by_account`.
+    waitlist_entries: usize,
+    /// Number of handles removed via eviction/supersession since the last waitlist compaction,
+    /// bounding stale ID retention in `waiting_by_*` under slot-wide capture churn.
+    waitlist_stale_removes: usize,
+    /// True after commit invalidation or an interrupted delta pass until the inverted waitlists
+    /// are rebuilt once for the current generation.
+    index_dirty: bool,
+    /// Bounded, deduplicated `Weak` handles fully covered at `walked_commit_gen`; restored into
+    /// `partial_handles` on commit invalidation so a successful bounded replay re-publishes fresh
+    /// coverage on still-live captures without pinning evicted summaries.
+    covered_handles: Vec<std::sync::Weak<ethrex_vm::backends::levm::PrewarmDirtyKeys>>,
+}
+
+#[cfg(feature = "rayon")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitlistIndexOutcome {
+    Indexed,
+    OverCap,
+    Stopped,
+}
+
+#[cfg(feature = "rayon")]
+impl IdleTrieCoverage {
+    fn push_weak_handles(
+        dst: &mut Vec<std::sync::Weak<ethrex_vm::backends::levm::PrewarmDirtyKeys>>,
+        src: impl IntoIterator<Item = std::sync::Weak<ethrex_vm::backends::levm::PrewarmDirtyKeys>>,
+    ) {
+        dst.retain(|w| w.strong_count() > 0);
+        let mut seen_ptrs: SeededHashSet<usize> = dst.iter().map(|w| w.as_ptr() as usize).collect();
+        for handle in src {
+            if dst.len() >= MAX_TRACKED_DIRTY_HANDLES {
+                break;
+            }
+            if handle.strong_count() > 0 && seen_ptrs.insert(handle.as_ptr() as usize) {
+                dst.push(handle);
+            }
+        }
+    }
+
+    /// Inserts `handle` into `partial_handles` (and indexes its uncovered keys into the
+    /// inverted waitlists when `index_now && !self.index_dirty`). Returns `false` if
+    /// `should_stop()` interrupted indexing so callers can abort the rest of the pass
+    /// immediately. Amortizes dead-handle pruning to at most once per pass via
+    /// `pruned_this_pass`.
+    fn insert_partial_handle(
+        &mut self,
+        handle: std::sync::Weak<ethrex_vm::backends::levm::PrewarmDirtyKeys>,
+        index_now: bool,
+        pruned_this_pass: &mut bool,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        if should_stop() {
+            return false;
+        }
+        let Some(dirty) = handle.upgrade() else {
+            return true;
+        };
+        let ptr = handle.as_ptr() as usize;
+        if self.partial_ptrs.contains(&ptr) {
+            return true;
+        }
+        if self.partial_handles.len() >= MAX_TRACKED_DIRTY_HANDLES
+            || self.waitlist_entries >= MAX_WAITLIST_ENTRIES
+        {
+            if !*pruned_this_pass {
+                *pruned_this_pass = true;
+                self.prune_dead_partial_handles();
+            }
+            if self.partial_handles.len() >= MAX_TRACKED_DIRTY_HANDLES
+                || self.waitlist_entries >= MAX_WAITLIST_ENTRIES
+            {
+                return true;
+            }
+        }
+        let id = self.next_handle_id;
+        self.next_handle_id = self.next_handle_id.wrapping_add(1);
+        self.partial_ptrs.insert(ptr);
+        self.partial_handles.insert(id, handle);
+        if index_now && !self.index_dirty {
+            match self.try_index_partial_handle(id, &dirty, should_stop) {
+                WaitlistIndexOutcome::Indexed => {}
+                WaitlistIndexOutcome::Stopped => {
+                    let _ = self.remove_partial_handle(id, false);
+                    return false;
+                }
+                WaitlistIndexOutcome::OverCap => {
+                    if !*pruned_this_pass {
+                        *pruned_this_pass = true;
+                        self.prune_dead_partial_handles();
+                        match self.try_index_partial_handle(id, &dirty, should_stop) {
+                            WaitlistIndexOutcome::Indexed => return true,
+                            WaitlistIndexOutcome::Stopped => {
+                                let _ = self.remove_partial_handle(id, false);
+                                return false;
+                            }
+                            WaitlistIndexOutcome::OverCap => {}
+                        }
+                    }
+                    let _ = self.remove_partial_handle(id, false);
+                }
+            }
+        }
+        true
+    }
+
+    /// Indexes `id` into `waiting_by_account` / `waiting_by_slot` for every uncovered key
+    /// (including keys not yet admitted in this tick, so a later pass that admits and warms
+    /// them still updates this capture) iff adding them keeps
+    /// `self.waitlist_entries <= MAX_WAITLIST_ENTRIES`.
+    fn try_index_partial_handle(
+        &mut self,
+        id: u64,
+        dirty: &ethrex_vm::backends::levm::PrewarmDirtyKeys,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> WaitlistIndexOutcome {
+        let remaining = MAX_WAITLIST_ENTRIES.saturating_sub(self.waitlist_entries);
+        let mut needed = 0usize;
+        for (idx, &acct) in dirty.accounts().iter().enumerate() {
+            if idx & 63 == 0 && should_stop() {
+                return WaitlistIndexOutcome::Stopped;
+            }
+            if !self.walked_accounts.contains(&acct) {
+                needed += 1;
+                if needed > remaining {
+                    return WaitlistIndexOutcome::OverCap;
+                }
+            }
+        }
+        for (idx, &slot) in dirty.slots().iter().enumerate() {
+            if idx & 63 == 0 && should_stop() {
+                return WaitlistIndexOutcome::Stopped;
+            }
+            if !self.walked_slots.contains(&slot) {
+                needed += 1;
+                if needed > remaining {
+                    return WaitlistIndexOutcome::OverCap;
+                }
+            }
+        }
+        for (idx, &acct) in dirty.accounts().iter().enumerate() {
+            if !self.walked_accounts.contains(&acct) {
+                self.waiting_by_account
+                    .entry(acct)
+                    .or_default()
+                    .push((id, idx as u32));
+                self.waitlist_entries += 1;
+            }
+        }
+        for (idx, &slot) in dirty.slots().iter().enumerate() {
+            if !self.walked_slots.contains(&slot) {
+                self.waiting_by_slot
+                    .entry(slot)
+                    .or_default()
+                    .push((id, idx as u32));
+                self.waitlist_entries += 1;
+            }
+        }
+        WaitlistIndexOutcome::Indexed
+    }
+
+    fn prune_dead_partial_handles(&mut self) {
+        let partial_ptrs = &mut self.partial_ptrs;
+        let before = self.partial_handles.len();
+        self.partial_handles.retain(|_, weak| {
+            if weak.strong_count() > 0 {
+                true
+            } else {
+                partial_ptrs.remove(&(weak.as_ptr() as usize));
+                false
+            }
+        });
+        if self.partial_handles.len() < before || self.waitlist_stale_removes > 0 {
+            self.compact_waitlists();
+        }
+    }
+
+    fn compact_waitlists(&mut self) {
+        let partial_handles = &self.partial_handles;
+        let mut total_entries = 0usize;
+        self.waiting_by_slot.retain(|_, entries| {
+            entries.retain(|(id, _)| partial_handles.contains_key(id));
+            if entries.capacity() > entries.len().saturating_mul(4).max(16) {
+                entries.shrink_to_fit();
+            }
+            total_entries += entries.len();
+            !entries.is_empty()
+        });
+        self.waiting_by_account.retain(|_, entries| {
+            entries.retain(|(id, _)| partial_handles.contains_key(id));
+            if entries.capacity() > entries.len().saturating_mul(4).max(16) {
+                entries.shrink_to_fit();
+            }
+            total_entries += entries.len();
+            !entries.is_empty()
+        });
+        self.waitlist_entries = total_entries;
+        self.waitlist_stale_removes = 0;
+    }
+
+    fn remove_partial_handle(
+        &mut self,
+        id: u64,
+        may_leave_waitlist_refs: bool,
+    ) -> Option<std::sync::Weak<ethrex_vm::backends::levm::PrewarmDirtyKeys>> {
+        let removed = self.partial_handles.remove(&id)?;
+        self.partial_ptrs.remove(&(removed.as_ptr() as usize));
+        if may_leave_waitlist_refs {
+            self.waitlist_stale_removes += 1;
+        }
+        Some(removed)
+    }
+
+    fn invalidate_into_retry(&mut self) {
+        for slot in self.walked_slots.drain() {
+            if self.retry_slots.len() >= MAX_PREWARM_TRIE_SLOTS {
+                break;
+            }
+            self.retry_slots.insert(slot);
+        }
+        for acct in self.walked_accounts.drain() {
+            if self.retry_accounts.len() >= MAX_PREWARM_TRIE_ACCOUNTS {
+                break;
+            }
+            self.retry_accounts.insert(acct);
+        }
+        self.walked_commit_gen = None;
+        self.pending_delta_slots.clear();
+        self.pending_delta_accounts.clear();
+        self.waiting_by_slot.clear();
+        self.waiting_by_account.clear();
+        self.waitlist_entries = 0;
+        self.waitlist_stale_removes = 0;
+        self.index_dirty = true;
+        if !self.covered_handles.is_empty() {
+            let restored = std::mem::take(&mut self.covered_handles);
+            let mut pruned_this_pass = false;
+            for handle in restored {
+                let _ = self.insert_partial_handle(handle, false, &mut pruned_this_pass, &|| false);
+            }
+        }
+    }
+
+    fn invalidate_if_stale(&mut self, live_gen: u64) {
+        if self.walked_commit_gen.is_some_and(|g| g != live_gen) {
+            self.invalidate_into_retry();
+        }
+    }
+
+    fn requeue_uncovered(&mut self, slots: Vec<(Address, H256)>, accounts: Vec<Address>) {
+        for slot in slots {
+            if self.retry_slots.len() >= MAX_PREWARM_TRIE_SLOTS {
+                break;
+            }
+            if !self.walked_slots.contains(&slot) {
+                self.retry_slots.insert(slot);
+            }
+        }
+        for acct in accounts {
+            if self.retry_accounts.len() >= MAX_PREWARM_TRIE_ACCOUNTS {
+                break;
+            }
+            if !self.walked_accounts.contains(&acct) {
+                self.retry_accounts.insert(acct);
+            }
+        }
+    }
+
+    fn mark_partial_at(&mut self, commit_gen: u64, should_stop: &(dyn Fn() -> bool + Sync)) {
+        let delta_slots = std::mem::take(&mut self.pending_delta_slots);
+        let delta_accounts = std::mem::take(&mut self.pending_delta_accounts);
+        if self.index_dirty {
+            self.waiting_by_slot.clear();
+            self.waiting_by_account.clear();
+            self.waitlist_entries = 0;
+            self.waitlist_stale_removes = 0;
+            let ids: Vec<u64> = self.partial_handles.keys().copied().collect();
+            let mut newly_covered = Vec::new();
+            let mut stopped = false;
+            for id in ids {
+                if should_stop() {
+                    stopped = true;
+                    break;
+                }
+                let Some(weak) = self.partial_handles.get(&id).cloned() else {
+                    continue;
+                };
+                let Some(dirty) = weak.upgrade() else {
+                    let _ = self.remove_partial_handle(id, false);
+                    continue;
+                };
+                match dirty.mark_idle_coverage_at(
+                    &self.walked_slots,
+                    &self.walked_accounts,
+                    commit_gen,
+                    should_stop,
+                ) {
+                    ethrex_vm::backends::levm::IdleCoverageMarkOutcome::FullyCovered => {
+                        if let Some(w) = self.remove_partial_handle(id, false) {
+                            newly_covered.push(w);
+                        }
+                    }
+                    ethrex_vm::backends::levm::IdleCoverageMarkOutcome::Superseded => {
+                        let _ = self.remove_partial_handle(id, false);
+                    }
+                    ethrex_vm::backends::levm::IdleCoverageMarkOutcome::Partial => {
+                        match self.try_index_partial_handle(id, &dirty, should_stop) {
+                            WaitlistIndexOutcome::Indexed => {}
+                            WaitlistIndexOutcome::OverCap => {
+                                let _ = self.remove_partial_handle(id, false);
+                            }
+                            WaitlistIndexOutcome::Stopped => {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                    }
+                    ethrex_vm::backends::levm::IdleCoverageMarkOutcome::Stopped => {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if !newly_covered.is_empty() {
+                Self::push_weak_handles(&mut self.covered_handles, newly_covered);
+            }
+            self.index_dirty = stopped;
+            return;
+        }
+        if delta_slots.is_empty() && delta_accounts.is_empty() {
+            return;
+        }
+        let mut affected: SeededHashMap<u64, (Vec<usize>, Vec<usize>)> = SeededHashMap::default();
+        for slot in &delta_slots {
+            if let Some(entries) = self.waiting_by_slot.remove(slot) {
+                self.waitlist_entries = self.waitlist_entries.saturating_sub(entries.len());
+                for (id, idx) in entries {
+                    affected.entry(id).or_default().1.push(idx as usize);
+                }
+            }
+        }
+        for acct in &delta_accounts {
+            if let Some(entries) = self.waiting_by_account.remove(acct) {
+                self.waitlist_entries = self.waitlist_entries.saturating_sub(entries.len());
+                for (id, idx) in entries {
+                    affected.entry(id).or_default().0.push(idx as usize);
+                }
+            }
+        }
+        if affected.is_empty() {
+            return;
+        }
+        let mut newly_covered = Vec::new();
+        for (id, (acct_indices, slot_indices)) in affected {
+            if should_stop() {
+                self.index_dirty = true;
+                break;
+            }
+            let Some(weak) = self.partial_handles.get(&id).cloned() else {
+                continue;
+            };
+            let Some(dirty) = weak.upgrade() else {
+                let _ = self.remove_partial_handle(id, true);
+                continue;
+            };
+            match dirty.mark_idle_coverage_indices_at(&acct_indices, &slot_indices, commit_gen) {
+                ethrex_vm::backends::levm::IdleCoverageMarkOutcome::FullyCovered => {
+                    if let Some(w) = self.remove_partial_handle(id, false) {
+                        newly_covered.push(w);
+                    }
+                }
+                ethrex_vm::backends::levm::IdleCoverageMarkOutcome::Superseded => {
+                    let _ = self.remove_partial_handle(id, true);
+                }
+                ethrex_vm::backends::levm::IdleCoverageMarkOutcome::Partial => {}
+                ethrex_vm::backends::levm::IdleCoverageMarkOutcome::Stopped => {
+                    self.index_dirty = true;
+                    break;
+                }
+            }
+        }
+        if !newly_covered.is_empty() {
+            Self::push_weak_handles(&mut self.covered_handles, newly_covered);
+        }
+        if !self.index_dirty && self.waitlist_stale_removes >= 512 {
+            self.compact_waitlists();
+        }
+    }
+
+    fn mark_and_track_captured(
+        &mut self,
+        captured_handles: &mut Vec<std::sync::Weak<ethrex_vm::backends::levm::PrewarmDirtyKeys>>,
+        live_commit_gen: Option<u64>,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) {
+        if should_stop() {
+            captured_handles.clear();
+            return;
+        }
+        if let Some(commit_gen) = live_commit_gen {
+            let mut newly_covered = Vec::new();
+            ethrex_vm::backends::levm::PrewarmDirtyKeys::mark_weak_if_covered_collecting(
+                captured_handles,
+                Some(&mut newly_covered),
+                &self.walked_slots,
+                &self.walked_accounts,
+                commit_gen,
+                should_stop,
+            );
+            if !newly_covered.is_empty() {
+                Self::push_weak_handles(&mut self.covered_handles, newly_covered);
+            }
+        }
+        if should_stop() {
+            captured_handles.clear();
+            return;
+        }
+        if !captured_handles.is_empty() {
+            let remaining = std::mem::take(captured_handles);
+            let mut pruned_this_pass = false;
+            for handle in remaining {
+                if !self.insert_partial_handle(handle, true, &mut pruned_this_pass, should_stop) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "rayon")]
 #[allow(clippy::too_many_arguments)]
 fn warm_dirty_trie_nodes(
     storage: &ethrex_storage::Store,
     slots: &[(Address, H256)],
     accounts: &[Address],
-    walked_slots: &mut SeededHashSet<(Address, H256)>,
-    walked_accounts: &mut SeededHashSet<Address>,
+    coverage: &mut IdleTrieCoverage,
     cancel_flag: &Arc<AtomicBool>,
     deadline: Option<Instant>,
     should_stop: &(dyn Fn() -> bool + Sync),
 ) -> (u64, bool) {
-    warm_dirty_trie_nodes_chunked(
+    let (nodes, ok, _) = warm_dirty_trie_nodes_chunked(
         storage,
         slots,
         accounts,
         PREWARM_TRIE_CHUNK_SLOTS,
         PREWARM_TRIE_CHUNK_ACCOUNTS,
-        walked_slots,
-        walked_accounts,
+        None,
+        coverage,
         cancel_flag,
         deadline,
         should_stop,
-    )
+    );
+    (nodes, ok)
 }
 
 #[cfg(feature = "rayon")]
@@ -1142,25 +1647,44 @@ fn warm_dirty_trie_nodes_chunked(
     accounts: &[Address],
     slot_chunk_size: usize,
     acct_chunk_size: usize,
-    walked_slots: &mut SeededHashSet<(Address, H256)>,
-    walked_accounts: &mut SeededHashSet<Address>,
+    expected_gen: Option<u64>,
+    coverage: &mut IdleTrieCoverage,
     cancel_flag: &Arc<AtomicBool>,
     deadline: Option<Instant>,
     should_stop: &(dyn Fn() -> bool + Sync),
-) -> (u64, bool) {
+) -> (u64, bool, bool) {
     if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
-        return (0, false);
+        return (0, false, false);
     }
     if slots.is_empty() && accounts.is_empty() {
-        return (0, true);
+        return (0, true, false);
+    }
+    // Pin the entire sweep to one quiescent (even) commit generation and stop immediately on any
+    // generation transition (odd or even), moving any invalidated walked coverage into the
+    // bounded retry sets so no previously warmed keys are silently lost. When `expected_gen` is
+    // provided (retry path), abort before issuing I/O if the generation already advanced so the
+    // caller never charges a retry for generation `G` against I/O executed at `G+2`.
+    let sweep_gen = storage.trie_commit_generation();
+    coverage.invalidate_if_stale(sweep_gen);
+    if !sweep_gen.is_multiple_of(2) || expected_gen.is_some_and(|g| g != sweep_gen) {
+        return (0, false, false);
     }
     let mut warmed_nodes: u64 = 0;
     let mut all_ok = true;
+    let mut gen_transitioned = false;
+    let mut attempted_io = false;
     for s_chunk in slots.chunks(slot_chunk_size.max(1)) {
         if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
             all_ok = false;
             break;
         }
+        if storage.trie_commit_generation() != sweep_gen {
+            coverage.invalidate_into_retry();
+            all_ok = false;
+            gen_transitioned = true;
+            break;
+        }
+        attempted_io = true;
         match storage.prefetch_trie_nodes_with_depth_ranges_checked(
             s_chunk,
             &[],
@@ -1171,9 +1695,19 @@ fn warm_dirty_trie_nodes_chunked(
         ) {
             Ok(outcome) => {
                 warmed_nodes = warmed_nodes.saturating_add(outcome.hits as u64);
+                let gen_after = storage.trie_commit_generation();
+                if gen_after != sweep_gen {
+                    coverage.invalidate_into_retry();
+                    all_ok = false;
+                    gen_transitioned = true;
+                    break;
+                }
                 if outcome.completed && !should_stop() {
+                    coverage.walked_commit_gen = Some(sweep_gen);
                     for &slot in s_chunk {
-                        walked_slots.insert(slot);
+                        if coverage.walked_slots.insert(slot) {
+                            coverage.pending_delta_slots.push(slot);
+                        }
                     }
                 } else {
                     all_ok = false;
@@ -1184,41 +1718,67 @@ fn warm_dirty_trie_nodes_chunked(
             }
             Err(_) => {
                 all_ok = false;
+                if storage.trie_commit_generation() != sweep_gen {
+                    coverage.invalidate_into_retry();
+                    gen_transitioned = true;
+                    break;
+                }
             }
         }
     }
-    for a_chunk in accounts.chunks(acct_chunk_size.max(1)) {
-        if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
-            all_ok = false;
-            break;
-        }
-        match storage.prefetch_trie_nodes_with_depth_ranges_checked(
-            &[],
-            a_chunk,
-            0..=PREWARM_TRIE_MAX_DEPTH,
-            PREWARM_ACCOUNT_TRIE_MIN_DEPTH..=PREWARM_TRIE_MAX_DEPTH,
-            Some(cancel_flag),
-            deadline,
-        ) {
-            Ok(outcome) => {
-                warmed_nodes = warmed_nodes.saturating_add(outcome.hits as u64);
-                if outcome.completed && !should_stop() {
-                    for &acct in a_chunk {
-                        walked_accounts.insert(acct);
+    if !gen_transitioned {
+        for a_chunk in accounts.chunks(acct_chunk_size.max(1)) {
+            if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
+                all_ok = false;
+                break;
+            }
+            if storage.trie_commit_generation() != sweep_gen {
+                coverage.invalidate_into_retry();
+                all_ok = false;
+                break;
+            }
+            attempted_io = true;
+            match storage.prefetch_trie_nodes_with_depth_ranges_checked(
+                &[],
+                a_chunk,
+                0..=PREWARM_TRIE_MAX_DEPTH,
+                PREWARM_ACCOUNT_TRIE_MIN_DEPTH..=PREWARM_TRIE_MAX_DEPTH,
+                Some(cancel_flag),
+                deadline,
+            ) {
+                Ok(outcome) => {
+                    warmed_nodes = warmed_nodes.saturating_add(outcome.hits as u64);
+                    let gen_after = storage.trie_commit_generation();
+                    if gen_after != sweep_gen {
+                        coverage.invalidate_into_retry();
+                        all_ok = false;
+                        break;
                     }
-                } else {
+                    if outcome.completed && !should_stop() {
+                        coverage.walked_commit_gen = Some(sweep_gen);
+                        for &acct in a_chunk {
+                            if coverage.walked_accounts.insert(acct) {
+                                coverage.pending_delta_accounts.push(acct);
+                            }
+                        }
+                    } else {
+                        all_ok = false;
+                        if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => {
                     all_ok = false;
-                    if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
+                    if storage.trie_commit_generation() != sweep_gen {
+                        coverage.invalidate_into_retry();
                         break;
                     }
                 }
             }
-            Err(_) => {
-                all_ok = false;
-            }
         }
     }
-    (warmed_nodes, all_ok && !should_stop())
+    (warmed_nodes, all_ok && !should_stop(), attempted_io)
 }
 
 #[cfg(test)]
@@ -1475,41 +2035,45 @@ mod tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn dedup_dirty_trie_keys_dedups_and_caps_before_expansion() {
-        let mut walked_slots = SeededHashSet::default();
-        let mut walked_accounts = SeededHashSet::default();
+        let mut admitted_slots = SeededHashSet::default();
+        let mut admitted_accounts = SeededHashSet::default();
         let c = Address::from_low_u64_be(0x100);
         let s0 = H256::from_low_u64_be(1);
         let s1 = H256::from_low_u64_be(2);
+        let s_retry = H256::from_low_u64_be(3);
+        let c_retry = Address::from_low_u64_be(0x101);
+        admitted_slots.insert((c, s_retry));
+        admitted_accounts.insert(c_retry);
 
-        // Pass 1 deduplicates duplicates within the same pass without truncating.
-        let (slots1, accts1, trunc1) = filter_unwalked_dirty_trie_keys(
-            vec![(c, s0), (c, s0), (c, s1)],
-            vec![c, c],
-            &walked_slots,
-            &walked_accounts,
+        // Pass 1 deduplicates duplicates within the same pass and skips already-admitted keys.
+        let (slots1, accts1, trunc1) = filter_unadmitted_dirty_trie_keys(
+            vec![(c, s0), (c, s0), (c, s_retry), (c, s1)],
+            vec![c, c_retry, c],
+            &admitted_slots,
+            &admitted_accounts,
         );
         assert_eq!(slots1, vec![(c, s0), (c, s1)]);
         assert_eq!(accts1, vec![c]);
         assert!(!trunc1);
-        // Simulate successful chunk completion recording walked keys.
-        walked_slots.extend(slots1);
-        walked_accounts.extend(accts1);
+        // Record admitted keys monotonically for the slot.
+        admitted_slots.extend(slots1);
+        admitted_accounts.extend(accts1);
 
-        // Pass 2 skips already-walked keys, enforces slot-wide caps, and reports truncation.
+        // Pass 2 skips already-admitted keys, enforces slot-wide caps, and reports truncation.
         let overflow_slots: Vec<(Address, H256)> = (0..=(MAX_PREWARM_TRIE_SLOTS + 32))
             .map(|i| (c, H256::from_low_u64_be(i as u64 + 10)))
             .collect();
         let overflow_accounts: Vec<Address> = (0..=(MAX_PREWARM_TRIE_ACCOUNTS + 32))
             .map(|i| Address::from_low_u64_be(i as u64 + 200))
             .collect();
-        let (slots2, accts2, trunc2) = filter_unwalked_dirty_trie_keys(
+        let (slots2, accts2, trunc2) = filter_unadmitted_dirty_trie_keys(
             overflow_slots,
             overflow_accounts,
-            &walked_slots,
-            &walked_accounts,
+            &admitted_slots,
+            &admitted_accounts,
         );
-        assert_eq!(slots2.len(), MAX_PREWARM_TRIE_SLOTS - 2);
-        assert_eq!(accts2.len(), MAX_PREWARM_TRIE_ACCOUNTS - 1);
+        assert_eq!(slots2.len(), MAX_PREWARM_TRIE_SLOTS - 3);
+        assert_eq!(accts2.len(), MAX_PREWARM_TRIE_ACCOUNTS - 2);
         assert!(trunc2);
     }
 
@@ -1520,8 +2084,7 @@ mod tests {
         let store = Store::new("", EngineType::InMemory).unwrap();
         let cancel = PrewarmCancel::new();
         let cancel_flag = cancel.cancel_flag();
-        let mut walked_slots = SeededHashSet::default();
-        let mut walked_accounts = SeededHashSet::default();
+        let mut coverage = IdleTrieCoverage::default();
         let c = Address::from_low_u64_be(0x200);
         let s = H256::from_low_u64_be(9);
 
@@ -1531,16 +2094,71 @@ mod tests {
             &store,
             &[(c, s)],
             &[c],
-            &mut walked_slots,
-            &mut walked_accounts,
+            &mut coverage,
             &cancel_flag,
             None,
             &|| false,
         );
         assert_eq!(warmed, 0);
         assert!(ok);
-        assert!(walked_slots.contains(&(c, s)));
-        assert!(walked_accounts.contains(&c));
+        let gen0 = store.trie_commit_generation();
+        assert_eq!(coverage.walked_commit_gen, Some(gen0));
+        assert!(coverage.walked_slots.contains(&(c, s)));
+        assert!(coverage.walked_accounts.contains(&c));
+
+        // Track a live capture covered at `gen0`, then invalidate on a simulated commit
+        // transition: invalidated walked keys move into `retry_*` and covered handles move back
+        // into `partial_handles` so a replay at a new even generation re-publishes fresh coverage.
+        let dirty = Arc::new(ethrex_vm::backends::levm::PrewarmDirtyKeys::from_raw_keys(
+            vec![(c, s)],
+            vec![c],
+            ethrex_common::U256::one(),
+        ));
+        let mut captured = vec![Arc::downgrade(&dirty)];
+        coverage.mark_and_track_captured(&mut captured, Some(gen0), &|| false);
+        assert!(coverage.partial_handles.is_empty());
+        assert_eq!(coverage.covered_handles.len(), 1);
+        assert_eq!(
+            ethrex_vm::backends::levm::PrewarmDirtyKeys::collect_unwarmed_trie_keys(
+                std::slice::from_ref(&dirty),
+                Address::zero(),
+                gen0,
+                &|| (16, 16),
+                &|| false,
+            )
+            .0
+            .len(),
+            0
+        );
+
+        let gen_next = gen0 + 2;
+        coverage.invalidate_if_stale(gen_next);
+        assert!(coverage.walked_slots.is_empty());
+        assert!(coverage.walked_accounts.is_empty());
+        assert!(coverage.retry_slots.contains(&(c, s)));
+        assert!(coverage.retry_accounts.contains(&c));
+        assert!(coverage.covered_handles.is_empty());
+        assert_eq!(coverage.partial_handles.len(), 1);
+
+        // Replaying the invalidated retry keys at `gen_next` re-stamps fresh coverage on `dirty`.
+        coverage.walked_slots.insert((c, s));
+        coverage.walked_accounts.insert(c);
+        coverage.walked_commit_gen = Some(gen_next);
+        coverage.mark_partial_at(gen_next, &|| false);
+        assert!(coverage.partial_handles.is_empty());
+        assert_eq!(coverage.covered_handles.len(), 1);
+        assert_eq!(
+            ethrex_vm::backends::levm::PrewarmDirtyKeys::collect_unwarmed_trie_keys(
+                std::slice::from_ref(&dirty),
+                Address::zero(),
+                gen_next,
+                &|| (16, 16),
+                &|| false,
+            )
+            .0
+            .len(),
+            0
+        );
 
         // Pre-cancelled pass returns immediately with `ok == false` and does not mark new keys.
         let s2 = H256::from_low_u64_be(10);
@@ -1550,15 +2168,14 @@ mod tests {
             &store,
             &[(c, s2)],
             &[],
-            &mut walked_slots,
-            &mut walked_accounts,
+            &mut coverage,
             &cancel_flag,
             None,
             &|| cancel.is_cancelled(),
         );
         assert_eq!(cancelled, 0);
         assert!(!cancelled_ok);
-        assert!(!walked_slots.contains(&(c, s2)));
+        assert!(!coverage.walked_slots.contains(&(c, s2)));
 
         // Already-expired deadline also returns immediately with `ok == false`.
         let active_cancel = PrewarmCancel::new();
@@ -1567,14 +2184,13 @@ mod tests {
             &store,
             &[(c, s2)],
             &[],
-            &mut walked_slots,
-            &mut walked_accounts,
+            &mut coverage,
             &active_flag,
             Some(Instant::now()),
             &|| false,
         );
         assert_eq!(expired_hits, 0);
         assert!(!expired_ok);
-        assert!(!walked_slots.contains(&(c, s2)));
+        assert!(!coverage.walked_slots.contains(&(c, s2)));
     }
 }

@@ -8,7 +8,7 @@ use crate::{
         BLOB_BASE_COST, DEFAULT_OMMERS_HASH, EMPTY_WITHDRAWALS_HASH, GAS_PER_BLOB,
         MIN_BASE_FEE_PER_BLOB_GAS,
     },
-    types::{Receipt, Transaction},
+    types::{DecodedTransaction, DecodedTxHint, Receipt, Transaction},
 };
 use bytes::Bytes;
 use ethereum_types::Bloom;
@@ -26,6 +26,7 @@ use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
 use serde::{Deserialize, Serialize};
 
 use std::cmp::{Ordering, max};
+use std::sync::Arc;
 
 pub type BlockNumber = u64;
 pub type BlockHash = H256;
@@ -50,6 +51,832 @@ impl Block {
 
     pub fn hash(&self) -> BlockHash {
         self.header.hash()
+    }
+}
+
+/// Immutable [`BlockBody`] paired in lockstep with optional sealed per-transaction canonical
+/// bytes from [`DecodedBlock`] or [`SealedBlock`].
+///
+/// Constructible only inside `ethrex-common` and exposing only read-only `&BlockBody` access
+/// (via [`Self::body`] / [`std::ops::Deref`]), so callers can never mutate or reorder transactions
+/// while retaining the pre-encoded bytes. Background storage persistence calls
+/// [`Self::encode_verified_to_vec`] to splice the sealed bytes and encode any remaining
+/// transactions off the `newPayload` executor or staging thread.
+type PreencodedTxBytes = std::sync::Arc<[Option<std::sync::Arc<Vec<u8>>>]>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedBlockBody {
+    body: BlockBody,
+    preencoded: Option<PreencodedTxBytes>,
+    tx_hashes: Arc<[H256]>,
+    hashes_from_native_crypto: bool,
+}
+
+impl std::ops::Deref for VerifiedBlockBody {
+    type Target = BlockBody;
+
+    fn deref(&self) -> &Self::Target {
+        &self.body
+    }
+}
+
+impl VerifiedBlockBody {
+    pub fn body(&self) -> &BlockBody {
+        &self.body
+    }
+
+    pub fn into_body(self) -> BlockBody {
+        self.body
+    }
+
+    pub fn has_preencoded(&self) -> bool {
+        self.preencoded.is_some()
+    }
+
+    pub fn tx_hashes(&self) -> &Arc<[H256]> {
+        &self.tx_hashes
+    }
+
+    /// Clones the transaction at `index`, lazily seeding its snapshot-checked `verified_digest`
+    /// from the body's sealed native canonical hash when inline snapshot caps fit.
+    pub fn cloned_transaction_seeded(&self, index: usize) -> Option<Transaction> {
+        let mut tx = self.body.transactions.get(index)?.clone();
+        if self.hashes_from_native_crypto
+            && let Some(&verified_hash) = self.tx_hashes.get(index)
+        {
+            tx.seed_from_verified_storage_hash(verified_hash);
+        }
+        Some(tx)
+    }
+
+    /// Clones the underlying [`BlockBody`], lazily seeding each transaction's snapshot-checked
+    /// `verified_digest` from the body's sealed native canonical hashes when inline caps fit.
+    pub fn cloned_body_seeded(&self) -> BlockBody {
+        let mut body = self.body.clone();
+        if self.hashes_from_native_crypto {
+            for (tx, &verified_hash) in body.transactions.iter_mut().zip(self.tx_hashes.iter()) {
+                tx.seed_from_verified_storage_hash(verified_hash);
+            }
+        }
+        body
+    }
+
+    /// Encodes the owned immutable body into verified canonical RLP bytes, splicing sealed
+    /// per-transaction canonical bytes and encoding remaining transactions strictly from current
+    /// fields (ignoring caller-writable `Transaction::cached_canonical`).
+    pub fn encode_verified_to_vec(&self) -> Vec<u8> {
+        let Some(preencoded) = &self.preencoded else {
+            return self.body.encode_verified_to_vec();
+        };
+        let pre: Vec<Option<&[u8]>> = preencoded
+            .iter()
+            .map(|bytes| bytes.as_deref().map(Vec::as_slice))
+            .collect();
+        self.body.encode_verified_with_private_canonical(&pre)
+    }
+}
+
+/// Pre-assembled sealed transactions, decoded hints, and derived `transactions_root` built
+/// directly from [`DecodedTransaction`]s in one pass without intermediate
+/// `Vec<DecodedTransaction>` allocations.
+#[derive(Debug)]
+pub struct DecodedBlockTransactions {
+    transactions: Vec<Transaction>,
+    tx_hints: std::sync::Arc<[Option<DecodedTxHint>]>,
+    transactions_root: H256,
+}
+
+impl DecodedBlockTransactions {
+    pub fn len(&self) -> usize {
+        self.transactions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.transactions.is_empty()
+    }
+
+    /// Consumes `iter` of fallible [`DecodedTransaction`]s in a single pass, producing the final
+    /// `Vec<Transaction>`, decoded hints, and derived `transactions_root` while reusing sealed
+    /// ordered-trie leaf hashes when every item matches its exact index and `total_len`.
+    pub fn try_from_decoded_iter<E>(
+        total_len: usize,
+        trie: Option<&ethrex_trie::OrderedTrie>,
+        iter: impl IntoIterator<Item = Result<DecodedTransaction, E>>,
+    ) -> Result<Self, E> {
+        let mut transactions = Vec::with_capacity(total_len);
+        let mut tx_hints = Vec::with_capacity(total_len);
+        let mut leaf_hashes = Vec::with_capacity(total_len);
+        let mut all_leaves_valid = true;
+        for (idx, item) in iter.into_iter().enumerate() {
+            let (tx, hint, trie_leaf) = item?.into_parts();
+            transactions.push(tx);
+            tx_hints.push(hint);
+            if all_leaves_valid {
+                match trie_leaf {
+                    Some(leaf) if leaf.index == idx && leaf.total_len == total_len => {
+                        leaf_hashes.push(leaf.leaf_hash);
+                    }
+                    _ => {
+                        all_leaves_valid = false;
+                        leaf_hashes.clear();
+                    }
+                }
+            }
+        }
+        if transactions.len() != total_len {
+            all_leaves_valid = false;
+            leaf_hashes.clear();
+        }
+        let transactions_root = if all_leaves_valid {
+            match trie {
+                Some(t) if t.len() == total_len => t.root(&leaf_hashes, &NativeCrypto),
+                _ => ethrex_trie::OrderedTrie::new(total_len).root(&leaf_hashes, &NativeCrypto),
+            }
+        } else {
+            super::compute_transactions_root(&transactions, &NativeCrypto)
+        };
+        Ok(Self {
+            transactions,
+            tx_hints: std::sync::Arc::from(tx_hints),
+            transactions_root,
+        })
+    }
+}
+
+/// An immutable [`Block`] assembled directly from validated canonical [`DecodedTransaction`]s,
+/// sealing each transaction with its decode-time verified hash and optional `GLOBAL_SIGNER_CACHE`
+/// hit. Exposes no `&mut Block` or `&mut Transaction` access so hints can never be forged,
+/// reordered, or invalidated by post-decode mutation.
+#[derive(Debug)]
+pub struct DecodedBlock {
+    block: Block,
+    tx_hints: std::sync::Arc<[Option<DecodedTxHint>]>,
+    /// True iff `header.transactions_root`, `header.ommers_hash`, and `header.withdrawals_root`
+    /// were computed directly by [`Self::from_header_and_decoded_transactions`] /
+    /// [`Self::from_header_and_derived_body_with_trie`] from this exact body using
+    /// [`NativeCrypto`], proving the body commitments match by construction.
+    body_commitments_derived: bool,
+}
+
+impl Clone for DecodedBlock {
+    fn clone(&self) -> Self {
+        let mut block = self.block.clone();
+        block.header.hash = OnceCell::new();
+        let _ = block.header.hash();
+        Self {
+            block,
+            tx_hints: std::sync::Arc::clone(&self.tx_hints),
+            body_commitments_derived: self.body_commitments_derived,
+        }
+    }
+}
+
+impl DecodedBlock {
+    pub fn new(
+        mut header: BlockHeader,
+        decoded_transactions: Vec<DecodedTransaction>,
+        mut ommers: Vec<BlockHeader>,
+        withdrawals: Option<Vec<Withdrawal>>,
+    ) -> Self {
+        // Recompute and seal the canonical header hash before exposing `&Block` so neither a
+        // pre-poisoned header nor a caller mutating the public `OnceCell` through `block()` can
+        // spoof `block.hash()`.
+        header.hash = OnceCell::new();
+        let _ = header.hash();
+        for ommer in &mut ommers {
+            ommer.hash = OnceCell::new();
+            let _ = ommer.hash();
+        }
+        let mut transactions = Vec::with_capacity(decoded_transactions.len());
+        let mut tx_hints = Vec::with_capacity(decoded_transactions.len());
+        for decoded in decoded_transactions {
+            let (tx, hint, _) = decoded.into_parts();
+            transactions.push(tx);
+            tx_hints.push(hint);
+        }
+        Self {
+            block: Block::new(
+                header,
+                BlockBody {
+                    transactions,
+                    ommers,
+                    withdrawals,
+                },
+            ),
+            tx_hints: std::sync::Arc::from(tx_hints),
+            body_commitments_derived: false,
+        }
+    }
+
+    /// Assembles a sealed [`DecodedBlock`] directly from pre-assembled [`DecodedBlockTransactions`]
+    /// and `withdrawals` (with empty ommers) without reallocating or copying the transaction vector.
+    pub fn from_header_and_decoded_transactions(
+        mut header: BlockHeader,
+        decoded: DecodedBlockTransactions,
+        withdrawals: Option<Vec<Withdrawal>>,
+    ) -> Self {
+        header.hash = OnceCell::new();
+        header.ommers_hash = *DEFAULT_OMMERS_HASH;
+        header.transactions_root = decoded.transactions_root;
+        header.withdrawals_root = withdrawals
+            .as_ref()
+            .map(|w| compute_withdrawals_root(w, &NativeCrypto));
+        let _ = header.hash();
+        Self {
+            block: Block::new(
+                header,
+                BlockBody {
+                    transactions: decoded.transactions,
+                    ommers: Vec::new(),
+                    withdrawals,
+                },
+            ),
+            tx_hints: decoded.tx_hints,
+            body_commitments_derived: true,
+        }
+    }
+
+    /// Assembles a sealed [`DecodedBlock`] whose body commitments (`transactions_root`,
+    /// `ommers_hash`, `withdrawals_root`) are derived directly by this constructor from
+    /// `decoded_transactions` and `withdrawals` (with empty ommers) using [`NativeCrypto`].
+    ///
+    /// Clears any cached `header.hash` before overwriting the commitment fields so the header
+    /// hash always reflects the derived commitments. Reuses sealed ordered-trie leaf hashes when
+    /// every transaction was decoded via [`DecodedTransaction::decode_canonical_for_native_trie`]
+    /// at its exact index and total length.
+    pub fn from_header_and_derived_body_with_trie(
+        header: BlockHeader,
+        decoded_transactions: Vec<DecodedTransaction>,
+        withdrawals: Option<Vec<Withdrawal>>,
+        trie: Option<&ethrex_trie::OrderedTrie>,
+    ) -> Self {
+        let Ok(decoded) = DecodedBlockTransactions::try_from_decoded_iter(
+            decoded_transactions.len(),
+            trie,
+            decoded_transactions
+                .into_iter()
+                .map(Ok::<_, std::convert::Infallible>),
+        );
+        Self::from_header_and_decoded_transactions(header, decoded, withdrawals)
+    }
+
+    /// True iff `header.transactions_root`, `header.ommers_hash`, and `header.withdrawals_root`
+    /// were derived directly from this block's body by
+    /// [`Self::from_header_and_derived_body_with_trie`].
+    pub fn body_commitments_derived(&self) -> bool {
+        self.body_commitments_derived
+    }
+
+    pub fn block(&self) -> &Block {
+        &self.block
+    }
+
+    /// Returns the canonical RLP-encoded byte length of this decoded block, reusing decode-time
+    /// verified canonical byte lengths for every transaction without re-encoding or consulting
+    /// caller-writable `cached_canonical` cells.
+    pub fn verified_rlp_length(&self) -> usize {
+        self.block.verified_rlp_length_with_tx_lengths(
+            self.tx_hints
+                .iter()
+                .map(|hint| hint.as_ref().map(DecodedTxHint::canonical_len)),
+        )
+    }
+
+    pub fn into_block(mut self) -> Block {
+        self.block.header.hash = OnceCell::new();
+        for ommer in &mut self.block.body.ommers {
+            ommer.hash = OnceCell::new();
+        }
+        for (pos, tx) in self.block.body.transactions.iter_mut().enumerate() {
+            tx.clear_public_caches();
+            if let Some(Some(hint)) = self.tx_hints.get(pos) {
+                tx.promote_decoded_hint_to_verified_digest(hint);
+            }
+        }
+        self.block
+    }
+
+    /// Validates this sealed block's body commitments (`transactions_root`, empty ommers,
+    /// `withdrawals_root`) directly from current transaction fields, ignoring any caller-writable
+    /// `cached_canonical` cells.
+    pub fn validate_body(&self, crypto: &dyn Crypto) -> Result<(), InvalidBlockBodyError> {
+        validate_block_body_verified(&self.block.header, &self.block.body, crypto)
+    }
+
+    /// Returns the sealed decode-time hash of transaction `pos` only when `crypto` opts into
+    /// transaction caching and a decode-time hint was sealed for `pos` (returning `None` for
+    /// transactions decoded with an opt-out provider so callers such as `BlockTxCache` can
+    /// memoize a native fallback hash in their own per-block slot).
+    pub fn sealed_tx_hash_at(&self, pos: usize, crypto: &dyn Crypto) -> Option<H256> {
+        if Transaction::crypto_allows_tx_cache(crypto)
+            && let Some(Some(hint)) = self.tx_hints.get(pos)
+        {
+            return Some(hint.hash());
+        }
+        None
+    }
+
+    /// Returns the verified hash of transaction `pos` without re-encoding or re-hashing when
+    /// `crypto` opts into transaction caching and a decode-time hint is sealed for `pos`.
+    pub fn tx_hash_at(&self, pos: usize, crypto: &dyn Crypto) -> Option<H256> {
+        let tx = self.block.body.transactions.get(pos)?;
+        if let Some(hash) = self.sealed_tx_hash_at(pos, crypto) {
+            return Some(hash);
+        }
+        Some(tx.hash(crypto))
+    }
+
+    /// Returns the decode-time signer-cache hit sealed for transaction `pos` when `crypto` opts
+    /// into global recovery caching (avoiding snapshot allocations on the immutable `DecodedBlock`
+    /// path and avoiding redundant `GLOBAL_SIGNER_CACHE` probes).
+    #[inline]
+    pub fn sealed_sender_hint_at(&self, pos: usize, crypto: &dyn Crypto) -> Option<Address> {
+        if !crypto.uses_global_recovery_cache() {
+            return None;
+        }
+        self.tx_hints.get(pos)?.as_ref()?.sender()
+    }
+
+    /// Probes `GLOBAL_SIGNER_CACHE` for transaction `pos` using its sealed decode-time verified
+    /// hash (strictly enforcing `crypto` cache eligibility before returning any embedded sender).
+    pub fn probe_global_signer_cache_at(&self, pos: usize, crypto: &dyn Crypto) -> Option<Address> {
+        let tx = self.block.body.transactions.get(pos)?;
+        if let Some(Some(hint)) = self.tx_hints.get(pos) {
+            return tx.probe_global_signer_cache_verified_hash(hint.hash(), hint.sender(), crypto);
+        }
+        None
+    }
+
+    /// Resolves the sender of transaction `pos` using its sealed decode-time verified hash,
+    /// probing and populating `GLOBAL_SIGNER_CACHE` without re-encoding canonical bytes.
+    pub fn recover_sender_at(
+        &self,
+        pos: usize,
+        crypto: &dyn Crypto,
+    ) -> Option<Result<Address, CryptoError>> {
+        let tx = self.block.body.transactions.get(pos)?;
+        if let Some(Some(hint)) = self.tx_hints.get(pos) {
+            return Some(tx.recover_sender_with_verified_hash(hint.hash(), hint.sender(), crypto));
+        }
+        Some(tx.recover_sender_no_public_cache(crypto).map(|(s, _)| s))
+    }
+
+    /// Consumes this sealed decoded block and returns `(Block, Vec<H256>)` with every
+    /// transaction's verified hash precomputed from the sealed hints (zero re-encoding for
+    /// over-cap or frame transactions when `crypto` opts into transaction caching) without
+    /// eagerly serializing the full block body.
+    pub fn into_block_and_tx_hashes(mut self, crypto: &dyn Crypto) -> (Block, Vec<H256>) {
+        let allow_cache = Transaction::crypto_allows_tx_cache(crypto);
+        let len = self.block.body.transactions.len();
+        let mut tx_hashes = Vec::with_capacity(len);
+        for (pos, tx) in self.block.body.transactions.iter().enumerate() {
+            let hint = self.tx_hints.get(pos).and_then(Option::as_ref);
+            let hash = if allow_cache && let Some(hint) = hint {
+                hint.hash()
+            } else {
+                tx.verified_canonical_hash(crypto)
+            };
+            tx_hashes.push(hash);
+        }
+        self.block.header.hash = OnceCell::new();
+        for ommer in &mut self.block.body.ommers {
+            ommer.hash = OnceCell::new();
+        }
+        for tx in &mut self.block.body.transactions {
+            tx.seal_ignore_public_caches();
+        }
+        (self.block, tx_hashes)
+    }
+
+    /// Consumes this sealed decoded block and returns `(BlockHeader, VerifiedBlockBody, Vec<H256>)`.
+    /// Any pre-encoded private canonical transaction bytes (Frame, PrivilegedL2, or FeeToken) stay
+    /// bound to the immutable [`VerifiedBlockBody`] without assembling body RLP on the
+    /// `newPayload` executor thread, so callers can never mutate transactions before flush.
+    pub fn into_storage_parts(self, crypto: &dyn Crypto) -> (BlockHeader, VerifiedBlockBody) {
+        let allow_cache = Transaction::crypto_allows_tx_cache(crypto);
+        let len = self.block.body.transactions.len();
+        let mut tx_hashes = Vec::with_capacity(len);
+        let mut has_preencoded = false;
+        for (pos, tx) in self.block.body.transactions.iter().enumerate() {
+            let hint = self.tx_hints.get(pos).and_then(Option::as_ref);
+            if hint.and_then(DecodedTxHint::canonical).is_some() {
+                has_preencoded = true;
+            }
+            let hash = if allow_cache && let Some(hint) = hint {
+                hint.hash()
+            } else {
+                tx.verified_canonical_hash(crypto)
+            };
+            tx_hashes.push(hash);
+        }
+        let preencoded = has_preencoded.then(|| {
+            (0..len)
+                .map(|pos| {
+                    self.tx_hints
+                        .get(pos)
+                        .and_then(Option::as_ref)
+                        .and_then(DecodedTxHint::canonical_arc)
+                })
+                .collect::<PreencodedTxBytes>()
+        });
+        let Block {
+            mut header,
+            mut body,
+        } = self.block;
+        header.hash = OnceCell::new();
+        for ommer in &mut body.ommers {
+            ommer.hash = OnceCell::new();
+            let _ = ommer.hash();
+        }
+        for tx in &mut body.transactions {
+            tx.seal_ignore_public_caches();
+        }
+        let tx_hashes: Arc<[H256]> = Arc::from(tx_hashes);
+        (
+            header,
+            VerifiedBlockBody {
+                body,
+                preencoded,
+                tx_hashes,
+                hashes_from_native_crypto: allow_cache,
+            },
+        )
+    }
+}
+
+/// An immutable [`Block`] whose unverified public transaction caches (`inner_hash`, `sender_cache`,
+/// `cached_canonical`) and `header.hash` are discarded at sealing time, paired with lazily
+/// populated, private canonical transaction encodings and verified hashes computed strictly from
+/// current transaction fields under [`NativeCrypto`].
+///
+/// Body validation, execution, and storage persistence all derive from this same private canonical
+/// representation (clearing public caches again on unwrap), guaranteeing they can never diverge
+/// even if a caller poked public `OnceCell` fields on `&Block` while sealed, and encoding each
+/// transaction at most once across validation, hashing, and persistence.
+#[derive(Debug)]
+pub struct SealedBlock {
+    block: Block,
+    tx_canonical: Box<[OnceCell<std::sync::Arc<Vec<u8>>>]>,
+    tx_hashes: Box<[OnceCell<H256>]>,
+    body_verified: bool,
+}
+
+impl Clone for SealedBlock {
+    fn clone(&self) -> Self {
+        let mut block = self.block.clone();
+        block.header.hash = OnceCell::new();
+        let _ = block.header.hash();
+        for tx in &mut block.body.transactions {
+            tx.clear_public_caches();
+        }
+        let tx_canonical = self
+            .tx_canonical
+            .iter()
+            .map(|c| {
+                let cell = OnceCell::new();
+                if let Some(bytes) = c.get() {
+                    let _ = cell.set(std::sync::Arc::clone(bytes));
+                }
+                cell
+            })
+            .collect();
+        let tx_hashes = self
+            .tx_hashes
+            .iter()
+            .map(|c| {
+                let cell = OnceCell::new();
+                if let Some(&h) = c.get() {
+                    let _ = cell.set(h);
+                }
+                cell
+            })
+            .collect();
+        Self {
+            block,
+            tx_canonical,
+            tx_hashes,
+            body_verified: self.body_verified,
+        }
+    }
+}
+
+impl SealedBlock {
+    pub fn new(mut block: Block) -> Self {
+        block.header.hash = OnceCell::new();
+        let _ = block.header.hash();
+        for ommer in &mut block.body.ommers {
+            ommer.hash = OnceCell::new();
+            let _ = ommer.hash();
+        }
+        for tx in &mut block.body.transactions {
+            tx.seal_ignore_public_caches();
+        }
+        let len = block.body.transactions.len();
+        let tx_canonical = (0..len).map(|_| OnceCell::new()).collect();
+        let tx_hashes = (0..len).map(|_| OnceCell::new()).collect();
+        Self {
+            block,
+            tx_canonical,
+            tx_hashes,
+            body_verified: false,
+        }
+    }
+
+    /// Seals `block` and validates its body commitments (`transactions_root`, empty ommers,
+    /// `withdrawals_root`) directly against its immutable private canonical encodings, marking
+    /// [`Self::is_body_verified`] true for cache-eligible providers so downstream pipeline import
+    /// does not rebuild the transactions trie a second time.
+    pub fn new_validated(block: Block, crypto: &dyn Crypto) -> Result<Self, InvalidBlockBodyError> {
+        let mut sealed = Self::new(block);
+        sealed.validate_body(crypto)?;
+        sealed.body_verified = Transaction::crypto_allows_tx_cache(crypto);
+        Ok(sealed)
+    }
+
+    pub fn is_body_verified(&self) -> bool {
+        self.body_verified
+    }
+
+    pub fn block(&self) -> &Block {
+        &self.block
+    }
+
+    /// Total heap buffer capacity retained in this sealed block's private per-transaction
+    /// canonical encoding cache (used by batch CLI import to bound queued memory on
+    /// calldata-heavy blocks).
+    pub fn cached_canonical_bytes(&self) -> usize {
+        self.tx_canonical
+            .iter()
+            .filter_map(|cell| cell.get().map(|bytes| bytes.capacity()))
+            .sum()
+    }
+
+    /// Returns the canonical RLP-encoded byte length of this sealed block, reusing private
+    /// canonical lengths already populated during body validation or hashing without re-encoding
+    /// or consulting caller-writable `cached_canonical` cells.
+    pub fn verified_rlp_length(&self) -> usize {
+        self.block.verified_rlp_length_with_tx_lengths(
+            self.tx_canonical
+                .iter()
+                .map(|cell| cell.get().map(|bytes| bytes.len())),
+        )
+    }
+
+    /// Returns the private verified canonical bytes for transaction `pos`, encoding from current
+    /// transaction fields at most once and never consulting caller-writable `cached_canonical`.
+    fn tx_canonical_at(&self, pos: usize) -> Option<&[u8]> {
+        let tx = self.block.body.transactions.get(pos)?;
+        Some(
+            self.tx_canonical[pos]
+                .get_or_init(|| std::sync::Arc::new(tx.encode_verified_canonical_to_vec()))
+                .as_slice(),
+        )
+    }
+
+    /// Validates this sealed block's body commitments (`transactions_root`, empty ommers,
+    /// `withdrawals_root`) directly from current transaction fields, populating private canonical
+    /// encodings so subsequent hashing and persistence reuse them without re-encoding or copying.
+    pub fn validate_body(&self, crypto: &dyn Crypto) -> Result<(), InvalidBlockBodyError> {
+        let txs = &self.block.body.transactions;
+        let computed_tx_root = if txs.is_empty() {
+            *crate::constants::EMPTY_TRIE_HASH
+        } else {
+            let trie = ethrex_trie::OrderedTrie::new(txs.len());
+            #[cfg(feature = "rayon")]
+            let leaf_hashes: Vec<ethrex_trie::NodeHash> = if txs.len() >= 64 {
+                txs.par_iter()
+                    .enumerate()
+                    .map_init(
+                        || Vec::with_capacity(256),
+                        |leaf_buf, (idx, _)| {
+                            let canonical = self
+                                .tx_canonical_at(idx)
+                                .expect("index in bounds of sealed transactions");
+                            trie.leaf_hash_into(idx, canonical, leaf_buf, crypto)
+                        },
+                    )
+                    .collect()
+            } else {
+                let mut leaf_buf = Vec::with_capacity(256);
+                (0..txs.len())
+                    .map(|idx| {
+                        let canonical = self
+                            .tx_canonical_at(idx)
+                            .expect("index in bounds of sealed transactions");
+                        trie.leaf_hash_into(idx, canonical, &mut leaf_buf, crypto)
+                    })
+                    .collect()
+            };
+            #[cfg(not(feature = "rayon"))]
+            let leaf_hashes: Vec<ethrex_trie::NodeHash> = {
+                let mut leaf_buf = Vec::with_capacity(256);
+                (0..txs.len())
+                    .map(|idx| {
+                        let canonical = self
+                            .tx_canonical_at(idx)
+                            .expect("index in bounds of sealed transactions");
+                        trie.leaf_hash_into(idx, canonical, &mut leaf_buf, crypto)
+                    })
+                    .collect()
+            };
+            trie.root(&leaf_hashes, crypto)
+        };
+
+        if self.block.header.transactions_root != computed_tx_root {
+            return Err(InvalidBlockBodyError::TransactionsRootNotMatch);
+        }
+
+        if !self.block.body.ommers.is_empty() {
+            return Err(InvalidBlockBodyError::OmmersIsNotEmpty);
+        }
+
+        match (
+            self.block.header.withdrawals_root,
+            &self.block.body.withdrawals,
+        ) {
+            (Some(withdrawals_root), Some(withdrawals)) => {
+                let computed_withdrawals_root = compute_withdrawals_root(withdrawals, crypto);
+                if withdrawals_root != computed_withdrawals_root {
+                    return Err(InvalidBlockBodyError::WithdrawalsRootNotMatch);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(InvalidBlockBodyError::WithdrawalsRootNotMatch),
+        }
+
+        Ok(())
+    }
+
+    fn compute_sealed_tx_hash(&self, pos: usize, tx: &Transaction, crypto: &dyn Crypto) -> H256 {
+        if let Transaction::PrivilegedL2Transaction(priv_tx) = tx {
+            return priv_tx.get_privileged_hash().unwrap_or_default();
+        }
+        let canonical = self
+            .tx_canonical_at(pos)
+            .expect("index in bounds of sealed transactions");
+        H256(crypto.keccak256(canonical))
+    }
+
+    /// Returns the verified canonical hash for transaction `pos`, memoizing under [`NativeCrypto`]
+    /// in a private cell when `crypto` opts into transaction caching so validation, warming,
+    /// execution, and storage persistence share a single canonical encoding without reading or
+    /// populating caller-writable `cached_canonical` or `inner_hash` cells.
+    pub fn tx_hash_at(&self, pos: usize, crypto: &dyn Crypto) -> Option<H256> {
+        let tx = self.block.body.transactions.get(pos)?;
+        if Transaction::crypto_allows_tx_cache(crypto) {
+            return Some(
+                *self.tx_hashes[pos]
+                    .get_or_init(|| self.compute_sealed_tx_hash(pos, tx, &NativeCrypto)),
+            );
+        }
+        Some(self.compute_sealed_tx_hash(pos, tx, crypto))
+    }
+
+    /// Probes `GLOBAL_SIGNER_CACHE` for transaction `pos` using this block's verified canonical
+    /// hash without reading caller-writable `sender_cache`, `inner_hash`, or `cached_canonical`.
+    pub fn probe_global_signer_cache_at(&self, pos: usize, crypto: &dyn Crypto) -> Option<Address> {
+        let tx = self.block.body.transactions.get(pos)?;
+        if !Transaction::crypto_allows_tx_cache(crypto) || !crypto.uses_global_recovery_cache() {
+            return None;
+        }
+        let verified_hash = self.tx_hash_at(pos, crypto)?;
+        tx.probe_global_signer_cache_verified_hash(verified_hash, None, crypto)
+    }
+
+    /// Resolves the sender of transaction `pos` using this block's verified canonical hash,
+    /// probing and populating `GLOBAL_SIGNER_CACHE` without trusting caller-writable
+    /// `sender_cache`, `inner_hash`, or `cached_canonical`.
+    pub fn recover_sender_at(
+        &self,
+        pos: usize,
+        crypto: &dyn Crypto,
+    ) -> Option<Result<Address, CryptoError>> {
+        let tx = self.block.body.transactions.get(pos)?;
+        if !Transaction::crypto_allows_tx_cache(crypto) {
+            return Some(tx.recover_sender_no_public_cache(crypto).map(|(s, _)| s));
+        }
+        let verified_hash = self.tx_hash_at(pos, crypto)?;
+        Some(tx.recover_sender_with_verified_hash(verified_hash, None, crypto))
+    }
+
+    pub fn into_block(mut self) -> Block {
+        self.block.header.hash = OnceCell::new();
+        for ommer in &mut self.block.body.ommers {
+            ommer.hash = OnceCell::new();
+        }
+        for tx in &mut self.block.body.transactions {
+            tx.clear_public_caches();
+        }
+        self.block
+    }
+
+    /// Consumes this sealed block and returns `(Block, Vec<H256>)`, reusing the private verified
+    /// hashes populated during validation or hashing without serializing the block body.
+    pub fn into_block_and_tx_hashes(mut self, crypto: &dyn Crypto) -> (Block, Vec<H256>) {
+        let allow_cache = Transaction::crypto_allows_tx_cache(crypto);
+        let len = self.block.body.transactions.len();
+        let mut tx_hashes = Vec::with_capacity(len);
+        for (pos, tx) in self.block.body.transactions.iter().enumerate() {
+            let hash = if allow_cache {
+                self.tx_hashes[pos]
+                    .get()
+                    .copied()
+                    .unwrap_or_else(|| self.compute_sealed_tx_hash(pos, tx, &NativeCrypto))
+            } else {
+                self.compute_sealed_tx_hash(pos, tx, crypto)
+            };
+            tx_hashes.push(hash);
+        }
+        self.block.header.hash = OnceCell::new();
+        for ommer in &mut self.block.body.ommers {
+            ommer.hash = OnceCell::new();
+        }
+        for tx in &mut self.block.body.transactions {
+            tx.seal_ignore_public_caches();
+        }
+        (self.block, tx_hashes)
+    }
+
+    /// Consumes this sealed block and returns `(BlockHeader, VerifiedBlockBody, Vec<H256>)`.
+    /// Any already-populated per-transaction private canonical encodings move into the immutable
+    /// [`VerifiedBlockBody`] with zero body RLP serialization on the staging thread so the
+    /// background persist worker can assemble the body RLP without re-encoding or exposing mutable
+    /// access to the body.
+    pub fn into_storage_parts(self, crypto: &dyn Crypto) -> (BlockHeader, VerifiedBlockBody) {
+        let allow_cache = Transaction::crypto_allows_tx_cache(crypto);
+        let len = self.block.body.transactions.len();
+        let mut tx_hashes = Vec::with_capacity(len);
+        for (pos, tx) in self.block.body.transactions.iter().enumerate() {
+            let hash = if allow_cache {
+                self.tx_hashes[pos]
+                    .get()
+                    .copied()
+                    .unwrap_or_else(|| self.compute_sealed_tx_hash(pos, tx, &NativeCrypto))
+            } else {
+                self.compute_sealed_tx_hash(pos, tx, crypto)
+            };
+            tx_hashes.push(hash);
+        }
+        let has_preencoded = self.tx_canonical.iter().any(|cell| cell.get().is_some());
+        let preencoded = has_preencoded.then(|| {
+            self.tx_canonical
+                .into_iter()
+                .map(|mut cell| cell.take())
+                .collect::<PreencodedTxBytes>()
+        });
+        let Block {
+            mut header,
+            mut body,
+        } = self.block;
+        header.hash = OnceCell::new();
+        for ommer in &mut body.ommers {
+            ommer.hash = OnceCell::new();
+            let _ = ommer.hash();
+        }
+        for tx in &mut body.transactions {
+            tx.seal_ignore_public_caches();
+        }
+        let tx_hashes: Arc<[H256]> = Arc::from(tx_hashes);
+        (
+            header,
+            VerifiedBlockBody {
+                body,
+                preencoded,
+                tx_hashes,
+                hashes_from_native_crypto: allow_cache,
+            },
+        )
+    }
+}
+
+impl Block {
+    /// Returns the canonical RLP-encoded byte length of this block strictly from current
+    /// transaction fields, ignoring any caller-writable `Transaction::cached_canonical` cells.
+    pub fn verified_rlp_length(&self) -> usize {
+        self.verified_rlp_length_with_tx_lengths(std::iter::repeat_n(
+            None,
+            self.body.transactions.len(),
+        ))
+    }
+
+    pub(crate) fn verified_rlp_length_with_tx_lengths(
+        &self,
+        precomputed_tx_canonical_lens: impl IntoIterator<Item = Option<usize>>,
+    ) -> usize {
+        let mut pre_iter = precomputed_tx_canonical_lens.into_iter();
+        let tx_payload_len: usize = self
+            .body
+            .transactions
+            .iter()
+            .map(|tx| tx.verified_rlp_length_from_canonical_len(pre_iter.next().flatten()))
+            .sum();
+        let mut payload_len = self.header.length()
+            + ethrex_rlp::encode::list_length(tx_payload_len)
+            + self.body.ommers.length();
+        if let Some(withdrawals) = &self.body.withdrawals {
+            payload_len += withdrawals.length();
+        }
+        ethrex_rlp::encode::list_length(payload_len)
     }
 }
 
@@ -266,6 +1093,40 @@ impl RLPEncode for BlockHeader {
             .encode_optional_field(&self.burned_fees)
             .finish();
     }
+
+    fn length(&self) -> usize {
+        let payload_len = self.parent_hash.length()
+            + self.ommers_hash.length()
+            + self.coinbase.length()
+            + self.state_root.length()
+            + self.transactions_root.length()
+            + self.receipts_root.length()
+            + self.logs_bloom.length()
+            + self.difficulty.length()
+            + self.number.length()
+            + self.gas_limit.length()
+            + self.gas_used.length()
+            + self.timestamp.length()
+            + self.extra_data.length()
+            + self.prev_randao.length()
+            + self.nonce.to_be_bytes().length()
+            + self.base_fee_per_gas.as_ref().map_or(0, RLPEncode::length)
+            + self.withdrawals_root.as_ref().map_or(0, RLPEncode::length)
+            + self.blob_gas_used.as_ref().map_or(0, RLPEncode::length)
+            + self.excess_blob_gas.as_ref().map_or(0, RLPEncode::length)
+            + self
+                .parent_beacon_block_root
+                .as_ref()
+                .map_or(0, RLPEncode::length)
+            + self.requests_hash.as_ref().map_or(0, RLPEncode::length)
+            + self
+                .block_access_list_hash
+                .as_ref()
+                .map_or(0, RLPEncode::length)
+            + self.slot_number.as_ref().map_or(0, RLPEncode::length)
+            + self.burned_fees.as_ref().map_or(0, RLPEncode::length);
+        ethrex_rlp::encode::list_length(payload_len)
+    }
 }
 
 impl RLPDecode for BlockHeader {
@@ -373,23 +1234,136 @@ impl BlockBody {
     }
 }
 
-pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Crypto) -> H256 {
+fn compute_verified_transactions_root(transactions: &[Transaction], crypto: &dyn Crypto) -> H256 {
+    if transactions.is_empty() {
+        return *crate::constants::EMPTY_TRIE_HASH;
+    }
+    let trie = ethrex_trie::OrderedTrie::new(transactions.len());
     #[cfg(feature = "rayon")]
-    if transactions.len() >= 64 {
-        let items: Vec<(Vec<u8>, Vec<u8>)> = transactions
+    let leaf_hashes: Vec<ethrex_trie::NodeHash> = if transactions.len() >= 64 {
+        transactions
             .par_iter()
             .enumerate()
-            .map(|(idx, tx)| (idx.encode_to_vec(), tx.encode_canonical_to_vec()))
-            .collect();
-        return Trie::compute_hash_from_unsorted_iter(items.into_iter(), crypto);
+            .map_init(
+                || Vec::with_capacity(256),
+                |leaf_buf, (idx, tx)| {
+                    let bytes = tx.verified_canonical_cow();
+                    trie.leaf_hash_into(idx, bytes.as_ref(), leaf_buf, crypto)
+                },
+            )
+            .collect()
+    } else {
+        let mut leaf_buf = Vec::with_capacity(256);
+        transactions
+            .iter()
+            .enumerate()
+            .map(|(idx, tx)| {
+                let bytes = tx.verified_canonical_cow();
+                trie.leaf_hash_into(idx, bytes.as_ref(), &mut leaf_buf, crypto)
+            })
+            .collect()
+    };
+    #[cfg(not(feature = "rayon"))]
+    let leaf_hashes: Vec<ethrex_trie::NodeHash> = {
+        let mut leaf_buf = Vec::with_capacity(256);
+        transactions
+            .iter()
+            .enumerate()
+            .map(|(idx, tx)| {
+                let bytes = tx.verified_canonical_cow();
+                trie.leaf_hash_into(idx, bytes.as_ref(), &mut leaf_buf, crypto)
+            })
+            .collect()
+    };
+    trie.root(&leaf_hashes, crypto)
+}
+
+fn validate_block_body_verified(
+    block_header: &BlockHeader,
+    block_body: &BlockBody,
+    crypto: &dyn Crypto,
+) -> Result<(), InvalidBlockBodyError> {
+    let computed_tx_root = compute_verified_transactions_root(&block_body.transactions, crypto);
+
+    if block_header.transactions_root != computed_tx_root {
+        return Err(InvalidBlockBodyError::TransactionsRootNotMatch);
     }
-    let iter = transactions.iter().enumerate().map(|(idx, tx)| {
-        // Key: RLP(tx_index)
-        // Value: tx_type || RLP(tx)  if tx_type != 0
-        //                   RLP(tx)  else
-        (idx.encode_to_vec(), tx.encode_canonical_to_vec())
-    });
-    Trie::compute_hash_from_unsorted_iter(iter, crypto)
+
+    if !block_body.ommers.is_empty() {
+        return Err(InvalidBlockBodyError::OmmersIsNotEmpty);
+    }
+
+    match (block_header.withdrawals_root, &block_body.withdrawals) {
+        (Some(withdrawals_root), Some(withdrawals)) => {
+            let computed_withdrawals_root = compute_withdrawals_root(withdrawals, crypto);
+            if withdrawals_root != computed_withdrawals_root {
+                return Err(InvalidBlockBodyError::WithdrawalsRootNotMatch);
+            }
+        }
+        (None, None) => {}
+        _ => return Err(InvalidBlockBodyError::WithdrawalsRootNotMatch),
+    }
+
+    Ok(())
+}
+
+pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Crypto) -> H256 {
+    compute_verified_transactions_root(transactions, crypto)
+}
+
+/// Computes the ordered transactions trie root for `transactions` while also returning each
+/// transaction's verified canonical EIP-2718 bytes (`Bytes`) in block order, so payload builders
+/// can assemble `ExecutionPayload` responses without a second RLP encoding pass (including for
+/// legacy, frame, and unseeded typed transactions).
+pub fn compute_transactions_root_and_encoded(
+    transactions: &[Transaction],
+    crypto: &dyn Crypto,
+) -> (H256, Vec<Bytes>) {
+    if transactions.is_empty() {
+        return (*crate::constants::EMPTY_TRIE_HASH, Vec::new());
+    }
+    let trie = ethrex_trie::OrderedTrie::new(transactions.len());
+    #[cfg(feature = "rayon")]
+    let (leaf_hashes, encoded): (Vec<ethrex_trie::NodeHash>, Vec<Bytes>) =
+        if transactions.len() >= 64 {
+            transactions
+                .par_iter()
+                .enumerate()
+                .map_init(
+                    || Vec::with_capacity(256),
+                    |leaf_buf, (idx, tx)| {
+                        let bytes = tx.verified_canonical_bytes();
+                        let leaf = trie.leaf_hash_into(idx, bytes.as_ref(), leaf_buf, crypto);
+                        (leaf, bytes)
+                    },
+                )
+                .unzip()
+        } else {
+            let mut leaf_buf = Vec::with_capacity(256);
+            transactions
+                .iter()
+                .enumerate()
+                .map(|(idx, tx)| {
+                    let bytes = tx.verified_canonical_bytes();
+                    let leaf = trie.leaf_hash_into(idx, bytes.as_ref(), &mut leaf_buf, crypto);
+                    (leaf, bytes)
+                })
+                .unzip()
+        };
+    #[cfg(not(feature = "rayon"))]
+    let (leaf_hashes, encoded): (Vec<ethrex_trie::NodeHash>, Vec<Bytes>) = {
+        let mut leaf_buf = Vec::with_capacity(256);
+        transactions
+            .iter()
+            .enumerate()
+            .map(|(idx, tx)| {
+                let bytes = tx.verified_canonical_bytes();
+                let leaf = trie.leaf_hash_into(idx, bytes.as_ref(), &mut leaf_buf, crypto);
+                (leaf, bytes)
+            })
+            .unzip()
+    };
+    (trie.root(&leaf_hashes, crypto), encoded)
 }
 
 pub fn compute_receipts_root(receipts: &[Receipt], crypto: &dyn Crypto) -> H256 {
@@ -528,6 +1502,79 @@ pub fn compute_withdrawals_root(withdrawals: &[Withdrawal], crypto: &dyn Crypto)
     trie.root(&leaf_hashes, crypto)
 }
 
+struct VerifiedTransactionRlp<'a>(&'a Transaction, Option<&'a [u8]>);
+
+impl RLPEncode for VerifiedTransactionRlp<'_> {
+    fn encode(&self, buf: &mut dyn bytes::BufMut) {
+        self.0.encode_verified_rlp(self.1, buf);
+    }
+
+    fn length(&self) -> usize {
+        self.0.verified_rlp_length(self.1)
+    }
+}
+
+impl BlockBody {
+    /// Crate-private encoder used ONLY by sealed [`DecodedBlock`] and [`SealedBlock`] on their
+    /// own locked-in transactions and private canonical encodings.
+    fn encode_verified_with_private_canonical(
+        &self,
+        precomputed_tx_canonical: &[Option<&[u8]>],
+    ) -> Vec<u8> {
+        let wrapped: Vec<VerifiedTransactionRlp<'_>> = self
+            .transactions
+            .iter()
+            .enumerate()
+            .map(|(idx, tx)| {
+                let pre = precomputed_tx_canonical.get(idx).copied().flatten();
+                VerifiedTransactionRlp(tx, pre)
+            })
+            .collect();
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf)
+            .encode_field(&wrapped)
+            .encode_field(&self.ommers)
+            .encode_optional_field(&self.withdrawals)
+            .finish();
+        buf
+    }
+
+    /// Encodes this block body into canonical RLP bytes strictly from current transaction fields
+    /// (ignoring caller-writable `Transaction::cached_canonical` cells).
+    pub fn encode_verified_to_vec(&self) -> Vec<u8> {
+        self.encode_verified_with_private_canonical(&[])
+    }
+
+    /// Encodes this block body into canonical RLP bytes AND computes each transaction's matching
+    /// verified hash in a single field-derived pass (strictly ignoring caller-writable
+    /// `cached_canonical` and `inner_hash` cells) so persisted bodies and transaction-location
+    /// indexes can never diverge.
+    pub fn encode_verified_and_tx_hashes(&self, crypto: &dyn Crypto) -> (Vec<u8>, Vec<H256>) {
+        let mut canonicals: Vec<Option<Vec<u8>>> = Vec::with_capacity(self.transactions.len());
+        let mut tx_hashes: Vec<H256> = Vec::with_capacity(self.transactions.len());
+        for tx in &self.transactions {
+            match tx {
+                Transaction::LegacyTransaction(_) => {
+                    tx_hashes.push(tx.verified_canonical_hash(crypto));
+                    canonicals.push(None);
+                }
+                Transaction::PrivilegedL2Transaction(priv_tx) => {
+                    tx_hashes.push(priv_tx.get_privileged_hash().unwrap_or_default());
+                    canonicals.push(Some(tx.encode_verified_canonical_to_vec()));
+                }
+                _ => {
+                    let canonical = tx.encode_verified_canonical_to_vec();
+                    tx_hashes.push(H256(crypto.keccak256(&canonical)));
+                    canonicals.push(Some(canonical));
+                }
+            }
+        }
+        let pre: Vec<Option<&[u8]>> = canonicals.iter().map(|c| c.as_deref()).collect();
+        let body_bytes = self.encode_verified_with_private_canonical(&pre);
+        (body_bytes, tx_hashes)
+    }
+}
+
 impl RLPEncode for BlockBody {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
         Encoder::new(buf)
@@ -605,6 +1652,14 @@ impl RLPEncode for Withdrawal {
             .encode_field(&self.address)
             .encode_field(&self.amount)
             .finish();
+    }
+
+    fn length(&self) -> usize {
+        let payload_len = self.index.length()
+            + self.validator_index.length()
+            + self.address.length()
+            + self.amount.length();
+        ethrex_rlp::encode::list_length(payload_len)
     }
 }
 
@@ -887,7 +1942,8 @@ pub fn validate_block_header(
     Ok(())
 }
 
-/// Validates that the body matches with the header
+/// Validates that the body matches with the header, computing `transactions_root` directly from
+/// current transaction fields (never trusting caller-writable `cached_canonical` cells).
 pub fn validate_block_body(
     block_header: &BlockHeader,
     block_body: &BlockBody,
@@ -896,32 +1952,7 @@ pub fn validate_block_body(
     // Validates that:
     //  - Transactions root and withdrawals root matches with the header
     //  - Ommers is empty -> https://eips.ethereum.org/EIPS/eip-3675
-    let computed_tx_root = compute_transactions_root(&block_body.transactions, crypto);
-
-    if block_header.transactions_root != computed_tx_root {
-        return Err(InvalidBlockBodyError::TransactionsRootNotMatch);
-    }
-
-    if !block_body.ommers.is_empty() {
-        return Err(InvalidBlockBodyError::OmmersIsNotEmpty);
-    }
-
-    match (block_header.withdrawals_root, &block_body.withdrawals) {
-        (Some(withdrawals_root), Some(withdrawals)) => {
-            let computed_withdrawals_root = compute_withdrawals_root(withdrawals, crypto);
-            if withdrawals_root != computed_withdrawals_root {
-                return Err(InvalidBlockBodyError::WithdrawalsRootNotMatch);
-            }
-        }
-        // Post-Shanghai, the withdrawals field must be present in the body even when
-        // empty. A body that omits it is malformed, regardless of the header's
-        // withdrawals_root — geth ("missing withdrawals in block body"), reth,
-        // nethermind, erigon and besu all reject this shape.
-        (None, None) => {}
-        _ => return Err(InvalidBlockBodyError::WithdrawalsRootNotMatch),
-    }
-
-    Ok(())
+    validate_block_body_verified(block_header, block_body, crypto)
 }
 
 /// Normalizes a legacy post-Shanghai body shape produced by older ethrex versions,

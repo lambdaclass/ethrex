@@ -249,6 +249,28 @@ pub struct TxReads {
     pub cold_checked_addresses: SeededHashSet<Address>,
     /// Block-header environment fields read via `COINBASE`, `TIMESTAMP`, `PREVRANDAO`, or `GASLIMIT`.
     pub env: BlockEnvReads,
+    /// Historical `(block_number -> block_hash)` map observed via `BLOCKHASH`, validated
+    /// unconditionally on replay against `db.store.get_block_hash(number)`.
+    pub block_hashes: SeededHashMap<u64, H256>,
+    /// Set if the same block height returned two distinct hashes during a single capture
+    /// (possible on a non-snapshot custom `Database`), marking the capture ineligible for replay.
+    pub inconsistent_block_hash_read: bool,
+}
+
+impl TxReads {
+    #[inline]
+    pub fn observe_block_hash(&mut self, number: u64, _current_block_number: u64, hash: H256) {
+        match self.block_hashes.entry(number) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(hash);
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                if *entry.get() != hash {
+                    self.inconsistent_block_hash_read = true;
+                }
+            }
+        }
+    }
 }
 
 /// Accounts and storage slots mutated during a transaction, recorded as flat append-only
