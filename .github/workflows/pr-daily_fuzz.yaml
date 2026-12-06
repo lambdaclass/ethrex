@@ -225,6 +225,10 @@ jobs:
     defaults:
       run:
         working-directory: fuzz
+        # An explicit `bash` runs with pipefail; the default shell does not, so
+        # `cargo fuzz run ... | tee fuzz.log` would report tee's status and every
+        # planted bug would read as "not found".
+        shell: bash
     steps:
       - name: Checkout sources
         uses: actions/checkout@v6.1.0
