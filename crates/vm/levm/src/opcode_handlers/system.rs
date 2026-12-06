@@ -121,7 +121,12 @@ impl OpcodeHandler for OpCallHandler {
                 return Err(err.into());
             }
             vm.substate.add_accessed_address(auth_address);
-            Some(vm.db.get_account_code(auth_address)?.clone())
+            Some(eip7702_delegate_code(
+                vm.db,
+                auth_address,
+                vm.env.config.fork,
+                vm.vm_type,
+            )?)
         } else {
             callee_code
         };
@@ -300,7 +305,12 @@ impl OpcodeHandler for OpCallCodeHandler {
                 return Err(err.into());
             }
             vm.substate.add_accessed_address(auth_address);
-            Some(vm.db.get_account_code(auth_address)?.clone())
+            Some(eip7702_delegate_code(
+                vm.db,
+                auth_address,
+                vm.env.config.fork,
+                vm.vm_type,
+            )?)
         } else {
             target_code
         };
@@ -424,7 +434,12 @@ impl OpcodeHandler for OpDelegateCallHandler {
                 return Err(err.into());
             }
             vm.substate.add_accessed_address(auth_address);
-            Some(vm.db.get_account_code(auth_address)?.clone())
+            Some(eip7702_delegate_code(
+                vm.db,
+                auth_address,
+                vm.env.config.fork,
+                vm.vm_type,
+            )?)
         } else {
             target_code
         };
@@ -544,7 +559,12 @@ impl OpcodeHandler for OpStaticCallHandler {
                 return Err(err.into());
             }
             vm.substate.add_accessed_address(auth_address);
-            Some(vm.db.get_account_code(auth_address)?.clone())
+            Some(eip7702_delegate_code(
+                vm.db,
+                auth_address,
+                vm.env.config.fork,
+                vm.vm_type,
+            )?)
         } else {
             target_code
         };
