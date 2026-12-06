@@ -1555,10 +1555,12 @@ impl Blockchain {
         skip_all,
         fields(namespace = "block_execution")
     )]
+    #[allow(clippy::too_many_arguments)]
     fn execute_block_pipeline(
         &self,
         block: &Block,
         parent_header: &BlockHeader,
+        parent_trie_ctx: TrieReadContext,
         vm: &mut Evm,
         bal: Option<Arc<BlockAccessList>>,
         collect_witness: bool,
@@ -2153,6 +2155,7 @@ impl Blockchain {
                                     .handle_merkleization_bal_from_updates(
                                         prepared,
                                         parent_header_ref,
+                                        Some(parent_trie_ctx),
                                         flat_state_active,
                                         block_cache_ref,
                                         cache_commit_gen,
@@ -2162,6 +2165,7 @@ impl Blockchain {
                             Some(rx) => self.handle_merkleization(
                                 rx,
                                 parent_header_ref,
+                                Some(parent_trie_ctx),
                                 queue_length_ref,
                                 max_queue_length_ref,
                                 collect_witness,
@@ -2412,6 +2416,7 @@ impl Blockchain {
         &self,
         rx: Receiver<Vec<AccountUpdate>>,
         parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
         queue_length: &AtomicUsize,
         max_queue_length: &mut usize,
         collect_witness: bool,
@@ -2423,6 +2428,7 @@ impl Blockchain {
         self.handle_merkleization_inner(
             rx,
             parent_header,
+            preopened_ctx,
             queue_length,
             max_queue_length,
             collect_witness,
@@ -2440,6 +2446,7 @@ impl Blockchain {
         &self,
         rx: Receiver<Vec<AccountUpdate>>,
         parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
         queue_length: &AtomicUsize,
         max_queue_length: &mut usize,
         collect_witness: bool,
@@ -2450,7 +2457,13 @@ impl Blockchain {
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Result<StreamingMerkleOutput, StoreError> {
         let parent_state_root = parent_header.state_root;
-        let trie_ctx = self.storage.open_trie_read_context(parent_state_root)?;
+        let trie_ctx = match preopened_ctx {
+            Some(ctx) => {
+                debug_assert_eq!(ctx.state_root(), parent_state_root);
+                ctx
+            }
+            None => self.storage.open_trie_read_context(parent_state_root)?,
+        };
 
         // Create 16 worker channels (crossbeam for select! support)
         let mut workers_tx = Vec::with_capacity(16);
@@ -2609,25 +2622,24 @@ impl Blockchain {
 
                     for (index, (update, has_code)) in batch.iter().zip(update_has_code).enumerate()
                     {
-                        let (hashed_address, parent_state) = match hashed_address_cache
-                            .entry(update.address)
-                        {
-                            Entry::Occupied(e) => (*e.get(), None),
-                            Entry::Vacant(e) => {
-                                let hashed = keccak(update.address);
-                                e.insert(hashed);
-                                (
-                                    hashed,
-                                    ethrex_vm::backends::LevmDatabase::cached_account_state(
-                                        block_cache,
-                                        update.address,
+                        let (hashed_address, parent_state) =
+                            match hashed_address_cache.entry(update.address) {
+                                Entry::Occupied(e) => (*e.get(), None),
+                                Entry::Vacant(e) => {
+                                    let hashed = keccak(update.address);
+                                    e.insert(hashed);
+                                    (
+                                        hashed,
+                                        ethrex_vm::backends::LevmDatabase::cached_account_state(
+                                            block_cache,
+                                            update.address,
+                                        )
+                                        .filter(|_| {
+                                            trie_ctx.live_reads_consistent_since(cache_commit_gen)
+                                        }),
                                     )
-                                    .filter(|_| {
-                                        trie_ctx.live_reads_consistent_since(cache_commit_gen)
-                                    }),
-                                )
-                            }
-                        };
+                                }
+                            };
 
                         let (info, storage) = if update.removed {
                             (Some(Default::default()), ProcessAccountStorage::Empty)
@@ -2662,25 +2674,24 @@ impl Blockchain {
                     }
                 } else {
                     for update in updates {
-                        let (hashed_address, parent_state) = match hashed_address_cache
-                            .entry(update.address)
-                        {
-                            Entry::Occupied(e) => (*e.get(), None),
-                            Entry::Vacant(e) => {
-                                let hashed = keccak(update.address);
-                                e.insert(hashed);
-                                (
-                                    hashed,
-                                    ethrex_vm::backends::LevmDatabase::cached_account_state(
-                                        block_cache,
-                                        update.address,
+                        let (hashed_address, parent_state) =
+                            match hashed_address_cache.entry(update.address) {
+                                Entry::Occupied(e) => (*e.get(), None),
+                                Entry::Vacant(e) => {
+                                    let hashed = keccak(update.address);
+                                    e.insert(hashed);
+                                    (
+                                        hashed,
+                                        ethrex_vm::backends::LevmDatabase::cached_account_state(
+                                            block_cache,
+                                            update.address,
+                                        )
+                                        .filter(|_| {
+                                            trie_ctx.live_reads_consistent_since(cache_commit_gen)
+                                        }),
                                     )
-                                    .filter(|_| {
-                                        trie_ctx.live_reads_consistent_since(cache_commit_gen)
-                                    }),
-                                )
-                            }
-                        };
+                                }
+                            };
 
                         let (info, code, storage) = if update.removed {
                             (Some(Default::default()), None, ProcessAccountStorage::Empty)
@@ -2867,10 +2878,12 @@ impl Blockchain {
         skip_all,
         fields(namespace = "block_execution")
     )]
+    #[allow(clippy::too_many_arguments)]
     fn handle_merkleization_bal_from_updates(
         &self,
         prepared: SeededHashMap<Address, BalSynthesisItem>,
         parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
         report_storage_roots: bool,
         block_cache: &CachingDatabase,
         cache_commit_gen: u64,
@@ -2878,6 +2891,7 @@ impl Blockchain {
         self.handle_merkleization_bal_from_updates_inner(
             prepared,
             parent_header,
+            preopened_ctx,
             report_storage_roots,
             block_cache,
             cache_commit_gen,
@@ -2886,10 +2900,12 @@ impl Blockchain {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_merkleization_bal_from_updates_inner(
         &self,
         prepared: SeededHashMap<Address, BalSynthesisItem>,
         parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
         report_storage_roots: bool,
         block_cache: &CachingDatabase,
         cache_commit_gen: u64,
@@ -2902,7 +2918,13 @@ impl Blockchain {
         // is unchanged.
         const STORAGE_SHARD_THRESHOLD: usize = 2048;
         let parent_state_root = parent_header.state_root;
-        let trie_ctx = self.storage.open_trie_read_context(parent_state_root)?;
+        let trie_ctx = match preopened_ctx {
+            Some(ctx) => {
+                debug_assert_eq!(ctx.state_root(), parent_state_root);
+                ctx
+            }
+            None => self.storage.open_trie_read_context(parent_state_root)?,
+        };
 
         // Batch-hash addresses via SIMD Keccak-256. Bytecode updates are collected in
         // Stage C from the shard workers' existing parent state-trie reads so no extra
@@ -3641,12 +3663,35 @@ impl Blockchain {
         parent_header: BlockHeader,
         logger: &DatabaseLogger,
     ) -> Result<ExecutionWitness, ChainError> {
-        // Get state at previous block
-        let trie = self
-            .storage
-            .state_trie(parent_header.hash())
-            .map_err(|_| ChainError::ParentStateNotFound)?
-            .ok_or(ChainError::ParentStateNotFound)?;
+        self.generate_witness_from_account_updates_inner(
+            account_updates,
+            block,
+            parent_header,
+            logger,
+            None,
+        )
+    }
+
+    fn generate_witness_from_account_updates_inner(
+        &self,
+        account_updates: Vec<AccountUpdate>,
+        block: &Block,
+        parent_header: BlockHeader,
+        logger: &DatabaseLogger,
+        trie_ctx: Option<&TrieReadContext>,
+    ) -> Result<ExecutionWitness, ChainError> {
+        // Get state at previous block (reusing the pinned execution/merkleization snapshot when
+        // provided so a competing canonical flush mid-block cannot invalidate witness reads).
+        let trie = match trie_ctx {
+            Some(ctx) => ctx
+                .open_state_trie()
+                .map_err(|_| ChainError::ParentStateNotFound)?,
+            None => self
+                .storage
+                .state_trie(parent_header.hash())
+                .map_err(|_| ChainError::ParentStateNotFound)?
+                .ok_or(ChainError::ParentStateNotFound)?,
+        };
         let initial_state_root = trie.hash_no_commit(&NativeCrypto);
 
         let (trie_witness, trie) = TrieLogger::open_trie(trie);
@@ -3702,24 +3747,50 @@ impl Blockchain {
             .iter()
         {
             // Access the account from the state trie to record the nodes used to access it
-            trie.get(&hash_address(account)).map_err(|_e| {
+            let encoded_account = trie.get(&hash_address(account)).map_err(|_e| {
                 ChainError::WitnessGeneration("Failed to access account from trie".to_string())
             })?;
-            // Get storage trie at before updates
-            if !acc_keys.is_empty()
-                && let Ok(Some(storage_trie)) =
-                    self.storage.storage_trie(parent_header.hash(), *account)
-            {
-                let (storage_trie_witness, storage_trie) = TrieLogger::open_trie(storage_trie);
-                // Access all the keys
-                for storage_key in acc_keys {
-                    let hashed_key = hash_key(storage_key);
-                    storage_trie.get(&hashed_key).map_err(|_e| {
-                        ChainError::WitnessGeneration("Failed to access storage key".to_string())
-                    })?;
+            // Get storage trie before updates (from the shared pinned context when available)
+            if !acc_keys.is_empty() {
+                let storage_trie = match trie_ctx {
+                    Some(ctx) => match encoded_account {
+                        Some(encoded) => {
+                            let acct_state = AccountState::decode(&encoded).map_err(|_e| {
+                                ChainError::WitnessGeneration(
+                                    "Failed to decode account state".to_string(),
+                                )
+                            })?;
+                            Some(
+                                ctx.open_storage_trie(keccak(account), acct_state.storage_root)
+                                    .map_err(|_e| {
+                                        ChainError::WitnessGeneration(
+                                            "Failed to open storage trie".to_string(),
+                                        )
+                                    })?,
+                            )
+                        }
+                        None => None,
+                    },
+                    None => self
+                        .storage
+                        .storage_trie(parent_header.hash(), *account)
+                        .ok()
+                        .flatten(),
+                };
+                if let Some(storage_trie) = storage_trie {
+                    let (storage_trie_witness, storage_trie) = TrieLogger::open_trie(storage_trie);
+                    // Access all the keys
+                    for storage_key in acc_keys {
+                        let hashed_key = hash_key(storage_key);
+                        storage_trie.get(&hashed_key).map_err(|_e| {
+                            ChainError::WitnessGeneration(
+                                "Failed to access storage key".to_string(),
+                            )
+                        })?;
+                    }
+                    // Store the tries to reuse when applying account updates
+                    used_storage_tries.insert(*account, (storage_trie_witness, storage_trie));
                 }
-                // Store the tries to reuse when applying account updates
-                used_storage_tries.insert(*account, (storage_trie_witness, storage_trie));
             }
         }
 
@@ -3741,11 +3812,13 @@ impl Blockchain {
         }
 
         // Apply account updates to the trie recording all the necessary nodes to do so
-        let (storage_tries_after_update, _account_updates_list) =
-            self.storage.apply_account_updates_from_trie_with_witness(
+        let (storage_tries_after_update, _account_updates_list) = self
+            .storage
+            .apply_account_updates_from_trie_with_witness_in_ctx(
                 trie,
                 &account_updates,
                 used_storage_tries,
+                trie_ctx,
             )?;
 
         for (address, (witness, _storage_trie)) in storage_tries_after_update {
@@ -4172,14 +4245,29 @@ impl Blockchain {
         let should_store_witness = self.options.precompute_witnesses && self.is_synced();
         let collect_witness = should_store_witness || force_witness;
 
+        // Pin an extendable parent state snapshot ONCE before execution and share it across
+        // execution (`StoreVmDatabase::from_state_view`), merkleization (`TrieReadContext`), and
+        // witness generation. If the parent state is absent, orphaned, or an unextendable
+        // empty-root fork over non-empty disk, return `ChainError::ParentStateNotFound`; once
+        // pinned, every pipeline stage reads the exact same consistent snapshot regardless of
+        // subsequent flushes.
+        let parent_state_view = Arc::new(
+            self.storage
+                .extendable_state_view(parent_state_root)?
+                .ok_or(ChainError::ParentStateNotFound)?,
+        );
+        let parent_trie_ctx = parent_state_view.trie_read_context();
+        let witness_trie_ctx = collect_witness.then(|| parent_trie_ctx.clone());
+
         let (mut vm, logger) = if collect_witness {
             // If witness pre-generation is enabled, we wrap the db with a logger
             // to track state access (block hashes, storage keys, codes) during execution
             // avoiding the need to re-execute the block later.
-            let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::new_with_unshared_state_view(
+            let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::from_state_view(
                 self.storage.clone(),
                 parent_header.clone(),
-            )?);
+                parent_state_view,
+            ));
 
             let logger = Arc::new(DatabaseLogger::new(Arc::new(vm_db)));
 
@@ -4198,10 +4286,11 @@ impl Blockchain {
             attach_stateless_validator(&mut vm);
             (vm, Some(logger))
         } else {
-            let vm_db = StoreVmDatabase::new_with_unshared_state_view(
+            let vm_db = StoreVmDatabase::from_state_view(
                 self.storage.clone(),
                 parent_header.clone(),
-            )?;
+                parent_state_view,
+            );
             let vm = self.new_evm(vm_db)?;
             (vm, None)
         };
@@ -4222,6 +4311,7 @@ impl Blockchain {
             self.execute_block_pipeline(
                 &block,
                 &parent_header,
+                parent_trie_ctx,
                 &mut vm,
                 bal,
                 collect_witness,
@@ -4237,26 +4327,38 @@ impl Blockchain {
         );
         let block_hash = block.hash();
 
+        // Validate the computed state root and re-check parent extendability BEFORE generating or
+        // persisting any witness/BAL artifacts so neither an invalid block nor a block whose parent
+        // detached mid-flight can ever publish cached artifacts into storage.
+        validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
+        if !self.storage.can_extend_state_root(parent_state_root)? {
+            return Err(ChainError::ParentStateNotFound);
+        }
+
         let mut witness = None;
+        let mut generated_witness_to_store = None;
         if let Some(logger) = logger
             && let Some(account_updates) = accumulated_updates
         {
-            let block_hash = block.hash();
-            let generated_witness = self.generate_witness_from_account_updates(
+            let generated_witness = self.generate_witness_from_account_updates_inner(
                 account_updates,
                 &block,
                 parent_header,
                 &logger,
+                witness_trie_ctx.as_ref(),
             )?;
+            // Re-check parent extendability after witness generation before persisting any
+            // artifact or staging the block.
+            if !self.storage.can_extend_state_root(parent_state_root)? {
+                return Err(ChainError::ParentStateNotFound);
+            }
             match (should_store_witness, force_witness) {
                 (true, true) => {
                     witness = Some(generated_witness.clone());
-                    self.storage
-                        .store_witness(block_hash, block_number, generated_witness)?;
+                    generated_witness_to_store = Some(generated_witness);
                 }
                 (true, false) => {
-                    self.storage
-                        .store_witness(block_hash, block_number, generated_witness)?;
+                    generated_witness_to_store = Some(generated_witness);
                 }
                 (false, true) => {
                     witness = Some(generated_witness);
@@ -4265,29 +4367,28 @@ impl Blockchain {
             }
         };
 
-        // Store the block's BAL so peers can request it later without re-execution.
-        // On the parallel Amsterdam validation path the BAL is supplied via the header
-        // and `produced_bal` is None, so fall back to the validated incoming `bal`.
-        // Pre-Amsterdam blocks have no BAL on either source, so nothing is stored.
-        // Encode the BAL once: the same bytes are written to storage and sized for
-        // the metric below, instead of encoding (and re-sorting) it a second time
-        // just to measure it.
+        // Store any validated witness BEFORE staging the block (matching baseline error timing so
+        // a witness serialization/DB failure fails before staging block data or queuing trie
+        // updates).
+        if let Some(w) = generated_witness_to_store {
+            self.storage.store_witness(block_hash, block_number, w)?;
+        }
+
+        // Pre-compute and persist the validated BAL before `block` is moved into storage.
         let effective_bal = self
             .storage
             .get_chain_config()
             .is_amsterdam_activated(block.header.timestamp)
             .then(|| produced_bal.as_ref().or(input_bal.as_deref()))
             .flatten();
-        let mut _bal_size_bytes = 0usize;
-        if let Some(bal) = effective_bal {
-            let encoded = bal.encode_to_vec();
-            _bal_size_bytes = encoded.len();
-            if let Err(err) = self
+        let encoded_bal = effective_bal.map(RLPEncode::encode_to_vec);
+        let _bal_size_bytes = encoded_bal.as_ref().map_or(0, Vec::len);
+        if let Some(encoded) = encoded_bal
+            && let Err(err) = self
                 .storage
                 .store_block_access_list_encoded(block_hash, encoded)
-            {
-                warn!("Failed to store block access list for block {block_hash}: {err}");
-            }
+        {
+            warn!("Failed to store block access list for block {block_hash}: {err}");
         }
 
         let result = self.store_block_with_depth_and_parent_root(
@@ -6247,7 +6348,8 @@ fn collapse_root_node(
     Ok(Some(collapsed))
 }
 
-/// Collect the state trie shard and send results.
+/// Collect the state trie shard, append flat-KV leaf tombstones for any pre-block storage slots
+/// wiped by `removed` / `removed_storage` and not re-inserted, and send results.
 #[allow(clippy::too_many_arguments)]
 fn collect_and_send(
     index: u8,
@@ -6507,6 +6609,7 @@ struct SubtrieTestCounters {
     local_idle_flushes: AtomicUsize,
     sharded_idle_flushes: AtomicUsize,
     sharded_threshold_flushes: AtomicUsize,
+    sharded_slots_buffered: AtomicUsize,
     warming_wait_timeouts: AtomicUsize,
     cached_parent_hits: AtomicUsize,
     state_trie_fallbacks: AtomicUsize,
@@ -7001,6 +7104,12 @@ fn handle_subtrie_inner(
                     .entry(prefix)
                     .or_insert_with(|| (storage_root, Vec::new()));
                 buf.1.push((key, value));
+                #[cfg(test)]
+                if let Some(counters) = test_counters {
+                    counters
+                        .sharded_slots_buffered
+                        .fetch_add(1, Ordering::Release);
+                }
                 if buf.1.len() >= flush_cap {
                     let _permit = exec_gate.and_then(|g| g.acquire());
                     let (root, slots) = storage_buffer
@@ -7885,6 +7994,7 @@ mod tests {
             .handle_merkleization(
                 rx1,
                 &genesis_header,
+                None,
                 &q1,
                 &mut max_q1,
                 false,
@@ -7913,6 +8023,7 @@ mod tests {
             .handle_merkleization(
                 rx2,
                 &genesis_header,
+                None,
                 &q2,
                 &mut max_q2,
                 false,
@@ -7929,6 +8040,7 @@ mod tests {
             .handle_merkleization_bal_from_updates(
                 synthesized,
                 &genesis_header,
+                None,
                 true,
                 &test_cache,
                 test_commit_gen,
@@ -7982,6 +8094,7 @@ mod tests {
             .handle_merkleization(
                 rx3,
                 &genesis_header,
+                None,
                 &q3,
                 &mut max_q3,
                 false,
@@ -8008,6 +8121,7 @@ mod tests {
             .handle_merkleization(
                 rx4,
                 &genesis_header,
+                None,
                 &q4,
                 &mut max_q4,
                 false,
@@ -8024,6 +8138,7 @@ mod tests {
             .handle_merkleization_bal_from_updates(
                 synth_set_clear,
                 &genesis_header,
+                None,
                 true,
                 &test_cache,
                 test_commit_gen,
@@ -8082,6 +8197,7 @@ mod tests {
             .handle_merkleization(
                 rx5,
                 &genesis_header,
+                None,
                 &q5,
                 &mut max_q5,
                 false,
@@ -8101,6 +8217,7 @@ mod tests {
             .handle_merkleization(
                 rx6,
                 &genesis_header,
+                None,
                 &q6,
                 &mut max_q6,
                 false,
@@ -8117,6 +8234,7 @@ mod tests {
             .handle_merkleization_bal_from_updates(
                 synth_rt,
                 &genesis_header,
+                None,
                 true,
                 &test_cache,
                 test_commit_gen,
@@ -8233,6 +8351,7 @@ mod tests {
             .handle_merkleization(
                 rx,
                 &genesis_header,
+                None,
                 &queue_length,
                 &mut max_queue,
                 false,
@@ -8447,10 +8566,15 @@ mod tests {
         let seed_batch = store
             .apply_account_updates_from_trie_batch(&mut seed_trie, &seed_updates)
             .expect("seed batch");
-        let mut parent_header = genesis_header.clone();
-        parent_header.parent_hash = genesis_header.hash();
-        parent_header.number = 1;
-        parent_header.state_root = seed_batch.state_trie_hash;
+        let parent_header = BlockHeader {
+            parent_hash: genesis_header.hash(),
+            number: 1,
+            state_root: seed_batch.state_trie_hash,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(parent_header.hash(), genesis_header.hash());
         let parent_block = Block::new(parent_header.clone(), Default::default());
         store
             .store_block_updates_with_parent_state_root(
@@ -8466,6 +8590,48 @@ mod tests {
                 genesis_header.state_root,
             )
             .expect("persist seed state");
+        // Flush `parent_header.state_root` to disk and deterministically wait for the flat-KV
+        // generator to finish sweeping it, so every pre-wipe account and storage slot (`1..=6` on
+        // `0x23..=0x27, 0x2b`) is genuinely populated in `ACCOUNT_FLATKEYVALUE` /
+        // `STORAGE_FLATKEYVALUE` before we test post-flush direct and `StateView` reads below.
+        let seed_flush_header = BlockHeader {
+            parent_hash: parent_header.hash(),
+            number: 2,
+            state_root: parent_header.state_root,
+            gas_limit: parent_header.gas_limit,
+            timestamp: parent_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(seed_flush_header.hash(), parent_header.hash());
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    blocks: vec![Block::new(seed_flush_header.clone(), Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                parent_header.state_root,
+            )
+            .expect("flush seed state to disk");
+        // `commit_to_disk` above already sent `Continue` to the FKV generator; wait until BOTH the
+        // durable `[0xff]` marker AND the in-memory `last_written` frontier are published so
+        // direct and `StateView` reads below deterministically take the flat-KV fast path.
+        let fkv_deadline = Instant::now() + Duration::from_secs(2);
+        while !store
+            .flatkeyvalue_fully_generated()
+            .expect("check FKV generator status")
+            || store.last_written().expect("read FKV frontier").first() != Some(&0xff)
+        {
+            assert!(
+                Instant::now() < fkv_deadline,
+                "timed out waiting for FKV generator to finish sweeping seed state"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         // Install trie layer so `open_trie_read_context(parent_header.state_root)` sees it.
         let mut parent_trie = store
             .open_state_trie(parent_header.state_root)
@@ -8762,6 +8928,7 @@ mod tests {
             .handle_merkleization_inner(
                 rx,
                 &parent_header,
+                None,
                 &queue_length,
                 &mut max_q,
                 false,
@@ -8814,12 +8981,45 @@ mod tests {
         }
         assert!(reported_map.is_empty(), "unexpected extra storage roots");
 
-        // 3. No duplicate state-trie paths emitted (Item 4: no mid-block pre-collect bloat).
+        // 3. No duplicate state-trie paths emitted (Item 4: no mid-block pre-collect bloat),
+        // and explicit flat-KV leaf tombstones ARE emitted for removed accounts and zeroed slots.
         let mut seen_state_paths: FxHashSet<&Nibbles> = FxHashSet::default();
         for (nib, _) in &streamed.state_updates {
             assert!(
                 seen_state_paths.insert(nib),
                 "duplicate state_updates node emitted for path {nib:?}"
+            );
+        }
+        let h26_nib = Nibbles::from_bytes(keccak(addr(0x26)).as_bytes());
+        assert!(
+            streamed
+                .state_updates
+                .iter()
+                .any(|(nib, val)| *nib == h26_nib && val.is_empty()),
+            "removed account 0x26 must emit an explicit state leaf tombstone"
+        );
+        let h23 = keccak(addr(0x23));
+        let h23_slot2_nib = Nibbles::from_bytes(keccak(slot(2)).as_bytes());
+        assert!(
+            streamed
+                .storage_updates
+                .iter()
+                .filter(|(acct, _)| *acct == h23)
+                .flat_map(|(_, nodes)| nodes.iter())
+                .any(|(nib, val)| *nib == h23_slot2_nib && val.is_empty()),
+            "promoted account 0x23 slot 2 must emit an explicit storage leaf tombstone"
+        );
+        let h27 = keccak(addr(0x27));
+        for s in 1..=6u64 {
+            let slot_nib = Nibbles::from_bytes(keccak(slot(s)).as_bytes());
+            assert!(
+                streamed
+                    .storage_updates
+                    .iter()
+                    .filter(|(acct, _)| *acct == h27)
+                    .flat_map(|(_, nodes)| nodes.iter())
+                    .any(|(nib, val)| *nib == slot_nib && val.is_empty()),
+                "emptied local account 0x27 slot {s} must emit an explicit storage leaf tombstone"
             );
         }
 
@@ -8828,10 +9028,16 @@ mod tests {
         // `post_header.state_root`), and reopen DIRECTLY from the backend DB via
         // `open_direct_state_trie` / `open_direct_storage_trie` (bypassing `TrieLayerCache`)
         // to prove every emitted trie node and tombstone is complete on disk.
-        let mut post_header = parent_header.clone();
-        post_header.parent_hash = parent_header.hash();
-        post_header.number = 2;
-        post_header.state_root = streamed.state_trie_hash;
+        // Construct fresh `BlockHeader`s (never cloning after `.hash()`, which preserves `OnceLock`).
+        let post_header = BlockHeader {
+            parent_hash: seed_flush_header.hash(),
+            number: 3,
+            state_root: streamed.state_trie_hash,
+            gas_limit: seed_flush_header.gas_limit,
+            timestamp: seed_flush_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(post_header.hash(), seed_flush_header.hash());
         let post_block = Block::new(post_header.clone(), Default::default());
         store
             .store_block_updates_with_parent_state_root(
@@ -8848,9 +9054,15 @@ mod tests {
             )
             .expect("persist streamed state");
 
-        let mut flush_header = post_header.clone();
-        flush_header.parent_hash = post_header.hash();
-        flush_header.number = 3;
+        let flush_header = BlockHeader {
+            parent_hash: post_header.hash(),
+            number: 4,
+            state_root: post_header.state_root,
+            gas_limit: post_header.gas_limit,
+            timestamp: post_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(flush_header.hash(), post_header.hash());
         let flush_block = Block::new(flush_header, Default::default());
         store
             .store_block_updates_with_parent_state_root(
@@ -8944,6 +9156,87 @@ mod tests {
         assert_eq!(read_slot(0x2a, 4), Some(U256::from(4)));
         assert_eq!(read_slot(0x2b, 300), None);
         assert_eq!(read_slot(0x2b, 403), Some(U256::from(403)));
+
+        // Also exercise direct `Trie::get` AND pinned `StateView` point/batch reads against the
+        // flushed on-disk state with FKV deterministically active, proving updated slots, zeroed
+        // slots (`0x23` slot 2, `0x27` slots 1..=6), and removed account `0x26` all persist
+        // cleanly into flat-KV.
+        assert!(
+            store
+                .flatkeyvalue_fully_generated()
+                .expect("FKV must stay complete after flush")
+        );
+        let read_direct_slot = |id: u8, s: u64| -> Option<U256> {
+            let hashed_addr = keccak(addr(id));
+            let acct_rlp = direct_state
+                .get(hashed_addr.as_bytes())
+                .expect("direct state get")?;
+            let acct = AccountState::decode(&acct_rlp).expect("decode acct");
+            if acct.storage_root == *EMPTY_TRIE_HASH {
+                return None;
+            }
+            let st = store
+                .open_direct_storage_trie(hashed_addr, acct.storage_root)
+                .expect("open direct storage trie");
+            st.get(keccak(slot(s)).as_bytes())
+                .expect("direct storage get")
+                .map(|rlp| U256::decode(&rlp).expect("decode slot"))
+        };
+        assert_eq!(read_direct_slot(0x20, 1), Some(U256::from(777)));
+        assert_eq!(read_direct_slot(0x23, 1), Some(U256::from(9999)));
+        assert_eq!(read_direct_slot(0x23, 2), None);
+        assert_eq!(read_direct_slot(0x23, 38), Some(U256::from(380)));
+        assert_eq!(read_direct_slot(0x24, 51), Some(U256::from(51)));
+        assert_eq!(read_direct_slot(0x25, 60), Some(U256::from(60)));
+        assert_eq!(read_direct_slot(0x25, 99), Some(U256::from(99)));
+        assert_eq!(
+            direct_state
+                .get(keccak(addr(0x26)).as_bytes())
+                .expect("direct removed account get"),
+            None
+        );
+        assert_eq!(read_direct_slot(0x27, 1), None);
+        assert_eq!(read_direct_slot(0x28, 900), Some(U256::from(900)));
+        assert_eq!(read_direct_slot(0x29, 901), Some(U256::from(901)));
+        assert_eq!(read_direct_slot(0x2a, 4), Some(U256::from(4)));
+        assert_eq!(read_direct_slot(0x2b, 403), Some(U256::from(403)));
+
+        // Pinned `StateView` point + batch reads (taking the flat-KV fast path) MUST agree with
+        // the trie walk for zeroed slots (`0x23` slot 2) and updated/recreated slots.
+        let post_view = store
+            .unshared_state_view(post_header.state_root)
+            .expect("pin post state")
+            .expect("post state view present");
+        let a23 = addr(0x23);
+        let h23_view = keccak(a23);
+        let st23_root = post_view
+            .account_state(a23)
+            .expect("account_state")
+            .expect("account 0x23 present")
+            .storage_root;
+        assert_eq!(
+            post_view
+                .storage_at_with_root(a23, h23_view, st23_root, slot(2))
+                .expect("zeroed slot point read"),
+            None,
+            "zeroed slot 2 on promoted account 0x23 must not survive in FKV"
+        );
+        assert_eq!(
+            post_view
+                .storage_at_with_root(a23, h23_view, st23_root, slot(38))
+                .expect("kept slot point read"),
+            Some(U256::from(380))
+        );
+        let (batch23, _) = post_view
+            .storage_values_batch(
+                &[
+                    (h23_view, st23_root, slot(2)),
+                    (h23_view, st23_root, slot(38)),
+                ],
+                false,
+            )
+            .expect("batch storage read");
+        assert_eq!(batch23, vec![None, Some(U256::from(380))]);
     }
 
     /// Deterministically exercises real 16-worker streaming promotion AFTER observing the owner
@@ -9052,8 +9345,12 @@ mod tests {
                     nonce: 1,
                 }),
                 code: None,
+                // Seed only the first half of `wipe_cleared_keys` in the pre-block trie so the
+                // remaining zero-written keys are absent from pre-state, ensuring tombstone
+                // assertions below directly verify the post-wipe deduplicated zero-write path.
                 added_storage: wipe_cleared_keys
                     .iter()
+                    .take(wipe_cleared_keys.len() / 2)
                     .enumerate()
                     .map(|(idx, &(_, raw))| (raw, U256::from(idx as u64 + 500)))
                     .collect(),
@@ -9066,10 +9363,15 @@ mod tests {
         let seed_batch = store
             .apply_account_updates_from_trie_batch(&mut seed_trie, &seed_updates)
             .expect("seed batch");
-        let mut parent_header = genesis_header.clone();
-        parent_header.parent_hash = genesis_header.hash();
-        parent_header.number = 1;
-        parent_header.state_root = seed_batch.state_trie_hash;
+        let parent_header = BlockHeader {
+            parent_hash: genesis_header.hash(),
+            number: 1,
+            state_root: seed_batch.state_trie_hash,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(parent_header.hash(), genesis_header.hash());
         let parent_block = Block::new(parent_header.clone(), Default::default());
         store
             .store_block_updates_with_parent_state_root(
@@ -9191,17 +9493,22 @@ mod tests {
                 let counters = Arc::clone(&counters);
                 let warming_ref = &warming_done;
                 s.spawn(move || {
-                    let res = handle_subtrie_inner(
-                        worker_ctx,
-                        rx,
-                        i as u8,
-                        all_senders,
-                        shutdown_rx,
-                        warming_ref,
-                        None,
-                        true,
-                        Some(counters.as_ref()),
-                    );
+                    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle_subtrie_inner(
+                            worker_ctx,
+                            rx,
+                            i as u8,
+                            all_senders,
+                            shutdown_rx,
+                            warming_ref,
+                            None,
+                            true,
+                            Some(counters.as_ref()),
+                        )
+                    })) {
+                        Ok(r) => r,
+                        Err(_) => Err(StoreError::Custom(format!("shard worker {i} panicked"))),
+                    };
                     let _ = done_tx.send(res);
                 });
             }
@@ -9229,7 +9536,7 @@ mod tests {
                     }
                 }
             });
-            let _cancel_guard = cancel_tx;
+            let cancel_guard = cancel_tx;
 
             // Send TX 1 for `addr_promote` (10 slots -> local) and wait deterministically until
             // its owner worker completes an idle flush of that local trie.
@@ -9253,32 +9560,13 @@ mod tests {
                 std::thread::yield_now();
             }
 
-            // Now send TX 2 for `addr_promote` (28 writes -> total 38 >= 32 -> promotes AFTER
-            // the observed idle flush, exercising `dirty_local_accounts.remove` and shard replay),
-            // `addr_tombstone` (`k_a = 0, k_b = 0, k_c = 1` on a local trie), AND the 3-tx
-            // post-wipe-dedup-then-reinsert sequence for `addr_post_wipe`.
-            workers_tx[bucket_promote]
-                .send(WorkerRequest::ProcessAccount {
-                    prefix: h_promote,
-                    parent_state: None,
-                    info: None,
-                    storage: ProcessAccountStorage::Owned(tx2_promote_storage),
-                    removed: false,
-                    removed_storage: false,
-                    has_code: false,
-                })
-                .expect("send tx2 promote");
-            workers_tx[bucket_tombstone]
-                .send(WorkerRequest::ProcessAccount {
-                    prefix: h_tombstone,
-                    parent_state: None,
-                    info: None,
-                    storage: ProcessAccountStorage::Owned(tx1_tombstone_storage),
-                    removed: false,
-                    removed_storage: false,
-                    has_code: false,
-                })
-                .expect("send tombstone acct");
+            // 1. Deterministically force single-batch deduplication of 32 inserts + 32 zeros for
+            // `addr_post_wipe` in shard 0 BEFORE sending `tx2_promote_storage`:
+            // pause idle flushes (`warming_done = false`) so all 64 writes accumulate in ONE
+            // `storage_buffer` (verified via `sharded_slots_buffered == 64` and zero flushes),
+            // then flip `warming_done = true` and observe the single deduplicated flush BEFORE
+            // sending tx3 (`k_wipe_reinsert`).
+            warming_done.store(false, Ordering::Release);
             workers_tx[bucket_post_wipe]
                 .send(WorkerRequest::ProcessAccount {
                     prefix: h_post_wipe,
@@ -9301,6 +9589,38 @@ mod tests {
                     has_code: false,
                 })
                 .expect("send tx2 post_wipe");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while counters.sharded_slots_buffered.load(Ordering::Acquire) < 64 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for shard 0 to buffer all 64 post-wipe writes"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                counters.sharded_idle_flushes.load(Ordering::Acquire),
+                0,
+                "tx1 + tx2 must stay buffered together before deduplicated flush"
+            );
+            assert_eq!(
+                counters.sharded_threshold_flushes.load(Ordering::Acquire),
+                0,
+                "64 buffered slots while !warming_done must stay below STREAM_STORAGE_WARMING_CAP"
+            );
+            warming_done.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while counters.sharded_idle_flushes.load(Ordering::Acquire) < 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for deduplicated 64-write post-wipe flush"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                counters.sharded_idle_flushes.load(Ordering::Acquire),
+                1,
+                "all 64 post-wipe writes must deduplicate in one single flush"
+            );
             workers_tx[bucket_post_wipe]
                 .send(WorkerRequest::ProcessAccount {
                     prefix: h_post_wipe,
@@ -9312,6 +9632,32 @@ mod tests {
                     has_code: false,
                 })
                 .expect("send tx3 post_wipe");
+
+            // 2. Now send TX 2 for `addr_promote` (28 writes -> total 38 >= 32 -> promotes AFTER
+            // the observed idle flush, exercising `dirty_local_accounts.remove` and shard replay)
+            // and `addr_tombstone` (`k_a = 0, k_b = 0, k_c = 1` on a local trie).
+            workers_tx[bucket_promote]
+                .send(WorkerRequest::ProcessAccount {
+                    prefix: h_promote,
+                    parent_state: None,
+                    info: None,
+                    storage: ProcessAccountStorage::Owned(tx2_promote_storage),
+                    removed: false,
+                    removed_storage: false,
+                    has_code: false,
+                })
+                .expect("send tx2 promote");
+            workers_tx[bucket_tombstone]
+                .send(WorkerRequest::ProcessAccount {
+                    prefix: h_tombstone,
+                    parent_state: None,
+                    info: None,
+                    storage: ProcessAccountStorage::Owned(tx1_tombstone_storage),
+                    removed: false,
+                    removed_storage: false,
+                    has_code: false,
+                })
+                .expect("send tombstone acct");
 
             for tx in &workers_tx {
                 tx.send(WorkerRequest::FinishRouting)
@@ -9331,14 +9677,32 @@ mod tests {
             let mut state_updates = Vec::new();
             let mut storage_nodes: FxHashMap<H256, Vec<TrieNode>> = Default::default();
             let mut received = 0usize;
-            for msg in gatherer_rx {
-                received += 1;
-                state_updates.extend(msg.state_nodes);
-                for (prefix, nodes) in msg.storage_nodes {
-                    storage_nodes.insert(prefix, nodes);
+            let collect_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let remaining = collect_deadline.saturating_duration_since(Instant::now());
+                match gatherer_rx.recv_timeout(remaining) {
+                    Ok(msg) => {
+                        received += 1;
+                        state_updates.extend(msg.state_nodes);
+                        for (prefix, nodes) in msg.storage_nodes {
+                            storage_nodes.insert(prefix, nodes);
+                        }
+                        root.choices[msg.index as usize] =
+                            msg.subroot.choices[msg.index as usize].clone();
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Signal watcher to close `shutdown_tx` so blocked peer workers unwind
+                        // cleanly instead of hanging `in_place_scope` exit.
+                        drop(cancel_guard);
+                        panic!(
+                            "timed out waiting for shard workers to report CollectState \
+                             (received {received}/16)"
+                        );
+                    }
                 }
-                root.choices[msg.index as usize] = msg.subroot.choices[msg.index as usize].clone();
             }
+            drop(cancel_guard);
             assert_eq!(
                 watcher_err
                     .lock()
@@ -9639,10 +10003,15 @@ mod tests {
         let seed_batch = store
             .apply_account_updates_from_trie_batch(&mut seed_trie, &seed_updates)
             .expect("seed batch");
-        let mut parent_header = genesis_header.clone();
-        parent_header.parent_hash = genesis_header.hash();
-        parent_header.number = 1;
-        parent_header.state_root = seed_batch.state_trie_hash;
+        let parent_header = BlockHeader {
+            parent_hash: genesis_header.hash(),
+            number: 1,
+            state_root: seed_batch.state_trie_hash,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(parent_header.hash(), genesis_header.hash());
         let parent_block = Block::new(parent_header.clone(), Default::default());
         store
             .store_block_updates_with_parent_state_root(
@@ -9743,6 +10112,7 @@ mod tests {
             .handle_merkleization_bal_from_updates_inner(
                 prepared.clone(),
                 &parent_header,
+                None,
                 true,
                 &block_cache,
                 cache_commit_gen,
@@ -9762,6 +10132,7 @@ mod tests {
             .handle_merkleization_bal_from_updates_inner(
                 prepared,
                 &parent_header,
+                None,
                 false,
                 &block_cache,
                 cache_commit_gen + 1,
@@ -9864,10 +10235,15 @@ mod tests {
         let seeded = store
             .apply_account_updates_from_trie_batch(&mut genesis_trie, &storage_seed)
             .expect("seed storage acct");
-        let mut seeded_header = genesis_header.clone();
-        seeded_header.parent_hash = genesis_header.hash();
-        seeded_header.number = 1;
-        seeded_header.state_root = seeded.state_trie_hash;
+        let seeded_header = BlockHeader {
+            parent_hash: genesis_header.hash(),
+            number: 1,
+            state_root: seeded.state_trie_hash,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(seeded_header.hash(), genesis_header.hash());
         store
             .store_block_updates_with_parent_state_root(
                 UpdateBatch {
@@ -9883,9 +10259,15 @@ mod tests {
             )
             .expect("persist seeded storage acct");
         // Commit `seeded_header.state_root` itself to disk via a follow-up flush batch.
-        let mut seeded_flush = seeded_header.clone();
-        seeded_flush.parent_hash = seeded_header.hash();
-        seeded_flush.number = 2;
+        let seeded_flush = BlockHeader {
+            parent_hash: seeded_header.hash(),
+            number: 2,
+            state_root: seeded_header.state_root,
+            gas_limit: seeded_header.gas_limit,
+            timestamp: seeded_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(seeded_flush.hash(), seeded_header.hash());
         store
             .store_block_updates_with_parent_state_root(
                 UpdateBatch {

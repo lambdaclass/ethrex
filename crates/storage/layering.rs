@@ -540,6 +540,10 @@ struct LayerEntry {
     /// in-place change to the map clears it (see [`TrieLayerCache::clear_chains`]), so a chain
     /// always matches the map it is read from and never keeps alive a layer that map dropped.
     chain: OnceLock<ResolvedChain>,
+    /// Memoized result of whether this layer's ancestry reaches the installed overlay's pivot
+    /// (`Overlay::serves_root()`). Cleared in [`TrieLayerCache::clear_chains`], `set_overlay`,
+    /// and `clear_overlay` so `overlay_serves` is O(1) after the first read per layer.
+    reaches_overlay: OnceLock<bool>,
 }
 
 impl Clone for LayerEntry {
@@ -547,6 +551,7 @@ impl Clone for LayerEntry {
         Self {
             layer: Arc::clone(&self.layer),
             chain: OnceLock::new(),
+            reaches_overlay: OnceLock::new(),
         }
     }
 }
@@ -581,6 +586,13 @@ pub struct TrieLayerCache {
     /// `H256::zero()` means "no safe commit point yet". Read by
     /// [`get_commitable`](Self::get_commitable) to gate disk commits.
     pub(crate) safe_commit_root: Arc<RwLock<H256>>,
+    /// Block hashes whose post-state was persisted through `put_batch` (`block_hash -> state_root`),
+    /// including root-preserving blocks (`parent == state_root`) and blocks colliding on an already
+    /// cached `state_root`. Bounded in size so long-running nodes stay within a fixed memory cap.
+    validated_blocks: SeededHashMap<H256, H256>,
+    /// FIFO insertion order for `validated_blocks`, used to evict only the oldest entries
+    /// instead of clearing the entire cache at rollover.
+    validated_blocks_order: std::collections::VecDeque<H256>,
 }
 
 impl fmt::Debug for TrieLayerCache {
@@ -615,6 +627,8 @@ impl TrieLayerCache {
             commit_threshold,
             overlay: None,
             safe_commit_root,
+            validated_blocks: Default::default(),
+            validated_blocks_order: Default::default(),
         }
     }
 
@@ -622,11 +636,13 @@ impl TrieLayerCache {
     /// will consult the overlay before falling through to disk. Replaces any
     /// previously-installed overlay.
     pub fn set_overlay(&mut self, overlay: Arc<Overlay>) {
+        self.clear_chains();
         self.overlay = Some(overlay);
     }
 
     /// Removes any installed overlay. Idempotent.
     pub fn clear_overlay(&mut self) {
+        self.clear_chains();
         self.overlay = None;
     }
 
@@ -638,15 +654,26 @@ impl TrieLayerCache {
     /// Whether a reader at `state_root` should consult the installed overlay.
     ///
     /// The overlay reconstructs the pivot's state ([`Overlay::serves_root`]); the
-    /// new-chain layers built on top of it during replay live in `self.layers`. Only
-    /// those "consuming" roots may see overlay values ; every other reader (an
-    /// eth_call/getProof at the old cache-edge `D`, or any unrelated historical root)
+    /// new-chain layers built on top of it during replay descend from that pivot in
+    /// `self.layers`. Only those "consuming" roots may see overlay values; every other
+    /// reader (an eth_call/getProof at the old cache-edge `D`, a late disk-rooted layer
+    /// whose ancestry does not pass through the pivot, or any unrelated historical root)
     /// must fall through to disk, which still holds that root's canonical state while
     /// the overlay is alive. Returns `false` when no overlay is installed.
     pub fn overlay_serves(&self, state_root: H256) -> bool {
-        self.overlay
-            .as_ref()
-            .is_some_and(|o| state_root == o.serves_root() || self.layers.contains_key(&state_root))
+        let Some(overlay) = self.overlay.as_ref() else {
+            return false;
+        };
+        let pivot = overlay.serves_root();
+        if state_root == pivot {
+            return true;
+        }
+        let Some(entry) = self.layers.get(&state_root) else {
+            return false;
+        };
+        *entry
+            .reaches_overlay
+            .get_or_init(|| self.chain_passes_through(entry.layer.parent, pivot))
     }
 
     /// Looks up `key` in the installed overlay. Three-state return:
@@ -671,6 +698,76 @@ impl TrieLayerCache {
     /// construction.
     pub fn contains(&self, state_root: H256) -> bool {
         self.layers.contains_key(&state_root)
+    }
+
+    /// Returns true if `block_hash` was persisted with `state_root` via `put_batch` (covering
+    /// cached layers, root-preserving blocks, and blocks sharing an existing `state_root`).
+    pub fn contains_block(&self, state_root: H256, block_hash: H256) -> bool {
+        self.validated_blocks.get(&block_hash) == Some(&state_root)
+            || self
+                .layers
+                .get(&state_root)
+                .is_some_and(|entry| entry.layer.block_hash == block_hash)
+    }
+
+    /// Returns true if `block_hash` was recorded as validated through `put_batch`.
+    pub fn has_validated_block(&self, block_hash: H256) -> bool {
+        self.validated_blocks.contains_key(&block_hash)
+            || self
+                .layers
+                .values()
+                .any(|entry| entry.layer.block_hash == block_hash)
+    }
+
+    /// Removes and retires a detached orphan layer AND any detached descendants whose ancestry
+    /// passes through `state_root`, so a reachable replacement layer inserted with a newer ID
+    /// never inherits lower-ID children that a later `commit` would prune.
+    pub(crate) fn evict_layer(&mut self, state_root: H256) {
+        self.clear_chains();
+        let to_evict: Vec<H256> = self
+            .layers
+            .keys()
+            .copied()
+            .filter(|&root| self.chain_passes_through(root, state_root))
+            .collect();
+        let mut removed_layers = Vec::with_capacity(to_evict.len());
+        for root in to_evict {
+            if let Some(removed) = self.layers.remove(&root) {
+                removed_layers.push(removed.layer);
+            }
+        }
+        if !removed_layers.is_empty() {
+            self.index.retire(removed_layers.iter().map(Arc::as_ref));
+        }
+    }
+
+    fn record_validated_block(&mut self, block_hash: H256, state_root: H256) {
+        const MAX_VALIDATED_BLOCKS: usize = 8192;
+        if let Some(existing) = self.validated_blocks.get_mut(&block_hash) {
+            *existing = state_root;
+            return;
+        }
+        // Evict BEFORE inserting the newly validated block so the block just validated is
+        // never discarded at rollover (even for root-preserving blocks on the current disk root).
+        if self.validated_blocks.len() >= MAX_VALIDATED_BLOCKS {
+            let layers = &self.layers;
+            // First drop entries whose state_root is no longer cached.
+            self.validated_blocks
+                .retain(|_, root| layers.contains_key(root));
+            self.validated_blocks_order
+                .retain(|h| self.validated_blocks.contains_key(h));
+            // If still at cap (e.g. many root-preserving blocks on a live root), evict only
+            // the oldest entries FIFO so recently-validated blocks are never wiped at rollover.
+            while self.validated_blocks.len() >= MAX_VALIDATED_BLOCKS {
+                if let Some(oldest) = self.validated_blocks_order.pop_front() {
+                    self.validated_blocks.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.validated_blocks.insert(block_hash, state_root);
+        self.validated_blocks_order.push_back(block_hash);
     }
 
     /// Returns this cache's commit threshold. Used by the deep-reorg path so a
@@ -795,6 +892,7 @@ impl TrieLayerCache {
     fn clear_chains(&mut self) {
         for entry in self.layers.values_mut() {
             entry.chain.take();
+            entry.reaches_overlay.take();
         }
     }
 
@@ -887,6 +985,7 @@ impl TrieLayerCache {
         block_hash: H256,
         key_values: Vec<(Nibbles, Vec<u8>)>,
     ) {
+        self.record_validated_block(block_hash, state_root);
         if parent == state_root && key_values.is_empty() {
             return;
         } else if parent == state_root {
@@ -927,6 +1026,7 @@ impl TrieLayerCache {
             LayerEntry {
                 layer: Arc::new(entry),
                 chain: OnceLock::new(),
+                reaches_overlay: OnceLock::new(),
             },
         );
     }
@@ -1077,6 +1177,8 @@ pub struct TrieWrapper {
     /// For state tries this is None; for storage tries this is
     /// `Nibbles::from_bytes(address.as_bytes()).append_new(17)`.
     prefix_nibbles: Option<Nibbles>,
+    /// Pre-computed `inner.overlay_serves(state_root)` for this fixed snapshot and root.
+    overlay_serves: bool,
 }
 
 impl TrieWrapper {
@@ -1089,11 +1191,13 @@ impl TrieWrapper {
         prefix: Option<H256>,
     ) -> Self {
         let prefix_nibbles = prefix.map(|p| Nibbles::from_bytes(p.as_bytes()).append_new(17));
+        let overlay_serves = inner.overlay_serves(state_root);
         Self {
             state_root,
             inner,
             db,
             prefix_nibbles,
+            overlay_serves,
         }
     }
 }
@@ -1190,7 +1294,7 @@ impl TrieDB for TrieWrapper {
         // and disk flat-KV may hold the generator's value for the chain
         // being reorged away. Force the trie-node read path instead — trie nodes
         // are always journaled, so the overlay reconstructs them completely.
-        if self.inner.overlay_serves(self.state_root) {
+        if self.overlay_serves {
             return false;
         }
         // NOTE: we apply the prefix here, since the underlying TrieDB should
@@ -1203,7 +1307,6 @@ impl TrieDB for TrieWrapper {
     }
 
     fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
-        let overlay_serves = self.inner.overlay_serves(self.state_root);
         let in_mem = with_prefixed_key(self.prefix_nibbles.as_ref(), key.as_ref(), |prefixed| {
             // Read cascade: forward layer cache (new-chain layers above the pivot) ->
             // overlay (reverse-diff bridge to disk during deep reorgs, if installed) ->
@@ -1219,7 +1322,9 @@ impl TrieDB for TrieWrapper {
             // of those layer roots) may see it; an eth_call/getProof at the old cache-edge
             // `D` or an unrelated historical root must fall through to disk, which is
             // unchanged during the overlay window. See [`TrieLayerCache::overlay_serves`].
-            if overlay_serves && let Some(overlay_result) = self.inner.lookup_overlay(prefixed) {
+            if self.overlay_serves
+                && let Some(overlay_result) = self.inner.lookup_overlay(prefixed)
+            {
                 return Some(overlay_result);
             }
             None
@@ -1886,6 +1991,8 @@ mod overlay_tests {
         let pivot = h(0xaa);
         let new_chain = h(0xbb);
         let unrelated = h(0xcc);
+        let disk_root = h(0xdd);
+        let disk_child = h(0xee);
 
         let mut cache =
             TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
@@ -1893,13 +2000,21 @@ mod overlay_tests {
         // No overlay installed -> never serves.
         assert!(!cache.overlay_serves(pivot));
 
-        // Register a new-chain layer (simulating a replay commit).
+        // Register a new-chain layer (simulating a replay commit) and a stale disk-rooted layer
+        // whose ancestry does NOT pass through `pivot`.
         cache.put_batch(
             pivot,
             new_chain,
             1,
             h(0xb1),
             vec![(Nibbles::from_bytes(&[0x01]), vec![0x02])],
+        );
+        cache.put_batch(
+            disk_root,
+            disk_child,
+            2,
+            h(0xe1),
+            vec![(Nibbles::from_bytes(&[0x03]), vec![0x04])],
         );
 
         // Install an overlay reconstructing the pivot state.
@@ -1923,11 +2038,26 @@ mod overlay_tests {
             !cache.overlay_serves(unrelated),
             "unrelated root must NOT see the overlay (would leak pivot state over disk)"
         );
+        assert!(
+            !cache.overlay_serves(disk_child),
+            "disk-rooted cached layer not descending from pivot must NOT see the overlay"
+        );
 
         // Clearing the overlay disables consumption for every root.
         cache.clear_overlay();
         assert!(!cache.overlay_serves(pivot));
         assert!(!cache.overlay_serves(new_chain));
+
+        // `contains_block` records validated blocks even for root-preserving (`parent == root`)
+        // and colliding-root (`layers.contains_key(&root)`) `put_batch` calls.
+        let same_root_hash = h(0xf1);
+        let colliding_hash = h(0xf2);
+        cache.put_batch(new_chain, new_chain, 3, same_root_hash, vec![]);
+        cache.put_batch(pivot, new_chain, 4, colliding_hash, vec![]);
+        assert!(cache.contains_block(new_chain, h(0xb1)));
+        assert!(cache.contains_block(new_chain, same_root_hash));
+        assert!(cache.contains_block(new_chain, colliding_hash));
+        assert!(!cache.contains_block(new_chain, h(0xf9)));
     }
 
     /// While an overlay serves the read's state root, `flatkeyvalue_computed`
