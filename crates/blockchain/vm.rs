@@ -226,6 +226,20 @@ impl<Inner: VmDatabase + Clone> VmDatabase for OverlaidVmDatabase<Inner> {
         self.inner.get_account_code(code_hash)
     }
 
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Some(Code::default()));
+        }
+        for ov in self.overrides.values() {
+            if let Some((h, code)) = &ov.code
+                && *h == code_hash
+            {
+                return Ok(Some(code.clone()));
+            }
+        }
+        self.inner.get_account_code_opt(code_hash)
+    }
+
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(CodeMetadata { length: 0 });
@@ -440,6 +454,16 @@ impl<Inner: VmDatabase + Clone> VmDatabase for ReplayedVmDatabase<Inner> {
         self.inner.get_account_code(code_hash)
     }
 
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Some(Code::default()));
+        }
+        if let Some(code) = self.codes.get(&code_hash) {
+            return Ok(Some(code.clone()));
+        }
+        self.inner.get_account_code_opt(code_hash)
+    }
+
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(CodeMetadata { length: 0 });
@@ -579,16 +603,19 @@ impl SimulationOverlay {
 /// over a destroyed account. Re-creation must not keep `removed: true` (the trie
 /// application, `apply_account_updates_from_trie_batch`, short-circuits on `removed` and
 /// would drop the new `info`), so it is folded into `removed_storage: true` + `info`.
-fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> bool {
+pub(crate) fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> bool {
     let mut cleared = false;
 
     if update.removed {
-        // Destruction voids everything accumulated for the address.
+        // Destruction voids everything accumulated for the address and is terminal
+        // for this update (LEVM may still attach `info: Some(empty_info)` alongside
+        // `removed: true`, which must not be misinterpreted as a re-creation).
         *entry = AccountUpdate::removed(update.address);
-        cleared = true;
+        return true;
     }
     if update.removed_storage {
         entry.added_storage.clear();
+        entry.code = None;
         entry.removed_storage = true;
         cleared = true;
     }
@@ -601,10 +628,41 @@ fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> 
             entry.added_storage.clear();
             cleared = true;
         }
+        if entry
+            .info
+            .as_ref()
+            .is_some_and(|prev| prev.code_hash != info.code_hash)
+        {
+            entry.code = None;
+        }
         entry.info = Some(info);
     }
     if let Some(code) = update.code {
+        if entry.removed {
+            entry.removed = false;
+            entry.removed_storage = true;
+            entry.added_storage.clear();
+            if entry.info.is_none() {
+                entry.info = Some(ethrex_common::types::AccountInfo {
+                    code_hash: code.hash,
+                    ..ethrex_common::types::AccountInfo::default()
+                });
+            }
+            cleared = true;
+        }
         entry.code = Some(code);
+    }
+    if !update.added_storage.is_empty() && entry.removed {
+        // Storage-only update after deletion: clear the tombstone and initialize default
+        // account metadata so witness replay starts from a fresh account rather than
+        // inheriting the deleted parent account's nonce/balance/code_hash.
+        entry.removed = false;
+        entry.removed_storage = true;
+        entry.added_storage.clear();
+        if entry.info.is_none() {
+            entry.info = Some(ethrex_common::types::AccountInfo::default());
+        }
+        cleared = true;
     }
     entry.added_storage.extend(update.added_storage);
     cleared
@@ -688,6 +746,16 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
             return Ok(code.clone());
         }
         self.inner.get_account_code(code_hash)
+    }
+
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Some(Code::default()));
+        }
+        if let Some(code) = self.overlay.codes.get(&code_hash) {
+            return Ok(Some(code.clone()));
+        }
+        self.inner.get_account_code_opt(code_hash)
     }
 
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
@@ -857,32 +925,84 @@ impl StoreVmDatabase {
     /// RPC `HeadStateReads` locks, so a concurrent commit or reorg can never expose newer state
     /// if an upper flat cache evicts a key or ends its epoch.
     ///
-    /// Falls back to [`Self::new`] when no view opens, which is also where a missing state
-    /// is reported.
+    /// Returns `Ok(None)` when the state root is missing or unreachable (never falls back to an
+    /// unpinned live-store reader) and preserves backend I/O failures as `Err(StoreError)` so
+    /// callers can distinguish unavailable parent state (`ParentStateNotFound` / `SYNCING`) from
+    /// storage errors and invalid blocks.
     pub fn new_with_unshared_state_view(
         store: Store,
         block_header: BlockHeader,
-    ) -> Result<Self, EvmError> {
-        let Some(view) = store
-            .unshared_state_view(block_header.state_root)
-            .map_err(|e| EvmError::DB(e.to_string()))?
-        else {
-            return Self::new(store, block_header);
+    ) -> Result<Option<Self>, ethrex_storage::error::StoreError> {
+        let Some(view) = store.unshared_state_view(block_header.state_root)? else {
+            return Ok(None);
         };
+        Ok(Some(Self::from_state_view(store, block_header, view)))
+    }
+
+    /// Like [`Self::new_with_unshared_state_view`], but also requires `block_header` itself to be
+    /// validated (canonical or present in `TrieLayerCache::validated_blocks` at its state root)
+    /// under the same pinned snapshot, closing any TOCTOU window where an unvalidated `ACCEPTED`
+    /// parent claiming an unrelated reachable root could be executed against.
+    pub fn new_with_unshared_validated_state_view(
+        store: Store,
+        block_header: BlockHeader,
+    ) -> Result<Option<Self>, ethrex_storage::error::StoreError> {
+        let Some(view) = store.unshared_validated_state_view(
+            block_header.hash(),
+            block_header.number,
+            block_header.state_root,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self::from_state_view(store, block_header, view)))
+    }
+
+    /// Like [`Self::new_with_unshared_state_view`], but returns `Ok(None)` immediately instead
+    /// of blocking if `block_header.state_root` is currently pending installation in
+    /// `pending_trie_roots`.
+    pub fn new_with_unshared_state_view_if_ready(
+        store: Store,
+        block_header: BlockHeader,
+    ) -> Result<Option<Self>, ethrex_storage::error::StoreError> {
+        Self::new_with_unshared_state_view_if_ready_cancellable(store, block_header, || false)
+    }
+
+    /// Like [`Self::new_with_unshared_state_view_if_ready`], also polling `is_cancelled` on
+    /// commit-overlap binding retries so speculative callers (e.g. mempool prewarming) abort
+    /// promptly if a disk commit stalls.
+    pub fn new_with_unshared_state_view_if_ready_cancellable(
+        store: Store,
+        block_header: BlockHeader,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Self>, ethrex_storage::error::StoreError> {
+        let Some(view) = store
+            .unshared_state_view_if_ready_cancellable(block_header.state_root, is_cancelled)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self::from_state_view(store, block_header, view)))
+    }
+
+    pub(crate) fn from_state_view(
+        store: Store,
+        block_header: BlockHeader,
+        view: ethrex_storage::StateView,
+    ) -> Self {
         let block_hash = block_header.hash();
         let mut block_hash_cache = BTreeMap::new();
         block_hash_cache.insert(block_header.number, block_hash);
         if block_header.number > 0 {
             block_hash_cache.insert(block_header.number - 1, block_header.parent_hash);
         }
-        Ok(StoreVmDatabase {
+        StoreVmDatabase {
             store,
             block_hash,
             block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: block_header.state_root,
             state_view: Some(Arc::new(view)),
-        })
+        }
     }
 
     /// [`Self::new_with_block_hash_cache`] whose single account and slot reads go through
@@ -937,6 +1057,14 @@ impl StoreVmDatabase {
             .copied()
         {
             return Ok(entry);
+        }
+
+        if self.state_root == *EMPTY_TRIE_HASH {
+            self.account_state_cache
+                .write()
+                .map_err(|_| EvmError::Custom("LockError".to_string()))?
+                .insert(address, None);
+            return Ok(None);
         }
 
         let loaded = match &self.state_view {
@@ -1200,6 +1328,12 @@ impl StoreVmDatabase {
 }
 
 impl VmDatabase for StoreVmDatabase {
+    fn certifies_storage_roots(&self) -> bool {
+        // Only certify storage roots when backed by a pinned `StateView` so an unpinned
+        // fallback reader can never certify a root observed across concurrent live commits.
+        self.state_view.is_some()
+    }
+
     fn code_cache_budget_bytes(&self) -> u64 {
         self.store.code_cache_budget_bytes()
     }
@@ -1503,6 +1637,15 @@ impl VmDatabase for StoreVmDatabase {
         }
     }
 
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Some(Code::default()));
+        }
+        self.store
+            .get_account_code(code_hash)
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
     fn get_account_codes_batch(&self, code_hashes: &[H256]) -> Result<Vec<Option<Code>>, EvmError> {
         self.get_account_codes_batch_inner(code_hashes, false)
             .map(|(codes, _)| codes)
@@ -1591,6 +1734,9 @@ mod test_mock_db {
                 .get(&code_hash)
                 .cloned()
                 .ok_or_else(|| EvmError::DB(format!("no code for {code_hash:?}")))
+        }
+        fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+            Ok(self.codes.lock().unwrap().get(&code_hash).cloned())
         }
         fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
             self.codes
@@ -1724,6 +1870,32 @@ mod simulation_db_tests {
         // The cumulative update must be a plain tombstone for the trie.
         let update = overlay.get_update(&addr(1)).unwrap();
         assert!(update.removed && update.info.is_none() && update.added_storage.is_empty());
+    }
+
+    #[test]
+    fn removed_with_empty_info_stays_terminal_in_merge_cumulative_update() {
+        let mut entry = AccountUpdate {
+            address: addr(1),
+            info: Some(info(5, 1, *EMPTY_KECCAK_HASH)),
+            added_storage: [(slot(2), U256::from(22))].into_iter().collect(),
+            ..Default::default()
+        };
+        // LEVM can emit `removed: true` together with `info: Some(empty_info)` when an
+        // account becomes empty; merging it must remain a deletion, never a re-creation.
+        let cleared = merge_cumulative_update(
+            &mut entry,
+            AccountUpdate {
+                address: addr(1),
+                removed: true,
+                info: Some(AccountInfo::default()),
+                ..Default::default()
+            },
+        );
+        assert!(cleared);
+        assert!(entry.removed);
+        assert!(entry.info.is_none());
+        assert!(entry.added_storage.is_empty());
+        assert!(!entry.removed_storage);
     }
 
     #[test]
@@ -2723,7 +2895,9 @@ mod state_view_tests {
         let pinned_shared =
             StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
         let pinned_unshared =
-            StoreVmDatabase::new_with_unshared_state_view(store.clone(), genesis.clone()).unwrap();
+            StoreVmDatabase::new_with_unshared_state_view(store.clone(), genesis.clone())
+                .unwrap()
+                .expect("genesis view pins");
         let unpinned = StoreVmDatabase::new(store.clone(), genesis.clone()).unwrap();
         let genesis_state = pinned_shared
             .get_account_state(account())
@@ -2810,7 +2984,8 @@ mod state_view_tests {
         // Verify unshared pinned view at the new head sees the committed value (78).
         let pinned_head =
             StoreVmDatabase::new_with_unshared_state_view(store.clone(), child_header.clone())
-                .unwrap();
+                .unwrap()
+                .expect("head view pins");
         assert_eq!(
             pinned_head
                 .get_storage_slots_batch(&[(account(), slot)])
@@ -2930,7 +3105,9 @@ mod rooted_read_tests {
         assert_ne!(contract_state.storage_root, *EMPTY_TRIE_HASH);
         let slot = H256::from_low_u64_be(2);
 
-        let db = StoreVmDatabase::new(store.clone(), header.clone()).expect("state exists");
+        let db = StoreVmDatabase::new_with_unshared_state_view(store.clone(), header.clone())
+            .expect("state reads")
+            .expect("state exists");
         let lookups = db.account_state_cache.clone();
         let inner: Arc<dyn LevmDatabase> = Arc::new(Box::new(db) as DynVmDatabase);
         let cache = CachingDatabase::new(inner, false);
@@ -2978,5 +3155,75 @@ mod rooted_read_tests {
                 .expect("slot reads"),
             plain.get_storage_slot(absent, slot).expect("slot reads")
         );
+    }
+
+    #[tokio::test]
+    async fn new_with_unshared_state_view_returns_none_when_state_root_is_missing() {
+        let (store, mut header) = genesis_store().await;
+        // Valid genesis state root succeeds with a pinned unshared StateView.
+        let pinned = StoreVmDatabase::new_with_unshared_state_view(store.clone(), header.clone())
+            .expect("genesis lookup succeeds")
+            .expect("genesis root pins");
+        assert!(pinned.state_view().is_some());
+
+        // Missing/unreachable state root must return Ok(None) rather than silently falling back
+        // to an unpinned live-store reader or returning an EvmError that classifies as INVALID.
+        header.state_root = H256::repeat_byte(0xde);
+        let missing = StoreVmDatabase::new_with_unshared_state_view(store, header)
+            .expect("missing root lookup succeeds");
+        assert!(missing.is_none());
+    }
+
+    #[test]
+    fn merge_cumulative_update_clears_tombstone_on_storage_or_code_only_update() {
+        let addr = Address::repeat_byte(0x77);
+        let slot = H256::from_low_u64_be(5);
+
+        // Storage-only update after a deletion must clear `removed` and preserve the new slot.
+        let mut entry = AccountUpdate::removed(addr);
+        let mut added_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+        added_storage.insert(slot, U256::from(99));
+        let storage_only = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: None,
+            code: None,
+            added_storage,
+            removed_storage: false,
+        };
+        assert!(merge_cumulative_update(&mut entry, storage_only));
+        assert!(!entry.removed);
+        assert!(entry.removed_storage);
+        assert_eq!(
+            entry.info,
+            Some(ethrex_common::types::AccountInfo::default())
+        );
+        assert_eq!(entry.added_storage.get(&slot), Some(&U256::from(99)));
+
+        // Code-only update after a deletion must also clear `removed` and preserve the code.
+        let mut entry2 = AccountUpdate::removed(addr);
+        let code = Code::from_bytecode(
+            ethrex_common::Bytes::from_static(&[0x60, 0x00]),
+            &ethrex_crypto::NativeCrypto,
+        );
+        let code_only = AccountUpdate {
+            address: addr,
+            removed: false,
+            info: None,
+            code: Some(code.clone()),
+            added_storage: Default::default(),
+            removed_storage: false,
+        };
+        assert!(merge_cumulative_update(&mut entry2, code_only));
+        assert!(!entry2.removed);
+        assert!(entry2.removed_storage);
+        assert_eq!(
+            entry2.info,
+            Some(ethrex_common::types::AccountInfo {
+                code_hash: code.hash,
+                ..ethrex_common::types::AccountInfo::default()
+            })
+        );
+        assert_eq!(entry2.code.as_ref().map(|c| c.hash), Some(code.hash));
     }
 }

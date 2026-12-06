@@ -2,6 +2,7 @@ use crate::EvmError;
 use dyn_clone::DynClone;
 use ethrex_common::{
     Address, H256, U256,
+    constants::EMPTY_TRIE_HASH,
     types::{AccountState, ChainConfig, Code, CodeMetadata},
 };
 
@@ -13,18 +14,31 @@ pub type VmStorageRootHint = (H256, Option<H256>);
 pub type VmAccountStateWithRootHint = (Option<AccountState>, Option<VmStorageRootHint>);
 
 pub trait VmDatabase: Send + Sync + DynClone {
+    /// Whether every `AccountState::storage_root` returned by this database (or populated from it
+    /// into an attached cross-block flat state cache) is certified valid for
+    /// [`Self::get_storage_slot_with_root`] at this database's state. Default: `false`.
+    fn certifies_storage_roots(&self) -> bool {
+        false
+    }
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError>;
     /// Like [`Self::get_account_state`], also returning an optional [`VmStorageRootHint`]
     /// certified valid for [`Self::get_storage_slot_with_root`] at this database's state.
     ///
-    /// Default returns `None` for the hint so overlay/override wrappers that synthesize
-    /// `AccountState` values (e.g. `OverlaidVmDatabase`, `ReplayedVmDatabase`,
-    /// `SimulationVmDatabase`) never pass synthetic storage roots into rooted storage lookups.
+    /// Default attaches a `(storage_root, None)` hint (or `(*EMPTY_TRIE_HASH, None)` for absent
+    /// accounts) only when [`Self::certifies_storage_roots`] is `true`, so overlay/override
+    /// wrappers that synthesize `AccountState` values (e.g. `OverlaidVmDatabase`,
+    /// `ReplayedVmDatabase`, `SimulationVmDatabase`) never pass synthetic storage roots into
+    /// rooted storage lookups.
     fn get_account_state_with_root_hint(
         &self,
         address: Address,
     ) -> Result<VmAccountStateWithRootHint, EvmError> {
-        Ok((self.get_account_state(address)?, None))
+        let opt = self.get_account_state(address)?;
+        let hint = self.certifies_storage_roots().then(|| {
+            let root = opt.as_ref().map_or(*EMPTY_TRIE_HASH, |s| s.storage_root);
+            (root, None)
+        });
+        Ok((opt, hint))
     }
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError>;
     /// Reads a slot of an account whose storage root at this database's state the caller
@@ -95,17 +109,25 @@ pub trait VmDatabase: Send + Sync + DynClone {
     }
 
     /// Like [`Self::get_account_states_batch`], also returning each account's optional certified
-    /// [`VmStorageRootHint`]. Default delegates to [`Self::get_account_states_batch`] with `None`
-    /// hints so backends overriding only the plain batch method keep batch I/O and never certify
-    /// synthetic storage roots.
+    /// [`VmStorageRootHint`]. Default delegates to [`Self::get_account_states_batch`], attaching
+    /// `(storage_root, None)` only when [`Self::certifies_storage_roots`] is `true` so backends
+    /// overriding only the plain batch method keep batch I/O and never certify synthetic storage
+    /// roots.
     fn get_account_states_batch_with_root_hints(
         &self,
         addresses: &[Address],
     ) -> Result<Vec<VmAccountStateWithRootHint>, EvmError> {
+        let certified = self.certifies_storage_roots();
         Ok(self
             .get_account_states_batch(addresses)?
             .into_iter()
-            .map(|opt| (opt, None))
+            .map(|opt| {
+                let hint = certified.then(|| {
+                    let root = opt.as_ref().map_or(*EMPTY_TRIE_HASH, |s| s.storage_root);
+                    (root, None)
+                });
+                (opt, hint)
+            })
             .collect())
     }
 
@@ -121,18 +143,39 @@ pub trait VmDatabase: Send + Sync + DynClone {
         ),
         EvmError,
     > {
+        let certified = self.certifies_storage_roots();
         let (states, counts) = self.get_account_states_batch_counted(addresses)?;
-        Ok((states.into_iter().map(|opt| (opt, None)).collect(), counts))
+        Ok((
+            states
+                .into_iter()
+                .map(|opt| {
+                    let hint = certified.then(|| {
+                        let root = opt.as_ref().map_or(*EMPTY_TRIE_HASH, |s| s.storage_root);
+                        (root, None)
+                    });
+                    (opt, hint)
+                })
+                .collect(),
+            counts,
+        ))
+    }
+
+    /// Point bytecode lookup that distinguishes an absent hash (`Ok(None)`) from a real
+    /// backing-store failure (`Err(...)`). Backends that can observe absence without failing
+    /// should override this so [`Self::get_account_codes_batch`] can skip absent hashes while
+    /// propagating real I/O or decoding errors.
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        self.get_account_code(code_hash).map(Some)
     }
 
     /// Batch bytecode lookup, aligned to `code_hashes`. `None` means the hash is absent
     /// from the database, which callers warming a cache treat as nothing to warm rather
-    /// than as failure. Default impl loops `get_account_code`; backends that can amortize
+    /// than as failure. Default impl loops `get_account_code_opt`; backends that can amortize
     /// per-key cost (e.g. rocksdb `multi_get_cf` on the account-codes table) override it.
     fn get_account_codes_batch(&self, code_hashes: &[H256]) -> Result<Vec<Option<Code>>, EvmError> {
         code_hashes
             .iter()
-            .map(|h| self.get_account_code(*h).map(Some))
+            .map(|&h| self.get_account_code_opt(h))
             .collect()
     }
 

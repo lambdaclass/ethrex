@@ -25,11 +25,10 @@ pub enum EvmError {
 
 impl From<VMError> for EvmError {
     fn from(value: VMError) -> Self {
-        if value.should_propagate() {
-            EvmError::Custom(value.to_string())
-        } else {
+        match value {
+            VMError::Internal(err) => (*err).into(),
             // If an error is not internal it means it is a transaction validation error.
-            EvmError::Transaction(value.to_string())
+            other => EvmError::Transaction(other.to_string()),
         }
     }
 }

@@ -42,6 +42,9 @@ impl VmDatabase for StateTestVmDatabase {
     fn get_account_code(&self, code_hash: H256) -> Result<Code, EvmError> {
         self.inner.get_account_code(code_hash)
     }
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        self.inner.get_account_code_opt(code_hash)
+    }
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
         self.inner.get_code_metadata(code_hash)
     }

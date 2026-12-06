@@ -5,8 +5,10 @@ use core::cmp::Ordering;
 
 use crate::{
     PathRLP, Trie, TrieDB, TrieError, ValueRLP,
+    error::InconsistentTreeError,
     nibbles::Nibbles,
     node::{Node, NodeRef},
+    node_hash::NodeHash,
 };
 
 pub struct TrieIterator {
@@ -31,6 +33,17 @@ impl TrieIterator {
     /// Manually push the correct nodes to the stack so iteration doesn't rewind back
     /// to left children of a traversed branch node.
     pub fn advance(&mut self, key: PathRLP) -> Result<(), TrieError> {
+        self.advance_inner(key, false)
+    }
+
+    /// Fallible equivalent of [`Self::advance`] that propagates backend read errors,
+    /// hash mismatches, RLP decode failures, and missing child nodes instead of
+    /// silently treating a failed node lookup as trie exhaustion.
+    pub fn try_advance(&mut self, key: PathRLP) -> Result<(), TrieError> {
+        self.advance_inner(key, true)
+    }
+
+    fn advance_inner(&mut self, key: PathRLP, strict: bool) -> Result<(), TrieError> {
         let Some((root_path, root_ref)) = self.stack.pop() else {
             return Ok(());
         };
@@ -44,13 +57,28 @@ impl TrieIterator {
             mut target_nibbles: Nibbles,
             node: NodeRef,
             new_stack: &mut Vec<(Nibbles, NodeRef)>,
+            strict: bool,
         ) -> Result<(), TrieError> {
-            let Some(mut next_node) = node
-                .get_node_checked(db, prefix_nibbles.clone())
-                .ok()
-                .flatten()
-            else {
-                return Ok(());
+            let mut next_node = if strict {
+                node.get_node_checked(db, prefix_nibbles.clone())?
+                    .ok_or_else(|| {
+                        let err = match node {
+                            NodeRef::Hash(NodeHash::Hashed(hash)) => {
+                                InconsistentTreeError::RootNotFound(hash)
+                            }
+                            _ => InconsistentTreeError::RootNotFoundNoHash,
+                        };
+                        TrieError::InconsistentTree(Box::new(err))
+                    })?
+            } else {
+                let Some(n) = node
+                    .get_node_checked(db, prefix_nibbles.clone())
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(());
+                };
+                n
             };
             match Arc::make_mut(&mut next_node) {
                 Node::Branch(branch_node) => {
@@ -68,6 +96,7 @@ impl TrieIterator {
                             target_nibbles,
                             child.clone(),
                             new_stack,
+                            strict,
                         )?;
                     }
                     // Because we can't add the branch, we need to add the valid greater children.
@@ -103,6 +132,7 @@ impl TrieIterator {
                                 target_nibbles.clone(),
                                 extension_node.child.clone(),
                                 new_stack,
+                                strict,
                             )
                         }
                     }
@@ -130,6 +160,7 @@ impl TrieIterator {
             target_nibbles,
             root_ref,
             &mut self.stack,
+            strict,
         )?;
         // We add nodes before recursing, so they're backwards.
         self.stack.reverse();
@@ -177,6 +208,65 @@ impl Iterator for TrieIterator {
 }
 
 impl TrieIterator {
+    /// Fallible equivalent of [`Iterator::next`] that propagates backend read errors,
+    /// hash mismatches, RLP decode failures, and missing child nodes instead of
+    /// silently terminating iteration.
+    pub fn try_next(&mut self) -> Result<Option<(Nibbles, Node)>, TrieError> {
+        let Some((mut path, next_node_ref)) = self.stack.pop() else {
+            return Ok(None);
+        };
+        let next_node = next_node_ref
+            .get_node_checked(self.db.as_ref(), path.clone())?
+            .ok_or_else(|| {
+                let err = match next_node_ref {
+                    NodeRef::Hash(NodeHash::Hashed(hash)) => {
+                        InconsistentTreeError::RootNotFound(hash)
+                    }
+                    _ => InconsistentTreeError::RootNotFoundNoHash,
+                };
+                TrieError::InconsistentTree(Box::new(err))
+            })?;
+        match &(*next_node) {
+            Node::Branch(branch_node) => {
+                // Add all children to the stack in reverse order so we process the first child first.
+                for (choice, child) in branch_node.choices.iter().enumerate().rev() {
+                    if child.is_valid() {
+                        let mut child_path = path.clone();
+                        child_path.append(u8::try_from(choice).unwrap_or(0));
+                        self.stack.push((child_path, child.clone()));
+                    }
+                }
+            }
+            Node::Extension(extension_node) => {
+                path.extend(&extension_node.prefix);
+                self.stack
+                    .push((path.clone(), extension_node.child.clone()));
+            }
+            Node::Leaf(leaf) => {
+                path.extend(&leaf.partial);
+            }
+        }
+        Ok(Some((path, (*next_node).clone())))
+    }
+
+    /// Collects every value-bearing path in the trie, returning an error if any trie
+    /// node is missing, corrupted, or fails to read from the backend.
+    pub fn try_collect_content_paths(mut self) -> Result<Vec<PathRLP>, TrieError> {
+        let mut paths = Vec::new();
+        while let Some((path, node)) = self.try_next()? {
+            match node {
+                Node::Branch(branch_node) => {
+                    if !branch_node.value.is_empty() {
+                        paths.push(path.to_bytes());
+                    }
+                }
+                Node::Extension(_) => {}
+                Node::Leaf(_) => paths.push(path.to_bytes()),
+            }
+        }
+        Ok(paths)
+    }
+
     // TODO: construct path from nibbles
     pub fn content(self) -> impl Iterator<Item = (PathRLP, ValueRLP)> {
         self.filter_map(|(p, n)| match n {
@@ -186,5 +276,48 @@ impl TrieIterator {
             Node::Extension(_) => None,
             Node::Leaf(leaf_node) => Some((p.to_bytes(), leaf_node.value)),
         })
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::InMemoryTrieDB;
+    use ethrex_crypto::NativeCrypto;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn try_collect_content_paths_errors_on_missing_child_node() {
+        let map = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut trie = Trie::new(Box::new(InMemoryTrieDB::new(map.clone())));
+        let k1 = vec![0x01; 32];
+        let k2 = vec![0x11; 32];
+        trie.insert(k1.clone(), vec![1; 40]).unwrap();
+        trie.insert(k2.clone(), vec![2; 40]).unwrap();
+        trie.commit(&NativeCrypto).unwrap();
+        let root = trie.hash_no_commit(&NativeCrypto);
+
+        // Complete trie succeeds and yields both keys.
+        let opened = Trie::open(Box::new(InMemoryTrieDB::new(map.clone())), root);
+        let paths = opened.into_iter().try_collect_content_paths().unwrap();
+        assert_eq!(paths.len(), 2);
+
+        // Remove one non-root internal/leaf node from the DB: fallible traversal must error
+        // rather than silently returning a partial key list.
+        {
+            let mut db = map.lock().unwrap();
+            let non_root_key = db
+                .keys()
+                .find(|k| !k.is_empty())
+                .cloned()
+                .expect("branch child node present");
+            db.remove(&non_root_key);
+        }
+        let broken = Trie::open(Box::new(InMemoryTrieDB::new(map)), root);
+        assert!(
+            broken.into_iter().try_collect_content_paths().is_err(),
+            "missing child node must fail fallible trie traversal"
+        );
     }
 }

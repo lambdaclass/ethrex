@@ -1876,6 +1876,10 @@ impl FlatStateView {
 }
 
 impl FlatStateLayer for FlatStateView {
+    fn synchronized_fills(&self) -> bool {
+        true
+    }
+
     fn account(&self, address: Address) -> Option<FlatAccount> {
         let entry = match self
             .overlay

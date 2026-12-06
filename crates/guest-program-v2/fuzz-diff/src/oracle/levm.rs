@@ -259,6 +259,16 @@ impl VmDatabase for Store {
         Ok(Code::from_bytecode(code.to_vec().into(), &NativeCrypto))
     }
 
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Some(Code::from_bytecode(Vec::new().into(), &NativeCrypto)));
+        }
+        Ok(self
+            .codes
+            .get(&code_hash.0)
+            .map(|code| Code::from_bytecode(code.to_vec().into(), &NativeCrypto)))
+    }
+
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
         Ok(CodeMetadata {
             length: self.code(code_hash)?.len() as u64,

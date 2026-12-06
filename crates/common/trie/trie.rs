@@ -145,6 +145,21 @@ impl Trie {
         self.db.as_ref()
     }
 
+    /// Drops the backing [`TrieDB`] synchronously (releasing any pinned storage snapshot) and
+    /// returns the in-memory trie allocations so a caller can offload their deallocation off the
+    /// critical path without retaining a database snapshot.
+    #[cfg(feature = "std")]
+    pub fn into_in_memory_for_drop(self) -> impl Send + 'static {
+        let Self {
+            db,
+            root,
+            pending_removal,
+            dirty,
+        } = self;
+        drop(db);
+        (root, pending_removal, dirty)
+    }
+
     /// Retrieve an RLP-encoded value from the trie given its RLP-encoded path.
     pub fn get(&self, pathrlp: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
         if self.db.supports_flatkeyvalue() {
@@ -647,6 +662,11 @@ impl Trie {
     /// non-zero insert made it non-empty again). Re-inserting `path` clears this tombstone.
     pub fn record_pending_removal(&mut self, path: &[u8]) {
         self.pending_removal.insert(Nibbles::from_bytes(path));
+    }
+
+    /// Record a flat-KV leaf removal tombstone directly from a leaf [`Nibbles`] key.
+    pub fn record_pending_removal_nibbles(&mut self, nib: Nibbles) {
+        self.pending_removal.insert(nib);
     }
 
     /// Drains all `pending_removal` tombstones into `acc` as `(nib, vec![])`.

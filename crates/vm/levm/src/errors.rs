@@ -265,6 +265,8 @@ pub enum PrecompileError {
 pub enum DatabaseError {
     #[error("{0}")]
     Custom(String),
+    #[error("Code not found for hash: {0:?}")]
+    CodeNotFound(H256),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

@@ -206,6 +206,8 @@ pub enum InvalidForkChoice {
     StoreError(#[from] StoreError),
     #[error("The node has not finished syncing.")]
     Syncing,
+    #[error("Stored block body for {0:#x} is missing or disagrees with its header.")]
+    MissingOrCorruptBody(BlockHash),
     #[error("Head hash value is invalid.")]
     InvalidHeadHash,
     #[error("New head block is already canonical. Skipping update.")]

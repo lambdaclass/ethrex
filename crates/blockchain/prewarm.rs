@@ -14,7 +14,7 @@
 //! state, so a wrong prediction costs wasted I/O, never incorrect state.
 
 #[cfg(feature = "rayon")]
-use crate::PrewarmedEntry;
+use crate::{ActivePrewarmPass, PrewarmedEntry};
 use crate::{Blockchain, BlockchainType};
 #[cfg(feature = "rayon")]
 use ethrex_common::H256;
@@ -39,6 +39,11 @@ use tracing::warn;
 /// Mainnet slot duration, used to compute the warming deadline (the next
 /// slot boundary, one slot after the parent's timestamp).
 const SLOT_DURATION_SECS: u64 = 12;
+
+/// Maximum time an unconsumed prewarm handoff (and its pinned RocksDB snapshot) may remain
+/// parked in `Blockchain::prewarmed` after a pass ends before being automatically expired.
+#[cfg(feature = "rayon")]
+const PREWARM_HANDOFF_TTL: Duration = Duration::from_secs(SLOT_DURATION_SECS * 2);
 
 /// Warm up to this multiple of the parent block's gas limit worth of
 /// mempool txs per warming snapshot (the initial pass and each delta).
@@ -259,7 +264,7 @@ fn cap_sender_depth(
     txs_by_sender
 }
 
-struct PrewarmCancel {
+pub(crate) struct PrewarmCancel {
     cancelled: Arc<AtomicBool>,
     wait_mu: Mutex<()>,
     cvar: Condvar,
@@ -285,7 +290,7 @@ impl PrewarmCancel {
         self.cancelled.clone()
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         let _guard = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.cvar.notify_all();
@@ -320,6 +325,10 @@ pub struct PrewarmHandle {
     /// it, `cancel_current` fires it. Both are called only from the single
     /// block-executor thread, so replace/fire cannot race.
     current_cancel: Mutex<Arc<PrewarmCancel>>,
+    /// Weak reference to `Blockchain` so `trigger` registers the new pass's cancel handle
+    /// under `blockchain.prewarmed.0` BEFORE enqueueing the request into `sender`, closing the
+    /// window where a queued request could escape `drain_prewarmed_and_cancel`.
+    blockchain: std::sync::Weak<Blockchain>,
 }
 
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
@@ -349,12 +358,27 @@ impl PrewarmHandle {
             let prev = std::mem::replace(&mut *current, cancel.clone());
             prev.cancel();
         }
+        // Register the cancel handle under `blockchain.prewarmed.0` BEFORE sending the request
+        // so any direct pipeline import calling `drain_prewarmed_and_cancel` while this request
+        // is still queued in the channel immediately cancels it before `run_pass` can start.
+        if let Some(bc) = self.blockchain.upgrade()
+            && let Ok(mut state) = bc.prewarmed.0.lock()
+            && let Some(prev) = state.pending_cancel.replace(cancel.clone())
+        {
+            prev.cancel();
+        }
         let deadline_unix = next_slot_deadline_unix(parent_header.timestamp);
         let _ = self.sender.send(PrewarmRequest {
             parent_header,
             cancel,
             deadline_unix,
         });
+    }
+}
+
+impl Drop for PrewarmHandle {
+    fn drop(&mut self) {
+        self.cancel_current();
     }
 }
 
@@ -392,13 +416,43 @@ impl MempoolPrewarmer {
         {
             let max_workers = prewarm_pool_threads(ethrex_common::utils::effective_fast_cpus());
             let (sender, receiver) = mpsc::channel::<PrewarmRequest>();
+            let weak_blockchain = Arc::downgrade(&blockchain);
             std::thread::Builder::new()
                 .name("mempool_prewarmer".to_string())
                 .spawn(move || {
-                    while let Ok(mut req) = receiver.recv() {
+                    loop {
+                        let has_handoff = blockchain
+                            .prewarmed
+                            .0
+                            .lock()
+                            .is_ok_and(|state| state.entry.is_some());
+                        let mut req = if has_handoff {
+                            match receiver.recv_timeout(PREWARM_HANDOFF_TTL) {
+                                Ok(req) => req,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    // Expire the unconsumed handoff so its pinned RocksDB
+                                    // snapshot cannot retain overwritten versions indefinitely.
+                                    if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                                        state.entry.take();
+                                    }
+                                    continue;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        } else {
+                            match receiver.recv() {
+                                Ok(req) => req,
+                                Err(_) => break,
+                            }
+                        };
                         // Drain to the newest request; stale ones are already cancelled.
                         while let Ok(next) = receiver.try_recv() {
                             req = next;
+                        }
+                        // Drop any previous pass's handoff snapshot before opening the next one so
+                        // a replacement pass never keeps an older RocksDB snapshot pinned.
+                        if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                            state.entry.take();
                         }
                         // A panic inside a pass (speculating on arbitrary
                         // mempool txs) must not kill this loop: the worker is
@@ -412,7 +466,14 @@ impl MempoolPrewarmer {
                         {
                             ethrex_vm::backends::levm::dispose_panic_payload(payload);
                             warn!("Prewarm pass panicked; worker continuing");
+                            if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                                state.entry.take();
+                            }
                         }
+                    }
+                    // Release any remaining handoff snapshot when the prewarmer shuts down.
+                    if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                        state.entry.take();
                     }
                 })
                 .inspect_err(|e| warn!("Mempool prewarm disabled: worker spawn failed: {e}"))
@@ -420,7 +481,41 @@ impl MempoolPrewarmer {
             Some(PrewarmHandle {
                 sender,
                 current_cancel: Mutex::new(Arc::new(PrewarmCancel::new())),
+                blockchain: weak_blockchain,
             })
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
+struct PassDoneGuard<'a> {
+    blockchain: &'a Blockchain,
+    cancel: Arc<PrewarmCancel>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+#[cfg(feature = "rayon")]
+impl Drop for PassDoneGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.blockchain.prewarmed.0.lock() {
+            if state
+                .pending_cancel
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &self.cancel))
+            {
+                state.pending_cancel = None;
+            }
+            if state
+                .active_pass
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(&p.done, &self.done))
+            {
+                state.active_pass = None;
+            }
+        }
+        if let Ok(mut done) = self.done.0.lock() {
+            *done = true;
+            self.done.1.notify_all();
         }
     }
 }
@@ -437,16 +532,83 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     use ethrex_vm::backends::levm::LEVM;
     use tracing::debug;
 
-    if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
-        debug!(
-            "Prewarm pass for child of block {} skipped: stale at start",
-            req.parent_header.number
-        );
+    // Declared BEFORE `vm_db` / `cache` so Rust drops every `CachingDatabase` / `StateView`
+    // reference in this pass before `_pass_done_guard` notifies any waiting executor.
+    let pass_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let _pass_done_guard = PassDoneGuard {
+        blockchain,
+        cancel: req.cancel.clone(),
+        done: pass_done.clone(),
+    };
+
+    // Phase 1: verify this queued request is still the registered pending pass and was not
+    // cancelled by a direct import while waiting in the channel. No snapshot is open yet, so
+    // unrelated `SYNCING` / missing-parent paths cancel without blocking on a persist worker.
+    if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+        state.entry.take();
+        let is_current = state
+            .pending_cancel
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &req.cancel));
+        if !is_current || req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+            debug!(
+                "Prewarm pass for child of block {} skipped: stale or cancelled before start",
+                req.parent_header.number
+            );
+            return;
+        }
+    } else {
         return;
     }
 
     let start = Instant::now();
     let parent = &req.parent_header;
+
+    match blockchain
+        .storage
+        .wait_for_state_root_ready_cancellable(parent.state_root, || {
+            req.cancel.is_cancelled() || unix_now() >= req.deadline_unix
+        }) {
+        Ok(true) => {}
+        Ok(false) => {
+            debug!(
+                "Prewarm pass for child of block {} skipped: cancelled/expired while waiting for parent state root",
+                parent.number
+            );
+            return;
+        }
+        Err(e) => {
+            warn!("Prewarm pass skipped: failed waiting for parent state root: {e}");
+            return;
+        }
+    }
+
+    // Phase 2: promote to `active_pass` under `blockchain.prewarmed.0` BEFORE opening the
+    // pinned snapshot, re-checking cancellation under the same lock so an importer that
+    // cancelled during Phase 1 prevents this pass from ever opening a snapshot.
+    if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+        if state
+            .pending_cancel
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &req.cancel))
+        {
+            state.pending_cancel = None;
+        }
+        state.entry.take();
+        if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+            debug!(
+                "Prewarm pass for child of block {} skipped: cancelled before opening snapshot",
+                parent.number
+            );
+            return;
+        }
+        state.active_pass = Some(ActivePrewarmPass {
+            cancel: req.cancel.clone(),
+            done: pass_done,
+        });
+    } else {
+        return;
+    }
 
     // Predicted child base fee (same formula as the payload builder).
     let base_fee = calculate_base_fee_per_gas(
@@ -488,17 +650,36 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
 
     // DB stack pinned at the parent (head) state via an unshared snapshot view,
     // mirroring execute_block_pipeline: StoreVmDatabase(StateView) -> CachingDatabase.
-    // Pinning ensures a concurrent commit or reorg cannot expose newer disk state if
-    // execution later wraps this cache in `DirectFlatView` and a flat entry evicts.
+    // Uses the non-blocking `_if_ready` constructor because Phase 1 already waited for
+    // `parent.state_root` to leave `pending_trie_roots`, ensuring `active_pass` never blocks
+    // an importer on `pending_trie_roots`.
     // Capture the trie commit generation BEFORE any reads can populate `cache` so merkleization
     // can verify no disk commit overlapped the live point reads handed over in `PrewarmedEntry`.
+    if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+        debug!(
+            "Prewarm pass for child of block {} skipped: cancelled before pinning parent state",
+            parent.number
+        );
+        return;
+    }
     let commit_generation = blockchain.storage.trie_commit_generation();
-    let vm_db = match StoreVmDatabase::new_with_unshared_state_view(
+    let vm_db = match StoreVmDatabase::new_with_unshared_state_view_if_ready_cancellable(
         blockchain.storage.clone(),
         parent.clone(),
+        || req.cancel.is_cancelled() || unix_now() >= req.deadline_unix,
     ) {
-        Ok(vm_db) => vm_db,
+        Ok(Some(vm_db)) => vm_db,
+        Ok(None) => {
+            if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                state.entry.take();
+            }
+            warn!("Prewarm pass skipped: parent state unavailable");
+            return;
+        }
         Err(e) => {
+            if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                state.entry.take();
+            }
             warn!("Prewarm pass skipped: state db unavailable: {e}");
             return;
         }
@@ -526,9 +707,14 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // `PrewarmedCache`). Published at slot start so even a cut-short pass
     // hands over whatever it warmed; entries written by an in-flight delta
     // after cancellation are still valid parent-state reads.
+    // Re-check cancellation and deadline under the handoff lock so a pass cancelled while opening
+    // its snapshot can never publish after the executor has already drained `self.prewarmed`.
     let prewarmed_txs = Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new());
-    if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
-        *slot = Some(PrewarmedEntry {
+    if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+        if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+            return;
+        }
+        state.entry = Some(PrewarmedEntry {
             parent_hash: parent.hash(),
             fork: warmed_fork,
             cache: cache.clone(),
@@ -537,6 +723,8 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             #[cfg(feature = "rayon")]
             prewarmed_txs: prewarmed_txs.clone(),
         });
+    } else {
+        return;
     }
 
     let cancel = req.cancel.clone();
@@ -900,6 +1088,16 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     }
 
     if passes == 0 {
+        // Release the unused empty handoff immediately so an idle or aborted pass never keeps a
+        // pinned RocksDB snapshot parked until TTL expiry.
+        if let Ok(mut state) = blockchain.prewarmed.0.lock()
+            && state
+                .entry
+                .as_ref()
+                .is_some_and(|entry| Arc::ptr_eq(&entry.cache, &cache))
+        {
+            state.entry.take();
+        }
         debug!("Prewarm pass: nothing to warm this slot");
         return;
     }

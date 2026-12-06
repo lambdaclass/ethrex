@@ -396,12 +396,13 @@ async fn reorg_with_finalized_set_within_reach_is_allowed() {
     // Reorg (depth 5): chain B diverges at block 6 (link = block 5, above finalized).
     // reorg_depth = 10 - 5 = 5, well within the in-memory physical reach.
     let (_, link5_hash) = chain_a[4]; // block 5
-    let mut parent_hash_b = link5_hash;
+    let mut parent_b = store.get_block_header_by_hash(link5_hash).unwrap().unwrap();
     let mut head_b_hash = link5_hash;
-    for n in 6..=10u64 {
-        let h = store_fake_block(&store, n, parent_hash_b).await;
-        parent_hash_b = h;
-        head_b_hash = h;
+    for _ in 6..=10u64 {
+        let block = new_block(&store, &parent_b).await;
+        head_b_hash = block.hash();
+        parent_b = block.header.clone();
+        blockchain.add_block(block).unwrap();
     }
     apply_fork_choice(&store, head_b_hash, finalized_hash, finalized_hash, None)
         .await
@@ -443,12 +444,13 @@ async fn unfinalized_shallow_reorg_with_empty_journal_is_allowed() {
     // Chain B diverges at block 4; link = block 3 (real, live state).
     // reorg_depth = latest(8) - 3 = 5, with no finalized/safe hash.
     let (_, link3) = chain_a[2];
-    let mut phash = link3;
+    let mut parent_b = store.get_block_header_by_hash(link3).unwrap().unwrap();
     let mut head_b = link3;
-    for n in 4..=8u64 {
-        let h = store_fake_block(&store, n, phash).await;
-        phash = h;
-        head_b = h;
+    for _ in 4..=8u64 {
+        let block = new_block(&store, &parent_b).await;
+        head_b = block.hash();
+        parent_b = block.header.clone();
+        blockchain.add_block(block).unwrap();
     }
     apply_fork_choice(&store, head_b, H256::zero(), H256::zero(), None)
         .await
@@ -493,12 +495,13 @@ async fn deep_reorg_beyond_legacy_128_cap_succeeds() {
     // new_canonical_blocks.last() = (2, hash_B2), canonical_link_height = 1,
     // reorg_depth = 130 - 1 = 129. ceiling = 130. 129 > 130 is false: SUCCEED.
     // The old hardcoded cap of 128 would have rejected this (129 > 128).
-    let mut parent_hash_b = hash_a1;
+    let mut parent_b = block_a1.header.clone();
     let mut head_b_hash = hash_a1;
-    for n in 2u64..=130 {
-        let h = store_fake_block(&store, n, parent_hash_b).await;
-        parent_hash_b = h;
-        head_b_hash = h;
+    for _ in 2u64..=130 {
+        let block = new_block(&store, &parent_b).await;
+        head_b_hash = block.hash();
+        parent_b = block.header.clone();
+        blockchain.add_block(block).unwrap();
     }
     apply_fork_choice(&store, head_b_hash, hash_a1, hash_a1, None)
         .await
@@ -548,12 +551,13 @@ async fn reorg_depth_bounded_by_journal_extent_pre_merge() {
 
     // Shallow reorg (depth 5 <= cap 7): chain B diverges at block 6, link = block 5.
     let (_, link5_hash) = chain_a[4]; // block 5
-    let mut parent_hash_b = link5_hash;
+    let mut parent_b = store.get_block_header_by_hash(link5_hash).unwrap().unwrap();
     let mut head_b_hash = link5_hash;
-    for n in 6u64..=10 {
-        let h = store_fake_block(&store, n, parent_hash_b).await;
-        parent_hash_b = h;
-        head_b_hash = h;
+    for _ in 6u64..=10 {
+        let block = new_block(&store, &parent_b).await;
+        head_b_hash = block.hash();
+        parent_b = block.header.clone();
+        blockchain.add_block(block).unwrap();
     }
     // Case 3: finalized=zero, journal empty. ceiling = max_reorg_depth = 7.
     apply_fork_choice(&store, head_b_hash, H256::zero(), H256::zero(), Some(7))

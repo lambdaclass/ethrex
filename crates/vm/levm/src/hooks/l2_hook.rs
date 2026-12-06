@@ -987,7 +987,12 @@ fn pay_to_l1_fee_vault(
         pay_fee_token(vm, l1_fee_config.l1_fee_vault, l1_fee)?;
     } else {
         vm.increase_account_balance(l1_fee_config.l1_fee_vault, l1_fee)
-            .map_err(|_| TxValidationError::InsufficientAccountFunds)?;
+            .map_err(|err| match err {
+                InternalError::Overflow => {
+                    VMError::from(TxValidationError::InsufficientAccountFunds)
+                }
+                other => VMError::from(other),
+            })?;
     }
     Ok(())
 }

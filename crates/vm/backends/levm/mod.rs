@@ -365,31 +365,62 @@ impl CompletedGas {
 /// before the held one is validated, so the error reported is the earliest failing
 /// transaction's and does not depend on scheduling.
 #[derive(Default)]
-pub struct EarliestBalError(Mutex<Option<(usize, EvmError)>>);
+struct EarliestBalErrorState {
+    mismatch: Option<(usize, EvmError)>,
+    db_error: Option<(usize, EvmError)>,
+}
+
+#[derive(Default)]
+pub struct EarliestBalError(Mutex<EarliestBalErrorState>);
 
 impl EarliestBalError {
-    fn held(&self) -> MutexGuard<'_, Option<(usize, EvmError)>> {
+    fn held(&self) -> MutexGuard<'_, EarliestBalErrorState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether a transaction before `tx_idx` has already failed validation.
+    /// Whether a DB error or an earlier transaction's BAL validation error is already held.
     pub fn precedes(&self, tx_idx: usize) -> bool {
-        self.held()
-            .as_ref()
-            .is_some_and(|(failed, _)| *failed < tx_idx)
+        let held = self.held();
+        held.db_error.is_some()
+            || held
+                .mismatch
+                .as_ref()
+                .is_some_and(|(failed, _)| *failed < tx_idx)
     }
 
-    /// Holds `err` as transaction `tx_idx`'s unless an earlier transaction's is held.
+    /// Holds `err` as transaction `tx_idx`'s error. Database errors are stored separately so a
+    /// lower-index BAL mismatch can never overwrite an observed backing-store failure.
     pub fn record(&self, tx_idx: usize, err: EvmError) {
         let mut held = self.held();
-        if held.as_ref().is_none_or(|(failed, _)| tx_idx < *failed) {
-            *held = Some((tx_idx, err));
+        if matches!(err, EvmError::DB(_)) {
+            if held
+                .db_error
+                .as_ref()
+                .is_none_or(|(failed, _)| tx_idx < *failed)
+            {
+                held.db_error = Some((tx_idx, err));
+            }
+        } else if held
+            .mismatch
+            .as_ref()
+            .is_none_or(|(failed, _)| tx_idx < *failed)
+        {
+            held.mismatch = Some((tx_idx, err));
         }
     }
 
-    /// The held error, if any.
+    /// Takes any recorded database error, regardless of transaction index.
+    pub fn take_db_error(&self) -> Option<EvmError> {
+        self.held().db_error.take().map(|(_, err)| err)
+    }
+
+    /// The held error, if any, prioritizing database errors over BAL mismatches.
     pub fn take(&self) -> Option<EvmError> {
-        self.held().take().map(|(_, err)| err)
+        let mut held = self.held();
+        held.db_error
+            .take()
+            .or_else(|| held.mismatch.take())
+            .map(|(_, err)| err)
     }
 }
 
@@ -2705,6 +2736,221 @@ impl OverlayDb {
             snap_id,
         }
     }
+
+    fn get_account_states_batch_with_root_hints_inner(
+        &self,
+        addresses: &[Address],
+        counted: bool,
+    ) -> Result<
+        (
+            Vec<ethrex_levm::db::AccountStateWithHint>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        let mut results: Vec<Option<ethrex_levm::db::AccountStateWithHint>> =
+            vec![None; addresses.len()];
+        let mut miss_idx = Vec::new();
+        let mut miss_addrs = Vec::new();
+        if let Ok(log) = self.overlay.log.read() {
+            for (i, &addr) in addresses.iter().enumerate() {
+                if let Some(acct) = log.latest_account(addr, self.snap_id) {
+                    results[i] = Some((acct.to_account_state(), None));
+                } else {
+                    miss_idx.push(i);
+                    miss_addrs.push(addr);
+                }
+            }
+        } else {
+            miss_idx.extend(0..addresses.len());
+            miss_addrs.extend_from_slice(addresses);
+        }
+
+        let counts = if miss_addrs.is_empty() {
+            BatchReadCounts::ZERO
+        } else {
+            let (fetched, counts) = if counted {
+                self.base
+                    .get_account_states_batch_counted_with_root_hints(&miss_addrs)?
+            } else {
+                (
+                    self.base
+                        .get_account_states_batch_with_root_hints(&miss_addrs)?,
+                    BatchReadCounts::ZERO,
+                )
+            };
+            if fetched.len() != miss_addrs.len() {
+                return Err(ethrex_levm::errors::DatabaseError::Custom(format!(
+                    "overlay base account batch length mismatch: expected {}, got {}",
+                    miss_addrs.len(),
+                    fetched.len()
+                )));
+            }
+            for (idx, entry) in miss_idx.into_iter().zip(fetched) {
+                results[idx] = Some(entry);
+            }
+            counts
+        };
+
+        let states = results
+            .into_iter()
+            .map(|entry| {
+                entry.ok_or_else(|| {
+                    ethrex_levm::errors::DatabaseError::Custom(
+                        "overlay account batch slot missing after base read".to_string(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((states, counts))
+    }
+
+    fn get_storage_values_batch_inner(
+        &self,
+        keys: &[(Address, H256)],
+        counted: bool,
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        let mut results: Vec<Option<U256>> = vec![None; keys.len()];
+        let mut miss_idx = Vec::new();
+        let mut miss_keys = Vec::new();
+        if let Ok(log) = self.overlay.log.read() {
+            let check_clears = self.overlay.has_clears.load(Ordering::Acquire);
+            for (i, &(address, key)) in keys.iter().enumerate() {
+                let cleared = if check_clears {
+                    log.latest_clear(address, self.snap_id)
+                } else {
+                    None
+                };
+                if let Some((slot_cid, val)) = log.latest_slot(address, key, self.snap_id) {
+                    results[i] = Some(if cleared.is_none_or(|c| slot_cid >= c) {
+                        val
+                    } else {
+                        U256::zero()
+                    });
+                } else if cleared.is_some() {
+                    results[i] = Some(U256::zero());
+                } else {
+                    miss_idx.push(i);
+                    miss_keys.push((address, key));
+                }
+            }
+        } else {
+            miss_idx.extend(0..keys.len());
+            miss_keys.extend_from_slice(keys);
+        }
+
+        let counts = if miss_keys.is_empty() {
+            BatchReadCounts::ZERO
+        } else {
+            let (fetched, counts) = if counted {
+                self.base.get_storage_values_batch_counted(&miss_keys)?
+            } else {
+                (
+                    self.base.get_storage_values_batch(&miss_keys)?,
+                    BatchReadCounts::ZERO,
+                )
+            };
+            if fetched.len() != miss_keys.len() {
+                return Err(ethrex_levm::errors::DatabaseError::Custom(format!(
+                    "overlay base storage batch length mismatch: expected {}, got {}",
+                    miss_keys.len(),
+                    fetched.len()
+                )));
+            }
+            for (idx, val) in miss_idx.into_iter().zip(fetched) {
+                results[idx] = Some(val);
+            }
+            counts
+        };
+
+        let values = results
+            .into_iter()
+            .map(|entry| {
+                entry.ok_or_else(|| {
+                    ethrex_levm::errors::DatabaseError::Custom(
+                        "overlay storage batch slot missing after base read".to_string(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((values, counts))
+    }
+
+    fn get_account_codes_batch_inner(
+        &self,
+        code_hashes: &[H256],
+        counted: bool,
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        let mut results: Vec<Option<Code>> = vec![None; code_hashes.len()];
+        let mut miss_idx = Vec::new();
+        let mut miss_hashes = Vec::new();
+        let has_codes = self.overlay.has_codes.load(Ordering::Acquire);
+        if has_codes && let Ok(log) = self.overlay.log.read() {
+            for (i, &code_hash) in code_hashes.iter().enumerate() {
+                if code_hash == *EMPTY_KECCAK_HASH {
+                    results[i] = Some(Code::default());
+                } else if let Some(code) = log.codes.get(&code_hash) {
+                    results[i] = Some(code.clone());
+                } else {
+                    miss_idx.push(i);
+                    miss_hashes.push(code_hash);
+                }
+            }
+        } else {
+            for (i, &code_hash) in code_hashes.iter().enumerate() {
+                if code_hash == *EMPTY_KECCAK_HASH {
+                    results[i] = Some(Code::default());
+                } else {
+                    miss_idx.push(i);
+                    miss_hashes.push(code_hash);
+                }
+            }
+        }
+
+        let counts = if miss_hashes.is_empty() {
+            BatchReadCounts::ZERO
+        } else {
+            let (fetched, counts) = if counted {
+                self.base.get_account_codes_batch_counted(&miss_hashes)?
+            } else {
+                (
+                    self.base.get_account_codes_batch(&miss_hashes)?,
+                    BatchReadCounts::ZERO,
+                )
+            };
+            if fetched.len() != miss_hashes.len() {
+                return Err(ethrex_levm::errors::DatabaseError::Custom(format!(
+                    "overlay base code batch length mismatch: expected {}, got {}",
+                    miss_hashes.len(),
+                    fetched.len()
+                )));
+            }
+            for (idx, code) in miss_idx.into_iter().zip(fetched) {
+                results[idx] = code;
+            }
+            counts
+        };
+
+        Ok((results, counts))
+    }
 }
 
 #[cfg(feature = "rayon")]
@@ -2743,15 +2989,49 @@ impl Database for OverlayDb {
         self.base.get_account_state_with_root_hint(address)
     }
 
+    fn get_account_states_batch(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError> {
+        let (states, _) = self.get_account_states_batch_with_root_hints_inner(addresses, false)?;
+        Ok(states.into_iter().map(|(state, _)| state).collect())
+    }
+
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<ethrex_common::types::AccountState>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        let (states, counts) =
+            self.get_account_states_batch_with_root_hints_inner(addresses, true)?;
+        Ok((states.into_iter().map(|(state, _)| state).collect(), counts))
+    }
+
     fn get_account_states_batch_with_root_hints(
         &self,
         addresses: &[Address],
     ) -> Result<Vec<ethrex_levm::db::AccountStateWithHint>, ethrex_levm::errors::DatabaseError>
     {
-        addresses
-            .iter()
-            .map(|&addr| self.get_account_state_with_root_hint(addr))
-            .collect()
+        self.get_account_states_batch_with_root_hints_inner(addresses, false)
+            .map(|(states, _)| states)
+    }
+
+    fn get_account_states_batch_counted_with_root_hints(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<ethrex_levm::db::AccountStateWithHint>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.get_account_states_batch_with_root_hints_inner(addresses, true)
     }
 
     fn get_storage_value(
@@ -2777,6 +3057,27 @@ impl Database for OverlayDb {
             }
         }
         self.base.get_storage_value(address, key)
+    }
+
+    fn get_storage_values_batch(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<Vec<U256>, ethrex_levm::errors::DatabaseError> {
+        self.get_storage_values_batch_inner(keys, false)
+            .map(|(values, _)| values)
+    }
+
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.get_storage_values_batch_inner(keys, true)
     }
 
     fn get_storage_value_with_root(
@@ -2839,6 +3140,27 @@ impl Database for OverlayDb {
             return Ok(code.clone());
         }
         self.base.get_account_code(code_hash)
+    }
+
+    fn get_account_codes_batch(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<Vec<Option<Code>>, ethrex_levm::errors::DatabaseError> {
+        self.get_account_codes_batch_inner(code_hashes, false)
+            .map(|(codes, _)| codes)
+    }
+
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.get_account_codes_batch_inner(code_hashes, true)
     }
 
     fn get_code_metadata(
@@ -4265,6 +4587,10 @@ impl WarmingStore {
 
 #[cfg(feature = "rayon")]
 impl Database for WarmingStore {
+    fn certifies_storage_roots(&self) -> bool {
+        self.inner.certifies_storage_roots()
+    }
+
     fn has_synthetic_accounts(&self) -> bool {
         self.inner.has_synthetic_accounts()
     }
@@ -4393,6 +4719,20 @@ impl Database for WarmingStore {
         self.inner.get_account_states_batch(addresses)
     }
 
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<ethrex_common::types::AccountState>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner.get_account_states_batch_counted(addresses)
+    }
+
     fn get_account_states_batch_with_root_hints(
         &self,
         addresses: &[Address],
@@ -4426,12 +4766,40 @@ impl Database for WarmingStore {
         self.inner.get_account_codes_batch(code_hashes)
     }
 
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner.get_account_codes_batch_counted(code_hashes)
+    }
+
     fn get_storage_values_batch(
         &self,
         keys: &[(Address, H256)],
     ) -> Result<Vec<U256>, ethrex_levm::errors::DatabaseError> {
         self.check()?;
         self.inner.get_storage_values_batch(keys)
+    }
+
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner.get_storage_values_batch_counted(keys)
     }
 
     fn code_cache_budget_bytes(&self) -> u64 {
@@ -7941,29 +8309,28 @@ impl LEVM {
         if let Some(bal) = header_bal
             && sequential_reason.is_none()
         {
-            // Validate header BAL structural properties before execution.
-            // This catches index-out-of-bounds early, before wasting execution time.
-            // Note: the EIP-7928 item-count cap is deferred until after transaction
-            // processing so that transaction-level errors (e.g. gas allowance exceeded)
-            // take priority, matching the reference implementation's validation order.
             // Seeding looks changes up by binary search, so the list must be in
             // canonical order before any transaction is seeded from it. Every caller is
             // meant to have checked this; the parallel path relies on it, so it checks
             // too.
             bal.validate_ordering()
                 .map_err(|e| EvmError::Custom(format!("BAL validation failed: {e}")))?;
-            validate_header_bal_indices(&bal, block.body.transactions.len())
-                .map_err(|e| EvmError::Custom(e.to_string()))?;
             let transactions_with_sender = block
                 .body
                 .get_transactions_with_sender(crypto)
                 .map_err(|error| {
                     EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
                 })?;
-            // Each transaction that loads an account builds its code from the BAL, so an
-            // oversized code change must be rejected before any of them run.
-            validate_bal_code_sizes(&bal, AMSTERDAM_MAX_CODE_SIZE)
-                .map_err(|e| EvmError::Custom(format!("BAL validation failed: {e}")))?;
+            // State-independent minimum block work check: rejects blocks whose transactions'
+            // intrinsic gas floors alone exceed the block gas budget without consulting state
+            // or triggering a sequential replay fallback. Reuses `chain_config` loaded at entry.
+            check_minimum_block_work(
+                transactions_with_sender
+                    .iter()
+                    .map(|(tx, sender)| (*tx, *sender)),
+                chain_config.fork(block.header.timestamp),
+                block.header.gas_limit,
+            )?;
 
             // Shadow-record the system phases: their account cache also holds internal
             // loads the recorder never sees, so it can't say what they touched.
@@ -7973,42 +8340,73 @@ impl LEVM {
             let pre_block_bal = db.take_bal().unwrap_or_default();
             prepare_result?;
 
-            // Build validation index once — shared across parallel execution and post-exec seeding.
-            let validation_index = Arc::new(bal.build_validation_index());
+            // Validate supplied-BAL indices, code sizes, pre-execution index (0), and parallel
+            // execution. On L1, any non-DB failure here (including out-of-range BAL indices,
+            // pre-exec BAL mismatches, and state-dependent transaction/internal/gas errors caused
+            // by BAL seeding) probes sequential execution from the pinned parent state (never
+            // trusting the rejected BAL's mutations) so `EvmError::DB`,
+            // `EvmError::SystemContractCallFailed`, and confirmed canonical `EvmError::Transaction`
+            // errors keep precedence over BAL errors.
+            let parallel_result = (|| {
+                // Reject out-of-range BAL indices before any BAL-seeded execution runs.
+                validate_header_bal_indices(&bal, block.body.transactions.len())
+                    .map_err(|e| EvmError::Custom(e.to_string()))?;
 
-            // Validate supplied-BAL entries at the pre-execution index (0). The
-            // per-tx (`validate_tx_execution`) and withdrawal
-            // (`validate_bal_withdrawal_index`) validators never reach index 0,
-            // so a spurious no-op entry there would otherwise pass the parallel
-            // path (it leaves the state root unchanged). Must run before
-            // `get_state_transitions_tx` drains `current_accounts_state`.
-            Self::validate_bal_pre_exec_index(db, &bal, &validation_index)?;
+                // Each transaction that loads an account builds its code from the BAL, so an
+                // oversized code change must be rejected before any of them run.
+                validate_bal_code_sizes(&bal, AMSTERDAM_MAX_CODE_SIZE)
+                    .map_err(|e| EvmError::Custom(format!("BAL validation failed: {e}")))?;
 
-            // Drain system call state and snapshot for per-tx db seeding
-            LEVM::get_state_transitions_tx(db)?;
-            db.current_accounts_state.clear();
-            let system_seed = Arc::new(std::mem::take(&mut db.initial_accounts_state));
+                // Build validation index once after both structural BAL checks pass — shared across
+                // pre-exec validation, parallel execution, and post-exec seeding.
+                let validation_index = Arc::new(bal.build_validation_index());
 
-            let parallel_result = Self::execute_block_parallel(
-                block,
-                &transactions_with_sender,
-                db,
-                vm_type,
-                Arc::clone(&bal),
-                merkleizer.as_ref(),
-                queue_length,
-                system_seed,
-                &pre_block_bal,
-                crypto,
-                Arc::clone(&validation_index),
-                stateless_validator,
-            );
+                // Validate supplied-BAL entries at the pre-execution index (0). The
+                // per-tx (`validate_tx_execution`) and withdrawal
+                // (`validate_bal_withdrawal_index`) validators never reach index 0,
+                // so a spurious no-op entry there would otherwise pass the parallel
+                // path (it leaves the state root unchanged). Must run before
+                // `get_state_transitions_tx` drains `current_accounts_state`.
+                Self::validate_bal_pre_exec_index(db, &bal, &validation_index)?;
 
-            // If parallel execution failed (e.g. BAL validation), still check system
-            // contracts — SystemContractCallFailed takes priority over BAL errors.
-            // The BAL may be inconsistent for blocks that are fundamentally invalid
-            // due to a failing system contract.
+                // Drain system call state and snapshot for per-tx db seeding
+                LEVM::get_state_transitions_tx(db)?;
+                db.current_accounts_state.clear();
+                let system_seed = Arc::new(std::mem::take(&mut db.initial_accounts_state));
+
+                let (
+                    receipts,
+                    block_gas_used,
+                    unread_storage_reads,
+                    unaccessed_pure_accounts,
+                    tx_gas_breakdowns,
+                ) = Self::execute_block_parallel(
+                    block,
+                    &transactions_with_sender,
+                    db,
+                    &chain_config,
+                    vm_type,
+                    Arc::clone(&bal),
+                    merkleizer.as_ref(),
+                    queue_length,
+                    system_seed,
+                    &pre_block_bal,
+                    crypto,
+                    Arc::clone(&validation_index),
+                    stateless_validator,
+                )?;
+                Ok((
+                    validation_index,
+                    receipts,
+                    block_gas_used,
+                    unread_storage_reads,
+                    unaccessed_pure_accounts,
+                    tx_gas_breakdowns,
+                ))
+            })();
+
             let (
+                validation_index,
                 receipts,
                 block_gas_used,
                 mut unread_storage_reads,
@@ -8017,20 +8415,34 @@ impl LEVM {
             ) = match parallel_result {
                 Ok(result) => result,
                 Err(parallel_err) => {
-                    let last_tx_idx =
-                        u32::try_from(block.body.transactions.len()).unwrap_or(u32::MAX);
-                    if Self::seed_db_from_bal(
-                        db,
-                        &bal,
-                        last_tx_idx,
-                        &validation_index.accounts_by_min_index,
-                    )
-                    .is_ok()
-                        && let VMType::L1 = vm_type
-                        && let Err(e @ EvmError::SystemContractCallFailed(_)) =
-                            extract_all_requests_levm(&[], db, &block.header, vm_type, crypto)
-                    {
-                        return Err(e);
+                    // Never re-execute on a DB error or the DoS-bounding parallel gas early-stop
+                    // (`CompletedGas::check` aborts over-limit blocks before retaining all logs /
+                    // burning full block work).
+                    let skip_sequential_probe = matches!(&parallel_err, EvmError::DB(_))
+                        || matches!(
+                            &parallel_err,
+                            EvmError::Transaction(msg)
+                                if msg.contains("transactions completed during parallel execution")
+                        );
+                    if matches!(vm_type, VMType::L1) && !skip_sequential_probe {
+                        let mut probe_db = GeneralizedDatabase::new(db.store.clone());
+                        match Self::execute_block(
+                            block,
+                            &mut probe_db,
+                            vm_type,
+                            crypto,
+                            stateless_validator,
+                        ) {
+                            Err(e @ EvmError::DB(_))
+                            | Err(e @ EvmError::SystemContractCallFailed(_))
+                            | Err(e @ EvmError::Transaction(_)) => return Err(e),
+                            Ok(_) if matches!(parallel_err, EvmError::Transaction(_)) => {
+                                return Err(EvmError::Custom(format!(
+                                    "BAL validation failed: BAL-seeded transaction error ({parallel_err}) not reproduced sequentially"
+                                )));
+                            }
+                            _ => {}
+                        }
                     }
                     return Err(parallel_err);
                 }
@@ -8776,7 +9188,7 @@ impl LEVM {
             // Load pre-state for unchanged fields (cache hit after prefetch)
             let prestate = store
                 .get_account_state(addr)
-                .map_err(|e| EvmError::Custom(format!("bal_to_account_updates: {e}")))?;
+                .map_err(|e| EvmError::DB(format!("bal_to_account_updates: {e}")))?;
 
             // Final balance: last entry (highest index) or prestate
             let balance = acct_changes
@@ -9110,11 +9522,15 @@ impl LEVM {
         max_idx: u32,
         accounts_by_min_index: &[(u32, usize)],
     ) -> Result<(), EvmError> {
+        let map_seed_err = |ctx: &str, err: InternalError| match err {
+            InternalError::Database(db_err) => EvmError::DB(format!("{ctx}: {db_err}")),
+            other => EvmError::Custom(format!("{ctx}: {other}")),
+        };
         let end = accounts_by_min_index.partition_point(|(min_idx, _)| *min_idx <= max_idx);
         let bal_accounts = bal.accounts();
         for &(_, acct_idx) in &accounts_by_min_index[..end] {
             seed_one_address_info_from_bal(db, bal, acct_idx, max_idx)
-                .map_err(|e| EvmError::Custom(format!("seed_db_from_bal: {e}")))?;
+                .map_err(|e| map_seed_err("seed_db_from_bal", e))?;
 
             let acct_changes = &bal_accounts[acct_idx];
             if acct_changes.storage_changes.is_empty() {
@@ -9131,11 +9547,11 @@ impl LEVM {
             let addr = acct_changes.address;
             if !db.current_accounts_state.contains_key(&addr) {
                 db.get_account(addr)
-                    .map_err(|e| EvmError::Custom(format!("seed storage: {e}")))?;
+                    .map_err(|e| map_seed_err("seed storage", e))?;
             }
             let acc = db
                 .get_account_mut(addr)
-                .map_err(|e| EvmError::Custom(format!("seed storage mut: {e}")))?;
+                .map_err(|e| map_seed_err("seed storage mut", e))?;
             for sc in &acct_changes.storage_changes {
                 if let Some(value) = post_value_at_or_before(sc, max_idx) {
                     acc.storage
@@ -9158,6 +9574,7 @@ impl LEVM {
         block: &Block,
         txs_with_sender: &[(&Transaction, Address)],
         db: &mut GeneralizedDatabase,
+        chain_config: &ethrex_common::types::ChainConfig,
         vm_type: VMType,
         bal: Arc<BlockAccessList>,
         merkleizer: Option<&Sender<Vec<AccountUpdate>>>,
@@ -9184,11 +9601,10 @@ impl LEVM {
         // gate on is_amsterdam before providing a header BAL). We recompute the
         // flag here to gate the 2D inclusion check explicitly, keeping the
         // invariant checkable rather than implicit.
-        let chain_config = store.get_chain_config()?;
         let is_amsterdam = chain_config.is_amsterdam_activated(header.timestamp);
         // Block-invariant EVM config + chain id, computed once and shared across the
         // parallel workers (both are `Copy` + `Send`/`Sync`).
-        let evm_config = EVMConfig::new_from_chain_config(&chain_config, header);
+        let evm_config = EVMConfig::new_from_chain_config(chain_config, header);
         let chain_id = chain_config.chain_id;
         // Block-invariant base blob fee, computed once and shared across workers.
         let base_blob_fee_per_gas = get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_config)?;
@@ -9280,19 +9696,9 @@ impl LEVM {
         );
 
         // Ordered gas admission (step 3 below) can only reject a block once every
-        // transaction has been executed and its report retained. Two checks make an
-        // over-limit block cheap to reject, and both hold for any block that could be
-        // valid.
-        //
-        // Before any execution: the transactions' minimum gas alone may already rule
-        // the block out.
-        check_minimum_block_work(
-            txs_with_sender.iter().map(|(tx, sender)| (*tx, *sender)),
-            chain_config.fork(header.timestamp),
-            header.gas_limit,
-        )?;
-
-        // During execution: stop starting transactions once the finished ones are over
+        // transaction has been executed and its report retained. The caller already
+        // ran `check_minimum_block_work` outside the fallback boundary; during
+        // execution, stop starting transactions once the finished ones are over
         // the gas limit, which bounds both the work done and the reports retained.
         let completed_gas = CompletedGas::default();
 
@@ -9311,6 +9717,10 @@ impl LEVM {
                 .gas_limit()
                 .cmp(&txs_with_sender[a].0.gas_limit())
         });
+
+        // Share any bytecodes installed during `prepare_block` (e.g. Hegota activation verifier)
+        // with parallel worker VMs so they never miss in the parent store before BAL checks run.
+        let system_codes = Arc::new(db.codes.clone());
 
         let exec_results: Result<Vec<TxExecResult>, EvmError> = tx_order
             .into_par_iter()
@@ -9334,6 +9744,11 @@ impl LEVM {
                         system_seed.clone(),
                         32,
                     );
+                    if !system_codes.is_empty() {
+                        tx_db
+                            .codes
+                            .extend(system_codes.iter().map(|(&h, code)| (h, code.clone())));
+                    }
                     tx_db.lazy_bal = Some(LazyBalCursor {
                         bal: arc_bal.clone(),
                         bal_index: u32::try_from(tx_idx + 1).unwrap_or(u32::MAX),
@@ -9362,7 +9777,7 @@ impl LEVM {
                         recorder.record_touched_address(*sender);
                     }
 
-                    let report = LEVM::execute_tx_in_block(
+                    let mut report = match LEVM::execute_tx_in_block(
                         tx,
                         *sender,
                         header,
@@ -9379,8 +9794,17 @@ impl LEVM {
                         evm_config,
                         chain_id,
                         stateless_validator,
-                    )?;
-                    let mut report = report;
+                    ) {
+                        Ok(report) => report,
+                        Err(EvmError::DB(msg)) => {
+                            // Record execution-time DB errors in the shared DB slot so Rayon's
+                            // Result collector cannot discard them in favor of another worker's
+                            // transaction or gas-limit error.
+                            earliest_bal_error.record(tx_idx, EvmError::DB(msg.clone()));
+                            return Err(EvmError::DB(msg));
+                        }
+                        Err(err) => return Err(err),
+                    };
 
                     // Block validation builds receipts from `logs` and never reads the
                     // top-level return data, so holding it until the collect below would
@@ -9578,7 +10002,21 @@ impl LEVM {
             )
             .collect();
 
-        let mut exec_results = exec_results?;
+        let mut exec_results = match exec_results {
+            Ok(res) => res,
+            Err(err) => {
+                // Any backing-store failure observed during parallel execution or BAL validation
+                // beats non-DB parallel errors (e.g. BAL-seeded transaction or gas errors) and
+                // preserves deterministic lowest-index DB error reporting.
+                if let Some(db_err) = earliest_bal_error.take_db_error() {
+                    return Err(db_err);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(db_err) = earliest_bal_error.take_db_error() {
+            return Err(db_err);
+        }
 
         // Required, not defensive: transactions are dispatched in `tx_order`
         // (highest gas limit first), and the indexed parallel iterator collects
@@ -10130,41 +10568,10 @@ impl LEVM {
                             }
                         }
                         None => {
-                            // No-op check: compare against pre-state code.
-                            // Try system_seed + codes cache first, then fall
-                            // back to store (consistent with balance/nonce).
-                            let code_hash = if let Some(a) = system_seed.get(&addr) {
-                                a.info.code_hash
-                            } else {
-                                store
-                                    .get_account_state(addr)
-                                    .map(|a| a.code_hash)
-                                    .map_err(|e| {
-                                        BalValidationError::Database(format!(
-                                            "DB error reading account state for {addr:?}: {e}"
-                                        ))
-                                    })?
-                            };
-                            let pre_code = if let Some(c) = codes.get(&code_hash) {
-                                c.code_bytes()
-                            } else {
-                                let c = store.get_account_code(code_hash).map_err(|e| {
-                                    BalValidationError::Database(format!(
-                                        "DB error reading account code for hash \
-                                             {code_hash:?}: {e}"
-                                    ))
-                                })?;
-                                c.code_bytes()
-                            };
-                            if *expected_code == pre_code {
-                                // Spurious no-op: BAL code change equals pre-state code
-                                // for an account absent from execution state. Reject to
-                                // match the sequential path (the state root won't catch it).
-                                return Err(BalValidationError::Mismatch(format!(
-                                    "account {addr:?} has spurious no-op BAL code change \
-                                     at index {bal_idx} for an account absent from execution state"
-                                )));
-                            }
+                            // An untouched account cannot legitimately have a BAL code change at
+                            // `bal_idx` (whether genuine or spurious no-op). Reject directly as a
+                            // BAL mismatch without querying the parent store for a potentially
+                            // newly installed system code hash (e.g. Hegota activation).
                             return Err(BalValidationError::Mismatch(format!(
                                 "account {addr:?} has BAL code change at {bal_idx} \
                                  but not in execution state"
@@ -10247,16 +10654,17 @@ impl LEVM {
                 // Account is Modified but absent from BAL. Could be a warm-access
                 // artifact (get_account_mut without value changes) or a genuine
                 // missing entry. Compare with pre-execution state to distinguish.
-                let pre = system_seed
-                    .get(addr)
-                    .map(|a| (a.info.balance, a.info.nonce, a.info.code_hash))
-                    .or_else(|| {
-                        store
-                            .get_account_state(*addr)
-                            .ok()
-                            .map(|a| (a.balance, a.nonce, a.code_hash))
-                    })
-                    .unwrap_or_default();
+                let pre = match system_seed.get(addr) {
+                    Some(a) => (a.info.balance, a.info.nonce, a.info.code_hash),
+                    None => {
+                        let a = store.get_account_state(*addr).map_err(|e| {
+                            BalValidationError::Database(format!(
+                                "DB error reading account state for {addr:?}: {e}"
+                            ))
+                        })?;
+                        (a.balance, a.nonce, a.code_hash)
+                    }
+                };
                 let post = (
                     account.info.balance,
                     account.info.nonce,
@@ -10506,7 +10914,7 @@ impl LEVM {
                 // from BAL entirely. Compare with pre-state (store) to
                 // distinguish genuine mutations from warm-access artifacts.
                 let pre_state = db.store.get_account_state(*addr).map_err(|e| {
-                    EvmError::Custom(format!(
+                    EvmError::DB(format!(
                         "BAL validation failed for withdrawal: db error reading \
                          account {addr:?}: {e}"
                     ))
@@ -10527,7 +10935,7 @@ impl LEVM {
                 // the account should have been in the BAL.
                 return first_failure_by_key(&account.storage, |key_h256, &value| {
                     let pre_value = db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                        EvmError::Custom(format!(
+                        EvmError::DB(format!(
                             "BAL validation failed for withdrawal: db error reading \
                                  storage {addr:?}[{}]: {e}",
                             u256_from_big_endian_const(key_h256.0)
@@ -10556,7 +10964,7 @@ impl LEVM {
                         db.store
                             .get_account_state(*addr)
                             .map_err(|e| {
-                                EvmError::Custom(format!(
+                                EvmError::DB(format!(
                                     "BAL validation failed for withdrawal: db error reading \
                                  account {addr:?}: {e}"
                                 ))
@@ -10582,7 +10990,7 @@ impl LEVM {
                         db.store
                             .get_account_state(*addr)
                             .map_err(|e| {
-                                EvmError::Custom(format!(
+                                EvmError::DB(format!(
                                     "BAL validation failed for withdrawal: db error reading \
                                  account {addr:?}: {e}"
                                 ))
@@ -10609,7 +11017,7 @@ impl LEVM {
                         db.store
                             .get_account_state(*addr)
                             .map_err(|e| {
-                                EvmError::Custom(format!(
+                                EvmError::DB(format!(
                                     "BAL validation failed for withdrawal: db error reading \
                                  account {addr:?}: {e}"
                                 ))
@@ -10643,7 +11051,7 @@ impl LEVM {
                         let seeded = match sc.slot_changes.last() {
                             Some(c) => c.post_value,
                             None => db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                                EvmError::Custom(format!(
+                                EvmError::DB(format!(
                                     "BAL validation failed for withdrawal: db error reading \
                                      storage {addr:?}[{slot_u256}]: {e}"
                                 ))
@@ -10662,7 +11070,7 @@ impl LEVM {
                     // Slot not in BAL storage_changes at all: verify it
                     // wasn't actually mutated during the withdrawal/request phase.
                     let pre_value = db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                        EvmError::Custom(format!(
+                        EvmError::DB(format!(
                             "BAL validation failed for withdrawal: db error reading \
                              storage {addr:?}[{slot_u256}]: {e}"
                         ))
@@ -10704,28 +11112,49 @@ impl LEVM {
         bal: &BlockAccessList,
         index: &BalAddressIndex,
     ) -> Result<(), EvmError> {
-        let Some(active_accounts) = index.tx_to_accounts.get(&PRE_BLOCK_BAL_INDEX) else {
-            return Ok(());
-        };
-
         // Pre-block seed: index-0 changes have no BAL history before them, so the
         // start-of-block value comes straight from the store, which on the import
         // path is still the unmodified parent state. Returns (balance, nonce,
         // code_hash); absent accounts default to (0, 0, EMPTY_KECCAK_HASH).
         let pre_account = |addr: Address| -> Result<(U256, u64, H256), EvmError> {
             let s = db.store.get_account_state(addr).map_err(|e| {
-                EvmError::Custom(format!(
-                    // "system_tx" names the pre-execution system-call phase, block
-                    // access index 0. The label is part of the wire contract, not just
-                    // prose: the EEST exception mappers resolve
-                    // BlockException.INVALID_BLOCK_ACCESS_LIST by matching
-                    // "BAL validation failed for (tx N|system_tx|withdrawal)", so a
-                    // phase name outside that set leaves a correct rejection classified
-                    // as some other exception and the conformance test fails.
+                EvmError::DB(format!(
                     "BAL validation failed for system_tx: db error reading account {addr:?}: {e}"
                 ))
             })?;
             Ok((s.balance, s.nonce, s.code_hash))
+        };
+
+        // Ensure every pre-block code change installed by `prepare_block` (e.g. Hegota
+        // activation verifier) is declared at index 0 of the supplied BAL BEFORE parallel
+        // transaction dispatch, so a missing pre-exec code change is rejected deterministically
+        // as a BAL mismatch rather than surfacing as a store lookup miss during execution.
+        for (&addr, actual) in &db.current_accounts_state {
+            if actual.info.code_hash != pre_account(addr)?.2 {
+                let bal_code_hash = index
+                    .addr_to_idx
+                    .get(&addr)
+                    .and_then(|&i| {
+                        find_exact_change_code(&bal.accounts()[i].code_changes, PRE_BLOCK_BAL_INDEX)
+                    })
+                    .map(|bytes| {
+                        if bytes.is_empty() {
+                            *EMPTY_KECCAK_HASH
+                        } else {
+                            ethrex_common::utils::keccak(bytes)
+                        }
+                    });
+                if bal_code_hash != Some(actual.info.code_hash) {
+                    return Err(EvmError::Custom(format!(
+                        "BAL validation failed for system_tx: missing or mismatched pre-exec \
+                         code change at index 0 for account {addr:?}"
+                    )));
+                }
+            }
+        }
+
+        let Some(active_accounts) = index.tx_to_accounts.get(&PRE_BLOCK_BAL_INDEX) else {
+            return Ok(());
         };
 
         for &acct_inner_idx in active_accounts {
@@ -10841,7 +11270,7 @@ impl LEVM {
                     )));
                 }
                 let pre_value = db.store.get_storage_value(addr, key).map_err(|e| {
-                    EvmError::Custom(format!(
+                    EvmError::DB(format!(
                         "BAL validation failed for system_tx: db error reading storage {addr:?} \
                          slot {}: {e}",
                         sc.slot

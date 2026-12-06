@@ -46,6 +46,9 @@ const NEWPAYLOAD_HEAL_POLL: Duration = Duration::from_millis(500);
 /// immediately, so initial sync and catch-up latency are unaffected.
 const RECENT_TIP_MAX_AGE_SECS: u64 = 30;
 
+/// Maximum concurrent single-block body refetches triggered by FCU replay recovery.
+const MAX_IN_FLIGHT_BODY_REFETCHES: usize = 16;
+
 /// Abstraction to interact with the active sync process without disturbing it
 #[derive(Debug)]
 pub struct SyncManager {
@@ -53,6 +56,8 @@ pub struct SyncManager {
     /// It is a READ_ONLY value, as modifications will disrupt the current active sync progress
     snap_enabled: Arc<AtomicBool>,
     blockchain: Arc<Blockchain>,
+    peer_handler: PeerHandler,
+    body_refetch_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<H256>>>,
     syncer: Arc<Mutex<Syncer>>,
     /// Shared with the peer handler, where snap sync reads it to place its pivot.
     last_fcu_head: Arc<Mutex<H256>>,
@@ -135,6 +140,7 @@ impl SyncManager {
         let blockchain_for_manager = blockchain.clone();
         // Shared with every clone of the peer handler so snap sync can pivot onto it.
         let last_fcu_head = peer_handler.latest_fcu_head.clone();
+        let manager_peers = peer_handler.clone();
         let syncer = Arc::new(Mutex::new(Syncer::new(
             peer_handler,
             snap_enabled.clone(),
@@ -171,6 +177,10 @@ impl SyncManager {
         let sync_manager = Self {
             snap_enabled,
             blockchain: blockchain_for_manager,
+            peer_handler: manager_peers,
+            body_refetch_in_flight: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
             syncer,
             last_fcu_head,
             fcu_head,
@@ -193,6 +203,86 @@ impl SyncManager {
         self.store.notify_sync_status_changed();
         if !self.is_active() {
             self.start_sync();
+        }
+    }
+
+    /// Refetches a single missing or corrupted stored block body for `block_hash` from peers,
+    /// verifies it against the locally stored header's body commitments (`validate_block_body`),
+    /// and replaces the stored body on success. Also triggers [`Self::sync_to_head`] if
+    /// `fcu_head` is not yet locally executed.
+    pub fn refetch_block_body(&self, block_hash: H256, fcu_head: H256) {
+        let should_spawn = {
+            let mut in_flight = self
+                .body_refetch_in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if in_flight.contains(&block_hash) || in_flight.len() >= MAX_IN_FLIGHT_BODY_REFETCHES {
+                false
+            } else {
+                in_flight.insert(block_hash);
+                true
+            }
+        };
+        if should_spawn {
+            let mut peers = self.peer_handler.clone();
+            let store = self.store.clone();
+            let in_flight = self.body_refetch_in_flight.clone();
+            self.runtime.spawn(async move {
+                struct ClearInFlight(
+                    Arc<std::sync::Mutex<std::collections::HashSet<H256>>>,
+                    H256,
+                );
+                impl Drop for ClearInFlight {
+                    fn drop(&mut self) {
+                        let mut guard = self
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.remove(&self.1);
+                    }
+                }
+                let _clear = ClearInFlight(in_flight, block_hash);
+                let Ok(Some(header)) = store.get_block_header_by_hash(block_hash) else {
+                    warn!(%block_hash, "body refetch: header missing locally");
+                    return;
+                };
+                match peers
+                    .request_block_bodies(std::slice::from_ref(&header))
+                    .await
+                {
+                    Ok(Some(mut bodies)) if bodies.len() == 1 => {
+                        let body = bodies.remove(0);
+                        let mut block = ethrex_common::types::Block::new(header, body);
+                        ethrex_blockchain::normalize_legacy_withdrawals(&mut block);
+                        if let Err(err) = ethrex_common::types::validate_block_body(
+                            &block.header,
+                            &block.body,
+                            &ethrex_crypto::NativeCrypto,
+                        ) {
+                            warn!(
+                                %block_hash,
+                                error = %err,
+                                "body refetch: peer returned body disagreeing with header; discarding"
+                            );
+                            return;
+                        }
+                        if let Err(err) = store.add_block(block).await {
+                            warn!(%block_hash, error = %err, "body refetch: failed to persist verified block body");
+                        } else {
+                            info!(%block_hash, "body refetch: replaced missing/corrupted block body from peer");
+                        }
+                    }
+                    Ok(_) => {
+                        warn!(%block_hash, "body refetch: no peer served the requested block body");
+                    }
+                    Err(err) => {
+                        warn!(%block_hash, error = %err, "body refetch: peer request failed");
+                    }
+                }
+            });
+        }
+        if !sync_head_executed(&self.store, fcu_head).unwrap_or(false) {
+            self.sync_to_head(fcu_head);
         }
     }
 
