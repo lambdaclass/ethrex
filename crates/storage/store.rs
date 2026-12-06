@@ -8880,12 +8880,16 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let block_hash = block.hash();
             // Hold `stashed_accepted_blocks.write()` across checking validated/canonical status,
-            // updating the in-memory set, AND committing `write_block_data` + `MISC_VALUES`.
-            // This strictly serializes with `apply_trie_phase1` (which publishes `validated_blocks`
-            // and drops `trie_cache.write()` BEFORE acquiring `stashed_accepted_blocks.write()`):
-            // no reader can observe the header before the in-memory marker, no concurrent eviction
-            // can drop the marker before commit, and no delayed stash can recreate a marker after
-            // execution clears it (even across an intervening reorg cache replacement).
+            // committing `write_block_data` + `MISC_VALUES`, AND updating the in-memory set.
+            // Auth-RPC Tokio workers call `is_block_stashed_accepted_async` (`try_read()` fast
+            // path with `spawn_blocking` fallback on contention or overflow), so holding this lock
+            // across disk I/O never stalls Tokio workers, while strictly serializing with
+            // `apply_trie_phase1` (which publishes `validated_blocks` and drops
+            // `trie_cache.write()` BEFORE acquiring `stashed_accepted_blocks.write()`):
+            // no reader can observe the committed header and then a missing stash marker (stash
+            // lookups acquire this lock before answering), a failed commit leaves zero in-memory
+            // residue, no concurrent eviction can drop the marker before commit, and no delayed
+            // stash can recreate a marker after execution clears it.
             let mut guard = store
                 .stashed_accepted_blocks
                 .write()
@@ -8904,6 +8908,10 @@ impl Store {
                 &block.body,
             )?;
             if !already_validated {
+                tx.put(MISC_VALUES, &stashed_accepted_key(block_hash), &[1])?;
+            }
+            tx.commit()?;
+            if !already_validated {
                 let (set, order, overflowed) = &mut *guard;
                 if set.insert(block_hash) {
                     order.push_back(block_hash);
@@ -8920,9 +8928,8 @@ impl Store {
                         }
                     }
                 }
-                tx.put(MISC_VALUES, &stashed_accepted_key(block_hash), &[1])?;
             }
-            tx.commit()
+            Ok(())
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
@@ -8954,6 +8961,28 @@ impl Store {
             .is_ok_and(|v| v.is_some())
     }
 
+    /// Async variant of [`Self::is_block_stashed_accepted`] for Auth-RPC Tokio workers: uses a
+    /// non-blocking `try_read()` fast path when uncontended and not overflowed, offloading lock
+    /// waits (during a concurrent `stash_accepted_block` commit) or overflow disk lookups to
+    /// `spawn_blocking` so Tokio workers never block.
+    pub async fn is_block_stashed_accepted_async(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<bool, StoreError> {
+        if let Ok(guard) = self.stashed_accepted_blocks.try_read() {
+            if guard.0.contains(&block_hash) {
+                return Ok(true);
+            }
+            if !guard.2 {
+                return Ok(false);
+            }
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.is_block_stashed_accepted(block_hash))
+            .await
+            .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))
+    }
+
     /// Returns `true` iff `(block_number, block_hash, state_root)` has been validated (either
     /// present on the canonical chain or recorded in `TrieLayerCache::validated_blocks` by an
     /// executed block persist) and is not currently marked as an unexecuted `ACCEPTED` stash.
@@ -8970,6 +8999,38 @@ impl Store {
             return Ok(false);
         }
         self.is_block_state_in_layer_cache(state_root, block_hash)
+    }
+
+    /// Async variant of [`Self::is_block_validated`] for Auth-RPC Tokio workers: avoids blocking
+    /// Tokio worker threads on canonical DB misses, contended/overflowed stash checks, or pending
+    /// trie-layer waits.
+    pub async fn is_block_validated_async(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        state_root: H256,
+    ) -> Result<bool, StoreError> {
+        if self.get_canonical_block_hash(block_number).await? == Some(block_hash) {
+            return Ok(true);
+        }
+        if self.is_block_stashed_accepted_async(block_hash).await? {
+            return Ok(false);
+        }
+        // Non-blocking fast path: observing `count == 0` with `Acquire` synchronizes-with every
+        // prior `pending_trie_roots.clear()` (`Release`, after `*trie_cache.write()`), so a
+        // subsequent non-blocking `trie_cache.try_read()` sees every previously-installed layer
+        // without ever waiting on a condvar or blocking a Tokio worker.
+        if self.pending_trie_roots.count.load(Ordering::Acquire) == 0
+            && let Ok(trie) = self.trie_cache.try_read()
+        {
+            return Ok(trie.contains_block(state_root, block_hash));
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.is_block_state_in_layer_cache(state_root, block_hash)
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// Returns the highest block number with a `STATE_HISTORY` entry; the cache

@@ -2001,8 +2001,9 @@ async fn try_execute_payload(
         // materialized by another block. Require `is_block_validated` (not stashed-only, and
         // either canonical or recorded in `TrieLayerCache::validated_blocks` for `block_hash`)
         // before taking the VALID fast path.
-        let block_validated =
-            storage.is_block_validated(block_number, block_hash, known_header.state_root)?;
+        let block_validated = storage
+            .is_block_validated_async(block_number, block_hash, known_header.state_root)
+            .await?;
         if state_materialized && block_validated {
             return payload_status_for_existing_block(
                 &block,
@@ -2023,11 +2024,13 @@ async fn try_execute_payload(
         let parent_reachable = match storage.get_block_header_by_hash(block.header.parent_hash)? {
             Some(parent) => {
                 storage.can_extend_state_root(parent.state_root)?
-                    && storage.is_block_validated(
-                        parent.number,
-                        block.header.parent_hash,
-                        parent.state_root,
-                    )?
+                    && storage
+                        .is_block_validated_async(
+                            parent.number,
+                            block.header.parent_hash,
+                            parent.state_root,
+                        )
+                        .await?
             }
             None => false,
         };
@@ -2042,7 +2045,7 @@ async fn try_execute_payload(
                 .await;
             }
             if storage.get_block_body_by_hash(block_hash).await?.is_none()
-                || !storage.is_block_stashed_accepted(block_hash)
+                || !storage.is_block_stashed_accepted_async(block_hash).await?
             {
                 stash_accepted_block(
                     context.block_worker_channel.classifier_gate(),
@@ -2086,11 +2089,13 @@ async fn try_execute_payload(
     if let Some(parent_header) = &parent_header {
         let parent_state = parent_header.state_root;
         if !storage.can_extend_state_root(parent_state)?
-            || !storage.is_block_validated(
-                parent_header.number,
-                block.header.parent_hash,
-                parent_state,
-            )?
+            || !storage
+                .is_block_validated_async(
+                    parent_header.number,
+                    block.header.parent_hash,
+                    parent_state,
+                )
+                .await?
         {
             debug!(
                 %block_hash,
