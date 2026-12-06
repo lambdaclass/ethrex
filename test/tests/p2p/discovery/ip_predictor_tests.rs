@@ -111,7 +111,9 @@ async fn test_ip_voting_prefers_public_over_private() {
 }
 
 #[tokio::test]
-async fn test_ip_voting_split_votes_no_winner() {
+async fn test_ip_voting_split_votes_keep_first_round_open() {
+    // The fast first round ends when one IP has enough agreeing votes, not when the
+    // total across all IPs reaches the threshold. Three split votes must not close it.
     let mut predictor = IpPredictor::default();
 
     let ip1: IpAddr = "203.0.113.50".parse().unwrap();
@@ -119,11 +121,35 @@ async fn test_ip_voting_split_votes_no_winner() {
     let voter1 = H256::from_low_u64_be(1);
     let voter2 = H256::from_low_u64_be(2);
     let voter3 = H256::from_low_u64_be(3);
+    let voter4 = H256::from_low_u64_be(4);
 
-    predictor.record_ip_vote(ip1, voter1);
-    predictor.record_ip_vote(ip2, voter2);
-    // ip1 has 2 votes, ip2 has 1 — ip1 wins but only has 2 < threshold 3
+    assert_eq!(predictor.record_ip_vote(ip1, voter1), None);
+    assert_eq!(predictor.record_ip_vote(ip2, voter2), None);
     assert_eq!(predictor.record_ip_vote(ip1, voter3), None);
+    assert!(!predictor.first_ip_vote_round_completed);
+    assert_eq!(predictor.ip_votes.get(&ip1).map(|v| v.len()), Some(2));
+    assert_eq!(predictor.ip_votes.get(&ip2).map(|v| v.len()), Some(1));
+
+    // A third agreeing vote for ip1 completes the fast round right away.
+    assert_eq!(predictor.record_ip_vote(ip1, voter4), Some(ip1));
+    assert!(predictor.ip_votes.is_empty());
+    assert!(predictor.first_ip_vote_round_completed);
+}
+
+#[tokio::test]
+async fn test_ip_voting_split_votes_no_winner_on_timeout() {
+    // A round that times out without any IP reaching the threshold yields no winner.
+    let mut predictor = IpPredictor::default();
+
+    let ip1: IpAddr = "203.0.113.50".parse().unwrap();
+    let ip2: IpAddr = "203.0.113.51".parse().unwrap();
+
+    predictor.record_ip_vote(ip1, H256::from_low_u64_be(1));
+    predictor.record_ip_vote(ip2, H256::from_low_u64_be(2));
+    predictor.record_ip_vote(ip1, H256::from_low_u64_be(3));
+    predictor.ip_vote_period_start = Some(Instant::now() - std::time::Duration::from_secs(301));
+
+    assert_eq!(predictor.check_timeout(), None);
     assert!(predictor.ip_votes.is_empty());
     assert!(predictor.first_ip_vote_round_completed);
 }
