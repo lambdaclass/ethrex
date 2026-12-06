@@ -194,6 +194,24 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         false
     }
 
+    /// Whether this provider is [`crate::NativeCrypto`] (or 100% semantically identical across
+    /// every `Crypto` primitive, including hashing, signature recovery, and all precompiles) on
+    /// both host and zkVM targets. Defaults to `false` so custom or mock providers neither reuse
+    /// per-transaction memoization cells across providers nor capture/replay speculative `WarmedTx`
+    /// execution results produced under a different crypto provider.
+    fn is_native_crypto(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider guarantees `NativeCrypto`-equivalent `keccak256` AND `recover_signer`
+    /// (including equivalent deterministic error results) on non-zkVM host builds, so it may safely
+    /// share the process-level transaction hash, sender, and EIP-7702 authority caches. Defaults to
+    /// `false` so custom, mock, or zkVM providers neither bypass their own crypto nor poison cached
+    /// entries for `NativeCrypto`.
+    fn uses_global_recovery_cache(&self) -> bool {
+        false
+    }
+
     /// Batched Keccak-256 hash for multiple independent inputs.
     ///
     /// Computes `outputs[i] = keccak256(inputs[i])` for every `i`. Callers must pass

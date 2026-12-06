@@ -73,6 +73,13 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// Opens a new read view.
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError>;
 
+    /// Returns `true` iff this backend is backed by an external read cache (e.g. RocksDB block
+    /// cache / OS page cache) that benefits from speculative read-ahead prefetching. In-memory
+    /// backends return `false` so speculative sweeps never hold snapshots across overlapping writes.
+    fn has_read_cache(&self) -> bool {
+        false
+    }
+
     /// Zero-copy point lookup without allocating a `StorageReadView` wrapper or copying the value.
     fn get_pinned_with(
         &self,
@@ -180,13 +187,42 @@ pub trait StorageReadView: Send + Sync {
         }
     }
 
+    /// Warming-only batched read: populates backend caches and returns `(hits, completed)` without
+    /// copying every value into a `Vec<u8>`. Polls `should_stop` between point reads when supported
+    /// by the backend; `completed` is `true` iff every lookup completed without a backend error or
+    /// early stop (distinguishing absent keys from failed or aborted reads).
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> (usize, bool) {
+        let mut hits = 0usize;
+        let mut all_ok = true;
+        for key in keys {
+            if should_stop() {
+                return (hits, false);
+            }
+            match self.get(table, key) {
+                Ok(Some(_)) => hits += 1,
+                Ok(None) => {}
+                Err(_) => all_ok = false,
+            }
+        }
+        (hits, all_ok && !should_stop())
+    }
+
+    /// Warming-only batched read: populates backend caches and returns `(hits, all_ok)` without
+    /// copying every value into a `Vec<u8>`. `all_ok` is `true` iff every lookup completed without
+    /// a backend error (distinguishing absent keys from failed reads).
+    fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
+        self.warm_multi_get_until(table, keys, &|| false)
+    }
+
     /// Warming-only batched read: populates backend caches and returns the number of keys found
     /// without copying every value into a `Vec<u8>`.
     fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
-        self.multi_get(table, keys)
-            .into_iter()
-            .filter(|r| matches!(r, Ok(Some(_))))
-            .count()
+        self.warm_multi_get_checked(table, keys).0
     }
 
     /// Retrieves multiple values by key from the specified table.

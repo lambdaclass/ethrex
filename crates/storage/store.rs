@@ -205,11 +205,6 @@ fn encode_h256_rlp(hash: &H256) -> [u8; 33] {
     out
 }
 
-/// Shard count for a sorted, sharded `multi_get` over `n` keys.
-fn shard_count(n: usize) -> usize {
-    n.div_ceil(KEYS_PER_SHARD).clamp(1, MAX_SHARDS)
-}
-
 /// Keys per shard of a batched flat-table read (accounts and storage slots). Every shard of a
 /// batch is read at once on the shard-read threads, so smaller shards put more reads in flight:
 /// on a cold NVMe disk, 64 to 1 000 scattered keys read 1.3x to 3x faster in 16-key shards than
@@ -349,9 +344,60 @@ fn fire_speculative_hold_wait_hook() {
     }
 }
 
+/// Result of a speculative trie-node prefetch pass, separating cache hits from whether every
+/// lookup completed without error, panic, or cancellation/deadline expiry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrieWarmOutcome {
+    pub hits: usize,
+    pub completed: bool,
+}
+
+#[derive(Clone, Default)]
+struct SpeculativeExpiry {
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Option<std::time::Instant>,
+}
+
+impl SpeculativeExpiry {
+    fn from_parts(
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        Self {
+            cancel: cancel.cloned(),
+            deadline,
+        }
+    }
+
+    #[inline]
+    fn has_expiry(&self) -> bool {
+        self.cancel.is_some() || self.deadline.is_some()
+    }
+
+    #[inline]
+    fn is_expired(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+            || self
+                .deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
+
+    #[inline]
+    fn wait_duration(&self, poll_timeout: std::time::Duration) -> std::time::Duration {
+        match self.deadline {
+            Some(deadline) => {
+                poll_timeout.min(deadline.saturating_duration_since(std::time::Instant::now()))
+            }
+            None => poll_timeout,
+        }
+    }
+}
+
 struct QueuedSpeculative {
     read: ShardRead,
-    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    expiry: SpeculativeExpiry,
 }
 
 /// The shards waiting for a shard-read thread, and the room held for shards being built.
@@ -412,11 +458,7 @@ impl ShardSlots {
             && let Some(spec) = self.speculative.pop_front()
         {
             self.consecutive_foreground = 0;
-            if spec
-                .cancel
-                .as_ref()
-                .is_some_and(|c| c.load(Ordering::Acquire))
-            {
+            if spec.expiry.is_expired() {
                 return PoppedShard::Expired(spec.read);
             }
             self.speculative_running += 1;
@@ -431,10 +473,7 @@ impl ShardSlots {
             return PoppedShard::Foreground(read);
         }
         if let Some(front) = self.speculative.front()
-            && front
-                .cancel
-                .as_ref()
-                .is_some_and(|c| c.load(Ordering::Acquire))
+            && front.expiry.is_expired()
             && let Some(expired) = self.speculative.pop_front()
         {
             return PoppedShard::Expired(expired.read);
@@ -442,11 +481,7 @@ impl ShardSlots {
         if self.speculative_running < max_speculative_running
             && let Some(spec) = self.speculative.pop_front()
         {
-            if spec
-                .cancel
-                .as_ref()
-                .is_some_and(|c| c.load(Ordering::Acquire))
-            {
+            if spec.expiry.is_expired() {
                 return PoppedShard::Expired(spec.read);
             }
             self.consecutive_foreground = 0;
@@ -521,6 +556,7 @@ impl ShardQueue {
     /// Waits until the requested lane has room for one more shard, and holds it. When `cancel`
     /// becomes `true` while waiting on the speculative lane, declines admission without stealing a
     /// wakeup from another waiting speculative producer.
+    #[cfg(test)]
     fn hold_room<'a>(
         &'a self,
         foreground: bool,
@@ -529,12 +565,27 @@ impl ShardQueue {
         self.hold_room_with_timeout(foreground, cancel, std::time::Duration::from_millis(1))
     }
 
+    #[cfg(test)]
     fn hold_room_with_timeout<'a>(
         &'a self,
         foreground: bool,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         poll_timeout: std::time::Duration,
     ) -> Option<ShardRoom<'a>> {
+        self.hold_room_with_expiry(foreground, cancel, None, poll_timeout)
+    }
+
+    fn hold_room_with_expiry<'a>(
+        &'a self,
+        foreground: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        deadline: Option<std::time::Instant>,
+        poll_timeout: std::time::Duration,
+    ) -> Option<ShardRoom<'a>> {
+        let is_expired = || {
+            cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        };
         let mut slots = self.slots();
         if foreground {
             while slots.foreground.len() + slots.foreground_held >= self.foreground_cap {
@@ -550,14 +601,20 @@ impl ShardQueue {
             });
         }
         while slots.speculative.len() + slots.speculative_held >= self.speculative_cap {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if is_expired() {
                 return None;
             }
             #[cfg(test)]
             fire_speculative_hold_wait_hook();
-            slots = if cancel.is_some() {
+            slots = if cancel.is_some() || deadline.is_some() {
+                let wait = match deadline {
+                    Some(d) => {
+                        poll_timeout.min(d.saturating_duration_since(std::time::Instant::now()))
+                    }
+                    None => poll_timeout,
+                };
                 self.speculative_room
-                    .wait_timeout(slots, poll_timeout)
+                    .wait_timeout(slots, wait)
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .0
             } else {
@@ -566,7 +623,7 @@ impl ShardQueue {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             };
         }
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        if is_expired() {
             drop(slots);
             // Hand off available-space wakeup to any other waiting speculative producer.
             #[cfg(test)]
@@ -591,11 +648,7 @@ impl ShardQueue {
             let len = slots.speculative.len();
             for _ in 0..len {
                 if let Some(item) = slots.speculative.pop_front() {
-                    if item
-                        .cancel
-                        .as_ref()
-                        .is_some_and(|c| c.load(Ordering::Acquire))
-                    {
+                    if item.expiry.is_expired() {
                         expired.push(item.read);
                     } else {
                         slots.speculative.push_back(item);
@@ -616,7 +669,7 @@ impl ShardQueue {
 
 impl ShardRoom<'_> {
     /// Queues `read` in the held room on its reserved lane.
-    fn queue(self, read: ShardRead, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) {
+    fn queue(self, read: ShardRead, expiry: SpeculativeExpiry) {
         let queue = self.queue;
         let foreground = self.foreground;
         std::mem::forget(self);
@@ -628,7 +681,7 @@ impl ShardRoom<'_> {
             slots.speculative_held -= 1;
             slots
                 .speculative
-                .push_back(QueuedSpeculative { read, cancel });
+                .push_back(QueuedSpeculative { read, expiry });
         }
         drop(slots);
         queue.queued.notify_one();
@@ -783,21 +836,28 @@ fn run_shards<T: Send + 'static>(
     count: usize,
     shard: impl FnMut(usize) -> Box<dyn FnOnce() -> T + Send>,
 ) -> Vec<Option<T>> {
-    run_shards_in_lane(count, SHARDS_IN_FLIGHT_PER_BATCH, true, false, None, shard)
+    run_shards_in_lane_with_expiry(
+        count,
+        SHARDS_IN_FLIGHT_PER_BATCH,
+        true,
+        false,
+        &SpeculativeExpiry::default(),
+        shard,
+    )
 }
 
-fn run_shards_in_lane<T: Send + 'static>(
+fn run_shards_in_lane_with_expiry<T: Send + 'static>(
     count: usize,
     max_in_flight: usize,
     foreground: bool,
     allow_single_offload: bool,
-    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    expiry: &SpeculativeExpiry,
     mut shard: impl FnMut(usize) -> Box<dyn FnOnce() -> T + Send>,
 ) -> Vec<Option<T>> {
     let mut run_here = || -> Vec<Option<T>> {
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if expiry.is_expired() {
                 out.resize_with(count, || None);
                 break;
             }
@@ -815,18 +875,31 @@ fn run_shards_in_lane<T: Send + 'static>(
     let Some(queue) = shard_queue() else {
         return run_here();
     };
-    run_shards_on_queue(queue, count, max_in_flight, foreground, cancel, shard)
+    run_shards_on_queue_with_expiry(queue, count, max_in_flight, foreground, expiry, shard)
 }
 
+#[cfg(test)]
 fn run_shards_on_queue<T: Send + 'static>(
     queue: &ShardQueue,
     count: usize,
     max_in_flight: usize,
     foreground: bool,
     cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    shard: impl FnMut(usize) -> Box<dyn FnOnce() -> T + Send>,
+) -> Vec<Option<T>> {
+    let expiry = SpeculativeExpiry::from_parts(cancel, None);
+    run_shards_on_queue_with_expiry(queue, count, max_in_flight, foreground, &expiry, shard)
+}
+
+fn run_shards_on_queue_with_expiry<T: Send + 'static>(
+    queue: &ShardQueue,
+    count: usize,
+    max_in_flight: usize,
+    foreground: bool,
+    expiry: &SpeculativeExpiry,
     mut shard: impl FnMut(usize) -> Box<dyn FnOnce() -> T + Send>,
 ) -> Vec<Option<T>> {
-    let cancel_ref = cancel.map(Arc::as_ref);
+    let cancel_ref = expiry.cancel.as_deref();
     let in_flight_cap = max_in_flight.max(1);
     let (done, outputs) = std::sync::mpsc::channel();
     let mut ordered: Vec<Option<T>> = (0..count).map(|_| None).collect();
@@ -835,20 +908,34 @@ fn run_shards_on_queue<T: Send + 'static>(
     let mut cancelled = false;
     while (!cancelled && next < count) || in_flight > 0 {
         while !cancelled && next < count && in_flight < in_flight_cap {
-            if cancel_ref.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if expiry.is_expired() {
                 cancelled = true;
                 if !foreground {
                     queue.purge_expired_speculative();
                 }
                 break;
             }
-            let Some(room) = queue.hold_room(foreground, cancel_ref) else {
+            let Some(room) = queue.hold_room_with_expiry(
+                foreground,
+                cancel_ref,
+                expiry.deadline,
+                std::time::Duration::from_millis(1),
+            ) else {
                 cancelled = true;
                 if !foreground {
                     queue.purge_expired_speculative();
                 }
                 break;
             };
+            // Re-check expiry right before building the shard closure.
+            if expiry.is_expired() {
+                drop(room);
+                cancelled = true;
+                if !foreground {
+                    queue.purge_expired_speculative();
+                }
+                break;
+            }
             let read = shard(next);
             let index = next;
             struct CompletionGuard<U> {
@@ -868,7 +955,11 @@ fn run_shards_on_queue<T: Send + 'static>(
                 done: Some(done.clone()),
                 index,
             };
-            let item_cancel = (!foreground).then(|| cancel.cloned()).flatten();
+            let item_expiry = if foreground {
+                SpeculativeExpiry::default()
+            } else {
+                expiry.clone()
+            };
             room.queue(
                 Box::new(move || {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
@@ -888,7 +979,7 @@ fn run_shards_on_queue<T: Send + 'static>(
                         }
                     }
                 }),
-                item_cancel,
+                item_expiry,
             );
             next += 1;
             in_flight += 1;
@@ -896,24 +987,29 @@ fn run_shards_on_queue<T: Send + 'static>(
         if in_flight == 0 {
             break;
         }
-        if !cancelled && !foreground && cancel_ref.is_some_and(|c| c.load(Ordering::Acquire)) {
-            cancelled = true;
-            queue.purge_expired_speculative();
+        if !foreground && (cancelled || expiry.is_expired()) {
+            if !cancelled {
+                queue.purge_expired_speculative();
+            }
+            // Return partial incomplete output immediately instead of blocking on still-running
+            // shards (which own their read views and key slices and drop cleanly on completion).
+            break;
         }
         // Every queued shard sends its output (or fires CompletionGuard when purged), and `done`
-        // lives until this loop ends. When a speculative cancel flag is attached, poll periodically
-        // so queued shards are purged promptly if expiry trips mid-wait.
-        let received = if !foreground && cancel_ref.is_some() && !cancelled {
+        // lives until this loop ends. When a speculative cancel flag or deadline is attached, poll
+        // periodically so queued shards are purged promptly if expiry trips mid-wait.
+        let received = if !foreground && expiry.has_expiry() {
             #[cfg(test)]
             fire_speculative_recv_wait_hook();
-            match outputs.recv_timeout(std::time::Duration::from_millis(1)) {
+            let wait = expiry.wait_duration(std::time::Duration::from_millis(1));
+            match outputs.recv_timeout(wait) {
                 Ok(msg) => Some(msg),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if cancel_ref.is_some_and(|c| c.load(Ordering::Acquire)) {
-                        cancelled = true;
+                    if expiry.is_expired() {
                         queue.purge_expired_speculative();
                         #[cfg(test)]
                         fire_speculative_timeout_purge_hook();
+                        break;
                     }
                     continue;
                 }
@@ -6976,71 +7072,200 @@ impl Store {
         min_depth: usize,
         cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<usize, StoreError> {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Ok(0);
+        const MAX_PREFETCH_DEPTH: usize = 8;
+        let clamped_min = min_depth.min(MAX_PREFETCH_DEPTH);
+        self.prefetch_trie_nodes_with_depth_ranges(
+            storage_slots,
+            accounts,
+            clamped_min..=MAX_PREFETCH_DEPTH,
+            clamped_min..=MAX_PREFETCH_DEPTH,
+            cancel,
+        )
+    }
+
+    /// Returns `true` iff the underlying storage backend has a disk/block read cache that benefits
+    /// from speculative trie-path prefetching (true for RocksDB, false for `InMemoryBackend`).
+    pub fn has_read_cache(&self) -> bool {
+        self.backend.has_read_cache()
+    }
+
+    /// Like [`Self::prefetch_trie_nodes_until`], allowing distinct inclusive depth ranges for
+    /// per-contract storage tries and the global account state trie. Ranges are intersected with
+    /// `0..=8`; empty or out-of-range inputs (e.g. `9..=8`) are preserved as empty no-ops.
+    pub fn prefetch_trie_nodes_with_depth_ranges(
+        &self,
+        storage_slots: &[(Address, H256)],
+        accounts: &[Address],
+        storage_depths: std::ops::RangeInclusive<usize>,
+        account_depths: std::ops::RangeInclusive<usize>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<usize, StoreError> {
+        self.prefetch_trie_nodes_with_depth_ranges_checked(
+            storage_slots,
+            accounts,
+            storage_depths,
+            account_depths,
+            cancel,
+            None,
+        )
+        .map(|outcome| outcome.hits)
+    }
+
+    /// Like [`Self::prefetch_trie_nodes_with_depth_ranges`], also enforcing an optional wall-clock
+    /// `deadline` inside shard admission, queue purging, and shard start checks, and returning
+    /// [`TrieWarmOutcome`] so callers can distinguish absent nodes (`completed == true`) from
+    /// failed, panicked, cancelled, or expired lookups (`completed == false`).
+    pub fn prefetch_trie_nodes_with_depth_ranges_checked(
+        &self,
+        storage_slots: &[(Address, H256)],
+        accounts: &[Address],
+        storage_depths: std::ops::RangeInclusive<usize>,
+        account_depths: std::ops::RangeInclusive<usize>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<TrieWarmOutcome, StoreError> {
+        let expiry = SpeculativeExpiry::from_parts(cancel, deadline);
+        if expiry.is_expired() {
+            return Ok(TrieWarmOutcome {
+                hits: 0,
+                completed: false,
+            });
         }
-        // Probe band: nodes live at depth <= ~ceil(log16(trie_size)). 8 nibbles
-        // covers tries up to ~16^8 entries near-fully; any deeper node is simply
-        // cold-read by the walk, so under-covering only loses a little warming,
-        // never correctness. Tunable.
+        // Probe band ceiling: 8 nibbles covers tries up to ~16^8 entries near-fully; any deeper
+        // node is simply cold-read by the walk, so under-covering only loses a little warming,
+        // never correctness.
         const MAX_PREFETCH_DEPTH: usize = 8;
 
-        // STORAGE_TRIE_NODES: prefixes of apply_prefix(hashed_addr, hashed_slot).
-        // Each input pushes MAX_PREFETCH_DEPTH+1 prefixes (depths 0..=max_d).
-        let mut storage_keys: Vec<Vec<u8>> =
-            Vec::with_capacity(storage_slots.len() * (MAX_PREFETCH_DEPTH + 1));
-        for (i, (address, slot)) in storage_slots.iter().enumerate() {
-            if i.is_multiple_of(32) && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                return Ok(0);
+        let intersect = |range: std::ops::RangeInclusive<usize>| -> Option<(usize, usize)> {
+            if range.is_empty() {
+                return None;
             }
-            let hashed_address = hash_address_fixed(address);
-            let hashed_slot = hash_key_fixed(slot);
-            let slot_nibbles = Nibbles::from_bytes(&hashed_slot);
-            let max_d = MAX_PREFETCH_DEPTH.min(slot_nibbles.len());
-            for d in min_depth.min(max_d)..=max_d {
-                let prefix = apply_prefix(Some(hashed_address), slot_nibbles.slice(0, d));
-                storage_keys.push(prefix.into_vec());
-            }
-        }
+            let start = *range.start();
+            let end = (*range.end()).min(MAX_PREFETCH_DEPTH);
+            (start <= end).then_some((start, end))
+        };
 
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Ok(0);
+        // Bound per-pass prefix expansion and sorting so even an uncapped caller cannot allocate
+        // or sort an unbounded prefix vector before submitting its first bounded shard, while
+        // standard per-block capped flushes (`<= 2048` slots / `<= 1024` accounts) execute in a
+        // single sorted, deduplicated pass.
+        const MAX_EXPAND_SLOTS: usize = 2_048;
+        const MAX_EXPAND_ACCOUNTS: usize = 1_024;
+
+        let mut total_hits = 0usize;
+        let mut all_completed = true;
+
+        // STORAGE_TRIE_NODES: prefixes of apply_prefix(hashed_addr, hashed_slot).
+        let storage_range = intersect(storage_depths);
+        if let Some((storage_min, storage_max)) = storage_range {
+            let storage_span = storage_max - storage_min + 1;
+            for slot_chunk in storage_slots.chunks(MAX_EXPAND_SLOTS) {
+                if expiry.is_expired() {
+                    return Ok(TrieWarmOutcome {
+                        hits: total_hits,
+                        completed: false,
+                    });
+                }
+                let mut storage_keys: Vec<Vec<u8>> =
+                    Vec::with_capacity(slot_chunk.len().saturating_mul(storage_span));
+                let mut last_addr: Option<(Address, H256)> = None;
+                for (i, (address, slot)) in slot_chunk.iter().enumerate() {
+                    if i.is_multiple_of(32) && expiry.is_expired() {
+                        return Ok(TrieWarmOutcome {
+                            hits: total_hits,
+                            completed: false,
+                        });
+                    }
+                    let hashed_address = match last_addr {
+                        Some((prev, hashed)) if prev == *address => hashed,
+                        _ => {
+                            let hashed = hash_address_fixed(address);
+                            last_addr = Some((*address, hashed));
+                            hashed
+                        }
+                    };
+                    let hashed_slot = hash_key_fixed(slot);
+                    let slot_nibbles = Nibbles::from_bytes(&hashed_slot);
+                    let max_d = storage_max.min(slot_nibbles.len());
+                    if storage_min <= max_d {
+                        for d in storage_min..=max_d {
+                            let prefix =
+                                apply_prefix(Some(hashed_address), slot_nibbles.slice(0, d));
+                            storage_keys.push(prefix.into_vec());
+                        }
+                    }
+                }
+                let out = self.warm_trie_node_keys_with_expiry(
+                    STORAGE_TRIE_NODES,
+                    storage_keys,
+                    &expiry,
+                )?;
+                total_hits += out.hits;
+                all_completed &= out.completed;
+                if expiry.is_expired() {
+                    return Ok(TrieWarmOutcome {
+                        hits: total_hits,
+                        completed: false,
+                    });
+                }
+            }
         }
 
         // ACCOUNT_TRIE_NODES: prefixes of the hashed address (no account prefix).
-        let mut account_keys: Vec<Vec<u8>> =
-            Vec::with_capacity(accounts.len() * (MAX_PREFETCH_DEPTH + 1));
-        for (i, address) in accounts.iter().enumerate() {
-            if i.is_multiple_of(32) && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                return Ok(0);
-            }
-            let hashed_address = hash_address_fixed(address);
-            let addr_nibbles = Nibbles::from_bytes(hashed_address.as_bytes());
-            let max_d = MAX_PREFETCH_DEPTH.min(addr_nibbles.len());
-            for d in min_depth.min(max_d)..=max_d {
-                account_keys.push(addr_nibbles.slice(0, d).into_vec());
+        let account_range = intersect(account_depths);
+        if let Some((account_min, account_max)) = account_range {
+            let account_span = account_max - account_min + 1;
+            for acct_chunk in accounts.chunks(MAX_EXPAND_ACCOUNTS) {
+                if expiry.is_expired() {
+                    return Ok(TrieWarmOutcome {
+                        hits: total_hits,
+                        completed: false,
+                    });
+                }
+                let mut account_keys: Vec<Vec<u8>> =
+                    Vec::with_capacity(acct_chunk.len().saturating_mul(account_span));
+                for (i, address) in acct_chunk.iter().enumerate() {
+                    if i.is_multiple_of(32) && expiry.is_expired() {
+                        return Ok(TrieWarmOutcome {
+                            hits: total_hits,
+                            completed: false,
+                        });
+                    }
+                    let hashed_address = hash_address_fixed(address);
+                    let addr_nibbles = Nibbles::from_bytes(hashed_address.as_bytes());
+                    let max_d = account_max.min(addr_nibbles.len());
+                    if account_min <= max_d {
+                        for d in account_min..=max_d {
+                            account_keys.push(addr_nibbles.slice(0, d).into_vec());
+                        }
+                    }
+                }
+                let out = self.warm_trie_node_keys_with_expiry(
+                    ACCOUNT_TRIE_NODES,
+                    account_keys,
+                    &expiry,
+                )?;
+                total_hits += out.hits;
+                all_completed &= out.completed;
+                if expiry.is_expired() {
+                    return Ok(TrieWarmOutcome {
+                        hits: total_hits,
+                        completed: false,
+                    });
+                }
             }
         }
 
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Ok(0);
-        }
-
-        let storage_hits =
-            self.warm_trie_node_keys_with_cancel(STORAGE_TRIE_NODES, storage_keys, cancel)?;
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Ok(storage_hits);
-        }
-        let account_hits =
-            self.warm_trie_node_keys_with_cancel(ACCOUNT_TRIE_NODES, account_keys, cancel)?;
-        Ok(storage_hits + account_hits)
+        Ok(TrieWarmOutcome {
+            hits: total_hits,
+            completed: all_completed && !expiry.is_expired(),
+        })
     }
 
     /// Sorted, sharded, high-queue-depth `multi_get` over `keys` in `table`,
     /// discarding results. Sorting makes adjacent keys share RocksDB data blocks;
-    /// sharding across blocking threads issues reads at queue depth ~= shard count
-    /// (synchronous `multi_get` runs at QD1 per thread, while the `rocksdb-io-uring`
-    /// feature also enables RocksDB `async_io` inside `warm_multi_get`). Dedups
+    /// sharding into fixed `KEYS_PER_SHARD` (256) slices bounded by `max_in_flight`
+    /// keeps each speculative `MultiGet` bounded and promptly cancellable. Dedups
     /// first so shared shallow prefixes are read once.
     ///
     /// Runs on the speculative lane of the shared Condvar-parked `shard-read` threads (which
@@ -7052,27 +7277,49 @@ impl Store {
         table: &'static str,
         keys: Vec<Vec<u8>>,
     ) -> Result<usize, StoreError> {
-        self.warm_trie_node_keys_with_cancel(table, keys, None)
+        self.warm_trie_node_keys_with_expiry(table, keys, &SpeculativeExpiry::default())
+            .map(|out| out.hits)
     }
 
-    fn warm_trie_node_keys_with_cancel(
+    fn warm_trie_node_keys_with_expiry(
         &self,
         table: &'static str,
         mut keys: Vec<Vec<u8>>,
-        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<usize, StoreError> {
-        if keys.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Ok(0);
+        expiry: &SpeculativeExpiry,
+    ) -> Result<TrieWarmOutcome, StoreError> {
+        if expiry.is_expired() {
+            return Ok(TrieWarmOutcome {
+                hits: 0,
+                completed: false,
+            });
+        }
+        if keys.is_empty() {
+            return Ok(TrieWarmOutcome {
+                hits: 0,
+                completed: true,
+            });
         }
         keys.sort_unstable();
         keys.dedup();
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Ok(0);
+        if expiry.is_expired() {
+            return Ok(TrieWarmOutcome {
+                hits: 0,
+                completed: false,
+            });
         }
 
-        let read_view = self.backend.begin_read()?;
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Ok(0);
+        let Some(read_view_res) = catch_shard_unwind(|| self.backend.begin_read()) else {
+            return Ok(TrieWarmOutcome {
+                hits: 0,
+                completed: false,
+            });
+        };
+        let read_view = read_view_res?;
+        if expiry.is_expired() {
+            return Ok(TrieWarmOutcome {
+                hits: 0,
+                completed: false,
+            });
         }
         #[cfg(test)]
         let unavailable = TRIE_WARM_POOL_UNAVAILABLE.get() || SHARD_READ_THREADS_UNAVAILABLE.get();
@@ -7080,55 +7327,72 @@ impl Store {
         let unavailable = false;
         let queue = (!unavailable).then(shard_queue).flatten();
         let Some(queue) = queue else {
-            // Point reads create no `io_uring` ring on whatever thread runs this.
+            // Point reads create no `io_uring` ring on whatever thread runs this; contain panics
+            // identically to shard workers so a failing fallback returns an incomplete chunk.
             let rv = read_view.as_ref();
             let mut hits = 0usize;
+            let mut all_ok = true;
             for key in &keys {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    break;
+                if expiry.is_expired() {
+                    return Ok(TrieWarmOutcome {
+                        hits,
+                        completed: false,
+                    });
                 }
-                if matches!(rv.get(table, key), Ok(Some(_))) {
-                    hits += 1;
+                match catch_shard_unwind(|| rv.get(table, key)) {
+                    Some(Ok(Some(_))) => hits += 1,
+                    Some(Ok(None)) => {}
+                    Some(Err(_)) | None => all_ok = false,
                 }
             }
-            return Ok(hits);
+            return Ok(TrieWarmOutcome {
+                hits,
+                completed: all_ok && !expiry.is_expired(),
+            });
         };
 
         let started_threads = queue.started_threads().max(1);
         let max_in_flight = speculative_worker_limit(started_threads).max(1);
-        let shards = shard_count(keys.len()).min(started_threads);
-        let chunk_len = keys.len().div_ceil(shards.max(1));
-        let mut chunks: Vec<Vec<Vec<u8>>> = Vec::with_capacity(shards);
-        let mut iter = keys.into_iter();
-        loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                return Ok(0);
-            }
-            let chunk: Vec<Vec<u8>> = iter.by_ref().take(chunk_len).collect();
-            if chunk.is_empty() {
-                break;
-            }
-            chunks.push(chunk);
-        }
-        let mut chunk_iter = chunks.into_iter();
+        // Fixed-size 256-key sorted shards so large seeded or BAL flushes never issue oversized
+        // `MultiGet`s that pin speculative workers past cancellation/deadline boundaries;
+        // `max_in_flight` bounds concurrent worker occupancy.
+        let total_keys = keys.len();
+        let num_shards = total_keys.div_ceil(KEYS_PER_SHARD);
+        let keys_arc = Arc::new(keys);
         let outputs =
-            run_shards_in_lane(chunk_iter.len(), max_in_flight, false, true, cancel, |_| {
-                let chunk = chunk_iter.next().expect("shard count matches chunks");
+            run_shards_in_lane_with_expiry(num_shards, max_in_flight, false, true, expiry, |i| {
+                let start = i * KEYS_PER_SHARD;
+                let end = (start + KEYS_PER_SHARD).min(total_keys);
+                let keys_ref = Arc::clone(&keys_arc);
                 let rv = Arc::clone(&read_view);
-                let cancel_flag = cancel.cloned();
-                Box::new(move || {
-                    if cancel_flag
-                        .as_ref()
-                        .is_some_and(|c| c.load(Ordering::Acquire))
-                    {
-                        return 0;
+                let shard_expiry = expiry.clone();
+                Box::new(move || -> Option<(usize, bool)> {
+                    if shard_expiry.is_expired() {
+                        return None;
                     }
-                    let refs: Vec<&[u8]> = chunk.iter().map(Vec::as_slice).collect();
-                    // Warm-only: keep cache population without copying pinned slices.
-                    rv.warm_multi_get(table, &refs)
+                    let refs: Vec<&[u8]> = keys_ref[start..end].iter().map(Vec::as_slice).collect();
+                    // Warm-only: keep cache population without copying pinned slices, poll expiry
+                    // between point reads, and report error status so callers distinguish absent
+                    // nodes from failed or aborted reads.
+                    Some(rv.warm_multi_get_until(table, &refs, &|| shard_expiry.is_expired()))
                 })
             });
-        Ok(outputs.into_iter().flatten().sum())
+        let mut hits = 0usize;
+        let mut all_completed = outputs.len() == num_shards;
+        for out in outputs {
+            match out {
+                Some(Some((shard_hits, true))) => hits += shard_hits,
+                Some(Some((shard_hits, false))) => {
+                    hits += shard_hits;
+                    all_completed = false;
+                }
+                _ => all_completed = false,
+            }
+        }
+        Ok(TrieWarmOutcome {
+            hits,
+            completed: all_completed && !expiry.is_expired(),
+        })
     }
 
     /// Constructs a merkle proof for the given account address against a given state.
@@ -14251,15 +14515,15 @@ mod shard_read_tests {
         let cancelled = Arc::new(AtomicBool::new(true));
         slots.speculative.push_back(QueuedSpeculative {
             read: Box::new(|| {}),
-            cancel: Some(cancelled),
+            expiry: SpeculativeExpiry::from_parts(Some(&cancelled), None),
         });
         slots.speculative.push_back(QueuedSpeculative {
             read: Box::new(|| {}),
-            cancel: None,
+            expiry: SpeculativeExpiry::default(),
         });
         slots.speculative.push_back(QueuedSpeculative {
             read: Box::new(|| {}),
-            cancel: None,
+            expiry: SpeculativeExpiry::default(),
         });
 
         // 1. After MAX_CONSECUTIVE_FOREGROUND_BEFORE_SPECULATIVE pops, an expired speculative head
@@ -15177,6 +15441,83 @@ mod flat_batch_read_tests {
             .prefetch_trie_nodes_until(&[], &addresses, 0, Some(&expired))
             .unwrap();
         assert_eq!(cancelled_hits, 0);
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn prefetch_trie_nodes_with_depth_ranges_warms_bounded_storage_nodes_and_honors_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), EngineType::RocksDB).unwrap();
+        assert!(store.has_read_cache());
+        assert!(
+            !Store::new("", EngineType::InMemory)
+                .unwrap()
+                .has_read_cache()
+        );
+        let contract = Address::from_low_u64_be(0x4242);
+        let slot = H256::from_low_u64_be(0x99);
+        let hashed_addr = hash_address_fixed(&contract);
+        let hashed_slot = hash_key_fixed(&slot);
+        let slot_nibbles = Nibbles::from_bytes(&hashed_slot);
+        let addr_nibbles = Nibbles::from_bytes(hashed_addr.as_bytes());
+
+        // Populate shallow storage trie nodes (depths 0, 1, 2) + one deep storage node (depth 7)
+        // and shallow account trie nodes (depths 1, 2) + one deep account trie node (depth 4).
+        let mut tx = store.backend.begin_write().unwrap();
+        for d in [0usize, 1, 2, 7] {
+            let key = apply_prefix(Some(hashed_addr), slot_nibbles.slice(0, d)).into_vec();
+            tx.put(STORAGE_TRIE_NODES, &key, &[0xaa; 32]).unwrap();
+        }
+        for d in [1usize, 2, 4] {
+            let key = addr_nibbles.slice(0, d).into_vec();
+            tx.put(ACCOUNT_TRIE_NODES, &key, &[0xbb; 32]).unwrap();
+        }
+        tx.commit().unwrap();
+
+        // With old uniform min_depth=3, all 3 shallow storage trie nodes were missed (only depth-7
+        // storage and depth-4 account hit).
+        let uniform_hits = store
+            .prefetch_trie_nodes_until(&[(contract, slot)], &[contract], 3, None)
+            .unwrap();
+        assert_eq!(uniform_hits, 2);
+
+        // With storage_depths=0..=5 and account_depths=3..=8, all 3 shallow storage nodes plus
+        // the depth-4 account node hit while depth-7 storage and depths 1–2 account are skipped.
+        let split_hits = store
+            .prefetch_trie_nodes_with_depth_ranges(
+                &[(contract, slot)],
+                &[contract],
+                0..=5,
+                3..=8,
+                None,
+            )
+            .unwrap();
+        assert_eq!(split_hits, 4);
+
+        // Empty/out-of-range ranges are preserved as no-ops.
+        let empty_hits = store
+            .prefetch_trie_nodes_with_depth_ranges(
+                &[(contract, slot)],
+                &[contract],
+                std::ops::RangeInclusive::new(9, 8),
+                9..=12,
+                None,
+            )
+            .unwrap();
+        assert_eq!(empty_hits, 0);
+
+        // Pre-cancelled flag skips all reads cleanly.
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancelled = store
+            .prefetch_trie_nodes_with_depth_ranges(
+                &[(contract, slot)],
+                &[contract],
+                0..=5,
+                3..=8,
+                Some(&cancel),
+            )
+            .unwrap();
+        assert_eq!(cancelled, 0);
     }
 
     /// Writes `value` for `slot` into the on-disk storage trie of `account` at `storage_root`,
@@ -16664,6 +17005,17 @@ mod sync_read_tests {
                     .max_pinned_multi_get_len
                     .fetch_max(keys.len(), Ordering::Relaxed);
                 self.inner.multi_get_pinned_with(table, keys, f);
+            }
+            fn warm_multi_get_until(
+                &self,
+                table: &'static str,
+                keys: &[&[u8]],
+                should_stop: &(dyn Fn() -> bool + Sync),
+            ) -> (usize, bool) {
+                self.inner.warm_multi_get_until(table, keys, should_stop)
+            }
+            fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
+                self.inner.warm_multi_get_checked(table, keys)
             }
             fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
                 self.inner.warm_multi_get(table, keys)
