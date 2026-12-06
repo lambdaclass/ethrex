@@ -117,7 +117,8 @@ use ethrex_vm::backends::levm::LEVM;
 use ethrex_vm::backends::levm::db::DatabaseLogger;
 use ethrex_vm::{BlockExecutionResult, DynVmDatabase, Evm, EvmError, VmDatabase};
 use flat_state_cache::{
-    BlockStateChanges, FlatStateCache, FlatStateCacheBudget, FlatStateView, StateChanges,
+    FlatStateCache, FlatStateCacheBudget, FlatStateView, InternalBlockStateChanges,
+    InternalStateChanges,
 };
 use mempool::{
     BalanceCheck, FRAME_CANONICAL_PAYMASTER_CODE_HASH, FramePaymasterReservation, Mempool,
@@ -338,11 +339,11 @@ type BlockExecutionPipelineResult = (
     BlockExecutionResult,
     AccountUpdatesList,
     Option<Vec<AccountUpdate>>,
-    Option<BlockAccessList>,   // produced BAL (Some on Amsterdam+ blocks)
-    usize,                     // max queue length
-    [Instant; 7],              // timing instants
-    Duration,                  // warmer duration
-    Option<BlockStateChanges>, // changes for the flat state cache, once the block is stored
+    Option<BlockAccessList>, // produced BAL (Some on Amsterdam+ blocks)
+    usize,                   // max queue length
+    [Instant; 7],            // timing instants
+    Duration,                // warmer duration
+    Option<InternalBlockStateChanges>, // changes for the flat state cache, once the block is stored
 );
 
 type AddBlockPipelineInnerResult = (
@@ -824,14 +825,48 @@ fn log_batch_progress(batch_size: u32, current_block: u32) {
     }
 }
 
+/// Storage slots carried by [`WorkerRequest::ProcessAccount`]. When the flat state cache is
+/// active, batches are frozen into tight `Arc<[AccountUpdate]>` slices on the merkleizer
+/// dispatcher thread so shard workers and [`FlatStateCache`] share each account's storage map
+/// without cloning it or retaining spare `Vec` capacity.
+enum ProcessAccountStorage {
+    Empty,
+    Owned(SeededHashMap<H256, U256>),
+    Shared {
+        batch: Arc<[AccountUpdate]>,
+        index: usize,
+    },
+}
+
+impl ProcessAccountStorage {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Owned(map) => map.is_empty(),
+            Self::Shared { batch, index } => batch
+                .get(*index)
+                .is_none_or(|update| update.added_storage.is_empty()),
+        }
+    }
+
+    fn as_map(&self) -> Option<&SeededHashMap<H256, U256>> {
+        match self {
+            Self::Empty => None,
+            Self::Owned(map) => Some(map),
+            Self::Shared { batch, index } => batch.get(*index).map(|update| &update.added_storage),
+        }
+    }
+}
+
 enum WorkerRequest {
     // From main thread (routed by account bucket)
     ProcessAccount {
         prefix: H256,
         info: Option<AccountInfo>,
-        storage: SeededHashMap<H256, U256>,
+        storage: ProcessAccountStorage,
         removed: bool,
         removed_storage: bool,
+        has_code: bool,
     },
     // From main thread (broadcast to all workers)
     FinishRouting,
@@ -870,15 +905,25 @@ struct CollectedStateMsg {
     /// `(hashed address, storage root)` of every account whose storage this worker resolved,
     /// the root it wrote into the account's state trie leaf.
     storage_roots: Vec<(H256, H256)>,
+    /// `(hashed address, parent storage root)` of every account this worker removed or whose
+    /// storage it cleared, captured from the parent state trie before overwriting it.
+    prior_storage_roots: Vec<(H256, H256)>,
+    /// `(hashed address, parent code hash)` for accounts whose code changed or carried a code
+    /// payload, captured once from the worker's existing parent state-trie read so `code_updates`
+    /// can omit bytecodes that round-tripped back to their parent hash without extra DB lookups.
+    prior_code_hashes: Vec<(H256, H256)>,
 }
 
 /// What the streaming merkleizer returns: the block's trie updates, the updates accumulated
-/// for witness generation when asked for, and the `(hashed address, storage root)` of every
-/// account whose storage it resolved.
+/// for witness generation when asked for, the `(hashed address, storage root)` of every
+/// account whose storage it resolved, the `(address, parent storage root)` of every removed
+/// or storage-cleared account, and the streamed update batches for [`FlatStateCache`].
 type StreamingMerkleOutput = (
     AccountUpdatesList,
     Option<Vec<AccountUpdate>>,
     Vec<(H256, H256)>,
+    Vec<(Address, H256)>,
+    Vec<Arc<[AccountUpdate]>>,
 );
 
 #[derive(Default)]
@@ -889,6 +934,7 @@ struct PreMerkelizedAccountState {
 
 /// Work item for BAL state trie shard workers.
 struct BalStateWorkItem {
+    account_idx: usize,
     hashed_address: H256,
     nonce: Option<u64>,
     balance: Option<U256>,
@@ -1306,8 +1352,10 @@ impl Blockchain {
         // execution so that transaction errors take priority. Run such a block on the
         // sequential path instead, which rebuilds the BAL from execution and rejects the
         // block by its hash, so the work stays bounded by gas.
+        let is_amsterdam = chain_config.is_amsterdam_activated(block.header.timestamp);
         let bal = bal.filter(|bal| {
-            validate_block_access_list_size(&block.header, &chain_config, bal).is_ok()
+            is_amsterdam
+                && validate_block_access_list_size(&block.header, &chain_config, bal).is_ok()
         });
 
         let exec_merkle_start = Instant::now();
@@ -1387,7 +1435,12 @@ impl Blockchain {
             }
         };
         let flat_state_active = self.flat_state_active();
-        let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> = block_cache.clone();
+        // Wrap `block_cache` in a consumer-local `DirectFlatView` so execution and its warmer
+        // return flat-state hits directly without touching per-block shard locks, while any
+        // concurrent prewarmer holding `Arc<CachingDatabase>` keeps copying its own flat hits
+        // for `touched_keys_where` undisturbed.
+        let caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase> =
+            Arc::new(block_cache.direct_flat_view());
 
         // Execution recovers senders one at a time as it reaches them, relying on the warmer
         // to recover them all in parallel first. Witness collection runs no warmer, so recover
@@ -1467,18 +1520,25 @@ impl Blockchain {
                 None
             };
 
+        // Reuse LEVM's exact executor-selection predicate (`rayon` feature, BAL presence,
+        // Amsterdam fork, and config flag) for both merkleizer channel selection and Core-0
+        // P-core pinning so a pre-Amsterdam supplied BAL always gets a streaming channel.
+        let runs_sequential = ethrex_vm::backends::levm::will_run_sequential(
+            bal.is_some(),
+            chain_config.is_amsterdam_activated(block.header.timestamp),
+            bal_parallel_exec_enabled,
+        );
+
         // The merkleizer skips the streaming channel and merkleizes the synthesized updates only
-        // when execution runs in parallel and so streams nothing; without `rayon` execution is
-        // always sequential and needs the channel.
-        let merkleizes_synthesized_updates =
-            optimistic_updates.is_some() && bal_parallel_exec_enabled && cfg!(feature = "rayon");
+        // when execution runs in parallel and so streams nothing.
+        let merkleizes_synthesized_updates = optimistic_updates.is_some() && !runs_sequential;
         // The merkleizer reads either the access list, as its synthesized updates, or the state
         // changes execution streams to it: each transaction's when execution is sequential, or
         // the updates parallel execution derives from the access list, removals included. The
         // flat state cache applies what the merkleizer read, so the state root check that lets
         // the block be stored covers it: an access list that sequential execution ran without
-        // checking is never applied.
-        block_cache.set_record_block_writes(flat_state_active && !merkleizes_synthesized_updates);
+        // checking is never applied. Streamed batches are retained by the merkleizer thread in
+        // `Arc`s off Core 0's critical path.
         let bal_for_flat_state = if merkleizes_synthesized_updates {
             bal.clone()
         } else {
@@ -1771,12 +1831,15 @@ impl Blockchain {
 
                 let parent_header_ref = &parent_header; // Avoid moving to thread
                 // Merkleizer returns (list, streaming witness or None on BAL path, resolved storage
-                // roots (empty on the BAL path), merkle_start, merkle_end).
+                // roots, prior storage roots of removed/cleared accounts, streamed update batches
+                // for flat state cache, merkle_start, merkle_end).
                 type MerkleResult = Result<
                     (
                         AccountUpdatesList,
                         Option<Vec<AccountUpdate>>,
                         Vec<(H256, H256)>,
+                        Vec<(Address, H256)>,
+                        Vec<Arc<[AccountUpdate]>>,
                         Instant,
                         Instant,
                     ),
@@ -1791,14 +1854,16 @@ impl Blockchain {
                         let _merkle_trie_warm_guard = TrieWarmDoneGuard(merkle_trie_warm_done);
                         let merkle_start_instant = Instant::now();
                         // Merkleizer behavior MUST match the channel-creation decision above:
-                        // a channel is created (and execution streams per-tx updates into it via
-                        // `send_state_transitions_tx`) in every case except `bal=Some &&
-                        // parallel_exec`. So the optimistic synthesized-updates path is valid ONLY
-                        // when no channel exists (`rx_for_merkle` is None); whenever a channel was
-                        // created we must consume it. Taking the optimistic path while a channel is
-                        // live drops `rx` mid-execution and races execution's later sends (the
-                        // post-requests send especially), surfacing as "sending on a closed channel".
-                        let (account_updates_list, streaming_witness, storage_roots) = match rx_for_merkle {
+                        // a channel is created whenever `runs_sequential` or `!optimistic_updates`,
+                        // so `rx_for_merkle` is `None` ONLY when parallel execution runs and
+                        // streams nothing.
+                        let (
+                            account_updates_list,
+                            streaming_witness,
+                            storage_roots,
+                            prior_storage_roots,
+                            flat_write_batches,
+                        ) = match rx_for_merkle {
                             None => {
                                 let prepared = optimistic_updates.expect(
                                     "optimistic updates are present when the streaming channel is absent",
@@ -1809,18 +1874,7 @@ impl Blockchain {
                                         parent_header_ref,
                                         flat_state_active,
                                     )?;
-                                // The merkleizer builds the trie from the BAL-synthesized
-                                // updates and ignores the streaming channel. But sequential
-                                // execution (`!bal_parallel_exec_enabled`) still streams per-tx
-                                // updates over `rx_for_merkle`; if we drop the receiver before
-                                // the executor's last send, that send fails with "sending on a
-                                // closed channel", racing the real validation error. Drain the
-                                // channel (the updates are redundant here — the BAL path is
-                                // authoritative) so the executor always completes cleanly.
-                                if let Some(rx) = rx_for_merkle {
-                                    for _ in rx {}
-                                }
-                                (list, None, storage_roots)
+                                (list, None, storage_roots, Vec::new(), Vec::new())
                             }
                             Some(rx) => self.handle_merkleization(
                                 rx,
@@ -1837,6 +1891,8 @@ impl Blockchain {
                             account_updates_list,
                             streaming_witness,
                             storage_roots,
+                            prior_storage_roots,
+                            flat_write_batches,
                             merkle_start_instant,
                             merkle_end_instant,
                         ))
@@ -1862,14 +1918,7 @@ impl Blockchain {
                         let header_bal = bal.clone();
                         // Pin sequential Core-0 block execution to allowed Intel hybrid P-cores
                         // (after warmer & merkleizer threads are already spawned so they do not
-                        // inherit the narrower affinity mask). Reuse LEVM's exact executor-selection
-                        // predicate (`rayon` feature, BAL presence, Amsterdam fork, and config flag)
-                        // so pinning matches the path that actually runs. Restored on drop.
-                        let runs_sequential = ethrex_vm::backends::levm::will_run_sequential(
-                            bal.is_some(),
-                            chain_config.is_amsterdam_activated(block.header.timestamp),
-                            bal_parallel_exec_enabled,
-                        );
+                        // inherit the narrower affinity mask). Restored on drop.
                         // Ensure the process-wide `receipts-hasher` thread is initialized with
                         // the default affinity mask before narrowing this thread to P-cores,
                         // only when sequential execution will actually use it (>= 16 txs).
@@ -2009,6 +2058,8 @@ impl Blockchain {
             account_updates_list,
             streaming_witness,
             storage_roots,
+            prior_storage_roots,
+            flat_write_batches,
             merkle_start_instant,
             merkle_end_instant,
         ) = merkleization_result?;
@@ -2017,27 +2068,15 @@ impl Blockchain {
         vm.db.store = original_store;
         #[cfg(not(feature = "rayon"))]
         drop(caching_store);
-        // What the block changed, for the flat state cache once the block is stored. Read
-        // before anything moves the cache, so the prior storage roots come from the state the
-        // block ran on.
+        // What the block changed, for the flat state cache once the block is stored.
+        // `prior_storage_roots` came straight from the parent state trie during merkleization,
+        // so it cannot be lost to mid-block flat-cache eviction and adds no witness reads.
         let flat_state_changes = flat_state_active.then(|| {
-            let writes = block_cache.take_block_writes();
-            let prior_storage_roots = writes
-                .iter()
-                .filter(|update| update.removed || update.removed_storage)
-                .filter_map(|update| {
-                    ethrex_vm::backends::LevmDatabase::cached_account_state(
-                        block_cache.as_ref(),
-                        update.address,
-                    )
-                    .map(|state| (update.address, state.storage_root))
-                })
-                .collect();
             let changes = match bal_for_flat_state {
-                Some(bal) => StateChanges::AccessList(bal),
-                None => StateChanges::Updates(writes),
+                Some(bal) => InternalStateChanges::AccessList(bal),
+                None => InternalStateChanges::BatchedUpdates(flat_write_batches),
             };
-            BlockStateChanges {
+            InternalBlockStateChanges {
                 block_hash: block.hash(),
                 parent_hash: block.header.parent_hash,
                 fork: block_fork,
@@ -2174,16 +2213,50 @@ impl Blockchain {
             });
 
             // Coordination runs on the calling thread, concurrently with pool tasks.
-            let mut code_updates: Vec<(H256, Code)> = vec![];
+            // Track the final deployed bytecode per account so an intra-block code set followed
+            // by a clear/removal (e.g. an EIP-7702 delegation set then cleared in a later tx)
+            // matches the BAL paths, which retain only each account's final code change.
+            let mut latest_code_by_account: SeededHashMap<Address, (H256, Code)> =
+                Default::default();
+            let mut record_account_code =
+                |address: Address,
+                 removed: bool,
+                 info: Option<&AccountInfo>,
+                 code: Option<Code>| {
+                    if removed {
+                        if !latest_code_by_account.is_empty() {
+                            latest_code_by_account.remove(&address);
+                        }
+                        return;
+                    }
+                    if let Some(info) = info {
+                        if info.code_hash == *EMPTY_KECCAK_HASH {
+                            if !latest_code_by_account.is_empty() {
+                                latest_code_by_account.remove(&address);
+                            }
+                        } else if let Some(code) = code {
+                            latest_code_by_account.insert(address, (info.code_hash, code));
+                        } else if let Some((prev_hash, _)) = latest_code_by_account.get(&address)
+                            && *prev_hash != info.code_hash
+                        {
+                            latest_code_by_account.remove(&address);
+                        }
+                    }
+                };
             let mut hashed_address_cache: SeededHashMap<Address, H256> = Default::default();
             let mut has_storage: FxHashSet<H256> = Default::default();
 
             let mut accumulator: Option<SeededHashMap<Address, AccountUpdate>> =
                 collect_witness.then(SeededHashMap::default);
+            let mut flat_write_batches: Option<Vec<Arc<[AccountUpdate]>>> =
+                report_storage_roots.then(Vec::new);
 
-            for updates in rx {
+            for mut updates in rx {
                 let current_length = queue_length.fetch_sub(1, Ordering::Acquire);
                 *max_queue_length = current_length.max(*max_queue_length);
+                if updates.is_empty() {
+                    continue;
+                }
                 // Accumulate updates for witness generation if enabled
                 if let Some(acc) = &mut accumulator {
                     for update in updates.clone() {
@@ -2198,38 +2271,97 @@ impl Blockchain {
                     }
                 }
 
-                for update in updates {
-                    let hashed_address = *hashed_address_cache
-                        .entry(update.address)
-                        .or_insert_with(|| keccak(update.address));
+                if let Some(batches) = &mut flat_write_batches {
+                    // Extract deployed bytecode before freezing into a tight `Arc<[AccountUpdate]>`:
+                    // `FlatStateCache` never reads `code`, and `Arc::from(Vec)` sheds any spare
+                    // vector capacity left over from LEVM's dirty-account preallocation.
+                    let mut update_has_code = Vec::with_capacity(updates.len());
+                    for update in &mut updates {
+                        let code = update.code.take();
+                        update_has_code.push(code.is_some());
+                        record_account_code(
+                            update.address,
+                            update.removed,
+                            update.info.as_ref(),
+                            code,
+                        );
+                    }
+                    let batch: Arc<[AccountUpdate]> = Arc::from(updates);
+                    batches.push(Arc::clone(&batch));
 
-                    let (info, code, storage) = if update.removed {
-                        (Some(Default::default()), None, Default::default())
-                    } else {
-                        (update.info, update.code, update.added_storage)
-                    };
-
-                    // Extract code for dispatcher-local collection
-                    if let Some(ref info) = info
-                        && let Some(code) = code
+                    for (index, (update, has_code)) in batch.iter().zip(update_has_code).enumerate()
                     {
-                        code_updates.push((info.code_hash, code));
-                    }
+                        let hashed_address = *hashed_address_cache
+                            .entry(update.address)
+                            .or_insert_with(|| keccak(update.address));
 
-                    if update.removed || update.removed_storage || !storage.is_empty() {
-                        has_storage.insert(hashed_address);
-                    }
+                        let (info, storage) = if update.removed {
+                            (Some(Default::default()), ProcessAccountStorage::Empty)
+                        } else if update.added_storage.is_empty() {
+                            (update.info.clone(), ProcessAccountStorage::Empty)
+                        } else {
+                            (
+                                update.info.clone(),
+                                ProcessAccountStorage::Shared {
+                                    batch: Arc::clone(&batch),
+                                    index,
+                                },
+                            )
+                        };
 
-                    let bucket = hashed_address.as_fixed_bytes()[0] >> 4;
-                    workers_tx[bucket as usize]
-                        .send(WorkerRequest::ProcessAccount {
-                            prefix: hashed_address,
-                            info,
-                            storage,
-                            removed: update.removed,
-                            removed_storage: update.removed_storage,
-                        })
-                        .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
+                        if update.removed || update.removed_storage || !storage.is_empty() {
+                            has_storage.insert(hashed_address);
+                        }
+
+                        let bucket = hashed_address.as_fixed_bytes()[0] >> 4;
+                        workers_tx[bucket as usize]
+                            .send(WorkerRequest::ProcessAccount {
+                                prefix: hashed_address,
+                                info,
+                                storage,
+                                removed: update.removed,
+                                removed_storage: update.removed_storage,
+                                has_code,
+                            })
+                            .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
+                    }
+                } else {
+                    for update in updates {
+                        let hashed_address = *hashed_address_cache
+                            .entry(update.address)
+                            .or_insert_with(|| keccak(update.address));
+
+                        let (info, code, storage) = if update.removed {
+                            (Some(Default::default()), None, ProcessAccountStorage::Empty)
+                        } else if update.added_storage.is_empty() {
+                            (update.info, update.code, ProcessAccountStorage::Empty)
+                        } else {
+                            (
+                                update.info,
+                                update.code,
+                                ProcessAccountStorage::Owned(update.added_storage),
+                            )
+                        };
+
+                        let has_code = code.is_some();
+                        record_account_code(update.address, update.removed, info.as_ref(), code);
+
+                        if update.removed || update.removed_storage || !storage.is_empty() {
+                            has_storage.insert(hashed_address);
+                        }
+
+                        let bucket = hashed_address.as_fixed_bytes()[0] >> 4;
+                        workers_tx[bucket as usize]
+                            .send(WorkerRequest::ProcessAccount {
+                                prefix: hashed_address,
+                                info,
+                                storage,
+                                removed: update.removed,
+                                removed_storage: update.removed_storage,
+                                has_code,
+                            })
+                            .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
+                    }
                 }
             }
 
@@ -2286,19 +2418,40 @@ impl Blockchain {
             let mut state_updates = Vec::with_capacity(total_state_nodes + 1);
             storage_updates.reserve(total_storage_nodes);
             let mut storage_roots = Vec::new();
+            let mut hashed_prior_storage_roots = Vec::new();
+            let mut prior_code_by_hashed: FxHashMap<H256, H256> = Default::default();
             for CollectedStateMsg {
                 index,
                 subroot,
                 state_nodes,
                 storage_nodes,
                 storage_roots: worker_roots,
+                prior_storage_roots: worker_prior_roots,
+                prior_code_hashes: worker_prior_codes,
             } in collected
             {
                 storage_updates.extend(storage_nodes);
                 state_updates.extend(state_nodes);
                 storage_roots.extend(worker_roots);
+                hashed_prior_storage_roots.extend(worker_prior_roots);
+                prior_code_by_hashed.extend(worker_prior_codes);
                 root.choices[index as usize] = subroot.choices[index as usize].clone();
             }
+
+            let prior_storage_roots = if hashed_prior_storage_roots.is_empty() {
+                Vec::new()
+            } else {
+                let hash_to_addr: FxHashMap<H256, Address> = hashed_address_cache
+                    .iter()
+                    .map(|(&addr, &hashed)| (hashed, addr))
+                    .collect();
+                hashed_prior_storage_roots
+                    .into_iter()
+                    .filter_map(|(hashed, root)| {
+                        hash_to_addr.get(&hashed).copied().map(|addr| (addr, root))
+                    })
+                    .collect()
+            };
 
             let collapsed = self.collapse_root_node(parent_header, None, root)?;
             let state_trie_hash = if let Some(root) = collapsed {
@@ -2313,6 +2466,17 @@ impl Blockchain {
             };
 
             let accumulated_updates = accumulator.map(|acc| acc.into_values().collect());
+            let mut code_updates: Vec<(H256, Code)> =
+                Vec::with_capacity(latest_code_by_account.len());
+            for (addr, (code_hash, code)) in latest_code_by_account {
+                let unchanged_from_parent = hashed_address_cache
+                    .get(&addr)
+                    .and_then(|hashed| prior_code_by_hashed.get(hashed))
+                    .is_some_and(|&prior| prior == code_hash);
+                if !unchanged_from_parent {
+                    code_updates.push((code_hash, code));
+                }
+            }
 
             Ok((
                 AccountUpdatesList {
@@ -2323,6 +2487,8 @@ impl Blockchain {
                 },
                 accumulated_updates,
                 storage_roots,
+                prior_storage_roots,
+                flat_write_batches.unwrap_or_default(),
             ))
         });
 
@@ -2363,18 +2529,10 @@ impl Blockchain {
         const STORAGE_SHARD_THRESHOLD: usize = 2048;
         let parent_state_root = parent_header.state_root;
 
-        // Build code updates and batch-hash addresses via SIMD Keccak-256.
-        let mut code_updates: Vec<(H256, Code)> = Vec::new();
-        let mut raw_entries: Vec<(Address, BalSynthesisItem)> = Vec::with_capacity(prepared.len());
-        for (addr, item) in prepared {
-            if let Some(ch) = item.code_hash
-                && let Some(ref code) = item.code
-            {
-                code_updates.push((ch, code.clone()));
-            }
-            raw_entries.push((addr, item));
-        }
-        let accounts: Vec<(H256, BalSynthesisItem)> = raw_entries
+        // Batch-hash addresses via SIMD Keccak-256. Bytecode updates are collected in
+        // Stage C from the shard workers' existing parent state-trie reads so no extra
+        // serial parent-account lookups are issued.
+        let accounts: Vec<(H256, BalSynthesisItem)> = prepared
             .into_iter()
             .map(|(addr, item)| (keccak(addr), item))
             .collect();
@@ -2563,6 +2721,7 @@ impl Blockchain {
         for (idx, (hashed_address, item)) in accounts.iter().enumerate() {
             let bucket = (hashed_address.as_fixed_bytes()[0] >> 4) as usize;
             shards[bucket].push(BalStateWorkItem {
+                account_idx: idx,
                 hashed_address: *hashed_address,
                 nonce: item.nonce,
                 balance: item.balance,
@@ -2577,15 +2736,17 @@ impl Blockchain {
         // All 16 shard tasks must run on the persistent `merkle_pool`, even for empty shards:
         // each worker opens the parent state trie and returns its existing subtree so the root
         // can be correctly assembled via `collect_trie`.
-        let shard_results: Vec<(Box<BranchNode>, Vec<TrieNode>)> = {
+        type BalShardResult = (Box<BranchNode>, Vec<TrieNode>, Vec<usize>);
+        let shard_results: Vec<BalShardResult> = {
             use rayon::prelude::*;
             self.merkle_pool().install(|| {
                 shards
                     .into_par_iter()
                     .enumerate()
                     .map(
-                        |(index, shard_items)| -> Result<(Box<BranchNode>, Vec<TrieNode>), StoreError> {
+                        |(index, shard_items)| -> Result<BalShardResult, StoreError> {
                             let mut state_trie = self.storage.open_state_trie(parent_state_root)?;
+                            let mut changed_code_indices = Vec::new();
 
                             if shard_items.len() >= STATE_SHARD_PREFETCH_THRESHOLD {
                                 let mut addrs: Vec<H256> =
@@ -2610,6 +2771,7 @@ impl Blockchain {
                                         }
                                         None => (AccountState::default(), None),
                                     };
+                                let prior_code_hash = account_state.code_hash;
 
                                 if let Some(n) = item.nonce {
                                     account_state.nonce = n;
@@ -2619,6 +2781,9 @@ impl Blockchain {
                                 }
                                 if let Some(ch) = item.code_hash {
                                     account_state.code_hash = ch;
+                                    if ch != *EMPTY_KECCAK_HASH && ch != prior_code_hash {
+                                        changed_code_indices.push(item.account_idx);
+                                    }
                                 }
                                 if let Some(storage_root) = item.storage_root {
                                     account_state.storage_root = storage_root;
@@ -2639,17 +2804,28 @@ impl Blockchain {
                                 }
                             }
 
-                            collect_trie(index as u8, state_trie)
-                                .map_err(|e| StoreError::Custom(format!("{e}")))
+                            let (subroot, state_nodes) = collect_trie(index as u8, state_trie)
+                                .map_err(|e| StoreError::Custom(format!("{e}")))?;
+                            Ok((subroot, state_nodes, changed_code_indices))
                         },
                     )
                     .collect::<Result<Vec<_>, _>>()
             })?
         };
 
-        for (i, (subroot, state_nodes)) in shard_results.into_iter().enumerate() {
+        let mut code_updates: Vec<(H256, Code)> = Vec::new();
+        for (i, (subroot, state_nodes, shard_code_indices)) in shard_results.into_iter().enumerate()
+        {
             state_updates.extend(state_nodes);
             root.choices[i] = subroot.choices[i].clone();
+            for idx in shard_code_indices {
+                let (_, item) = &accounts[idx];
+                if let Some(ch) = item.code_hash
+                    && let Some(ref code) = item.code
+                {
+                    code_updates.push((ch, code.clone()));
+                }
+            }
         }
 
         // === Stage D: Finalize root ===
@@ -3582,7 +3758,7 @@ impl Blockchain {
             // If witness pre-generation is enabled, we wrap the db with a logger
             // to track state access (block hashes, storage keys, codes) during execution
             // avoiding the need to re-execute the block later.
-            let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::new(
+            let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::new_with_unshared_state_view(
                 self.storage.clone(),
                 parent_header.clone(),
             )?);
@@ -3604,7 +3780,10 @@ impl Blockchain {
             attach_stateless_validator(&mut vm);
             (vm, Some(logger))
         } else {
-            let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header.clone())?;
+            let vm_db = StoreVmDatabase::new_with_unshared_state_view(
+                self.storage.clone(),
+                parent_header.clone(),
+            )?;
             let vm = self.new_evm(vm_db)?;
             (vm, None)
         };
@@ -3675,8 +3854,14 @@ impl Blockchain {
         // Encode the BAL once: the same bytes are written to storage and sized for
         // the metric below, instead of encoding (and re-sorting) it a second time
         // just to measure it.
+        let effective_bal = self
+            .storage
+            .get_chain_config()
+            .is_amsterdam_activated(block.header.timestamp)
+            .then(|| produced_bal.as_ref().or(input_bal.as_deref()))
+            .flatten();
         let mut _bal_size_bytes = 0usize;
-        if let Some(bal) = produced_bal.as_ref().or(input_bal.as_deref()) {
+        if let Some(bal) = effective_bal {
             let encoded = bal.encode_to_vec();
             _bal_size_bytes = encoded.len();
             if let Err(err) = self
@@ -3698,7 +3883,7 @@ impl Blockchain {
         if result.is_ok()
             && let Some(changes) = flat_state_changes
         {
-            self.flat_state.enqueue(changes);
+            self.flat_state.enqueue_internal(changes);
         }
 
         let stored = Instant::now();
@@ -3729,18 +3914,16 @@ impl Blockchain {
             glamsterdam::log_once(block_number, block_hash);
         }
 
-        metrics!(
-            if let Some(bal_ref) = produced_bal.as_ref().or(input_bal.as_deref()) {
-                let account_count = bal_ref.accounts().len() as u64;
-                let slot_count = bal_ref.item_count().saturating_sub(account_count);
-                let size_bytes = _bal_size_bytes as f64;
-                METRICS_BAL.blocks_total.inc();
-                METRICS_BAL.size_bytes.set(size_bytes);
-                METRICS_BAL.size_bytes_histogram.observe(size_bytes);
-                METRICS_BAL.account_count.set(account_count as i64);
-                METRICS_BAL.slot_count.set(slot_count as i64);
-            }
-        );
+        metrics!(if let Some(bal_ref) = effective_bal {
+            let account_count = bal_ref.accounts().len() as u64;
+            let slot_count = bal_ref.item_count().saturating_sub(account_count);
+            let size_bytes = _bal_size_bytes as f64;
+            METRICS_BAL.blocks_total.inc();
+            METRICS_BAL.size_bytes.set(size_bytes);
+            METRICS_BAL.size_bytes_histogram.observe(size_bytes);
+            METRICS_BAL.account_count.set(account_count as i64);
+            METRICS_BAL.slot_count.set(slot_count as i64);
+        });
 
         Ok((produced_bal, witness, result))
     }
@@ -5556,12 +5739,15 @@ fn collapse_root_node(
 }
 
 /// Collect the state trie shard, merge pre-collected nodes, and send results.
+#[allow(clippy::too_many_arguments)]
 fn collect_and_send(
     index: u8,
     state_trie: &mut Trie,
     pre_collected_state: &mut Vec<TrieNode>,
     storage_nodes: &mut Vec<(H256, Vec<TrieNode>)>,
     storage_roots: &mut Vec<(H256, H256)>,
+    prior_storage_roots: &mut Vec<(H256, H256)>,
+    prior_code_hashes: &mut FxHashMap<H256, H256>,
     tx: Sender<CollectedStateMsg>,
 ) -> Result<(), StoreError> {
     let (subroot, mut state_nodes) = collect_trie(index, std::mem::take(state_trie))?;
@@ -5576,6 +5762,8 @@ fn collect_and_send(
         state_nodes,
         storage_nodes: std::mem::take(storage_nodes),
         storage_roots: std::mem::take(storage_roots),
+        prior_storage_roots: std::mem::take(prior_storage_roots),
+        prior_code_hashes: std::mem::take(prior_code_hashes).into_iter().collect(),
     })
     .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
     Ok(())
@@ -5736,6 +5924,13 @@ fn handle_subtrie(
     let mut storage_nodes: Vec<(H256, Vec<TrieNode>)> = vec![];
     // Storage roots this worker resolved, reported with its collected state when asked for.
     let mut storage_roots: Vec<(H256, H256)> = vec![];
+    // Parent storage roots of accounts this worker removed or cleared, recorded once per account
+    // from the parent state trie before overwriting `accounts[prefix].storage_root`.
+    let mut prior_storage_roots: Vec<(H256, H256)> = vec![];
+    let mut recorded_prior_roots: FxHashSet<H256> = Default::default();
+    // Parent code hashes of accounts whose code changed or carried a code payload, recorded
+    // once from the parent state trie before overwriting `accounts[prefix].code_hash`.
+    let mut prior_code_hashes: FxHashMap<H256, H256> = Default::default();
     let mut accounts: FxHashMap<H256, AccountState> = Default::default();
     let mut expected_shards: FxHashMap<H256, u16> = Default::default();
     let mut storage_state: FxHashMap<H256, PreMerkelizedAccountState> = Default::default();
@@ -5803,6 +5998,8 @@ fn handle_subtrie(
                         &mut pre_collected_state,
                         &mut storage_nodes,
                         &mut storage_roots,
+                        &mut prior_storage_roots,
+                        &mut prior_code_hashes,
                         tx,
                     )?;
                     break;
@@ -5897,6 +6094,7 @@ fn handle_subtrie(
                 storage: account_storage,
                 removed,
                 removed_storage,
+                has_code,
             } => {
                 let _permit = exec_gate.and_then(|g| g.acquire());
                 let senders = worker_senders
@@ -5925,6 +6123,11 @@ fn handle_subtrie(
                 // Apply info immediately and insert into trie
                 if let Some(info) = info {
                     let acct = accounts.get_mut(&prefix).expect("just loaded");
+                    if acct.code_hash != info.code_hash
+                        || (has_code && acct.code_hash != *EMPTY_KECCAK_HASH)
+                    {
+                        prior_code_hashes.entry(prefix).or_insert(acct.code_hash);
+                    }
                     acct.nonce = info.nonce;
                     acct.balance = info.balance;
                     acct.code_hash = info.code_hash;
@@ -5951,7 +6154,11 @@ fn handle_subtrie(
                                 .map_err(|e| StoreError::Custom(format!("send error: {e}")))?;
                         }
                     }
-                    accounts.get_mut(&prefix).expect("just loaded").storage_root = *EMPTY_TRIE_HASH;
+                    let acct = accounts.get_mut(&prefix).expect("just loaded");
+                    if report_storage_roots && recorded_prior_roots.insert(prefix) {
+                        prior_storage_roots.push((prefix, acct.storage_root));
+                    }
+                    acct.storage_root = *EMPTY_TRIE_HASH;
                     if expected_shards.insert(prefix, 0xFFFF).is_none() {
                         pending_storage_accounts += 1;
                     }
@@ -5961,7 +6168,9 @@ fn handle_subtrie(
                     }
                 }
 
-                if !account_storage.is_empty() {
+                if let Some(account_storage) = account_storage.as_map()
+                    && !account_storage.is_empty()
+                {
                     let storage_root = accounts
                         .get(&prefix)
                         .map(|a| a.storage_root)
@@ -6006,7 +6215,8 @@ fn handle_subtrie(
                         };
                     if account_storage.len() >= 4 {
                         // Use 4/8-way SIMD Keccak batching for multi-slot account updates.
-                        let items: Vec<(H256, U256)> = account_storage.into_iter().collect();
+                        let items: Vec<(H256, U256)> =
+                            account_storage.iter().map(|(&k, &v)| (k, v)).collect();
                         let mut out_hashes = [[0u8; 32]; 8];
                         for chunk in items.chunks(8) {
                             let inputs: [&[u8]; 8] = std::array::from_fn(|j| {
@@ -6021,7 +6231,7 @@ fn handle_subtrie(
                             }
                         }
                     } else {
-                        for (key, value) in account_storage {
+                        for (&key, &value) in account_storage {
                             route_slot(keccak(key), value)?;
                         }
                     }
@@ -6185,6 +6395,8 @@ fn handle_subtrie(
                             &mut pre_collected_state,
                             &mut storage_nodes,
                             &mut storage_roots,
+                            &mut prior_storage_roots,
+                            &mut prior_code_hashes,
                             tx,
                         )?;
                         break;
@@ -6199,6 +6411,8 @@ fn handle_subtrie(
                         &mut pre_collected_state,
                         &mut storage_nodes,
                         &mut storage_roots,
+                        &mut prior_storage_roots,
+                        &mut prior_code_hashes,
                         tx,
                     )?;
                     break;
@@ -6860,9 +7074,356 @@ mod tests {
 
         let third = build_child(&blockchain, &store, &second.header, 3);
         blockchain
-            .add_block_pipeline_with_witness(third.clone(), Some(tampered))
+            .add_block_pipeline_with_witness(third.clone(), Some(tampered.clone()))
             .expect("the block imports with a witness");
         assert_flat_state_matches_store(&blockchain, &store, &third.header);
+
+        // Even with both parallel BAL flags enabled, a pre-Amsterdam block runs sequentially,
+        // receives a streaming merkleizer channel, and must not persist an unchecked supplied BAL.
+        blockchain.options.bal_parallel_exec_enabled = true;
+        blockchain.options.bal_parallel_trie_enabled = true;
+        let fourth = build_child(&blockchain, &store, &third.header, 4);
+        blockchain
+            .add_block_pipeline(fourth.clone(), Some(tampered))
+            .expect("pre-Amsterdam block with supplied BAL runs sequentially");
+        assert_flat_state_matches_store(&blockchain, &store, &fourth.header);
+        assert!(
+            store
+                .get_block_access_list(fourth.hash())
+                .unwrap()
+                .is_none(),
+            "pre-Amsterdam block must not persist an unchecked supplied BAL"
+        );
+    }
+
+    /// Clearing an account's bytecode (e.g. an EIP-7702 delegation clear) produces identical
+    /// `state_trie_hash` and `code_updates` (omitting empty code) across sequential streaming,
+    /// BAL-derived streaming (`--no-bal-parallel-trie`), and optimistic BAL synthesis.
+    #[cfg(feature = "rayon")]
+    #[tokio::test]
+    async fn delegation_clear_code_updates_match_across_all_three_merkle_paths() {
+        use ethrex_common::types::block_access_list::{AccountChanges, CodeChange};
+        use ethrex_vm::system_contracts::BEACON_ROOTS_ADDRESS;
+
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let contract = BEACON_ROOTS_ADDRESS.address;
+        let initial = store
+            .get_account_state_by_root(genesis_header.state_root, contract)
+            .unwrap()
+            .unwrap();
+        assert_ne!(initial.code_hash, *EMPTY_KECCAK_HASH);
+
+        let clear_bal = BlockAccessList::from_accounts(vec![
+            AccountChanges::new(contract).with_code_changes(vec![CodeChange::new(1, Bytes::new())]),
+        ]);
+
+        // 1. Sequential execution emits `Some(Code::default())` with `EMPTY_KECCAK_HASH`.
+        let mut seq_update = AccountUpdate::new(contract);
+        seq_update.info = Some(AccountInfo {
+            code_hash: *EMPTY_KECCAK_HASH,
+            balance: initial.balance,
+            nonce: initial.nonce,
+        });
+        seq_update.code = Some(Code::default());
+        let (tx1, rx1) = channel();
+        let q1 = AtomicUsize::new(1);
+        tx1.send(vec![seq_update]).unwrap();
+        drop(tx1);
+        let mut max_q1 = 0;
+        let done = AtomicBool::new(true);
+        let (seq_list, _, _, _, _) = blockchain
+            .handle_merkleization(rx1, &genesis_header, &q1, &mut max_q1, false, &done, true)
+            .unwrap();
+
+        // 2. `--no-bal-parallel-trie` derives updates via `code_from_bal` (which returns `None`
+        // for empty bytecode) and streams them to `handle_merkleization`.
+        let mut bal_stream_update = AccountUpdate::new(contract);
+        bal_stream_update.info = Some(AccountInfo {
+            code_hash: *EMPTY_KECCAK_HASH,
+            balance: initial.balance,
+            nonce: initial.nonce,
+        });
+        bal_stream_update.code = None;
+        let (tx2, rx2) = channel();
+        let q2 = AtomicUsize::new(1);
+        tx2.send(vec![bal_stream_update]).unwrap();
+        drop(tx2);
+        let mut max_q2 = 0;
+        let (bal_stream_list, _, _, _, _) = blockchain
+            .handle_merkleization(rx2, &genesis_header, &q2, &mut max_q2, false, &done, false)
+            .unwrap();
+
+        // 3. Optimistic BAL synthesis path.
+        let synthesized = synthesize_bal_updates(&clear_bal);
+        let (opt_list, _) = blockchain
+            .handle_merkleization_bal_from_updates(synthesized, &genesis_header, true)
+            .unwrap();
+
+        assert_eq!(seq_list.state_trie_hash, bal_stream_list.state_trie_hash);
+        assert_eq!(seq_list.state_trie_hash, opt_list.state_trie_hash);
+        assert!(seq_list.code_updates.is_empty());
+        assert!(bal_stream_list.code_updates.is_empty());
+        assert!(opt_list.code_updates.is_empty());
+
+        // Multi-tx set-then-clear delegation on an EOA: tx 1 sets a 23-byte EIP-7702 delegation
+        // and tx 2 clears it back to empty code. All three paths must emit empty `code_updates`
+        // and matching state roots.
+        let authority = Address::repeat_byte(0xab);
+        let mut delegation_bytes = vec![0xef, 0x01, 0x00];
+        delegation_bytes.extend_from_slice(contract.as_bytes());
+        let delegation_code =
+            Code::from_bytecode(Bytes::from(delegation_bytes.clone()), &NativeCrypto);
+        let set_then_clear_bal =
+            BlockAccessList::from_accounts(vec![AccountChanges::new(authority).with_code_changes(
+                vec![
+                    CodeChange::new(1, Bytes::from(delegation_bytes)),
+                    CodeChange::new(2, Bytes::new()),
+                ],
+            )]);
+
+        let mut tx1_set = AccountUpdate::new(authority);
+        tx1_set.info = Some(AccountInfo {
+            code_hash: delegation_code.hash,
+            balance: U256::zero(),
+            nonce: 1,
+        });
+        tx1_set.code = Some(delegation_code);
+        let mut tx2_clear = AccountUpdate::new(authority);
+        tx2_clear.info = Some(AccountInfo {
+            code_hash: *EMPTY_KECCAK_HASH,
+            balance: U256::zero(),
+            nonce: 1,
+        });
+        tx2_clear.code = Some(Code::default());
+
+        let (tx3, rx3) = channel();
+        let q3 = AtomicUsize::new(2);
+        tx3.send(vec![tx1_set]).unwrap();
+        tx3.send(vec![tx2_clear]).unwrap();
+        drop(tx3);
+        let mut max_q3 = 0;
+        let (seq_set_clear, _, _, _, _) = blockchain
+            .handle_merkleization(rx3, &genesis_header, &q3, &mut max_q3, false, &done, true)
+            .unwrap();
+
+        let mut bal_set_clear = AccountUpdate::new(authority);
+        bal_set_clear.info = Some(AccountInfo {
+            code_hash: *EMPTY_KECCAK_HASH,
+            balance: U256::zero(),
+            nonce: 1,
+        });
+        bal_set_clear.code = None;
+        let (tx4, rx4) = channel();
+        let q4 = AtomicUsize::new(1);
+        tx4.send(vec![bal_set_clear]).unwrap();
+        drop(tx4);
+        let mut max_q4 = 0;
+        let (bal_stream_set_clear, _, _, _, _) = blockchain
+            .handle_merkleization(rx4, &genesis_header, &q4, &mut max_q4, false, &done, false)
+            .unwrap();
+
+        let mut synth_set_clear = synthesize_bal_updates(&set_then_clear_bal);
+        synth_set_clear.get_mut(&authority).unwrap().nonce = Some(1);
+        let (opt_set_clear, _) = blockchain
+            .handle_merkleization_bal_from_updates(synth_set_clear, &genesis_header, true)
+            .unwrap();
+
+        assert_eq!(
+            seq_set_clear.state_trie_hash,
+            bal_stream_set_clear.state_trie_hash
+        );
+        assert_eq!(seq_set_clear.state_trie_hash, opt_set_clear.state_trie_hash);
+        assert!(seq_set_clear.code_updates.is_empty());
+        assert!(bal_stream_set_clear.code_updates.is_empty());
+        assert!(opt_set_clear.code_updates.is_empty());
+
+        // Multi-tx A -> B -> A code round-trip on an account that already starts with code A
+        // in the parent state: whether sequential flushes once or between the two transactions,
+        // or BAL streaming / optimistic BAL runs, all paths emit identical state roots and
+        // empty `code_updates`.
+        let code_a = store
+            .get_account_code(initial.code_hash)
+            .unwrap()
+            .expect("genesis contract code exists");
+        let code_b = Code::from_bytecode(Bytes::from(vec![0x60, 0x01, 0x00]), &NativeCrypto);
+        let round_trip_bal =
+            BlockAccessList::from_accounts(vec![AccountChanges::new(contract).with_code_changes(
+                vec![
+                    CodeChange::new(1, Bytes::copy_from_slice(code_b.code())),
+                    CodeChange::new(2, Bytes::copy_from_slice(code_a.code())),
+                ],
+            )]);
+
+        let mut rt_tx1 = AccountUpdate::new(contract);
+        rt_tx1.info = Some(AccountInfo {
+            code_hash: code_b.hash,
+            balance: initial.balance,
+            nonce: initial.nonce,
+        });
+        rt_tx1.code = Some(code_b);
+        let mut rt_tx2 = AccountUpdate::new(contract);
+        rt_tx2.info = Some(AccountInfo {
+            code_hash: code_a.hash,
+            balance: initial.balance,
+            nonce: initial.nonce,
+        });
+        rt_tx2.code = Some(code_a);
+
+        // Sequential with a flush between tx 1 and tx 2.
+        let (tx5, rx5) = channel();
+        let q5 = AtomicUsize::new(2);
+        tx5.send(vec![rt_tx1]).unwrap();
+        tx5.send(vec![rt_tx2]).unwrap();
+        drop(tx5);
+        let mut max_q5 = 0;
+        let (seq_two_flush_rt, _, _, _, _) = blockchain
+            .handle_merkleization(rx5, &genesis_header, &q5, &mut max_q5, false, &done, true)
+            .unwrap();
+
+        // Sequential with a single flush (net no-op on code).
+        let (tx6, rx6) = channel();
+        let q6 = AtomicUsize::new(0);
+        drop(tx6);
+        let mut max_q6 = 0;
+        let (seq_one_flush_rt, _, _, _, _) = blockchain
+            .handle_merkleization(rx6, &genesis_header, &q6, &mut max_q6, false, &done, true)
+            .unwrap();
+
+        // Optimistic BAL path.
+        let synth_rt = synthesize_bal_updates(&round_trip_bal);
+        let (opt_rt, _) = blockchain
+            .handle_merkleization_bal_from_updates(synth_rt, &genesis_header, true)
+            .unwrap();
+
+        assert_eq!(
+            seq_two_flush_rt.state_trie_hash,
+            seq_one_flush_rt.state_trie_hash
+        );
+        assert_eq!(seq_two_flush_rt.state_trie_hash, opt_rt.state_trie_hash);
+        assert!(seq_two_flush_rt.code_updates.is_empty());
+        assert!(seq_one_flush_rt.code_updates.is_empty());
+        assert!(opt_rt.code_updates.is_empty());
+    }
+
+    /// Enabling `CachingDatabase::set_record_block_writes(true)` before calling the public
+    /// `Evm::execute_block_pipeline` still records every streamed state transition.
+    #[tokio::test]
+    async fn public_pipeline_executor_still_honors_opt_in_record_block_writes() {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let block = build_child(&blockchain, &store, &genesis_header, 1);
+
+        let vm_db = StoreVmDatabase::new(store.clone(), genesis_header.clone()).unwrap();
+        let inner: Arc<dyn ethrex_vm::backends::LevmDatabase> =
+            Arc::new(Box::new(vm_db) as DynVmDatabase);
+        let cache = Arc::new(CachingDatabase::new(inner, false));
+        cache.set_record_block_writes(true);
+
+        let mut vm = blockchain
+            .new_evm(StoreVmDatabase::new(store, genesis_header).unwrap())
+            .unwrap();
+        vm.db.store = cache.clone();
+        let (tx, rx) = channel();
+        let queue_len = AtomicUsize::new(0);
+        vm.execute_block_pipeline(&block, Some(tx), &queue_len, None, false, None)
+            .expect("pipeline execution succeeds");
+        let streamed: Vec<Address> = rx
+            .into_iter()
+            .flatten()
+            .map(|update| update.address)
+            .collect();
+        let recorded: Vec<Address> = cache
+            .take_block_writes()
+            .into_iter()
+            .map(|update| update.address)
+            .collect();
+        assert!(!streamed.is_empty());
+        assert_eq!(recorded, streamed);
+    }
+
+    /// The streaming merkleizer reports the exact parent storage root of every removed or
+    /// storage-cleared account from the parent state trie itself, independent of whether the
+    /// flat state cache evicted that account during execution.
+    #[tokio::test]
+    async fn streaming_merkleizer_reports_prior_storage_roots_for_removed_accounts() {
+        use std::str::FromStr;
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let contract = Address::from_str("0x8bebc8ba651aee624937e7d897853ac30c95a067").unwrap();
+        let contract_root = store
+            .get_account_state_by_root(genesis_header.state_root, contract)
+            .unwrap()
+            .unwrap()
+            .storage_root;
+        assert_ne!(contract_root, *EMPTY_TRIE_HASH);
+        let empty_acct = Address::repeat_byte(0x77);
+
+        let mut remove_empty = AccountUpdate::new(empty_acct);
+        remove_empty.removed = true;
+        let mut clear_contract = AccountUpdate::new(contract);
+        clear_contract.removed_storage = true;
+        let mut second_clear = AccountUpdate::new(contract);
+        second_clear.removed_storage = true;
+
+        let (tx, rx) = channel();
+        let queue_length = AtomicUsize::new(2);
+        tx.send(vec![remove_empty, clear_contract]).unwrap();
+        // A second clear in the same block must not overwrite the original parent root.
+        tx.send(vec![second_clear]).unwrap();
+        drop(tx);
+
+        let mut max_queue = 0;
+        let warming_done = AtomicBool::new(true);
+        let (_, _, _, mut prior_roots, batches) = blockchain
+            .handle_merkleization(
+                rx,
+                &genesis_header,
+                &queue_length,
+                &mut max_queue,
+                false,
+                &warming_done,
+                true,
+            )
+            .expect("streaming merkleization succeeds");
+        assert_eq!(batches.len(), 2);
+        prior_roots.sort_by_key(|(addr, _)| *addr);
+        let mut expected = vec![(empty_acct, *EMPTY_TRIE_HASH), (contract, contract_root)];
+        expected.sort_by_key(|(addr, _)| *addr);
+        assert_eq!(prior_roots, expected);
     }
 
     /// With the parallel trie off, the merkleizer reads the updates parallel execution derives
@@ -6921,11 +7482,15 @@ mod tests {
                 .applied_changes(block.hash())
                 .expect("the block moved the cache");
             match &applied.changes {
-                StateChanges::Updates(updates) => assert!(
+                InternalStateChanges::Updates(updates) => assert!(
                     !updates.is_empty(),
                     "the system contracts every block writes are among the updates"
                 ),
-                StateChanges::AccessList(_) => {
+                InternalStateChanges::BatchedUpdates(batches) => assert!(
+                    batches.iter().any(|batch| !batch.is_empty()),
+                    "the system contracts every block writes are among the streamed batches"
+                ),
+                InternalStateChanges::AccessList(_) => {
                     panic!("the cache replayed the access list, not what the merkleizer read")
                 }
             }
