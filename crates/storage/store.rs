@@ -2024,7 +2024,7 @@ impl ShardedCodeMetadataCache {
 
 /// Commits of trie layers to disk, so a reader can tell whether the layer cache it cloned and
 /// the disk it reads describe the same state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct TrieCommits {
     inner: Mutex<TrieCommitMarker>,
     /// Lock-free mirror of `TrieCommitMarker::generation` (even while idle, odd while a commit
@@ -2032,6 +2032,24 @@ struct TrieCommits {
     /// observes an unchanged even generation after reading live state is guaranteed no commit
     /// started before or during that read.
     generation: AtomicU64,
+    /// Non-blocking notification woken on every generation transition. Subscribers register
+    /// interest before reading `generation` and never hold any borrow guard across the
+    /// persistence worker's update path.
+    gen_notify: Arc<tokio::sync::Notify>,
+    /// Condition variable notified on every generation transition for bounded synchronous waiters
+    /// when no Tokio runtime is active.
+    gen_cv: std::sync::Condvar,
+}
+
+impl Default for TrieCommits {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(TrieCommitMarker::default()),
+            generation: AtomicU64::new(0),
+            gen_notify: Arc::new(tokio::sync::Notify::new()),
+            gen_cv: std::sync::Condvar::new(),
+        }
+    }
 }
 
 /// Where commits of trie layers stand, read and changed as one value.
@@ -2056,10 +2074,15 @@ impl TrieCommits {
 
     /// Marks a commit of the layers up to `root` as in progress until the returned guard drops.
     fn begin(&self, root: H256) -> TrieCommitInProgress<'_> {
-        let mut marker = self.lock();
-        marker.generation += 1;
-        marker.committing = root;
-        self.generation.store(marker.generation, Ordering::Release);
+        {
+            let mut marker = self.lock();
+            marker.generation += 1;
+            marker.committing = root;
+            let g = marker.generation;
+            self.generation.store(g, Ordering::Release);
+            self.gen_cv.notify_all();
+        }
+        self.gen_notify.notify_waiters();
         TrieCommitInProgress(self)
     }
 
@@ -2070,15 +2093,34 @@ impl TrieCommits {
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
+
+    fn commit_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.gen_notify)
+    }
+
+    fn wait_generation_change(&self, seen_gen: u64, timeout: std::time::Duration) -> u64 {
+        let marker = self.lock();
+        if marker.generation != seen_gen {
+            return marker.generation;
+        }
+        let (marker, _) = self
+            .gen_cv
+            .wait_timeout(marker, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        marker.generation
+    }
 }
 
 impl Drop for TrieCommitInProgress<'_> {
     fn drop(&mut self) {
-        let mut marker = self.0.lock();
-        marker.generation += 1;
-        self.0
-            .generation
-            .store(marker.generation, Ordering::Release);
+        {
+            let mut marker = self.0.lock();
+            marker.generation += 1;
+            let g = marker.generation;
+            self.0.generation.store(g, Ordering::Release);
+            self.0.gen_cv.notify_all();
+        }
+        self.0.gen_notify.notify_waiters();
     }
 }
 
@@ -4847,7 +4889,7 @@ impl Store {
     }
 
     pub fn store_block_updates(&self, update_batch: UpdateBatch) -> Result<(), StoreError> {
-        self.apply_updates(update_batch, None)
+        self.apply_updates(update_batch, None, None)
     }
 
     /// Variant of [`Self::store_block_updates`] when the caller already holds the first
@@ -4858,7 +4900,26 @@ impl Store {
         update_batch: UpdateBatch,
         parent_state_root: H256,
     ) -> Result<(), StoreError> {
-        self.apply_updates(update_batch, Some(parent_state_root))
+        self.apply_updates(update_batch, Some(parent_state_root), None)
+    }
+
+    /// Variant of [`Self::store_block_updates`] for a sealed [`ethrex_common::types::DecodedBlock`],
+    /// reusing its decode-time verified transaction hashes for inline staging and disk indexing
+    /// without re-encoding or re-hashing over-cap/frame transactions.
+    pub fn store_decoded_block_updates(
+        &self,
+        mut update_batch: UpdateBatch,
+        decoded_block: ethrex_common::types::DecodedBlock,
+        parent_state_root: Option<H256>,
+    ) -> Result<(), StoreError> {
+        let (block, tx_hashes) = decoded_block.into_block_and_tx_hashes(&NativeCrypto);
+        let block_hash = block.hash();
+        update_batch.blocks = vec![block];
+        self.apply_updates(
+            update_batch,
+            parent_state_root,
+            Some((block_hash, tx_hashes)),
+        )
     }
 
     /// Compute `(parent_state_root, last_state_root, last_block_number,
@@ -4915,6 +4976,7 @@ impl Store {
         &self,
         update_batch: UpdateBatch,
         parent_state_root_hint: Option<H256>,
+        decoded_tx_hashes: Option<(BlockHash, Vec<H256>)>,
     ) -> Result<(), StoreError> {
         let (parent_state_root, last_state_root, last_block_number, last_block_hash) =
             self.batch_state_roots(&update_batch, parent_state_root_hint)?;
@@ -4956,6 +5018,34 @@ impl Store {
             // Surface any deferred failure from the prior async flush before staging new data.
             take_last_flush_error(&self.last_flush_error)?;
 
+            // Precompute canonical transaction hashes strictly BEFORE acquiring `persist_tx` and
+            // `block_data_buffer` write locks (reusing sealed `DecodedBlock` hashes when present)
+            // so over-cap/uncached transactions never re-encode or hash while holding storage locks.
+            let mut decoded_hashes = decoded_tx_hashes;
+            let blocks_with_hashes: Vec<(Block, Vec<Receipt>, Vec<H256>)> = blocks_with_receipts
+                .into_iter()
+                .map(|(block, receipts)| {
+                    let tx_hashes = match decoded_hashes.take() {
+                        Some((h, hashes))
+                            if h == block.hash()
+                                && hashes.len() == block.body.transactions.len() =>
+                        {
+                            hashes
+                        }
+                        other => {
+                            decoded_hashes = other;
+                            block
+                                .body
+                                .transactions
+                                .iter()
+                                .map(|tx| tx.hash(&NativeCrypto))
+                                .collect()
+                        }
+                    };
+                    (block, receipts, tx_hashes)
+                })
+                .collect();
+
             // Hold `persist_tx` across staging + enqueue so `shutdown()` cannot close the
             // channel and enqueue `Shutdown` between staging and sending.
             let persist_guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
@@ -4974,9 +5064,13 @@ impl Store {
             let mut staged_entries: Vec<(BlockHash, Vec<H256>)> = Vec::new();
             if let Err(e) = mutate_block_buffer(&self.block_data_buffer, |b| {
                 let mut codes = Some(code_updates);
-                for (block, receipts) in blocks_with_receipts {
-                    if let Some(entry) = b.insert(block, receipts, codes.take().unwrap_or_default())
-                    {
+                for (block, receipts, tx_hashes) in blocks_with_hashes {
+                    if let Some(entry) = b.insert_with_tx_hashes(
+                        block,
+                        receipts,
+                        codes.take().unwrap_or_default(),
+                        tx_hashes,
+                    ) {
                         staged_entries.push(entry);
                     }
                 }
@@ -8084,6 +8178,24 @@ impl Store {
         self.trie_commits.generation()
     }
 
+    /// Returns the non-blocking [`tokio::sync::Notify`] woken on every trie-layer commit
+    /// generation transition. Subscribers must register `notified().enable()` before reading
+    /// [`Self::trie_commit_generation`]; no borrow guard is held across persistence worker updates.
+    pub fn trie_commit_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.trie_commits.commit_notify()
+    }
+
+    /// Waits up to `timeout` for the trie-layer commit generation to advance past `seen_gen` and
+    /// returns the current generation. Used only as a bounded synchronous fallback when no Tokio
+    /// runtime is active.
+    pub fn wait_trie_commit_generation_change(
+        &self,
+        seen_gen: u64,
+        timeout: std::time::Duration,
+    ) -> u64 {
+        self.trie_commits.wait_generation_change(seen_gen, timeout)
+    }
+
     /// Acquire shared read resources for opening multiple state and storage tries at
     /// `state_root` (e.g. a merkleization worker opening one state trie and many storage tries).
     ///
@@ -9300,6 +9412,17 @@ fn write_block_data(
     header: &BlockHeader,
     body: &BlockBody,
 ) -> Result<(), StoreError> {
+    write_block_data_with_tx_hashes(tx, number, hash, header, body, None)
+}
+
+fn write_block_data_with_tx_hashes(
+    tx: &mut dyn StorageWriteBatch,
+    number: BlockNumber,
+    hash: BlockHash,
+    header: &BlockHeader,
+    body: &BlockBody,
+    precomputed_tx_hashes: Option<&[H256]>,
+) -> Result<(), StoreError> {
     let hash_key = hash.encode_to_vec();
     tx.put(
         HEADERS,
@@ -9312,12 +9435,24 @@ fn write_block_data(
         BlockBodyRLP::from_bytes(body.encode_to_vec()).bytes(),
     )?;
     tx.put(BLOCK_NUMBERS, &hash_key, &number.to_le_bytes())?;
-    for (index, transaction) in body.transactions.iter().enumerate() {
-        tx.merge(
-            TRANSACTION_LOCATIONS,
-            transaction.hash(&NativeCrypto).as_bytes(),
-            &encode_tx_location_operand(number, hash, index as u64),
-        )?;
+    if let Some(tx_hashes) =
+        precomputed_tx_hashes.filter(|hashes| hashes.len() == body.transactions.len())
+    {
+        for (index, tx_hash) in tx_hashes.iter().enumerate() {
+            tx.merge(
+                TRANSACTION_LOCATIONS,
+                tx_hash.as_bytes(),
+                &encode_tx_location_operand(number, hash, index as u64),
+            )?;
+        }
+    } else {
+        for (index, transaction) in body.transactions.iter().enumerate() {
+            tx.merge(
+                TRANSACTION_LOCATIONS,
+                transaction.hash(&NativeCrypto).as_bytes(),
+                &encode_tx_location_operand(number, hash, index as u64),
+            )?;
+        }
     }
     Ok(())
 }
@@ -9352,7 +9487,14 @@ fn flush_block_data(
     let mut tx = backend.begin_write()?;
     for b in &to_flush {
         let hash = b.header.hash();
-        write_block_data(tx.as_mut(), b.number, hash, &b.header, &b.body)?;
+        write_block_data_with_tx_hashes(
+            tx.as_mut(),
+            b.number,
+            hash,
+            &b.header,
+            &b.body,
+            Some(&b.tx_hashes),
+        )?;
         for (index, receipt) in b.receipts.iter().enumerate() {
             tx.put(
                 RECEIPTS_V2,

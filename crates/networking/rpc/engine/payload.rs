@@ -9,7 +9,9 @@ use ethrex_common::types::block_execution_witness::{
 };
 use ethrex_common::types::payload::PayloadBundle;
 use ethrex_common::types::requests::{EncodedRequests, compute_requests_hash};
-use ethrex_common::types::{Block, BlockBody, BlockHash, BlockHeader, BlockNumber, Fork};
+use ethrex_common::types::{
+    Block, BlockBody, BlockHash, BlockHeader, BlockNumber, DecodedBlock, Fork,
+};
 use ethrex_common::validate_bal_code_sizes;
 use ethrex_common::{H256, U256};
 use ethrex_crypto::NativeCrypto;
@@ -188,7 +190,7 @@ impl RpcHandler for NewPayloadV3Request {
                 ))?);
             }
         };
-        validate_fork(&block, Fork::Cancun, &context)?;
+        validate_fork(block.block(), Fork::Cancun, &context)?;
         validate_execution_payload_v3(&self.payload)?;
         let payload_status = handle_new_payload_v3(
             self.payload.block_hash,
@@ -297,17 +299,17 @@ impl NewPayloadV4Request {
         // (amsterdam.md): "Client software MUST return -38005: Unsupported fork
         // if the timestamp of payload is greater than or equal to the Amsterdam
         // activation timestamp."
-        if chain_config.is_amsterdam_activated(block.header.timestamp) {
+        if chain_config.is_amsterdam_activated(block.block().header.timestamp) {
             return Err(RpcErr::UnsupportedFork(format!(
                 "{:?}",
-                chain_config.get_fork(block.header.timestamp)
+                chain_config.get_fork(block.block().header.timestamp)
             )));
         }
 
-        if !chain_config.is_prague_activated(block.header.timestamp) {
+        if !chain_config.is_prague_activated(block.block().header.timestamp) {
             return Err(RpcErr::UnsupportedFork(format!(
                 "{:?}",
-                chain_config.get_fork(block.header.timestamp)
+                chain_config.get_fork(block.block().header.timestamp)
             )));
         }
 
@@ -551,8 +553,8 @@ impl NewPayloadV5Request {
             }
         };
 
-        check_new_payload_v5_fork(&block, &context)?;
-        reject_header_without_block_access_list_hash(&block, self.payload.block_hash)?;
+        check_new_payload_v5_fork(block.block(), &context)?;
+        reject_header_without_block_access_list_hash(block.block(), self.payload.block_hash)?;
 
         let bal = self.payload.block_access_list.clone();
         let payload_status = handle_new_payload_v4(
@@ -746,7 +748,7 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         debug!(block_hash = %claimed_hash, %block_number, "Received new payload");
 
         let requests_hash = compute_requests_hash(&parts.execution_requests);
-        let block = parts.payload.into_block_with_transactions(
+        let block = parts.payload.into_decoded_block_with_transactions(
             transactions,
             transactions_root,
             Some(parts.parent_beacon_block_root),
@@ -773,8 +775,8 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
     };
     let claimed_hash = claimed_header.claimed_hash;
 
-    check_new_payload_v5_fork(&block, &context)?;
-    reject_header_without_block_access_list_hash(&block, claimed_hash)?;
+    check_new_payload_v5_fork(block.block(), &context)?;
+    reject_header_without_block_access_list_hash(block.block(), claimed_hash)?;
 
     let payload_status = handle_new_payload_v4(
         claimed_hash,
@@ -1478,6 +1480,7 @@ impl PayloadBackup {
                 requests_hash,
                 block_access_list_hash,
             )
+            .map(DecodedBlock::into_block)
             .map_err(|e| {
                 RpcErr::Internal(format!("failed to rebuild the block from its payload: {e}"))
             }),
@@ -1629,7 +1632,7 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
         debug!(block_hash = %claimed_hash, %block_number, "Received new payload");
 
         let v3_field_check = validate_borrowed_payload_v3(&borrowed);
-        let block = borrowed.into_block_with_transactions(
+        let block = borrowed.into_decoded_block_with_transactions(
             transactions,
             transactions_root,
             Some(parent_beacon_block_root),
@@ -1652,20 +1655,20 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
 
         if is_v4 {
             let chain_config = context.storage.get_chain_config();
-            if chain_config.is_amsterdam_activated(block.header.timestamp) {
+            if chain_config.is_amsterdam_activated(block.block().header.timestamp) {
                 return Err(RpcErr::UnsupportedFork(format!(
                     "{:?}",
-                    chain_config.get_fork(block.header.timestamp)
+                    chain_config.get_fork(block.block().header.timestamp)
                 )));
             }
-            if !chain_config.is_prague_activated(block.header.timestamp) {
+            if !chain_config.is_prague_activated(block.block().header.timestamp) {
                 return Err(RpcErr::UnsupportedFork(format!(
                     "{:?}",
-                    chain_config.get_fork(block.header.timestamp)
+                    chain_config.get_fork(block.block().header.timestamp)
                 )));
             }
         } else {
-            validate_fork(&block, Fork::Cancun, &context)?;
+            validate_fork(block.block(), Fork::Cancun, &context)?;
         }
 
         v3_field_check?;
@@ -1697,10 +1700,11 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
     serialize_payload_status_raw_json(&id, &status)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_new_payload_v1_v2(
     claimed_block_hash: H256,
     payload_backup: PayloadBackup,
-    block: Block,
+    decoded_block: DecodedBlock,
     claimed_header: ClaimedBlockHeader,
     context: RpcApiContext,
     bal: Option<BlockAccessList>,
@@ -1711,13 +1715,14 @@ async fn handle_new_payload_v1_v2(
             "New payload requested but syncer is not initialized".to_string(),
         ));
     };
+    let block = decoded_block.block();
     // Validate block hash
-    if let Err(RpcErr::Internal(error_msg)) = validate_block_hash(claimed_block_hash, &block) {
+    if let Err(RpcErr::Internal(error_msg)) = validate_block_hash(claimed_block_hash, block) {
         return Ok(PayloadStatus::invalid_with_err(&error_msg));
     }
 
     // Check for invalid ancestors
-    if let Some(status) = validate_ancestors(&block, &context).await? {
+    if let Some(status) = validate_ancestors(block, &context).await? {
         return Ok(status);
     }
 
@@ -1732,7 +1737,7 @@ async fn handle_new_payload_v1_v2(
     // All checks passed, execute payload
     let payload_status = try_execute_payload(
         payload_backup,
-        block,
+        decoded_block,
         claimed_header,
         &context,
         latest_valid_hash,
@@ -1748,14 +1753,15 @@ async fn handle_new_payload_v3(
     claimed_block_hash: H256,
     payload_backup: PayloadBackup,
     context: RpcApiContext,
-    block: Block,
+    decoded_block: DecodedBlock,
     claimed_header: ClaimedBlockHeader,
     expected_blob_versioned_hashes: &[H256],
     bal: Option<BlockAccessList>,
     make_witness: bool,
 ) -> Result<PayloadStatus, RpcErr> {
     // V3 specific: validate blob hashes without allocating a temporary `Vec<H256>`.
-    let actual_hashes = block
+    let actual_hashes = decoded_block
+        .block()
         .body
         .transactions
         .iter()
@@ -1773,7 +1779,7 @@ async fn handle_new_payload_v3(
     handle_new_payload_v1_v2(
         claimed_block_hash,
         payload_backup,
-        block,
+        decoded_block,
         claimed_header,
         context,
         bal,
@@ -1787,7 +1793,7 @@ async fn handle_new_payload_v4(
     claimed_block_hash: H256,
     payload_backup: PayloadBackup,
     context: RpcApiContext,
-    block: Block,
+    decoded_block: DecodedBlock,
     claimed_header: ClaimedBlockHeader,
     expected_blob_versioned_hashes: &[H256],
     bal: Option<BlockAccessList>,
@@ -1805,7 +1811,7 @@ async fn handle_new_payload_v4(
         claimed_block_hash,
         payload_backup,
         context,
-        block,
+        decoded_block,
         claimed_header,
         expected_blob_versioned_hashes,
         bal,
@@ -1836,12 +1842,12 @@ fn get_block_from_payload(
     parent_beacon_block_root: Option<H256>,
     requests_hash: Option<H256>,
     block_access_list_hash: Option<H256>,
-) -> Result<Block, RLPDecodeError> {
+) -> Result<DecodedBlock, RLPDecodeError> {
     let block_hash = payload.block_hash;
     let block_number = payload.block_number;
     debug!(%block_hash, %block_number, "Received new payload");
 
-    payload.to_block(
+    payload.to_decoded_block(
         parent_beacon_block_root,
         requests_hash,
         block_access_list_hash,
@@ -1890,7 +1896,7 @@ async fn get_block_and_claimed_header_from_payload(
     requests_hash: Option<H256>,
     block_access_list_hash: Option<H256>,
     storage: &Store,
-) -> Result<(Block, ClaimedBlockHeader), RLPDecodeError> {
+) -> Result<(DecodedBlock, ClaimedBlockHeader), RLPDecodeError> {
     let claimed_hash = payload.block_hash;
     let lookup = (payload.transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
         let storage = storage.clone();
@@ -1929,18 +1935,18 @@ fn validate_block_hash(block_hash: H256, block: &Block) -> Result<(), RpcErr> {
     Ok(())
 }
 
-/// Queues `block` for the block executor thread, returning the channel its result
+/// Queues `decoded_block` for the block executor thread, returning the channel its result
 /// arrives on.
 fn enqueue_block(
     ctx: &RpcApiContext,
-    block: Block,
+    decoded_block: DecodedBlock,
     bal: Option<BlockAccessList>,
     make_witness: bool,
     parent_header: Option<BlockHeader>,
 ) -> Result<oneshot::Receiver<Result<Option<ExecutionWitness>, ChainError>>, ChainError> {
     let (notify_send, notify_recv) = oneshot::channel();
     ctx.block_worker_channel
-        .send((notify_send, block, bal, make_witness, parent_header))
+        .send((notify_send, decoded_block, bal, make_witness, parent_header))
         .map_err(|e| {
             ChainError::Custom(format!(
                 "failed to send block execution request to worker: {e}"
@@ -1949,9 +1955,10 @@ fn enqueue_block(
     Ok(notify_recv)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_execute_payload(
     payload_backup: PayloadBackup,
-    block: Block,
+    decoded_block: DecodedBlock,
     claimed_header: ClaimedBlockHeader,
     context: &RpcApiContext,
     latest_valid_hash: H256,
@@ -1963,6 +1970,7 @@ async fn try_execute_payload(
             "New payload requested but syncer is not initialized".to_string(),
         ));
     };
+    let block = decoded_block.block();
     let block_hash = block.hash();
     let block_number = block.header.number;
     let storage = &context.storage;
@@ -1998,7 +2006,7 @@ async fn try_execute_payload(
             || storage.has_state_root(known_header.state_root)?;
         if state_materialized {
             return payload_status_for_existing_block(
-                &block,
+                block,
                 &context.storage,
                 &context.blockchain,
                 make_witness,
@@ -2018,7 +2026,7 @@ async fn try_execute_payload(
         };
         if !parent_reachable {
             return payload_status_for_existing_block(
-                &block,
+                block,
                 &context.storage,
                 &context.blockchain,
                 make_witness,
@@ -2069,7 +2077,7 @@ async fn try_execute_payload(
             stash_accepted_block(
                 context.block_worker_channel.classifier_gate(),
                 storage,
-                block,
+                decoded_block.into_block(),
             )
             .await?;
             return Ok(PayloadStatus::accepted());
@@ -2098,7 +2106,8 @@ async fn try_execute_payload(
                     "Auth-RPC server is shutting down; refusing new payload execution".to_string(),
                 )
             })?;
-        let execution_result = enqueue_block(context, block, bal, make_witness, parent_header)?;
+        let execution_result =
+            enqueue_block(context, decoded_block, bal, make_witness, parent_header)?;
         Ok::<_, ChainError>((classifier_token, force_cancel, execution_result))
     }) {
         Ok(Role::Follower { outcome }) => outcome,
@@ -2929,6 +2938,7 @@ mod tests {
             None,
         )
         .expect("forged payload decodes")
+        .block()
         .hash();
         assert_ne!(forged_hash, block.hash());
         (forged, forged_hash)

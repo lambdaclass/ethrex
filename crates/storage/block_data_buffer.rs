@@ -17,6 +17,10 @@ pub struct BufferedBlock {
     pub body: BlockBody,
     pub number: BlockNumber,
     pub receipts: Vec<Receipt>,
+    /// Precomputed canonical transaction hashes matching `body.transactions` in order, so
+    /// inline staging, rollback, eviction, and disk flush never re-encode or re-hash transactions
+    /// while holding storage locks.
+    pub tx_hashes: Vec<H256>,
 }
 
 /// Compact storage for transaction locations in [`BlockDataBuffer`].
@@ -118,14 +122,43 @@ impl BlockDataBuffer {
         receipts: Vec<Receipt>,
         codes: Vec<(H256, Code)>,
     ) -> Option<(BlockHash, Vec<H256>)> {
+        let tx_hashes: Vec<H256> = block
+            .body
+            .transactions
+            .iter()
+            .map(|tx| tx.hash(&NativeCrypto))
+            .collect();
+        self.insert_with_tx_hashes(block, receipts, codes, tx_hashes)
+    }
+
+    /// Like [`Self::insert`], using caller-precomputed canonical transaction hashes (computed
+    /// outside the `persist_tx` / `block_data_buffer` locks or taken from a sealed
+    /// [`ethrex_common::types::DecodedBlock`]) so staging never hashes transactions under lock.
+    pub fn insert_with_tx_hashes(
+        &mut self,
+        block: Block,
+        receipts: Vec<Receipt>,
+        codes: Vec<(H256, Code)>,
+        tx_hashes: Vec<H256>,
+    ) -> Option<(BlockHash, Vec<H256>)> {
         let hash = block.hash();
         let number = block.header.number;
         if self.by_hash.contains_key(&hash) {
             return None; // duplicate guard
         }
-        for (index, tx) in block.body.transactions.iter().enumerate() {
+        let tx_hashes = if tx_hashes.len() == block.body.transactions.len() {
+            tx_hashes
+        } else {
+            block
+                .body
+                .transactions
+                .iter()
+                .map(|tx| tx.hash(&NativeCrypto))
+                .collect()
+        };
+        for (index, &tx_hash) in tx_hashes.iter().enumerate() {
             let loc = (number, hash, index as u64);
-            match self.tx_index.entry(tx.hash(&NativeCrypto)) {
+            match self.tx_index.entry(tx_hash) {
                 std::collections::hash_map::Entry::Vacant(e) => {
                     e.insert(TxLocations::One(loc));
                 }
@@ -150,6 +183,7 @@ impl BlockDataBuffer {
                 body,
                 number,
                 receipts,
+                tx_hashes,
             }),
         );
         self.unflushed.push_back(hash);
@@ -167,8 +201,7 @@ impl BlockDataBuffer {
                         self.by_number.remove(&b.number);
                     }
                 }
-                for tx in b.body.transactions.iter() {
-                    let tx_hash = tx.hash(&NativeCrypto);
+                for &tx_hash in &b.tx_hashes {
                     let empty = self
                         .tx_index
                         .get_mut(&tx_hash)
@@ -281,8 +314,7 @@ impl BlockDataBuffer {
                         self.by_number.remove(&b.number);
                     }
                 }
-                for tx in b.body.transactions.iter() {
-                    let tx_hash = tx.hash(&NativeCrypto);
+                for &tx_hash in &b.tx_hashes {
                     let empty = self
                         .tx_index
                         .get_mut(&tx_hash)
