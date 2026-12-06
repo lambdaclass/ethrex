@@ -362,6 +362,11 @@ impl PrecompileMoves {
     pub fn source_for(&self, address: &Address) -> Option<Address> {
         self.relocated.get(address).copied()
     }
+
+    /// The relocation destinations.
+    pub fn destinations(&self) -> impl Iterator<Item = &Address> {
+        self.relocated.keys()
+    }
 }
 
 /// [`is_precompile`], honoring any simulation-only precompile relocations.
@@ -387,6 +392,26 @@ pub fn is_precompile_with_moves(
         return false;
     }
     is_precompile(address, fork, vm_type)
+}
+
+/// The addresses that dispatch a precompile on `fork`, honoring any simulation-only
+/// relocations: exactly the addresses [`is_precompile_with_moves`] accepts.
+pub fn active_precompile_addresses(
+    fork: Fork,
+    vm_type: VMType,
+    moves: Option<&PrecompileMoves>,
+) -> Vec<Address> {
+    PRECOMPILES
+        .iter()
+        .map(|precompile| precompile.address)
+        .chain([EXECUTE.address])
+        .chain(
+            moves
+                .into_iter()
+                .flat_map(|moves| moves.destinations().copied()),
+        )
+        .filter(|address| is_precompile_with_moves(address, fork, vm_type, moves))
+        .collect()
 }
 
 /// The address whose precompile implementation should execute for a call to
@@ -1919,6 +1944,32 @@ mod tests {
         ));
         // LStar on L1: is a precompile.
         assert!(is_precompile(&execute_addr, Fork::LStar, VMType::L1));
+    }
+
+    /// The active precompile set follows the fork, the VM type and the relocations, matching
+    /// `is_precompile_with_moves` address for address.
+    #[test]
+    fn active_precompile_addresses_follow_fork_and_moves() {
+        let identity = IDENTITY.address;
+        let destination = Address::from_low_u64_be(0xaaa);
+
+        let cancun = active_precompile_addresses(Fork::Cancun, VMType::L1, None);
+        assert_eq!(cancun.len(), 10);
+        assert!(!cancun.contains(&P256VERIFY.address));
+
+        let osaka = active_precompile_addresses(Fork::Osaka, VMType::L1, None);
+        assert_eq!(osaka.len(), 18);
+        assert!(osaka.contains(&P256VERIFY.address));
+        assert!(!osaka.contains(&EXECUTE.address));
+
+        let lstar = active_precompile_addresses(Fork::LStar, VMType::L1, None);
+        assert!(lstar.contains(&EXECUTE.address));
+
+        let moves = PrecompileMoves::from_parts([(identity, destination)], [identity]);
+        let moved = active_precompile_addresses(Fork::Osaka, VMType::L1, Some(&moves));
+        assert!(moved.contains(&destination));
+        assert!(!moved.contains(&identity));
+        assert_eq!(moved.len(), 18);
     }
 }
 
