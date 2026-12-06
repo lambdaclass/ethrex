@@ -363,6 +363,12 @@ impl PrewarmHandle {
     }
 }
 
+impl Drop for PrewarmHandle {
+    fn drop(&mut self) {
+        self.cancel_current();
+    }
+}
+
 /// Sizes the inter-slot mempool prewarmer pool: kept compact (`<= 3` on hybrid/low-core NUCs for
 /// PL1/turbo headroom, `<= 6` on high-core servers because prewarming runs across ~10s of idle
 /// inter-slot time and finishes in <200 ms without spawning 16+ idle Rayon spin-wait threads).
@@ -428,6 +434,11 @@ impl MempoolPrewarmer {
                         // Drain to the newest request; stale ones are already cancelled.
                         while let Ok(next) = receiver.try_recv() {
                             req = next;
+                        }
+                        // Drop any previous pass's handoff snapshot before opening the next one so
+                        // a replacement pass never keeps an older RocksDB snapshot pinned.
+                        if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
+                            slot.take();
                         }
                         // A panic inside a pass (speculating on arbitrary
                         // mempool txs) must not kill this loop: the worker is
@@ -536,7 +547,14 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         blockchain.storage.clone(),
         parent.clone(),
     ) {
-        Ok(vm_db) => vm_db,
+        Ok(Some(vm_db)) => vm_db,
+        Ok(None) => {
+            if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
+                slot.take();
+            }
+            warn!("Prewarm pass skipped: parent state unavailable");
+            return;
+        }
         Err(e) => {
             if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
                 slot.take();
@@ -568,8 +586,13 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // `PrewarmedCache`). Published at slot start so even a cut-short pass
     // hands over whatever it warmed; entries written by an in-flight delta
     // after cancellation are still valid parent-state reads.
+    // Re-check cancellation and deadline under the handoff lock so a pass cancelled while opening
+    // its snapshot can never publish after the executor has already drained `self.prewarmed`.
     let prewarmed_txs = Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new());
     if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
+        if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+            return;
+        }
         *slot = Some(PrewarmedEntry {
             parent_hash: parent.hash(),
             fork: warmed_fork,
@@ -579,6 +602,8 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             #[cfg(feature = "rayon")]
             prewarmed_txs: prewarmed_txs.clone(),
         });
+    } else {
+        return;
     }
 
     let cancel = req.cancel.clone();

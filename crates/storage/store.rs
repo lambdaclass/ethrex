@@ -5798,9 +5798,27 @@ impl Store {
     ///  but also returns the used storage tries with witness recorded
     pub fn apply_account_updates_from_trie_with_witness(
         &self,
+        state_trie: Trie,
+        account_updates: &[AccountUpdate],
+        storage_tries: StorageTries,
+    ) -> Result<(StorageTries, AccountUpdatesList), StoreError> {
+        self.apply_account_updates_from_trie_with_witness_in_view(
+            state_trie,
+            account_updates,
+            storage_tries,
+            None,
+        )
+    }
+
+    /// Like [`Self::apply_account_updates_from_trie_with_witness`], opening any additional
+    /// storage tries through `state_view` when provided so witness reconstruction stays pinned
+    /// to the same snapshot as execution.
+    pub fn apply_account_updates_from_trie_with_witness_in_view(
+        &self,
         mut state_trie: Trie,
         account_updates: &[AccountUpdate],
         mut storage_tries: StorageTries,
+        state_view: Option<&StateView>,
     ) -> Result<(StorageTries, AccountUpdatesList), StoreError> {
         let mut ret_storage_updates = Vec::new();
 
@@ -5854,11 +5872,17 @@ impl Store {
                 let (_witness, storage_trie) = match storage_tries.entry(update.address) {
                     Entry::Occupied(value) => value.into_mut(),
                     Entry::Vacant(vacant) => {
-                        let trie = self.open_storage_trie(
-                            H256::from_slice(&hashed_address),
-                            state_root,
-                            account_state.storage_root,
-                        )?;
+                        let trie = match state_view {
+                            Some(view) => view.open_working_storage_trie(
+                                H256::from_slice(&hashed_address),
+                                account_state.storage_root,
+                            )?,
+                            None => self.open_storage_trie(
+                                H256::from_slice(&hashed_address),
+                                state_root,
+                                account_state.storage_root,
+                            )?,
+                        };
                         vacant.insert(TrieLogger::open_trie(trie))
                     }
                 };
@@ -9740,13 +9764,18 @@ impl StateView {
         storage_root: H256,
     ) -> Result<Trie, StoreError> {
         let pinned = &self.pinned;
+        let last_written = if storage_root == EMPTY_TRIE_HASH {
+            Vec::new()
+        } else {
+            pinned.last_written.clone()
+        };
         self.store.open_storage_trie_shared(
             hashed_address,
             pinned.state_root,
             storage_root,
             pinned.read_view.clone(),
             pinned.cache.clone(),
-            pinned.last_written.clone(),
+            last_written,
         )
     }
 

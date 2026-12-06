@@ -2705,6 +2705,76 @@ impl OverlayDb {
             snap_id,
         }
     }
+
+    fn get_account_states_batch_with_root_hints_inner(
+        &self,
+        addresses: &[Address],
+        counted: bool,
+    ) -> Result<
+        (
+            Vec<ethrex_levm::db::AccountStateWithHint>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        let mut results: Vec<Option<ethrex_levm::db::AccountStateWithHint>> =
+            vec![None; addresses.len()];
+        let mut miss_idx = Vec::new();
+        let mut miss_addrs = Vec::new();
+        if let Ok(log) = self.overlay.log.read() {
+            for (i, &addr) in addresses.iter().enumerate() {
+                if let Some(acct) = log.latest_account(addr, self.snap_id) {
+                    results[i] = Some((acct.to_account_state(), None));
+                } else {
+                    miss_idx.push(i);
+                    miss_addrs.push(addr);
+                }
+            }
+        } else {
+            miss_idx.extend(0..addresses.len());
+            miss_addrs.extend_from_slice(addresses);
+        }
+
+        let counts = if miss_addrs.is_empty() {
+            BatchReadCounts::ZERO
+        } else {
+            let (fetched, counts) = if counted {
+                self.base
+                    .get_account_states_batch_counted_with_root_hints(&miss_addrs)?
+            } else {
+                (
+                    self.base
+                        .get_account_states_batch_with_root_hints(&miss_addrs)?,
+                    BatchReadCounts::ZERO,
+                )
+            };
+            if fetched.len() != miss_addrs.len() {
+                return Err(ethrex_levm::errors::DatabaseError::Custom(format!(
+                    "overlay base account batch length mismatch: expected {}, got {}",
+                    miss_addrs.len(),
+                    fetched.len()
+                )));
+            }
+            for (idx, entry) in miss_idx.into_iter().zip(fetched) {
+                results[idx] = Some(entry);
+            }
+            counts
+        };
+
+        let states = results
+            .into_iter()
+            .map(|entry| {
+                entry.ok_or_else(|| {
+                    ethrex_levm::errors::DatabaseError::Custom(
+                        "overlay account batch slot missing after base read".to_string(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((states, counts))
+    }
 }
 
 #[cfg(feature = "rayon")]
@@ -2743,15 +2813,36 @@ impl Database for OverlayDb {
         self.base.get_account_state_with_root_hint(address)
     }
 
+    fn get_account_states_batch(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError> {
+        let (states, _) = self.get_account_states_batch_with_root_hints_inner(addresses, false)?;
+        Ok(states.into_iter().map(|(state, _)| state).collect())
+    }
+
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<ethrex_common::types::AccountState>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        let (states, counts) =
+            self.get_account_states_batch_with_root_hints_inner(addresses, true)?;
+        Ok((states.into_iter().map(|(state, _)| state).collect(), counts))
+    }
+
     fn get_account_states_batch_with_root_hints(
         &self,
         addresses: &[Address],
     ) -> Result<Vec<ethrex_levm::db::AccountStateWithHint>, ethrex_levm::errors::DatabaseError>
     {
-        addresses
-            .iter()
-            .map(|&addr| self.get_account_state_with_root_hint(addr))
-            .collect()
+        self.get_account_states_batch_with_root_hints_inner(addresses, false)
+            .map(|(states, _)| states)
     }
 
     fn get_account_states_batch_counted_with_root_hints(
@@ -2764,15 +2855,7 @@ impl Database for OverlayDb {
         ),
         ethrex_levm::errors::DatabaseError,
     > {
-        let start = std::time::Instant::now();
-        let states = self.get_account_states_batch_with_root_hints(addresses)?;
-        Ok((
-            states,
-            ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_batch(
-                start.elapsed(),
-                addresses.len(),
-            ),
-        ))
+        self.get_account_states_batch_with_root_hints_inner(addresses, true)
     }
 
     fn get_storage_value(

@@ -857,20 +857,16 @@ impl StoreVmDatabase {
     /// RPC `HeadStateReads` locks, so a concurrent commit or reorg can never expose newer state
     /// if an upper flat cache evicts a key or ends its epoch.
     ///
-    /// Fails if no consistent pinned view can be opened (never falls back to an unpinned
-    /// live-store reader).
+    /// Returns `Ok(None)` when the state root is missing or unreachable (never falls back to an
+    /// unpinned live-store reader) and preserves backend I/O failures as `Err(StoreError)` so
+    /// callers can distinguish unavailable parent state (`ParentStateNotFound` / `SYNCING`) from
+    /// storage errors and invalid blocks.
     pub fn new_with_unshared_state_view(
         store: Store,
         block_header: BlockHeader,
-    ) -> Result<Self, EvmError> {
-        let Some(view) = store
-            .unshared_state_view(block_header.state_root)
-            .map_err(|e| EvmError::DB(e.to_string()))?
-        else {
-            return Err(EvmError::DB(format!(
-                "state root missing or unreachable for block {} (state_root {:#x})",
-                block_header.number, block_header.state_root
-            )));
+    ) -> Result<Option<Self>, ethrex_storage::error::StoreError> {
+        let Some(view) = store.unshared_state_view(block_header.state_root)? else {
+            return Ok(None);
         };
         let block_hash = block_header.hash();
         let mut block_hash_cache = BTreeMap::new();
@@ -878,14 +874,14 @@ impl StoreVmDatabase {
         if block_header.number > 0 {
             block_hash_cache.insert(block_header.number - 1, block_header.parent_hash);
         }
-        Ok(StoreVmDatabase {
+        Ok(Some(StoreVmDatabase {
             store,
             block_hash,
             block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: block_header.state_root,
             state_view: Some(Arc::new(view)),
-        })
+        }))
     }
 
     /// [`Self::new_with_block_hash_cache`] whose single account and slot reads go through
@@ -2730,7 +2726,9 @@ mod state_view_tests {
         let pinned_shared =
             StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
         let pinned_unshared =
-            StoreVmDatabase::new_with_unshared_state_view(store.clone(), genesis.clone()).unwrap();
+            StoreVmDatabase::new_with_unshared_state_view(store.clone(), genesis.clone())
+                .unwrap()
+                .expect("genesis view pins");
         let unpinned = StoreVmDatabase::new(store.clone(), genesis.clone()).unwrap();
         let genesis_state = pinned_shared
             .get_account_state(account())
@@ -2817,7 +2815,8 @@ mod state_view_tests {
         // Verify unshared pinned view at the new head sees the committed value (78).
         let pinned_head =
             StoreVmDatabase::new_with_unshared_state_view(store.clone(), child_header.clone())
-                .unwrap();
+                .unwrap()
+                .expect("head view pins");
         assert_eq!(
             pinned_head
                 .get_storage_slots_batch(&[(account(), slot)])
@@ -2988,19 +2987,19 @@ mod rooted_read_tests {
     }
 
     #[tokio::test]
-    async fn new_with_unshared_state_view_fails_when_state_root_is_missing() {
+    async fn new_with_unshared_state_view_returns_none_when_state_root_is_missing() {
         let (store, mut header) = genesis_store().await;
         // Valid genesis state root succeeds with a pinned unshared StateView.
         let pinned = StoreVmDatabase::new_with_unshared_state_view(store.clone(), header.clone())
+            .expect("genesis lookup succeeds")
             .expect("genesis root pins");
         assert!(pinned.state_view().is_some());
 
-        // Missing/unreachable state root must return Err rather than silently falling back to an
-        // unpinned live-store reader.
+        // Missing/unreachable state root must return Ok(None) rather than silently falling back
+        // to an unpinned live-store reader or returning an EvmError that classifies as INVALID.
         header.state_root = H256::repeat_byte(0xde);
-        let err = StoreVmDatabase::new_with_unshared_state_view(store, header)
-            .err()
-            .expect("missing state root must fail");
-        assert!(matches!(err, EvmError::DB(_)));
+        let missing = StoreVmDatabase::new_with_unshared_state_view(store, header)
+            .expect("missing root lookup succeeds");
+        assert!(missing.is_none());
     }
 }
