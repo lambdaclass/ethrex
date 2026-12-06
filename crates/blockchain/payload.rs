@@ -1498,14 +1498,13 @@ impl Blockchain {
     }
 }
 
-/// Whether a tx failed because of this node (its database, its machinery) rather than
-/// anything about the tx. Such a failure aborts the build and keeps the tx pooled.
+/// Whether a tx's execution failed because of this node (its database, its machinery)
+/// rather than anything about the tx. Such a failure can leave the shared state half
+/// applied, so it aborts the build and keeps the tx pooled. A `StoreError` is not one:
+/// those come from reads before execution (a blob sidecar a replacement removed, say),
+/// which leave nothing behind, so the tx is skipped as before.
 fn is_local_failure(e: &ChainError) -> bool {
-    match e {
-        ChainError::StoreError(_) => true,
-        ChainError::EvmError(error) => error.is_local_failure(),
-        _ => false,
-    }
+    matches!(e, ChainError::EvmError(error) if error.is_local_failure())
 }
 
 /// Returns true if `e` represents a transaction nonce mismatch.
@@ -2008,7 +2007,7 @@ mod tests {
     }
 
     /// A tx whose execution hit a failed database read aborts the build and stays pooled,
-    /// frame tx or not; one that is invalid is not a local failure.
+    /// frame tx or not; one that is invalid, or a store error before execution, does not.
     #[test]
     fn local_failures_are_told_from_tx_failures() {
         use ethrex_levm::errors::{DatabaseError, TxValidationError, VMError};
@@ -2017,8 +2016,10 @@ mod tests {
         )))
         .into();
         assert!(is_local_failure(&read_failed), "{read_failed:?}");
-        assert!(is_local_failure(&ChainError::StoreError(
-            ethrex_storage::error::StoreError::Custom("read failed".to_string())
+        // A pre-execution read (a missing blob sidecar) leaves no state behind: skip the
+        // tx, do not abort the build.
+        assert!(!is_local_failure(&ChainError::StoreError(
+            ethrex_storage::error::StoreError::Custom("sidecar missing".to_string())
         )));
         let invalid: ChainError =
             EvmError::from(VMError::from(TxValidationError::InvalidFrameTransaction)).into();
