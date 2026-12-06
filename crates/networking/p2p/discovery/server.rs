@@ -674,4 +674,77 @@ mod tests {
             "shared Arc must not be updated when locked"
         );
     }
+    /// Builds a discv4 Pong from `sender_signer` that reports `observed_ip` as our address.
+    fn discv4_pong(
+        sender_signer: &SecretKey,
+        observed_ip: IpAddr,
+        expiration: u64,
+    ) -> Discv4Message {
+        use crate::{
+            discv4::messages::{Message, PongMessage},
+            types::Endpoint,
+        };
+        let pong = PongMessage::new(
+            Endpoint {
+                ip: observed_ip,
+                udp_port: 30303,
+                tcp_port: 30303,
+            },
+            H256::random(),
+            expiration,
+        );
+        Discv4Message {
+            from: "203.0.113.7:30303".parse().unwrap(),
+            message: Message::Pong(pong),
+            hash: H256::random(),
+            sender_public_key: crate::utils::public_key_from_signing_key(sender_signer),
+        }
+    }
+
+    /// An expired discv4 Pong must be dropped before it reaches the handler, so it
+    /// cannot cast an IP vote. A fresh Pong from the same contact still does.
+    #[tokio::test]
+    async fn discv4_expired_pong_is_ignored() {
+        use crate::{
+            peer_table::{DiscoveryProtocol, PeerTableServerProtocol as _},
+            utils::{current_unix_time, get_msg_expiration_from_seconds},
+        };
+
+        let mut server = make_server(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false).await;
+        let observed_ip: IpAddr = "1.2.3.4".parse().unwrap();
+
+        let sender_signer = SecretKey::new(&mut rand::rngs::OsRng);
+        let sender_pubkey = crate::utils::public_key_from_signing_key(&sender_signer);
+        let sender_node = Node::new("203.0.113.7".parse().unwrap(), 30303, 30303, sender_pubkey);
+        assert!(
+            server
+                .peer_table
+                .insert_if_new(sender_node, DiscoveryProtocol::Discv4)
+                .await
+                .unwrap()
+        );
+
+        let expired = discv4_pong(&sender_signer, observed_ip, current_unix_time() - 1);
+        server.discv4_process_message(expired).await.unwrap();
+        assert!(
+            server.ip_predictor.ip_votes.is_empty(),
+            "an expired Pong must not record an IP vote"
+        );
+
+        let fresh = discv4_pong(
+            &sender_signer,
+            observed_ip,
+            get_msg_expiration_from_seconds(20),
+        );
+        server.discv4_process_message(fresh).await.unwrap();
+        assert_eq!(
+            server
+                .ip_predictor
+                .ip_votes
+                .get(&observed_ip)
+                .map(|v| v.len()),
+            Some(1),
+            "a fresh Pong must record an IP vote"
+        );
+    }
 }
