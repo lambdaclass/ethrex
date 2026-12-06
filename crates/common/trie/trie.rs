@@ -642,6 +642,18 @@ impl Trie {
         acc
     }
 
+    /// Record a flat-KV leaf removal tombstone for `path` even if the trie root is currently
+    /// empty (e.g., when an earlier removal in the same block emptied the trie before a later
+    /// non-zero insert made it non-empty again). Re-inserting `path` clears this tombstone.
+    pub fn record_pending_removal(&mut self, path: &[u8]) {
+        self.pending_removal.insert(Nibbles::from_bytes(path));
+    }
+
+    /// Drains all `pending_removal` tombstones into `acc` as `(nib, vec![])`.
+    pub fn drain_pending_removals(&mut self, acc: &mut Vec<TrieNode>) {
+        acc.extend(self.pending_removal.drain().map(|nib| (nib, Vec::new())));
+    }
+
     /// Drains any `pending_removal` tombstones belonging to top-level nibble shard `index`
     /// into `acc` as `(nib, vec![])`, leaving tombstones of other shards untouched.
     pub fn drain_pending_removals_for_shard(&mut self, index: u8, acc: &mut Vec<TrieNode>) {

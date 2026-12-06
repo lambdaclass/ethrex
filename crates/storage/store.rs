@@ -1929,7 +1929,14 @@ impl ShardedCodeMetadataCache {
 /// Commits of trie layers to disk, so a reader can tell whether the layer cache it cloned and
 /// the disk it reads describe the same state.
 #[derive(Debug, Default)]
-struct TrieCommits(Mutex<TrieCommitMarker>);
+struct TrieCommits {
+    inner: Mutex<TrieCommitMarker>,
+    /// Lock-free mirror of `TrieCommitMarker::generation` (even while idle, odd while a commit
+    /// to disk is in progress). Updated under `inner` lock before releasing so any reader that
+    /// observes an unchanged even generation after reading live state is guaranteed no commit
+    /// started before or during that read.
+    generation: AtomicU64,
+}
 
 /// Where commits of trie layers stand, read and changed as one value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1946,7 +1953,7 @@ struct TrieCommitInProgress<'a>(&'a TrieCommits);
 
 impl TrieCommits {
     fn lock(&self) -> std::sync::MutexGuard<'_, TrieCommitMarker> {
-        self.0
+        self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1956,17 +1963,26 @@ impl TrieCommits {
         let mut marker = self.lock();
         marker.generation += 1;
         marker.committing = root;
+        self.generation.store(marker.generation, Ordering::Release);
         TrieCommitInProgress(self)
     }
 
     fn marker(&self) -> TrieCommitMarker {
         *self.lock()
     }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for TrieCommitInProgress<'_> {
     fn drop(&mut self) {
-        self.0.lock().generation += 1;
+        let mut marker = self.0.lock();
+        marker.generation += 1;
+        self.0
+            .generation
+            .store(marker.generation, Ordering::Release);
     }
 }
 
@@ -7789,6 +7805,100 @@ impl Store {
         Ok(Trie::open(Box::new(trie_db), storage_root))
     }
 
+    /// Lock-free commit generation counter for trie-layer disk flushes: even when no commit is
+    /// in progress, odd while a commit is writing to disk, monotonically incremented on every
+    /// commit start and completion.
+    pub fn trie_commit_generation(&self) -> u64 {
+        self.trie_commits.generation()
+    }
+
+    /// Acquire shared read resources for opening multiple state and storage tries at
+    /// `state_root` (e.g. a merkleization worker opening one state trie and many storage tries).
+    ///
+    /// Pairs a pinned backend snapshot, the layer cache, and the flat-KV frontier consistently
+    /// against `state_root` (retrying across overlapping commits):
+    /// - When `state_root` reaches the pinned disk root (or is served by a deep-reorg overlay),
+    ///   disk and flat-KV reads are enabled against that pinned snapshot.
+    /// - When `state_root` is `EMPTY_TRIE_HASH` or an in-memory layer chain terminating at
+    ///   `EMPTY_TRIE_HASH` (even when disk holds a different non-empty root), reads are served
+    ///   exclusively from the in-memory layers with an empty disk view and empty flat-KV frontier
+    ///   so unrelated disk nodes or flat-KV rows can never leak into the branch.
+    pub fn open_trie_read_context(&self, state_root: H256) -> Result<TrieReadContext, StoreError> {
+        if state_root == EMPTY_TRIE_HASH {
+            let cache = self.gated_snapshot(state_root)?;
+            let commit_generation = self.trie_commits.generation();
+            return Ok(TrieReadContext {
+                store: self.clone(),
+                state_root,
+                read_view: Arc::new(EmptyReadView),
+                cache,
+                last_written: Vec::new(),
+                commit_generation,
+                reaches_disk: false,
+            });
+        }
+        self.pending_trie_roots.wait_until_ready(state_root)?;
+        let mut attempts = 0u32;
+        loop {
+            let start = self.trie_commits.marker();
+            let last_written = self.last_written()?;
+            let trie_cache = self
+                .trie_cache
+                .read()
+                .map_err(|_| StoreError::LockError)?
+                .clone();
+            let disk = self.backend.begin_snapshot_read()?;
+            let consistent = start.binds_one_state(self.trie_commits.marker(), |committing| {
+                trie_cache.chain_passes_through(state_root, committing)
+            });
+            #[cfg(test)]
+            let consistent = consistent || FLAT_READ_CHECKS_OFF.get();
+            if !consistent {
+                attempts += 1;
+                if attempts <= 3 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+                continue;
+            }
+            let disk_root = disk_state_root(disk.as_ref())?;
+            let reaches_disk = trie_cache.chain_passes_through(state_root, disk_root)
+                || trie_cache.overlay().is_some_and(|overlay| {
+                    trie_cache.overlay_serves(state_root)
+                        && trie_cache.chain_passes_through(state_root, overlay.serves_root())
+                });
+            #[cfg(test)]
+            let reaches_disk = reaches_disk || FLAT_READ_CHECKS_OFF.get();
+            if reaches_disk {
+                return Ok(TrieReadContext {
+                    store: self.clone(),
+                    state_root,
+                    read_view: disk,
+                    cache: trie_cache,
+                    last_written,
+                    commit_generation: start.generation,
+                    reaches_disk: true,
+                });
+            }
+            if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
+                return Ok(TrieReadContext {
+                    store: self.clone(),
+                    state_root,
+                    read_view: Arc::new(EmptyReadView),
+                    cache: trie_cache,
+                    last_written: Vec::new(),
+                    commit_generation: start.generation,
+                    reaches_disk: false,
+                });
+            }
+            return Err(StoreError::Custom(format!(
+                "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
+                 which its layers do not lead to"
+            )));
+        }
+    }
+
     /// Open a state trie using pre-acquired shared resources.
     /// Avoids redundant RwLock acquisitions when multiple tries are opened
     /// in the same operation (e.g., state trie + storage trie in get_storage_at_root).
@@ -9101,6 +9211,111 @@ fn trie_holds_root(trie: &Trie, state_root: H256) -> Result<bool, StoreError> {
 /// The root of the state trie the disk holds, as read through `view`.
 fn disk_state_root(view: &dyn StorageReadView) -> Result<H256, StoreError> {
     root_of_row(view.get(ACCOUNT_TRIE_NODES, &[])?.as_deref())
+}
+
+/// A read-only view containing no keys. Used by [`TrieReadContext`] when reading
+/// `EMPTY_TRIE_HASH` or an in-memory layer chain terminating at `EMPTY_TRIE_HASH` on a store
+/// whose disk holds an unrelated state root, so neither trie-node nor flat-KV lookups can leak
+/// rows from disk.
+struct EmptyReadView;
+
+impl StorageReadView for EmptyReadView {
+    fn get(&self, _table: &'static str, _key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+
+    fn prefix_iterator(
+        &self,
+        _table: &'static str,
+        _prefix: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError> {
+        Ok(Box::new(std::iter::empty()))
+    }
+
+    fn first_key(&self, _table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+
+    fn last_key(&self, _table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+}
+
+/// Pre-acquired read resources shared across multiple state/storage trie opens against
+/// the same `state_root` (e.g., merkleization workers).
+///
+/// Cloning this handle is cheap (clones `Arc` handles and the flat-KV frontier bytes) and
+/// avoids repeated `pending_trie_roots` waits, `trie_cache` / `last_written` lock
+/// acquisitions, and `backend.begin_read()` calls.
+#[derive(Clone)]
+pub struct TrieReadContext {
+    store: Store,
+    state_root: H256,
+    read_view: Arc<dyn StorageReadView>,
+    cache: Arc<TrieLayerCache>,
+    last_written: Vec<u8>,
+    /// Commit generation observed when this context was bound.
+    commit_generation: u64,
+    /// True iff `state_root` reaches the pinned disk root (or overlay), meaning live flat-KV
+    /// reads on `Store` observe the same disk state as this context while no commit occurs.
+    reaches_disk: bool,
+}
+
+impl TrieReadContext {
+    /// The state root this context reads.
+    pub fn state_root(&self) -> H256 {
+        self.state_root
+    }
+
+    /// Returns `true` iff this context reads through disk (`reaches_disk`), no trie commit was
+    /// in progress at `since_generation`, and no trie commit has started or finished between
+    /// `since_generation` and now.
+    ///
+    /// Callers that read an account state cached from a live point-read DB (`CachingDatabase` /
+    /// `Store::get_account_state_by_root`) MUST call this **after** reading the cached entry:
+    /// because commits advance the generation counter before their first write to disk, an
+    /// unchanged even generation guarantees the cached read observed the exact same disk state
+    /// as this pinned snapshot.
+    pub fn live_reads_consistent_since(&self, since_generation: u64) -> bool {
+        self.reaches_disk
+            && since_generation.is_multiple_of(2)
+            && self.commit_generation == since_generation
+            && self.store.trie_commit_generation() == since_generation
+    }
+
+    /// Open a state trie backed by the shared read resources.
+    pub fn open_state_trie(&self) -> Result<Trie, StoreError> {
+        self.store.open_state_trie_shared(
+            self.state_root,
+            self.read_view.clone(),
+            self.cache.clone(),
+            self.last_written.clone(),
+        )
+    }
+
+    /// Open a storage trie for `account_hash` backed by the shared read resources.
+    ///
+    /// When `storage_root == EMPTY_TRIE_HASH`, passes an empty flat-KV frontier so `Trie::get`
+    /// never falls through to stale `STORAGE_FLATKEYVALUE` rows from before a storage wipe.
+    pub fn open_storage_trie(
+        &self,
+        account_hash: H256,
+        storage_root: H256,
+    ) -> Result<Trie, StoreError> {
+        let last_written = if storage_root == EMPTY_TRIE_HASH {
+            Vec::new()
+        } else {
+            self.last_written.clone()
+        };
+        self.store.open_storage_trie_shared(
+            account_hash,
+            self.state_root,
+            storage_root,
+            self.read_view.clone(),
+            self.cache.clone(),
+            last_written,
+        )
+    }
 }
 
 /// One block's state, read from a database snapshot and trie layer cache taken
@@ -18509,6 +18724,242 @@ mod sync_read_tests {
         assert_eq!(
             total, 4,
             "all 4 failing single-key lookups must record backend_read_metrics"
+        );
+    }
+
+    #[test]
+    fn trie_read_context_isolates_empty_tries_extends_empty_branch_and_tracks_commits() {
+        use ethrex_common::constants::EMPTY_KECCAK_HASH;
+        use ethrex_common::types::{AccountInfo, AccountUpdate, Block, BlockHeader};
+        use ethrex_common::{Address, U256};
+
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let disk_addr = Address::from_low_u64_be(0x41);
+        let disk_slot = H256::from_low_u64_be(0x07);
+        let disk_hashed_addr = hash_address(&disk_addr);
+        let disk_hashed_slot = hash_key(&disk_slot);
+
+        // 1. Seed a non-empty state on disk and commit it all the way to disk.
+        let mut init_trie = store.open_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let seed_batch = store
+            .apply_account_updates_from_trie_batch(
+                &mut init_trie,
+                &[AccountUpdate {
+                    address: disk_addr,
+                    removed: false,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(1234u64),
+                        nonce: 3,
+                    }),
+                    code: None,
+                    added_storage: [(disk_slot, U256::from(999u64))].into_iter().collect(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        let disk_root = seed_batch.state_trie_hash;
+        let header1 = BlockHeader {
+            number: 1,
+            state_root: disk_root,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: seed_batch.state_updates,
+                    storage_updates: seed_batch.storage_updates,
+                    blocks: vec![Block::new(header1.clone(), Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                EMPTY_TRIE_HASH,
+            )
+            .unwrap();
+        // Flush `disk_root` itself to disk via a follow-up batch whose parent is `disk_root`.
+        let header2 = BlockHeader {
+            number: 2,
+            parent_hash: header1.hash(),
+            state_root: disk_root,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    blocks: vec![Block::new(header2, Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                disk_root,
+            )
+            .unwrap();
+
+        // Populate `ACCOUNT_FLATKEYVALUE` and `STORAGE_FLATKEYVALUE` directly on disk and set
+        // `last_written = [0xff]` so flat-KV reads cover every key.
+        let acct_fkv_key: Vec<u8> = Nibbles::from_bytes(&disk_hashed_addr)
+            .append_new(16)
+            .into_vec();
+        let mut slot_fkv_key = disk_hashed_addr.to_vec();
+        slot_fkv_key.extend_from_slice(
+            Nibbles::from_bytes(&disk_hashed_slot)
+                .append_new(16)
+                .as_ref(),
+        );
+        let disk_acct = store
+            .open_direct_state_trie(disk_root)
+            .unwrap()
+            .get(&disk_hashed_addr)
+            .unwrap()
+            .expect("seeded account on disk");
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(ACCOUNT_FLATKEYVALUE, &acct_fkv_key, &disk_acct)
+                .unwrap();
+            tx.put(
+                STORAGE_FLATKEYVALUE,
+                &slot_fkv_key,
+                &U256::from(999u64).encode_to_vec(),
+            )
+            .unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.commit().unwrap();
+        }
+        *store.last_computed_flatkeyvalue.write().unwrap() = vec![0xff];
+        // Verify the flat-KV rows genuinely exist on disk before testing isolation.
+        {
+            let rv = store.backend.begin_read().unwrap();
+            assert!(
+                rv.get(ACCOUNT_FLATKEYVALUE, &acct_fkv_key)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                rv.get(STORAGE_FLATKEYVALUE, &slot_fkv_key)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // 2. Empty state context on a populated disk hides BOTH account & storage flat-KV rows.
+        let empty_ctx = store.open_trie_read_context(EMPTY_TRIE_HASH).unwrap();
+        assert_eq!(
+            empty_ctx
+                .open_state_trie()
+                .unwrap()
+                .get(&disk_hashed_addr)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            empty_ctx
+                .open_storage_trie(H256::from_slice(&disk_hashed_addr), EMPTY_TRIE_HASH)
+                .unwrap()
+                .get(&disk_hashed_slot)
+                .unwrap(),
+            None
+        );
+
+        // 3. Non-empty state context opening an EMPTY storage trie (`storage_root == EMPTY_TRIE_HASH`)
+        // MUST NOT fall through to the surviving `STORAGE_FLATKEYVALUE` row on disk.
+        let gen0 = store.trie_commit_generation();
+        let disk_ctx = store.open_trie_read_context(disk_root).unwrap();
+        assert!(disk_ctx.live_reads_consistent_since(gen0));
+        assert!(!disk_ctx.live_reads_consistent_since(gen0 + 1));
+        assert_eq!(
+            disk_ctx
+                .open_storage_trie(H256::from_slice(&disk_hashed_addr), EMPTY_TRIE_HASH)
+                .unwrap()
+                .get(&disk_hashed_slot)
+                .unwrap(),
+            None,
+            "empty storage trie must never read surviving STORAGE_FLATKEYVALUE rows"
+        );
+
+        // 4. Branch starting from `EMPTY_TRIE_HASH` while disk holds `disk_root`:
+        // build child `C1` (`parent = EMPTY_TRIE_HASH`) and grandchild `C2` (`parent = C1`),
+        // verifying both open cleanly, read their own accounts, hide disk rows, and never trust
+        // live disk flat-KV reads (`live_reads_consistent_since == false`).
+        let branch_addr = Address::from_low_u64_be(0x42);
+        let branch_hashed_addr = hash_address(&branch_addr);
+        let mut empty_trie = empty_ctx.open_state_trie().unwrap();
+        let c1_batch = store
+            .apply_account_updates_from_trie_batch(
+                &mut empty_trie,
+                &[AccountUpdate {
+                    address: branch_addr,
+                    removed: false,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(55u64),
+                        nonce: 1,
+                    }),
+                    code: None,
+                    added_storage: Default::default(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        let c1_root = c1_batch.state_trie_hash;
+        {
+            let mut cache = store.trie_cache.write().unwrap();
+            Arc::make_mut(&mut cache).put_batch(
+                EMPTY_TRIE_HASH,
+                c1_root,
+                10,
+                H256::repeat_byte(0x10),
+                c1_batch.state_updates,
+            );
+        }
+        let c1_gen = store.trie_commit_generation();
+        let c1_ctx = store.open_trie_read_context(c1_root).unwrap();
+        assert!(
+            !c1_ctx.live_reads_consistent_since(c1_gen),
+            "EMPTY_TRIE_HASH-rooted in-memory branch must not trust live disk flat-KV reads"
+        );
+        let mut c1_trie = c1_ctx.open_state_trie().unwrap();
+        assert!(c1_trie.get(&branch_hashed_addr).unwrap().is_some());
+        assert_eq!(
+            c1_trie.get(&disk_hashed_addr).unwrap(),
+            None,
+            "EMPTY_TRIE_HASH-rooted child must never leak unrelated disk accounts"
+        );
+        let c2_batch = store
+            .apply_account_updates_from_trie_batch(
+                &mut c1_trie,
+                &[AccountUpdate {
+                    address: branch_addr,
+                    removed: false,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(77u64),
+                        nonce: 2,
+                    }),
+                    code: None,
+                    added_storage: Default::default(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        assert_ne!(c2_batch.state_trie_hash, c1_root);
+
+        // 5. Commit generation invalidation: starting or finishing a commit invalidates
+        // `live_reads_consistent_since(gen0)` on `disk_ctx`.
+        {
+            let _in_progress = store.trie_commits.begin(disk_root);
+            assert!(
+                !disk_ctx.live_reads_consistent_since(gen0),
+                "in-progress commit must invalidate live_reads_consistent_since"
+            );
+        }
+        assert!(
+            !disk_ctx.live_reads_consistent_since(gen0),
+            "completed commit must invalidate live_reads_consistent_since"
         );
     }
 }
