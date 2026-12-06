@@ -9113,7 +9113,7 @@ impl LEVM {
             // Load pre-state for unchanged fields (cache hit after prefetch)
             let prestate = store
                 .get_account_state(addr)
-                .map_err(|e| EvmError::Custom(format!("bal_to_account_updates: {e}")))?;
+                .map_err(|e| EvmError::DB(format!("bal_to_account_updates: {e}")))?;
 
             // Final balance: last entry (highest index) or prestate
             let balance = acct_changes

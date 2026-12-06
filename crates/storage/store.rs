@@ -5855,6 +5855,7 @@ impl Store {
                 None => AccountState::default(),
             };
 
+            let prev_storage_root = account_state.storage_root;
             if update.removed_storage {
                 account_state.storage_root = EMPTY_TRIE_HASH;
             }
@@ -5872,8 +5873,34 @@ impl Store {
                 }
             }
 
+            // When storage was wiped on an account that previously had non-empty storage,
+            // collect every pre-wipe leaf key from an unlogged parent storage trie so the
+            // resulting `storage_updates` emits flat-KV tombstones for all wiped slots not
+            // overwritten below (without adding unaccessed nodes to the witness).
+            let wiped_leaf_keys: Vec<Vec<u8>> =
+                if update.removed_storage && prev_storage_root != EMPTY_TRIE_HASH {
+                    let old_trie = match state_view {
+                        Some(view) => view.open_working_storage_trie(
+                            H256::from_slice(&hashed_address),
+                            prev_storage_root,
+                        )?,
+                        None => self.open_storage_trie(
+                            H256::from_slice(&hashed_address),
+                            state_root,
+                            prev_storage_root,
+                        )?,
+                    };
+                    old_trie
+                        .into_iter()
+                        .content()
+                        .map(|(path, _)| path)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
             // Store the added storage in the account's storage trie and compute its new root
-            if !update.added_storage.is_empty() {
+            if !update.added_storage.is_empty() || !wiped_leaf_keys.is_empty() {
                 let (_witness, storage_trie) = match storage_tries.entry(update.address) {
                     Entry::Occupied(value) => {
                         let entry = value.into_mut();
@@ -5900,6 +5927,10 @@ impl Store {
                         vacant.insert(TrieLogger::open_trie(trie))
                     }
                 };
+
+                for wiped_key in &wiped_leaf_keys {
+                    storage_trie.record_pending_removal(wiped_key);
+                }
 
                 for (storage_key, storage_value) in &update.added_storage {
                     let hashed_key = hash_key(storage_key);
@@ -9048,7 +9079,10 @@ impl Store {
 
     fn flatkeyvalue_computed_with_last_written(account: H256, last_written: &[u8]) -> bool {
         let account_nibbles = Nibbles::from_bytes(account.as_bytes());
-        &last_written[0..64] > account_nibbles.as_ref()
+        match last_written.get(..64) {
+            Some(prefix) => prefix > account_nibbles.as_ref(),
+            None => last_written > account_nibbles.as_ref(),
+        }
     }
 
     /// Raises the `flushed_upto` marker to `block_number`, on disk and in the
@@ -15066,6 +15100,57 @@ mod state_view_tests {
             out_list.state_trie_hash, clean_list.state_trie_hash,
             "post-wipe state root must exclude pre-wipe slots"
         );
+
+        // Install `out_list` into `store.trie_cache` (with `fkv_complete = true`) and verify
+        // that flat storage reads on the post-wipe non-empty storage root hide `slot_old` via
+        // its tombstone while returning `slot_new = 99`.
+        let post_root = out_list.state_trie_hash;
+        let post_layer: Vec<(Nibbles, Vec<u8>)> = out_list
+            .storage_updates
+            .into_iter()
+            .flat_map(|(account_hash, nodes)| {
+                nodes
+                    .into_iter()
+                    .map(move |(path, node)| (apply_prefix(Some(account_hash), path), node))
+            })
+            .chain(out_list.state_updates)
+            .collect();
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                parent_root,
+                post_root,
+                2,
+                H256::from_low_u64_be(2),
+                post_layer,
+            );
+            *guard = Arc::new(updated);
+        }
+        store.fkv_complete.store(true, Ordering::Release);
+        let post_view = store
+            .unshared_state_view(post_root)
+            .unwrap()
+            .expect("post-wipe state pins");
+        let post_acct = post_view
+            .account_state(addr)
+            .unwrap()
+            .expect("account exists post-wipe");
+        assert_ne!(post_acct.storage_root, EMPTY_TRIE_HASH);
+        assert_eq!(
+            post_view
+                .storage_at_with_root(addr, hashed_addr, post_acct.storage_root, slot_old)
+                .unwrap(),
+            None,
+            "flat lookup must not surface pre-wipe slot after storage wipe"
+        );
+        assert_eq!(
+            post_view
+                .storage_at_with_root(addr, hashed_addr, post_acct.storage_root, slot_new)
+                .unwrap(),
+            Some(U256::from(99)),
+            "flat lookup must return post-wipe slot"
+        );
     }
 
     #[test]
@@ -19515,6 +19600,37 @@ mod sync_read_tests {
             None,
             "EMPTY_TRIE_HASH-rooted child must never leak unrelated disk accounts"
         );
+        // Also verify `unshared_state_view` (`PinnedReadBinding::EmptyRooted`) and its derived
+        // `StateView::trie_read_context()` both bind cleanly and hide unrelated disk rows.
+        let c1_view = store
+            .unshared_state_view(c1_root)
+            .unwrap()
+            .expect("EMPTY_TRIE_HASH-rooted branch must pin even with unrelated disk state");
+        assert_eq!(
+            c1_view
+                .account_state(branch_addr)
+                .unwrap()
+                .map(|a| a.balance),
+            Some(U256::from(55u64))
+        );
+        assert_eq!(
+            c1_view.account_state(disk_addr).unwrap(),
+            None,
+            "EmptyRooted StateView must never leak unrelated disk accounts"
+        );
+        assert_eq!(
+            c1_view.storage_at(disk_addr, disk_slot).unwrap(),
+            None,
+            "EmptyRooted StateView must never leak unrelated disk storage"
+        );
+        let c1_view_ctx = c1_view.trie_read_context();
+        assert!(
+            !c1_view_ctx.live_reads_consistent_since(c1_gen),
+            "EmptyRooted StateView::trie_read_context must not trust live disk flat-KV reads"
+        );
+        let c1_view_trie = c1_view_ctx.open_state_trie().unwrap();
+        assert!(c1_view_trie.get(&branch_hashed_addr).unwrap().is_some());
+        assert_eq!(c1_view_trie.get(&disk_hashed_addr).unwrap(), None);
         let c2_batch = store
             .apply_account_updates_from_trie_batch(
                 &mut c1_trie,

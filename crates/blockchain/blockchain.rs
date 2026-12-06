@@ -826,7 +826,21 @@ impl ethrex_vm::backends::levm::WarmWritesSink for SpeculativeTrieBatch {
 /// (e.g. EIP-7883). A missed slot across a fork activation would otherwise
 /// hand post-fork execution pre-fork entries and reject a valid block.
 #[derive(Default)]
-pub(crate) struct PrewarmedCache(pub(crate) std::sync::Mutex<Option<PrewarmedEntry>>);
+pub(crate) struct PrewarmedState {
+    pub(crate) entry: Option<PrewarmedEntry>,
+    /// Handle for an in-flight prewarmer pass, registered BEFORE the pass opens its pinned
+    /// `StateView` and cleared once the pass finishes dropping all its snapshot references.
+    pub(crate) active_pass: Option<ActivePrewarmPass>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ActivePrewarmPass {
+    pub(crate) cancel: Arc<crate::prewarm::PrewarmCancel>,
+    pub(crate) done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[derive(Default)]
+pub(crate) struct PrewarmedCache(pub(crate) std::sync::Mutex<PrewarmedState>);
 
 /// Contents of the handoff slot.
 pub(crate) struct PrewarmedEntry {
@@ -840,12 +854,6 @@ pub(crate) struct PrewarmedEntry {
     /// Trie-layer disk commit generation captured before `cache` served any reads, so
     /// merkleization only trusts live-read cache hits when no disk commit overlapped.
     pub(crate) commit_generation: u64,
-    /// Cancel signal for the prewarmer pass that produced this handoff.
-    pub(crate) cancel: Arc<crate::prewarm::PrewarmCancel>,
-    /// Signaled once the prewarmer pass has dropped all of its own `CachingDatabase` /
-    /// `StateView` references, so execution can ensure no prewarmer snapshot survives into
-    /// post-execution writes.
-    pub(crate) done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     #[cfg(feature = "rayon")]
     pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
 }
@@ -853,10 +861,26 @@ pub(crate) struct PrewarmedEntry {
 impl std::fmt::Debug for PrewarmedCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = match self.0.lock() {
-            Ok(slot) => slot.as_ref().map(|entry| (entry.parent_hash, entry.fork)),
+            Ok(state) => state
+                .entry
+                .as_ref()
+                .map(|entry| (entry.parent_hash, entry.fork)),
             Err(_) => None,
         };
         f.debug_tuple("PrewarmedCache").field(&state).finish()
+    }
+}
+
+fn wait_for_prewarm_pass_drop(active: Option<ActivePrewarmPass>) {
+    if let Some(active) = active
+        && let Ok(mut finished) = active.done.0.lock()
+    {
+        while !*finished {
+            match active.done.1.wait(finished) {
+                Ok(guard) => finished = guard,
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -1435,16 +1459,33 @@ impl Blockchain {
             })
     }
 
+    /// Drains any published prewarm handoff entry and signals cancellation on any currently
+    /// active prewarmer pass (even one still opening its snapshot before publishing).
+    fn drain_prewarmed_and_cancel(&self) -> (Option<PrewarmedEntry>, Option<ActivePrewarmPass>) {
+        let (entry, active) = match self.prewarmed.0.lock() {
+            Ok(mut state) => (state.entry.take(), state.active_pass.clone()),
+            Err(_) => (None, None),
+        };
+        if let Some(ref active) = active {
+            active.cancel.cancel();
+        }
+        (entry, active)
+    }
+
     /// Executes a block withing a new vm instance and state
     fn execute_block(
         &self,
         block: &Block,
     ) -> Result<(BlockExecutionResult, Vec<AccountUpdate>), ChainError> {
         // Validate if it can be the new head and find the parent
-        let Ok(parent_header) = find_parent_header(&block.header, &self.storage) else {
-            // If the parent is not present, we store it as pending.
-            self.storage.add_pending_block(block.clone())?;
-            return Err(ChainError::ParentNotFound);
+        let parent_header = match find_parent_header(&block.header, &self.storage) {
+            Ok(header) => header,
+            Err(ChainError::ParentNotFound) => {
+                // If the parent is not present, we store it as pending.
+                self.storage.add_pending_block(block.clone())?;
+                return Err(ChainError::ParentNotFound);
+            }
+            Err(err) => return Err(err),
         };
 
         let chain_config = self.storage.get_chain_config();
@@ -1538,15 +1579,11 @@ impl Blockchain {
     ) -> Result<BlockExecutionPipelineResult, ChainError> {
         let start_instant = Instant::now();
 
-        // Always drain any published prewarm handoff right at entry and signal its cancellation
-        // so pre-execution validation errors, witness collection, or mismatched blocks never
-        // leave an unused `CachingDatabase` (and its pinned RocksDB snapshot) parked in
-        // `self.prewarmed` or active in the prewarmer worker.
-        let prewarmed_handoff = self.prewarmed.0.lock().ok().and_then(|mut slot| slot.take());
-        let prewarmed_done = prewarmed_handoff.as_ref().map(|entry| {
-            entry.cancel.cancel();
-            entry.done.clone()
-        });
+        // Always drain any published prewarm handoff right at entry and signal cancellation on
+        // any active pass (including one still opening its snapshot before publishing) so
+        // pre-execution validation errors, witness collection, or mismatched blocks never leave
+        // an unused snapshot parked in `self.prewarmed` or active in the prewarmer worker.
+        let (prewarmed_handoff, prewarmed_active) = self.drain_prewarmed_and_cancel();
 
         let chain_config = self.storage.get_chain_config();
 
@@ -2359,19 +2396,10 @@ impl Blockchain {
             Ok(owned) => defer_drop(owned.into_caches_for_drop()),
             Err(shared) => drop(shared),
         }
-        // Ensure a cancelled prewarmer pass has finished dropping its own `CachingDatabase` and
+        // Ensure any cancelled prewarmer pass has finished dropping its own `CachingDatabase` and
         // pinned `StateView` before post-execution writes run. In the common case the worker
         // exited while execution ran so `*finished` is already `true` (no wait).
-        if let Some(done) = prewarmed_done
-            && let Ok(mut finished) = done.0.lock()
-        {
-            while !*finished {
-                match done.1.wait(finished) {
-                    Ok(guard) => finished = guard,
-                    Err(_) => break,
-                }
-            }
-        }
+        wait_for_prewarm_pass_drop(prewarmed_active);
 
         // Witness collection forces the streaming merkleizer (synthesized
         // updates are disabled above), so the streaming witness is the only
@@ -4194,11 +4222,11 @@ impl Blockchain {
         parent_header: Option<BlockHeader>,
         body_check: BodyCheck,
     ) -> Result<AddBlockPipelineInnerResult, ChainError> {
-        let clear_prewarmed_handoff = || {
-            if let Ok(mut slot) = self.prewarmed.0.lock()
-                && let Some(entry) = slot.take()
-            {
-                entry.cancel.cancel();
+        let clear_prewarmed_handoff = |wait_for_drop: bool| {
+            let (entry, active) = self.drain_prewarmed_and_cancel();
+            drop(entry);
+            if wait_for_drop {
+                wait_for_prewarm_pass_drop(active);
             }
         };
 
@@ -4211,13 +4239,15 @@ impl Blockchain {
             _ => match find_parent_header(&block.header, &self.storage) {
                 Ok(header) => header,
                 Err(ChainError::ParentNotFound) => {
-                    clear_prewarmed_handoff();
+                    // Wait for any active prewarmer snapshot to release before writing the
+                    // pending block to storage.
+                    clear_prewarmed_handoff(true);
                     // If the parent is not present, we store it as pending.
                     self.storage.add_pending_block(block)?;
                     return Err(ChainError::ParentNotFound);
                 }
                 Err(err) => {
-                    clear_prewarmed_handoff();
+                    clear_prewarmed_handoff(false);
                     return Err(err);
                 }
             },
@@ -4244,11 +4274,11 @@ impl Blockchain {
             ) {
                 Ok(Some(vm_db)) => Ok(vm_db),
                 Ok(None) => {
-                    clear_prewarmed_handoff();
+                    clear_prewarmed_handoff(false);
                     Err(ChainError::ParentStateNotFound)
                 }
                 Err(err) => {
-                    clear_prewarmed_handoff();
+                    clear_prewarmed_handoff(false);
                     Err(ChainError::StoreError(err))
                 }
             }
@@ -4271,7 +4301,7 @@ impl Blockchain {
                 BlockchainType::L2(l2_config) => Evm::new_from_db_for_l2(
                     logger.clone(),
                     *l2_config.fee_config.read().map_err(|_| {
-                        clear_prewarmed_handoff();
+                        clear_prewarmed_handoff(false);
                         EvmError::Custom("Fee config lock was poisoned".to_string())
                     })?,
                     ethrex_crypto::native_crypto_arc(),
@@ -4283,7 +4313,7 @@ impl Blockchain {
             let vm_db = open_pinned_vm_db()?;
             let parent_state_view = vm_db.state_view().cloned();
             let vm = self.new_evm(vm_db).inspect_err(|_| {
-                clear_prewarmed_handoff();
+                clear_prewarmed_handoff(false);
             })?;
             (vm, None, parent_state_view)
         };

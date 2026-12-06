@@ -14,7 +14,7 @@
 //! state, so a wrong prediction costs wasted I/O, never incorrect state.
 
 #[cfg(feature = "rayon")]
-use crate::PrewarmedEntry;
+use crate::{ActivePrewarmPass, PrewarmedEntry};
 use crate::{Blockchain, BlockchainType};
 #[cfg(feature = "rayon")]
 use ethrex_common::H256;
@@ -411,15 +411,15 @@ impl MempoolPrewarmer {
                             .prewarmed
                             .0
                             .lock()
-                            .is_ok_and(|slot| slot.is_some());
+                            .is_ok_and(|state| state.entry.is_some());
                         let mut req = if has_handoff {
                             match receiver.recv_timeout(PREWARM_HANDOFF_TTL) {
                                 Ok(req) => req,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
                                     // Expire the unconsumed handoff so its pinned RocksDB
                                     // snapshot cannot retain overwritten versions indefinitely.
-                                    if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
-                                        slot.take();
+                                    if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                                        state.entry.take();
                                     }
                                     continue;
                                 }
@@ -437,8 +437,8 @@ impl MempoolPrewarmer {
                         }
                         // Drop any previous pass's handoff snapshot before opening the next one so
                         // a replacement pass never keeps an older RocksDB snapshot pinned.
-                        if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
-                            slot.take();
+                        if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                            state.entry.take();
                         }
                         // A panic inside a pass (speculating on arbitrary
                         // mempool txs) must not kill this loop: the worker is
@@ -452,14 +452,14 @@ impl MempoolPrewarmer {
                         {
                             ethrex_vm::backends::levm::dispose_panic_payload(payload);
                             warn!("Prewarm pass panicked; worker continuing");
-                            if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
-                                slot.take();
+                            if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                                state.entry.take();
                             }
                         }
                     }
                     // Release any remaining handoff snapshot when the prewarmer shuts down.
-                    if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
-                        slot.take();
+                    if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                        state.entry.take();
                     }
                 })
                 .inspect_err(|e| warn!("Mempool prewarm disabled: worker spawn failed: {e}"))
@@ -473,14 +473,25 @@ impl MempoolPrewarmer {
 }
 
 #[cfg(feature = "rayon")]
-struct PassDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+struct PassDoneGuard<'a> {
+    blockchain: &'a Blockchain,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
 
 #[cfg(feature = "rayon")]
-impl Drop for PassDoneGuard {
+impl Drop for PassDoneGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut done) = self.0.0.lock() {
+        if let Ok(mut state) = self.blockchain.prewarmed.0.lock()
+            && state
+                .active_pass
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(&p.done, &self.done))
+        {
+            state.active_pass = None;
+        }
+        if let Ok(mut done) = self.done.0.lock() {
             *done = true;
-            self.0.1.notify_all();
+            self.done.1.notify_all();
         }
     }
 }
@@ -500,16 +511,28 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // Declared BEFORE `vm_db` / `cache` so Rust drops every `CachingDatabase` / `StateView`
     // reference in this pass before `_pass_done_guard` notifies any waiting executor.
     let pass_done = Arc::new((Mutex::new(false), Condvar::new()));
-    let _pass_done_guard = PassDoneGuard(pass_done.clone());
+    let _pass_done_guard = PassDoneGuard {
+        blockchain,
+        done: pass_done.clone(),
+    };
 
-    if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
-        if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
-            slot.take();
+    // Register this pass as active under `blockchain.prewarmed.0` BEFORE opening any pinned
+    // snapshot so any concurrent block import or write path can cancel and wait for our
+    // snapshot to be released even before `PrewarmedEntry` is published.
+    if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+        state.entry.take();
+        if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+            debug!(
+                "Prewarm pass for child of block {} skipped: stale at start",
+                req.parent_header.number
+            );
+            return;
         }
-        debug!(
-            "Prewarm pass for child of block {} skipped: stale at start",
-            req.parent_header.number
-        );
+        state.active_pass = Some(ActivePrewarmPass {
+            cancel: req.cancel.clone(),
+            done: pass_done,
+        });
+    } else {
         return;
     }
 
@@ -567,15 +590,15 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     ) {
         Ok(Some(vm_db)) => vm_db,
         Ok(None) => {
-            if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
-                slot.take();
+            if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                state.entry.take();
             }
             warn!("Prewarm pass skipped: parent state unavailable");
             return;
         }
         Err(e) => {
-            if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
-                slot.take();
+            if let Ok(mut state) = blockchain.prewarmed.0.lock() {
+                state.entry.take();
             }
             warn!("Prewarm pass skipped: state db unavailable: {e}");
             return;
@@ -607,18 +630,16 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // Re-check cancellation and deadline under the handoff lock so a pass cancelled while opening
     // its snapshot can never publish after the executor has already drained `self.prewarmed`.
     let prewarmed_txs = Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new());
-    if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
+    if let Ok(mut state) = blockchain.prewarmed.0.lock() {
         if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
             return;
         }
-        *slot = Some(PrewarmedEntry {
+        state.entry = Some(PrewarmedEntry {
             parent_hash: parent.hash(),
             fork: warmed_fork,
             cache: cache.clone(),
             flat_view,
             commit_generation,
-            cancel: req.cancel.clone(),
-            done: pass_done,
             #[cfg(feature = "rayon")]
             prewarmed_txs: prewarmed_txs.clone(),
         });
@@ -989,12 +1010,13 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     if passes == 0 {
         // Release the unused empty handoff immediately so an idle or aborted pass never keeps a
         // pinned RocksDB snapshot parked until TTL expiry.
-        if let Ok(mut slot) = blockchain.prewarmed.0.lock()
-            && slot
+        if let Ok(mut state) = blockchain.prewarmed.0.lock()
+            && state
+                .entry
                 .as_ref()
                 .is_some_and(|entry| Arc::ptr_eq(&entry.cache, &cache))
         {
-            slot.take();
+            state.entry.take();
         }
         debug!("Prewarm pass: nothing to warm this slot");
         return;
