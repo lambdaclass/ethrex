@@ -271,10 +271,10 @@ async fn apply_fork_choice_with_hook(
     }
 
     // Pause ALL background trie commits (both safe-commit and depth-gated FullSync commits)
-    // across validation + promotion on any reorg or non-advancing branch switch so no queued or
-    // concurrent commit can prune the pivot or promoted branch between pinnability verification
-    // and `forkchoice_update`.
-    let needs_persist_barrier = reorg_depth > 0 || (!head_is_canonical && head.number <= latest);
+    // across validation + promotion on any reorg or non-canonical branch promotion (including
+    // forward FCUs) so no queued or concurrent depth/safe commit can prune the pivot or promoted
+    // branch between pinnability verification and `forkchoice_update`.
+    let needs_persist_barrier = reorg_depth > 0 || !head_is_canonical;
     let safe_commit_pause = if needs_persist_barrier {
         Some(store.pause_safe_commit_root()?)
     } else {
@@ -309,33 +309,61 @@ async fn apply_fork_choice_with_hook(
     // safe-commit resume inside a cancellation-safe spawned task owning `fcu_guard` and the
     // cleanup guards so dropping the FCU future mid-commit cannot release locks early or race
     // with the blocking DB write.
-    let mut maintenance_guard =
+    let maintenance_guard =
         before_commit.map(Blockchain::invalidate_fcu_pool_maintenance_with_restore_guard);
     let commit_store = store.clone();
     let commit_head = head.clone();
     let safe_num = safe_res.map(|h| h.number);
     let finalized_num = finalized_res.map(|h| h.number);
     let commit_res = tokio::spawn(async move {
+        // Declare lock/pause guards first so Rust's reverse-order drop guarantees
+        // `maintenance_guard` finishes restoring BEFORE `safe_commit_pause` and `_fcu_guard`
+        // release on any error or unwind.
         let _fcu_guard = fcu_guard;
-        let res = commit_store
-            .forkchoice_update_owned_with_head(
+        let mut safe_commit_pause = safe_commit_pause;
+        let mut maintenance_guard = maintenance_guard;
+        let head_number = commit_head.number;
+        let outcome = commit_store
+            .forkchoice_update_commit_durable(
                 &_fcu_guard,
                 new_canonical_blocks,
-                commit_head.number,
+                head_number,
                 head_hash,
                 commit_head,
                 safe_num,
                 finalized_num,
                 None,
-                safe_commit_pause,
             )
-            .await;
-        if res.is_ok()
+            .await?;
+        // Durable commit boundary crossed: disarm maintenance restore on an actual head
+        // transition (leaving no-op FCUs to restore any queued sweep for the unchanged head).
+        if matches!(outcome, ethrex_storage::ForkchoiceCommitOutcome::Committed)
             && let Some(guard) = maintenance_guard.as_mut()
         {
             guard.disarm();
         }
-        res
+        if let Err(err) = commit_store
+            .forkchoice_update_post_commit(
+                &_fcu_guard,
+                head_number,
+                false,
+                outcome,
+                &mut safe_commit_pause,
+            )
+            .await
+        {
+            error!(
+                error = %err,
+                head = %head_hash,
+                "post-commit forkchoice follow-up failed after durable canonical commit; preserving committed head"
+            );
+            if matches!(outcome, ethrex_storage::ForkchoiceCommitOutcome::Committed)
+                && let Some(guard) = safe_commit_pause.as_mut()
+            {
+                guard.disarm();
+            }
+        }
+        Ok::<(), ethrex_storage::error::StoreError>(())
     })
     .await
     .map_err(|_| InvalidForkChoice::Syncing)?;
@@ -589,7 +617,7 @@ async fn reorg_apply_deep(
     // path (success, error, panic via unwinding). The pre-check in
     // `apply_fork_choice_with_deep_reorg` is only a cheap fast-path; this is the
     // authoritative gate.
-    let Some(_reorg_guard) = blockchain.enter_reorg() else {
+    let Some(reorg_guard) = blockchain.enter_reorg() else {
         return Err(InvalidForkChoice::Syncing);
     };
 
@@ -698,6 +726,9 @@ async fn reorg_apply_deep(
     // or on disk above the journal edge). In that case we can replay only the unvalidated
     // suffix directly without installing a deep-reorg overlay or requiring flat-KV generation
     // completion / journal entries.
+    // On an already-canonical deep rewind (`head_is_canonical == true`), still drain the persist
+    // worker under the same bounded barrier before installing an overlay so the Tokio worker
+    // never blocks indefinitely on a backed-up persist queue.
     let direct_suffix_plan = if !head_is_canonical {
         plan_direct_suffix_replay_async(
             store,
@@ -708,6 +739,7 @@ async fn reorg_apply_deep(
         )
         .await?
     } else {
+        wait_for_persist_barrier_async(store).await?;
         None
     };
 
@@ -744,168 +776,252 @@ async fn reorg_apply_deep(
         .await?;
     }
 
-    let (mut abort_guard, reorg_marker) = if direct_replay_succeeded {
-        (None, None)
-    } else {
-        // Defer journal-backed deep reorgs while the flat-KV generator is still running.
-        // `commit_to_disk` skips journaling flat-KV leaves past the generator frontier, so
-        // journal entries written during (re)generation are missing those pre-images and the
-        // overlay would serve stale flat-KV values. Until generation completes we return SYNCING
-        // and the CL retries once it finishes.
-        if !store.flatkeyvalue_fully_generated()? {
-            info!(%head_hash, "deferring deep-reorg apply: flat-KV generation still in progress");
-            return Err(InvalidForkChoice::Syncing);
-        }
-
-        // Overlay range is `[pivot+1, edge]` where `edge` is the highest committed
-        // block (= highest journal entry).
-        let edge = store
-            .highest_state_history_block_number()?
-            .ok_or(InvalidForkChoice::StateNotReachable)?;
-        let to_block = pivot_number.saturating_add(1);
-        if edge < to_block {
-            // The overlay range [pivot+1, edge] is empty: no committed block sits above the
-            // pivot, so no overlay can make the head's state readable again. We only reach here
-            // after the shallow path already failed with an unreachable head state, so that
-            // state is genuinely absent locally — never committed, and its in-memory layers
-            // dropped — rather than merely shadowed by newer commits. Nothing local recovers
-            // it, so report it and let the caller sync.
-            warn!(
-                edge,
-                to_block, "deep-reorg path entered but pivot is above cache edge"
-            );
-            return Err(InvalidForkChoice::StateNotReachable);
-        }
-
-        // Pre-build the OLD canonical chain's hash lookup for journal verification.
-        // This must reflect the chain BEFORE we update CANONICAL_BLOCK_HASHES below.
-        let mut canonical_hashes: HashMap<BlockNumber, H256> = HashMap::new();
-        for n in to_block..=edge {
-            if let Some(hash) = store.get_canonical_block_hash_sync(n)? {
-                canonical_hashes.insert(n, hash);
-            }
-        }
-
-        // Install the overlay. On failure the existing cache stays intact.
-        store
-            .install_overlay_for_reorg(edge, to_block, |n| canonical_hashes.get(&n).copied())
-            .map_err(|e| {
-                error!(error = %e, "deep-reorg: overlay install failed");
-                InvalidForkChoice::StateNotReachable
-            })?;
-        // The overlay rewinds the state below the flat state cache to the branch point, which
-        // can sit deeper than the cache can unwind: start it over.
-        blockchain.clear_flat_state_cache();
-
-        // Emit overlay size metrics (O(N) over entries, but only once at install time).
-        metrics!(
-            use ethrex_metrics::reorg::METRICS_REORG;
-            let (ov_entries, ov_bytes) = store.reorg_overlay_size_hint().unwrap_or((0, 0));
-            METRICS_REORG.overlay_entries.set(ov_entries as i64);
-            METRICS_REORG.overlay_bytes.set(ov_bytes as i64);
-        );
-
-        // From this point on, any error must reset the layer cache to a fresh
-        // empty state; a half-installed overlay + partial new-chain layers would
-        // leak into subsequent FCU evaluations. The guard fires `abort_reorg`
-        // on drop unless `disarm()` is called below after success.
-        let abort_guard =
-            AbortReorgGuard::new(store.clone(), blockchain.flat_state_cache().clone());
-
-        // Execute side-chain blocks in chain order (oldest first), including head.
-        // `find_link_with_canonical_chain` returns the branch in descending order
-        // and EXCLUDES head; we reverse the branch and append head so reorg replay
-        // covers `[pivot+1 .. head]`.
-        //
-        // Skip the replay entirely only when head is already canonical (case 1
-        // above). For case 2 (parent canonical, head not), branch is empty but we
-        // still need to replay head.
-        let replay_iter: Vec<(BlockNumber, H256)> = if head_is_canonical {
-            Vec::new()
+    let (reorg_guard, fcu_guard, safe_commit_pause, abort_guard, reorg_marker) =
+        if direct_replay_succeeded {
+            (reorg_guard, fcu_guard, safe_commit_pause, None, None)
         } else {
-            new_canonical_blocks
-                .iter()
-                .rev()
-                .copied()
-                .chain(std::iter::once((head.number, head_hash)))
-                .collect()
-        };
+            // Defer journal-backed deep reorgs while the flat-KV generator is still running.
+            // `commit_to_disk` skips journaling flat-KV leaves past the generator frontier, so
+            // journal entries written during (re)generation are missing those pre-images and the
+            // overlay would serve stale flat-KV values. Until generation completes we return SYNCING
+            // and the CL retries once it finishes.
+            if !store.flatkeyvalue_fully_generated()? {
+                info!(%head_hash, "deferring deep-reorg apply: flat-KV generation still in progress");
+                return Err(InvalidForkChoice::Syncing);
+            }
 
-        // The new chain becomes canonical while the state on disk is still the old
-        // chain's block `edge`, until the first new-chain layer commits (the
-        // reconciliation). The marker, written with the forkchoice update, lets a restart
-        // in between rebuild the pivot's state (see `ethrex_storage::reorg_marker`).
-        let marker = match (
-            store.get_state_history_block_hash(edge)?,
-            store.get_canonical_block_hash_sync(pivot_number)?,
-        ) {
-            (Some(old_tip_hash), Some(pivot_hash)) => DeepReorgMarker {
-                old_tip_number: edge,
-                old_tip_hash,
-                pivot_number,
-                pivot_hash,
-            },
-            _ => {
-                error!(
+            // Overlay range is `[pivot+1, edge]` where `edge` is the highest committed
+            // block (= highest journal entry).
+            let edge = store
+                .highest_state_history_block_number()?
+                .ok_or(InvalidForkChoice::StateNotReachable)?;
+            let to_block = pivot_number.saturating_add(1);
+            if edge < to_block {
+                // The overlay range [pivot+1, edge] is empty: no committed block sits above the
+                // pivot, so no overlay can make the head's state readable again. We only reach here
+                // after the shallow path already failed with an unreachable head state, so that
+                // state is genuinely absent locally — never committed, and its in-memory layers
+                // dropped — rather than merely shadowed by newer commits. Nothing local recovers
+                // it, so report it and let the caller sync.
+                warn!(
                     edge,
-                    pivot_number, "deep-reorg: old tip or pivot hash missing"
+                    to_block, "deep-reorg path entered but pivot is above cache edge"
                 );
                 return Err(InvalidForkChoice::StateNotReachable);
             }
+
+            // Pre-build the OLD canonical chain's hash lookup for journal verification.
+            // This must reflect the chain BEFORE we update CANONICAL_BLOCK_HASHES below.
+            let mut canonical_hashes: HashMap<BlockNumber, H256> = HashMap::new();
+            for n in to_block..=edge {
+                if let Some(hash) = store.get_canonical_block_hash_sync(n)? {
+                    canonical_hashes.insert(n, hash);
+                }
+            }
+
+            // Install the overlay off the Tokio worker with a bounded enqueue budget and
+            // cancellation-safe ownership of `reorg_guard`, `fcu_guard`, and `safe_commit_pause`.
+            // Struct fields drop in declaration order (`abort_guard` FIRST, `reorg_guard` LAST)
+            // if the caller cancels before receiving the result; destructuring in reverse order
+            // below preserves the exact same drop order (`abort_guard` FIRST, `reorg_guard` LAST)
+            // for every subsequent `?` or unwind in this scope.
+            struct InstalledOverlayGuards {
+                abort_guard: AbortReorgGuard,
+                safe_commit_pause: ethrex_storage::SafeCommitPauseGuard,
+                fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+                reorg_guard: crate::ReorgGuard,
+            }
+            let install_store = store.clone();
+            let install_cache = blockchain.flat_state_cache().clone();
+            let install_res = tokio::spawn(async move {
+                let reorg_guard = reorg_guard;
+                let fcu_guard = fcu_guard;
+                let safe_commit_pause = safe_commit_pause;
+                let blocked_store = install_store.clone();
+                let installed = tokio::task::spawn_blocking(move || {
+                    blocked_store.install_overlay_for_reorg_owned(
+                        edge,
+                        to_block,
+                        canonical_hashes,
+                        FCU_PIN_WAIT_BUDGET,
+                    )
+                })
+                .await
+                .map_err(|_| InvalidForkChoice::Syncing)?;
+                match installed {
+                    Ok(true) => {
+                        // The overlay rewinds the state below the flat state cache to the branch
+                        // point, which can sit deeper than the cache can unwind: start it over.
+                        install_cache.clear();
+                        let abort_guard = AbortReorgGuard::new(install_store, install_cache);
+                        Ok(InstalledOverlayGuards {
+                            abort_guard,
+                            safe_commit_pause,
+                            fcu_guard,
+                            reorg_guard,
+                        })
+                    }
+                    Ok(false) => Err(InvalidForkChoice::Syncing),
+                    Err(e) => {
+                        error!(error = %e, "deep-reorg: overlay install failed");
+                        Err(InvalidForkChoice::StateNotReachable)
+                    }
+                }
+            })
+            .await
+            .map_err(|_| InvalidForkChoice::Syncing)?;
+            let InstalledOverlayGuards {
+                reorg_guard,
+                fcu_guard,
+                safe_commit_pause,
+                abort_guard,
+            } = install_res?;
+
+            // Emit overlay size metrics (O(N) over entries, but only once at install time).
+            metrics!(
+                use ethrex_metrics::reorg::METRICS_REORG;
+                let (ov_entries, ov_bytes) = store.reorg_overlay_size_hint().unwrap_or((0, 0));
+                METRICS_REORG.overlay_entries.set(ov_entries as i64);
+                METRICS_REORG.overlay_bytes.set(ov_bytes as i64);
+            );
+
+            // Execute side-chain blocks in chain order (oldest first), including head.
+            // `find_link_with_canonical_chain` returns the branch in descending order
+            // and EXCLUDES head; we reverse the branch and append head so reorg replay
+            // covers `[pivot+1 .. head]`.
+            //
+            // Skip the replay entirely only when head is already canonical (case 1
+            // above). For case 2 (parent canonical, head not), branch is empty but we
+            // still need to replay head.
+            let replay_iter: Vec<(BlockNumber, H256)> = if head_is_canonical {
+                Vec::new()
+            } else {
+                new_canonical_blocks
+                    .iter()
+                    .rev()
+                    .copied()
+                    .chain(std::iter::once((head.number, head_hash)))
+                    .collect()
+            };
+
+            // The new chain becomes canonical while the state on disk is still the old
+            // chain's block `edge`, until the first new-chain layer commits (the
+            // reconciliation). The marker, written with the forkchoice update, lets a restart
+            // in between rebuild the pivot's state (see `ethrex_storage::reorg_marker`).
+            let marker = match (
+                store.get_state_history_block_hash(edge)?,
+                store.get_canonical_block_hash_sync(pivot_number)?,
+            ) {
+                (Some(old_tip_hash), Some(pivot_hash)) => DeepReorgMarker {
+                    old_tip_number: edge,
+                    old_tip_hash,
+                    pivot_number,
+                    pivot_hash,
+                },
+                _ => {
+                    error!(
+                        edge,
+                        pivot_number, "deep-reorg: old tip or pivot hash missing"
+                    );
+                    drop(abort_guard);
+                    return Err(InvalidForkChoice::StateNotReachable);
+                }
+            };
+
+            if !replay_iter.is_empty() {
+                let handle = tokio::runtime::Handle::current();
+                if let Err(err) = std::thread::scope(|scope| {
+                    std::thread::Builder::new()
+                        .name("deep-reorg-replay".to_string())
+                        .stack_size(DEEP_REORG_REPLAY_STACK_SIZE)
+                        .spawn_scoped(scope, move || {
+                            run_reorg_replay(&handle, blockchain, store, replay_iter)
+                        })
+                        .map_err(|e| {
+                            error!(error = %e, "deep-reorg: failed to spawn replay thread");
+                            InvalidForkChoice::Syncing
+                        })?
+                        .join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+                }) {
+                    // Explicitly roll back the overlay BEFORE releasing `safe_commit_pause`,
+                    // `fcu_guard`, and `reorg_guard`.
+                    drop(abort_guard);
+                    return Err(err);
+                }
+            }
+
+            (
+                reorg_guard,
+                fcu_guard,
+                safe_commit_pause,
+                Some(abort_guard),
+                Some(marker),
+            )
         };
 
-        if !replay_iter.is_empty() {
-            let handle = tokio::runtime::Handle::current();
-            std::thread::scope(|scope| {
-                std::thread::Builder::new()
-                    .name("deep-reorg-replay".to_string())
-                    .stack_size(DEEP_REORG_REPLAY_STACK_SIZE)
-                    .spawn_scoped(scope, move || {
-                        run_reorg_replay(&handle, blockchain, store, replay_iter)
-                    })
-                    .map_err(|e| {
-                        error!(error = %e, "deep-reorg: failed to spawn replay thread");
-                        InvalidForkChoice::Syncing
-                    })?
-                    .join()
-                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-            })?;
-        }
-
-        (Some(abort_guard), Some(marker))
-    };
-
-    // Run canonical commit, reconciliation arming, safe-commit resume, and guard disarmament
-    // inside a single cancellation-safe spawned task owning `fcu_guard`, `abort_guard`,
-    // `safe_commit_pause`, and `maintenance_guard` so cancelling the outer FCU future cannot drop
-    // locks or fire `AbortReorgGuard` while the DB write finishes.
-    let mut maintenance_guard = blockchain.invalidate_fcu_pool_maintenance_with_restore_guard();
+    // Run canonical commit, guard disarmament at the durable commit boundary, reconciliation
+    // arming, and safe-commit resume inside a single cancellation-safe spawned task owning
+    // `reorg_guard`, `fcu_guard`, `safe_commit_pause`, `maintenance_guard`, and `abort_guard`.
+    let maintenance_guard = blockchain.invalidate_fcu_pool_maintenance_with_restore_guard();
     let commit_store = store.clone();
     let commit_head = head.clone();
     let safe_num = safe_res.map(|h| h.number);
     let finalized_num = finalized_res.map(|h| h.number);
+    let has_reorg_marker = reorg_marker.is_some();
     let commit_res = tokio::spawn(async move {
+        // Declare lock/pause guards first so Rust's reverse-order drop ALWAYS runs `abort_guard`
+        // rollback and `maintenance_guard` restoration BEFORE releasing `safe_commit_pause`,
+        // `_fcu_guard`, and `_reorg_guard` on any error or unwind.
+        let _reorg_guard = reorg_guard;
         let _fcu_guard = fcu_guard;
-        let res = commit_store
-            .forkchoice_update_owned_with_head(
+        let mut safe_commit_pause = Some(safe_commit_pause);
+        let mut maintenance_guard = maintenance_guard;
+        let mut abort_guard = abort_guard;
+        let head_number = commit_head.number;
+        let outcome = commit_store
+            .forkchoice_update_commit_durable(
                 &_fcu_guard,
                 new_canonical_blocks,
-                commit_head.number,
+                head_number,
                 head_hash,
                 commit_head,
                 safe_num,
                 finalized_num,
                 reorg_marker,
-                Some(safe_commit_pause),
             )
-            .await;
-        if res.is_ok() {
-            if let Some(guard) = abort_guard.as_mut() {
-                guard.disarm();
-            }
+            .await?;
+        // Durable commit boundary crossed: disarm `abort_guard` IMMEDIATELY so no post-commit
+        // failure (reconciliation arming or safe-root refresh) can discard the already-committed
+        // canonical overlay/layers.
+        if let Some(guard) = abort_guard.as_mut() {
+            guard.disarm();
+        }
+        if matches!(outcome, ethrex_storage::ForkchoiceCommitOutcome::Committed) {
             maintenance_guard.disarm();
         }
-        res
+        if let Err(err) = commit_store
+            .forkchoice_update_post_commit(
+                &_fcu_guard,
+                head_number,
+                has_reorg_marker,
+                outcome,
+                &mut safe_commit_pause,
+            )
+            .await
+        {
+            error!(
+                error = %err,
+                head = %head_hash,
+                "post-commit deep-reorg follow-up failed after durable canonical commit; preserving committed head"
+            );
+            if matches!(outcome, ethrex_storage::ForkchoiceCommitOutcome::Committed)
+                && let Some(guard) = safe_commit_pause.as_mut()
+            {
+                guard.disarm();
+            }
+        }
+        Ok::<(), ethrex_storage::error::StoreError>(())
     })
     .await
     .map_err(|_| InvalidForkChoice::Syncing)?;
@@ -1099,6 +1215,18 @@ async fn plan_direct_suffix_replay_async(
     .map_err(|_| InvalidForkChoice::Syncing)?
 }
 
+async fn wait_for_persist_barrier_async(store: &Store) -> Result<(), InvalidForkChoice> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        if !store.wait_for_persist_barrier_timeout(FCU_PIN_WAIT_BUDGET)? {
+            return Err(InvalidForkChoice::Syncing);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| InvalidForkChoice::Syncing)?
+}
+
 /// Stack size for the dedicated deep-reorg replay thread. Block execution (EVM +
 /// recursive trie merkleization) recurses deeply, and tokio worker threads have
 /// small stacks — a long side-chain replay executed inline overflows the worker
@@ -1121,28 +1249,24 @@ fn run_reorg_replay(
         let mut block = match handle.block_on(store.get_block_by_hash(block_hash))? {
             Some(b) => b,
             None => {
-                warn!(%number, %block_hash, "deep-reorg: side-chain block body missing; deferring as SYNCING");
-                return Err(InvalidForkChoice::Syncing);
+                warn!(%number, %block_hash, "deep-reorg: side-chain block body missing; requesting body refetch");
+                return Err(InvalidForkChoice::MissingOrCorruptBody(block_hash));
             }
         };
         // Normalize legacy stored bodies that omit an empty withdrawals list when the header
         // commits to the empty withdrawals trie root.
-        if block.header.withdrawals_root == Some(ethrex_trie::EMPTY_TRIE_HASH)
-            && block.body.withdrawals.is_none()
-        {
-            block.body.withdrawals = Some(Vec::new());
-        }
+        crate::normalize_legacy_withdrawals(&mut block);
         let parent_hash = block.header.parent_hash;
         // Verify locally retrieved body commitments against the header before execution. A
         // mismatch here reflects a missing/corrupted local body retrieval rather than a newly
-        // received invalid Engine payload, so return retryable `Syncing` instead of `INVALID`.
+        // received invalid Engine payload, so carry the failing block hash into body refetch.
         if let Err(e) = ethrex_common::types::validate_block_body(
             &block.header,
             &block.body,
             &ethrex_crypto::NativeCrypto,
         ) {
-            warn!(%number, %block_hash, error = %e, "deep-reorg: stored side-chain block body disagrees with header; deferring as SYNCING");
-            return Err(InvalidForkChoice::Syncing);
+            warn!(%number, %block_hash, error = %e, "deep-reorg: stored side-chain block body disagrees with header; requesting body refetch");
+            return Err(InvalidForkChoice::MissingOrCorruptBody(block_hash));
         }
         // The first add_block triggers the reconciliation that folds the
         // overlay into the first new-chain disk commit. Time just the add_block

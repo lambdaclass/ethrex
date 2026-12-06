@@ -82,6 +82,18 @@ impl VmDatabase for GuestProgramStateWrapper {
             .map_err(|e| EvmError::DB(e.to_string()))
     }
 
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        match self
+            .read_lock()
+            .map_err(|_| EvmError::DB("Failed to lock db".to_string()))?
+            .get_account_code(code_hash)
+        {
+            Ok(code) => Ok(Some(code)),
+            Err(GuestProgramStateError::MissingBytecode(_)) => Ok(None),
+            Err(e) => Err(EvmError::DB(e.to_string())),
+        }
+    }
+
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
         #[cfg(not(target_os = "zkvm"))]
         {

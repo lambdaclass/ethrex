@@ -365,31 +365,62 @@ impl CompletedGas {
 /// before the held one is validated, so the error reported is the earliest failing
 /// transaction's and does not depend on scheduling.
 #[derive(Default)]
-pub struct EarliestBalError(Mutex<Option<(usize, EvmError)>>);
+struct EarliestBalErrorState {
+    mismatch: Option<(usize, EvmError)>,
+    db_error: Option<(usize, EvmError)>,
+}
+
+#[derive(Default)]
+pub struct EarliestBalError(Mutex<EarliestBalErrorState>);
 
 impl EarliestBalError {
-    fn held(&self) -> MutexGuard<'_, Option<(usize, EvmError)>> {
+    fn held(&self) -> MutexGuard<'_, EarliestBalErrorState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether a transaction before `tx_idx` has already failed validation.
+    /// Whether a DB error or an earlier transaction's BAL validation error is already held.
     pub fn precedes(&self, tx_idx: usize) -> bool {
-        self.held()
-            .as_ref()
-            .is_some_and(|(failed, _)| *failed < tx_idx)
+        let held = self.held();
+        held.db_error.is_some()
+            || held
+                .mismatch
+                .as_ref()
+                .is_some_and(|(failed, _)| *failed < tx_idx)
     }
 
-    /// Holds `err` as transaction `tx_idx`'s unless an earlier transaction's is held.
+    /// Holds `err` as transaction `tx_idx`'s error. Database errors are stored separately so a
+    /// lower-index BAL mismatch can never overwrite an observed backing-store failure.
     pub fn record(&self, tx_idx: usize, err: EvmError) {
         let mut held = self.held();
-        if held.as_ref().is_none_or(|(failed, _)| tx_idx < *failed) {
-            *held = Some((tx_idx, err));
+        if matches!(err, EvmError::DB(_)) {
+            if held
+                .db_error
+                .as_ref()
+                .is_none_or(|(failed, _)| tx_idx < *failed)
+            {
+                held.db_error = Some((tx_idx, err));
+            }
+        } else if held
+            .mismatch
+            .as_ref()
+            .is_none_or(|(failed, _)| tx_idx < *failed)
+        {
+            held.mismatch = Some((tx_idx, err));
         }
     }
 
-    /// The held error, if any.
+    /// Takes any recorded database error, regardless of transaction index.
+    pub fn take_db_error(&self) -> Option<EvmError> {
+        self.held().db_error.take().map(|(_, err)| err)
+    }
+
+    /// The held error, if any, prioritizing database errors over BAL mismatches.
     pub fn take(&self) -> Option<EvmError> {
-        self.held().take().map(|(_, err)| err)
+        let mut held = self.held();
+        held.db_error
+            .take()
+            .or_else(|| held.mismatch.take())
+            .map(|(_, err)| err)
     }
 }
 
@@ -8310,9 +8341,6 @@ impl LEVM {
             let pre_block_bal = db.take_bal().unwrap_or_default();
             prepare_result?;
 
-            // Build validation index once — shared across parallel execution and post-exec seeding.
-            let validation_index = Arc::new(bal.build_validation_index());
-
             // Validate supplied-BAL indices, code sizes, pre-execution index (0), and parallel
             // execution. On L1, any non-DB failure here (including out-of-range BAL indices,
             // pre-exec BAL mismatches, and state-dependent transaction/internal/gas errors caused
@@ -8330,6 +8358,10 @@ impl LEVM {
                 validate_bal_code_sizes(&bal, AMSTERDAM_MAX_CODE_SIZE)
                     .map_err(|e| EvmError::Custom(format!("BAL validation failed: {e}")))?;
 
+                // Build validation index once after both structural BAL checks pass — shared across
+                // pre-exec validation, parallel execution, and post-exec seeding.
+                let validation_index = Arc::new(bal.build_validation_index());
+
                 // Validate supplied-BAL entries at the pre-execution index (0). The
                 // per-tx (`validate_tx_execution`) and withdrawal
                 // (`validate_bal_withdrawal_index`) validators never reach index 0,
@@ -8343,10 +8375,17 @@ impl LEVM {
                 db.current_accounts_state.clear();
                 let system_seed = Arc::new(std::mem::take(&mut db.initial_accounts_state));
 
-                Self::execute_block_parallel(
+                let (
+                    receipts,
+                    block_gas_used,
+                    unread_storage_reads,
+                    unaccessed_pure_accounts,
+                    tx_gas_breakdowns,
+                ) = Self::execute_block_parallel(
                     block,
                     &transactions_with_sender,
                     db,
+                    &chain_config,
                     vm_type,
                     Arc::clone(&bal),
                     merkleizer.as_ref(),
@@ -8356,10 +8395,19 @@ impl LEVM {
                     crypto,
                     Arc::clone(&validation_index),
                     stateless_validator,
-                )
+                )?;
+                Ok((
+                    validation_index,
+                    receipts,
+                    block_gas_used,
+                    unread_storage_reads,
+                    unaccessed_pure_accounts,
+                    tx_gas_breakdowns,
+                ))
             })();
 
             let (
+                validation_index,
                 receipts,
                 block_gas_used,
                 mut unread_storage_reads,
@@ -8389,6 +8437,11 @@ impl LEVM {
                             Err(e @ EvmError::DB(_))
                             | Err(e @ EvmError::SystemContractCallFailed(_))
                             | Err(e @ EvmError::Transaction(_)) => return Err(e),
+                            Ok(_) if matches!(parallel_err, EvmError::Transaction(_)) => {
+                                return Err(EvmError::Custom(format!(
+                                    "BAL validation failed: BAL-seeded transaction error ({parallel_err}) not reproduced sequentially"
+                                )));
+                            }
                             _ => {}
                         }
                     }
@@ -9522,6 +9575,7 @@ impl LEVM {
         block: &Block,
         txs_with_sender: &[(&Transaction, Address)],
         db: &mut GeneralizedDatabase,
+        chain_config: &ethrex_common::types::ChainConfig,
         vm_type: VMType,
         bal: Arc<BlockAccessList>,
         merkleizer: Option<&Sender<Vec<AccountUpdate>>>,
@@ -9548,11 +9602,10 @@ impl LEVM {
         // gate on is_amsterdam before providing a header BAL). We recompute the
         // flag here to gate the 2D inclusion check explicitly, keeping the
         // invariant checkable rather than implicit.
-        let chain_config = store.get_chain_config()?;
         let is_amsterdam = chain_config.is_amsterdam_activated(header.timestamp);
         // Block-invariant EVM config + chain id, computed once and shared across the
         // parallel workers (both are `Copy` + `Send`/`Sync`).
-        let evm_config = EVMConfig::new_from_chain_config(&chain_config, header);
+        let evm_config = EVMConfig::new_from_chain_config(chain_config, header);
         let chain_id = chain_config.chain_id;
         // Block-invariant base blob fee, computed once and shared across workers.
         let base_blob_fee_per_gas = get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_config)?;
@@ -9644,19 +9697,9 @@ impl LEVM {
         );
 
         // Ordered gas admission (step 3 below) can only reject a block once every
-        // transaction has been executed and its report retained. Two checks make an
-        // over-limit block cheap to reject, and both hold for any block that could be
-        // valid.
-        //
-        // Before any execution: the transactions' minimum gas alone may already rule
-        // the block out.
-        check_minimum_block_work(
-            txs_with_sender.iter().map(|(tx, sender)| (*tx, *sender)),
-            chain_config.fork(header.timestamp),
-            header.gas_limit,
-        )?;
-
-        // During execution: stop starting transactions once the finished ones are over
+        // transaction has been executed and its report retained. The caller already
+        // ran `check_minimum_block_work` outside the fallback boundary; during
+        // execution, stop starting transactions once the finished ones are over
         // the gas limit, which bounds both the work done and the reports retained.
         let completed_gas = CompletedGas::default();
 
@@ -9951,7 +9994,23 @@ impl LEVM {
             )
             .collect();
 
-        let mut exec_results = exec_results?;
+        let mut exec_results = match exec_results {
+            Ok(res) => res,
+            Err(err) => {
+                // Any backing-store failure observed during BAL validation beats
+                // non-DB parallel errors (e.g. BAL-seeded transaction or gas errors)
+                // so callers never run sequential replay or reject a block on DB failure.
+                if !matches!(err, EvmError::DB(_))
+                    && let Some(db_err) = earliest_bal_error.take_db_error()
+                {
+                    return Err(db_err);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(db_err) = earliest_bal_error.take_db_error() {
+            return Err(db_err);
+        }
 
         // Required, not defensive: transactions are dispatched in `tx_order`
         // (highest gas limit first), and the indexed parallel iterator collects

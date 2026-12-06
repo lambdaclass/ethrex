@@ -628,8 +628,11 @@ impl LevmDatabase for DynVmDatabase {
     }
 
     fn get_account_code(&self, code_hash: CoreH256) -> Result<Code, DatabaseError> {
-        store_read(|| <dyn VmDatabase>::get_account_code(self.as_ref(), code_hash))
-            .map_err(|e| DatabaseError::Custom(e.to_string()))
+        match store_read(|| <dyn VmDatabase>::get_account_code_opt(self.as_ref(), code_hash)) {
+            Ok(Some(code)) => Ok(code),
+            Ok(None) => Err(DatabaseError::CodeNotFound(code_hash)),
+            Err(e) => Err(DatabaseError::Custom(e.to_string())),
+        }
     }
 
     fn get_account_codes_batch(

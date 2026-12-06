@@ -2013,13 +2013,31 @@ async fn try_execute_payload(
     if let Some(known_header) = claimed_header.into_header(block_hash, storage)? {
         let is_canonical = block_number <= storage.get_latest_block_number()?
             && storage.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
-        let validated_materialized = is_block_validated_and_pinnable_async(
+        let validated_materialized = match is_block_validated_and_pinnable_async(
             storage,
             block_hash,
             block_number,
             known_header.state_root,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(err) if is_canonical => {
+                error!(
+                    %block_hash,
+                    %block_number,
+                    "Pinnability probe for canonical block failed, preserving existing status: {err}"
+                );
+                return payload_status_for_existing_block(
+                    &block,
+                    &context.storage,
+                    &context.blockchain,
+                    make_witness,
+                )
+                .await;
+            }
+            Err(err) => return Err(err),
+        };
         if validated_materialized {
             return payload_status_for_existing_block(
                 &block,
@@ -2032,13 +2050,30 @@ async fn try_execute_payload(
         if is_canonical {
             let parent_reachable = match &parent_header {
                 Some(parent) => {
-                    is_block_validated_and_pinnable_async(
+                    match is_block_validated_and_pinnable_async(
                         storage,
                         block.header.parent_hash,
                         parent.number,
                         parent.state_root,
                     )
-                    .await?
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            error!(
+                                %block_hash,
+                                %block_number,
+                                "Parent pinnability probe for canonical block failed, preserving existing status: {err}"
+                            );
+                            return payload_status_for_existing_block(
+                                &block,
+                                &context.storage,
+                                &context.blockchain,
+                                make_witness,
+                            )
+                            .await;
+                        }
+                    }
                 }
                 None => false,
             };

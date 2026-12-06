@@ -428,7 +428,7 @@ pub struct Blockchain {
     /// and journal pruning in `forkchoice_update_inner` defers until the apply
     /// pass clears it. Managed via [`enter_reorg`](Self::enter_reorg) which
     /// returns a [`ReorgGuard`] RAII that clears the flag on drop.
-    reorg_in_progress: AtomicBool,
+    reorg_in_progress: Arc<AtomicBool>,
     /// Configuration options for blockchain behavior.
     pub options: BlockchainOptions,
     /// Cache of recently built payloads.
@@ -462,6 +462,7 @@ struct FcuMaintenanceState {
     generation: u64,
     pending: Option<(u64, FcuMaintenanceWork)>,
     running: bool,
+    owner: Option<std::sync::Weak<Blockchain>>,
 }
 
 /// The new head a post-FCU mempool housekeeping pass runs for.
@@ -504,15 +505,31 @@ impl FcuMaintenanceRestoreGuard {
 impl Drop for FcuMaintenanceRestoreGuard {
     fn drop(&mut self) {
         if let Some(work) = self.pending.take() {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.generation == self.expected_generation
-                && state.pending.is_none()
-                && state.running
-            {
-                state.pending = Some((self.expected_generation, work));
+            let restart = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.generation == self.expected_generation && state.pending.is_none() {
+                    if state.running {
+                        state.pending = Some((self.expected_generation, work));
+                        None
+                    } else if let Some(blockchain) =
+                        state.owner.as_ref().and_then(std::sync::Weak::upgrade)
+                        && let Ok(handle) = tokio::runtime::Handle::try_current()
+                    {
+                        state.pending = Some((self.expected_generation, work));
+                        state.running = true;
+                        Some((handle, blockchain))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((handle, blockchain)) = restart {
+                handle.spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
             }
         }
     }
@@ -943,19 +960,29 @@ impl Drop for PrewarmDropWaitGuard {
     }
 }
 
-/// RAII guard that clears [`Blockchain::reorg_in_progress`] on drop. Returned by
-/// [`Blockchain::enter_reorg`]. Ensures the flag is reset on every exit path of
-/// the apply pass, including panics that unwind through the guard.
-pub struct ReorgGuard<'a> {
-    blockchain: &'a Blockchain,
+/// Normalizes legacy stored or calldata-decoded blocks that omit an empty withdrawals list
+/// (`withdrawals: None`) when the header commits to `EMPTY_TRIE_HASH`.
+pub fn normalize_legacy_withdrawals(block: &mut Block) {
+    if block.header.withdrawals_root == Some(ethrex_trie::EMPTY_TRIE_HASH)
+        && block.body.withdrawals.is_none()
+    {
+        block.body.withdrawals = Some(Vec::new());
+    }
 }
 
-impl Drop for ReorgGuard<'_> {
+/// RAII guard that clears [`Blockchain::reorg_in_progress`] on drop. Returned by
+/// [`Blockchain::enter_reorg`]. Ensures the flag is reset on every exit path of
+/// the apply pass, including panics that unwind through the guard, and is `'static + Send`
+/// so cancellation-safe spawned commit tasks can own it across the entire commit phase.
+pub struct ReorgGuard {
+    storage: Store,
+    reorg_in_progress: Arc<AtomicBool>,
+}
+
+impl Drop for ReorgGuard {
     fn drop(&mut self) {
-        self.blockchain.storage.set_journal_pruning_paused(false);
-        self.blockchain
-            .reorg_in_progress
-            .store(false, Ordering::Release);
+        self.storage.set_journal_pruning_paused(false);
+        self.reorg_in_progress.store(false, Ordering::Release);
     }
 }
 
@@ -1299,7 +1326,7 @@ impl Blockchain {
             mempool,
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
-            reorg_in_progress: AtomicBool::new(false),
+            reorg_in_progress: Arc::new(AtomicBool::new(false)),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: blockchain_opts,
             merkle_pool: OnceLock::new(),
@@ -1325,7 +1352,7 @@ impl Blockchain {
             mempool: Mempool::new(MAX_MEMPOOL_SIZE_DEFAULT),
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
-            reorg_in_progress: AtomicBool::new(false),
+            reorg_in_progress: Arc::new(AtomicBool::new(false)),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: BlockchainOptions {
                 // No test exercises prewarming, and its threads would outlive the
@@ -1383,7 +1410,7 @@ impl Blockchain {
             mempool: Mempool::new(MAX_MEMPOOL_SIZE_DEFAULT),
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
-            reorg_in_progress: AtomicBool::new(false),
+            reorg_in_progress: Arc::new(AtomicBool::new(false)),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
             merkle_pool: OnceLock::new(),
@@ -1503,7 +1530,7 @@ impl Blockchain {
     /// that both reach the deep path can never both acquire the guard. The loser
     /// short-circuits to SYNCING and the CL retries. At most one apply pass runs
     /// at a time.
-    pub fn enter_reorg(&self) -> Option<ReorgGuard<'_>> {
+    pub fn enter_reorg(&self) -> Option<ReorgGuard> {
         self.reorg_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -1514,7 +1541,10 @@ impl Blockchain {
                 // mutex, so a concurrent finality advance could otherwise prune
                 // the journal out from under overlay construction.
                 self.storage.set_journal_pruning_paused(true);
-                ReorgGuard { blockchain: self }
+                ReorgGuard {
+                    storage: self.storage.clone(),
+                    reorg_in_progress: Arc::clone(&self.reorg_in_progress),
+                }
             })
     }
 
@@ -5384,13 +5414,32 @@ impl Blockchain {
         expected_generation: u64,
         work: FcuMaintenanceWork,
     ) {
-        let mut state = self
-            .fcu_maintenance
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.generation == expected_generation && state.pending.is_none() && state.running {
-            state.pending = Some((expected_generation, work));
+        let restart = {
+            let mut state = self
+                .fcu_maintenance
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation == expected_generation && state.pending.is_none() {
+                if state.running {
+                    state.pending = Some((expected_generation, work));
+                    None
+                } else if let Some(blockchain) =
+                    state.owner.as_ref().and_then(std::sync::Weak::upgrade)
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    state.pending = Some((expected_generation, work));
+                    state.running = true;
+                    Some((handle, blockchain))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((handle, blockchain)) = restart {
+            handle.spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
         }
     }
 
@@ -5436,6 +5485,7 @@ impl Blockchain {
             if state.generation != generation {
                 return;
             }
+            state.owner = Some(Arc::downgrade(self));
             state.pending = Some((generation, work));
             if state.running {
                 false

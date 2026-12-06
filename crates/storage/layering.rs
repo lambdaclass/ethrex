@@ -1027,21 +1027,54 @@ impl TrieLayerCache {
     /// against cannot occur. The canonical gate keys on the `head - 128` safe-commit root, which
     /// these paths never advance (nothing is canonicalized until a later forkchoice update), so
     /// it would never flush during re-execution; this depth gate bounds memory instead.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn get_commitable_by_depth(
+        &self,
+        state_root: H256,
+        threshold: usize,
+    ) -> Option<H256> {
+        self.get_commitable_by_depth_with_ancestry(state_root, threshold, |_, _, _| false)
+    }
+
+    /// Depth-gated commit selector that follows `matches_branch(block_number, parent_state_root,
+    /// state_root)` through `self.layers` and `self.alternate_layers` when converging or
+    /// height-shifted transitions coexist in memory.
+    pub(crate) fn get_commitable_by_depth_with_ancestry<F>(
         &self,
         mut state_root: H256,
         threshold: usize,
-    ) -> Option<H256> {
+        matches_branch: F,
+    ) -> Option<H256>
+    where
+        F: Fn(BlockNumber, H256, H256) -> bool,
+    {
         if self.overlay.is_some() && !self.overlay_reconciliation_armed {
             return None;
         }
         let mut counter = 0;
-        while let Some(entry) = self.layers.get(&state_root) {
+        let max_steps = self.layers.len() + self.alternate_layers.len() + 1;
+        for _ in 0..max_steps {
+            let Some(entry) = self.layers.get(&state_root) else {
+                break;
+            };
             counter += 1;
             if counter >= threshold {
                 return Some(state_root);
             }
-            state_root = entry.layer.parent;
+            let next_parent =
+                if matches_branch(entry.layer.block_number, entry.layer.parent, state_root) {
+                    entry.layer.parent
+                } else if let Some(alt) =
+                    self.alternate_layers.iter().find_map(|(&(_, r, _), l)| {
+                        (r == state_root && matches_branch(l.block_number, l.parent, state_root))
+                            .then_some(l)
+                    })
+                {
+                    alt.parent
+                } else {
+                    entry.layer.parent
+                };
+            state_root = next_parent;
         }
         None
     }
@@ -1340,52 +1373,79 @@ impl TrieLayerCache {
             let (_, top) = layers_to_commit.first()?;
             (top.id, top.block_number)
         };
-        // older layers are useless
+        // Compute all roots transitively reachable from the new disk edge (`state_root`) through
+        // any surviving primary or alternate transition so committing a late-inserted alternate
+        // for `state_root` (whose `id` exceeds an already-executed canonical descendant's `id`)
+        // never retires reachable descendants of `state_root`.
+        let mut reachable_from_disk: rustc_hash::FxHashSet<H256> = rustc_hash::FxHashSet::default();
+        reachable_from_disk.insert(state_root);
+        loop {
+            let mut grew = false;
+            for (&root, entry) in &self.layers {
+                if reachable_from_disk.contains(&entry.layer.parent)
+                    && reachable_from_disk.insert(root)
+                {
+                    grew = true;
+                }
+            }
+            for &(alt_parent, alt_root, _) in self.alternate_layers.keys() {
+                if reachable_from_disk.contains(&alt_parent) && reachable_from_disk.insert(alt_root)
+                {
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        // Prune unreachable older layers while keeping both newer-id layers (for in-flight forks)
+        // and any transition reachable from the new disk edge regardless of insertion id.
         let mut orphans = replaced_primaries;
         self.layers.retain(|_, entry| {
-            let keep = entry.layer.id > top_layer_id;
+            let keep =
+                entry.layer.id > top_layer_id || reachable_from_disk.contains(&entry.layer.parent);
             if !keep {
                 orphans.push(Arc::clone(&entry.layer));
             }
             keep
         });
         self.alternate_layers.retain(|_, layer| {
-            let keep = layer.id > top_layer_id;
+            let keep = layer.id > top_layer_id || reachable_from_disk.contains(&layer.parent);
             if !keep {
                 orphans.push(Arc::clone(layer));
             }
             keep
         });
-        // Promote any surviving alternate transition whose parent reaches the new disk root
-        // (`state_root`) or a surviving layer (without creating a cycle) whenever the primary
-        // layer at that post-state root now points at a pruned side-branch parent (e.g. primary
-        // `A -> R`, alternate `B -> R`, canonical `B` committed and `A` pruned). The alternate
-        // layer is already indexed in `self.index` under its existing `id > top_layer_id`, so no
-        // index insertion happens during commit.
+        // Transitively promote any surviving alternate transition whose parent reaches the new
+        // disk edge (`state_root`) whenever `alt_root` either has no primary (e.g. primary
+        // `A -> R` was pruned while alternate `B -> R` survived) or its primary chain does not
+        // reach `state_root` (e.g. primary `A -> R` survived by higher id while canonical `B` was
+        // committed). Promoted alternates are already indexed in `self.index`, so no index
+        // insertion happens during commit.
         loop {
-            let candidate = self.layers.iter().find_map(|(&root, entry)| {
-                let primary_reaches_live = entry.layer.parent == state_root
-                    || self.layers.contains_key(&entry.layer.parent);
-                if primary_reaches_live {
-                    return None;
-                }
+            let candidate =
                 self.alternate_layers
                     .keys()
                     .copied()
                     .find(|&(alt_parent, alt_root, _)| {
-                        alt_root == root
-                            && (alt_parent == state_root
-                                || (self.layers.contains_key(&alt_parent)
-                                    && !self.chain_passes_through(alt_parent, root)))
-                    })
-                    .map(|alt_key| (root, alt_key))
-            });
-            let Some((root, alt_key)) = candidate else {
+                        if alt_root == state_root {
+                            return false;
+                        }
+                        let alt_reaches_disk = alt_parent == state_root
+                            || (self.chain_passes_through(alt_parent, state_root)
+                                && !self.chain_passes_through(alt_parent, alt_root));
+                        if !alt_reaches_disk {
+                            return false;
+                        }
+                        !self.layers.contains_key(&alt_root)
+                            || !self.chain_passes_through(alt_root, state_root)
+                    });
+            let Some(alt_key @ (_, alt_root, _)) = candidate else {
                 break;
             };
             if let Some(alt_arc) = self.alternate_layers.remove(&alt_key)
                 && let Some(old_primary) = self.layers.insert(
-                    root,
+                    alt_root,
                     LayerEntry {
                         layer: alt_arc,
                         chain: OnceLock::new(),

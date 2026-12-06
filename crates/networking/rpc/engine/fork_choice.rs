@@ -703,6 +703,13 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     syncer.sync_to_head(fork_choice_state.head_block_hash);
                     ForkChoiceResponse::from(PayloadStatus::syncing())
                 }
+                InvalidForkChoice::MissingOrCorruptBody(missing_hash) => {
+                    // Refetch the exact missing/mismatched body from peers (verified against its
+                    // header) so a reachable head state root cannot wedge full sync into a no-op
+                    // SYNCING loop.
+                    syncer.refetch_block_body(missing_hash, fork_choice_state.head_block_hash);
+                    ForkChoiceResponse::from(PayloadStatus::syncing())
+                }
                 // TODO(#5564): handle arbitrary reorgs
                 InvalidForkChoice::StateNotReachable => {
                     // We can't reach the head's state from our DB (the nearest

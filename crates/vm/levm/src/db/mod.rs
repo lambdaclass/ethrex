@@ -468,10 +468,15 @@ pub trait Database: Send + Sync {
         &self,
         code_hashes: &[H256],
     ) -> Result<Vec<Option<Code>>, DatabaseError> {
-        Ok(code_hashes
-            .iter()
-            .map(|h| self.get_account_code(*h).ok())
-            .collect())
+        let mut out = Vec::with_capacity(code_hashes.len());
+        for &h in code_hashes {
+            match self.get_account_code(h) {
+                Ok(code) => out.push(Some(code)),
+                Err(DatabaseError::CodeNotFound(_)) => out.push(None),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
     }
     /// Like [`Self::get_account_codes_batch`], also returning classified backing-store read
     /// counts timed before bytecode/jumpdest decoding (excluding in-memory cache hits).
@@ -547,8 +552,12 @@ pub trait Database: Send + Sync {
     fn prefetch_codes(&self, code_hashes: &[H256]) -> Result<u64, DatabaseError> {
         let mut warmed = 0u64;
         for &hash in code_hashes {
-            if let Ok(code) = self.get_account_code(hash) {
-                warmed = warmed.saturating_add(u64::try_from(code.size()).unwrap_or(u64::MAX));
+            match self.get_account_code(hash) {
+                Ok(code) => {
+                    warmed = warmed.saturating_add(u64::try_from(code.size()).unwrap_or(u64::MAX));
+                }
+                Err(DatabaseError::CodeNotFound(_)) => {}
+                Err(err) => return Err(err),
             }
         }
         Ok(warmed)

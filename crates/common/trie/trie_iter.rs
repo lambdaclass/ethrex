@@ -33,6 +33,17 @@ impl TrieIterator {
     /// Manually push the correct nodes to the stack so iteration doesn't rewind back
     /// to left children of a traversed branch node.
     pub fn advance(&mut self, key: PathRLP) -> Result<(), TrieError> {
+        self.advance_inner(key, false)
+    }
+
+    /// Fallible equivalent of [`Self::advance`] that propagates backend read errors,
+    /// hash mismatches, RLP decode failures, and missing child nodes instead of
+    /// silently treating a failed node lookup as trie exhaustion.
+    pub fn try_advance(&mut self, key: PathRLP) -> Result<(), TrieError> {
+        self.advance_inner(key, true)
+    }
+
+    fn advance_inner(&mut self, key: PathRLP, strict: bool) -> Result<(), TrieError> {
         let Some((root_path, root_ref)) = self.stack.pop() else {
             return Ok(());
         };
@@ -46,13 +57,28 @@ impl TrieIterator {
             mut target_nibbles: Nibbles,
             node: NodeRef,
             new_stack: &mut Vec<(Nibbles, NodeRef)>,
+            strict: bool,
         ) -> Result<(), TrieError> {
-            let Some(mut next_node) = node
-                .get_node_checked(db, prefix_nibbles.clone())
-                .ok()
-                .flatten()
-            else {
-                return Ok(());
+            let mut next_node = if strict {
+                node.get_node_checked(db, prefix_nibbles.clone())?
+                    .ok_or_else(|| {
+                        let err = match node {
+                            NodeRef::Hash(NodeHash::Hashed(hash)) => {
+                                InconsistentTreeError::RootNotFound(hash)
+                            }
+                            _ => InconsistentTreeError::RootNotFoundNoHash,
+                        };
+                        TrieError::InconsistentTree(Box::new(err))
+                    })?
+            } else {
+                let Some(n) = node
+                    .get_node_checked(db, prefix_nibbles.clone())
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(());
+                };
+                n
             };
             match Arc::make_mut(&mut next_node) {
                 Node::Branch(branch_node) => {
@@ -70,6 +96,7 @@ impl TrieIterator {
                             target_nibbles,
                             child.clone(),
                             new_stack,
+                            strict,
                         )?;
                     }
                     // Because we can't add the branch, we need to add the valid greater children.
@@ -105,6 +132,7 @@ impl TrieIterator {
                                 target_nibbles.clone(),
                                 extension_node.child.clone(),
                                 new_stack,
+                                strict,
                             )
                         }
                     }
@@ -132,6 +160,7 @@ impl TrieIterator {
             target_nibbles,
             root_ref,
             &mut self.stack,
+            strict,
         )?;
         // We add nodes before recursing, so they're backwards.
         self.stack.reverse();

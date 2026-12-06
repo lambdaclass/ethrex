@@ -240,7 +240,12 @@ impl BlockFetcher {
 
     async fn store_batch(&self, batch: &[Block]) -> Result<(), BlockFetcherError> {
         for block in batch.iter() {
-            self.blockchain.add_block(block.clone())?;
+            let mut normalized = block.clone();
+            // Historical based-L2 batches committed on L1 may omit an empty withdrawals list
+            // while setting `withdrawals_root = EMPTY_TRIE_HASH`; normalize at the import
+            // boundary before strict body commitment validation in `add_block`.
+            ethrex_blockchain::normalize_legacy_withdrawals(&mut normalized);
+            self.blockchain.add_block(normalized)?;
 
             let block_hash = block.hash();
 

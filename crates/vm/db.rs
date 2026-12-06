@@ -160,14 +160,22 @@ pub trait VmDatabase: Send + Sync + DynClone {
         ))
     }
 
+    /// Point bytecode lookup that distinguishes an absent hash (`Ok(None)`) from a real
+    /// backing-store failure (`Err(...)`). Backends that can observe absence without failing
+    /// should override this so [`Self::get_account_codes_batch`] can skip absent hashes while
+    /// propagating real I/O or decoding errors.
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        self.get_account_code(code_hash).map(Some)
+    }
+
     /// Batch bytecode lookup, aligned to `code_hashes`. `None` means the hash is absent
     /// from the database, which callers warming a cache treat as nothing to warm rather
-    /// than as failure. Default impl loops `get_account_code`; backends that can amortize
+    /// than as failure. Default impl loops `get_account_code_opt`; backends that can amortize
     /// per-key cost (e.g. rocksdb `multi_get_cf` on the account-codes table) override it.
     fn get_account_codes_batch(&self, code_hashes: &[H256]) -> Result<Vec<Option<Code>>, EvmError> {
         code_hashes
             .iter()
-            .map(|h| self.get_account_code(*h).map(Some))
+            .map(|&h| self.get_account_code_opt(h))
             .collect()
     }
 

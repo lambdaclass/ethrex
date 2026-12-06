@@ -87,7 +87,7 @@ pub use layering::apply_prefix;
 pub use store::{
     AccountUpdatesList, BATCH_COMMIT_THRESHOLD, BackfilledBlock, CONSTRAINED_CODE_CACHE_SIZE,
     CONSTRAINED_MEMORY_MAX_BYTES, CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, DB_COMMIT_THRESHOLD,
-    EngineType, FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget,
+    EngineType, FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, ForkchoiceCommitOutcome,
     MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
     ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT, SafeCommitPauseGuard, StateView, Store, StoreConfig,
     TrieReadContext, UpdateBatch, code_cache_size_for, default_rocksdb_block_cache_size,

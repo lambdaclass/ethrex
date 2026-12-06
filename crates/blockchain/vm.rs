@@ -226,6 +226,20 @@ impl<Inner: VmDatabase + Clone> VmDatabase for OverlaidVmDatabase<Inner> {
         self.inner.get_account_code(code_hash)
     }
 
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Some(Code::default()));
+        }
+        for ov in self.overrides.values() {
+            if let Some((h, code)) = &ov.code
+                && *h == code_hash
+            {
+                return Ok(Some(code.clone()));
+            }
+        }
+        self.inner.get_account_code_opt(code_hash)
+    }
+
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(CodeMetadata { length: 0 });
@@ -438,6 +452,16 @@ impl<Inner: VmDatabase + Clone> VmDatabase for ReplayedVmDatabase<Inner> {
             return Ok(code.clone());
         }
         self.inner.get_account_code(code_hash)
+    }
+
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Some(Code::default()));
+        }
+        if let Some(code) = self.codes.get(&code_hash) {
+            return Ok(Some(code.clone()));
+        }
+        self.inner.get_account_code_opt(code_hash)
     }
 
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
@@ -722,6 +746,16 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
             return Ok(code.clone());
         }
         self.inner.get_account_code(code_hash)
+    }
+
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Some(Code::default()));
+        }
+        if let Some(code) = self.overlay.codes.get(&code_hash) {
+            return Ok(Some(code.clone()));
+        }
+        self.inner.get_account_code_opt(code_hash)
     }
 
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
@@ -1603,6 +1637,15 @@ impl VmDatabase for StoreVmDatabase {
         }
     }
 
+    fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Some(Code::default()));
+        }
+        self.store
+            .get_account_code(code_hash)
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
     fn get_account_codes_batch(&self, code_hashes: &[H256]) -> Result<Vec<Option<Code>>, EvmError> {
         self.get_account_codes_batch_inner(code_hashes, false)
             .map(|(codes, _)| codes)
@@ -1691,6 +1734,9 @@ mod test_mock_db {
                 .get(&code_hash)
                 .cloned()
                 .ok_or_else(|| EvmError::DB(format!("no code for {code_hash:?}")))
+        }
+        fn get_account_code_opt(&self, code_hash: H256) -> Result<Option<Code>, EvmError> {
+            Ok(self.codes.lock().unwrap().get(&code_hash).cloned())
         }
         fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
             self.codes

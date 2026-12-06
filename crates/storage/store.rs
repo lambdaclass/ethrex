@@ -5091,6 +5091,7 @@ impl Store {
                 block_hash: last_block_hash,
                 validated_blocks,
                 expected_reorg_generation,
+                expected_canonical_epoch: commit_depth.map(|_| self.canonical.epoch()),
                 ack: None,
             }))) {
                 let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
@@ -5138,6 +5139,7 @@ impl Store {
                 block_hash: last_block_hash,
                 validated_blocks,
                 expected_reorg_generation,
+                expected_canonical_epoch: commit_depth.map(|_| self.canonical.epoch()),
                 ack: Some(ack_tx),
             }))) {
                 self.pending_trie_roots.clear(last_state_root);
@@ -5482,6 +5484,7 @@ impl Store {
         let persist_trie_cache = store.trie_cache.clone();
         let persist_safe_commit_root = store.safe_commit_root.clone();
         let persist_commits_paused = store.commits_paused.clone();
+        let persist_canonical = store.canonical.clone();
         let persist_trie_commits = store.trie_commits.clone();
         let persist_pending_roots = store.pending_trie_roots.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
@@ -5557,6 +5560,20 @@ impl Store {
                             if persist_commits_paused.load(Ordering::Acquire) > 0 {
                                 return Ok(());
                             }
+                            let effective_commit_depth =
+                                match (bp.commit_depth, bp.expected_canonical_epoch) {
+                                    (Some(_), Some(expected))
+                                        if expected != persist_canonical.epoch() =>
+                                    {
+                                        // Canonical forkchoice moved after this depth-gated block
+                                        // was enqueued (e.g. an Engine FCU promoted a competing
+                                        // branch while FullSync was in flight): fall back to the
+                                        // canonical safe-commit gate instead of firing an
+                                        // unchecked depth commit on the superseded branch.
+                                        None
+                                    }
+                                    (depth, _) => depth,
+                                };
                             commit_trie_if_due(
                                 persist_backend.as_ref(),
                                 &persist_trie_cache,
@@ -5564,7 +5581,8 @@ impl Store {
                                 &persist_fkv_ctl,
                                 Some((&persist_last_computed_fkv, &persist_fkv_complete)),
                                 bp.parent_state_root,
-                                bp.commit_depth,
+                                effective_commit_depth.map(|_| bp.block_hash),
+                                effective_commit_depth,
                                 bp.wait_for_flush,
                             )
                         });
@@ -5595,6 +5613,7 @@ impl Store {
                                 &persist_trie_commits,
                                 &trie,
                                 root,
+                                None,
                                 false,
                             )
                             .inspect_err(|err| error!("commit_to_disk failed: {err}"));
@@ -7019,58 +7038,85 @@ impl Store {
         if state_root == EMPTY_TRIE_HASH || storage_root == EMPTY_TRIE_HASH {
             return Ok(None);
         }
-        // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
-        // and no deep-reorg overlay serves `state_root`.
-        if self.fkv_complete.load(Ordering::Acquire) {
-            let cache = self.gated_snapshot(state_root)?;
-            if !cache.overlay_serves(state_root) {
-                let hashed_key = hash_key_fixed(&storage_key);
-                let mut key = [0u8; 131];
-                for (i, &b) in account_hash.as_bytes().iter().enumerate() {
-                    key[i * 2] = b >> 4;
-                    key[i * 2 + 1] = b & 0x0f;
-                }
-                key[64] = 16;
-                key[65] = 17;
-                for (i, &b) in hashed_key.iter().enumerate() {
-                    key[66 + i * 2] = b >> 4;
-                    key[66 + i * 2 + 1] = b & 0x0f;
-                }
-                key[130] = 16;
-                if let Some(decoded) = cache.get_with(state_root, &key, |bytes| {
-                    if bytes.is_empty() {
-                        Ok(None)
+        // Bind the layer cache, disk snapshot, flat-KV frontier, and completion marker atomically
+        // so deep-reorg reconciliation cannot invalidate flat tables between checking completeness
+        // and reading the slot.
+        let (read_view, cache, last_written, fkv_complete) =
+            match self.try_bind_pinned_reads(state_root, true, &|| false)? {
+                Some(PinnedReadBinding::Flat(view, _)) => (
+                    view.disk,
+                    view.trie_cache,
+                    view.last_written,
+                    view.fkv_complete,
+                ),
+                Some(PinnedReadBinding::EmptyRooted(cache, _)) => (
+                    Arc::new(EmptyReadView) as Arc<dyn StorageReadView>,
+                    cache,
+                    Vec::new(),
+                    false,
+                ),
+                None => {
+                    let cache = self.gated_snapshot(state_root)?;
+                    let disk = self.backend.begin_snapshot_read()?;
+                    let raw_last_written = disk
+                        .get(MISC_VALUES, "last_written".as_bytes())?
+                        .unwrap_or_default();
+                    let fkv_complete = raw_last_written == [0xff];
+                    let last_written = if fkv_complete {
+                        vec![0xff; 64]
                     } else {
-                        U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
-                    }
-                }) {
-                    return decoded;
+                        raw_last_written
+                    };
+                    (disk, cache, last_written, fkv_complete)
                 }
-                let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
-                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
-                    .then(std::time::Instant::now);
-                let mut io_elapsed = None;
-                let _ = self
-                    .backend
-                    .get_pinned_with(STORAGE_FLATKEYVALUE, &key, &mut |bytes| {
-                        if let Some(start) = io_start {
-                            io_elapsed = Some(start.elapsed());
-                        }
-                        if !bytes.is_empty() {
-                            decoded = U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode);
-                        }
-                    })?;
-                if let Some(start) = io_start {
-                    ethrex_common::utils::backend_read_metrics::record_duration(
-                        io_elapsed.unwrap_or_else(|| start.elapsed()),
-                    );
+            };
+
+        let overlay_active = cache.overlay_serves(state_root);
+        // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
+        // in the bound snapshot and no deep-reorg overlay serves `state_root`.
+        if fkv_complete && !overlay_active {
+            let hashed_key = hash_key_fixed(&storage_key);
+            let mut key = [0u8; 131];
+            for (i, &b) in account_hash.as_bytes().iter().enumerate() {
+                key[i * 2] = b >> 4;
+                key[i * 2 + 1] = b & 0x0f;
+            }
+            key[64] = 16;
+            key[65] = 17;
+            for (i, &b) in hashed_key.iter().enumerate() {
+                key[66 + i * 2] = b >> 4;
+                key[66 + i * 2 + 1] = b & 0x0f;
+            }
+            key[130] = 16;
+            if let Some(decoded) = cache.get_with(state_root, &key, |bytes| {
+                if bytes.is_empty() {
+                    Ok(None)
+                } else {
+                    U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
                 }
+            }) {
                 return decoded;
             }
+            let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
+            let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                .then(std::time::Instant::now);
+            let mut io_elapsed = None;
+            let _ = read_view.get_pinned_with(STORAGE_FLATKEYVALUE, &key, &mut |bytes| {
+                if let Some(start) = io_start {
+                    io_elapsed = Some(start.elapsed());
+                }
+                if !bytes.is_empty() {
+                    decoded = U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode);
+                }
+            })?;
+            if let Some(start) = io_start {
+                ethrex_common::utils::backend_read_metrics::record_duration(
+                    io_elapsed.unwrap_or_else(|| start.elapsed()),
+                );
+            }
+            return decoded;
         }
 
-        let cache = self.gated_snapshot(state_root)?;
-        let last_written = self.last_written()?;
         // When FKV is active the real storage root is in the flatkeyvalue store,
         // not in the account's RLP-encoded storage_root field. Use EMPTY_TRIE_HASH
         // so open_storage_trie_shared falls through to the FKV path. While a
@@ -7078,11 +7124,7 @@ impl Store {
         // disk flat-KV may hold stale generator values, so reads must go through
         // the trie (see `TrieWrapper::flatkeyvalue_computed`).
         let use_fkv = Self::flatkeyvalue_computed_with_last_written(account_hash, &last_written)
-            && !cache.overlay_serves(state_root);
-        if !use_fkv && storage_root == EMPTY_TRIE_HASH {
-            return Ok(None);
-        }
-        let read_view = self.backend.begin_read()?;
+            && !overlay_active;
         let storage_root = if use_fkv {
             EMPTY_TRIE_HASH
         } else {
@@ -7211,11 +7253,13 @@ impl Store {
     ///
     /// An update that would write nothing new (see [`Self::forkchoice_update_is_noop`])
     /// skips the write, only signalling the sync status as every update does.
-    /// [`Self::forkchoice_update_locked_with_head`] taking an owned FCU lock guard and optional
-    /// [`SafeCommitPauseGuard`] so callers can run the entire commit, reconciliation arming, and
-    /// safe-commit resume inside a cancellation-safe spawned task.
+    /// Durably commits canonical hashes, head/safe/finalized pointers, and any deep-reorg recovery
+    /// marker while the caller holds [`Self::lock_fcu_owned`]. Returns whether a write actually
+    /// landed (`Committed`) or the update was a no-op (`Noop`), allowing callers to disarm
+    /// pre-commit rollback guards immediately at the durable commit boundary before running
+    /// [`Self::forkchoice_update_post_commit`].
     #[allow(clippy::too_many_arguments)]
-    pub async fn forkchoice_update_owned_with_head(
+    pub async fn forkchoice_update_commit_durable(
         &self,
         _guard: &tokio::sync::OwnedMutexGuard<()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
@@ -7225,9 +7269,8 @@ impl Store {
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
-        safe_commit_pause: Option<SafeCommitPauseGuard>,
-    ) -> Result<(), StoreError> {
-        self.forkchoice_update_serialized_with_head(
+    ) -> Result<ForkchoiceCommitOutcome, StoreError> {
+        self.forkchoice_update_commit_durable_inner(
             new_canonical_blocks,
             head_number,
             head_hash,
@@ -7235,6 +7278,25 @@ impl Store {
             safe,
             finalized,
             reorg_marker,
+        )
+        .await
+    }
+
+    /// Runs the post-commit forkchoice follow-up after [`Self::forkchoice_update_commit_durable`]:
+    /// arms overlay reconciliation (if `has_reorg_marker`), resumes background trie commits, and
+    /// advances/pokes the canonical safe-commit root.
+    pub async fn forkchoice_update_post_commit(
+        &self,
+        _guard: &tokio::sync::OwnedMutexGuard<()>,
+        head_number: BlockNumber,
+        has_reorg_marker: bool,
+        outcome: ForkchoiceCommitOutcome,
+        safe_commit_pause: &mut Option<SafeCommitPauseGuard>,
+    ) -> Result<(), StoreError> {
+        self.forkchoice_update_post_commit_inner(
+            head_number,
+            has_reorg_marker,
+            outcome,
             safe_commit_pause,
         )
         .await
@@ -7252,21 +7314,30 @@ impl Store {
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<(), StoreError> {
-        self.forkchoice_update_serialized_with_head(
-            new_canonical_blocks,
+        let has_reorg_marker = reorg_marker.is_some();
+        let outcome = self
+            .forkchoice_update_commit_durable_inner(
+                new_canonical_blocks,
+                head_number,
+                head_hash,
+                new_head,
+                safe,
+                finalized,
+                reorg_marker,
+            )
+            .await?;
+        let mut no_pause = None;
+        self.forkchoice_update_post_commit_inner(
             head_number,
-            head_hash,
-            new_head,
-            safe,
-            finalized,
-            reorg_marker,
-            None,
+            has_reorg_marker,
+            outcome,
+            &mut no_pause,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn forkchoice_update_serialized_with_head(
+    async fn forkchoice_update_commit_durable_inner(
         &self,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
@@ -7275,8 +7346,7 @@ impl Store {
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
-        mut safe_commit_pause: Option<SafeCommitPauseGuard>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<ForkchoiceCommitOutcome, StoreError> {
         if reorg_marker.is_none()
             && self.forkchoice_update_is_noop(
                 &new_canonical_blocks,
@@ -7286,11 +7356,8 @@ impl Store {
                 finalized,
             )
         {
-            if let Some(guard) = safe_commit_pause.as_mut() {
-                guard.disarm_and_restore();
-            }
             self.notify_sync_status_changed();
-            return Ok(());
+            return Ok(ForkchoiceCommitOutcome::Noop);
         }
         // Updates first the latest_block_header to avoid nonce inconsistencies #3927.
         // Snapshot the previous header so we can roll the cache back if the DB
@@ -7318,11 +7385,27 @@ impl Store {
         self.canonical
             .set_committed_head(head_number, head_hash, epoch);
         self.notify_sync_status_changed();
+        Ok(ForkchoiceCommitOutcome::Committed)
+    }
+
+    async fn forkchoice_update_post_commit_inner(
+        &self,
+        head_number: BlockNumber,
+        has_reorg_marker: bool,
+        outcome: ForkchoiceCommitOutcome,
+        safe_commit_pause: &mut Option<SafeCommitPauseGuard>,
+    ) -> Result<(), StoreError> {
+        if matches!(outcome, ForkchoiceCommitOutcome::Noop) {
+            if let Some(guard) = safe_commit_pause.as_mut() {
+                guard.disarm_and_restore();
+            }
+            return Ok(());
+        }
 
         // Deep-reorg marker + new canonical hashes are now durably committed on disk: arm
         // overlay-backed reconciliation BEFORE resuming commits and advancing `safe_commit_root`
         // so reconciliation always observes the published new canonical chain.
-        if reorg_marker.is_some() {
+        if has_reorg_marker {
             self.arm_overlay_reconciliation_async().await?;
         }
 
@@ -7504,55 +7587,83 @@ impl Store {
         if state_root == EMPTY_TRIE_HASH {
             return Ok(None);
         }
-        // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
-        // and no deep-reorg overlay serves `state_root`.
-        if self.fkv_complete.load(Ordering::Acquire) {
-            let cache = self.gated_snapshot(state_root)?;
-            if !cache.overlay_serves(state_root) {
-                let hashed_address = hash_address_fixed(&address);
-                let mut key = [0u8; 65];
-                for (i, &b) in hashed_address.as_bytes().iter().enumerate() {
-                    key[i * 2] = b >> 4;
-                    key[i * 2 + 1] = b & 0x0f;
-                }
-                key[64] = 16;
-                if let Some(decoded) = cache.get_with(state_root, &key, |bytes| {
-                    if bytes.is_empty() {
-                        Ok(None)
+        // Bind the layer cache, disk snapshot, flat-KV frontier, and completion marker atomically
+        // so deep-reorg reconciliation cannot invalidate flat tables between checking completeness
+        // and reading the account.
+        let (read_view, cache, last_written, fkv_complete) =
+            match self.try_bind_pinned_reads(state_root, true, &|| false)? {
+                Some(PinnedReadBinding::Flat(view, _)) => (
+                    view.disk,
+                    view.trie_cache,
+                    view.last_written,
+                    view.fkv_complete,
+                ),
+                Some(PinnedReadBinding::EmptyRooted(cache, _)) => (
+                    Arc::new(EmptyReadView) as Arc<dyn StorageReadView>,
+                    cache,
+                    Vec::new(),
+                    false,
+                ),
+                None => {
+                    let cache = self.gated_snapshot(state_root)?;
+                    let disk = self.backend.begin_snapshot_read()?;
+                    let raw_last_written = disk
+                        .get(MISC_VALUES, "last_written".as_bytes())?
+                        .unwrap_or_default();
+                    let fkv_complete = raw_last_written == [0xff];
+                    let last_written = if fkv_complete {
+                        vec![0xff; 64]
                     } else {
-                        AccountState::decode(bytes)
-                            .map(Some)
-                            .map_err(StoreError::RLPDecode)
-                    }
-                }) {
-                    return decoded;
+                        raw_last_written
+                    };
+                    (disk, cache, last_written, fkv_complete)
                 }
-                let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
-                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
-                    .then(std::time::Instant::now);
-                let mut io_elapsed = None;
-                let _ = self
-                    .backend
-                    .get_pinned_with(ACCOUNT_FLATKEYVALUE, &key, &mut |bytes| {
-                        if let Some(start) = io_start {
-                            io_elapsed = Some(start.elapsed());
-                        }
-                        if !bytes.is_empty() {
-                            decoded = AccountState::decode(bytes)
-                                .map(Some)
-                                .map_err(StoreError::RLPDecode);
-                        }
-                    })?;
-                if let Some(start) = io_start {
-                    ethrex_common::utils::backend_read_metrics::record_duration(
-                        io_elapsed.unwrap_or_else(|| start.elapsed()),
-                    );
+            };
+
+        // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
+        // in the bound snapshot and no deep-reorg overlay serves `state_root`.
+        if fkv_complete && !cache.overlay_serves(state_root) {
+            let hashed_address = hash_address_fixed(&address);
+            let mut key = [0u8; 65];
+            for (i, &b) in hashed_address.as_bytes().iter().enumerate() {
+                key[i * 2] = b >> 4;
+                key[i * 2 + 1] = b & 0x0f;
+            }
+            key[64] = 16;
+            if let Some(decoded) = cache.get_with(state_root, &key, |bytes| {
+                if bytes.is_empty() {
+                    Ok(None)
+                } else {
+                    AccountState::decode(bytes)
+                        .map(Some)
+                        .map_err(StoreError::RLPDecode)
                 }
+            }) {
                 return decoded;
             }
+            let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
+            let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                .then(std::time::Instant::now);
+            let mut io_elapsed = None;
+            let _ = read_view.get_pinned_with(ACCOUNT_FLATKEYVALUE, &key, &mut |bytes| {
+                if let Some(start) = io_start {
+                    io_elapsed = Some(start.elapsed());
+                }
+                if !bytes.is_empty() {
+                    decoded = AccountState::decode(bytes)
+                        .map(Some)
+                        .map_err(StoreError::RLPDecode);
+                }
+            })?;
+            if let Some(start) = io_start {
+                ethrex_common::utils::backend_read_metrics::record_duration(
+                    io_elapsed.unwrap_or_else(|| start.elapsed()),
+                );
+            }
+            return decoded;
         }
 
-        let state_trie = self.open_state_trie(state_root)?;
+        let state_trie = self.open_state_trie_shared(state_root, read_view, cache, last_written)?;
         self.get_account_state_from_trie(&state_trie, address)
     }
 
@@ -9534,6 +9645,72 @@ impl Store {
     ///
     /// Errors abort the swap: if overlay construction fails (missing entry,
     /// hash mismatch, decode error), the existing layer cache is left intact.
+    /// Like [`Self::install_overlay_for_reorg`], taking an owned `expected_hashes` map and
+    /// bounding the lock/enqueue wait to `enqueue_timeout`. Returns `Ok(false)` if the persist
+    /// worker could not accept the command before `enqueue_timeout` (zero side effects), or
+    /// `Ok(true)` once the overlay has been installed on the persist worker.
+    pub fn install_overlay_for_reorg_owned(
+        &self,
+        from_block: BlockNumber,
+        to_block: BlockNumber,
+        expected_hashes: HashMap<BlockNumber, H256>,
+        enqueue_timeout: std::time::Duration,
+    ) -> Result<bool, StoreError> {
+        let deadline = std::time::Instant::now() + enqueue_timeout;
+        let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
+        let mut msg = Some(PersistMessage::InstallOverlay {
+            from_block,
+            to_block,
+            expected_hashes,
+            reconciliation_armed: false,
+            ack: ack_tx,
+        });
+        // Hold `persist_tx` across send + ack so every earlier queued commit/block drains on
+        // the persist worker before overlay construction, no concurrent `apply_updates` can
+        // stage or enqueue under the old `reorg_generation`, and the persist worker remains
+        // the sole mutator of `trie_cache`.
+        let _guard = loop {
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            match self.persist_tx.try_lock() {
+                Ok(guard) => {
+                    let Some(tx) = guard.as_ref() else {
+                        return Err(StoreError::Custom(
+                            "install_overlay_for_reorg: persist worker is shut down".to_string(),
+                        ));
+                    };
+                    let pending = msg.take().expect("install overlay message present");
+                    match tx.try_send(pending) {
+                        Ok(()) => break guard,
+                        Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                            msg = Some(returned);
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            return Err(StoreError::Custom(
+                                "install_overlay_for_reorg: persist worker disconnected"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(StoreError::LockError),
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
+        };
+        ack_rx.recv().map_err(|e| {
+            StoreError::Custom(format!(
+                "install_overlay_for_reorg: persist worker ack failed: {e}"
+            ))
+        })??;
+        Ok(true)
+    }
+
     pub fn install_overlay_for_reorg(
         &self,
         from_block: BlockNumber,
@@ -9618,7 +9795,8 @@ impl Store {
 
     /// Drains every earlier queued `Block` and `Commit` on the persist worker within a single
     /// wall-clock deadline covering mutex acquisition, channel enqueueing, and worker ack.
-    /// Returns `Ok(true)` if the barrier completed within `timeout`, or `Ok(false)` on timeout.
+    /// Returns `Ok(true)` ONLY when the persist worker explicitly acknowledged the barrier within
+    /// `timeout`, or `Ok(false)` on timeout or if the persist worker is shutting down/disconnected.
     pub fn wait_for_persist_barrier_timeout(
         &self,
         timeout: std::time::Duration,
@@ -9634,7 +9812,7 @@ impl Store {
             match self.persist_tx.try_lock() {
                 Ok(guard) => {
                     let Some(tx) = guard.as_ref() else {
-                        return Ok(true);
+                        return Ok(false);
                     };
                     let pending = msg.take().expect("barrier message present");
                     match tx.try_send(pending) {
@@ -9643,7 +9821,7 @@ impl Store {
                             msg = Some(returned);
                         }
                         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                            return Ok(true);
+                            return Ok(false);
                         }
                     }
                 }
@@ -9662,8 +9840,10 @@ impl Store {
         }
         match ack_rx.recv_timeout(remaining) {
             Ok(()) => Ok(true),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(false),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(true),
+            Err(
+                std::sync::mpsc::RecvTimeoutError::Timeout
+                | std::sync::mpsc::RecvTimeoutError::Disconnected,
+            ) => Ok(false),
         }
     }
 
@@ -9686,6 +9866,7 @@ impl Store {
         Ok(SafeCommitPauseGuard {
             safe_commit_root: self.safe_commit_root.clone(),
             commits_paused: self.commits_paused.clone(),
+            persist_tx: self.persist_tx.clone(),
             saved,
             restore_on_drop: true,
             pause_active: true,
@@ -10425,7 +10606,20 @@ struct BlockPersist {
     /// `trie_cache.reorg_generation()` has moved past `gen` (a deep-reorg overlay swap/abort
     /// superseded this payload's parent).
     expected_reorg_generation: Option<u64>,
+    /// If `Some(epoch)`, recorded when `commit_depth` was set; if canonical forkchoice advances
+    /// past `epoch` before the persist worker commits, the unchecked depth gate falls back to
+    /// the canonical safe-commit gate.
+    expected_canonical_epoch: Option<u64>,
     ack: Option<std::sync::mpsc::SyncSender<Result<(), StoreError>>>,
+}
+
+/// Outcome of [`Store::forkchoice_update_commit_durable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkchoiceCommitOutcome {
+    /// Canonical tables were already at the requested head/safe/finalized; nothing was written.
+    Noop,
+    /// Canonical tables (and any deep-reorg recovery marker) were durably written to disk.
+    Committed,
 }
 
 /// Messages for the persist worker. `Ping(ack)` is the idle handshake for
@@ -10733,23 +10927,42 @@ fn collect_flat_storage_leaf_nibbles_with_overlay(
 pub struct SafeCommitPauseGuard {
     safe_commit_root: Arc<RwLock<H256>>,
     commits_paused: Arc<std::sync::atomic::AtomicUsize>,
+    persist_tx: Arc<Mutex<Option<SyncSender<PersistMessage>>>>,
     saved: H256,
     restore_on_drop: bool,
     pause_active: bool,
 }
 
 impl SafeCommitPauseGuard {
+    fn reschedule_safe_commit(&self) {
+        let root = self
+            .safe_commit_root
+            .read()
+            .ok()
+            .map(|g| *g)
+            .unwrap_or_else(H256::zero);
+        if !root.is_zero()
+            && let Ok(guard) = self.persist_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.try_send(PersistMessage::Commit(root));
+        }
+    }
+
     /// Resumes background commits and prevents restoring the old safe-commit root once the new
     /// canonical chain has been committed.
     pub fn disarm(&mut self) {
         self.restore_on_drop = false;
         if self.pause_active {
             self.pause_active = false;
-            self.commits_paused.fetch_sub(1, Ordering::AcqRel);
+            if self.commits_paused.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.reschedule_safe_commit();
+            }
         }
     }
 
-    /// Resumes background commits and restores the saved safe-commit root (used on no-op FCU).
+    /// Resumes background commits and restores the saved safe-commit root (used on no-op FCU),
+    /// rescheduling any commit that may have been skipped while paused.
     pub fn disarm_and_restore(&mut self) {
         if self.restore_on_drop {
             self.restore_on_drop = false;
@@ -10761,7 +10974,9 @@ impl SafeCommitPauseGuard {
         }
         if self.pause_active {
             self.pause_active = false;
-            self.commits_paused.fetch_sub(1, Ordering::AcqRel);
+            if self.commits_paused.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.reschedule_safe_commit();
+            }
         }
     }
 }
@@ -10776,7 +10991,9 @@ impl Drop for SafeCommitPauseGuard {
         }
         if self.pause_active {
             self.pause_active = false;
-            self.commits_paused.fetch_sub(1, Ordering::AcqRel);
+            if self.commits_paused.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.reschedule_safe_commit();
+            }
         }
     }
 }
@@ -11026,7 +11243,7 @@ struct PinnedState {
     /// Whether `(read_view, cache, last_written)` was bound via `bind_flat_reads` and is
     /// therefore proven consistent for direct flat-KV reads (both point and batch).
     flat_bound: bool,
-    /// Snapshot of `Store::fkv_complete` observed before `read_view` was opened.
+    /// Whether flat-KV was complete in the bound `read_view` snapshot.
     fkv_complete: bool,
     state_trie: Trie,
     /// The reads made through a recent head's pinned state, kept for the views that share
@@ -11747,6 +11964,43 @@ fn read_u64_be_misc(
     }
 }
 
+/// Walks immutable block headers backward from `tip_hash` to collect `(block_hash,
+/// parent_state_root, state_root)` transitions for the imported branch down to the persisted disk
+/// base (or active overlay pivot). Used by depth-gated commits flushing ahead of published
+/// forkchoice so height-shifted or converging transitions select the imported branch's exact
+/// ancestry instead of an earlier cached sibling.
+fn collect_target_transitions(
+    read_view: &dyn StorageReadView,
+    trie: &TrieLayerCache,
+    tip_hash: BlockHash,
+    stop_root: Option<H256>,
+) -> Result<HashMap<BlockNumber, (BlockHash, H256, H256)>, StoreError> {
+    let mut transitions = HashMap::new();
+    let max_steps = trie.layer_count().saturating_add(4096);
+    let mut cursor = tip_hash;
+    for _ in 0..max_steps {
+        let Some(hdr) = read_header_from_view(read_view, cursor)? else {
+            break;
+        };
+        let parent_root = if hdr.number == 0 {
+            EMPTY_TRIE_HASH
+        } else {
+            let Some(parent_hdr) = read_header_from_view(read_view, hdr.parent_hash)? else {
+                break;
+            };
+            parent_hdr.state_root
+        };
+        transitions.insert(hdr.number, (cursor, parent_root, hdr.state_root));
+        if hdr.number == 0
+            || (stop_root.is_some_and(|stop| parent_root == stop) && !trie.has_layer(parent_root))
+        {
+            break;
+        }
+        cursor = hdr.parent_hash;
+    }
+    Ok(transitions)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_trie_if_due(
     backend: &dyn StorageBackend,
@@ -11755,6 +12009,7 @@ fn commit_trie_if_due(
     fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
     fkv_state: Option<(&RwLock<Vec<u8>>, &std::sync::atomic::AtomicBool)>,
     parent_state_root: H256,
+    target_block_hash: Option<BlockHash>,
     commit_depth: Option<usize>,
     is_batch: bool,
 ) -> Result<(), StoreError> {
@@ -11764,7 +12019,33 @@ fn commit_trie_if_due(
         .clone();
     // Phase 2 + 3: flush and prune the committable backlog.
     let commitable = match commit_depth {
-        Some(depth) => trie.get_commitable_by_depth(parent_state_root, depth),
+        Some(depth) => {
+            if trie.layer_count() < depth {
+                None
+            } else if let Some(tip_hash) = target_block_hash {
+                let read_view = backend.begin_read()?;
+                let stop_root = if let Some(ov) = trie.overlay() {
+                    Some(ov.serves_root())
+                } else if read_view.get(ACCOUNT_TRIE_NODES, &[])?.is_some() {
+                    Some(disk_state_root(read_view.as_ref())?)
+                } else {
+                    None
+                };
+                let target_transitions =
+                    collect_target_transitions(read_view.as_ref(), &trie, tip_hash, stop_root)?;
+                trie.get_commitable_by_depth_with_ancestry(
+                    parent_state_root,
+                    depth,
+                    |num, parent, post| {
+                        target_transitions
+                            .get(&num)
+                            .is_some_and(|&(_, tp, tr)| tp == parent && tr == post)
+                    },
+                )
+            } else {
+                trie.get_commitable_by_depth(parent_state_root, depth)
+            }
+        }
         None => trie.get_commitable(parent_state_root),
     };
     let Some(root) = commitable else {
@@ -11772,7 +12053,15 @@ fn commit_trie_if_due(
         return Ok(());
     };
     commit_to_disk_inner(
-        backend, fkv_ctl, fkv_state, trie_cache, commits, &trie, root, is_batch,
+        backend,
+        fkv_ctl,
+        fkv_state,
+        trie_cache,
+        commits,
+        &trie,
+        root,
+        target_block_hash,
+        is_batch,
     )
 }
 
@@ -11796,8 +12085,45 @@ fn commit_to_disk(
     is_batch: bool,
 ) -> Result<(), StoreError> {
     commit_to_disk_inner(
-        backend, fkv_ctl, None, trie_cache, commits, trie, root, is_batch,
+        backend, fkv_ctl, None, trie_cache, commits, trie, root, None, is_batch,
     )
+}
+
+/// RAII guard ensuring every [`FKVGeneratorControlMessage::Stop`] sent before a disk trie commit
+/// is paired with [`FKVGeneratorControlMessage::Continue`] or [`FKVGeneratorControlMessage::Restart`]
+/// on all exit paths (including early `?` errors).
+struct FkvPauseGuard<'a> {
+    fkv_ctl: &'a SyncSender<FKVGeneratorControlMessage>,
+    active: bool,
+}
+
+impl<'a> FkvPauseGuard<'a> {
+    fn pause(fkv_ctl: &'a SyncSender<FKVGeneratorControlMessage>) -> Self {
+        // Ignore the error, if the channel is closed it means there is no worker to notify.
+        let _ = fkv_ctl.send(FKVGeneratorControlMessage::Stop);
+        Self {
+            fkv_ctl,
+            active: true,
+        }
+    }
+
+    fn restart(mut self) {
+        self.active = false;
+        let _ = self.fkv_ctl.send(FKVGeneratorControlMessage::Restart);
+    }
+
+    fn resume(mut self) {
+        self.active = false;
+        let _ = self.fkv_ctl.send(FKVGeneratorControlMessage::Continue);
+    }
+}
+
+impl Drop for FkvPauseGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.fkv_ctl.send(FKVGeneratorControlMessage::Continue);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11809,6 +12135,7 @@ fn commit_to_disk_inner(
     commits: &TrieCommits,
     trie: &Arc<TrieLayerCache>,
     root: H256,
+    target_block_hash: Option<BlockHash>,
     is_batch: bool,
 ) -> Result<(), StoreError> {
     // `root` need not have a layer: the forkchoice `PersistMessage::Commit(root)` path
@@ -11841,8 +12168,8 @@ fn commit_to_disk_inner(
     }
 
     // Stop the flat-key-value generator thread, as the underlying trie is about to change.
-    // Ignore the error, if the channel is closed it means there is no worker to notify.
-    let _ = fkv_ctl.send(FKVGeneratorControlMessage::Stop);
+    // The RAII guard guarantees `Continue` is sent if any subsequent fallible step exits early.
+    let fkv_pause = FkvPauseGuard::pause(fkv_ctl);
 
     // RCU to remove the bottom layer: update step needs to happen after disk layer is updated.
     let mut trie_mut = (**trie).clone();
@@ -11885,7 +12212,29 @@ fn commit_to_disk_inner(
         None
     };
 
+    let disk_root_opt = if read_view.get(ACCOUNT_TRIE_NODES, &[])?.is_some() {
+        Some(disk_state_root(read_view.as_ref())?)
+    } else {
+        None
+    };
+    let target_transitions = if let Some(tip_hash) = target_block_hash {
+        let stop_root = overlay_for_reconciliation
+            .as_ref()
+            .map(|ov| ov.serves_root())
+            .or(disk_root_opt);
+        collect_target_transitions(read_view.as_ref(), trie, tip_hash, stop_root)?
+    } else {
+        HashMap::new()
+    };
+
     let matches_canonical = |block_number: BlockNumber, parent_root: H256, post_root: H256| {
+        if !target_transitions.is_empty() {
+            return target_transitions.get(&block_number).is_some_and(
+                |&(_, target_parent, target_post)| {
+                    target_parent == parent_root && target_post == post_root
+                },
+            );
+        }
         matches!(
             read_canonical_transition_from_view(read_view.as_ref(), block_number),
             Ok(Some((_, canon_parent, canon_post)))
@@ -11909,12 +12258,11 @@ fn commit_to_disk_inner(
     };
 
     // `commit_with_canonical` removes the committed layer(s) and returns one `CommittedLayer`
-    // per block in oldest-first order, selecting the canonical branch when converging branches
-    // share a post-state root.
+    // per block in oldest-first order, selecting the canonical branch (or depth-gated target
+    // branch) when converging or height-shifted branches share a post-state root.
     let committed_layers = trie_mut
         .commit_with_canonical(root, matches_canonical)
         .ok_or_else(|| {
-            let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
             StoreError::Custom(format!(
                 "trie layer for state root {root:?} disappeared between the has_layer check and \
                  commit (layers={}, is_batch={is_batch}): the TrieLayerCache clone lost the layer \
@@ -11927,7 +12275,6 @@ fn commit_to_disk_inner(
         if committed_layers.len() != 1
             || committed_layers[0].parent_state_root != overlay.serves_root()
         {
-            let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
             return Err(StoreError::Custom(format!(
                 "overlay-backed reconciliation rejected: expected single bottom layer parented at \
                  pivot root {:?}, got {} layer(s) with bottom parent {:?}",
@@ -11936,18 +12283,16 @@ fn commit_to_disk_inner(
                 committed_layers.first().map(|l| l.parent_state_root),
             )));
         }
-    } else if !is_batch && read_view.get(ACCOUNT_TRIE_NODES, &[])?.is_some() {
-        let current_disk_root = disk_state_root(read_view.as_ref())?;
-        if let Some(oldest) = committed_layers.first()
-            && oldest.parent_state_root != current_disk_root
-        {
-            let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
-            return Err(StoreError::Custom(format!(
-                "trie commit rejected: oldest layer at height {} expects parent root {:?}, \
-                 but disk holds {:?}",
-                oldest.block_number, oldest.parent_state_root, current_disk_root,
-            )));
-        }
+    } else if !is_batch
+        && let Some(current_disk_root) = disk_root_opt
+        && let Some(oldest) = committed_layers.first()
+        && oldest.parent_state_root != current_disk_root
+    {
+        return Err(StoreError::Custom(format!(
+            "trie commit rejected: oldest layer at height {} expects parent root {:?}, \
+             but disk holds {:?}",
+            oldest.block_number, oldest.parent_state_root, current_disk_root,
+        )));
     }
 
     // Reconciliation: overlay entries the new chain has NOT rewritten must be
@@ -12011,21 +12356,26 @@ fn commit_to_disk_inner(
     // A follow-up could batch these via `multi_get_cf` if profiling shows it's significant.
     let mut overlay: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
 
-    // Track the highest journaled block height so ordinary commits can fill verified canonical
-    // root-preserving (no-op) blocks between committed transitions, keeping `STATE_HISTORY`
-    // contiguous for later deep-reorg unwinds.
-    let mut last_journaled_height: Option<BlockNumber> = if overlay_for_reconciliation.is_some() {
-        None
-    } else {
-        match read_view.last_key(STATE_HISTORY)? {
-            Some(key) if key.len() == 8 => {
-                let mut buf = [0u8; 8];
-                buf.copy_from_slice(&key);
-                Some(BlockNumber::from_be_bytes(buf))
+    // Track the highest journaled block `(height, hash)` so ordinary commits can fill verified
+    // root-preserving (no-op) blocks between committed transitions ONLY when the parent-hash walk
+    // joins back to the preceding journal entry's exact block hash.
+    let mut last_journaled: Option<(BlockNumber, BlockHash)> =
+        if overlay_for_reconciliation.is_some() {
+            None
+        } else {
+            match read_view.last_key(STATE_HISTORY)? {
+                Some(key) if key.len() == 8 => {
+                    let mut buf = [0u8; 8];
+                    buf.copy_from_slice(&key);
+                    let h = BlockNumber::from_be_bytes(buf);
+                    let prev_hash = read_view
+                        .get(STATE_HISTORY, &key)?
+                        .and_then(|bytes| JournalEntry::decode_block_hash(&bytes).ok());
+                    prev_hash.map(|hash| (h, hash))
+                }
+                _ => None,
             }
-            _ => None,
-        }
-    };
+        };
     let mut invalidate_fkv_after_commit = false;
     let mut max_incomplete_journal_height = incomplete_journal_upto;
 
@@ -12310,7 +12660,13 @@ fn commit_to_disk_inner(
             // Verify the canonical header and its parent directly from `read_view` (independent of
             // the bounded `validated_blocks` cache) so the canonical sibling's hash is always
             // recorded in `STATE_HISTORY` when its exact transition matches.
-            let entry_block_hash =
+            let entry_block_hash = if let Some(&(target_hash, target_parent, target_post)) =
+                target_transitions.get(&layer.block_number)
+                && target_parent == layer.parent_state_root
+                && target_post == layer.state_root
+            {
+                target_hash
+            } else {
                 match read_canonical_transition_from_view(read_view.as_ref(), layer.block_number) {
                     Ok(Some((canonical_hash, canon_parent, canon_post)))
                         if canon_parent == layer.parent_state_root
@@ -12323,14 +12679,16 @@ fn commit_to_disk_inner(
                         result = Err(err);
                         break 'layers;
                     }
-                };
+                }
+            };
 
             // Fill any verified root-preserving (no-op) heights between the previous journaled
             // block and `layer.block_number` by walking parent hashes backward from
-            // `entry_block_hash`. Walking immutable headers works for both canonical commits and
-            // depth-gated imports flushing ahead of the recorded canonical head, keeping
-            // `STATE_HISTORY` contiguous for later deep-reorg unwinds.
-            if let Some(prev_h) = last_journaled_height
+            // `entry_block_hash` and verifying the walk joins back to `prev_hash`. Walking
+            // immutable headers works for both canonical commits and depth-gated imports flushing
+            // ahead of the recorded canonical head, keeping `STATE_HISTORY` contiguous for later
+            // deep-reorg unwinds without ever stitching sibling branches together.
+            if let Some((prev_h, prev_hash)) = last_journaled
                 && layer.block_number > prev_h.saturating_add(1)
             {
                 let mut verified_noops: Vec<(BlockNumber, BlockHash)> = Vec::new();
@@ -12377,7 +12735,7 @@ fn commit_to_disk_inner(
                         }
                     }
                 }
-                if all_verified {
+                if all_verified && next_parent_hash == Some(prev_hash) {
                     for (noop_height, noop_hash) in verified_noops.into_iter().rev() {
                         let noop_entry = JournalEntry {
                             block_hash: noop_hash,
@@ -12414,7 +12772,7 @@ fn commit_to_disk_inner(
             if result.is_err() {
                 break 'layers;
             }
-            last_journaled_height = Some(layer.block_number);
+            last_journaled = Some((layer.block_number, entry_block_hash));
             if !fkv_was_complete {
                 max_incomplete_journal_height = Some(
                     max_incomplete_journal_height
@@ -12465,10 +12823,10 @@ fn commit_to_disk_inner(
                 *guard = vec![0u8; 64];
             }
         }
-        let _ = fkv_ctl.send(FKVGeneratorControlMessage::Restart);
+        fkv_pause.restart();
     } else {
-        // We want to send this message even if there was an error during the batch write
-        let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
+        // Send `Continue` even if there was an error during the batch write.
+        fkv_pause.resume();
     }
     result?;
 
@@ -12569,6 +12927,8 @@ fn flatkeyvalue_generator(
             .get(0..64)
             .map(|v| Nibbles::from_hex(v.to_vec()))
             .unwrap_or_default();
+        let last_written_account_hash = (last_written_account.len() == 64)
+            .then(|| H256::from_slice(&last_written_account.to_bytes()));
         let mut last_written_storage = last_written
             .get(66..130)
             .map(|v| Nibbles::from_hex(v.to_vec()))
@@ -12587,71 +12947,77 @@ fn flatkeyvalue_generator(
             state_root,
         )
         .into_iter();
-        if last_written_account > Nibbles::default() {
-            iter.advance(last_written_account.to_bytes())?;
-        }
-        let res = iter.try_for_each(|(path, node)| -> Result<(), StoreError> {
-            let Node::Leaf(node) = node else {
-                return Ok(());
-            };
-            let account_state = AccountState::decode(&node.value)?;
-            let account_hash = H256::from_slice(&path.to_bytes());
-            write_txn.put(MISC_VALUES, "last_written".as_bytes(), path.as_ref())?;
-            write_txn.put(ACCOUNT_FLATKEYVALUE, path.as_ref(), &node.value)?;
-            ctr += 1;
-            if ctr > 10_000 {
-                #[cfg(any(test, feature = "testing"))]
-                let detail = || format!("frontier={}", hex_bytes(path.as_ref()));
-                crash_point!(FlatKeyValueBeforeWrite, None, detail);
-                write_txn.commit()?;
-                crash_point!(FlatKeyValueAfterWrite, None, detail);
-                write_txn = backend.begin_write()?;
-                *last_computed_fkv
-                    .write()
-                    .map_err(|_| StoreError::LockError)? = path.as_ref().to_vec();
-                ctr = 0;
+        let res: Result<(), StoreError> = (|| {
+            if last_written_account > Nibbles::default() {
+                iter.try_advance(last_written_account.to_bytes())?;
             }
-
-            let mut iter_inner = Trie::open(
-                Box::new(BackendTrieDB::new_for_account_storage_with_view(
-                    backend.clone(),
-                    read_tx.clone(),
-                    account_hash,
-                    path.as_ref().to_vec(),
-                )?),
-                account_state.storage_root,
-            )
-            .into_iter();
-            if last_written_storage > Nibbles::default() {
-                iter_inner.advance(last_written_storage.to_bytes())?;
-                last_written_storage = Nibbles::default();
-            }
-            iter_inner.try_for_each(|(path, node)| -> Result<(), StoreError> {
+            while let Some((path, node)) = iter.try_next()? {
                 let Node::Leaf(node) = node else {
-                    return Ok(());
+                    continue;
                 };
-                let key = apply_prefix(Some(account_hash), path);
-                write_txn.put(MISC_VALUES, "last_written".as_bytes(), key.as_ref())?;
-                write_txn.put(STORAGE_FLATKEYVALUE, key.as_ref(), &node.value)?;
+                let account_state = AccountState::decode(&node.value)?;
+                let account_hash = H256::from_slice(&path.to_bytes());
+                write_txn.put(MISC_VALUES, "last_written".as_bytes(), path.as_ref())?;
+                write_txn.put(ACCOUNT_FLATKEYVALUE, path.as_ref(), &node.value)?;
                 ctr += 1;
                 if ctr > 10_000 {
                     #[cfg(any(test, feature = "testing"))]
-                    let detail = || format!("frontier={}", hex_bytes(key.as_ref()));
+                    let detail = || format!("frontier={}", hex_bytes(path.as_ref()));
                     crash_point!(FlatKeyValueBeforeWrite, None, detail);
                     write_txn.commit()?;
                     crash_point!(FlatKeyValueAfterWrite, None, detail);
                     write_txn = backend.begin_write()?;
                     *last_computed_fkv
                         .write()
-                        .map_err(|_| StoreError::LockError)? = key.into_vec();
+                        .map_err(|_| StoreError::LockError)? = path.as_ref().to_vec();
                     ctr = 0;
                 }
+
+                let mut iter_inner = Trie::open(
+                    Box::new(BackendTrieDB::new_for_account_storage_with_view(
+                        backend.clone(),
+                        read_tx.clone(),
+                        account_hash,
+                        path.as_ref().to_vec(),
+                    )?),
+                    account_state.storage_root,
+                )
+                .into_iter();
+                if last_written_storage > Nibbles::default() {
+                    // Apply the saved storage cursor ONLY when resuming on the exact account it
+                    // belonged to; if that account was deleted while paused, start the next
+                    // account from slot 0 so none of its slots are skipped.
+                    if last_written_account_hash == Some(account_hash) {
+                        iter_inner.try_advance(last_written_storage.to_bytes())?;
+                    }
+                    last_written_storage = Nibbles::default();
+                }
+                while let Some((slot_path, slot_node)) = iter_inner.try_next()? {
+                    let Node::Leaf(node) = slot_node else {
+                        continue;
+                    };
+                    let key = apply_prefix(Some(account_hash), slot_path);
+                    write_txn.put(MISC_VALUES, "last_written".as_bytes(), key.as_ref())?;
+                    write_txn.put(STORAGE_FLATKEYVALUE, key.as_ref(), &node.value)?;
+                    ctr += 1;
+                    if ctr > 10_000 {
+                        #[cfg(any(test, feature = "testing"))]
+                        let detail = || format!("frontier={}", hex_bytes(key.as_ref()));
+                        crash_point!(FlatKeyValueBeforeWrite, None, detail);
+                        write_txn.commit()?;
+                        crash_point!(FlatKeyValueAfterWrite, None, detail);
+                        write_txn = backend.begin_write()?;
+                        *last_computed_fkv
+                            .write()
+                            .map_err(|_| StoreError::LockError)? = key.into_vec();
+                        ctr = 0;
+                    }
+                    fkv_check_for_stop_msg(control_rx)?;
+                }
                 fkv_check_for_stop_msg(control_rx)?;
-                Ok(())
-            })?;
-            fkv_check_for_stop_msg(control_rx)?;
+            }
             Ok(())
-        });
+        })();
         match res {
             Err(StoreError::PivotChanged) => {
                 match control_rx.recv() {
