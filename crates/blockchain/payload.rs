@@ -1120,6 +1120,15 @@ impl Blockchain {
 
             match self.apply_tx_to_payload(head_tx, context) {
                 Ok(()) => txs.shift()?,
+                // A failure of this node (a database read) says nothing about the tx, and
+                // it can leave the shared state half applied: a regular tx's sender debit
+                // and nonce increment are not rolled back when execution fails after
+                // preparation. The payload cannot be trusted, so the build stops; the tx
+                // stays pooled.
+                Err(e) if is_local_failure(&e) => {
+                    warn!("Aborting the payload build on a local failure: {e}");
+                    return Err(e);
+                }
                 Err(e) => {
                     // Frame-tx failures are deterministic (signatures bind the
                     // whole tx) EXCEPT nonce mismatches, which are transient
@@ -1135,11 +1144,7 @@ impl Blockchain {
                     // pooled lets it re-occupy the sender's queue head on every
                     // build and starve that sender's other txs indefinitely.
                     // Evict those too.
-                    // A failure of this node (a database read) says nothing about
-                    // the transaction either way: keep it for a later build.
-                    let evict = if is_local_failure(&e) {
-                        false
-                    } else if is_frame {
+                    let evict = if is_frame {
                         !is_nonce_mismatch(&e)
                     } else {
                         is_deterministic_invalid(&e)
@@ -1499,7 +1504,7 @@ impl Blockchain {
 /// `TransactionQueue` feeds the lowest pooled nonce without comparing to the
 /// account nonce, so the tx becomes valid once earlier nonces are included.
 /// Whether a tx failed because of this node (its database, its machinery) rather than
-/// anything about the tx. Such a tx is kept pooled: it may execute on the next build.
+/// anything about the tx. Such a failure aborts the build and keeps the tx pooled.
 fn is_local_failure(e: &ChainError) -> bool {
     match e {
         ChainError::StoreError(_) => true,
@@ -1997,7 +2002,7 @@ mod tests {
         );
     }
 
-    /// A tx whose execution hit a failed database read is kept pooled by the builder,
+    /// A tx whose execution hit a failed database read aborts the build and stays pooled,
     /// frame tx or not; one that is invalid is not a local failure.
     #[test]
     fn local_failures_are_told_from_tx_failures() {
