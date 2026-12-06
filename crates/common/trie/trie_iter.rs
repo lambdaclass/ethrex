@@ -71,8 +71,8 @@ impl TrieIterator {
                         )?;
                     }
                     // Because we can't add the branch, we need to add the valid greater children.
-                    for i in choice + 1..16 {
-                        let child = &branch_node.choices[i];
+                    for (offset, child) in branch_node.choices[choice + 1..16].iter().enumerate() {
+                        let i = choice + 1 + offset;
                         if child.is_valid() {
                             new_stack.push((prefix_nibbles.append_new(i as u8), child.clone()));
                         }

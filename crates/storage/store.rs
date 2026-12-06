@@ -3310,7 +3310,7 @@ impl Store {
             return Ok(());
         }
         bad_blocks.push(block);
-        bad_blocks.sort_by(|a, b| b.header.number.cmp(&a.header.number));
+        bad_blocks.sort_by_key(|a| std::cmp::Reverse(a.header.number));
         bad_blocks.truncate(MAX_BAD_BLOCKS);
         self.write_async(
             BAD_BLOCKS,
@@ -8568,7 +8568,7 @@ fn flatkeyvalue_generator(
             Box::new(BackendTrieDB::new_for_accounts_with_view(
                 backend.clone(),
                 read_tx.clone(),
-                last_written.clone(),
+                last_written,
             )?),
             state_root,
         )

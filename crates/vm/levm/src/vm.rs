@@ -2630,7 +2630,7 @@ impl<'a> VM<'a> {
                     frame_stack,
                     Memory::default(),
                 );
-                call_frame.journal_checkpoint = prefix_frame_cp.clone();
+                call_frame.journal_checkpoint = prefix_frame_cp;
 
                 let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
                 let saved_call_frames = mem::take(&mut self.call_frames);
@@ -2828,7 +2828,31 @@ impl<'a> VM<'a> {
         // `stack.offset`, `gas_remaining`, and frame pointers in CPU registers across inline
         // opcodes and fused basic blocks, spilling only on slow-path handler calls or frame exits.
         match (self.opcode_tracer.active, self.validation_observer.active) {
-            #[cfg(not(feature = "perf_opcode_timings"))]
+            #[cfg(all(
+                feature = "nightly-tco",
+                not(feature = "perf_opcode_timings"),
+                not(target_os = "zkvm"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            (false, false) => {
+                #[cfg(feature = "debug")]
+                let debug_enabled = self.debug_mode.enabled;
+                #[cfg(not(feature = "debug"))]
+                let debug_enabled = false;
+                if !debug_enabled && self.env.config.fork >= Fork::Shanghai {
+                    self.run_dispatch_tco()
+                } else {
+                    self.run_dispatch_fast()
+                }
+            }
+            #[cfg(all(
+                not(feature = "perf_opcode_timings"),
+                not(all(
+                    feature = "nightly-tco",
+                    not(target_os = "zkvm"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))
+            ))]
             (false, false) => self.run_dispatch_fast(),
             #[cfg(feature = "perf_opcode_timings")]
             (false, false) => self.run_dispatch::<false, false>(),
@@ -2848,7 +2872,7 @@ impl<'a> VM<'a> {
         clippy::as_conversions,
         reason = "gas, stack offset, and padded bytecode bounds are checked before every op"
     )]
-    fn run_dispatch_fast(&mut self) -> Result<ContextResult, VMError> {
+    pub(crate) fn run_dispatch_fast(&mut self) -> Result<ContextResult, VMError> {
         use crate::constants::STACK_LIMIT;
         use crate::opcode_handlers::bitwise_comparison::store_u64;
 
@@ -4010,7 +4034,7 @@ impl<'a> VM<'a> {
         Ok(report)
     }
 
-    fn prepare_execution(&mut self) -> Result<(), VMError> {
+    pub(crate) fn prepare_execution(&mut self) -> Result<(), VMError> {
         match mem::replace(&mut self.hooks, VmHooks::Empty) {
             VmHooks::Empty => Ok(()),
             VmHooks::L1 => {

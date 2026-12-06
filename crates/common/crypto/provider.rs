@@ -508,6 +508,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
 
     /// Verify blob KZG proof. Used by blob transaction validation.
     #[cfg(feature = "c-kzg")]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     fn verify_blob_kzg_proof(
         &self,
         blob: &[u8],
@@ -527,6 +528,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     }
 
     #[cfg(not(feature = "c-kzg"))]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     fn verify_blob_kzg_proof(
         &self,
         blob: &[u8],

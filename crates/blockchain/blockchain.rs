@@ -2396,7 +2396,7 @@ impl Blockchain {
                 (i, weight)
             })
             .collect();
-        work_indices.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        work_indices.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
 
         // Greedy bin packing into NUM_WORKERS bins
         let mut bins: Vec<Vec<usize>> = (0..NUM_WORKERS).map(|_| Vec::new()).collect();
@@ -2454,7 +2454,7 @@ impl Blockchain {
                                         .iter()
                                         .map(|(k, v)| (keccak(k), *v))
                                         .collect();
-                                    hashed_storage.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                                    hashed_storage.sort_unstable_by_key(|a| a.0);
 
                                     if hashed_storage.len() >= STORAGE_PREFETCH_THRESHOLD {
                                         let paths: Vec<Nibbles> = hashed_storage
@@ -6441,7 +6441,7 @@ pub fn compute_sharded_storage_root(
     // Stable sort: production inputs (a map) have unique keys, but a stable order
     // preserves last-write-wins for any duplicate keys, matching sequential apply.
     let mut sorted = hashed_storage.to_vec();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted.sort_by_key(|a| a.0);
     let hashed_storage = sorted.as_slice();
 
     // Split slots into 16 buckets by the first nibble of the hashed key.

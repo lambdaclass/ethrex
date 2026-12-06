@@ -172,7 +172,10 @@ fn run(name: &str, seed: u64, limit: u64, deadline: Option<Instant>) -> Summary 
         })
         .take(DIAGNOSED)
     {
-        let diagnosis = diagnose(open.id, seed).unwrap_or_else(|| "the traces agree".into());
+        let diagnosis = diagnose(open.id, seed).unwrap_or_else(|| {
+            "the traced canonical traces agree (if gas differed, check untraced fast/TCO dispatch)"
+                .into()
+        });
         eprintln!("  case {}: {diagnosis}", open.id);
     }
     for (feature, count) in &summary.blocked {

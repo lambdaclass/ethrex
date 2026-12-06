@@ -255,7 +255,7 @@ fn process_proof_nodes(
         };
 
         if !value.is_empty() && current_path == bounds.0 {
-            left_value = value.clone();
+            left_value = value;
         }
     }
 

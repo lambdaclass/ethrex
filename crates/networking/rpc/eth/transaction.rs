@@ -747,7 +747,7 @@ impl TypedRpcHandler for GetRawTransactionByBlockAndIndex {
         // RLP form that wraps it in a byte string: its keccak is the transaction hash.
         Ok(Some(format!(
             "0x{}",
-            &hex::encode(tx.encode_canonical_to_vec())
+            hex::encode(tx.encode_canonical_to_vec())
         )))
     }
 }
@@ -802,7 +802,7 @@ impl TypedRpcHandler for GetRawTransaction {
         // `eth_` spellings return elsewhere; see `GetRawTransactionByBlockAndIndex`.
         Ok(Some(format!(
             "0x{}",
-            &hex::encode(tx.encode_canonical_to_vec())
+            hex::encode(tx.encode_canonical_to_vec())
         )))
     }
 }

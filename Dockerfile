@@ -16,6 +16,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         curl \
         git
 
+# Match rust-toolchain.toml (pinned nightly for `nightly-tco` tail-call EVM interpreter).
+RUN rustup toolchain install nightly-2026-11-30 --profile minimal --component rustfmt,clippy \
+    && rustup default nightly-2026-11-30
+
 # Force cargo to fetch git deps via the git CLI instead of libgit2. The bundled
 # libgit2 hangs on some hosts/networks inside containers; the CLI also supports
 # single-commit fetches for rev-pinned deps.

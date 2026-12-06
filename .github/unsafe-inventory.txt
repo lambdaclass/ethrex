@@ -95,4 +95,5 @@
 1 crates/vm/levm/src/opcode_handlers/logging.rs exempt pure Rust; levm not yet in the Miri job
 1 crates/vm/levm/src/opcode_handlers/push.rs exempt pure Rust (get_unchecked); levm not yet in the Miri job
 5 crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs exempt pure Rust; levm not yet in the Miri job
+39 crates/vm/levm/src/tco_dispatch.rs exempt pure Rust (unchecked stack/bytecode/call-frame pointers); levm not yet in the Miri job
 41 crates/vm/levm/src/vm.rs exempt pure Rust (raw call-frame pointers); levm not yet in the Miri job

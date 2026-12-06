@@ -1150,13 +1150,12 @@ pub fn ecpairing(
     increase_precompile_consumed_gas(gas_cost, gas_remaining)?;
 
     let mut pairs: Vec<(&[u8], &[u8])> = Vec::new();
-    for input in calldata.chunks_exact(192) {
+    for input in calldata.as_chunks::<192>().0 {
         let (Some(g1), Some(g2)) = (parse_bn254_g1(input, 0), parse_bn254_g2(input, 64)) else {
             return Err(InternalError::Slicing.into());
         };
         validate_bn254_g1_coords(&g1)?;
         validate_bn254_g2_coords(&g2)?;
-        #[expect(clippy::indexing_slicing, reason = "chunks_exact guarantees 192 bytes")]
         pairs.push((&input[..64], &input[64..192]));
     }
 
@@ -1214,7 +1213,7 @@ pub fn blake2f(
     crypto.blake2_compress(rounds, &mut h, m, t, f);
 
     let mut output = [0u8; 64];
-    for (chunk, value) in output.chunks_exact_mut(8).zip(h) {
+    for (chunk, value) in output.as_chunks_mut::<8>().0.iter_mut().zip(h) {
         chunk.copy_from_slice(&value.to_le_bytes());
     }
     Ok(Bytes::copy_from_slice(&output))

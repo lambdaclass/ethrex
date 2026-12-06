@@ -1285,6 +1285,7 @@ impl Mempool {
     /// On success the returned bundle has `blobs` populated and carries the
     /// original `commitments`, `proofs`, and `version` from the stored elided entry.
     #[cfg(feature = "c-kzg")]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     pub fn reconstruct_blobs_bundle(
         &self,
         tx_hash: H256,
@@ -1462,7 +1463,7 @@ impl Mempool {
             FxHashMap::with_capacity_and_hasher(128, Default::default());
         let tx_pool = &self.read()?.transaction_pool;
 
-        for (_, tx) in tx_pool.iter() {
+        for tx in tx_pool.values() {
             txs_by_sender
                 .entry(tx.sender())
                 .or_insert_with(|| Vec::with_capacity(1))
@@ -1483,7 +1484,7 @@ impl Mempool {
             FxHashMap::with_capacity_and_hasher(128, Default::default());
         let tx_pool = &self.read()?.transaction_pool;
 
-        for (_, tx) in tx_pool.iter() {
+        for tx in tx_pool.values() {
             if filter(tx) {
                 txs_by_sender
                     .entry(tx.sender())

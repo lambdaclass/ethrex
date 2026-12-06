@@ -12,6 +12,7 @@ use crate::l2::L2ExecutionError;
 /// Verify the KZG blob proof and return the versioned hash.
 ///
 /// Returns `H256::zero()` for validium mode (when commitment and proof are all zeros).
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub fn verify_blob(
     blocks: &[Block],
     fee_configs: &[FeeConfig],
