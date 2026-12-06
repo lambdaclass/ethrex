@@ -81,7 +81,7 @@ path = "./lib.rs"
 
 [features]
 debug = ["ethrex-vm/debug"]
-default = ["rocksdb", "c-kzg", "secp256k1", "metrics", "jemalloc", "dev", "rayon"]
+default = ["rocksdb", "c-kzg", "secp256k1", "metrics", "jemalloc", "dev", "rayon", "nightly-tco"]
 dev = ["dep:ethrex-dev"]
 secp256k1 = [
   "ethrex-vm/secp256k1",
@@ -138,6 +138,7 @@ gpu = ["ethrex-l2-prover/gpu"]
 risc0 = ["ethrex-l2-prover/risc0", "ethrex-l2/risc0"]
 
 perf_opcode_timings = ["ethrex-vm/perf_opcode_timings"]
+nightly-tco = ["ethrex-vm/nightly-tco", "ethrex-blockchain/nightly-tco"]
 cpu_profiling = ["dep:pprof"]
 
 [build-dependencies]

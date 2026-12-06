@@ -804,7 +804,7 @@ async fn run_blocks_pipeline(
             .first()
             .map(|block| block.header.parent_hash)
             .unwrap_or_default();
-        for (block, bal) in blocks.into_iter().zip(bals.into_iter()) {
+        for (block, bal) in blocks.into_iter().zip(bals) {
             let block_hash = block.hash();
             blockchain
                 .add_block_pipeline_bounded(block, bal.map(Arc::new), DB_COMMIT_THRESHOLD)

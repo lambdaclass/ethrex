@@ -233,7 +233,7 @@ unsafe fn pack_nibble_pairs_x86_64(nibbles: &[u8], output: *mut u8) {
     // Scalar tail (handles remaining pairs when n is not a multiple of 32,
     // or when SSSE3 is unavailable). The reads are safe slice accesses
     // (`chunks_exact` lets LLVM drop the bounds checks); only the write is raw.
-    for pair in nibbles[i..n].chunks_exact(2) {
+    for pair in nibbles[i..n].as_chunks::<2>().0 {
         // SAFETY: `o` counts the pairs packed so far, so `o < nibbles.len() / 2`, and
         // the caller guarantees `output` is writable for `nibbles.len() / 2` bytes.
         unsafe { *output.add(o) = (pair[0] << 4) | pair[1] };
@@ -277,7 +277,7 @@ unsafe fn pack_nibble_pairs_aarch64(nibbles: &[u8], output: *mut u8) {
 #[allow(unsafe_code)]
 #[inline]
 unsafe fn pack_nibble_pairs_scalar(nibbles: &[u8], output: *mut u8) {
-    for (o, pair) in nibbles.chunks_exact(2).enumerate() {
+    for (o, pair) in nibbles.as_chunks::<2>().0.iter().enumerate() {
         // SAFETY: `o < nibbles.len() / 2` and the caller guarantees `output` is
         // writable for `nibbles.len() / 2` bytes.
         unsafe { *output.add(o) = (pair[0] << 4) | pair[1] };

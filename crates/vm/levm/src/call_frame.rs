@@ -919,7 +919,31 @@ impl<'a> VM<'a> {
         }
         // Populate quickened basic-block table only on forks where fused dispatch is active
         // and when tracing / EIP-8141 validation aren't active.
-        if self.env.config.fork >= ethrex_common::types::Fork::Shanghai
+        // Under `nightly-tco` (without `perf_opcode_timings`), Shanghai+ non-debug frames run
+        // directly on raw bytecode via `run_dispatch_tco` and never read `basic_blocks`.
+        #[cfg(all(
+            feature = "nightly-tco",
+            not(feature = "perf_opcode_timings"),
+            not(target_os = "zkvm"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let uses_tco = {
+            #[cfg(feature = "debug")]
+            let debug_enabled = self.debug_mode.enabled;
+            #[cfg(not(feature = "debug"))]
+            let debug_enabled = false;
+            !debug_enabled
+        };
+        #[cfg(not(all(
+            feature = "nightly-tco",
+            not(feature = "perf_opcode_timings"),
+            not(target_os = "zkvm"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let uses_tco = false;
+
+        if !uses_tco
+            && self.env.config.fork >= ethrex_common::types::Fork::Shanghai
             && !self.opcode_tracer.active
             && !self.validation_observer.active
         {

@@ -1,3 +1,5 @@
+#![allow(unknown_lints, clippy::large_unopt_stack_frames)]
+
 use std::{
     fmt::Display,
     fs::{File, metadata, read_dir},

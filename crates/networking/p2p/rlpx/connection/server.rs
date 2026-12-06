@@ -1253,12 +1253,8 @@ async fn send_block_range_update(state: &mut Established) -> Result<(), PeerConn
 
 fn should_send_block_range_update(state: &Established) -> Result<bool, PeerConnectionError> {
     let latest_block = state.storage.get_latest_block_number()?;
-    if latest_block < state.last_block_range_update_block
-        || latest_block - state.last_block_range_update_block >= 32
-    {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(latest_block < state.last_block_range_update_block
+        || latest_block - state.last_block_range_update_block >= 32)
 }
 
 async fn init_capabilities<S>(

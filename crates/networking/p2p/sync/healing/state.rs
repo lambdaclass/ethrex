@@ -426,7 +426,7 @@ fn heal_state_batch(
             )?;
         } else {
             let entry = HealingQueueEntry {
-                node: node.clone(),
+                node,
                 pending_children_count,
                 parent_path: path.parent_path.clone(),
             };
