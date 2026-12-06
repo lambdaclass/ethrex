@@ -471,6 +471,7 @@ fn rejection(path: &str, error: EvmError) -> Option<String> {
         EvmError::Header(_)
         | EvmError::DB(_)
         | EvmError::Internal(_)
+        | EvmError::MissingState(_)
         | EvmError::Precompile(_)
         | EvmError::InvalidEVM(_)
         | EvmError::Custom(_)

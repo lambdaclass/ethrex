@@ -751,7 +751,7 @@ impl StoreVmDatabase {
             .has_state_root(block_header.state_root)
             .map_err(|e| EvmError::DB(e.to_string()))?
         {
-            return Err(EvmError::DB(format!(
+            return Err(EvmError::MissingState(format!(
                 "state root missing for block {} (state_root {:#x})",
                 block_header.number, block_header.state_root
             )));
@@ -782,7 +782,7 @@ impl StoreVmDatabase {
             .has_state_root(block_header.state_root)
             .map_err(|e| EvmError::DB(e.to_string()))?
         {
-            return Err(EvmError::DB(format!(
+            return Err(EvmError::MissingState(format!(
                 "state root missing for block {} (state_root {:#x})",
                 block_header.number, block_header.state_root
             )));
@@ -2609,7 +2609,7 @@ mod state_view_tests {
         other.state_root = H256::repeat_byte(0x42);
         let missing =
             StoreVmDatabase::new_with_shared_state_and_block_hash_cache(store, other, known);
-        assert!(matches!(missing, Err(EvmError::DB(_))));
+        assert!(matches!(missing, Err(EvmError::MissingState(_))));
     }
 
     /// A state the node does not hold SHALL be reported as [`StoreVmDatabase::new`] reports
@@ -2621,12 +2621,12 @@ mod state_view_tests {
             state_root: H256::repeat_byte(0x42),
             ..genesis
         };
-        let Err(EvmError::DB(message)) =
+        let Err(EvmError::MissingState(message)) =
             StoreVmDatabase::new_with_state_view(store.clone(), missing.clone())
         else {
             panic!("a missing state opened");
         };
-        let Err(EvmError::DB(expected)) = StoreVmDatabase::new(store, missing) else {
+        let Err(EvmError::MissingState(expected)) = StoreVmDatabase::new(store, missing) else {
             panic!("a missing state opened");
         };
         assert_eq!(message, expected);

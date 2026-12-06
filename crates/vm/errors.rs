@@ -30,6 +30,11 @@ pub enum EvmError {
     /// overflowing credit for one. They stay [`EvmError::Custom`] and reject the block.
     #[error("Internal EVM error: {0}")]
     Internal(String),
+    /// The node does not hold the state the execution was asked to start from. Not a
+    /// failed read ([`EvmError::DB`]): the store answered, and the state is absent, so
+    /// the caller can fetch it (sync) instead of reporting an internal error.
+    #[error("State not found: {0}")]
+    MissingState(String),
 }
 
 impl EvmError {
@@ -42,7 +47,10 @@ impl EvmError {
     /// new variant has to be classified here before it compiles.
     pub fn is_local_failure(&self) -> bool {
         match self {
-            EvmError::DB(_) | EvmError::Internal(_) | EvmError::InvalidEVM(_) => true,
+            EvmError::DB(_)
+            | EvmError::Internal(_)
+            | EvmError::InvalidEVM(_)
+            | EvmError::MissingState(_) => true,
             EvmError::Transaction(_)
             | EvmError::Header(_)
             | EvmError::Precompile(_)

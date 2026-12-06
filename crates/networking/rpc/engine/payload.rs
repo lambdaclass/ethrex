@@ -17,6 +17,7 @@ use ethrex_p2p::sync::SyncMode;
 use ethrex_p2p::sync_manager::SyncManager;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode, error::RLPDecodeError};
 use ethrex_storage::{Store, error::StoreError};
+use ethrex_vm::EvmError;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::ops::Range;
@@ -2032,9 +2033,9 @@ async fn try_execute_payload(
 
     // A payload whose parent block is known but whose parent *state* is not
     // reachable (neither on disk nor via the layer cache / overlay) must NOT be
-    // executed here: execution would fail with `EvmError::DB("state root
-    // missing")` and be mapped to INVALID, wrongly poisoning the CL's view of a
-    // valid block. It is handled by the ACCEPTED-stash below, which stores the
+    // executed here: execution would fail with `EvmError::MissingState` ("state root
+    // missing"), which was once mapped to INVALID, wrongly poisoning the CL's view of
+    // a valid block. It is handled by the ACCEPTED-stash below, which stores the
     // block without executing and lets a later forkchoiceUpdated drive the
     // deep-reorg apply. (Previously a SYNCING guard here short-circuited this
     // exact case and returned SYNCING *without storing the block*, which
@@ -2260,7 +2261,7 @@ async fn classify_execution(
         // regeneration after a restart hasn't reached the CL head). This is a
         // SYNCING condition, not an error and not INVALID: trigger a sync and
         // report SYNCING so the CL keeps the (valid) block.
-        Err(ChainError::ParentStateNotFound) => {
+        Err(ChainError::ParentStateNotFound | ChainError::EvmError(EvmError::MissingState(_))) => {
             debug!(%block_hash, "Parent state not found, returning SYNCING and triggering sync");
             syncer.sync_to_head(block_hash);
             Ok(PayloadStatus::syncing())

@@ -4002,3 +4002,105 @@ fn atomic_batch_unroll_keeps_frame_status_and_gas_but_drops_logs() {
         "charging every batch frame its full gas_limit would over-bill the payer"
     );
 }
+
+// ==================== Database failures inside a frame ====================
+
+/// A database read that fails inside a frame is a fault of this node, not the frame
+/// reverting. Taken for a revert, it would fail a VERIFY frame, make the transaction
+/// `InvalidFrameTransaction` and so get a valid block recorded as bad.
+mod database_failure_in_frame {
+    use super::*;
+    use ethrex_common::types::{AccountState, ChainConfig, CodeMetadata};
+    use ethrex_levm::db::Database;
+    use ethrex_levm::errors::{DatabaseError, InternalError};
+
+    /// An account no frame code touches except through `BALANCE`.
+    const PROBED: u64 = 0xBB;
+
+    /// PUSH1 0xBB; BALANCE; POP; then APPROVE(scope=3), as `APPROVE_BOTH_CODE`. Static
+    /// safe, so it runs in a VERIFY frame; the `BALANCE` is a read of an account that
+    /// is not in the cache.
+    const PROBE_THEN_APPROVE_CODE: &[u8] = &[
+        0x60, 0xBB, 0x31, 0x50, 0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA,
+    ];
+
+    /// Every account is empty, except that reading `failing` fails.
+    struct FailingRead {
+        failing: Option<Address>,
+    }
+
+    impl Database for FailingRead {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            if self.failing == Some(address) {
+                return Err(DatabaseError::Custom("injected read failure".to_string()));
+            }
+            Ok(AccountState::default())
+        }
+        fn get_storage_value(&self, _a: Address, _k: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _n: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+        fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+            Ok(Code::default())
+        }
+        fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata { length: 0 })
+        }
+    }
+
+    fn run(failing: Option<Address>) -> Result<ExecutionReport, VMError> {
+        let tx = frame_tx_with_frames(vec![verify_frame(FUNDED_SENDER)]);
+        let mut cache: FxHashMap<Address, Account> = FxHashMap::default();
+        cache.insert(
+            FUNDED_SENDER,
+            Account::new(
+                AUTO_SEED_SENDER_BALANCE,
+                Code::from_bytecode(Bytes::from_static(PROBE_THEN_APPROVE_CODE), &NativeCrypto),
+                0,
+                FxHashMap::default(),
+            ),
+        );
+        let mut db =
+            GeneralizedDatabase::new_with_account_state(Arc::new(FailingRead { failing }), cache);
+        let env = frame_tx_env(&tx);
+        let transaction = Transaction::FrameTransaction(tx);
+        let mut vm = VM::new(
+            env,
+            &mut db,
+            &transaction,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &NativeCrypto,
+            None,
+        )
+        .expect("VM::new should succeed for a frame tx");
+        vm.execute()
+    }
+
+    #[test]
+    fn a_failed_read_in_a_verify_frame_is_a_database_error() {
+        // Control: with the read healthy the transaction is valid, so the failure below
+        // is the only thing that can make it fail.
+        let report = run(None).expect("the frame tx is valid when the read succeeds");
+        assert!(
+            matches!(report.result, TxResult::Success),
+            "{:?}",
+            report.result
+        );
+
+        let result = run(Some(Address::from_low_u64_be(PROBED)));
+        assert!(
+            matches!(
+                &result,
+                Err(VMError::Internal(e)) if matches!(e.as_ref(), InternalError::Database(_))
+            ),
+            "a failed read in a VERIFY frame must surface as a database error, not as \
+             an invalid transaction; got {result:?}"
+        );
+    }
+}

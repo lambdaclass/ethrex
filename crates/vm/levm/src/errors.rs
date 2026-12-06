@@ -48,6 +48,13 @@ impl VMError {
     pub fn is_revert_opcode(&self) -> bool {
         matches!(self, VMError::RevertOpcode)
     }
+
+    /// Whether this is a failure of the node's database rather than a verdict on the
+    /// transaction. Code that turns execution errors into a revert or an invalid
+    /// transaction must propagate these instead.
+    pub fn is_database(&self) -> bool {
+        matches!(self, VMError::Internal(e) if matches!(e.as_ref(), InternalError::Database(_)))
+    }
 }
 
 impl From<DatabaseError> for VMError {

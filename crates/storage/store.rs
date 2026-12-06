@@ -1480,6 +1480,33 @@ impl TrieCommitMarker {
     }
 }
 
+pub use crate::layering::OverlayError;
+
+/// Why [`Store::install_overlay_for_reorg`] could not install a deep-reorg overlay.
+#[derive(Debug, thiserror::Error)]
+pub enum InstallOverlayError {
+    /// The state journal does not lead back to the pivot (an entry is missing, belongs
+    /// to another chain or does not decode): the pivot's state is not reachable from
+    /// what this node holds.
+    #[error("overlay construction failed: {0}")]
+    Unreachable(OverlayError),
+    /// A read or a lock failed. It says nothing about whether the pivot's state is
+    /// reachable.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<InstallOverlayError> for StoreError {
+    fn from(error: InstallOverlayError) -> Self {
+        match error {
+            InstallOverlayError::Store(error) => error,
+            unreachable @ InstallOverlayError::Unreachable(_) => {
+                StoreError::Custom(unreachable.to_string())
+            }
+        }
+    }
+}
+
 /// Main storage interface for the ethrex client.
 ///
 /// `Store` is `Clone` and thread-safe; all clones share the same backend and
@@ -7228,11 +7255,16 @@ impl Store {
         from_block: BlockNumber,
         to_block: BlockNumber,
         expected_hash: impl Fn(BlockNumber) -> Option<H256>,
-    ) -> Result<(), StoreError> {
-        // Build the overlay first so any failure aborts before mutating the cache.
+    ) -> Result<(), InstallOverlayError> {
+        // Build the overlay first so any failure aborts before mutating the cache. A
+        // failed read stays a storage error: only a journal that does not lead to the
+        // pivot makes its state unreachable.
         let overlay =
             Overlay::from_journal(self.backend.as_ref(), from_block, to_block, expected_hash)
-                .map_err(|e| StoreError::Custom(format!("overlay construction failed: {e}")))?;
+                .map_err(|e| match e {
+                    OverlayError::Store(e) => InstallOverlayError::Store(e),
+                    unreachable => InstallOverlayError::Unreachable(unreachable),
+                })?;
 
         let threshold = {
             let current = self.trie_cache.read().map_err(|_| StoreError::LockError)?;
@@ -7273,7 +7305,8 @@ impl Store {
         drop(read);
         self.install_overlay_for_reorg(marker.old_tip_number, marker.pivot_number + 1, |n| {
             hashes.get(&n).copied()
-        })?;
+        })
+        .map_err(StoreError::from)?;
         info!(
             pivot = marker.pivot_number,
             old_tip = marker.old_tip_number,
