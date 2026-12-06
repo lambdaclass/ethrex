@@ -1,0 +1,136 @@
+name: Soundness sync
+
+# The soundness harnesses (differential fuzzers, cargo-fuzz targets, Miri, the storage
+# integrity checker, ...) track the code they test: .github/soundness-map.toml maps each
+# one to the code it covers, its planted-bug patches and its exhaustiveness tests.
+# See docs/developers/ci/soundness_sync.md.
+#
+# - Pull requests: every planted patch still applies, a PR that changes covered code
+#   changes the harness too (or carries the `no-harness-change` waiver), and the
+#   exhaustiveness tests of the harnesses whose code changed pass.
+# - Weekly: the same with every exhaustiveness test, plus each harness's own must-fail
+#   runner applies its planted patches and requires the harness to catch them.
+on:
+  pull_request:
+    branches: ["**"]
+    # labeled/unlabeled/edited: adding `no-harness-change` or the
+    # `Harness: no change because ...` line re-runs the check.
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited, ready_for_review]
+  merge_group:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soundness-sync-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Harnesses match the code
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      tests: ${{ steps.matrix.outputs.tests }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select the exhaustiveness tests to run
+        id: matrix
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            tests="$(python3 .github/scripts/check_soundness_sync.py matrix --base "origin/$BASE_REF")"
+          else
+            tests="$(python3 .github/scripts/check_soundness_sync.py matrix --all)"
+          fi
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+          echo "$tests"
+
+      - name: Manifest self-test
+        run: python3 .github/scripts/check_soundness_sync.py self-test
+
+      - name: Planted-bug patches apply
+        run: python3 .github/scripts/check_soundness_sync.py patches
+
+      - name: Covered code changes update their harness
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 .github/scripts/check_soundness_sync.py paths --base "origin/$BASE_REF"
+
+  exhaustiveness:
+    name: ${{ matrix.name }}
+    needs: sync
+    if: ${{ !cancelled() && needs.sync.outputs.tests != '' && needs.sync.outputs.tests != '[]' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.sync.outputs.tests) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.workdir }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Free Disk Space
+        if: matrix.rust
+        uses: $/.github/actions/free-disk
+
+      - name: Read the toolchain
+        if: matrix.rust
+        id: toolchain
+        working-directory: .
+        env:
+          FILE: ${{ matrix.toolchain_file }}
+        run: |
+          echo "channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$FILE")" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        if: matrix.rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Cache
+        if: matrix.rust
+        uses: swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: ${{ matrix.workdir }}
+          key: soundness-sync-${{ matrix.harness }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'schedule' }}
+
+      - name: Run
+        env:
+          RUN: ${{ matrix.run }}
+        run: bash -c "$RUN"
+
+  # Weekly: each harness's own must-fail runner, called with `planted_only`, applies every
+  # planted patch and requires the harness to catch it with the patch's `Expect:` report.
+  # The self-test checks that every harness with planted patches is called here.
+  planted-levm-difffuzz:
+    name: Planted bugs (levm-difffuzz)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/daily_difffuzz_levm.yaml
+    with:
+      planted_only: true
+
+  planted-fuzz-decoders:
+    name: Planted bugs (fuzz-decoders)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/pr-daily_fuzz.yaml
+    with:
+      planted_only: true
