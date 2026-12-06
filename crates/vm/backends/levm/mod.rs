@@ -2977,9 +2977,27 @@ const MAX_READ_AHEAD_KEYS: usize = 12_288;
 #[cfg(feature = "rayon")]
 const NONZERO_SLOT_ANSWER: [u8; 32] = [0x01; 32];
 
-/// Most reruns one discovery round makes: one per answer of [`next_slot_answer`]'s ladder.
+/// Most reruns one discovery round makes: one per answer of [`next_slot_answer`]'s ladder, at
+/// most three, then one answering missing accounts as callable stubs (see
+/// [`ReadAhead::discovery_round`]).
 #[cfg(feature = "rayon")]
-const MAX_DISCOVERY_ROUND_RERUNS: usize = 3;
+const MAX_DISCOVERY_ROUND_RERUNS: usize = 4;
+
+/// Bytecode a discovery view runs for an account it lacks once a round answers missing accounts
+/// as callable stubs ([`MissingAccount::CallableStub`]): `mstore(0, 1); return(0, 32)`. It
+/// returns one 32-byte word holding 1, so a caller that requires the callee to have code, or
+/// decodes a `bool` or a number from its answer, goes on. It uses only `PUSH1`, so it runs on
+/// any fork.
+#[cfg(feature = "rayon")]
+const CALLABLE_STUB_BYTECODE: [u8; 10] =
+    [0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+/// [`CALLABLE_STUB_BYTECODE`] under its own hash, which a missing account answered as a callable
+/// stub points at. Stored code with this hash is this code.
+#[cfg(feature = "rayon")]
+static CALLABLE_STUB: std::sync::LazyLock<Code> = std::sync::LazyLock::new(|| {
+    Code::from_bytecode(Bytes::from_static(&CALLABLE_STUB_BYTECODE), &NativeCrypto)
+});
 
 /// Gas limit above which a warming unit of one transaction is discovered up front, whether or
 /// not the store's reads are cold. A transaction this heavy that reads cold state reads it one
@@ -2992,11 +3010,16 @@ const HEAVY_UPFRONT_DISCOVERY_GAS: u64 = 10_000_000;
 
 /// Most discovery rounds an up-front discovery of a heavy transaction runs.
 #[cfg(feature = "rayon")]
-const HEAVY_UPFRONT_DISCOVERY_ROUNDS: usize = 6;
+const HEAVY_UPFRONT_DISCOVERY_ROUNDS: usize = 8;
 
 /// Most reruns the up-front discoveries of one block make between them, retries included.
 #[cfg(feature = "rayon")]
-const HEAVY_UPFRONT_DISCOVERY_RERUNS: usize = 10;
+const HEAVY_UPFRONT_DISCOVERY_RERUNS: usize = 16;
+
+/// Follow-up rounds with a low yield of new keys that an up-front discovery still runs when
+/// every rerun of the round failed (see [`upfront_round_continues`]).
+#[cfg(feature = "rayon")]
+const UPFRONT_FAILED_LOW_YIELD_ROUNDS: usize = 3;
 
 /// Keys an up-front discovery fetches per batch. Small enough that a batch in flight when
 /// execution passes the transaction ends quickly instead of holding warming open.
@@ -3098,6 +3121,8 @@ fn try_acquire_read_ahead_pool() -> Option<(&'static rayon::ThreadPool, ReadAhea
 #[cfg(feature = "rayon")]
 pub(crate) struct ReadAhead {
     overlay: Arc<CommittedOverlay>,
+    /// The block's fee recipient, which a reverting transaction reaches only to settle its fee.
+    coinbase: std::sync::OnceLock<Address>,
     /// Position of the transaction execution is running itself, or [`NO_POSITION`].
     armed: AtomicUsize,
     /// Its reads that waited on the disk.
@@ -3168,6 +3193,10 @@ struct ReadAheadStats {
     upfront_keys: AtomicU64,
     upfront_slots: AtomicU64,
     upfront_gas_used: AtomicU64,
+    /// Reruns answering missing accounts as callable stubs, by read-aheads and by up-front
+    /// discoveries (see [`ReadAhead::discovery_round`]).
+    stub_reruns: AtomicU64,
+    upfront_stub_reruns: AtomicU64,
     slots: AtomicU64,
     accounts: AtomicU64,
     io_nanos: AtomicU64,
@@ -3337,10 +3366,33 @@ enum UpfrontOutcome {
 /// new keys, all of which the key and slot budgets granted or not. The first round's keys are
 /// often the accounts and bytecodes a transaction needs before it reaches its storage, so the
 /// discovery goes on whatever that round found; a later round that finds fewer than
-/// [`READ_AHEAD_MIN_ROUND_MISSES`] new keys ends it.
+/// [`READ_AHEAD_MIN_ROUND_MISSES`] new keys ends it, unless every rerun of that round failed.
+///
+/// A rerun that fails after finding a few new keys has stopped at a check on a value it had to
+/// make up, such as a stored owner compared with the caller, which no constant answer passes:
+/// fetching those keys lets the next round get past it, where the rest of the transaction's
+/// reads are. A round that succeeded with few new keys means the transaction's state is mostly
+/// in memory. `failed_low_yield_rounds` counts the rounds that continued this way; at most
+/// [`UPFRONT_FAILED_LOW_YIELD_ROUNDS`] do.
 #[cfg(feature = "rayon")]
-fn upfront_round_continues(round: usize, found: usize, all_granted: bool) -> bool {
-    all_granted && (round == 0 || found >= READ_AHEAD_MIN_ROUND_MISSES)
+fn upfront_round_continues(
+    round: usize,
+    found: usize,
+    all_granted: bool,
+    every_rerun_failed: bool,
+    failed_low_yield_rounds: &mut usize,
+) -> bool {
+    if !all_granted {
+        return false;
+    }
+    if round == 0 || found >= READ_AHEAD_MIN_ROUND_MISSES {
+        return true;
+    }
+    if every_rerun_failed && *failed_low_yield_rounds < UPFRONT_FAILED_LOW_YIELD_ROUNDS {
+        *failed_low_yield_rounds += 1;
+        return true;
+    }
+    false
 }
 
 /// Fetches `misses` through `store` in batches of at most [`UPFRONT_FETCH_CHUNK_KEYS`] keys,
@@ -3421,6 +3473,7 @@ impl ReadAhead {
     fn new(overlay: Arc<CommittedOverlay>) -> Self {
         Self {
             overlay,
+            coinbase: std::sync::OnceLock::new(),
             armed: AtomicUsize::new(NO_POSITION),
             armed_cold_reads: std::sync::atomic::AtomicU32::new(0),
             posted: AtomicUsize::new(NO_POSITION),
@@ -3445,6 +3498,11 @@ impl ReadAhead {
             posted_at_nanos: AtomicU64::new(0),
             stats: ReadAheadStats::default(),
         }
+    }
+
+    /// Records the block's fee recipient, which a discovery round never takes for a callee.
+    fn set_coinbase(&self, coinbase: Address) {
+        let _ = self.coinbase.set(coinbase);
     }
 
     /// Gives Core-0 and Wave-1 read-aheads their separate bounded gas budgets:
@@ -3804,20 +3862,37 @@ impl ReadAhead {
         (misses, all_granted)
     }
 
-    /// Runs one discovery round for a transaction with `gas_limit`: `rerun` runs the
-    /// transaction over the view it is given, which answers what the block's cache lacks instead
-    /// of reading it, and returns its report. The keys found are charged to the `is_wave1` lane's
-    /// key budget by [`Self::grant`]; each rerun is charged to `gas` the gas it metered before
-    /// refunds ([`rerun_gas_used`]). Returns the keys found, or `None` when the lane's key
-    /// budget is spent, `gas` refused the round's first rerun, or `stopped` held after a rerun.
+    /// Runs one discovery round for a transaction with `gas_limit` sent by `sender`: `rerun`
+    /// runs the transaction over the view it is given, which answers what the block's cache lacks
+    /// instead of reading it, and returns its report. The keys found are charged to the
+    /// `is_wave1` lane's key budget by [`Self::grant`]; each rerun is charged to `gas` the gas it
+    /// metered before refunds ([`rerun_gas_used`]). Returns the keys found and whether every rerun
+    /// failed, or `None` when the lane's key budget is spent, `gas` refused the round's first
+    /// rerun, or `stopped` held after a rerun.
     ///
     /// A missing slot reads first as 1, so a check that a stored value exists, is positive or
     /// lies in the past passes and the rerun goes on to the reads behind it; a zero would end it
     /// at the first such check, one key per round. When that rerun fails after missing a slot,
-    /// the round reruns the transaction with the next answer of [`next_slot_answer`]'s ladder, at
-    /// most [`MAX_DISCOVERY_ROUND_RERUNS`] reruns in all, and keeps the keys every rerun found.
+    /// the round reruns the transaction with the next answer of [`next_slot_answer`]'s ladder, and
+    /// keeps the keys every rerun found.
+    ///
+    /// Those reruns answer a missing account as absent, an account with no code. A call that
+    /// requires its callee to have code (as a high-level Solidity call does) then fails at the
+    /// first callee the cache lacks, and a loop over many such callees is found one callee a
+    /// round. So when every rerun of the ladder failed, one of them after missing an account
+    /// other than `sender` and the block's fee recipient (which a reverting transaction reaches
+    /// only to settle its fee), the round makes one more rerun answering the missing accounts other
+    /// than `sender` as callable stubs ([`MissingAccount::CallableStub`]) and missing slots as 1,
+    /// which walks such a loop to its end; `sender` and its code stay absent, so the
+    /// transaction's check that its sender has no code other than a delegation still passes. A
+    /// missing account may as well be an account without code that the transaction checks for
+    /// code before calling it back, which a stub would turn into a failing callback; that rerun
+    /// therefore comes only after every one of the ladder's reruns, unchanged, has failed, and
+    /// the round keeps the keys of all its reruns. At most [`MAX_DISCOVERY_ROUND_RERUNS`] reruns
+    /// run in all.
+    ///
     /// The answers stay in each rerun's own state: a view stops using the block's precompile
-    /// cache once it has answered a slot with a non-zero value, only the keys found leave it, and
+    /// cache once it has answered anything the cache lacks, only the keys found leave it, and
     /// their values are then read from the store.
     ///
     /// The round checks `stopped` (execution passed the transaction, or the block ended) before
@@ -3825,34 +3900,40 @@ impl ReadAhead {
     /// the gas it metered even when execution passed the transaction meanwhile, and its keys are
     /// then dropped; one cut short without a report, or that unwinds, is charged its whole
     /// reservation.
+    #[allow(clippy::too_many_arguments)]
     fn discovery_round(
         &self,
         is_wave1: bool,
         gas: RerunBudget<'_>,
         gas_limit: u64,
+        sender: Address,
         view_base: &dyn Fn() -> Arc<dyn Database>,
         rerun: &mut dyn FnMut(Arc<DiscoveryDb>) -> RerunReport,
         stopped: &dyn Fn() -> bool,
-    ) -> Option<WarmMisses> {
+    ) -> Option<DiscoveryRound> {
         if self.keys_left(is_wave1) == 0 {
             self.stats.refused_keys.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let upfront = matches!(gas, RerunBudget::Upfront { .. });
-        let mut misses = WarmMisses::default();
+        let refused = if upfront {
+            &self.stats.upfront_refused
+        } else {
+            &self.stats.refused_gas
+        };
+        let mut round = DiscoveryRound {
+            misses: WarmMisses::default(),
+            every_rerun_failed: true,
+        };
+        let mut missed_account = false;
         let mut answer = U256::one();
-        for rerun_index in 0..MAX_DISCOVERY_ROUND_RERUNS {
+        for rerun_index in 0..MAX_DISCOVERY_ROUND_RERUNS - 1 {
             if stopped() {
                 return None;
             }
             let Some(charge) = gas.reserve(gas_limit) else {
-                let refused = if upfront {
-                    &self.stats.upfront_refused
-                } else {
-                    &self.stats.refused_gas
-                };
                 refused.fetch_add(1, Ordering::Relaxed);
-                return (rerun_index > 0).then_some(misses);
+                return (rerun_index > 0).then_some(round);
             };
             if rerun_index > 0 {
                 let retries = if upfront {
@@ -3869,14 +3950,43 @@ impl ReadAhead {
                 return None;
             }
             let found = view.take_misses();
+            round.every_rerun_failed &= rerun_failed(&report);
+            missed_account |= missed_a_callee(&found, sender, self.coinbase.get().copied());
             let missed_slot = !found.slots.is_empty();
-            misses.extend(found);
+            round.misses.extend(found);
             match next_slot_answer(answer, &report) {
                 Some(next) if missed_slot => answer = next,
                 _ => break,
             }
         }
-        Some(misses)
+        if !(round.every_rerun_failed && missed_account) {
+            return Some(round);
+        }
+        if stopped() {
+            return None;
+        }
+        let Some(charge) = gas.reserve(gas_limit) else {
+            refused.fetch_add(1, Ordering::Relaxed);
+            return Some(round);
+        };
+        let stub_reruns = if upfront {
+            &self.stats.upfront_stub_reruns
+        } else {
+            &self.stats.stub_reruns
+        };
+        stub_reruns.fetch_add(1, Ordering::Relaxed);
+        let view = Arc::new(
+            DiscoveryDb::answering_missing_slots(view_base(), U256::one())
+                .with_callable_stubs(sender),
+        );
+        let report = rerun(view.clone());
+        charge.settle(rerun_gas_used(&report, gas_limit));
+        if stopped() {
+            return None;
+        }
+        round.every_rerun_failed &= rerun_failed(&report);
+        round.misses.extend(view.take_misses());
+        Some(round)
     }
 
     fn summary(&self) -> String {
@@ -3891,7 +4001,7 @@ impl ReadAhead {
              execution_cold_reads={} execution_store_reads={} tier3_gas_used={} \
              tier3_upfront_rounds={} tier3_upfront_reruns={} tier3_upfront_retries={} \
              tier3_upfront_refused={} tier3_upfront_keys={} tier3_upfront_slots={} \
-             tier3_upfront_gas_used={}",
+             tier3_upfront_gas_used={} tier3_stub_reruns={} tier3_upfront_stub_reruns={}",
             load(&stats.posted),
             load(&stats.wave1_posted),
             load(&stats.started),
@@ -3918,6 +4028,8 @@ impl ReadAhead {
             load(&stats.upfront_keys),
             load(&stats.upfront_slots),
             load(&stats.upfront_gas_used),
+            load(&stats.stub_reruns),
+            load(&stats.upfront_stub_reruns),
         )
     }
 }
@@ -5169,6 +5281,36 @@ fn reverted_on_division_by_zero(report: &RerunReport) -> bool {
     )
 }
 
+/// Whether a rerun missed an account other than the transaction's `sender` and the block's fee
+/// recipient: one it may have called. The fee recipient is still fetched like any miss.
+#[cfg(feature = "rayon")]
+fn missed_a_callee(found: &WarmMisses, sender: Address, coinbase: Option<Address>) -> bool {
+    found
+        .accounts
+        .iter()
+        .any(|account| *account != sender && Some(*account) != coinbase)
+}
+
+/// Whether a discovery rerun ended in a revert or an exceptional halt.
+#[cfg(feature = "rayon")]
+fn rerun_failed(report: &RerunReport) -> bool {
+    matches!(
+        report,
+        Ok(Ok(ExecutionReport {
+            result: TxResult::Revert(_),
+            ..
+        }))
+    )
+}
+
+/// The keys one discovery round found ([`ReadAhead::discovery_round`]), and whether every rerun
+/// of the round failed.
+#[cfg(feature = "rayon")]
+struct DiscoveryRound {
+    misses: WarmMisses,
+    every_rerun_failed: bool,
+}
+
 /// What the next rerun of a discovery round answers for missing slots, after a rerun that
 /// answered `answered` and ended with `report`, or `None` when the round is done. The ladder:
 /// - 1, the first answer, passes checks that a stored value exists, is positive or is a time in
@@ -5184,14 +5326,7 @@ fn reverted_on_division_by_zero(report: &RerunReport) -> bool {
 /// pass with every byte set runs loops and lengths up to garbage.
 #[cfg(feature = "rayon")]
 fn next_slot_answer(answered: U256, report: &RerunReport) -> Option<U256> {
-    let failed = matches!(
-        report,
-        Ok(Ok(ExecutionReport {
-            result: TxResult::Revert(_),
-            ..
-        }))
-    );
-    if !failed || answered.is_zero() {
+    if !rerun_failed(report) || answered.is_zero() {
         return None;
     }
     if answered == U256::one()
@@ -5202,20 +5337,34 @@ fn next_slot_answer(answered: U256, report: &RerunReport) -> Option<U256> {
     Some(U256::zero())
 }
 
+/// What a discovery view answers for an account the cache lacks.
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy)]
+enum MissingAccount {
+    /// An empty account: no code, no balance, nonce zero.
+    Absent,
+    /// An account whose code is [`CALLABLE_STUB`], so a call that requires its callee to have
+    /// code goes on and gets one word back; `sender` and its code still read as absent, so the
+    /// transaction's check that its sender has no code other than a delegation passes.
+    CallableStub { sender: Address },
+}
+
 /// A view of the warming cache that never waits on the store. Keys the cache holds are
 /// answered from it; any other key is recorded and answered as absent (an empty account, a
 /// zero slot, empty code), so the transaction keeps running and asks for the keys it reads
 /// next instead of stopping for each one. A transaction makes most of its reads one after
 /// another, each waiting on the disk; a pass over this view finds them a few at a time per
 /// dependency step, and the found keys are then fetched together. A read-ahead retry answers
-/// missing slots with a non-zero value instead (see [`ReadAhead::discovery_round`]); the view
-/// never writes an answer into the cache.
+/// missing slots with a non-zero value instead, and missing accounts as callable stubs (see
+/// [`ReadAhead::discovery_round`]); the view never writes an answer into the cache.
 #[cfg(feature = "rayon")]
 struct DiscoveryDb {
     cache: Arc<dyn Database>,
     misses: std::sync::Mutex<WarmMisses>,
     /// What a storage slot the cache lacks reads as.
     missing_slot: U256,
+    /// What an account the cache lacks reads as.
+    missing_account: MissingAccount,
     /// Whether the view has answered anything the cache lacks (a slot, an account, a bytecode or
     /// its length), after which precompile calls stop using the block's precompile cache: their
     /// inputs may hold that answer.
@@ -5233,6 +5382,7 @@ impl DiscoveryDb {
             cache,
             misses: std::sync::Mutex::new(WarmMisses::default()),
             missing_slot: U256::zero(),
+            missing_account: MissingAccount::Absent,
             answered_synthetic: AtomicBool::new(false),
             observed_reads: AtomicUsize::new(0),
         }
@@ -5247,6 +5397,13 @@ impl DiscoveryDb {
             missing_slot,
             ..Self::new(cache)
         }
+    }
+
+    /// This view, answering the accounts the cache lacks other than `sender` as callable stubs
+    /// ([`MissingAccount::CallableStub`]).
+    fn with_callable_stubs(mut self, sender: Address) -> Self {
+        self.missing_account = MissingAccount::CallableStub { sender };
+        self
     }
 
     // A poisoned lock must not drop misses: an empty `WarmMisses` means "every read came
@@ -5278,6 +5435,19 @@ impl DiscoveryDb {
     fn observed_reads(&self) -> usize {
         self.observed_reads.load(Ordering::Relaxed)
     }
+
+    /// Whether a bytecode the cache lacks reads as [`CALLABLE_STUB`]: only in a callable-stub
+    /// view, and never the sender's own code (a delegation, when the cache holds the sender),
+    /// which the transaction's check that its sender has no code other than a delegation reads.
+    fn answers_code_as_stub(&self, code_hash: H256) -> bool {
+        match self.missing_account {
+            MissingAccount::Absent => false,
+            MissingAccount::CallableStub { sender } => self
+                .cache
+                .cached_account_state(sender)
+                .is_none_or(|state| state.code_hash != code_hash),
+        }
+    }
 }
 
 #[cfg(feature = "rayon")]
@@ -5296,7 +5466,15 @@ impl Database for DiscoveryDb {
             misses.accounts.insert(address);
         });
         self.answered_synthetic.store(true, Ordering::Relaxed);
-        Ok(ethrex_common::types::AccountState::default())
+        Ok(match self.missing_account {
+            MissingAccount::CallableStub { sender } if address != sender => {
+                ethrex_common::types::AccountState {
+                    code_hash: CALLABLE_STUB.hash,
+                    ..Default::default()
+                }
+            }
+            _ => ethrex_common::types::AccountState::default(),
+        })
     }
 
     fn get_storage_value(
@@ -5345,11 +5523,18 @@ impl Database for DiscoveryDb {
             }
             return Ok(code);
         }
+        if code_hash == CALLABLE_STUB.hash && self.answers_code_as_stub(code_hash) {
+            return Ok(CALLABLE_STUB.clone());
+        }
         self.record(|misses| {
             misses.codes.insert(code_hash);
         });
         self.answered_synthetic.store(true, Ordering::Relaxed);
-        Ok(Code::default())
+        Ok(if self.answers_code_as_stub(code_hash) {
+            CALLABLE_STUB.clone()
+        } else {
+            Code::default()
+        })
     }
 
     fn get_code_metadata(
@@ -5363,10 +5548,19 @@ impl Database for DiscoveryDb {
                 }
                 return Ok(meta);
             }
+            let stub_length = ethrex_common::types::CodeMetadata {
+                length: u64::try_from(CALLABLE_STUB_BYTECODE.len()).unwrap_or(u64::MAX),
+            };
+            if code_hash == CALLABLE_STUB.hash && self.answers_code_as_stub(code_hash) {
+                return Ok(stub_length);
+            }
             self.record(|misses| {
                 misses.code_lengths.insert(code_hash);
             });
             self.answered_synthetic.store(true, Ordering::Relaxed);
+            if self.answers_code_as_stub(code_hash) {
+                return Ok(stub_length);
+            }
         }
         Ok(ethrex_common::types::CodeMetadata { length: 0 })
     }
@@ -10673,6 +10867,10 @@ impl LEVM {
         const HEAD_HEAVY_GAS: u64 = 1_000_000;
         let should_stop = || cancelled.load(Ordering::Relaxed);
         let results = results.filter(|_| crypto.is_native_crypto());
+        // Recorded before any unit starts, since a head unit may run an up-front discovery.
+        if let Some(results) = results {
+            results.read_ahead.set_coinbase(block.header.coinbase);
+        }
         let cold = store_reads_are_cold();
         let writes = writes.filter(|_| {
             (discovery && cold)
@@ -11713,7 +11911,8 @@ impl LEVM {
     ///   transaction, without feeding the cold-store classifier;
     /// - a round that finds no key an earlier round did not (the transaction's state is in
     ///   memory, or what is left could not be warmed), a follow-up round with a low yield of new
-    ///   keys ([`upfront_round_continues`]), or a budget falling short ends it.
+    ///   keys that did not fail throughout ([`upfront_round_continues`]), or a budget falling
+    ///   short ends it.
     ///
     /// While it runs, a read-ahead execution posts for the same transaction waits for it
     /// ([`ReadAhead::begin_upfront`]). Execution reaching the transaction, or `stopped`, cancels
@@ -11754,21 +11953,27 @@ impl LEVM {
         // cache did not keep them: fetching them again would not warm them, and counting them
         // would keep a discovery going on keys it cannot warm.
         let mut seen = WarmMisses::default();
+        let mut failed_low_yield_rounds = 0;
         for round in 0..rounds {
             if overtaken() {
                 return UpfrontOutcome::Overtaken;
             }
-            let Some(mut misses) = read_ahead.discovery_round(
+            let Some(DiscoveryRound {
+                mut misses,
+                every_rerun_failed,
+            }) = read_ahead.discovery_round(
                 true,
                 RerunBudget::Upfront {
                     read_ahead,
                     gas: discovery_gas,
                 },
                 gas_limit,
+                unit.sender,
                 &view_base,
                 &mut round_rerun,
                 &overtaken,
-            ) else {
+            )
+            else {
                 return finish();
             };
             misses.retain_unseen(&mut seen);
@@ -11786,7 +11991,13 @@ impl LEVM {
             if !fetch_misses_in_chunks(&fetch_store, misses, &overtaken) {
                 return UpfrontOutcome::Overtaken;
             }
-            if !upfront_round_continues(round, found, all_granted) {
+            if !upfront_round_continues(
+                round,
+                found,
+                all_granted,
+                every_rerun_failed,
+                &mut failed_low_yield_rounds,
+            ) {
                 return finish();
             }
         }
@@ -12421,10 +12632,11 @@ impl LEVM {
                 if ra_stopped() {
                     return;
                 }
-                let Some(misses) = read_ahead.discovery_round(
+                let Some(DiscoveryRound { misses, .. }) = read_ahead.discovery_round(
                     is_wave1,
                     read_ahead.lane_gas(is_wave1),
                     gas_limit,
+                    sender,
                     &view_base,
                     &mut rerun,
                     &ra_stopped,
@@ -17739,6 +17951,25 @@ mod read_ahead_retry_tests {
     const PANIC_OVERFLOW: Address = Address::repeat_byte(13);
     /// Reads slot 1, then counts down from 400,000 in a loop that reads no state.
     const LONG_LOOP: Address = Address::repeat_byte(14);
+    /// For each callee `i` from 1 to [`CALLEES`], calls the contract at [`FIRST_CALLEE`] + `i`
+    /// as a high-level call does: reverts when the callee has no code, then calls it and reverts
+    /// when the call fails.
+    const CALLEE_LOOP: Address = Address::repeat_byte(15);
+    /// For each recipient `i` from 1 to [`CALLEES`] at [`FIRST_RECIPIENT`] + `i`: when the
+    /// recipient has code, calls it and reverts unless it answers [`CALLBACK_ANSWER`], as a safe
+    /// transfer calls back a contract recipient; then reads slot `i`. The recipients have no code.
+    const SAFE_CALLBACK: Address = Address::repeat_byte(16);
+    /// Reads the balance of [`FIRST_CALLEE`] + 1, then reverts when slot 0 is set: a claim made
+    /// only once that looks an account up first.
+    const CLAIM_AFTER_LOOKUP: Address = Address::repeat_byte(17);
+    /// The callees of [`CALLEE_LOOP`] follow this address; they share one bytecode reading their
+    /// slots 0 and 1.
+    const FIRST_CALLEE: u64 = 0x200;
+    /// The recipients of [`SAFE_CALLBACK`], accounts without code, follow this address.
+    const FIRST_RECIPIENT: u64 = 0x300;
+    const CALLEES: u64 = 20;
+    /// The word [`SAFE_CALLBACK`] requires a recipient with code to answer.
+    const CALLBACK_ANSWER: u8 = 0x2a;
     const ITEMS: u64 = 100;
 
     fn packed_loop_code() -> Bytes {
@@ -17769,6 +18000,12 @@ mod read_ahead_retry_tests {
         code.extend_from_slice(halt);
         assert_eq!(code[50], 0x5b, "halt jump destination");
         Bytes::from(code)
+    }
+
+    /// Whether `address` is `first` + `i` for some `i` from 1 to [`CALLEES`].
+    fn in_range(address: Address, first: u64) -> bool {
+        address.as_bytes()[..12] == [0; 12]
+            && (first + 1..=first + CALLEES).contains(&address.to_low_u64_be())
     }
 
     fn code_of(address: Address) -> Option<Code> {
@@ -17825,6 +18062,43 @@ mod read_ahead_retry_tests {
                 0x60, 0x01, 0x54, 0x80, 0x15, 0x60, 0x0f, 0x57, 0x50, 0x60, 0x00, 0x60, 0x01, 0x55,
                 0x00, 0x5b, 0xfe,
             ])
+        } else if address == CALLEE_LOOP {
+            // for i in 1..=CALLEES { t = FIRST_CALLEE + i; if extcodesize(t) == 0 { revert }
+            //   if !call(gas, t, 0, 0, 0, 0, 0) { revert } }
+            let code = vec![
+                0x60, 0x01, 0x5b, 0x80, 0x61, 0x02, 0x00, 0x01, 0x80, 0x3b, 0x15, 0x60, 0x2b, 0x57,
+                0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x85, 0x5a, 0xf1, 0x15,
+                0x60, 0x2b, 0x57, 0x50, 0x60, 0x01, 0x01, 0x80, 0x60, 0x15, 0x11, 0x60, 0x02, 0x57,
+                0x00, 0x5b, 0x60, 0x00, 0x80, 0xfd,
+            ];
+            assert_eq!(code[43], 0x5b, "revert jump destination");
+            Bytes::from(code)
+        } else if address == SAFE_CALLBACK {
+            // for i in 1..=CALLEES { t = FIRST_RECIPIENT + i;
+            //   if extcodesize(t) != 0 { if !call(gas, t, 0, 0, 0, 0, 32) || mload(0) != ANSWER
+            //   { revert } } sload(i) }
+            let code = vec![
+                0x60, 0x01, 0x5b, 0x80, 0x61, 0x03, 0x00, 0x01, 0x80, 0x3b, 0x15, 0x60, 0x29, 0x57,
+                0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x85, 0x5a, 0xf1, 0x15,
+                0x60, 0x39, 0x57, 0x60, 0x00, 0x51, 0x60, 0x2a, 0x14, 0x15, 0x60, 0x39, 0x57, 0x5b,
+                0x50, 0x80, 0x54, 0x50, 0x60, 0x01, 0x01, 0x80, 0x60, 0x15, 0x11, 0x60, 0x02, 0x57,
+                0x00, 0x5b, 0x60, 0x00, 0x80, 0xfd,
+            ];
+            assert_eq!(code[35], CALLBACK_ANSWER);
+            assert_eq!(code[41], 0x5b, "no-code jump destination");
+            assert_eq!(code[57], 0x5b, "revert jump destination");
+            Bytes::from(code)
+        } else if address == CLAIM_AFTER_LOOKUP {
+            // balance(FIRST_CALLEE + 1); if sload(0) != 0 { revert } stop
+            let code = vec![
+                0x61, 0x02, 0x01, 0x31, 0x50, 0x60, 0x00, 0x54, 0x60, 0x0c, 0x57, 0x00, 0x5b, 0x60,
+                0x00, 0x80, 0xfd,
+            ];
+            assert_eq!(code[12], 0x5b, "revert jump destination");
+            Bytes::from(code)
+        } else if in_range(address, FIRST_CALLEE) {
+            // sload(0); sload(1); stop
+            Bytes::from(vec![0x60, 0x00, 0x54, 0x50, 0x60, 0x01, 0x54, 0x50, 0x00])
         } else if address.as_bytes()[..12] == [0; 12]
             && (FIRST_DISTINCT..FIRST_DISTINCT + DISTINCT_CONTRACTS)
                 .contains(&address.to_low_u64_be())
@@ -17938,6 +18212,10 @@ mod read_ahead_retry_tests {
                 PANIC_DIVISION,
                 PANIC_OVERFLOW,
                 LONG_LOOP,
+                CALLEE_LOOP,
+                SAFE_CALLBACK,
+                CLAIM_AFTER_LOOKUP,
+                Address::from_low_u64_be(FIRST_CALLEE + 1),
             ]
             .into_iter()
             .chain(distinct_contracts())
@@ -18096,19 +18374,38 @@ mod read_ahead_retry_tests {
             charged.push((rerun_gas_used(&report, tx.gas_limit()), gas, answer));
             report
         };
-        let misses = read_ahead.discovery_round(
-            false,
-            read_ahead.lane_gas(false),
-            tx.gas_limit(),
-            &|| cache.clone(),
-            &mut rerun,
-            stopped,
-        );
+        let misses = read_ahead
+            .discovery_round(
+                false,
+                read_ahead.lane_gas(false),
+                tx.gas_limit(),
+                SENDER,
+                &|| cache.clone(),
+                &mut rerun,
+                stopped,
+            )
+            .map(|round| round.misses);
         (misses, charged)
     }
 
     fn stat(counter: &AtomicU64) -> u64 {
         counter.load(Ordering::Relaxed)
+    }
+
+    /// Missing only the sender or the block's fee recipient SHALL NOT count as missing a callee,
+    /// so a reverting transaction whose state is otherwise cached gets no stub rerun.
+    #[test]
+    fn the_sender_and_the_fee_recipient_are_not_callees() {
+        let coinbase = Some(COINBASE);
+        let mut found = WarmMisses::default();
+        found.accounts.insert(SENDER);
+        found.accounts.insert(COINBASE);
+        assert!(!missed_a_callee(&found, SENDER, coinbase));
+        found.accounts.insert(CALLEE_LOOP);
+        assert!(missed_a_callee(&found, SENDER, coinbase));
+        let mut only_coinbase = WarmMisses::default();
+        only_coinbase.accounts.insert(COINBASE);
+        assert!(missed_a_callee(&only_coinbase, SENDER, None));
     }
 
     /// A divisor packed above a slot's low byte reads as zero with the answer 1, so the first
@@ -18792,21 +19089,338 @@ mod read_ahead_retry_tests {
     }
 
     /// An up-front discovery SHALL continue after its first round whatever it found, and end
-    /// after a later round that finds fewer than four keys or that a budget cut short.
+    /// after a later round that finds fewer than four keys, unless every rerun of it failed, or
+    /// that a budget cut short.
     #[test]
     fn an_up_front_discovery_ends_on_a_low_yield_follow_up_round() {
-        assert!(upfront_round_continues(0, 1, true));
+        let mut failed_low_yield = 0;
+        assert!(upfront_round_continues(
+            0,
+            1,
+            true,
+            false,
+            &mut failed_low_yield
+        ));
         assert!(!upfront_round_continues(
             1,
             READ_AHEAD_MIN_ROUND_MISSES - 1,
-            true
+            true,
+            false,
+            &mut failed_low_yield
         ));
         assert!(upfront_round_continues(
             1,
             READ_AHEAD_MIN_ROUND_MISSES,
-            true
+            true,
+            false,
+            &mut failed_low_yield
         ));
-        assert!(!upfront_round_continues(0, 1_000, false));
+        assert!(!upfront_round_continues(
+            0,
+            1_000,
+            false,
+            true,
+            &mut failed_low_yield
+        ));
+        assert_eq!(failed_low_yield, 0);
+    }
+
+    /// A follow-up round with a low yield in which every rerun failed SHALL not end an up-front
+    /// discovery, at most [`UPFRONT_FAILED_LOW_YIELD_ROUNDS`] times; the next one SHALL.
+    #[test]
+    fn an_up_front_discovery_goes_on_after_a_few_failed_low_yield_rounds() {
+        let mut failed_low_yield = 0;
+        for round in 1..=UPFRONT_FAILED_LOW_YIELD_ROUNDS {
+            assert!(
+                upfront_round_continues(round, 1, true, true, &mut failed_low_yield),
+                "failed low-yield round {round}"
+            );
+        }
+        assert_eq!(failed_low_yield, UPFRONT_FAILED_LOW_YIELD_ROUNDS);
+        assert!(!upfront_round_continues(
+            UPFRONT_FAILED_LOW_YIELD_ROUNDS + 1,
+            1,
+            true,
+            true,
+            &mut failed_low_yield
+        ));
+        assert!(upfront_round_continues(
+            UPFRONT_FAILED_LOW_YIELD_ROUNDS + 1,
+            READ_AHEAD_MIN_ROUND_MISSES,
+            true,
+            true,
+            &mut failed_low_yield
+        ));
+        assert!(!upfront_round_continues(1, 1, false, true, &mut 0));
+    }
+
+    /// Runs `tx` once over a discovery view answering missing slots with 1 and missing accounts
+    /// per `stubs` (callable stubs for all but [`SENDER`] when set, absent otherwise), returning
+    /// the report and the keys it missed.
+    fn one_rerun(
+        cache: &Arc<dyn Database>,
+        tx: &Transaction,
+        stubs: bool,
+    ) -> (RerunReport, WarmMisses) {
+        let view = DiscoveryDb::answering_missing_slots(cache.clone(), U256::one());
+        let view = Arc::new(if stubs {
+            view.with_callable_stubs(SENDER)
+        } else {
+            view
+        });
+        let mut db = GeneralizedDatabase::new(view.clone());
+        let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
+        let report = LEVM::run_tx_in_block_with_cancel(
+            tx,
+            SENDER,
+            &header(),
+            &mut db,
+            VMType::L1,
+            U256::zero(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut None,
+            true,
+            true,
+            &NativeCrypto,
+            config,
+            1,
+            None,
+            None,
+        );
+        (report, view.take_misses())
+    }
+
+    /// A loop of calls that require their callee to have code SHALL be found in one round when
+    /// the cache lacks every callee: the ladder's rerun, answering missing accounts as absent,
+    /// stops at the first callee; the round's callable-stub rerun walks the loop to its end and
+    /// finds every callee. With them fetched, the next round finds every callee's slots and
+    /// makes no stub rerun.
+    #[test]
+    fn a_loop_of_calls_to_cold_contracts_is_found_in_one_round() {
+        let cache = cache(CALLEE_LOOP);
+        let tx = call(CALLEE_LOOP, 5_000_000);
+        let (report, absent) = one_rerun(&cache, &tx, false);
+        assert!(rerun_failed(&report));
+        assert_eq!(absent.accounts.len(), 1, "stops at the first callee");
+
+        let read_ahead = new_read_ahead();
+        let (misses, charges) = round_reports(&read_ahead, &cache, &tx);
+        let misses = misses.unwrap();
+        assert_eq!(charges.len(), 2, "the ladder's rerun, then the stub rerun");
+        assert_eq!(stat(&read_ahead.stats.stub_reruns), 1);
+        assert_eq!(misses.accounts.len(), CALLEES as usize);
+        for i in 1..=CALLEES {
+            assert!(
+                misses
+                    .accounts
+                    .contains(&Address::from_low_u64_be(FIRST_CALLEE + i))
+            );
+        }
+
+        fetch_misses(&cache, misses, FetchSampling::LocalOnly, false, &|| false);
+        let (misses, charges) = round_reports(&read_ahead, &cache, &tx);
+        let misses = misses.unwrap();
+        assert_eq!(charges.len(), 1);
+        assert_eq!(stat(&read_ahead.stats.stub_reruns), 1);
+        assert!(misses.accounts.is_empty());
+        assert_eq!(misses.slots.len(), 2 * CALLEES as usize);
+    }
+
+    /// A transaction that calls back only recipients with code SHALL be discovered as before
+    /// when the cache lacks its recipients, which have no code: the ladder's rerun answers them
+    /// as absent and succeeds, so no stub rerun runs. A stub rerun would have stopped at the
+    /// first recipient's callback.
+    #[test]
+    fn a_round_whose_reruns_succeed_answers_no_account_as_a_stub() {
+        let cache = cache(SAFE_CALLBACK);
+        let tx = call(SAFE_CALLBACK, 5_000_000);
+        let read_ahead = new_read_ahead();
+        let (misses, charges) = round_reports(&read_ahead, &cache, &tx);
+        let misses = misses.unwrap();
+        assert_eq!(charges.len(), 1);
+        assert_eq!(stat(&read_ahead.stats.stub_reruns), 0);
+        assert_eq!(misses.accounts.len(), CALLEES as usize);
+        for i in 1..=CALLEES {
+            assert!(
+                misses
+                    .accounts
+                    .contains(&Address::from_low_u64_be(FIRST_RECIPIENT + i))
+            );
+        }
+        assert_eq!(misses.slots.len(), CALLEES as usize);
+
+        let (report, stubbed) = one_rerun(&cache, &tx, true);
+        assert!(rerun_failed(&report), "a stub fails the callback");
+        assert_eq!(stubbed.slots.len(), 0);
+    }
+
+    /// A callable-stub view SHALL answer the transaction's sender, when the cache lacks it, as
+    /// absent, so the check that a sender has no code passes, and every other missing account
+    /// as the stub.
+    #[test]
+    fn a_callable_stub_view_keeps_the_sender_absent() {
+        let bare: Arc<dyn Database> = {
+            let cache = CachingDatabase::new(Arc::new(Store), false);
+            let state = cache.get_account_state(CALLEE_LOOP).unwrap();
+            cache.get_account_code(state.code_hash).unwrap();
+            Arc::new(cache)
+        };
+        let view = DiscoveryDb::answering_missing_slots(bare.clone(), U256::one())
+            .with_callable_stubs(SENDER);
+        assert_eq!(
+            view.get_account_state(SENDER).unwrap().code_hash,
+            *EMPTY_KECCAK_HASH
+        );
+        let callee = Address::from_low_u64_be(FIRST_CALLEE + 1);
+        let stubbed = view.get_account_state(callee).unwrap();
+        assert_eq!(stubbed.code_hash, CALLABLE_STUB.hash);
+        assert_eq!(
+            view.get_code_metadata(stubbed.code_hash).unwrap().length,
+            CALLABLE_STUB_BYTECODE.len() as u64
+        );
+        let misses = view.take_misses();
+        assert!(misses.accounts.contains(&SENDER) && misses.accounts.contains(&callee));
+        assert!(misses.codes.is_empty() && misses.code_lengths.is_empty());
+
+        let (report, misses) = one_rerun(&bare, &call(CALLEE_LOOP, 5_000_000), true);
+        assert!(
+            matches!(&report, Ok(Ok(r)) if r.is_success()),
+            "{:?}",
+            report.map(|r| r.map(|r| r.result))
+        );
+        // Every callee, the sender and the coinbase the fee goes to.
+        assert_eq!(misses.accounts.len(), CALLEES as usize + 2);
+        assert!(misses.accounts.contains(&SENDER) && misses.accounts.contains(&COINBASE));
+    }
+
+    /// A round whose ladder ends in a rerun that succeeds SHALL make no stub rerun, though an
+    /// earlier rerun of that ladder failed after missing an account: the answer 1 fails a claim
+    /// made only once, after looking an account up, and the answer 0 passes it.
+    #[test]
+    fn a_round_whose_ladder_ends_in_a_success_answers_no_account_as_a_stub() {
+        let cache = cache(CLAIM_AFTER_LOOKUP);
+        let tx = call(CLAIM_AFTER_LOOKUP, 5_000_000);
+        let (report, _) = one_rerun(&cache, &tx, false);
+        assert!(rerun_failed(&report), "the answer 1 fails after the lookup");
+
+        let read_ahead = new_read_ahead();
+        let (misses, charges) = round_reports(&read_ahead, &cache, &tx);
+        let answers: Vec<U256> = charges.iter().map(|(_, _, answer)| *answer).collect();
+        assert_eq!(
+            answers,
+            [U256::one(), U256::zero()],
+            "the ladder's reruns only"
+        );
+        assert_eq!(stat(&read_ahead.stats.stub_reruns), 0);
+        let misses = misses.unwrap();
+        assert!(
+            misses
+                .accounts
+                .contains(&Address::from_low_u64_be(FIRST_CALLEE + 1))
+        );
+        assert!(misses.slots.contains(&(CLAIM_AFTER_LOOKUP, H256::zero())));
+    }
+
+    /// The code [`DelegatedSender`] gives [`SENDER`]: a delegation (EIP-7702) to [`CALLEE_LOOP`].
+    fn delegation() -> Code {
+        Code::from_bytecode(
+            Bytes::from([&[0xef, 0x01, 0x00][..], CALLEE_LOOP.as_bytes()].concat()),
+            &NativeCrypto,
+        )
+    }
+
+    /// [`Store`] with [`SENDER`] delegating to [`CALLEE_LOOP`].
+    struct DelegatedSender;
+
+    impl Database for DelegatedSender {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            let mut state = Store.get_account_state(address)?;
+            if address == SENDER {
+                state.code_hash = delegation().hash;
+            }
+            Ok(state)
+        }
+        fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+            Store.get_storage_value(address, key)
+        }
+        fn get_block_hash(&self, number: u64) -> Result<H256, DatabaseError> {
+            Store.get_block_hash(number)
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Store.get_chain_config()
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            if code_hash == delegation().hash {
+                return Ok(delegation());
+            }
+            Store.get_account_code(code_hash)
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata {
+                length: self.get_account_code(code_hash)?.len() as u64,
+            })
+        }
+    }
+
+    /// A callable-stub view SHALL read the code of a delegated sender, when the cache holds the
+    /// sender but lacks its delegation, as it reads an absent account's, never as the stub: the
+    /// check that a sender has no code other than a delegation passes, and the rerun walks its
+    /// loop.
+    #[test]
+    fn a_callable_stub_view_never_answers_the_senders_code_as_the_stub() {
+        let cache: Arc<dyn Database> = {
+            let cache = CachingDatabase::new(Arc::new(DelegatedSender), false);
+            // The sender's account, without its code.
+            cache.get_account_state(SENDER).unwrap();
+            for address in [COINBASE, CALLEE_LOOP] {
+                let state = cache.get_account_state(address).unwrap();
+                cache.get_account_code(state.code_hash).unwrap();
+            }
+            Arc::new(cache)
+        };
+        let (report, misses) = one_rerun(&cache, &call(CALLEE_LOOP, 5_000_000), true);
+        assert!(
+            matches!(&report, Ok(Ok(r)) if r.is_success()),
+            "{:?}",
+            report.map(|r| r.map(|r| r.result))
+        );
+        assert!(
+            misses.codes.contains(&delegation().hash),
+            "the delegation is found"
+        );
+        assert_eq!(misses.accounts.len(), CALLEES as usize);
+    }
+
+    /// A view answering missing accounts as absent SHALL treat the callable stub's hash as any
+    /// other bytecode the cache lacks, recording it and answering no code; only a callable-stub
+    /// view, whose stub accounts point at that hash, answers it with the stub.
+    #[test]
+    fn only_a_callable_stub_view_answers_the_stub_hash_with_the_stub() {
+        let absent = DiscoveryDb::new(cache(CALLEE_LOOP));
+        assert_eq!(
+            absent.get_account_code(CALLABLE_STUB.hash).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            absent.get_code_metadata(CALLABLE_STUB.hash).unwrap().length,
+            0
+        );
+        let misses = absent.take_misses();
+        assert!(misses.codes.contains(&CALLABLE_STUB.hash));
+        assert!(misses.code_lengths.contains(&CALLABLE_STUB.hash));
+
+        let stubs = DiscoveryDb::new(cache(CALLEE_LOOP)).with_callable_stubs(SENDER);
+        assert_eq!(
+            stubs.get_account_code(CALLABLE_STUB.hash).unwrap().hash,
+            CALLABLE_STUB.hash
+        );
+        assert_eq!(
+            stubs.get_code_metadata(CALLABLE_STUB.hash).unwrap().length,
+            CALLABLE_STUB_BYTECODE.len() as u64
+        );
+        assert!(stubs.take_misses().is_empty());
     }
 
     /// An up-front discovery SHALL not start for a transaction execution already runs, SHALL
@@ -19321,6 +19935,124 @@ mod read_ahead_retry_tests {
         assert!(entered.rounds_before >= 1, "discovered up front first");
         assert!(!entered.still_running);
         assert!(!entered.left_a_result, "stopped once execution entered");
+    }
+
+    /// Where [`warm_a_tail_transaction`] puts its transaction: past the head, in the tail a
+    /// dedicated worker pre-launches.
+    const TAIL: usize = 35;
+
+    /// Warms a block of 40 transfers on four workers and a warm store, with a call to `contract`
+    /// of `gas_limit` at [`TAIL`], reading `store` through the block's cache and an overlay of
+    /// two committed transactions, the second of which wrote `committed`. Returns the block's
+    /// results once that transaction is warmed, or after 10 s.
+    fn warm_a_tail_transaction(
+        store: Arc<dyn Database>,
+        contract: Address,
+        gas_limit: u64,
+        committed: &[((Address, H256), U256)],
+    ) -> WarmedTxs {
+        let mut block_transactions: Vec<Transaction> = (1..=40)
+            .map(|key| signed_call(key, Address::repeat_byte(0x77), 21_000))
+            .collect();
+        block_transactions[TAIL] = signed_call(0xa0, contract, gas_limit);
+        let block = Block::new(
+            header(),
+            ethrex_common::types::BlockBody {
+                transactions: block_transactions,
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        );
+        let results = WarmedTxs::new(block.body.transactions.len());
+        results.read_ahead.set_gas(30_000_000);
+        let unrelated = (Address::repeat_byte(0x55), H256::zero());
+        results
+            .overlay
+            .publish(&[], &[(unrelated, U256::one())], &[]);
+        results.overlay.publish(
+            &[],
+            &[&[(unrelated, U256::from(2))][..], committed].concat(),
+            &[],
+        );
+        let cache = cache_over(store, contract, false);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        on_a_warm_store(|| {
+            std::thread::scope(|scope| {
+                let warming = scope.spawn(|| {
+                    pool.install(|| {
+                        LEVM::warm_block(
+                            &block,
+                            cache.clone(),
+                            VMType::L1,
+                            &NativeCrypto,
+                            &cancelled,
+                            None,
+                            Some(&results),
+                            true,
+                            None,
+                            None,
+                        )
+                    })
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !(results.has_warmed(TAIL) && !results.is_in_flight(TAIL))
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                // Execution is not running: end the block so the warmer returns.
+                results.finish();
+                warming.join().unwrap().unwrap();
+            })
+        });
+        results
+    }
+
+    /// A transaction pre-launched in the tail of a block SHALL warm over the overlay of committed
+    /// transactions: a slot a committed transaction wrote is read from the overlay, never from
+    /// the store.
+    #[test]
+    fn a_pre_launched_tail_transaction_reads_what_committed_transactions_wrote() {
+        let slot_reads = Arc::new(AtomicUsize::new(0));
+        let counted = slot_reads.clone();
+        let store: Arc<dyn Database> = Arc::new(SlotReadHook(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok::<(), DatabaseError>(())
+        }));
+        let results = warm_a_tail_transaction(
+            store,
+            GUARDED,
+            8_000_000,
+            &[((GUARDED, H256::zero()), U256::from(9))],
+        );
+        assert!(results.take(TAIL).is_some(), "warmed");
+        assert_eq!(
+            slot_reads.load(Ordering::Relaxed),
+            0,
+            "read from the overlay"
+        );
+    }
+
+    /// A heavy transaction pre-launched in the tail of a block SHALL warm as any tail transaction
+    /// does, with no up-front discovery, and take nothing from the up-front budget the head's
+    /// discoveries share.
+    #[test]
+    fn a_heavy_pre_launched_tail_transaction_warms_without_an_up_front_discovery() {
+        let results = warm_a_tail_transaction(Arc::new(Store), LONG_LOOP, 12_000_000, &[]);
+        assert!(results.take(TAIL).is_some(), "warmed");
+        assert_eq!(stat(&results.read_ahead.stats.upfront_rounds), 0);
+        assert_eq!(stat(&results.read_ahead.stats.upfront_reruns), 0);
+        assert_eq!(
+            results
+                .read_ahead
+                .upfront_reruns_left
+                .load(Ordering::Relaxed),
+            HEAVY_UPFRONT_DISCOVERY_RERUNS
+        );
     }
 
     /// Once execution reaches the transaction, a warming run that reads through the overlay of
