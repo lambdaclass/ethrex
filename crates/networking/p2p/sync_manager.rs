@@ -46,6 +46,9 @@ const NEWPAYLOAD_HEAL_POLL: Duration = Duration::from_millis(500);
 /// immediately, so initial sync and catch-up latency are unaffected.
 const RECENT_TIP_MAX_AGE_SECS: u64 = 30;
 
+/// Maximum concurrent single-block body refetches triggered by FCU replay recovery.
+const MAX_IN_FLIGHT_BODY_REFETCHES: usize = 16;
+
 /// Abstraction to interact with the active sync process without disturbing it
 #[derive(Debug)]
 pub struct SyncManager {
@@ -54,7 +57,7 @@ pub struct SyncManager {
     snap_enabled: Arc<AtomicBool>,
     blockchain: Arc<Blockchain>,
     peer_handler: PeerHandler,
-    body_refetch_in_flight: Arc<std::sync::Mutex<Option<H256>>>,
+    body_refetch_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<H256>>>,
     syncer: Arc<Mutex<Syncer>>,
     /// Shared with the peer handler, where snap sync reads it to place its pivot.
     last_fcu_head: Arc<Mutex<H256>>,
@@ -175,7 +178,9 @@ impl SyncManager {
             snap_enabled,
             blockchain: blockchain_for_manager,
             peer_handler: manager_peers,
-            body_refetch_in_flight: Arc::new(std::sync::Mutex::new(None)),
+            body_refetch_in_flight: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
             syncer,
             last_fcu_head,
             fcu_head,
@@ -211,10 +216,10 @@ impl SyncManager {
                 .body_refetch_in_flight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *in_flight == Some(block_hash) {
+            if in_flight.contains(&block_hash) || in_flight.len() >= MAX_IN_FLIGHT_BODY_REFETCHES {
                 false
             } else {
-                *in_flight = Some(block_hash);
+                in_flight.insert(block_hash);
                 true
             }
         };
@@ -223,16 +228,17 @@ impl SyncManager {
             let store = self.store.clone();
             let in_flight = self.body_refetch_in_flight.clone();
             self.runtime.spawn(async move {
-                struct ClearInFlight(Arc<std::sync::Mutex<Option<H256>>>, H256);
+                struct ClearInFlight(
+                    Arc<std::sync::Mutex<std::collections::HashSet<H256>>>,
+                    H256,
+                );
                 impl Drop for ClearInFlight {
                     fn drop(&mut self) {
                         let mut guard = self
                             .0
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *guard == Some(self.1) {
-                            *guard = None;
-                        }
+                        guard.remove(&self.1);
                     }
                 }
                 let _clear = ClearInFlight(in_flight, block_hash);

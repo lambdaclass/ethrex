@@ -461,11 +461,13 @@ pub struct Blockchain {
 struct FcuMaintenanceState {
     generation: u64,
     pending: Option<(u64, FcuMaintenanceWork)>,
+    active: Option<(u64, FcuMaintenanceWork)>,
     running: bool,
     owner: Option<std::sync::Weak<Blockchain>>,
 }
 
 /// The new head a post-FCU mempool housekeeping pass runs for.
+#[derive(Clone)]
 pub(crate) enum FcuMaintenanceWork {
     /// The head block, whose transactions the FCU already removed from the pool.
     Block(Box<Block>),
@@ -4206,9 +4208,11 @@ impl Blockchain {
             commit_depth,
             None,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn store_block_with_depth_and_parent_root(
         &self,
         block: Block,
@@ -4217,6 +4221,7 @@ impl Blockchain {
         commit_depth: Option<usize>,
         parent_state_root: Option<H256>,
         expected_reorg_generation: Option<u64>,
+        expected_canonical_epoch: Option<u64>,
     ) -> Result<(), ChainError> {
         // Check state root matches the one in block header
         validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
@@ -4236,10 +4241,11 @@ impl Blockchain {
         match parent_state_root {
             Some(root) => self
                 .storage
-                .store_block_updates_with_parent_state_root_and_reorg_gen(
+                .store_block_updates_with_parent_state_root_and_epochs(
                     update_batch,
                     root,
                     expected_reorg_generation,
+                    expected_canonical_epoch,
                 ),
             None => self.storage.store_block_updates(update_batch),
         }
@@ -4280,6 +4286,7 @@ impl Blockchain {
             None,
             Some(parent_state_root),
             Some(parent_reorg_gen),
+            None,
         );
         let stored = Instant::now();
 
@@ -4304,7 +4311,7 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<(), ChainError> {
         let (_, _, result) =
-            self.add_block_pipeline_inner(block, bal, false, None, None, BodyCheck::Verify)?;
+            self.add_block_pipeline_inner(block, bal, false, None, None, None, BodyCheck::Verify)?;
         result
     }
 
@@ -4322,7 +4329,31 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
         commit_depth: usize,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        self.add_block_pipeline_bounded_with_body_check(block, bal, commit_depth, BodyCheck::Verify)
+        self.add_block_pipeline_bounded_with_body_check(
+            block,
+            bal,
+            commit_depth,
+            None,
+            BodyCheck::Verify,
+        )
+    }
+
+    /// Like [`Self::add_block_pipeline_bounded`], binding depth commits to an explicit
+    /// `expected_canonical_epoch` captured when the sync target was selected.
+    pub fn add_block_pipeline_bounded_for_epoch(
+        &self,
+        block: Block,
+        bal: Option<Arc<BlockAccessList>>,
+        commit_depth: usize,
+        expected_canonical_epoch: Option<u64>,
+    ) -> Result<Option<BlockAccessList>, ChainError> {
+        self.add_block_pipeline_bounded_with_body_check(
+            block,
+            bal,
+            commit_depth,
+            expected_canonical_epoch,
+            BodyCheck::Verify,
+        )
     }
 
     /// Same as [`add_block_pipeline_bounded`] for callers that have already verified
@@ -4339,6 +4370,7 @@ impl Blockchain {
             block,
             bal,
             commit_depth,
+            None,
             BodyCheck::DerivedFromBody,
         )
     }
@@ -4348,6 +4380,7 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
         commit_depth: usize,
+        expected_canonical_epoch: Option<u64>,
         body_check: BodyCheck,
     ) -> Result<Option<BlockAccessList>, ChainError> {
         let fallback_block = bal.as_ref().map(|_| block.clone());
@@ -4356,6 +4389,7 @@ impl Blockchain {
             bal,
             false,
             Some(commit_depth),
+            expected_canonical_epoch,
             None,
             body_check,
         ) {
@@ -4366,6 +4400,7 @@ impl Blockchain {
                     None,
                     false,
                     Some(commit_depth),
+                    expected_canonical_epoch,
                     None,
                     body_check,
                 )?;
@@ -4390,7 +4425,7 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<Option<BlockAccessList>, ChainError> {
         let (produced_bal, _, result) =
-            self.add_block_pipeline_inner(block, bal, false, None, None, BodyCheck::Verify)?;
+            self.add_block_pipeline_inner(block, bal, false, None, None, None, BodyCheck::Verify)?;
         result?;
         Ok(produced_bal)
     }
@@ -4422,6 +4457,7 @@ impl Blockchain {
             bal,
             collect_witness,
             None,
+            None,
             parent_header,
             BodyCheck::DerivedFromBody,
         )?;
@@ -4442,7 +4478,7 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<ExecutionWitness, ChainError> {
         let (_, witness, result) =
-            self.add_block_pipeline_inner(block, bal, true, None, None, BodyCheck::Verify)?;
+            self.add_block_pipeline_inner(block, bal, true, None, None, None, BodyCheck::Verify)?;
         result?;
         witness.ok_or_else(|| {
             ChainError::WitnessGeneration(
@@ -4459,15 +4495,21 @@ impl Blockchain {
     ///   even when storage fails, so callers like `add_block_pipeline_bal` can
     ///   retrieve it. Note: if *execution* itself fails (outer `Result`), the
     ///   BAL is not available.
+    #[allow(clippy::too_many_arguments)]
     fn add_block_pipeline_inner(
         &self,
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
         force_witness: bool,
         commit_depth: Option<usize>,
+        expected_canonical_epoch: Option<u64>,
         parent_header: Option<BlockHeader>,
         body_check: BodyCheck,
     ) -> Result<AddBlockPipelineInnerResult, ChainError> {
+        // Capture canonical epoch BEFORE execution when a depth-gated caller did not already
+        // bind one at cycle start, so a competing FCU during execution cannot be masked.
+        let expected_canonical_epoch =
+            commit_depth.map(|_| expected_canonical_epoch.unwrap_or_else(|| self.storage.canonical_epoch()));
         let clear_prewarmed_handoff = |wait_for_drop: bool| {
             let (entry, active) = self.drain_prewarmed_and_cancel();
             drop(entry);
@@ -4672,6 +4714,7 @@ impl Blockchain {
             commit_depth,
             Some(parent_state_root),
             parent_reorg_gen,
+            expected_canonical_epoch,
         );
         // Only a block whose state root checked out moves the flat state cache.
         if result.is_ok()
@@ -4985,8 +5028,27 @@ impl Blockchain {
         bals: &[Option<BlockAccessList>],
         cancellation_token: CancellationToken,
     ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
-        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::Verify)
+        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, None, BodyCheck::Verify)
             .await
+    }
+
+    /// Like [`Self::add_blocks_in_batch`], binding depth commits to an explicit
+    /// `expected_canonical_epoch` captured when the sync target was selected.
+    pub async fn add_blocks_in_batch_for_epoch(
+        &self,
+        blocks: Vec<Block>,
+        bals: &[Option<BlockAccessList>],
+        cancellation_token: CancellationToken,
+        expected_canonical_epoch: Option<u64>,
+    ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
+        self.add_blocks_in_batch_inner(
+            blocks,
+            bals,
+            cancellation_token,
+            expected_canonical_epoch,
+            BodyCheck::Verify,
+        )
+        .await
     }
 
     /// Same as [`add_blocks_in_batch`] for callers that already ran `validate_block_body`
@@ -4997,8 +5059,14 @@ impl Blockchain {
         bals: &[Option<BlockAccessList>],
         cancellation_token: CancellationToken,
     ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
-        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::DerivedFromBody)
-            .await
+        self.add_blocks_in_batch_inner(
+            blocks,
+            bals,
+            cancellation_token,
+            None,
+            BodyCheck::DerivedFromBody,
+        )
+        .await
     }
 
     async fn add_blocks_in_batch_inner(
@@ -5006,6 +5074,7 @@ impl Blockchain {
         blocks: Vec<Block>,
         bals: &[Option<BlockAccessList>],
         cancellation_token: CancellationToken,
+        expected_canonical_epoch: Option<u64>,
         body_check: BodyCheck,
     ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
         debug_assert!(
@@ -5064,6 +5133,7 @@ impl Blockchain {
                 block,
                 bal,
                 DB_COMMIT_THRESHOLD,
+                expected_canonical_epoch,
                 body_check,
             ) {
                 return Err((
@@ -5404,7 +5474,11 @@ impl Blockchain {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.generation = state.generation.wrapping_add(1);
-        let prev_pending = state.pending.take().map(|(_, work)| work);
+        let prev_pending = state
+            .pending
+            .take()
+            .map(|(_, work)| work)
+            .or_else(|| state.active.as_ref().map(|(_, work)| work.clone()));
         (state.generation, prev_pending)
     }
 
@@ -5520,6 +5594,7 @@ impl Blockchain {
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.active = None;
                     state.running = false;
                 }
             }
@@ -5537,8 +5612,12 @@ impl Blockchain {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match state.pending.take() {
-                    Some(item) => Some(item),
+                    Some((generation, work)) => {
+                        state.active = Some((generation, work.clone()));
+                        Some((generation, work))
+                    }
                     None => {
+                        state.active = None;
                         state.running = false;
                         guard.disarmed = true;
                         None
@@ -8948,6 +9027,7 @@ mod tests {
             .apply_account_updates_from_trie_batch(&mut seed_trie, &seed_updates)
             .expect("seed batch");
         let mut parent_header = genesis_header.clone();
+        parent_header.hash.take();
         parent_header.parent_hash = genesis_header.hash();
         parent_header.number = 1;
         parent_header.state_root = seed_batch.state_trie_hash;
@@ -9334,6 +9414,7 @@ mod tests {
         // `open_direct_state_trie` / `open_direct_storage_trie` (bypassing `TrieLayerCache`)
         // to prove every emitted trie node and tombstone is complete on disk.
         let mut post_header = parent_header.clone();
+        post_header.hash.take();
         post_header.parent_hash = parent_header.hash();
         post_header.number = 2;
         post_header.state_root = streamed.state_trie_hash;
@@ -9354,6 +9435,7 @@ mod tests {
             .expect("persist streamed state");
 
         let mut flush_header = post_header.clone();
+        flush_header.hash.take();
         flush_header.parent_hash = post_header.hash();
         flush_header.number = 3;
         let flush_block = Block::new(flush_header, Default::default());
@@ -9572,6 +9654,7 @@ mod tests {
             .apply_account_updates_from_trie_batch(&mut seed_trie, &seed_updates)
             .expect("seed batch");
         let mut parent_header = genesis_header.clone();
+        parent_header.hash.take();
         parent_header.parent_hash = genesis_header.hash();
         parent_header.number = 1;
         parent_header.state_root = seed_batch.state_trie_hash;
@@ -10145,6 +10228,7 @@ mod tests {
             .apply_account_updates_from_trie_batch(&mut seed_trie, &seed_updates)
             .expect("seed batch");
         let mut parent_header = genesis_header.clone();
+        parent_header.hash.take();
         parent_header.parent_hash = genesis_header.hash();
         parent_header.number = 1;
         parent_header.state_root = seed_batch.state_trie_hash;

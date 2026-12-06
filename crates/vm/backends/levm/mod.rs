@@ -8323,8 +8323,7 @@ impl LEVM {
                 })?;
             // State-independent minimum block work check: rejects blocks whose transactions'
             // intrinsic gas floors alone exceed the block gas budget without consulting state
-            // or triggering a sequential replay fallback.
-            let chain_config = db.store.get_chain_config()?;
+            // or triggering a sequential replay fallback. Reuses `chain_config` loaded at entry.
             check_minimum_block_work(
                 transactions_with_sender
                     .iter()
@@ -9778,7 +9777,7 @@ impl LEVM {
                         recorder.record_touched_address(*sender);
                     }
 
-                    let report = LEVM::execute_tx_in_block(
+                    let mut report = match LEVM::execute_tx_in_block(
                         tx,
                         *sender,
                         header,
@@ -9795,8 +9794,17 @@ impl LEVM {
                         evm_config,
                         chain_id,
                         stateless_validator,
-                    )?;
-                    let mut report = report;
+                    ) {
+                        Ok(report) => report,
+                        Err(EvmError::DB(msg)) => {
+                            // Record execution-time DB errors in the shared DB slot so Rayon's
+                            // Result collector cannot discard them in favor of another worker's
+                            // transaction or gas-limit error.
+                            earliest_bal_error.record(tx_idx, EvmError::DB(msg.clone()));
+                            return Err(EvmError::DB(msg));
+                        }
+                        Err(err) => return Err(err),
+                    };
 
                     // Block validation builds receipts from `logs` and never reads the
                     // top-level return data, so holding it until the collect below would
@@ -9997,12 +10005,10 @@ impl LEVM {
         let mut exec_results = match exec_results {
             Ok(res) => res,
             Err(err) => {
-                // Any backing-store failure observed during BAL validation beats
-                // non-DB parallel errors (e.g. BAL-seeded transaction or gas errors)
-                // so callers never run sequential replay or reject a block on DB failure.
-                if !matches!(err, EvmError::DB(_))
-                    && let Some(db_err) = earliest_bal_error.take_db_error()
-                {
+                // Any backing-store failure observed during parallel execution or BAL validation
+                // beats non-DB parallel errors (e.g. BAL-seeded transaction or gas errors) and
+                // preserves deterministic lowest-index DB error reporting.
+                if let Some(db_err) = earliest_bal_error.take_db_error() {
                     return Err(db_err);
                 }
                 return Err(err);

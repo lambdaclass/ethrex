@@ -167,6 +167,7 @@ pub async fn sync_cycle_full(
     diagnostics: &Arc<RwLock<SyncDiagnostics>>,
 ) -> Result<(), SyncError> {
     let local_head = store.get_latest_block_number()?;
+    let mut sync_epoch = store.canonical_epoch();
     let eth_capable_peers = peers.eth_capable_peer_count().await;
     info!(
         local_head,
@@ -227,6 +228,7 @@ pub async fn sync_cycle_full(
                 true,
                 store.clone(),
                 peers,
+                &mut sync_epoch,
             )
             .await?;
             store.clear_fullsync_headers().await?;
@@ -597,6 +599,7 @@ pub async fn sync_cycle_full(
             final_batch,
             store.clone(),
             peers,
+            &mut sync_epoch,
         )
         .await?;
         if final_batch {
@@ -640,6 +643,7 @@ pub async fn sync_cycle_full(
                 true,
                 store.clone(),
                 peers,
+                &mut sync_epoch,
             )
             .await?;
             reached_target = true;
@@ -674,6 +678,7 @@ async fn add_blocks_in_batch(
     final_batch: bool,
     store: Store,
     peers: &mut PeerHandler,
+    sync_epoch: &mut u64,
 ) -> Result<(), SyncError> {
     let execution_start = Instant::now();
     // Copy some values for later
@@ -720,9 +725,17 @@ async fn add_blocks_in_batch(
             vec![None; blocks.len()]
         }
     };
-    // Run the batch
-    if let Err((err, batch_failure)) =
-        add_blocks(blockchain.clone(), blocks, bals, final_batch, cancel_token).await
+    // Run the batch, binding depth commits to `sync_epoch` from cycle start so a competing
+    // Engine FCU during header/body download or execution cannot be depth-committed over.
+    if let Err((err, batch_failure)) = add_blocks(
+        blockchain.clone(),
+        blocks,
+        bals,
+        final_batch,
+        cancel_token,
+        *sync_epoch,
+    )
+    .await
     {
         if let Some(batch_failure) = batch_failure {
             warn!("Failed to add block during FullSync: {err}");
@@ -747,6 +760,7 @@ async fn add_blocks_in_batch(
         return Err(err.into());
     }
 
+    let still_on_cycle_epoch = store.canonical_epoch() == *sync_epoch;
     store
         .forkchoice_update(
             numbers_and_hashes,
@@ -756,6 +770,9 @@ async fn add_blocks_in_batch(
             None,
         )
         .await?;
+    if still_on_cycle_epoch {
+        *sync_epoch = store.canonical_epoch();
+    }
 
     let execution_time: f64 = execution_start.elapsed().as_millis() as f64 / 1000.0;
     let blocks_per_second = blocks_len as f64 / execution_time;
@@ -785,12 +802,13 @@ async fn add_blocks(
     bals: Vec<Option<BlockAccessList>>,
     sync_head_found: bool,
     cancel_token: CancellationToken,
+    expected_canonical_epoch: u64,
 ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
     if sync_head_found {
-        return run_blocks_pipeline(blockchain, blocks, bals).await;
+        return run_blocks_pipeline(blockchain, blocks, bals, expected_canonical_epoch).await;
     }
     blockchain
-        .add_blocks_in_batch(blocks, &bals, cancel_token)
+        .add_blocks_in_batch_for_epoch(blocks, &bals, cancel_token, Some(expected_canonical_epoch))
         .await
 }
 
@@ -798,6 +816,7 @@ async fn run_blocks_pipeline(
     blockchain: Arc<Blockchain>,
     blocks: Vec<Block>,
     bals: Vec<Option<BlockAccessList>>,
+    expected_canonical_epoch: u64,
 ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
     tokio::task::spawn_blocking(move || {
         let mut last_valid_hash = blocks
@@ -807,7 +826,12 @@ async fn run_blocks_pipeline(
         for (block, bal) in blocks.into_iter().zip(bals) {
             let block_hash = block.hash();
             blockchain
-                .add_block_pipeline_bounded(block, bal.map(Arc::new), DB_COMMIT_THRESHOLD)
+                .add_block_pipeline_bounded_for_epoch(
+                    block,
+                    bal.map(Arc::new),
+                    DB_COMMIT_THRESHOLD,
+                    Some(expected_canonical_epoch),
+                )
                 .map(|_| ())
                 .map_err(|e| {
                     (

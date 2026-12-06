@@ -305,17 +305,17 @@ async fn apply_fork_choice_with_hook(
         return Err(InvalidForkChoice::StateNotReachable);
     }
 
-    // Finished all validations. Run mempool-maintenance invalidation, canonical DB commit, and
-    // safe-commit resume inside a cancellation-safe spawned task owning `fcu_guard` and the
-    // cleanup guards so dropping the FCU future mid-commit cannot release locks early or race
-    // with the blocking DB write.
+    // Finished all validations. Run mempool-maintenance invalidation, durable canonical DB commit,
+    // guard disarmament, and post-commit follow-up inside a single non-cancellable `spawn_blocking`
+    // task owning `fcu_guard`, `safe_commit_pause`, and `maintenance_guard` so neither future
+    // cancellation nor Tokio runtime shutdown can drop guards mid-DB-write.
     let maintenance_guard =
         before_commit.map(Blockchain::invalidate_fcu_pool_maintenance_with_restore_guard);
     let commit_store = store.clone();
     let commit_head = head.clone();
     let safe_num = safe_res.map(|h| h.number);
     let finalized_num = finalized_res.map(|h| h.number);
-    let commit_res = tokio::spawn(async move {
+    let commit_res = tokio::task::spawn_blocking(move || {
         // Declare lock/pause guards first so Rust's reverse-order drop guarantees
         // `maintenance_guard` finishes restoring BEFORE `safe_commit_pause` and `_fcu_guard`
         // release on any error or unwind.
@@ -323,18 +323,16 @@ async fn apply_fork_choice_with_hook(
         let mut safe_commit_pause = safe_commit_pause;
         let mut maintenance_guard = maintenance_guard;
         let head_number = commit_head.number;
-        let outcome = commit_store
-            .forkchoice_update_commit_durable(
-                &_fcu_guard,
-                new_canonical_blocks,
-                head_number,
-                head_hash,
-                commit_head,
-                safe_num,
-                finalized_num,
-                None,
-            )
-            .await?;
+        let outcome = commit_store.forkchoice_update_commit_durable_sync(
+            &_fcu_guard,
+            &new_canonical_blocks,
+            head_number,
+            head_hash,
+            commit_head,
+            safe_num,
+            finalized_num,
+            None,
+        )?;
         // Durable commit boundary crossed: disarm maintenance restore on an actual head
         // transition (leaving no-op FCUs to restore any queued sweep for the unchanged head).
         if matches!(outcome, ethrex_storage::ForkchoiceCommitOutcome::Committed)
@@ -342,16 +340,13 @@ async fn apply_fork_choice_with_hook(
         {
             guard.disarm();
         }
-        if let Err(err) = commit_store
-            .forkchoice_update_post_commit(
-                &_fcu_guard,
-                head_number,
-                false,
-                outcome,
-                &mut safe_commit_pause,
-            )
-            .await
-        {
+        if let Err(err) = commit_store.forkchoice_update_post_commit_sync(
+            &_fcu_guard,
+            head_number,
+            false,
+            outcome,
+            &mut safe_commit_pause,
+        ) {
             error!(
                 error = %err,
                 head = %head_hash,
@@ -819,12 +814,13 @@ async fn reorg_apply_deep(
                 }
             }
 
-            // Install the overlay off the Tokio worker with a bounded enqueue budget and
-            // cancellation-safe ownership of `reorg_guard`, `fcu_guard`, and `safe_commit_pause`.
-            // Struct fields drop in declaration order (`abort_guard` FIRST, `reorg_guard` LAST)
-            // if the caller cancels before receiving the result; destructuring in reverse order
-            // below preserves the exact same drop order (`abort_guard` FIRST, `reorg_guard` LAST)
-            // for every subsequent `?` or unwind in this scope.
+            // Install the overlay directly inside a non-cancellable `spawn_blocking` task owning
+            // `reorg_guard`, `fcu_guard`, and `safe_commit_pause` so neither future cancellation
+            // nor Tokio runtime shutdown can drop locks mid-install. If the caller has already
+            // cancelled when the blocking install returns `Ok(true)`, sending `InstalledOverlayGuards`
+            // fails immediately and drops its fields in declaration order (`abort_guard` FIRST —
+            // restoring the pre-install canonical trie cache — then `safe_commit_pause`,
+            // `fcu_guard`, and `reorg_guard` LAST).
             struct InstalledOverlayGuards {
                 abort_guard: AbortReorgGuard,
                 safe_commit_pause: ethrex_storage::SafeCommitPauseGuard,
@@ -833,22 +829,17 @@ async fn reorg_apply_deep(
             }
             let install_store = store.clone();
             let install_cache = blockchain.flat_state_cache().clone();
-            let install_res = tokio::spawn(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
                 let reorg_guard = reorg_guard;
                 let fcu_guard = fcu_guard;
                 let safe_commit_pause = safe_commit_pause;
-                let blocked_store = install_store.clone();
-                let installed = tokio::task::spawn_blocking(move || {
-                    blocked_store.install_overlay_for_reorg_owned(
-                        edge,
-                        to_block,
-                        canonical_hashes,
-                        FCU_PIN_WAIT_BUDGET,
-                    )
-                })
-                .await
-                .map_err(|_| InvalidForkChoice::Syncing)?;
-                match installed {
+                let outcome = match install_store.install_overlay_for_reorg_owned(
+                    edge,
+                    to_block,
+                    canonical_hashes,
+                    FCU_PIN_WAIT_BUDGET,
+                ) {
                     Ok(true) => {
                         // The overlay rewinds the state below the flat state cache to the branch
                         // point, which can sit deeper than the cache can unwind: start it over.
@@ -866,10 +857,12 @@ async fn reorg_apply_deep(
                         error!(error = %e, "deep-reorg: overlay install failed");
                         Err(InvalidForkChoice::StateNotReachable)
                     }
-                }
-            })
-            .await
-            .map_err(|_| InvalidForkChoice::Syncing)?;
+                };
+                // If the receiver was already dropped (caller cancelled / runtime shutting down),
+                // `outcome` drops synchronously here with `abort_guard` FIRST.
+                let _ = tx.send(outcome);
+            });
+            let install_res = rx.await.map_err(|_| InvalidForkChoice::Syncing)?;
             let InstalledOverlayGuards {
                 reorg_guard,
                 fcu_guard,
@@ -960,16 +953,18 @@ async fn reorg_apply_deep(
             )
         };
 
-    // Run canonical commit, guard disarmament at the durable commit boundary, reconciliation
-    // arming, and safe-commit resume inside a single cancellation-safe spawned task owning
-    // `reorg_guard`, `fcu_guard`, `safe_commit_pause`, `maintenance_guard`, and `abort_guard`.
+    // Run durable canonical commit, guard disarmament at the durable commit boundary,
+    // reconciliation arming, and safe-commit resume inside a single non-cancellable
+    // `spawn_blocking` task owning `reorg_guard`, `fcu_guard`, `safe_commit_pause`,
+    // `maintenance_guard`, and `abort_guard` so neither caller cancellation nor Tokio runtime
+    // shutdown can drop guards or fire rollback mid-DB-write.
     let maintenance_guard = blockchain.invalidate_fcu_pool_maintenance_with_restore_guard();
     let commit_store = store.clone();
     let commit_head = head.clone();
     let safe_num = safe_res.map(|h| h.number);
     let finalized_num = finalized_res.map(|h| h.number);
     let has_reorg_marker = reorg_marker.is_some();
-    let commit_res = tokio::spawn(async move {
+    let commit_res = tokio::task::spawn_blocking(move || {
         // Declare lock/pause guards first so Rust's reverse-order drop ALWAYS runs `abort_guard`
         // rollback and `maintenance_guard` restoration BEFORE releasing `safe_commit_pause`,
         // `_fcu_guard`, and `_reorg_guard` on any error or unwind.
@@ -979,18 +974,16 @@ async fn reorg_apply_deep(
         let mut maintenance_guard = maintenance_guard;
         let mut abort_guard = abort_guard;
         let head_number = commit_head.number;
-        let outcome = commit_store
-            .forkchoice_update_commit_durable(
-                &_fcu_guard,
-                new_canonical_blocks,
-                head_number,
-                head_hash,
-                commit_head,
-                safe_num,
-                finalized_num,
-                reorg_marker,
-            )
-            .await?;
+        let outcome = commit_store.forkchoice_update_commit_durable_sync(
+            &_fcu_guard,
+            &new_canonical_blocks,
+            head_number,
+            head_hash,
+            commit_head,
+            safe_num,
+            finalized_num,
+            reorg_marker.as_ref(),
+        )?;
         // Durable commit boundary crossed: disarm `abort_guard` IMMEDIATELY so no post-commit
         // failure (reconciliation arming or safe-root refresh) can discard the already-committed
         // canonical overlay/layers.
@@ -1000,16 +993,13 @@ async fn reorg_apply_deep(
         if matches!(outcome, ethrex_storage::ForkchoiceCommitOutcome::Committed) {
             maintenance_guard.disarm();
         }
-        if let Err(err) = commit_store
-            .forkchoice_update_post_commit(
-                &_fcu_guard,
-                head_number,
-                has_reorg_marker,
-                outcome,
-                &mut safe_commit_pause,
-            )
-            .await
-        {
+        if let Err(err) = commit_store.forkchoice_update_post_commit_sync(
+            &_fcu_guard,
+            head_number,
+            has_reorg_marker,
+            outcome,
+            &mut safe_commit_pause,
+        ) {
             error!(
                 error = %err,
                 head = %head_hash,
@@ -1246,13 +1236,26 @@ fn run_reorg_replay(
     #[cfg(feature = "metrics")]
     let mut first_block = true;
     for (number, block_hash) in replay_iter {
-        let mut block = match handle.block_on(store.get_block_by_hash(block_hash))? {
-            Some(b) => b,
-            None => {
+        // Read header and body separately so a missing or RLP-corrupted stored body routes to
+        // `MissingOrCorruptBody(block_hash)` for targeted peer refetch while other DB I/O errors
+        // still propagate as `InvalidForkChoice::StoreError`.
+        let Some(header) = store.get_block_header_by_hash(block_hash)? else {
+            warn!(%number, %block_hash, "deep-reorg: side-chain block header missing; requesting refetch");
+            return Err(InvalidForkChoice::MissingOrCorruptBody(block_hash));
+        };
+        let body = match handle.block_on(store.get_block_body_by_hash(block_hash)) {
+            Ok(Some(body)) => body,
+            Ok(None) => {
                 warn!(%number, %block_hash, "deep-reorg: side-chain block body missing; requesting body refetch");
                 return Err(InvalidForkChoice::MissingOrCorruptBody(block_hash));
             }
+            Err(ethrex_storage::error::StoreError::RLPDecode(e)) => {
+                warn!(%number, %block_hash, error = %e, "deep-reorg: stored side-chain block body RLP corrupt; requesting body refetch");
+                return Err(InvalidForkChoice::MissingOrCorruptBody(block_hash));
+            }
+            Err(err) => return Err(err.into()),
         };
+        let mut block = ethrex_common::types::Block::new(header, body);
         // Normalize legacy stored bodies that omit an empty withdrawals list when the header
         // commits to the empty withdrawals trie root.
         crate::normalize_legacy_withdrawals(&mut block);
