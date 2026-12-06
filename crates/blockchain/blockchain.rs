@@ -429,6 +429,10 @@ pub struct Blockchain {
     /// merkleizes seed a shared one via [`Self::for_test_harness_with_pool`].
     /// Use [`Self::merkle_pool`] to read it.
     merkle_pool: OnceLock<Arc<rayon::ThreadPool>>,
+    /// Serializes concurrent streaming merkleization scopes on this `Blockchain`'s 17-thread
+    /// `merkle_pool` (e.g. Engine API import vs full-sync import) so two 16-shard barriers can
+    /// never interleave and exhaust the pool.
+    merkle_scope_gate: std::sync::Mutex<()>,
     /// Cache handoff slot from the mempool prewarmer to
     /// `execute_block_pipeline`; see `PrewarmedCache` and `crate::prewarm`.
     prewarmed: PrewarmedCache,
@@ -1135,6 +1139,7 @@ impl Blockchain {
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: blockchain_opts,
             merkle_pool: OnceLock::new(),
+            merkle_scope_gate: std::sync::Mutex::new(()),
             prewarmed: PrewarmedCache::default(),
             carried: CarriedCache::default(),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -1165,6 +1170,7 @@ impl Blockchain {
                 ..Default::default()
             },
             merkle_pool: OnceLock::new(),
+            merkle_scope_gate: std::sync::Mutex::new(()),
             prewarmed: PrewarmedCache::default(),
             carried: CarriedCache::default(),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -1217,6 +1223,7 @@ impl Blockchain {
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
             merkle_pool: OnceLock::new(),
+            merkle_scope_gate: std::sync::Mutex::new(()),
             prewarmed: PrewarmedCache::default(),
             carried: CarriedCache::default(),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -1525,7 +1532,10 @@ impl Blockchain {
         // re-read in-block-created state (e.g. a code deployed by an earlier
         // tx) from the logged store, while sequential execution serves it from
         // VM caches — recording accesses the canonical execution never makes.
-        let bal_parallel_exec_enabled = self.options.bal_parallel_exec_enabled && !collect_witness;
+        // Without the `rayon` feature, LEVM always executes sequentially and
+        // requires the streaming update channel.
+        let bal_parallel_exec_enabled =
+            cfg!(feature = "rayon") && self.options.bal_parallel_exec_enabled && !collect_witness;
 
         // Synthesize BAL updates pre-scope so the merkleizer thread can start
         // trie work immediately, in parallel with execution.
@@ -1536,12 +1546,17 @@ impl Blockchain {
         // executor (see `bal_parallel_exec_enabled` below) streams per-tx
         // updates over the channel, which only the streaming merkleizer
         // consumes — the synthesized path would leave the receiver dropped.
-        let optimistic_updates: Option<SeededHashMap<Address, BalSynthesisItem>> =
-            if self.options.bal_parallel_trie_enabled && !collect_witness {
-                bal.as_deref().map(synthesize_bal_updates)
-            } else {
-                None
-            };
+        let optimistic_updates: Option<SeededHashMap<Address, BalSynthesisItem>> = if cfg!(
+            feature = "rayon"
+        ) && self
+            .options
+            .bal_parallel_trie_enabled
+            && !collect_witness
+        {
+            bal.as_deref().map(synthesize_bal_updates)
+        } else {
+            None
+        };
 
         // Synchronously warm all BAL storage slots before the executor thread starts.
         //
@@ -2151,6 +2166,13 @@ impl Blockchain {
         // Workers and watcher are spawned as pool tasks; the coordination logic
         // (dispatching messages, collecting results) runs on the calling thread
         // via in_place_scope, so it executes concurrently with the pool tasks.
+        // Serialize concurrent streaming scopes on this Blockchain's 17-thread `merkle_pool`
+        // so two simultaneous callers (e.g. Engine API + full sync) can never deadlock by each
+        // occupying a subset of the 16 cross-communicating shard workers.
+        let _merkle_scope_guard = self
+            .merkle_scope_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let watcher_error: Arc<std::sync::Mutex<Option<StoreError>>> = Default::default();
         let result = self.merkle_pool().in_place_scope(|s| {
             // Spawn 16 unified workers (each gets clone of all 16 senders)
