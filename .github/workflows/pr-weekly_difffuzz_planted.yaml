@@ -1,0 +1,75 @@
+name: Difffuzz planted bugs
+
+# The differential fuzzers must keep catching real bugs as the precompiles
+# change. Each patch in test/difffuzz/planted plants one bug and names the quick
+# fuzzer that must catch it (see test/difffuzz/planted/run.sh).
+#
+# - On PRs that touch the precompiles, their crypto backends or the fuzzers,
+#   every patch must still apply (`git apply --check`), so a refactor that moves
+#   planted code regenerates the patch in the same PR instead of letting the
+#   matrix rot silently.
+# - Weekly on main (and on demand), the named fuzzers must first pass on the
+#   unpatched tree; then every patch is applied in turn and its quick fuzzer
+#   must fail with the mismatch the patch's `Expect:` header names. A fuzzer
+#   that stops noticing its bug fails this workflow. Scheduled failures are
+#   posted by common_failure_alerts.yaml; like every other workflow there, a
+#   manual (workflow_dispatch) run is not alerted, since whoever started it is
+#   watching it.
+on:
+  pull_request:
+    paths:
+      - "crates/vm/levm/src/**"
+      - "crates/common/crypto/**"
+      - "test/difffuzz/**"
+      - "test/tests/crypto/difffuzz_*.rs"
+      - "test/tests/levm/difffuzz_*.rs"
+      - ".github/workflows/pr-weekly_difffuzz_planted.yaml"
+  schedule:
+    # Mondays at 05:00 UTC.
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  patches-apply:
+    name: Planted-bug patches apply
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Check every patch applies
+        run: test/difffuzz/planted/run.sh --check
+
+  planted-bugs-caught:
+    name: Planted bugs are caught
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      # Restores the release build of the test crate that the difffuzz-release
+      # job in pr-main_l1.yaml saves, so each patch rebuilds only what it touches.
+      - name: Setup Rust Environment
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l1-difffuzz
+
+      - name: Apply each planted bug and require its fuzzer to fail
+        run: test/difffuzz/planted/run.sh
