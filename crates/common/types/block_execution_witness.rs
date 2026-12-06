@@ -211,15 +211,16 @@ impl RpcExecutionWitness {
         crypto: &dyn Crypto,
     ) -> Result<ExecutionWitness, GuestProgramStateError> {
         let initial_state_root = find_parent_state_root(decoded_headers, first_block_number)?;
-        // Drop the `0x80` Null-node sentinel some `debug_executionWitness` producers emit.
-        // Undecodable/unused nodes are dropped per EELS
+        // Drop nodes shorter than a hash, as `rebuild_state_and_storage_tries` explains,
+        // which also drops the `0x80` Null-node sentinel some `debug_executionWitness`
+        // producers emit. Undecodable/unused nodes are dropped per EELS
         // `test_validation_state_extra_unused_trie_node`; missing needed nodes surface
         // later as `RootNotFound` from `get_embedded_root_committed`.
         let nodes: FxHashMap<H256, Node> = self
             .state
             .into_iter()
             .filter_map(|b| {
-                if b == Bytes::from_static(&[0x80]) {
+                if b.len() < 32 {
                     return None;
                 }
                 let node = Node::decode(&b).ok()?;
@@ -229,8 +230,12 @@ impl RpcExecutionWitness {
 
         // get state trie root and embed the rest of the trie into it
         let state_trie_root = if let NodeRef::Node(state_trie_root, _) =
-            Trie::get_embedded_root_committed(&nodes, initial_state_root, crypto)?
-        {
+            Trie::get_embedded_root_committed(
+                &nodes,
+                initial_state_root,
+                crypto,
+                SECURED_TRIE_KEY_NIBBLES,
+            )? {
             Some((*state_trie_root).clone())
         } else {
             None
@@ -256,7 +261,12 @@ impl RpcExecutionWitness {
                 if !nodes.contains_key(&storage_root_hash) {
                     continue;
                 }
-                let node = Trie::get_embedded_root_committed(&nodes, storage_root_hash, crypto)?;
+                let node = Trie::get_embedded_root_committed(
+                    &nodes,
+                    storage_root_hash,
+                    crypto,
+                    SECURED_TRIE_KEY_NIBBLES,
+                )?;
                 let NodeRef::Node(node, _) = node else {
                     return Err(GuestProgramStateError::Custom(
                         "execution witness does not contain non-empty storage trie".to_string(),
@@ -355,6 +365,17 @@ where
             // correct place to reject — and the post-execution state-root check
             // still binds the result either way. Hard-failing here rejected
             // witnesses the spec accepts.
+            //
+            // A node shorter than 32 bytes is skipped the same way. Such a node is
+            // embedded in its parent, so the only way to reach it by hash is a
+            // malformed reference, which the spec rejects once the block reaches it
+            // (execution-specs #3934). Without the node that reference is just
+            // missing and fails there too. A root is the one node referenced by
+            // hash whatever its length, but no root of a secured trie is that
+            // short: the encoding has to carry a whole 64-nibble key.
+            if bytes.len() < 32 {
+                return None;
+            }
             Some((H256(crypto.keccak256(bytes)), Node::decode(bytes).ok()?))
         })
         .collect();
@@ -363,8 +384,12 @@ where
     // reuses the known value instead of re-encoding and re-hashing the whole trie.
     // Sound here because `nodes` is keyed by the hash of the very bytes it decodes.
     let state_trie_root = if let NodeRef::Node(state_trie_root, _) =
-        Trie::get_embedded_root_committed(&nodes, initial_state_root, crypto)?
-    {
+        Trie::get_embedded_root_committed(
+            &nodes,
+            initial_state_root,
+            crypto,
+            SECURED_TRIE_KEY_NIBBLES,
+        )? {
         Some((*state_trie_root).clone())
     } else {
         None
@@ -380,7 +405,12 @@ where
             if storage_root_hash == EMPTY_TRIE_HASH || !nodes.contains_key(&storage_root_hash) {
                 continue;
             }
-            let node = Trie::get_embedded_root_committed(&nodes, storage_root_hash, crypto)?;
+            let node = Trie::get_embedded_root_committed(
+                &nodes,
+                storage_root_hash,
+                crypto,
+                SECURED_TRIE_KEY_NIBBLES,
+            )?;
             let NodeRef::Node(node, _) = node else {
                 return Err(GuestProgramStateError::Custom(
                     "execution witness does not contain non-empty storage trie".to_string(),
@@ -516,6 +546,11 @@ fn collect_accounts_from_trie(
     }
 }
 
+/// Nibbles in a secured trie key: the keccak of an address or of a storage slot.
+/// Embedding rejects a witness trie whose paths do not end there
+/// (`test_witness_state_rejects_overlength_secured_trie_path`).
+const SECURED_TRIE_KEY_NIBBLES: usize = 64;
+
 #[derive(thiserror::Error, Debug)]
 pub enum GuestProgramStateError {
     #[error("Failed to rebuild tries: {0}")]
@@ -621,12 +656,172 @@ impl GuestProgramState {
         account_updates: &[AccountUpdate],
         crypto: &dyn Crypto,
     ) -> Result<(), GuestProgramStateError> {
-        for update in account_updates.iter() {
-            let hashed_address = *self
-                .account_hashes_by_address
-                .entry(update.address)
-                .or_insert_with(|| hash_address(&update.address, crypto));
+        // Apply in address order, as the host does while recording the witness. A removal
+        // that leaves a branch with one child reads that child, so the order decides which
+        // nodes the witness must hold; the list comes from a seeded map, so it is not sorted.
+        let mut ordered: Vec<&AccountUpdate> = account_updates.iter().collect();
+        ordered.sort_unstable_by_key(|update| update.address);
 
+        // Pre-resolve hashed addresses once for all ordered updates, batching uncached
+        // addresses via SIMD keccak256_batch.
+        let mut hashed_addresses: Vec<H256> = vec![H256::zero(); ordered.len()];
+        let mut missing_addr_indices: Vec<usize> = Vec::new();
+        for (idx, update) in ordered.iter().enumerate() {
+            if let Some(&cached) = self.account_hashes_by_address.get(&update.address) {
+                hashed_addresses[idx] = cached;
+            } else {
+                missing_addr_indices.push(idx);
+            }
+        }
+        if !missing_addr_indices.is_empty() {
+            let mut raw_addrs: Vec<[u8; 20]> = Vec::with_capacity(missing_addr_indices.len());
+            for &idx in &missing_addr_indices {
+                raw_addrs.push(ordered[idx].address.to_fixed_bytes());
+            }
+            let mut digests = vec![[0u8; 32]; raw_addrs.len()];
+            let slices: Vec<&[u8]> = raw_addrs.iter().map(|a| a.as_slice()).collect();
+            crypto.keccak256_batch(&slices, &mut digests);
+            for (&idx, digest) in missing_addr_indices.iter().zip(digests) {
+                let h = H256(digest);
+                self.account_hashes_by_address
+                    .insert(ordered[idx].address, h);
+                hashed_addresses[idx] = h;
+            }
+        }
+
+        // Under native rayon execution, update and hash independent per-account storage
+        // tries in parallel before applying state_trie mutations. Require unique account
+        // addresses so multiple updates targeting the same account are serialized in order.
+        #[cfg(feature = "rayon")]
+        let all_unique_addrs = {
+            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                hashed_addresses.len(),
+                Default::default(),
+            );
+            hashed_addresses.iter().all(|h| seen.insert(*h))
+        };
+
+        #[cfg(feature = "rayon")]
+        let parallel_storage_roots: Option<rustc_hash::FxHashMap<H256, H256>> = if all_unique_addrs
+        {
+            use rayon::prelude::*;
+            let mut tasks: Vec<(H256, Trie, &AccountUpdate)> = Vec::new();
+            for (update, &hashed_address) in ordered.iter().zip(&hashed_addresses) {
+                if !update.removed && !update.added_storage.is_empty() {
+                    let trie = if update.removed_storage {
+                        Trie::default()
+                    } else {
+                        self.storage_tries
+                            .remove(&hashed_address)
+                            .unwrap_or_default()
+                    };
+                    tasks.push((hashed_address, trie, *update));
+                }
+            }
+            if tasks.len() >= 2 {
+                let results: Result<Vec<(H256, Trie, H256)>, GuestProgramStateError> = tasks
+                    .into_par_iter()
+                    .map(|(hashed_address, mut storage_trie, update)| {
+                        apply_storage_updates(&mut storage_trie, &update.added_storage, crypto)?;
+                        let storage_root = storage_trie.hash_no_commit(crypto);
+                        Ok((hashed_address, storage_trie, storage_root))
+                    })
+                    .collect();
+                let results = results?;
+                let mut roots = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                    results.len(),
+                    Default::default(),
+                );
+                for (hashed_address, storage_trie, storage_root) in results {
+                    self.storage_tries.insert(hashed_address, storage_trie);
+                    roots.insert(hashed_address, storage_root);
+                }
+                Some(roots)
+            } else {
+                for (hashed_address, trie, update) in tasks {
+                    if !update.removed_storage {
+                        self.storage_tries.insert(hashed_address, trie);
+                    }
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        // Fast path under std+rayon: when all addresses are unique, no accounts are removed,
+        // and the state trie root is a branch node, update all 16 top-level state-trie subtrees
+        // in parallel. Check eligibility before precomputing single-storage roots to avoid
+        // repeating work if the serial fallback is needed.
+        #[cfg(feature = "rayon")]
+        if all_unique_addrs
+            && ordered.len() >= 16
+            && !ordered.iter().any(|u| u.removed)
+            && self.state_trie.can_update_branch_buckets_parallel()?
+        {
+            let mut precomputed_storage_roots: Vec<Option<H256>> =
+                Vec::with_capacity(ordered.len());
+            for (update, &hashed_address) in ordered.iter().zip(&hashed_addresses) {
+                if let Some(info) = &update.info
+                    && let Some(code) = &update.code
+                {
+                    self.codes_hashed.insert(info.code_hash, code.clone());
+                }
+                if update.removed_storage && update.added_storage.is_empty() {
+                    self.storage_tries.remove(&hashed_address);
+                }
+                if update.added_storage.is_empty() {
+                    precomputed_storage_roots.push(None);
+                } else if let Some(storage_root) = parallel_storage_roots
+                    .as_ref()
+                    .and_then(|roots| roots.get(&hashed_address).copied())
+                {
+                    precomputed_storage_roots.push(Some(storage_root));
+                } else {
+                    if update.removed_storage {
+                        self.storage_tries.remove(&hashed_address);
+                    }
+                    let storage_trie = self.storage_tries.entry(hashed_address).or_default();
+                    apply_storage_updates(storage_trie, &update.added_storage, crypto)?;
+                    precomputed_storage_roots.push(Some(storage_trie.hash_no_commit(crypto)));
+                }
+            }
+            let entries: Vec<_> = ordered
+                .iter()
+                .zip(&hashed_addresses)
+                .zip(precomputed_storage_roots)
+                .map(|((&update, &hashed_address), storage_root)| {
+                    (hashed_address.0, (update, storage_root))
+                })
+                .collect();
+            let applied = self.state_trie.try_update_branch_buckets_parallel(
+                &entries,
+                crypto,
+                |existing, &(update, storage_root)| -> Result<Vec<u8>, GuestProgramStateError> {
+                    let mut account_state = match existing {
+                        Some(encoded_state) => AccountState::decode(&encoded_state)?,
+                        None => AccountState::default(),
+                    };
+                    if update.removed_storage {
+                        account_state.storage_root = EMPTY_TRIE_HASH;
+                    }
+                    if let Some(info) = &update.info {
+                        account_state.nonce = info.nonce;
+                        account_state.balance = info.balance;
+                        account_state.code_hash = info.code_hash;
+                    }
+                    if let Some(root) = storage_root {
+                        account_state.storage_root = root;
+                    }
+                    Ok(account_state.encode_to_vec())
+                },
+            )?;
+            if applied {
+                return Ok(());
+            }
+        }
+
+        for (update, hashed_address) in ordered.into_iter().zip(hashed_addresses) {
             if update.removed {
                 // Remove account from trie
                 self.state_trie.remove(hashed_address.as_bytes())?;
@@ -639,6 +834,9 @@ impl GuestProgramState {
                 };
                 if update.removed_storage {
                     account_state.storage_root = EMPTY_TRIE_HASH;
+                    if update.added_storage.is_empty() {
+                        self.storage_tries.remove(&hashed_address);
+                    }
                 }
                 if let Some(info) = &update.info {
                     account_state.nonce = info.nonce;
@@ -651,28 +849,30 @@ impl GuestProgramState {
                 }
                 // Store the added storage in the account's storage trie and compute its new root
                 if !update.added_storage.is_empty() {
-                    let storage_trie = self.storage_tries.entry(hashed_address).or_default();
-
-                    // Inserts must come before deletes, otherwise deletes might require extra nodes
-                    // Example:
-                    // If I have a branch node [A, B] and want to delete A and insert C
-                    // I will need to have B only if the deletion happens first
-                    let (deletes, inserts): (Vec<_>, Vec<_>) = update
-                        .added_storage
-                        .iter()
-                        .map(|(k, v)| (hash_key(k, crypto), v))
-                        .partition(|(_k, v)| v.is_zero());
-
-                    for (hashed_key, storage_value) in inserts {
-                        storage_trie.insert(hashed_key, storage_value.encode_to_vec())?;
+                    #[cfg(feature = "rayon")]
+                    if let Some(storage_root) = parallel_storage_roots
+                        .as_ref()
+                        .and_then(|roots| roots.get(&hashed_address).copied())
+                    {
+                        account_state.storage_root = storage_root;
+                    } else {
+                        if update.removed_storage {
+                            self.storage_tries.remove(&hashed_address);
+                        }
+                        let storage_trie = self.storage_tries.entry(hashed_address).or_default();
+                        apply_storage_updates(storage_trie, &update.added_storage, crypto)?;
+                        account_state.storage_root = storage_trie.hash_no_commit(crypto);
                     }
 
-                    for (hashed_key, _) in deletes {
-                        storage_trie.remove(&hashed_key)?;
+                    #[cfg(not(feature = "rayon"))]
+                    {
+                        if update.removed_storage {
+                            self.storage_tries.remove(&hashed_address);
+                        }
+                        let storage_trie = self.storage_tries.entry(hashed_address).or_default();
+                        apply_storage_updates(storage_trie, &update.added_storage, crypto)?;
+                        account_state.storage_root = storage_trie.hash_no_commit(crypto);
                     }
-
-                    let storage_root = storage_trie.hash_no_commit(crypto);
-                    account_state.storage_root = storage_root;
                 }
 
                 self.state_trie.insert(
@@ -741,6 +941,74 @@ impl GuestProgramState {
             .ok_or(GuestProgramStateError::MissingParentHeaderOf(block_number))
     }
 
+    /// Read-only account state lookup for concurrent readers (e.g. `RwLock`-backed witness DB).
+    ///
+    /// Uses `account_hashes_by_address` if already populated, otherwise hashes `address` on the
+    /// fly without requiring `&mut self`.
+    pub fn get_account_state_readonly(
+        &self,
+        address: Address,
+        crypto: &dyn Crypto,
+    ) -> Result<Option<AccountState>, GuestProgramStateError> {
+        let hashed_address = self
+            .account_hashes_by_address
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| hash_address(&address, crypto));
+
+        let encoded_state = match self.state_trie.get(hashed_address.as_bytes()) {
+            Ok(None) => return Ok(None),
+            Ok(Some(encoded_state)) => encoded_state,
+            Err(e) => return Err(GuestProgramStateError::Database(e.to_string())),
+        };
+        let state = AccountState::decode(&encoded_state).map_err(|_| {
+            GuestProgramStateError::Database("Failed to get decode account from trie".to_string())
+        })?;
+
+        Ok(Some(state))
+    }
+
+    /// Read-only storage slot lookup for concurrent readers when `address`'s storage trie root
+    /// has already been verified. Returns `Ok(None)` if the caller must take a write lock once
+    /// to verify and record `verified_storage_roots[hashed_address]`.
+    pub fn try_get_storage_slot_readonly(
+        &self,
+        address: Address,
+        key: H256,
+        crypto: &dyn Crypto,
+    ) -> Result<Option<Option<U256>>, GuestProgramStateError> {
+        let hashed_address = self
+            .account_hashes_by_address
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| hash_address(&address, crypto));
+
+        if !self
+            .verified_storage_roots
+            .get(&hashed_address)
+            .copied()
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+
+        let Some(storage_trie) = self.storage_tries.get(&hashed_address) else {
+            return Ok(Some(None));
+        };
+        let hashed_key = hash_key(&key, crypto);
+        if let Some(encoded_key) = storage_trie
+            .get(&hashed_key)
+            .map_err(|e| GuestProgramStateError::Database(e.to_string()))?
+        {
+            let val = U256::decode(&encoded_key).map_err(|_| {
+                GuestProgramStateError::Database("failed to read storage from trie".to_string())
+            })?;
+            Ok(Some(Some(val)))
+        } else {
+            Ok(Some(None))
+        }
+    }
+
     /// Retrieves the account state from the state trie.
     /// Returns an error if decoding the account state fails.
     pub fn get_account_state(
@@ -778,9 +1046,15 @@ impl GuestProgramState {
         block_number: u64,
         crypto: &dyn Crypto,
     ) -> Result<H256, GuestProgramStateError> {
+        // BLOCKHASH can ask for one header a million times in a block, and a guest's heap often
+        // never frees, so keep the hash in the header's cache rather than re-encoding it each time.
         self.block_headers
             .get(&block_number)
-            .map(|header| header.compute_block_hash(crypto))
+            .map(|header| {
+                *header
+                    .hash
+                    .get_or_init(|| header.compute_block_hash(crypto))
+            })
             .ok_or_else(|| {
                 GuestProgramStateError::Database(format!(
                     "Block hash not found for block number {block_number}"
@@ -1004,6 +1278,45 @@ fn collect_accounts_from_node(
             }
         }
     }
+}
+
+fn apply_storage_updates(
+    storage_trie: &mut Trie,
+    added_storage: &crate::seeded_hash::SeededHashMap<H256, U256>,
+    crypto: &dyn Crypto,
+) -> Result<(), GuestProgramStateError> {
+    if added_storage.len() >= 2 {
+        let mut keys: Vec<&H256> = Vec::with_capacity(added_storage.len());
+        let mut vals: Vec<&U256> = Vec::with_capacity(added_storage.len());
+        for (k, v) in added_storage {
+            keys.push(k);
+            vals.push(v);
+        }
+        let slices: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
+        let mut digests = vec![[0u8; 32]; keys.len()];
+        crypto.keccak256_batch(&slices, &mut digests);
+        let mut deletes: Vec<[u8; 32]> = Vec::new();
+        for (digest, &val) in digests.into_iter().zip(&vals) {
+            if val.is_zero() {
+                deletes.push(digest);
+            } else {
+                storage_trie.insert(digest.to_vec(), val.encode_to_vec())?;
+            }
+        }
+        for digest in deletes {
+            storage_trie.remove(&digest)?;
+        }
+    } else {
+        for (k, v) in added_storage {
+            let hashed_key = hash_key(k, crypto);
+            if v.is_zero() {
+                storage_trie.remove(&hashed_key)?;
+            } else {
+                storage_trie.insert(hashed_key, v.encode_to_vec())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn hash_address(address: &Address, crypto: &dyn Crypto) -> H256 {
@@ -1264,5 +1577,268 @@ mod storage_leaf_decoding_tests {
                 hex::encode(leaf)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod secured_trie_path_tests {
+    use super::*;
+    use ethrex_crypto::NativeCrypto;
+    use ethrex_trie::NodeHash;
+    use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode};
+
+    /// Builds a trie mapping every key to an empty account and returns its root plus
+    /// the nodes on the keys' paths, which is what a witness carries for them.
+    fn trie_over(keys: &[Vec<u8>]) -> (H256, BTreeSet<Vec<u8>>) {
+        let mut trie = Trie::new_temp();
+        for key in keys {
+            trie.insert(key.clone(), AccountState::default().encode_to_vec())
+                .expect("insert");
+        }
+        let mut nodes = BTreeSet::new();
+        for key in keys {
+            nodes.extend(trie.get_proof(key).expect("proof"));
+        }
+        (trie.hash_no_commit(&NativeCrypto), nodes)
+    }
+
+    fn rebuild(root: H256, nodes: BTreeSet<Vec<u8>>) -> Result<(), GuestProgramStateError> {
+        rebuild_state_and_storage_tries(nodes, root, &NativeCrypto).map(|_| ())
+    }
+
+    fn assert_rejected(result: Result<(), GuestProgramStateError>) {
+        assert!(
+            matches!(
+                result,
+                Err(GuestProgramStateError::Trie(TrieError::KeyLengthMismatch))
+            ),
+            "expected the secured-path check to reject the trie, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn accepts_a_trie_keyed_by_hashes() {
+        let (root, nodes) = trie_over(&[vec![0x11; 32], vec![0x22; 32]]);
+        rebuild(root, nodes).expect("64-nibble keys are the secured key length");
+    }
+
+    #[test]
+    fn rejects_a_leaf_past_the_key_length() {
+        // One key, so the root itself is a 66-nibble leaf.
+        let (root, nodes) = trie_over(&[vec![0x11; 33]]);
+        assert_rejected(rebuild(root, nodes));
+    }
+
+    #[test]
+    fn rejects_leaves_that_run_past_the_key_length_below_a_branch() {
+        // The keys split at the first nibble, so a branch holds two 65-nibble leaves
+        // that each end one nibble past the key.
+        let (root, nodes) = trie_over(&[vec![0x11; 33], vec![0x22; 33]]);
+        assert_rejected(rebuild(root, nodes));
+    }
+
+    #[test]
+    fn rejects_a_leaf_short_of_the_key_length() {
+        let (root, nodes) = trie_over(&[vec![0x11; 31]]);
+        assert_rejected(rebuild(root, nodes));
+    }
+
+    #[test]
+    fn rejects_an_overlength_storage_trie() {
+        let crypto = &NativeCrypto;
+        let (storage_root, storage_nodes) = trie_over(&[vec![0x33; 33]]);
+        let mut state_trie = Trie::new_temp();
+        let hashed_address = vec![0x44; 32];
+        let account = AccountState {
+            storage_root,
+            ..Default::default()
+        };
+        state_trie
+            .insert(hashed_address.clone(), account.encode_to_vec())
+            .expect("insert account");
+        let mut nodes = storage_nodes;
+        nodes.extend(state_trie.get_proof(&hashed_address).expect("proof"));
+        assert_rejected(rebuild(state_trie.hash_no_commit(crypto), nodes));
+    }
+
+    // The shapes below are built by hand, since a trie built by inserting keys never
+    // has them. Each one sits on the path to every key, as in execution-specs #3934's
+    // `test_witness_state_malformed_nodes.py`.
+
+    /// A leaf whose path is `nibbles` zero nibbles long.
+    fn leaf(nibbles: usize, value: Vec<u8>) -> Node {
+        let mut path = vec![0; nibbles];
+        path.push(16);
+        LeafNode::new(Nibbles::from_hex(path), value).into()
+    }
+
+    fn account_leaf(nibbles: usize) -> Node {
+        leaf(nibbles, AccountState::default().encode_to_vec())
+    }
+
+    fn branch(children: Vec<(usize, NodeRef)>, value: Vec<u8>) -> Node {
+        let mut choices = BranchNode::EMPTY_CHOICES;
+        for (index, child) in children {
+            choices[index] = child;
+        }
+        BranchNode { choices, value }.into()
+    }
+
+    fn extension(nibbles: usize, child: NodeRef) -> Node {
+        ExtensionNode::new(Nibbles::from_hex(vec![0; nibbles]), child).into()
+    }
+
+    /// Adds `node` to the witness and returns how its parent refers to it.
+    fn add(nodes: &mut BTreeSet<Vec<u8>>, node: Node) -> NodeRef {
+        let encoded = node.encode_to_vec();
+        let reference = NodeHash::from_encoded(&encoded, &NativeCrypto);
+        nodes.insert(encoded);
+        reference.into()
+    }
+
+    /// Adds `root` to the witness and returns its hash.
+    fn add_root(nodes: &mut BTreeSet<Vec<u8>>, root: Node) -> H256 {
+        let encoded = root.encode_to_vec();
+        let hash = H256(NativeCrypto.keccak256(&encoded));
+        nodes.insert(encoded);
+        hash
+    }
+
+    fn assert_malformed(result: Result<(), GuestProgramStateError>, reason: &str) {
+        assert!(
+            matches!(
+                &result,
+                Err(GuestProgramStateError::Trie(TrieError::MalformedNode(r))) if *r == reason
+            ),
+            "expected the trie to be rejected with {reason:?}, got {result:?}"
+        );
+    }
+
+    /// A witness with a branch at the root over two 63-nibble leaves.
+    fn branch_root(value: Vec<u8>, children: &[usize]) -> (H256, BTreeSet<Vec<u8>>) {
+        let mut nodes = BTreeSet::new();
+        let children = children
+            .iter()
+            .map(|&i| (i, add(&mut nodes, account_leaf(63))))
+            .collect();
+        let root = add_root(&mut nodes, branch(children, value));
+        (root, nodes)
+    }
+
+    #[test]
+    fn rejects_a_branch_holding_a_value() {
+        let (root, nodes) = branch_root(vec![], &[1, 2]);
+        rebuild(root, nodes).expect("a branch over two leaves is well-formed");
+
+        let (root, nodes) = branch_root(vec![0x01], &[1, 2]);
+        assert_malformed(rebuild(root, nodes), "branch holds a value");
+    }
+
+    #[test]
+    fn rejects_a_branch_with_one_child() {
+        let (root, nodes) = branch_root(vec![], &[1]);
+        assert_malformed(rebuild(root, nodes), "branch has fewer than two children");
+    }
+
+    #[test]
+    fn rejects_an_extension_to_a_leaf() {
+        let mut nodes = BTreeSet::new();
+        let below = branch(
+            vec![
+                (1, add(&mut nodes, account_leaf(62))),
+                (2, add(&mut nodes, account_leaf(62))),
+            ],
+            vec![],
+        );
+        let below = add(&mut nodes, below);
+        let root = add_root(&mut nodes, extension(1, below));
+        rebuild(root, nodes).expect("an extension to a branch is well-formed");
+
+        let mut nodes = BTreeSet::new();
+        let below = add(&mut nodes, account_leaf(63));
+        let root = add_root(&mut nodes, extension(1, below));
+        assert_malformed(rebuild(root, nodes), "extension child is not a branch");
+    }
+
+    #[test]
+    fn does_not_resolve_a_hash_reference_to_a_short_node() {
+        // A branch 60 nibbles down holds two 3-nibble leaves, each shorter than a
+        // hash: one embedded as it should be, the other referenced by its hash.
+        let short_leaf = leaf(3, vec![0x01]);
+        let encoded = short_leaf.encode_to_vec();
+        assert!(encoded.len() < 32);
+        let mut nodes = BTreeSet::from([encoded.clone()]);
+        let by_hash = NodeRef::from(NodeHash::Hashed(H256(NativeCrypto.keccak256(&encoded))));
+        let below = branch(
+            vec![
+                (1, NodeHash::from_encoded(&encoded, &NativeCrypto).into()),
+                (2, by_hash),
+            ],
+            vec![],
+        );
+        let below = add(&mut nodes, below);
+        let root = add_root(&mut nodes, extension(60, below));
+
+        let (Some(Node::Extension(root)), _) =
+            rebuild_state_and_storage_tries(nodes, root, &NativeCrypto).expect("rebuild")
+        else {
+            panic!("the root must be the extension");
+        };
+        let NodeRef::Node(below, _) = &root.child else {
+            panic!("the branch is in the witness and must be embedded");
+        };
+        let Node::Branch(below) = &**below else {
+            panic!("the extension's child must be the branch");
+        };
+        // Left as a reference, it fails like a missing node once the block reaches it.
+        assert!(matches!(
+            below.choices[2],
+            NodeRef::Hash(NodeHash::Hashed(_))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod block_hash_tests {
+    use super::*;
+    use ethrex_crypto::NativeCrypto;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Hashes as `NativeCrypto` does and counts the Keccak calls.
+    #[derive(Debug, Default)]
+    struct CountingCrypto(AtomicUsize);
+
+    impl Crypto for CountingCrypto {
+        fn keccak256(&self, input: &[u8]) -> [u8; 32] {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            NativeCrypto.keccak256(input)
+        }
+    }
+
+    #[test]
+    fn get_block_hash_hashes_each_header_once() {
+        let header = BlockHeader {
+            number: 7,
+            ..Default::default()
+        };
+        let expected = header.compute_block_hash(&NativeCrypto);
+        let state = GuestProgramState {
+            codes_hashed: BTreeMap::new(),
+            block_headers: BTreeMap::from([(7, header)]),
+            state_trie: Trie::new_temp(),
+            parent_block_header: BlockHeader::default(),
+            first_block_number: 0,
+            chain_config: ChainConfig::default(),
+            storage_tries: BTreeMap::new(),
+            account_hashes_by_address: BTreeMap::new(),
+            verified_storage_roots: BTreeMap::new(),
+        };
+        let crypto = CountingCrypto::default();
+
+        // BLOCKHASH can ask for the same header many times within one block.
+        for _ in 0..3 {
+            assert_eq!(state.get_block_hash(7, &crypto).unwrap(), expected);
+        }
+        assert_eq!(crypto.0.load(Ordering::Relaxed), 1);
     }
 }

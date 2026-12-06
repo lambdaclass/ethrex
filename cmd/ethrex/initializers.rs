@@ -12,7 +12,9 @@ use ethrex_common::types::{BlockNumber, Genesis};
 use ethrex_config::networks::Network;
 use ethrex_rpc::WebSocketConfig;
 
-use ethrex_metrics::profiling::{FunctionProfilingLayer, initialize_block_processing_profile};
+use ethrex_metrics::profiling::{
+    FunctionProfilingFilter, FunctionProfilingLayer, initialize_block_processing_profile,
+};
 use ethrex_metrics::rpc::initialize_rpc_metrics;
 use ethrex_p2p::rlpx::initiator::RLPxInitiator;
 use ethrex_p2p::{
@@ -107,7 +109,14 @@ pub fn init_tracing(
         (None, None)
     };
 
-    let profiling_layer = opts.metrics_enabled.then_some(FunctionProfilingLayer);
+    let profiling_layer = opts.metrics_enabled.then(|| {
+        let filter = if opts.metrics_profiling {
+            FunctionProfilingFilter::with_state_reads()
+        } else {
+            FunctionProfilingFilter::block_level()
+        };
+        FunctionProfilingLayer.with_filter(filter)
+    });
 
     let subscriber = Registry::default()
         .with(fmt_layer.and_then(file_layer).with_filter(filter))
@@ -362,7 +371,7 @@ pub async fn init_rpc_api(
     cancel_token: CancellationToken,
     tracker: TaskTracker,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
-) -> eyre::Result<()> {
+) -> eyre::Result<CancellationToken> {
     if !is_memory_datadir(datadir) {
         init_datadir(datadir);
     }
@@ -406,7 +415,7 @@ pub async fn init_rpc_api(
     let ws_config = if opts.ws_enabled {
         Some(WebSocketConfig {
             addr: get_ws_socket_addr(opts),
-            subscription_manager: ethrex_rpc::SubscriptionManager::spawn(),
+            subscription_manager: ethrex_rpc::SubscriptionManager::spawn(store.clone()),
         })
     } else {
         None
@@ -423,6 +432,11 @@ pub async fn init_rpc_api(
     // Bind in the foreground so a failure (e.g. a port collision) aborts node startup with
     // an actionable error, instead of being swallowed by a detached task. Serving runs in
     // the background once every listener is bound.
+    let ipc = opts
+        .ipc_path
+        .as_deref()
+        .map(ethrex_rpc::IpcListener::bind)
+        .transpose()?;
     let bound = ethrex_rpc::bind_api(
         cancel_token.clone(),
         get_http_socket_addr(opts),
@@ -437,19 +451,24 @@ pub async fn init_rpc_api(
         get_client_version(),
         log_filter_handler,
         opts.gas_limit,
+        opts.rpc_gas_cap,
         opts.extra_data.clone(),
         opts.http_api.iter().copied().collect(),
+        get_log_query_limits(opts),
         // Saturating: the budget is clamped to what the semaphore can count anyway.
         usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+        ipc,
     )
     .await?;
+
+    let authrpc_done = bound.authrpc_done();
 
     // Defensive wiring: axum's serve loop retries accept errors internally and only returns
     // after graceful shutdown, so today this error arm is unreachable for the RPC server. It
     // exists so any future serve error (an axum behavior change, a refactor) aborts the node
     // instead of being silently dropped — a node without its Engine API cannot sync.
     spawn_fatal(&tracker, cancel_token, "RPC server", bound.serve());
-    Ok(())
+    Ok(authrpc_done)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -746,6 +765,15 @@ pub fn get_http_socket_addr(opts: &Options) -> SocketAddr {
         .expect("Failed to parse http address and port")
 }
 
+pub fn get_log_query_limits(opts: &Options) -> ethrex_rpc::LogQueryLimits {
+    ethrex_rpc::LogQueryLimits::new(
+        opts.rpc_max_blocks_per_filter,
+        opts.rpc_max_logs_per_response,
+        opts.rpc_max_log_query_work,
+        opts.rpc_log_query_work_budget,
+    )
+}
+
 /// Two configured listener addresses conflict when they are equal, or when they share a
 /// port and one side is a same-family wildcard: Linux fails the second bind with
 /// EADDRINUSE, but on macOS/BSD `SO_REUSEADDR` lets the specific bind succeed and silently
@@ -840,6 +868,7 @@ pub async fn init_l1(
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
 ) -> eyre::Result<(
     PathBuf,
+    CancellationToken,
     CancellationToken,
     PeerTable,
     SharedLocalNode,
@@ -976,7 +1005,10 @@ pub async fn init_l1(
 
     let peer_handler = PeerHandler::new(peer_table.clone(), initiator);
 
-    init_rpc_api(
+    // Track Auth-RPC shutdown completion independently of public HTTP/WS servers so
+    // `server_shutdown` waits for Auth-RPC connection/classifier drain without being
+    // delayed by a stalled public HTTP client before flushing the database.
+    let authrpc_done = init_rpc_api(
         &opts,
         &datadir,
         peer_handler.clone(),
@@ -1016,6 +1048,7 @@ pub async fn init_l1(
     Ok((
         datadir.clone(),
         cancel_token,
+        authrpc_done,
         peer_handler.peer_table,
         shared_local_node,
         store,
@@ -1168,8 +1201,8 @@ pub async fn regenerate_head_state(
         unreachable!("Database is empty, genesis block should be present");
     };
 
-    // The persist worker journals every committed trie layer under its block
-    // number. An entry above the head means the full-sync batch that produced it
+    // The persist worker journals every trie layer it commits above the head under
+    // its block number. An entry above the head means the full-sync batch that produced it
     // was interrupted before its forkchoice update, and the walk below would
     // descend to genesis (or to the snap pivot) without a hit: the only state on
     // disk is above the head. Try the O(1) recovery first.
@@ -1180,8 +1213,24 @@ pub async fn regenerate_head_state(
     let rewound_on_purpose = env::var("SYNC_BLOCK_NUM").is_ok();
     #[cfg(not(feature = "sync-test"))]
     let rewound_on_purpose = false;
+
+    // A deep reorg that became canonical before its reconciliation commit leaves the
+    // old chain's state on disk, above the pivot: rebuild the pivot's state from the
+    // journal so the walk below finds it and re-executes the canonical blocks above.
+    // The journal entries above the head then belong to the old chain, not to an
+    // interrupted batch.
+    let deep_reorg = store.recover_interrupted_deep_reorg()?;
+    if let Some(marker) = deep_reorg {
+        info!(
+            "Recovering an interrupted deep reorg: unwound the state of old block {} to pivot {}",
+            marker.old_tip_number, marker.pivot_number
+        );
+    }
+
     match store.highest_state_history_block_number() {
-        Ok(Some(journaled)) if journaled > head_block_number && !rewound_on_purpose => {
+        Ok(Some(journaled))
+            if journaled > head_block_number && !rewound_on_purpose && deep_reorg.is_none() =>
+        {
             match adopt_committed_head_above(store, head_block_number).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
@@ -1261,8 +1310,10 @@ pub async fn regenerate_head_state(
 /// store) belongs to a later block, and the downward walk in
 /// `regenerate_head_state` can never find it.
 ///
-/// The persist worker journals every layer it commits into `STATE_HISTORY`, keyed
-/// by block number and carrying the block hash, and it flushes the block data up
+/// The persist worker journals every layer it commits above the head into
+/// `STATE_HISTORY`, keyed by block number and carrying the block hash (it may skip
+/// layers at or below both the head and finality, which this never needs), and it
+/// flushes the block data up
 /// to and including the block being executed before each commit. So the newest
 /// journal entry names the block whose post-state is on disk, and the headers
 /// from there back to the head are on disk by hash. Verify the root, walk the

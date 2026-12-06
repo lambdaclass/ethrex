@@ -2,7 +2,11 @@
 // - Manually testing the behaviour deploying contracts on the Sepolia test network.
 // - Go-Ethereum, specifically: https://github.com/ethereum/go-ethereum/blob/368e16f39d6c7e5cce72a92ec289adbfbaed4854/eth/filters/filter.go
 // - Ethereum's reference: https://ethereum.org/en/developers/docs/apis/json-rpc/#eth_newfilter
-use ethrex_common::types::BlockNumber;
+use ethrex_blockchain::mempool::Mempool;
+use ethrex_common::{
+    H256,
+    types::{BlockNumber, MempoolTransaction},
+};
 use ethrex_storage::Store;
 use std::{
     collections::HashMap,
@@ -13,12 +17,15 @@ use tracing::error;
 
 use crate::rpc::RpcHandler;
 use crate::{
-    types::block_identifier::{BlockIdentifier, BlockTag},
+    types::{
+        block_identifier::{BlockIdentifier, BlockTag},
+        transaction::RpcTransaction,
+    },
     utils::{RpcErr, RpcRequest, parse_json_hex},
 };
 use serde_json::{Value, json, value::RawValue};
 
-use super::logs::{LogsFilter, fetch_logs_with_filter};
+use super::logs::{LogQueryLimits, LogsFilter, fetch_logs_for_poll, fetch_logs_with_filter};
 
 #[derive(Debug, Clone)]
 pub struct NewFilterRequest {
@@ -45,6 +52,8 @@ pub fn clean_outdated_filters(filters: ActiveFilters, filter_duration: Duration)
 /// Maps IDs to active pollable filters and their timestamps.
 pub type ActiveFilters = Arc<Mutex<HashMap<u64, (Instant, PollableFilter)>>>;
 
+type NewTransactions = tokio::sync::broadcast::Receiver<(H256, MempoolTransaction)>;
+
 /// What a pollable filter yields on each `eth_getFilterChanges`.
 #[derive(Debug, Clone)]
 pub enum FilterKind {
@@ -52,6 +61,12 @@ pub enum FilterKind {
     Logs(LogsFilter),
     /// `eth_newBlockFilter`: the hashes of blocks added since the last poll.
     Blocks,
+    /// `eth_newPendingTransactionFilter`: the transactions added to the mempool
+    /// since the last poll, buffered by the mempool's broadcast channel.
+    PendingTransactions {
+        new_transactions: Arc<Mutex<NewTransactions>>,
+        full_txs: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -67,16 +82,10 @@ pub struct PollableFilter {
 
 impl NewFilterRequest {
     pub fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
+        // EIP-234 `blockHash` is accepted, as geth and reth do: eth_getFilterLogs
+        // answers with that block's logs (see `FilterChangesRequest::handle` for
+        // polling).
         let filter = LogsFilter::parse(params)?;
-        // EIP-234 defines `blockHash` for eth_newFilter too, but the only thing
-        // it does with such a filter is answer eth_getFilterLogs, which we don't
-        // implement. For eth_getFilterChanges, a moving range by definition, even
-        // geth ignores the hash. Reject it instead of accepting and ignoring.
-        if filter.block_hash.is_some() {
-            return Err(RpcErr::BadParams(
-                "`blockHash` is not a valid filter for eth_newFilter".to_string(),
-            ));
-        }
         Ok(NewFilterRequest {
             request_data: filter,
         })
@@ -86,6 +95,7 @@ impl NewFilterRequest {
         &self,
         storage: ethrex_storage::Store,
         filters: ActiveFilters,
+        limits: &LogQueryLimits,
     ) -> Result<serde_json::Value, crate::utils::RpcErr> {
         let from = self
             .request_data
@@ -103,6 +113,7 @@ impl NewFilterRequest {
         if (from..=to).is_empty() {
             return Err(RpcErr::BadParams("Invalid block range".to_string()));
         }
+        limits.check_filter(&self.request_data)?;
 
         let last_block_number = storage.get_latest_block_number()?;
         let id: u64 = rand::random();
@@ -131,9 +142,10 @@ impl NewFilterRequest {
         req: &RpcRequest,
         storage: Store,
         state: ActiveFilters,
+        limits: &LogQueryLimits,
     ) -> Result<Value, RpcErr> {
         let request = Self::parse(&req.params)?;
-        request.handle(storage, state).await
+        request.handle(storage, state, limits).await
     }
 }
 
@@ -186,6 +198,146 @@ impl NewBlockFilterRequest {
         let request = Self::parse(&req.params)?;
         request.handle(storage, state).await
     }
+}
+
+/// `eth_newPendingTransactionFilter`: registers a filter that yields every
+/// transaction added to the mempool since the previous poll, as its hash or, with
+/// the optional `fullTx` param, as a transaction object.
+pub struct NewPendingTransactionFilterRequest {
+    pub full_txs: bool,
+}
+
+/// The optional `fullTx` param of `eth_newPendingTransactionFilter` and
+/// `eth_subscribe("newPendingTransactions")`. Absent or `null` means hashes, as in
+/// geth.
+pub(crate) fn parse_pending_full_txs(param: Option<&RawValue>) -> Result<bool, RpcErr> {
+    match param {
+        Some(param) => Ok(serde_json::from_str::<Option<bool>>(param.get())
+            .map_err(|e| RpcErr::BadParams(format!("Invalid fullTx parameter: {e}")))?
+            .unwrap_or(false)),
+        None => Ok(false),
+    }
+}
+
+/// `transaction`'s hash, or with `full_txs` the object `eth_getTransactionByHash`
+/// returns for it while pending.
+pub(crate) fn pending_transaction_value(
+    hash: H256,
+    transaction: &MempoolTransaction,
+    full_txs: bool,
+) -> Result<Value, RpcErr> {
+    if !full_txs {
+        return Ok(Value::String(format!("{hash:#x}")));
+    }
+    serde_json::to_value(pending_rpc_transaction(hash, transaction))
+        .map_err(|error| RpcErr::Internal(error.to_string()))
+}
+
+/// [`pending_transaction_value`] serialized straight to JSON text.
+pub(crate) fn pending_transaction_json(
+    hash: H256,
+    transaction: &MempoolTransaction,
+    full_txs: bool,
+) -> Result<String, RpcErr> {
+    let json = if full_txs {
+        serde_json::to_string(&pending_rpc_transaction(hash, transaction))
+    } else {
+        serde_json::to_string(&format_args!("{hash:#x}").to_string())
+    };
+    json.map_err(|error| RpcErr::Internal(error.to_string()))
+}
+
+/// The pending transaction as `eth_getTransactionByHash` returns it, with the hash the
+/// mempool already computed.
+fn pending_rpc_transaction(hash: H256, transaction: &MempoolTransaction) -> RpcTransaction {
+    RpcTransaction::build_with_sender_and_hash(
+        transaction.transaction().clone(),
+        None,
+        None,
+        None,
+        transaction.sender(),
+        hash,
+    )
+}
+
+impl NewPendingTransactionFilterRequest {
+    pub fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
+        let full_txs = match params.as_deref() {
+            None | Some([]) => false,
+            Some([full_txs]) => parse_pending_full_txs(Some(full_txs))?,
+            Some(_) => {
+                return Err(RpcErr::BadParams(
+                    "Expected at most one param, fullTx".to_string(),
+                ));
+            }
+        };
+        Ok(NewPendingTransactionFilterRequest { full_txs })
+    }
+
+    pub fn handle(
+        &self,
+        storage: ethrex_storage::Store,
+        filters: ActiveFilters,
+        mempool: &Mempool,
+    ) -> Result<serde_json::Value, crate::utils::RpcErr> {
+        let last_block_number = storage.get_latest_block_number()?;
+        let new_transactions = mempool.subscribe_new_transactions();
+        let id: u64 = rand::random();
+        let mut active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
+            error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
+            **poisoned_guard.get_mut() = HashMap::new();
+            filters.clear_poison();
+            poisoned_guard.into_inner()
+        });
+        active_filters_guard.insert(
+            id,
+            (
+                Instant::now(),
+                PollableFilter {
+                    last_block_number,
+                    kind: FilterKind::PendingTransactions {
+                        new_transactions: Arc::new(Mutex::new(new_transactions)),
+                        full_txs: self.full_txs,
+                    },
+                },
+            ),
+        );
+        Ok(json!(format!("0x{:x}", id)))
+    }
+
+    pub fn stateful_call(
+        req: &RpcRequest,
+        storage: Store,
+        state: ActiveFilters,
+        mempool: &Mempool,
+    ) -> Result<Value, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        request.handle(storage, state, mempool)
+    }
+}
+
+/// The transactions `new_transactions` has received since it was last drained.
+/// Ones that fell out of the channel's buffer before this poll are skipped, as
+/// geth drops them for a filter that is not polled in time.
+fn drain_new_transactions(
+    new_transactions: &Mutex<NewTransactions>,
+    full_txs: bool,
+) -> Result<Vec<Value>, RpcErr> {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut new_transactions = new_transactions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut transactions = Vec::new();
+    loop {
+        match new_transactions.try_recv() {
+            Ok((hash, transaction)) => {
+                transactions.push(pending_transaction_value(hash, &transaction, full_txs)?);
+            }
+            Err(TryRecvError::Lagged(_)) => continue,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
+    Ok(transactions)
 }
 
 pub struct DeleteFilterRequest {
@@ -254,6 +406,7 @@ impl FilterChangesRequest {
         &self,
         storage: ethrex_storage::Store,
         filters: ActiveFilters,
+        limits: &LogQueryLimits,
     ) -> Result<serde_json::Value, crate::utils::RpcErr> {
         let latest_block_num = storage.get_latest_block_number()?;
         // Box needed to keep the future Sync
@@ -268,6 +421,15 @@ impl FilterChangesRequest {
         if let Some((timestamp, filter)) = active_filters_guard.get_mut(&self.id) {
             // Every poll keeps its filter from expiring, whatever it returns.
             *timestamp = Instant::now();
+            if let FilterKind::PendingTransactions {
+                new_transactions,
+                full_txs,
+            } = &filter.kind
+            {
+                let (new_transactions, full_txs) = (new_transactions.clone(), *full_txs);
+                drop(active_filters_guard);
+                return Ok(json!(drain_new_transactions(&new_transactions, full_txs)?));
+            }
             // A block filter has no range to validate: it always reports whatever
             // blocks arrived since the last poll.
             if matches!(filter.kind, FilterKind::Blocks) {
@@ -288,13 +450,14 @@ impl FilterChangesRequest {
                 });
             }
             let FilterKind::Logs(filter_data) = &filter.kind else {
-                unreachable!("block filters are handled above")
+                unreachable!("block and pending transaction filters are handled above")
             };
             // A poll reports the blocks added since the previous poll (on the first one,
             // since the filter was created), from the filter's `fromBlock` when that is a
             // number past them, up to its `toBlock` when that is a number. A filter whose
             // `toBlock` is a tag other than `latest`, or a number already reported, has
-            // nothing left to report.
+            // nothing left to report. A `blockHash` is ignored here, as geth does: a poll
+            // is a moving range by definition.
             let mut from = filter.last_block_number.saturating_add(1);
             if let BlockIdentifier::Number(from_block) = filter_data.from_block {
                 from = from.max(from_block);
@@ -311,14 +474,14 @@ impl FilterChangesRequest {
                 // the filter's `fromBlock` yet.
                 return Ok(json!([]));
             }
-            // The stored filter keeps its own range; only the poll position moves.
-            let mut logs_filter = filter_data.clone();
-            logs_filter.from_block = BlockIdentifier::Number(from);
-            logs_filter.to_block = BlockIdentifier::Number(to);
+            let filter_data = filter_data.clone();
             // Drop the lock early to process this filter's query
             // and not keep the lock more than we should.
             drop(active_filters_guard);
-            let logs = fetch_logs_with_filter(&logs_filter, storage).await?;
+            // A range that does not fit the log query limits is reported in parts, one per
+            // poll, so the poll may cover fewer blocks than `from..=to`.
+            let (logs, last_reported) =
+                fetch_logs_for_poll(&filter_data, from, to, storage, limits).await?;
             // Move the poll position only once the logs are in hand, so a poll that fails,
             // or whose client goes away mid-scan, leaves its blocks for the next poll. Two
             // polls of the same filter running at once can both report them.
@@ -329,7 +492,7 @@ impl FilterChangesRequest {
                 poisoned_guard.into_inner()
             });
             if let Some((_, filter)) = active_filters_guard.get_mut(&self.id) {
-                filter.last_block_number = filter.last_block_number.max(to);
+                filter.last_block_number = filter.last_block_number.max(last_reported);
             }
             drop(active_filters_guard);
             serde_json::to_value(logs).map_err(|error| {
@@ -337,7 +500,7 @@ impl FilterChangesRequest {
                 RpcErr::Internal("Failed to filter logs".to_string())
             })
         } else {
-            Err(RpcErr::BadParams(
+            Err(RpcErr::ServerError(
                 "No matching filter for given id".to_string(),
             ))
         }
@@ -346,9 +509,69 @@ impl FilterChangesRequest {
         req: &RpcRequest,
         storage: ethrex_storage::Store,
         filters: ActiveFilters,
+        limits: &LogQueryLimits,
     ) -> Result<serde_json::Value, crate::utils::RpcErr> {
         let request = Self::parse(&req.params)?;
-        request.handle(storage, filters).await
+        request.handle(storage, filters, limits).await
+    }
+}
+
+/// `eth_getFilterLogs`: every log matching a log filter, over the filter's whole
+/// `fromBlock`..`toBlock` range, as `eth_getLogs` answers it. It leaves the
+/// filter's `eth_getFilterChanges` position where it is.
+pub struct FilterLogsRequest {
+    pub id: u64,
+}
+
+impl FilterLogsRequest {
+    pub fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
+        FilterChangesRequest::parse(params).map(|request| FilterLogsRequest { id: request.id })
+    }
+
+    pub async fn handle(
+        &self,
+        storage: ethrex_storage::Store,
+        filters: ActiveFilters,
+        limits: &LogQueryLimits,
+    ) -> Result<serde_json::Value, crate::utils::RpcErr> {
+        let filter_data = {
+            let active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
+                error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
+                **poisoned_guard.get_mut() = HashMap::new();
+                filters.clear_poison();
+                poisoned_guard.into_inner()
+            });
+            // Like geth, a block filter has no logs to report: it is not found here.
+            match active_filters_guard.get(&self.id) {
+                Some((
+                    _,
+                    PollableFilter {
+                        kind: FilterKind::Logs(filter_data),
+                        ..
+                    },
+                )) => filter_data.clone(),
+                _ => {
+                    return Err(RpcErr::BadParams(
+                        "No matching filter for given id".to_string(),
+                    ));
+                }
+            }
+        };
+        let logs = fetch_logs_with_filter(&filter_data, storage, limits).await?;
+        serde_json::to_value(logs).map_err(|error| {
+            tracing::error!("Log filtering request failed with: {error}");
+            RpcErr::Internal("Failed to filter logs".to_string())
+        })
+    }
+
+    pub async fn stateful_call(
+        req: &RpcRequest,
+        storage: ethrex_storage::Store,
+        filters: ActiveFilters,
+        limits: &LogQueryLimits,
+    ) -> Result<serde_json::Value, crate::utils::RpcErr> {
+        let request = Self::parse(&req.params)?;
+        request.handle(storage, filters, limits).await
     }
 }
 
@@ -380,7 +603,8 @@ mod tests {
     fn logs_filter(filter: &PollableFilter) -> &LogsFilter {
         match &filter.kind {
             crate::eth::filter::FilterKind::Logs(data) => data,
-            crate::eth::filter::FilterKind::Blocks => {
+            crate::eth::filter::FilterKind::Blocks
+            | crate::eth::filter::FilterKind::PendingTransactions { .. } => {
                 panic!("test filter should be a log filter")
             }
         }
@@ -719,6 +943,112 @@ mod tests {
         server_handle.abort();
     }
 
+    /// A pending transaction filter reports each transaction added to the mempool
+    /// since the previous poll, once: its hash, or with `fullTx` the transaction.
+    #[tokio::test]
+    async fn pending_transaction_filter_reports_each_new_tx_once() {
+        use ethrex_common::types::{EIP1559Transaction, MempoolTransaction, Transaction};
+        use ethrex_crypto::NativeCrypto;
+        let storage = Store::new("in-mem", EngineType::InMemory).unwrap();
+        add_head_block(&storage, 0, 1).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let add_tx = |n: u64| {
+            let sender = ethrex_common::H160::from_low_u64_be(n);
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce: n,
+                ..Default::default()
+            });
+            let hash = tx.hash(&NativeCrypto);
+            context
+                .blockchain
+                .mempool
+                .add_transaction(
+                    hash,
+                    sender,
+                    MempoolTransaction::new(tx, sender),
+                    None,
+                    None,
+                )
+                .unwrap();
+            json!(format!("{hash:#x}"))
+        };
+        add_tx(1);
+        let mut ids = Vec::new();
+        for params in [json!([]), json!([false]), json!([true])] {
+            let id = map_http_requests(
+                &rpc_call("eth_newPendingTransactionFilter", params),
+                context.clone(),
+            )
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        let poll = |id: Value| {
+            let context = context.clone();
+            async move {
+                map_http_requests(&rpc_call("eth_getFilterChanges", json!([id])), context)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        for id in &ids {
+            assert_eq!(poll(id.clone()).await, json!([]));
+        }
+        let (second, third) = (add_tx(2), add_tx(3));
+        let (full_id, hash_ids) = ids.split_last().unwrap();
+        for id in hash_ids {
+            assert_eq!(poll(id.clone()).await, json!([second, third]));
+            assert_eq!(poll(id.clone()).await, json!([]));
+        }
+        let full = poll(full_id.clone()).await;
+        let full = full.as_array().unwrap();
+        assert_eq!(full.len(), 2, "{full:?}");
+        for ((tx, hash), n) in full.iter().zip([second, third]).zip([2u64, 3]) {
+            assert_eq!(tx["hash"], hash);
+            assert_eq!(
+                tx["from"],
+                format!("{:#x}", ethrex_common::H160::from_low_u64_be(n))
+            );
+            assert_eq!(tx["nonce"], format!("{n:#x}"));
+            for field in ["blockHash", "blockNumber", "transactionIndex"] {
+                assert!(tx[field].is_null(), "{field} in {tx}");
+            }
+        }
+        assert_eq!(poll(full_id.clone()).await, json!([]));
+    }
+
+    /// `fullTx` may be absent, `null` or `false` for hashes, or `true` for full
+    /// transactions; anything else is malformed.
+    #[test]
+    fn pending_transaction_filter_parse_full_tx_param() {
+        use super::NewPendingTransactionFilterRequest;
+        use crate::{test_utils::raw_params, utils::RpcErr};
+        for (params, full_txs) in [
+            (None, false),
+            (Some(vec![]), false),
+            (Some(vec![json!(false)]), false),
+            (Some(vec![json!(null)]), false),
+            (Some(vec![json!(true)]), true),
+        ] {
+            let request = NewPendingTransactionFilterRequest::parse(&raw_params(&params));
+            assert_eq!(
+                request.map(|request| request.full_txs).ok(),
+                Some(full_txs),
+                "{params:?}"
+            );
+        }
+        for params in [vec![json!("x")], vec![json!(false), json!(false)]] {
+            let result =
+                NewPendingTransactionFilterRequest::parse(&raw_params(&Some(params.clone())));
+            assert!(
+                matches!(result, Err(RpcErr::BadParams(_))),
+                "{params:?} gave {:?}",
+                result.err()
+            );
+        }
+    }
+
     /// Block `number` with one transaction whose receipt logs once from the address
     /// `log_from`, and that receipt; block 0 gets no transaction.
     fn head_block(
@@ -977,5 +1307,103 @@ mod tests {
         storage.add_receipts(hash, receipts).await.unwrap();
         assert_eq!(poll_log_blocks(&context, &id).await, vec![2]);
         assert_eq!(poll_log_blocks(&context, &id).await, Vec::<u64>::new());
+    }
+
+    /// The block numbers of the logs `eth_getFilterLogs` returns.
+    async fn filter_log_blocks(context: &crate::rpc::RpcApiContext, id: &Value) -> Vec<u64> {
+        let logs = map_http_requests(&rpc_call("eth_getFilterLogs", json!([id])), context.clone())
+            .await
+            .unwrap();
+        logs.as_array()
+            .unwrap()
+            .iter()
+            .map(|log| {
+                u64::from_str_radix(
+                    log["blockNumber"]
+                        .as_str()
+                        .unwrap()
+                        .trim_start_matches("0x"),
+                    16,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// eth_getFilterLogs answers with every matching log over the filter's range, the
+    /// blocks before the filter was created too, and does not move its poll position.
+    #[tokio::test]
+    async fn filter_logs_return_every_matching_log_in_range() {
+        let storage = Store::new("in-mem", EngineType::InMemory).unwrap();
+        storage.update_earliest_block_number(0).await.unwrap();
+        add_head_block(&storage, 0, 1).await;
+        add_head_block(&storage, 1, 1).await;
+        add_head_block(&storage, 2, 2).await;
+        add_head_block(&storage, 3, 1).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let address = format!("{:#x}", ethrex_common::H160::from_low_u64_be(1));
+        let id = map_http_requests(
+            &rpc_call(
+                "eth_newFilter",
+                json!([{"address": address, "fromBlock": "0x1"}]),
+            ),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(filter_log_blocks(&context, &id).await, vec![1, 3]);
+        add_head_block(&storage, 4, 1).await;
+        assert_eq!(filter_log_blocks(&context, &id).await, vec![1, 3, 4]);
+        assert_eq!(poll_log_blocks(&context, &id).await, vec![4]);
+        assert_eq!(filter_log_blocks(&context, &id).await, vec![1, 3, 4]);
+    }
+
+    /// A block filter has no logs, so, like an unknown id, it is not found.
+    #[tokio::test]
+    async fn filter_logs_reject_block_filters_and_unknown_ids() {
+        let storage = Store::new("in-mem", EngineType::InMemory).unwrap();
+        add_head_block(&storage, 0, 1).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let block_filter =
+            map_http_requests(&rpc_call("eth_newBlockFilter", json!([])), context.clone())
+                .await
+                .unwrap();
+        for id in [block_filter, json!("0x1234")] {
+            let result =
+                map_http_requests(&rpc_call("eth_getFilterLogs", json!([id])), context.clone())
+                    .await;
+            assert!(
+                matches!(result, Err(crate::utils::RpcErr::BadParams(_))),
+                "{id} gave {result:?}"
+            );
+        }
+    }
+
+    /// A filter by `blockHash` is created, and eth_getFilterLogs answers with that
+    /// block's logs only.
+    #[tokio::test]
+    async fn filter_logs_by_block_hash() {
+        let storage = Store::new("in-mem", EngineType::InMemory).unwrap();
+        storage.update_earliest_block_number(0).await.unwrap();
+        for number in 0..=3 {
+            add_head_block(&storage, number, 1).await;
+        }
+        let context = default_context_with_storage(storage.clone()).await;
+        let block_two = storage.get_canonical_block_hash(2).await.unwrap().unwrap();
+        let address = format!("{:#x}", ethrex_common::H160::from_low_u64_be(1));
+        let id = map_http_requests(
+            &rpc_call(
+                "eth_newFilter",
+                json!([{"address": address, "blockHash": format!("{block_two:#x}")}]),
+            ),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(filter_log_blocks(&context, &id).await, vec![2]);
+        add_head_block(&storage, 4, 1).await;
+        assert_eq!(filter_log_blocks(&context, &id).await, vec![2]);
     }
 }

@@ -1,3 +1,4 @@
+use crate::seeded_hash::SeededHashMap;
 use bytes::{BufMut, Bytes};
 use ethereum_types::{Address, BigEndianHash, H256, U256};
 use ethrex_rlp::{
@@ -433,6 +434,11 @@ impl BlockAccessList {
         &self.inner
     }
 
+    /// How many account changes the list has room for without reallocating.
+    pub fn accounts_capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
     /// Computes the number of BAL items per EIP-7928 size cap.
     /// bal_items = addresses + storage_slots (unique slots, not individual operations)
     pub fn item_count(&self) -> u64 {
@@ -596,13 +602,13 @@ impl BlockAccessList {
         // up-front allocation here, before the per-account and size-cap checks
         // downstream reject it. The block's own account count is far below this.
         const PREALLOC_CAP: usize = 8192;
-        let mut addr_to_idx = FxHashMap::with_capacity_and_hasher(
+        let mut addr_to_idx = SeededHashMap::with_capacity_and_hasher(
             self.inner.len().min(PREALLOC_CAP),
             Default::default(),
         );
         let mut tx_to_accounts: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
         let mut accounts_by_min_index: Vec<(u32, usize)> = Vec::new();
-        let mut slot_idx_by_account: Vec<FxHashMap<H256, usize>> =
+        let mut slot_idx_by_account: Vec<SeededHashMap<H256, usize>> =
             Vec::with_capacity(self.inner.len().min(PREALLOC_CAP));
 
         for (i, acct) in self.inner.iter().enumerate() {
@@ -635,7 +641,7 @@ impl BlockAccessList {
 
             // Per-account slot → storage_changes index map for O(1) lookup on
             // lazy-cursor cache miss. Empty for accounts with no storage writes.
-            let mut slot_map: FxHashMap<H256, usize> = FxHashMap::with_capacity_and_hasher(
+            let mut slot_map: SeededHashMap<H256, usize> = SeededHashMap::with_capacity_and_hasher(
                 acct.storage_changes.len().min(PREALLOC_CAP),
                 Default::default(),
             );
@@ -661,7 +667,8 @@ impl BlockAccessList {
 #[derive(Clone)]
 pub struct BalAddressIndex {
     /// Maps each address in the BAL to its index in `BlockAccessList.inner`.
-    pub addr_to_idx: FxHashMap<Address, usize>,
+    /// Seeded (as is `slot_idx_by_account`): the block producer chooses these keys.
+    pub addr_to_idx: SeededHashMap<Address, usize>,
     /// For each block_access_index, the BAL-inner indices with changes at that index.
     pub tx_to_accounts: FxHashMap<u32, Vec<usize>>,
     /// BAL-inner indices sorted by their minimum block_access_index.
@@ -672,7 +679,7 @@ pub struct BalAddressIndex {
     /// resolve a slot key to its `SlotChange` in O(1) instead of a linear scan. Indexed by
     /// the same `acct_idx` used by `addr_to_idx`; empty inner map for accounts with no
     /// storage writes. Slot uniqueness is enforced by canonical-ordering validation.
-    pub slot_idx_by_account: Vec<FxHashMap<H256, usize>>,
+    pub slot_idx_by_account: Vec<SeededHashMap<H256, usize>>,
 }
 
 /// Binary search for exact match at `idx` in balance changes (sorted by block_access_index).
@@ -849,9 +856,9 @@ pub struct BlockAccessListRecorder {
     /// is equal to its pre-transaction value, the slot MUST NOT be recorded as modified."
     /// Key is (address, slot), value is the pre-transaction value.
     /// Unordered: the only consumer (`filter_net_zero_storage`) does keyed
-    /// lookups, and parallel BAL validation consumes it as an `FxHashMap`, so
-    /// there is no ordering requirement.
-    tx_initial_storage: FxHashMap<(Address, U256), U256>,
+    /// lookups, and parallel BAL validation consumes it as the same map, so
+    /// there is no ordering requirement. Seeded: contracts choose the slot keys.
+    tx_initial_storage: SeededHashMap<(Address, U256), U256>,
     /// Per-transaction initial code for net-zero filtering.
     /// Per EIP-7928: similar to storage, if code changes but post-transaction code equals
     /// pre-transaction code (e.g., delegate then reset), it MUST NOT be recorded.
@@ -931,39 +938,47 @@ impl BlockAccessListRecorder {
     /// Per EIP-7928: "If a storage slot's value is changed but its post-transaction value
     /// is equal to its pre-transaction value, the slot MUST NOT be recorded as modified."
     /// Net-zero writes are converted to reads instead.
+    ///
+    /// The work is proportional to the current transaction's writes, never to the
+    /// block's: indices only grow, so a slot's entries from this transaction are a
+    /// suffix of its history, and the journal holds the history's length before this
+    /// transaction's first push.
     fn filter_net_zero_storage(&mut self) {
-        let current_idx = self.current_index;
+        let history_before_tx = Self::first_lengths(
+            self.storage_writes_journal
+                .iter()
+                .map(|(addr, slot, len)| ((*addr, *slot), *len)),
+        );
 
-        // Collect slots that need to be converted from writes to reads
-        let mut slots_to_convert: Vec<(Address, U256)> = Vec::new();
+        // Collect slots that need to be converted from writes to reads, with the
+        // history length to cut them back to
+        let mut slots_to_convert: Vec<(Address, U256, usize)> = Vec::new();
 
         for ((addr, slot), pre_value) in &self.tx_initial_storage {
-            // Check if there are writes for this slot in the current transaction
+            // A slot without a journal entry was not written in this transaction (or
+            // the write was reverted), so there is nothing to filter
+            let Some(&boundary) = history_before_tx.get(&(*addr, *slot)) else {
+                continue;
+            };
+            // The last entry is this transaction's final value: everything from the
+            // boundary on is this transaction's
             if let Some(slots) = self.storage_writes.get(addr)
                 && let Some(changes) = slots.get(slot)
+                && changes.len() > boundary
+                && let Some((_, final_val)) = changes.last()
+                && final_val == pre_value
             {
-                // Find the final value for this transaction
-                // (last entry with current_idx, or no entry means no change in this tx)
-                let final_value = changes
-                    .iter()
-                    .rfind(|(idx, _)| *idx == current_idx)
-                    .map(|(_, val)| *val);
-
-                if let Some(final_val) = final_value
-                    && final_val == *pre_value
-                {
-                    // Net-zero: final value equals pre-transaction value
-                    slots_to_convert.push((*addr, *slot));
-                }
+                // Net-zero: final value equals pre-transaction value
+                slots_to_convert.push((*addr, *slot, boundary));
             }
         }
 
         // Convert net-zero writes to reads
-        for (addr, slot) in slots_to_convert {
+        for (addr, slot, boundary) in slots_to_convert {
             // Remove the write entries for the current transaction
             if let Some(slots) = self.storage_writes.get_mut(&addr) {
                 if let Some(changes) = slots.get_mut(&slot) {
-                    changes.retain(|(idx, _)| *idx != current_idx);
+                    changes.truncate(boundary);
                     // If no changes remain for this slot, remove the slot entry
                     if changes.is_empty() {
                         slots.remove(&slot);
@@ -976,9 +991,11 @@ impl BlockAccessListRecorder {
             }
 
             // If this slot was promoted from read to write, undo the promotion
-            // so build() doesn't skip it from storage_reads.
+            // so build() doesn't skip it from storage_reads. The set's order only
+            // matters to a restore within the transaction, and the journals are
+            // cleared right after this, so the O(1) removal is fine.
             if let Some(promoted) = self.reads_promoted_to_writes.get_mut(&addr) {
-                promoted.retain(|s| *s != slot);
+                promoted.swap_remove(&slot);
                 if promoted.is_empty() {
                     self.reads_promoted_to_writes.remove(&addr);
                 }
@@ -989,38 +1006,54 @@ impl BlockAccessListRecorder {
         }
     }
 
+    /// For each key, the length its change list had before the current transaction's
+    /// first push to it: the first journal entry per key. Seeded: contracts choose the
+    /// slot keys.
+    fn first_lengths<K: std::hash::Hash + Eq>(
+        journal: impl Iterator<Item = (K, usize)>,
+    ) -> SeededHashMap<K, usize> {
+        let mut first = SeededHashMap::default();
+        for (key, len) in journal {
+            first.entry(key).or_insert(len);
+        }
+        first
+    }
+
     /// Filters net-zero code changes for the current transaction.
     /// Per EIP-7928: similar to storage, if code changes but post-transaction code equals
     /// pre-transaction code (e.g., delegate then reset in same tx), it should not be recorded.
+    ///
+    /// As for storage, the current transaction's entries are a suffix whose start the
+    /// journal records, so the work is proportional to this transaction's code changes.
     fn filter_net_zero_code(&mut self) {
-        let current_idx = self.current_index;
+        let history_before_tx = Self::first_lengths(
+            self.code_changes_journal
+                .iter()
+                .map(|(addr, len)| (*addr, *len)),
+        );
 
-        // Collect addresses with net-zero code changes
-        let mut addrs_to_remove: Vec<Address> = Vec::new();
+        // Collect addresses with net-zero code changes, with the history length to cut
+        // them back to
+        let mut addrs_to_remove: Vec<(Address, usize)> = Vec::new();
 
         for (addr, pre_code) in &self.tx_initial_code {
-            // Check if there are code changes for this address in the current transaction
-            if let Some(changes) = self.code_changes.get(addr) {
-                // Find the final code for this transaction
-                let final_code = changes
-                    .iter()
-                    .filter(|(idx, _)| *idx == current_idx)
-                    .last()
-                    .map(|(_, code)| code);
-
-                if let Some(final_code) = final_code
-                    && final_code == pre_code
-                {
-                    // Net-zero: final code equals pre-transaction code
-                    addrs_to_remove.push(*addr);
-                }
+            let Some(&boundary) = history_before_tx.get(addr) else {
+                continue;
+            };
+            if let Some(changes) = self.code_changes.get(addr)
+                && changes.len() > boundary
+                && let Some((_, final_code)) = changes.last()
+                && final_code == pre_code
+            {
+                // Net-zero: final code equals pre-transaction code
+                addrs_to_remove.push((*addr, boundary));
             }
         }
 
         // Remove net-zero code changes
-        for addr in addrs_to_remove {
+        for (addr, boundary) in addrs_to_remove {
             if let Some(changes) = self.code_changes.get_mut(&addr) {
-                changes.retain(|(idx, _)| *idx != current_idx);
+                changes.truncate(boundary);
                 // If no changes remain for this address, remove the address entry
                 if changes.is_empty() {
                     self.code_changes.remove(&addr);
@@ -1083,8 +1116,19 @@ impl BlockAccessListRecorder {
     /// genuinely written (so `reads - keys` yields the pure reads), and the values
     /// are the start-of-tx seed for those slots — letting the validator reuse a
     /// value the EVM already computed instead of re-reading it from the store.
-    pub fn take_tx_initial_storage(&mut self) -> FxHashMap<(Address, U256), U256> {
+    pub fn take_tx_initial_storage(&mut self) -> SeededHashMap<(Address, U256), U256> {
         std::mem::take(&mut self.tx_initial_storage)
+    }
+
+    /// Adds `address` to the touched set. Loops tend to touch the same address
+    /// over and over (SELFBALANCE, repeated calls to one precompile), and
+    /// re-inserting an address that is already present is a no-op, so the most
+    /// recently inserted entry is checked first to skip hashing it again.
+    #[inline]
+    fn insert_touched(&mut self, address: Address) {
+        if self.touched_addresses.last() != Some(&address) {
+            self.touched_addresses.insert(address);
+        }
     }
 
     /// Records an address as touched during execution.
@@ -1095,7 +1139,7 @@ impl BlockAccessListRecorder {
         if address == SYSTEM_ADDRESS && self.in_system_call {
             return;
         }
-        self.touched_addresses.insert(address);
+        self.insert_touched(address);
     }
 
     /// Records multiple addresses as touched during execution.
@@ -1124,7 +1168,7 @@ impl BlockAccessListRecorder {
         }
         self.storage_reads.entry(address).or_default().insert(slot);
         // Also mark the address as touched
-        self.touched_addresses.insert(address);
+        self.insert_touched(address);
     }
 
     /// Records a storage slot write.
@@ -1165,7 +1209,7 @@ impl BlockAccessListRecorder {
         changes.push((self.current_index, post_value));
         self.storage_writes_journal.push((address, slot, prev_len));
         // Mark address as touched (include SYSTEM_ADDRESS for actual state changes)
-        self.touched_addresses.insert(address);
+        self.insert_touched(address);
     }
 
     /// Captures the pre-storage value for net-zero filtering.
@@ -1205,7 +1249,7 @@ impl BlockAccessListRecorder {
         self.balance_changes_journal.push((address, prev_len));
 
         // Mark address as touched
-        self.touched_addresses.insert(address);
+        self.insert_touched(address);
     }
 
     /// Sets the initial balance for an address before any changes.
@@ -1237,7 +1281,7 @@ impl BlockAccessListRecorder {
         changes.push((self.current_index, post_nonce));
         self.nonce_changes_journal.push((address, prev_len));
         // Mark address as touched
-        self.touched_addresses.insert(address);
+        self.insert_touched(address);
     }
 
     /// Records a code change (contract deployment or EIP-7702 delegation).
@@ -1268,7 +1312,7 @@ impl BlockAccessListRecorder {
         // No initial code and setting to empty = no change, skip
         // Had initial code and setting to empty = delegation clear, record it
         if new_code.is_empty() && !self.addresses_with_initial_code.contains(&address) {
-            self.touched_addresses.insert(address);
+            self.insert_touched(address);
             return;
         }
 
@@ -1277,7 +1321,7 @@ impl BlockAccessListRecorder {
         changes.push((self.current_index, new_code));
         self.code_changes_journal.push((address, prev_len));
         // Mark address as touched (include SYSTEM_ADDRESS for actual state changes)
-        self.touched_addresses.insert(address);
+        self.insert_touched(address);
     }
 
     /// Merges additional touched addresses from an iterator.
@@ -1789,7 +1833,7 @@ pub struct BalSynthesisItem {
     pub nonce: Option<u64>,
     pub code_hash: Option<H256>,
     pub code: Option<Code>,
-    pub added_storage: FxHashMap<H256, U256>,
+    pub added_storage: SeededHashMap<H256, U256>,
 }
 
 /// Converts a [`BlockAccessList`] into a per-account map of field-level deltas.
@@ -1797,8 +1841,8 @@ pub struct BalSynthesisItem {
 /// Accounts that appear only via `storage_reads` (no balance/nonce/code/storage
 /// changes) are omitted: Stage B weight is 0, Stage C field writes all no-op,
 /// and the witness builder captures them from `logger.state_accessed`.
-pub fn synthesize_bal_updates(bal: &BlockAccessList) -> FxHashMap<Address, BalSynthesisItem> {
-    let mut result = FxHashMap::default();
+pub fn synthesize_bal_updates(bal: &BlockAccessList) -> SeededHashMap<Address, BalSynthesisItem> {
+    let mut result = SeededHashMap::default();
 
     for account in bal.accounts() {
         // Skip accounts with no actual changes (storage_reads only).
@@ -1818,7 +1862,7 @@ pub fn synthesize_bal_updates(bal: &BlockAccessList) -> FxHashMap<Address, BalSy
         });
         let code_hash = code.as_ref().map(|c| c.hash);
 
-        let mut added_storage: FxHashMap<H256, U256> = FxHashMap::default();
+        let mut added_storage: SeededHashMap<H256, U256> = SeededHashMap::default();
         for sc in &account.storage_changes {
             // Canonical BAL ordering requires `slot_changes` to be non-empty, but
             // wire-format decoding is permissive. Defensively skip empty entries
@@ -2421,6 +2465,26 @@ mod checkpoint_restore_tests {
         assert!(r.storage_reads[&addr(1)].contains(&U256::from(5)));
         assert!(!r.reads_promoted_to_writes.contains_key(&addr(1)));
         assert!(!r.storage_writes.contains_key(&addr(1)));
+    }
+
+    #[test]
+    fn repeated_touches_keep_one_entry_and_survive_tx_restore() {
+        let mut r = BlockAccessListRecorder::new();
+        r.set_block_access_index(1);
+        for address in [addr(1), addr(2), addr(1), addr(2), addr(2)] {
+            r.record_touched_address(address);
+        }
+        let touched =
+            |r: &BlockAccessListRecorder| r.touched_addresses.iter().copied().collect::<Vec<_>>();
+        assert_eq!(touched(&r), [addr(1), addr(2)]);
+        // A rejected transaction truncates the set, so the address it touched last is no
+        // longer present and must be recorded again by the next transaction.
+        let tx_cp = r.tx_checkpoint();
+        r.record_touched_address(addr(3));
+        r.tx_restore(tx_cp);
+        r.record_touched_address(addr(2));
+        r.record_touched_address(addr(3));
+        assert_eq!(touched(&r), [addr(1), addr(2), addr(3)]);
     }
 
     #[test]

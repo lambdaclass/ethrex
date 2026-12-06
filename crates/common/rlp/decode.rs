@@ -55,30 +55,13 @@ impl RLPDecode for bool {
 }
 
 impl RLPDecode for u8 {
+    // Same canonical rules as the wider integers: `0x00` (a leading zero) and a byte below
+    // 0x80 wrapped in a one-byte string (`0x81 0x05`) are rejected, so every value has
+    // exactly one accepted encoding.
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
-        let first_byte = rlp.first().ok_or(RLPDecodeError::InvalidLength)?;
-        match first_byte {
-            // Single byte in the range [0x00, 0x7f]
-            0..=0x7f => {
-                let rest = rlp.get(1..).ok_or(RLPDecodeError::MalformedData)?;
-                Ok((*first_byte, rest))
-            }
-
-            // RLP_NULL represents zero
-            &RLP_NULL => {
-                let rest = rlp.get(1..).ok_or(RLPDecodeError::MalformedData)?;
-                Ok((0, rest))
-            }
-
-            // Two bytes, where the first byte is RLP_NULL + 1
-            x if rlp.len() >= 2 && *x == RLP_NULL + 1 => {
-                let rest = rlp.get(2..).ok_or(RLPDecodeError::MalformedData)?;
-                Ok((rlp[1], rest))
-            }
-
-            // Any other case is invalid for u8
-            _ => Err(RLPDecodeError::MalformedData),
-        }
+        let (bytes, rest) = decode_bytes(rlp)?;
+        let [value] = static_left_pad(bytes)?;
+        Ok((value, rest))
     }
 }
 
@@ -207,14 +190,21 @@ impl RLPDecode for Signature {
 }
 
 impl RLPDecode for U256 {
+    #[inline]
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let (bytes, rest) = decode_bytes(rlp)?;
-        let padded_bytes: [u8; 32] = static_left_pad(bytes)?;
-        Ok((U256::from_big_endian(&padded_bytes), rest))
+        if bytes.len() > 32 {
+            return Err(RLPDecodeError::InvalidLength);
+        }
+        if bytes.first() == Some(&0) {
+            return Err(RLPDecodeError::MalformedData);
+        }
+        Ok((U256::from_big_endian(bytes), rest))
     }
 }
 
 impl RLPDecode for Bloom {
+    #[inline]
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let (value, rest) = RLPDecode::decode_unfinished(rlp)?;
         Ok((Bloom(value), rest))
@@ -224,8 +214,9 @@ impl RLPDecode for Bloom {
 impl RLPDecode for String {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let (str_bytes, rest) = decode_bytes(rlp)?;
-        let value =
-            String::from_utf8(str_bytes.to_vec()).map_err(|_| RLPDecodeError::MalformedData)?;
+        let value = core::str::from_utf8(str_bytes)
+            .map(String::from)
+            .map_err(|_| RLPDecodeError::MalformedData)?;
         Ok((value, rest))
     }
 }
@@ -559,4 +550,35 @@ pub fn static_left_pad<const N: usize>(data: &[u8]) -> Result<[u8; N], RLPDecode
         .ok_or(RLPDecodeError::InvalidLength)?
         .copy_from_slice(data);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Found by the `rlp_roundtrip` fuzz target (input `00`): `u8` accepted `0x00` and a
+    /// byte below 0x80 wrapped in a one-byte string, so `5` had two encodings (`0x05` and
+    /// `0x81 0x05`) and `0` had two (`0x80` and `0x00`). Every wider integer rejects both.
+    #[test]
+    fn u8_rejects_non_canonical_encodings() {
+        assert_eq!(u8::decode(&[0x00]), Err(RLPDecodeError::MalformedData));
+        assert_eq!(
+            u8::decode(&[0x81, 0x05]),
+            Err(RLPDecodeError::MalformedData)
+        );
+        assert_eq!(
+            u8::decode(&[0x81, 0x00]),
+            Err(RLPDecodeError::MalformedData)
+        );
+        assert_eq!(
+            u8::decode(&[0x82, 0x01, 0x00]),
+            Err(RLPDecodeError::InvalidLength)
+        );
+        assert_eq!(u8::decode(&[0x80]), Ok(0));
+        assert_eq!(u8::decode(&[0x05]), Ok(5));
+        assert_eq!(u8::decode(&[0x7f]), Ok(0x7f));
+        assert_eq!(u8::decode(&[0x81, 0x80]), Ok(0x80));
+        assert_eq!(u8::decode(&[0x81, 0xff]), Ok(0xff));
+        assert_eq!(u16::decode(&[0x00]), u8::decode(&[0x00]).map(u16::from));
+    }
 }

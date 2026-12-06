@@ -14,23 +14,27 @@
 //! handling.
 
 use blst::{
-    blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_from_bendian, blst_fp2, blst_fp12,
-    blst_fp12_is_one, blst_fp12_mul, blst_map_to_g1, blst_map_to_g2, blst_miller_loop, blst_p1,
-    blst_p1_add_or_double_affine, blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_is_inf,
-    blst_p1_affine_on_curve, blst_p1_from_affine, blst_p1_mult, blst_p1_to_affine,
-    blst_p1s_mult_pippenger, blst_p1s_mult_pippenger_scratch_sizeof, blst_p2,
-    blst_p2_add_or_double_affine, blst_p2_affine, blst_p2_affine_in_g2, blst_p2_affine_is_inf,
-    blst_p2_affine_on_curve, blst_p2_from_affine, blst_p2_mult, blst_p2_to_affine,
-    blst_p2s_mult_pippenger, blst_p2s_mult_pippenger_scratch_sizeof, blst_scalar,
-    blst_scalar_from_be_bytes,
+    blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_eucl_inverse,
+    blst_fp_from_bendian, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr, blst_fp_sub, blst_fp2,
+    blst_fp2_add, blst_fp2_eucl_inverse, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr,
+    blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n,
+    blst_p1, blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_is_inf, blst_p1_affine_on_curve,
+    blst_p1_from_affine, blst_p1_mult, blst_p1_to_affine, blst_p1s_mult_pippenger,
+    blst_p1s_mult_pippenger_scratch_sizeof, blst_p2, blst_p2_affine, blst_p2_affine_in_g2,
+    blst_p2_affine_is_inf, blst_p2_affine_on_curve, blst_p2_from_affine, blst_p2_mult,
+    blst_p2_to_affine, blst_p2s_mult_pippenger, blst_p2s_mult_pippenger_scratch_sizeof,
+    blst_scalar, blst_scalar_from_be_bytes,
 };
 
 use crate::provider::CryptoError;
 
 /// Length of a serialized field element (big-endian, unpadded).
 const FP_LENGTH: usize = 48;
-/// Length of a scalar in bits (EIP-2537 scalars are 256-bit big-endian integers).
-const SCALAR_BITS: usize = 256;
+/// Bit width of a scalar reduced modulo the BLS12-381 subgroup order `r`.
+/// Since `r = 0x73eda753...00000001 < 2^255`, bit 255 is always zero after
+/// [`read_scalar_mod_r`], avoiding processing a known-zero top bit across
+/// Pippenger windows.
+const SCALAR_BITS: usize = 255;
 
 /// The BLS12-381 base field modulus `p`, big-endian, non-Montgomery form.
 /// Used to reject non-canonical field elements (`blst_fp_from_bendian` does not).
@@ -74,42 +78,181 @@ fn p2_from_affine(p: &blst_p2_affine) -> blst_p2 {
     out
 }
 
-/// Adds two affine G1 points, returning the affine sum. `blst` handles the
-/// point at infinity (encoded as `(0, 0)`) and doubling correctly.
+#[inline]
+fn fp_is_zero(a: &blst_fp) -> bool {
+    a.l == [0u64; 6]
+}
+
+#[inline]
+fn fp_eq(a: &blst_fp, b: &blst_fp) -> bool {
+    a.l == b.l
+}
+
+#[inline]
+fn fp2_is_zero(a: &blst_fp2) -> bool {
+    fp_is_zero(&a.fp[0]) && fp_is_zero(&a.fp[1])
+}
+
+#[inline]
+fn fp2_eq(a: &blst_fp2, b: &blst_fp2) -> bool {
+    fp_eq(&a.fp[0], &b.fp[0]) && fp_eq(&a.fp[1], &b.fp[1])
+}
+
+/// Direct affine G1 addition on `E(Fp): y^2 = x^3 + 4` using blst's assembly binary-GCD
+/// inversion (`blst_fp_eucl_inverse`). Avoids the Jacobian round-trip overhead (2M + 1S + 1I
+/// for distinct points and 2M + 2S + 1I for doubling, vs 11M + 4S + 1I via Jacobian).
+///
+/// Works for every on-curve point (including non-subgroup points per EIP-2537), handles
+/// infinity `(0, 0)`, `P + (-P) = inf`, and `P == Q` doubling without ever inverting zero.
 #[inline]
 fn p1_add_affine(a: &blst_p1_affine, b: &blst_p1_affine) -> blst_p1_affine {
-    let a_jac = p1_from_affine(a);
-    let mut sum = blst_p1::default();
-    // SAFETY: all operands are valid, initialized blst values.
-    unsafe { blst_p1_add_or_double_affine(&mut sum, &a_jac, b) };
-    p1_to_affine(&sum)
+    if fp_is_zero(&a.x) && fp_is_zero(&a.y) {
+        return *b;
+    }
+    if fp_is_zero(&b.x) && fp_is_zero(&b.y) {
+        return *a;
+    }
+
+    let mut lambda = blst_fp::default();
+    let mut x3 = blst_fp::default();
+    let mut y3 = blst_fp::default();
+
+    // SAFETY: all operands are valid, initialized blst_fp values; denominators passed to
+    // `blst_fp_eucl_inverse` are guaranteed non-zero by the branch guards.
+    unsafe {
+        if fp_eq(&a.x, &b.x) {
+            if !fp_eq(&a.y, &b.y) || fp_is_zero(&a.y) {
+                return blst_p1_affine::default();
+            }
+            // Doubling: lambda = 3 * a.x^2 / (2 * a.y)
+            let mut x_sq = blst_fp::default();
+            let mut num = blst_fp::default();
+            let mut den = blst_fp::default();
+            let mut inv = blst_fp::default();
+            blst_fp_sqr(&mut x_sq, &a.x);
+            blst_fp_mul_by_3(&mut num, &x_sq);
+            blst_fp_add(&mut den, &a.y, &a.y);
+            blst_fp_eucl_inverse(&mut inv, &den);
+            blst_fp_mul(&mut lambda, &num, &inv);
+        } else {
+            // Distinct x: lambda = (b.y - a.y) / (b.x - a.x)
+            let mut dx = blst_fp::default();
+            let mut dy = blst_fp::default();
+            let mut inv = blst_fp::default();
+            blst_fp_sub(&mut dx, &b.x, &a.x);
+            blst_fp_sub(&mut dy, &b.y, &a.y);
+            blst_fp_eucl_inverse(&mut inv, &dx);
+            blst_fp_mul(&mut lambda, &dy, &inv);
+        }
+
+        // x3 = lambda^2 - a.x - b.x
+        let mut lambda_sq = blst_fp::default();
+        let mut t = blst_fp::default();
+        blst_fp_sqr(&mut lambda_sq, &lambda);
+        blst_fp_sub(&mut t, &lambda_sq, &a.x);
+        blst_fp_sub(&mut x3, &t, &b.x);
+
+        // y3 = lambda * (a.x - x3) - a.y
+        let mut diff = blst_fp::default();
+        let mut prod = blst_fp::default();
+        blst_fp_sub(&mut diff, &a.x, &x3);
+        blst_fp_mul(&mut prod, &lambda, &diff);
+        blst_fp_sub(&mut y3, &prod, &a.y);
+    }
+
+    blst_p1_affine { x: x3, y: y3 }
 }
 
-/// Adds two affine G2 points, returning the affine sum.
+/// Direct affine G2 addition on `E'(Fp2): y^2 = x^3 + 4(1 + u)` using blst's assembly
+/// binary-GCD inversion (`blst_fp2_eucl_inverse`). Avoids the Jacobian round-trip overhead
+/// (saving 9 Fp2 muls + 3 Fp2 squarings per addition).
+///
+/// Works for every on-curve point (including non-subgroup points per EIP-2537), handles
+/// infinity `(0, 0)`, `P + (-P) = inf`, and `P == Q` doubling without ever inverting zero.
 #[inline]
 fn p2_add_affine(a: &blst_p2_affine, b: &blst_p2_affine) -> blst_p2_affine {
-    let a_jac = p2_from_affine(a);
-    let mut sum = blst_p2::default();
-    // SAFETY: all operands are valid, initialized blst values.
-    unsafe { blst_p2_add_or_double_affine(&mut sum, &a_jac, b) };
-    p2_to_affine(&sum)
+    if fp2_is_zero(&a.x) && fp2_is_zero(&a.y) {
+        return *b;
+    }
+    if fp2_is_zero(&b.x) && fp2_is_zero(&b.y) {
+        return *a;
+    }
+
+    let mut lambda = blst_fp2::default();
+    let mut x3 = blst_fp2::default();
+    let mut y3 = blst_fp2::default();
+
+    // SAFETY: all operands are valid, initialized blst_fp2 values; denominators passed to
+    // `blst_fp2_eucl_inverse` are guaranteed non-zero by the branch guards.
+    unsafe {
+        if fp2_eq(&a.x, &b.x) {
+            if !fp2_eq(&a.y, &b.y) || fp2_is_zero(&a.y) {
+                return blst_p2_affine::default();
+            }
+            // Doubling: lambda = 3 * a.x^2 / (2 * a.y)
+            let mut x_sq = blst_fp2::default();
+            let mut num = blst_fp2::default();
+            let mut den = blst_fp2::default();
+            let mut inv = blst_fp2::default();
+            blst_fp2_sqr(&mut x_sq, &a.x);
+            blst_fp2_mul_by_3(&mut num, &x_sq);
+            blst_fp2_add(&mut den, &a.y, &a.y);
+            blst_fp2_eucl_inverse(&mut inv, &den);
+            blst_fp2_mul(&mut lambda, &num, &inv);
+        } else {
+            // Distinct x: lambda = (b.y - a.y) / (b.x - a.x)
+            let mut dx = blst_fp2::default();
+            let mut dy = blst_fp2::default();
+            let mut inv = blst_fp2::default();
+            blst_fp2_sub(&mut dx, &b.x, &a.x);
+            blst_fp2_sub(&mut dy, &b.y, &a.y);
+            blst_fp2_eucl_inverse(&mut inv, &dx);
+            blst_fp2_mul(&mut lambda, &dy, &inv);
+        }
+
+        // x3 = lambda^2 - a.x - b.x
+        let mut lambda_sq = blst_fp2::default();
+        let mut t = blst_fp2::default();
+        blst_fp2_sqr(&mut lambda_sq, &lambda);
+        blst_fp2_sub(&mut t, &lambda_sq, &a.x);
+        blst_fp2_sub(&mut x3, &t, &b.x);
+
+        // y3 = lambda * (a.x - x3) - a.y
+        let mut diff = blst_fp2::default();
+        let mut prod = blst_fp2::default();
+        blst_fp2_sub(&mut diff, &a.x, &x3);
+        blst_fp2_mul(&mut prod, &lambda, &diff);
+        blst_fp2_sub(&mut y3, &prod, &a.y);
+    }
+
+    blst_p2_affine { x: x3, y: y3 }
 }
 
+/// Scalar multiplication for a reduced mod-`r` little-endian 32-byte scalar (`< 2^255`).
 #[inline]
-fn p1_scalar_mul(p: &blst_p1_affine, scalar: &blst_scalar) -> blst_p1_affine {
+fn p1_scalar_mul_reduced(p: &blst_p1_affine, scalar_le: &[u8; 32]) -> blst_p1_affine {
+    if scalar_le[0] == 1 && scalar_le[1..].iter().all(|&b| b == 0) {
+        return *p;
+    }
     let p_jac = p1_from_affine(p);
     let mut out = blst_p1::default();
-    // SAFETY: all operands are valid; `scalar.b` is a 32-byte little-endian buffer.
-    unsafe { blst_p1_mult(&mut out, &p_jac, scalar.b.as_ptr(), scalar.b.len() * 8) };
+    // SAFETY: `scalar_le` is 32 bytes and reduced mod `r < 2^255`, so `SCALAR_BITS` (255) covers
+    // every set bit.
+    unsafe { blst_p1_mult(&mut out, &p_jac, scalar_le.as_ptr(), SCALAR_BITS) };
     p1_to_affine(&out)
 }
 
+/// Scalar multiplication for a reduced mod-`r` little-endian 32-byte scalar (`< 2^255`).
 #[inline]
-fn p2_scalar_mul(p: &blst_p2_affine, scalar: &blst_scalar) -> blst_p2_affine {
+fn p2_scalar_mul_reduced(p: &blst_p2_affine, scalar_le: &[u8; 32]) -> blst_p2_affine {
+    if scalar_le[0] == 1 && scalar_le[1..].iter().all(|&b| b == 0) {
+        return *p;
+    }
     let p_jac = p2_from_affine(p);
     let mut out = blst_p2::default();
-    // SAFETY: all operands are valid; `scalar.b` is a 32-byte little-endian buffer.
-    unsafe { blst_p2_mult(&mut out, &p_jac, scalar.b.as_ptr(), scalar.b.len() * 8) };
+    // SAFETY: `scalar_le` is 32 bytes and reduced mod `r < 2^255`, so `SCALAR_BITS` (255) covers
+    // every set bit.
+    unsafe { blst_p2_mult(&mut out, &p_jac, scalar_le.as_ptr(), SCALAR_BITS) };
     p2_to_affine(&out)
 }
 
@@ -351,9 +494,9 @@ pub fn g2_add(
 #[allow(clippy::type_complexity)]
 pub fn g1_msm(pairs: &[(([u8; 48], [u8; 48]), [u8; 32])]) -> Result<[u8; 96], CryptoError> {
     let mut points = Vec::with_capacity(pairs.len());
-    let mut scalars = Vec::with_capacity(pairs.len());
+    let mut scalar_bytes = Vec::with_capacity(pairs.len().saturating_mul(32));
 
-    for ((x, y), scalar_bytes) in pairs {
+    for ((x, y), raw_scalar) in pairs {
         let point = decode_g1_on_curve(x, y)?;
         // A point at infinity is the identity: it lies in every subgroup and
         // contributes nothing to the sum, so skip it — and its subgroup check,
@@ -373,21 +516,21 @@ pub fn g1_msm(pairs: &[(([u8; 48], [u8; 48]), [u8; 32])]) -> Result<[u8; 96], Cr
         // byte-identical to the spec. A scalar that is a multiple of r (e.g.
         // the group order) reduces to zero and contributes the identity, so it
         // is skipped here instead of running a full ~255-bit scalar mul.
-        let Some(scalar) = read_scalar_mod_r(scalar_bytes) else {
+        let Some(scalar) = read_scalar_mod_r(raw_scalar) else {
             continue;
         };
         points.push(point);
-        scalars.push(scalar);
+        scalar_bytes.extend_from_slice(&scalar.b);
     }
 
     if points.is_empty() {
         return Ok([0u8; 96]);
     }
     if points.len() == 1 {
-        return Ok(encode_g1(&p1_scalar_mul(&points[0], &scalars[0])));
+        let scalar: &[u8; 32] = scalar_bytes[..32].try_into().expect("32 bytes");
+        return Ok(encode_g1(&p1_scalar_mul_reduced(&points[0], scalar)));
     }
 
-    let scalar_bytes: Vec<u8> = scalars.iter().flat_map(|s| s.b).collect();
     let result = p1_to_affine(&p1_msm(&points, &scalar_bytes));
     Ok(encode_g1(&result))
 }
@@ -400,9 +543,9 @@ pub fn g2_msm(
     pairs: &[(([u8; 48], [u8; 48], [u8; 48], [u8; 48]), [u8; 32])],
 ) -> Result<[u8; 192], CryptoError> {
     let mut points = Vec::with_capacity(pairs.len());
-    let mut scalars = Vec::with_capacity(pairs.len());
+    let mut scalar_bytes = Vec::with_capacity(pairs.len().saturating_mul(32));
 
-    for ((x0, x1, y0, y1), scalar_bytes) in pairs {
+    for ((x0, x1, y0, y1), raw_scalar) in pairs {
         let point = decode_g2_on_curve(x0, x1, y0, y1)?;
         // A point at infinity is the identity: it lies in every subgroup and
         // contributes nothing to the sum, so skip it — and its subgroup check,
@@ -422,21 +565,21 @@ pub fn g2_msm(
         // byte-identical to the spec. A scalar that is a multiple of r (e.g.
         // the group order) reduces to zero and contributes the identity, so it
         // is skipped here instead of running a full ~255-bit scalar mul.
-        let Some(scalar) = read_scalar_mod_r(scalar_bytes) else {
+        let Some(scalar) = read_scalar_mod_r(raw_scalar) else {
             continue;
         };
         points.push(point);
-        scalars.push(scalar);
+        scalar_bytes.extend_from_slice(&scalar.b);
     }
 
     if points.is_empty() {
         return Ok([0u8; 192]);
     }
     if points.len() == 1 {
-        return Ok(encode_g2(&p2_scalar_mul(&points[0], &scalars[0])));
+        let scalar: &[u8; 32] = scalar_bytes[..32].try_into().expect("32 bytes");
+        return Ok(encode_g2(&p2_scalar_mul_reduced(&points[0], scalar)));
     }
 
-    let scalar_bytes: Vec<u8> = scalars.iter().flat_map(|s| s.b).collect();
     let result = p2_to_affine(&p2_msm(&points, &scalar_bytes));
     Ok(encode_g2(&result))
 }
@@ -478,21 +621,14 @@ pub fn pairing_check(
     }
 
     // acc = prod miller_loop(g1_i, g2_i); pairing holds iff final_exp(acc) == 1.
+    // The multi-pair Miller loop shares the Fp12 squarings across all pairs
+    // instead of running one full loop per pair and multiplying the results.
+    let g2_ptrs: Vec<*const blst_p2_affine> = parsed.iter().map(|(_, g2)| g2 as *const _).collect();
+    let g1_ptrs: Vec<*const blst_p1_affine> = parsed.iter().map(|(g1, _)| g1 as *const _).collect();
     let mut acc = blst_fp12::default();
-    let (first_g1, first_g2) = &parsed[0];
-    // SAFETY: operands are initialized blst values; blst takes (g2, g1) order.
-    unsafe { blst_miller_loop(&mut acc, first_g2, first_g1) };
-
-    for (g1, g2) in parsed.iter().skip(1) {
-        let mut ml = blst_fp12::default();
-        let mut next = blst_fp12::default();
-        // SAFETY: operands are initialized blst values.
-        unsafe {
-            blst_miller_loop(&mut ml, g2, g1);
-            blst_fp12_mul(&mut next, &acc, &ml);
-        }
-        acc = next;
-    }
+    // SAFETY: both pointer arrays hold `parsed.len()` pointers to initialized
+    // affine points that outlive the call; blst takes the (g2, g1) order.
+    unsafe { blst_miller_loop_n(&mut acc, g2_ptrs.as_ptr(), g1_ptrs.as_ptr(), parsed.len()) };
 
     let mut result = blst_fp12::default();
     // SAFETY: `acc` and `result` are initialized blst values.
@@ -522,7 +658,10 @@ pub fn fp2_to_g2(fp2: ([u8; 48], [u8; 48])) -> Result<[u8; 192], CryptoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blst::{blst_p1_generator, blst_p2_generator};
+    use blst::{
+        blst_fp_cneg, blst_fp_sqrt, blst_fp2_cneg, blst_fp2_sqrt, blst_p1_add_or_double_affine,
+        blst_p1_generator, blst_p2_add_or_double_affine, blst_p2_generator,
+    };
 
     fn scalar_bytes(seed: u64) -> [u8; 32] {
         let mut s = [0u8; 32];
@@ -532,7 +671,8 @@ mod tests {
 
     fn g1_xy(seed: u64) -> ([u8; 48], [u8; 48]) {
         let g = p1_to_affine(unsafe { &*blst_p1_generator() });
-        let p = p1_scalar_mul(&g, &read_scalar(&scalar_bytes(seed)));
+        let s = read_scalar_mod_r(&scalar_bytes(seed)).unwrap();
+        let p = p1_scalar_mul_reduced(&g, &s.b);
         let enc = encode_g1(&p);
         (
             enc[0..48].try_into().unwrap(),
@@ -542,7 +682,8 @@ mod tests {
 
     fn g2_xy(seed: u64) -> ([u8; 48], [u8; 48], [u8; 48], [u8; 48]) {
         let g = p2_to_affine(unsafe { &*blst_p2_generator() });
-        let p = p2_scalar_mul(&g, &read_scalar(&scalar_bytes(seed)));
+        let s = read_scalar_mod_r(&scalar_bytes(seed)).unwrap();
+        let p = p2_scalar_mul_reduced(&g, &s.b);
         let e = encode_g2(&p);
         (
             e[0..48].try_into().unwrap(),
@@ -550,6 +691,276 @@ mod tests {
             e[96..144].try_into().unwrap(),
             e[144..192].try_into().unwrap(),
         )
+    }
+
+    fn ref_p1_add(a: &blst_p1_affine, b: &blst_p1_affine) -> blst_p1_affine {
+        let a_jac = p1_from_affine(a);
+        let mut sum = blst_p1::default();
+        unsafe { blst_p1_add_or_double_affine(&mut sum, &a_jac, b) };
+        p1_to_affine(&sum)
+    }
+
+    fn ref_p2_add(a: &blst_p2_affine, b: &blst_p2_affine) -> blst_p2_affine {
+        let a_jac = p2_from_affine(a);
+        let mut sum = blst_p2::default();
+        unsafe { blst_p2_add_or_double_affine(&mut sum, &a_jac, b) };
+        p2_to_affine(&sum)
+    }
+
+    fn find_g1_non_subgroup_point(start_x: u8) -> blst_p1_affine {
+        let mut four_be = [0u8; 48];
+        four_be[47] = 4;
+        let four = read_fp(&four_be).unwrap();
+        for x_byte in start_x..=u8::MAX {
+            let mut x_be = [0u8; 48];
+            x_be[47] = x_byte;
+            let x = read_fp(&x_be).unwrap();
+            let mut rhs = blst_fp::default();
+            let mut x2 = blst_fp::default();
+            let mut x3 = blst_fp::default();
+            let mut y = blst_fp::default();
+            unsafe {
+                blst_fp_sqr(&mut x2, &x);
+                blst_fp_mul(&mut x3, &x2, &x);
+                blst_fp_add(&mut rhs, &x3, &four);
+                if blst_fp_sqrt(&mut y, &rhs) {
+                    let pt = blst_p1_affine { x, y };
+                    if blst_p1_affine_on_curve(&pt) && !blst_p1_affine_in_g1(&pt) {
+                        return pt;
+                    }
+                }
+            }
+        }
+        panic!("expected a non-subgroup on-curve G1 point");
+    }
+
+    fn find_g2_non_subgroup_point(start_x: u8) -> blst_p2_affine {
+        let mut four_be = [0u8; 48];
+        four_be[47] = 4;
+        let b_coeff = read_fp2(&four_be, &four_be).unwrap();
+        for x_byte in start_x..=u8::MAX {
+            let mut x0_be = [0u8; 48];
+            let mut x1_be = [0u8; 48];
+            x0_be[47] = x_byte;
+            x1_be[47] = x_byte.wrapping_add(1);
+            let x = read_fp2(&x0_be, &x1_be).unwrap();
+            let mut rhs = blst_fp2::default();
+            let mut x2 = blst_fp2::default();
+            let mut x3 = blst_fp2::default();
+            let mut y = blst_fp2::default();
+            unsafe {
+                blst_fp2_sqr(&mut x2, &x);
+                blst_fp2_mul(&mut x3, &x2, &x);
+                blst_fp2_add(&mut rhs, &x3, &b_coeff);
+                if blst_fp2_sqrt(&mut y, &rhs) {
+                    let pt = blst_p2_affine { x, y };
+                    if blst_p2_affine_on_curve(&pt) && !blst_p2_affine_in_g2(&pt) {
+                        return pt;
+                    }
+                }
+            }
+        }
+        panic!("expected a non-subgroup on-curve G2 point");
+    }
+
+    #[test]
+    fn direct_affine_g1_add_matches_reference_including_non_subgroup_and_edge_cases() {
+        let g = p1_to_affine(unsafe { &*blst_p1_generator() });
+        let s3 = read_scalar_mod_r(&scalar_bytes(3)).unwrap();
+        let p = p1_scalar_mul_reduced(&g, &s3.b);
+        let mut neg_p = p;
+        unsafe { blst_fp_cneg(&mut neg_p.y, &p.y, true) };
+        let inf = blst_p1_affine::default();
+        let ns1 = find_g1_non_subgroup_point(1);
+        let ns2 = find_g1_non_subgroup_point(10);
+        let mut neg_ns1 = ns1;
+        unsafe { blst_fp_cneg(&mut neg_ns1.y, &ns1.y, true) };
+
+        let cases = [
+            (g, p),
+            (p, p),
+            (p, neg_p),
+            (inf, p),
+            (p, inf),
+            (inf, inf),
+            (ns1, ns2),
+            (ns1, ns1),
+            (ns1, neg_ns1),
+            (ns1, g),
+        ];
+        for (a, b) in cases {
+            assert_eq!(
+                encode_g1(&p1_add_affine(&a, &b)),
+                encode_g1(&ref_p1_add(&a, &b))
+            );
+        }
+    }
+
+    #[test]
+    fn direct_affine_g2_add_matches_reference_including_non_subgroup_and_edge_cases() {
+        let g = p2_to_affine(unsafe { &*blst_p2_generator() });
+        let s3 = read_scalar_mod_r(&scalar_bytes(3)).unwrap();
+        let p = p2_scalar_mul_reduced(&g, &s3.b);
+        let mut neg_p = p;
+        unsafe { blst_fp2_cneg(&mut neg_p.y, &p.y, true) };
+        let inf = blst_p2_affine::default();
+        let ns1 = find_g2_non_subgroup_point(1);
+        let ns2 = find_g2_non_subgroup_point(10);
+        let mut neg_ns1 = ns1;
+        unsafe { blst_fp2_cneg(&mut neg_ns1.y, &ns1.y, true) };
+
+        let cases = [
+            (g, p),
+            (p, p),
+            (p, neg_p),
+            (inf, p),
+            (p, inf),
+            (inf, inf),
+            (ns1, ns2),
+            (ns1, ns1),
+            (ns1, neg_ns1),
+            (ns1, g),
+        ];
+        for (a, b) in cases {
+            assert_eq!(
+                encode_g2(&p2_add_affine(&a, &b)),
+                encode_g2(&ref_p2_add(&a, &b))
+            );
+        }
+    }
+
+    #[test]
+    fn msm_handles_full_256bit_scalars_with_255bit_reduced_width() {
+        let full_256 = [0xFFu8; 32];
+        let one = {
+            let mut s = [0u8; 32];
+            s[31] = 1;
+            s
+        };
+        let p1 = g1_xy(7);
+        let p2 = g1_xy(11);
+
+        // Single-point scalar == 1 fast path must return the point unchanged.
+        let p1_enc = {
+            let mut out = [0u8; 96];
+            out[..48].copy_from_slice(&p1.0);
+            out[48..].copy_from_slice(&p1.1);
+            out
+        };
+        assert_eq!(g1_msm(&[(p1, one)]).unwrap(), p1_enc);
+
+        // Full 256-bit scalar matches 256-bit unreduced blst_p1_mult.
+        let single_g1 = g1_msm(&[(p1, full_256)]).unwrap();
+        let p1_aff = decode_g1_on_curve(&p1.0, &p1.1).unwrap();
+        let unreduced = read_scalar(&full_256);
+        let mut expected_jac = blst_p1::default();
+        let p1_jac = p1_from_affine(&p1_aff);
+        unsafe { blst_p1_mult(&mut expected_jac, &p1_jac, unreduced.b.as_ptr(), 256) };
+        assert_eq!(single_g1, encode_g1(&p1_to_affine(&expected_jac)));
+
+        // Multi-point MSM with full 256-bit scalars matches sum of single-point muls.
+        let msm_out = g1_msm(&[(p1, full_256), (p2, full_256)]).unwrap();
+        let sum_out = g1_add(
+            (
+                single_g1[..48].try_into().unwrap(),
+                single_g1[48..].try_into().unwrap(),
+            ),
+            {
+                let single_p2 = g1_msm(&[(p2, full_256)]).unwrap();
+                (
+                    single_p2[..48].try_into().unwrap(),
+                    single_p2[48..].try_into().unwrap(),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(msm_out, sum_out);
+
+        // Same check on G2.
+        let q1 = g2_xy(7);
+        let q2 = g2_xy(11);
+        let single_q1 = g2_msm(&[(q1, full_256)]).unwrap();
+        let single_q2 = g2_msm(&[(q2, full_256)]).unwrap();
+        let msm_g2 = g2_msm(&[(q1, full_256), (q2, full_256)]).unwrap();
+        let sum_g2 = g2_add(
+            (
+                single_q1[0..48].try_into().unwrap(),
+                single_q1[48..96].try_into().unwrap(),
+                single_q1[96..144].try_into().unwrap(),
+                single_q1[144..192].try_into().unwrap(),
+            ),
+            (
+                single_q2[0..48].try_into().unwrap(),
+                single_q2[48..96].try_into().unwrap(),
+                single_q2[96..144].try_into().unwrap(),
+                single_q2[144..192].try_into().unwrap(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(msm_g2, sum_g2);
+    }
+
+    #[test]
+    fn pippenger_64_point_msm_matches_256bit_reference_with_bit254_set() {
+        // `r - 1` has bit 254 set (`0x73...00000000`), exercising the highest reduced bit
+        // across blst's 64-point Pippenger path (above the small-input precomputed-window cutoff).
+        const R_MINUS_1: [u8; 32] = [
+            0x73, 0xed, 0xa7, 0x53, 0x29, 0x9d, 0x7d, 0x48, 0x33, 0x39, 0xd8, 0x08, 0x09, 0xa1,
+            0xd8, 0x05, 0x53, 0xbd, 0xa4, 0x02, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0xff, 0xff, 0xff,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        const R_PLUS_1: [u8; 32] = [
+            0x73, 0xed, 0xa7, 0x53, 0x29, 0x9d, 0x7d, 0x48, 0x33, 0x39, 0xd8, 0x08, 0x09, 0xa1,
+            0xd8, 0x05, 0x53, 0xbd, 0xa4, 0x02, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0xff, 0xff, 0xff,
+            0x00, 0x00, 0x00, 0x02,
+        ];
+        let full_256 = [0xFFu8; 32];
+        let make_scalar = |i: usize| -> [u8; 32] {
+            match i % 5 {
+                0 => R_MINUS_1,
+                1 => full_256,
+                2 => R_PLUS_1,
+                3 => {
+                    let mut s = R_MINUS_1;
+                    s[31] = (i as u8).wrapping_add(1);
+                    s[0] = 0x70;
+                    s
+                }
+                _ => scalar_bytes((i as u64) * 37 + 1),
+            }
+        };
+
+        // G1 64-point Pippenger vs sum of independent 256-bit blst_p1_mult.
+        let mut g1_pairs = Vec::with_capacity(64);
+        let mut expected_g1 = blst_p1_affine::default();
+        for i in 0..64 {
+            let pt = g1_xy((i as u64) + 1);
+            let sc = make_scalar(i);
+            g1_pairs.push((pt, sc));
+            let aff = decode_g1_on_curve(&pt.0, &pt.1).unwrap();
+            let unreduced = read_scalar(&sc);
+            let mut prod = blst_p1::default();
+            let jac = p1_from_affine(&aff);
+            unsafe { blst_p1_mult(&mut prod, &jac, unreduced.b.as_ptr(), 256) };
+            expected_g1 = ref_p1_add(&expected_g1, &p1_to_affine(&prod));
+        }
+        assert_eq!(g1_msm(&g1_pairs).unwrap(), encode_g1(&expected_g1));
+
+        // G2 64-point Pippenger vs sum of independent 256-bit blst_p2_mult.
+        let mut g2_pairs = Vec::with_capacity(64);
+        let mut expected_g2 = blst_p2_affine::default();
+        for i in 0..64 {
+            let pt = g2_xy((i as u64) + 1);
+            let sc = make_scalar(i);
+            g2_pairs.push((pt, sc));
+            let aff = decode_g2_on_curve(&pt.0, &pt.1, &pt.2, &pt.3).unwrap();
+            let unreduced = read_scalar(&sc);
+            let mut prod = blst_p2::default();
+            let jac = p2_from_affine(&aff);
+            unsafe { blst_p2_mult(&mut prod, &jac, unreduced.b.as_ptr(), 256) };
+            expected_g2 = ref_p2_add(&expected_g2, &p2_to_affine(&prod));
+        }
+        assert_eq!(g2_msm(&g2_pairs).unwrap(), encode_g2(&expected_g2));
     }
 
     // Skipping an infinity point must not change the MSM result, and an all-zero

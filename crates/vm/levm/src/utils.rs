@@ -15,7 +15,6 @@ use crate::{
 };
 use ExceptionalHalt::OutOfGas;
 use bytes::Bytes;
-use ethrex_common::constants::SYSTEM_ADDRESS;
 use ethrex_common::types::Log;
 use ethrex_common::{
     Address, H256, U256,
@@ -79,14 +78,18 @@ pub fn restore_cache_state(
 ) -> Result<(), VMError> {
     for (address, account) in callframe_backup.original_accounts_info {
         if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
+            let needs_dirty = current_account.is_unmodified() && !account.is_unmodified();
             current_account.info = account.info;
             current_account.status = account.status;
             current_account.has_storage = account.has_storage;
             current_account.exists = account.exists;
+            if needs_dirty {
+                db.dirty_accounts.push(address);
+            }
         }
     }
 
-    for (address, storage) in callframe_backup.original_account_storage_slots {
+    for ((address, key), value) in callframe_backup.original_account_storage_slots {
         // This call to `get_account_mut` should never return None, because we are looking up accounts
         // that had their storage modified, which means they should be in the cache. That's why
         // we return an internal error in case we haven't found it.
@@ -95,18 +98,18 @@ pub fn restore_cache_state(
             .get_mut(&address)
             .ok_or(InternalError::AccountNotFound)?;
 
-        for (key, value) in storage {
-            account.storage.insert(key, value);
-        }
+        account.storage.insert(key, value);
+        db.mark_storage_dirty(address, key);
     }
 
     // Evict codes the reverted frame(s) deployed: a stale by-hash cache entry
     // would serve a later read of the same hash (from a pre-existing account)
     // without hitting the store, hiding the read from execution-witness
     // recording (EIP-8025). Only hashes that were NOT cached before the frame
-    // are tracked, so committed or store-loaded codes are never evicted.
+    // are tracked, so committed or store-loaded codes are never evicted; codes the
+    // block access list provided meanwhile are kept (see `evict_reverted_code`).
     for code_hash in callframe_backup.inserted_code_hashes {
-        db.codes.remove(&code_hash);
+        db.evict_reverted_code(&code_hash);
     }
 
     // Restore BAL recorder to checkpoint (but keep touched_addresses per EIP-7928)
@@ -132,7 +135,7 @@ pub fn get_base_fee_per_blob_gas(
         excess_blob_gas.into(),
         base_fee_update_fraction,
     )
-    .map_err(|err| VMError::Internal(InternalError::FakeExponentialError(err)))
+    .map_err(|err| VMError::from(InternalError::FakeExponentialError(err)))
 }
 
 /// Gets the max blob gas cost for a transaction that a user is
@@ -210,9 +213,221 @@ pub fn get_authorized_address_from_code(code: &[u8]) -> Result<Address, VMError>
     }
 }
 
+#[cfg(not(target_os = "zkvm"))]
+mod eip7702_auth_cache {
+    use ethrex_common::seeded_hash::SeededHashMap;
+    use ethrex_common::{Address, U256};
+    use std::collections::VecDeque;
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::{LazyLock, Mutex, OnceLock};
+
+    const SHARDS: usize = 16;
+    /// Demand-verified positive recovery tier per shard (16 * 192 = 3,072 entries) using
+    /// second-chance hit promotion so hot authorities resist eviction.
+    const PROTECTED_PER_SHARD: usize = 192;
+    /// Bounded admission tier per shard (16 * 64 = 1,024 entries) for speculative prewarm and
+    /// negative (`None`) recoveries so neither can evict demand-verified successes.
+    const PROBATIONARY_PER_SHARD: usize = 64;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub(super) struct AuthCacheKey {
+        pub(super) chain_id: U256,
+        pub(super) address: Address,
+        pub(super) nonce: u64,
+        pub(super) y_parity: u8,
+        pub(super) r_signature: U256,
+        pub(super) s_signature: U256,
+    }
+
+    #[derive(Clone, Copy)]
+    struct ProtectedEntry {
+        address: Address,
+        visited: bool,
+    }
+
+    #[derive(Default)]
+    struct Shard {
+        protected: SeededHashMap<AuthCacheKey, ProtectedEntry>,
+        protected_order: VecDeque<AuthCacheKey>,
+        probationary: SeededHashMap<AuthCacheKey, Option<Address>>,
+        probationary_order: VecDeque<AuthCacheKey>,
+    }
+
+    impl Shard {
+        fn insert_protected(&mut self, key: AuthCacheKey, address: Address) {
+            if let Some(entry) = self.protected.get_mut(&key) {
+                entry.visited = true;
+                return;
+            }
+            if self.protected.len() >= PROTECTED_PER_SHARD {
+                // Second-chance clock eviction: demote visited entries once, evict first unvisited.
+                while let Some(candidate) = self.protected_order.pop_front() {
+                    let Some(entry) = self.protected.get_mut(&candidate) else {
+                        continue;
+                    };
+                    if entry.visited {
+                        entry.visited = false;
+                        self.protected_order.push_back(candidate);
+                    } else {
+                        self.protected.remove(&candidate);
+                        break;
+                    }
+                }
+            }
+            self.protected.insert(
+                key,
+                ProtectedEntry {
+                    address,
+                    visited: false,
+                },
+            );
+            self.protected_order.push_back(key);
+        }
+
+        fn remove_probationary(&mut self, key: &AuthCacheKey) -> Option<Option<Address>> {
+            let removed = self.probationary.remove(key)?;
+            // `probationary_order` is strictly bounded by `PROBATIONARY_PER_SHARD` (64), so
+            // unlinking on every removal keeps `probationary_order.len() == probationary.len()`.
+            if let Some(pos) = self.probationary_order.iter().position(|k| k == key) {
+                self.probationary_order.remove(pos);
+            }
+            Some(removed)
+        }
+
+        fn insert_probationary(&mut self, key: AuthCacheKey, value: Option<Address>) {
+            if self.protected.contains_key(&key) || self.probationary.contains_key(&key) {
+                return;
+            }
+            if self.probationary.len() >= PROBATIONARY_PER_SHARD {
+                while let Some(evicted) = self.probationary_order.pop_front() {
+                    if self.probationary.remove(&evicted).is_some() {
+                        break;
+                    }
+                }
+            }
+            self.probationary.insert(key, value);
+            self.probationary_order.push_back(key);
+        }
+    }
+
+    static SHARD_HASHER: OnceLock<RandomState> = OnceLock::new();
+    static CACHE: LazyLock<[Mutex<Shard>; SHARDS]> =
+        LazyLock::new(|| std::array::from_fn(|_| Mutex::new(Shard::default())));
+
+    #[inline]
+    fn shard_for(key: &AuthCacheKey) -> Option<&'static Mutex<Shard>> {
+        let hash = SHARD_HASHER.get_or_init(RandomState::new).hash_one(key);
+        let idx = usize::try_from(hash & 0x0f).ok()?;
+        CACHE.get(idx)
+    }
+
+    /// Read-only cache probe (used by speculative helpers so probes never alter eviction order).
+    pub(super) fn peek(key: &AuthCacheKey) -> Option<Option<Address>> {
+        let shard = shard_for(key)?;
+        let guard = shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.protected.get(key) {
+            return Some(Some(entry.address));
+        }
+        guard.probationary.get(key).copied()
+    }
+
+    /// Demand lookup: marks protected hits as visited and promotes probationary positive hits into
+    /// the protected tier (unlinking the probationary deque entry immediately).
+    pub(super) fn get_demand(key: &AuthCacheKey) -> Option<Option<Address>> {
+        let shard = shard_for(key)?;
+        let mut guard = shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.protected.get_mut(key) {
+            entry.visited = true;
+            return Some(Some(entry.address));
+        }
+        let hit = guard.probationary.get(key).copied()?;
+        if let Some(addr) = hit {
+            let _ = guard.remove_probationary(key);
+            guard.insert_protected(*key, addr);
+        }
+        Some(hit)
+    }
+
+    pub(super) fn insert(key: AuthCacheKey, value: Option<Address>, speculative: bool) {
+        let Some(shard) = shard_for(&key) else {
+            return;
+        };
+        let mut guard = shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (speculative, value) {
+            (false, Some(addr)) => {
+                let _ = guard.remove_probationary(&key);
+                guard.insert_protected(key, addr);
+            }
+            _ => {
+                guard.insert_probationary(key, value);
+            }
+        }
+    }
+}
+
+/// Checks whether `auth_tuple` already has a known recovery result without performing ECDSA
+/// recovery: returns `Some(None)` for tuples failing the EIP-7702 signature range checks,
+/// `Some(cached)` on a process-level cache hit, and `None` when recovery has not run yet.
+pub fn eip7702_cached_authority(auth_tuple: &AuthorizationTuple) -> Option<Option<Address>> {
+    if auth_tuple.s_signature > *SECP256K1_ORDER_OVER2 || U256::zero() >= auth_tuple.s_signature {
+        return Some(None);
+    }
+    if auth_tuple.r_signature > *SECP256K1_ORDER || U256::zero() >= auth_tuple.r_signature {
+        return Some(None);
+    }
+    let y_parity: u8 = if auth_tuple.y_parity.is_zero() {
+        0
+    } else if auth_tuple.y_parity == U256::one() {
+        1
+    } else {
+        return Some(None);
+    };
+    #[cfg(not(target_os = "zkvm"))]
+    {
+        let key = eip7702_auth_cache::AuthCacheKey {
+            chain_id: auth_tuple.chain_id,
+            address: auth_tuple.address,
+            nonce: auth_tuple.nonce,
+            y_parity,
+            r_signature: auth_tuple.r_signature,
+            s_signature: auth_tuple.s_signature,
+        };
+        eip7702_auth_cache::peek(&key)
+    }
+    #[cfg(target_os = "zkvm")]
+    {
+        let _ = y_parity;
+        None
+    }
+}
+
+/// Speculative background EIP-7702 authority recovery: inserts into the bounded probationary
+/// cache tier so speculative work can never evict demand-verified successes.
+pub fn eip7702_recover_address_speculative(
+    auth_tuple: &AuthorizationTuple,
+    crypto: &dyn ethrex_crypto::Crypto,
+) -> Result<Option<Address>, VMError> {
+    eip7702_recover_address_inner(auth_tuple, crypto, true)
+}
+
 pub fn eip7702_recover_address(
     auth_tuple: &AuthorizationTuple,
     crypto: &dyn ethrex_crypto::Crypto,
+) -> Result<Option<Address>, VMError> {
+    eip7702_recover_address_inner(auth_tuple, crypto, false)
+}
+
+fn eip7702_recover_address_inner(
+    auth_tuple: &AuthorizationTuple,
+    crypto: &dyn ethrex_crypto::Crypto,
+    speculative: bool,
 ) -> Result<Option<Address>, VMError> {
     use ethrex_rlp::encode::RLPEncode;
 
@@ -226,23 +441,61 @@ pub fn eip7702_recover_address(
         return Ok(None);
     }
 
+    let y_parity: u8 =
+        TryInto::<u8>::try_into(auth_tuple.y_parity).map_err(|_| InternalError::TypeConversion)?;
+
+    #[cfg(not(target_os = "zkvm"))]
+    let use_cache = crypto.uses_global_recovery_cache();
+
+    #[cfg(not(target_os = "zkvm"))]
+    let cache_key = if use_cache {
+        let key = eip7702_auth_cache::AuthCacheKey {
+            chain_id: auth_tuple.chain_id,
+            address: auth_tuple.address,
+            nonce: auth_tuple.nonce,
+            y_parity,
+            r_signature: auth_tuple.r_signature,
+            s_signature: auth_tuple.s_signature,
+        };
+        let cached = if speculative {
+            eip7702_auth_cache::peek(&key)
+        } else {
+            eip7702_auth_cache::get_demand(&key)
+        };
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        Some(key)
+    } else {
+        None
+    };
+
     let mut rlp_buf = Vec::with_capacity(128);
     rlp_buf.push(MAGIC);
     (auth_tuple.chain_id, auth_tuple.address, auth_tuple.nonce).encode(&mut rlp_buf);
     let msg = crypto.keccak256(&rlp_buf);
-
-    let y_parity: u8 =
-        TryInto::<u8>::try_into(auth_tuple.y_parity).map_err(|_| InternalError::TypeConversion)?;
 
     let mut sig = [0u8; 65];
     sig[..32].copy_from_slice(&auth_tuple.r_signature.to_big_endian());
     sig[32..64].copy_from_slice(&auth_tuple.s_signature.to_big_endian());
     sig[64] = y_parity;
 
-    match crypto.recover_signer(&sig, &msg) {
-        Ok(address) => Ok(Some(address)),
-        Err(_) => Ok(None),
+    let (recovered, deterministic_outcome) = match crypto.recover_signer(&sig, &msg) {
+        Ok(address) => (Some(address), true),
+        Err(
+            ethrex_crypto::CryptoError::InvalidSignature
+            | ethrex_crypto::CryptoError::InvalidRecoveryId
+            | ethrex_crypto::CryptoError::RecoveryFailed,
+        ) => (None, true),
+        Err(_) => (None, false),
+    };
+    #[cfg(not(target_os = "zkvm"))]
+    if deterministic_outcome && let Some(key) = cache_key {
+        eip7702_auth_cache::insert(key, recovered, speculative);
     }
+    #[cfg(target_os = "zkvm")]
+    let _ = (deterministic_outcome, speculative);
+    Ok(recovered)
 }
 
 /// Gets code of an account, returning early if it's not a delegated account, otherwise
@@ -262,7 +515,7 @@ pub fn eip7702_get_code(
 ) -> Result<(bool, u64, Address, Code), VMError> {
     let (bytecode, delegation) = eip7702_peek_delegation(db, accrued_substate, address, fork)?;
     let Some((auth_address, access_cost)) = delegation else {
-        return Ok((false, 0, address, bytecode));
+        return Ok((false, 0, address, bytecode.unwrap_or_default()));
     };
 
     accrued_substate.add_accessed_address(auth_address);
@@ -270,6 +523,10 @@ pub fn eip7702_get_code(
 
     Ok((true, access_cost, auth_address, authorized_bytecode))
 }
+
+/// A call target's code (`None` when it has none) and, when it is an EIP-7702
+/// delegation, the delegate address with its access cost.
+pub type PeekedCode = (Option<Code>, Option<(Address, u64)>);
 
 /// First half of [`eip7702_get_code`]: read `address`'s code and detect a
 /// delegation designation WITHOUT touching the delegate account.
@@ -284,10 +541,19 @@ pub fn eip7702_peek_delegation(
     substate: &Substate,
     address: Address,
     fork: Fork,
-) -> Result<(Code, Option<(Address, u64)>), VMError> {
-    let bytecode = db.get_account_code(address)?.clone();
+) -> Result<PeekedCode, VMError> {
+    let account = db.get_account(address)?;
+    // An account without code (an EOA or a precompile) cannot carry a delegation
+    // designation. Calls to precompiles take this path every time, so skip the
+    // code-cache lookup and the clone and drop of the empty `Code` entry, and
+    // return no code at all.
+    if !account.has_code() {
+        return Ok((None, None));
+    }
+    let code_hash = account.info.code_hash;
+    let bytecode = db.get_code(code_hash)?.clone();
     if !code_has_delegation(bytecode.code())? {
-        return Ok((bytecode, None));
+        return Ok((Some(bytecode), None));
     }
     let auth_address = get_authorized_address_from_code(bytecode.code())?;
     let access_cost = if substate.is_address_accessed(&auth_address) {
@@ -298,7 +564,7 @@ pub fn eip7702_peek_delegation(
         // fork-dependent rather than the flat COLD_ADDRESS_ACCESS_COST.
         cold_account_access_cost(fork)
     };
-    Ok((bytecode, Some((auth_address, access_cost))))
+    Ok((Some(bytecode), Some((auth_address, access_cost))))
 }
 
 /// Precomputed intrinsic-gas components for a transaction.
@@ -374,7 +640,17 @@ impl<'a> VM<'a> {
         // IMPORTANT:
         // If any of the below steps fail, immediately stop processing that tuple and continue to the next tuple in the list. It will in the case of multiple tuples for the same authority, set the code using the address in the last valid occurrence.
         // If transaction execution results in failure (any exceptional condition or code reverting), setting delegation designations is not rolled back (unless the atomic prepare region OOGs, which rolls back everything).
-        for auth_tuple in self.tx.authorization_list().cloned().unwrap_or_default() {
+        let auth_list = self
+            .tx
+            .authorization_list()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for auth_tuple in auth_list {
+            if self.is_cancelled() {
+                return Err(VMError::from(InternalError::Custom(
+                    "execution cancelled".to_string(),
+                )));
+            }
             let chain_id_not_equals_this_chain_id = auth_tuple.chain_id != self.env.chain_id;
             let chain_id_not_zero = !auth_tuple.chain_id.is_zero();
 
@@ -391,7 +667,11 @@ impl<'a> VM<'a> {
 
             // 3. authority = ecrecover(keccak(MAGIC || rlp([chain_id, address, nonce])), y_parity, r, s)
             //      s value must be less than or equal to secp256k1n/2, as specified in EIP-2.
-            let Some(authority_address) = eip7702_recover_address(&auth_tuple, self.crypto)? else {
+            let Some(authority_address) = (if self.speculative || self.cancel_check.is_some() {
+                eip7702_recover_address_speculative(auth_tuple, self.crypto)?
+            } else {
+                eip7702_recover_address(auth_tuple, self.crypto)?
+            }) else {
                 continue;
             };
 
@@ -428,6 +708,7 @@ impl<'a> VM<'a> {
             // 6. Verify the nonce of authority is equal to nonce. In case authority does not exist in the trie, verify that nonce is equal to 0.
             // If it doesn't exist, it means the nonce is zero. The get_account() function will return Account::default()
             // If it has nonce, the account.info.nonce should equal auth_tuple.nonce
+            self.db.observe_nonce(authority_address);
             if authority_info.nonce != auth_tuple.nonce {
                 continue;
             }
@@ -574,7 +855,13 @@ impl<'a> VM<'a> {
                 let gas_limit = self.tx.gas_limit();
                 let execution_gas = gas_limit.saturating_sub(total_gas);
                 let regular_gas_budget = TX_MAX_GAS_LIMIT_AMSTERDAM.saturating_sub(regular_gas);
-                let gas_left = regular_gas_budget.min(execution_gas);
+                // A simulation that lifted the cap (eth_call, debug_traceCall) spends its
+                // whole gas limit on execution and funds no reservoir, as geth does.
+                let gas_left = if self.env.disable_execution_gas_cap {
+                    execution_gas
+                } else {
+                    regular_gas_budget.min(execution_gas)
+                };
                 let reservoir = execution_gas.saturating_sub(gas_left);
                 if reservoir > 0 {
                     // Pre-consume reservoir from gas_remaining so GAS opcode returns <= TX_MAX_GAS_LIMIT_AMSTERDAM
@@ -617,7 +904,10 @@ impl<'a> VM<'a> {
 
         // Calldata Cost
         // 4 gas for each zero byte in the transaction data 16 gas for each non-zero byte in the transaction.
-        let calldata_cost = gas_cost::tx_calldata(&self.current_call_frame.calldata)?;
+        let calldata_cost = self
+            .current_call_frame
+            .calldata
+            .with_slice(gas_cost::tx_calldata)??;
 
         regular_gas = regular_gas.checked_add(calldata_cost).ok_or(OutOfGas)?;
 
@@ -747,13 +1037,19 @@ impl<'a> VM<'a> {
 
     /// Calculates the minimum gas to be consumed in the transaction.
     pub fn get_min_gas_used(&self) -> Result<u64, VMError> {
+        if let Some(cached) = self.cached_min_gas_used {
+            return Ok(cached);
+        }
         let fork = self.env.config.fork;
 
         // If the transaction is a CREATE transaction, the calldata is emptied and the bytecode is assigned.
+        let tx_calldata;
         let calldata = if self.is_create()? {
             self.current_call_frame.bytecode.code()
         } else {
-            self.current_call_frame.calldata.as_ref()
+            // A transaction's own data is owned, so this shares it rather than copying.
+            tx_calldata = self.current_call_frame.calldata.to_bytes()?;
+            tx_calldata.as_ref()
         };
 
         // EIP-7976 floor tokens: for the floor arm, all calldata bytes count unweighted.
@@ -1042,7 +1338,7 @@ pub fn account_to_levm_account(account: Account) -> (LevmAccount, Code) {
         LevmAccount {
             info: account.info,
             has_storage: !account.storage.is_empty(), // This is used in scenarios in which the storage is already all in the account. For the Levm Runner
-            storage: account.storage,
+            storage: account.storage.into_iter().collect(),
             status: AccountStatus::Unmodified,
             exists: true,
         },
@@ -1050,8 +1346,21 @@ pub fn account_to_levm_account(account: Account) -> (LevmAccount, Code) {
     )
 }
 
+/// `a * b`, or `None` if it overflows 256 bits: [`U256::checked_mul`], with the product of two
+/// values below 2^64 (a gas amount and a price, in every transaction's fee arithmetic) taken in
+/// 128 bits, where it cannot overflow.
+#[inline]
+pub(crate) fn checked_mul_small(a: U256, b: U256) -> Option<U256> {
+    match (a.0, b.0) {
+        // Below 2^64 each, so the 128-bit product never wraps.
+        ([a, 0, 0, 0], [b, 0, 0, 0]) => Some(U256::from(u128::from(a).wrapping_mul(u128::from(b)))),
+        _ => a.checked_mul(b),
+    }
+}
+
 /// Converts a U256 value into usize, returning an error if the value is over 32 bits
 /// This is generally used for memory offsets and sizes, 32 bits is more than enough for this purpose.
+#[inline(always)]
 #[expect(clippy::as_conversions)]
 pub fn u256_to_usize(val: U256) -> Result<usize, VMError> {
     // OR the three high limbs into one branch instead of a 4-way `||` chain,
@@ -1065,6 +1374,7 @@ pub fn u256_to_usize(val: U256) -> Result<usize, VMError> {
 
 /// Converts U256 size and offset to usize.
 /// If the size is zero, the offset will be zero regardless of its original value as it is not relevant
+#[inline(always)]
 pub fn size_offset_to_usize(size: U256, offset: U256) -> Result<(usize, usize), VMError> {
     if size.is_zero() {
         // Offset is irrelevant
@@ -1076,10 +1386,17 @@ pub fn size_offset_to_usize(size: U256, offset: U256) -> Result<(usize, usize), 
 
 // ==================== EIP-7708 Helper Functions ====================
 
-/// Creates EIP-7708 Transfer log (LOG3) for ETH transfers.
-/// Emitted from SYSTEM_ADDRESS when ETH is transferred.
+/// Creates a Transfer log (LOG3) for an ETH transfer, emitted from
+/// `log_address`: SYSTEM_ADDRESS for consensus EIP-7708 logs (Amsterdam+) or
+/// TRACE_TRANSFER_ADDRESS for `eth_simulateV1` traceTransfers. Which of the two
+/// apply is decided in `VM::push_eth_transfer_logs`.
 #[inline]
-pub fn create_eth_transfer_log(from: Address, to: Address, value: U256) -> Log {
+pub fn create_eth_transfer_log(
+    log_address: Address,
+    from: Address,
+    to: Address,
+    value: U256,
+) -> Log {
     let mut from_topic = [0u8; 32];
     from_topic[12..].copy_from_slice(from.as_bytes());
 
@@ -1089,12 +1406,41 @@ pub fn create_eth_transfer_log(from: Address, to: Address, value: U256) -> Log {
     let data = value.to_big_endian();
 
     Log {
-        address: SYSTEM_ADDRESS,
+        address: log_address,
         topics: vec![
             TRANSFER_EVENT_TOPIC,
             H256::from(from_topic),
             H256::from(to_topic),
         ],
         data: Bytes::from(data.to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fast product matches the full one on values at and around every limb boundary,
+    /// including products that overflow 256 bits.
+    #[test]
+    fn checked_mul_small_matches_checked_mul() {
+        let values = [
+            U256::zero(),
+            U256::one(),
+            U256::from(21_000u64),
+            U256::from(u32::MAX),
+            U256::from(u64::MAX),
+            U256::from(u64::MAX) + 1,
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + 1,
+            U256::one() << 192,
+            U256::MAX >> 1,
+            U256::MAX,
+        ];
+        for a in values {
+            for b in values {
+                assert_eq!(checked_mul_small(a, b), a.checked_mul(b), "{a} * {b}");
+            }
+        }
     }
 }

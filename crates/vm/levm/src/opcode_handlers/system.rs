@@ -16,9 +16,9 @@ use crate::{
     constants::{AMSTERDAM_INIT_CODE_MAX_SIZE, FAIL, INIT_CODE_MAX_SIZE, SUCCESS},
     errors::{ContextResult, ExceptionalHalt, InternalError, OpcodeResult, TxResult, VMError},
     gas_cost,
-    memory::{self, calculate_memory_size},
+    memory::{self, CallData, calculate_memory_size},
     opcode_handlers::OpcodeHandler,
-    utils::{address_to_word, create_eth_transfer_log, word_to_address, *},
+    utils::{address_to_word, word_to_address, *},
     vm::VM,
 };
 use bytes::Bytes;
@@ -28,10 +28,6 @@ use ethrex_common::{
     types::{Code, InitcodeBuffer},
 };
 use std::mem;
-
-/// Bytes the header `Bytes` allocates whenever it shares a buffer longer than its contents:
-/// a pointer to the buffer, its capacity and a reference count.
-const SHARED_HEADER_SIZE: usize = 3 * size_of::<usize>();
 
 pub struct OpCallHandler;
 impl OpcodeHandler for OpCallHandler {
@@ -69,7 +65,9 @@ impl OpcodeHandler for OpCallHandler {
             value_cost,
         )?;
 
-        vm.substate.add_accessed_address(callee);
+        if address_was_cold {
+            vm.substate.add_accessed_address(callee);
+        }
         // `address_is_empty` only feeds gates that also require `value != 0`,
         // so skip the read entirely when value is zero (matches EELS' gating
         // of `is_account_alive` on `value != 0`).
@@ -108,23 +106,22 @@ impl OpcodeHandler for OpCallHandler {
             code_address,
             is_delegation_7702,
             eip7702_gas_consumed,
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            value_cost,
+            static_cost,
             create_cost,
         );
 
         // `create_cost` is EIP-8037 state gas (charged via `increase_state_gas`
         // below) and must not appear in the regular-gas check.
         let bytecode = if let Some((auth_address, access_cost)) = delegation {
-            vm.current_call_frame.check_gas(
-                static_cost
-                    .checked_add(access_cost)
-                    .ok_or(ExceptionalHalt::OutOfGas)?,
-            )?;
+            let total_cost = static_cost
+                .checked_add(access_cost)
+                .ok_or(ExceptionalHalt::OutOfGas)?;
+            if let Err(err) = vm.current_call_frame.check_gas(total_cost) {
+                vm.db.observe_cold_check(auth_address);
+                return Err(err.into());
+            }
             vm.substate.add_accessed_address(auth_address);
-            vm.db.get_account_code(auth_address)?.clone()
+            Some(vm.db.get_account_code(auth_address)?.clone())
         } else {
             callee_code
         };
@@ -158,15 +155,19 @@ impl OpcodeHandler for OpCallHandler {
             gas_left
         };
 
-        let (gas_cost, gas_limit) = gas_cost::call(
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            address_is_empty,
-            value,
+        let value_to_empty_account =
+            if address_is_empty && !value.is_zero() && fork < Fork::Amsterdam {
+                gas_cost::CALL_TO_EMPTY_ACCOUNT
+            } else {
+                0
+            };
+        let (gas_cost, gas_limit) = gas_cost::call_from_static_cost(
+            static_cost,
+            value_to_empty_account,
+            value.is_zero(),
             gas,
             gas_left,
-            fork,
+            gas_cost::CALL_POSITIVE_VALUE_STIPEND,
         )?;
 
         // Charge regular gas first (before state gas, per EIPs#11421).
@@ -206,7 +207,7 @@ impl OpcodeHandler for OpCallHandler {
             value,
             gas_limit,
             &data,
-        );
+        )?;
 
         // Generic call.
         vm.generic_call(
@@ -223,6 +224,7 @@ impl OpcodeHandler for OpCallHandler {
             bytecode,
             is_delegation_7702,
             needs_state_gas,
+            None,
         )
     }
 }
@@ -258,7 +260,9 @@ impl OpcodeHandler for OpCallCodeHandler {
             value_cost,
         )?;
 
-        vm.substate.add_accessed_address(address);
+        if address_was_cold {
+            vm.substate.add_accessed_address(address);
+        }
         // Detect a 7702 delegation without reading the delegate account: per
         // EELS the delegate access cost is gas-checked first, so an OOG must
         // not leak the delegate read into execution witnesses (EIP-8025).
@@ -283,21 +287,20 @@ impl OpcodeHandler for OpCallCodeHandler {
             code_address,
             is_delegation_7702,
             eip7702_gas_consumed,
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            value_cost,
+            static_cost,
             0,
         );
 
         let bytecode = if let Some((auth_address, access_cost)) = delegation {
-            vm.current_call_frame.check_gas(
-                static_cost
-                    .checked_add(access_cost)
-                    .ok_or(ExceptionalHalt::OutOfGas)?,
-            )?;
+            let total_cost = static_cost
+                .checked_add(access_cost)
+                .ok_or(ExceptionalHalt::OutOfGas)?;
+            if let Err(err) = vm.current_call_frame.check_gas(total_cost) {
+                vm.db.observe_cold_check(auth_address);
+                return Err(err.into());
+            }
             vm.substate.add_accessed_address(auth_address);
-            vm.db.get_account_code(auth_address)?.clone()
+            Some(vm.db.get_account_code(auth_address)?.clone())
         } else {
             target_code
         };
@@ -306,14 +309,13 @@ impl OpcodeHandler for OpCallCodeHandler {
         let gas_left = (vm.current_call_frame.gas_remaining as u64)
             .checked_sub(eip7702_gas_consumed)
             .ok_or(ExceptionalHalt::OutOfGas)?;
-        let (gas_cost, gas_limit) = gas_cost::callcode(
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            value,
+        let (gas_cost, gas_limit) = gas_cost::call_from_static_cost(
+            static_cost,
+            0,
+            value.is_zero(),
             gas,
             gas_left,
-            vm.env.config.fork,
+            gas_cost::CALLCODE_POSITIVE_VALUE_STIPEND,
         )?;
         vm.current_call_frame.increase_consumed_gas(
             gas_cost
@@ -342,7 +344,7 @@ impl OpcodeHandler for OpCallCodeHandler {
             value,
             gas_limit,
             &data,
-        );
+        )?;
 
         // Generic call.
         vm.generic_call(
@@ -359,6 +361,7 @@ impl OpcodeHandler for OpCallCodeHandler {
             bytecode,
             is_delegation_7702,
             false,
+            Some(address),
         )
     }
 }
@@ -382,7 +385,9 @@ impl OpcodeHandler for OpDelegateCallHandler {
         let (new_memory_size, address_was_cold, static_cost) =
             vm.check_call_static_gas(args_offset, args_len, return_offset, return_len, address, 0)?;
 
-        vm.substate.add_accessed_address(address);
+        if address_was_cold {
+            vm.substate.add_accessed_address(address);
+        }
         // Detect a 7702 delegation without reading the delegate account: per
         // EELS the delegate access cost is gas-checked first, so an OOG must
         // not leak the delegate read into execution witnesses (EIP-8025).
@@ -406,21 +411,20 @@ impl OpcodeHandler for OpDelegateCallHandler {
             code_address,
             is_delegation_7702,
             eip7702_gas_consumed,
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            0,
+            static_cost,
             0,
         );
 
         let bytecode = if let Some((auth_address, access_cost)) = delegation {
-            vm.current_call_frame.check_gas(
-                static_cost
-                    .checked_add(access_cost)
-                    .ok_or(ExceptionalHalt::OutOfGas)?,
-            )?;
+            let total_cost = static_cost
+                .checked_add(access_cost)
+                .ok_or(ExceptionalHalt::OutOfGas)?;
+            if let Err(err) = vm.current_call_frame.check_gas(total_cost) {
+                vm.db.observe_cold_check(auth_address);
+                return Err(err.into());
+            }
             vm.substate.add_accessed_address(auth_address);
-            vm.db.get_account_code(auth_address)?.clone()
+            Some(vm.db.get_account_code(auth_address)?.clone())
         } else {
             target_code
         };
@@ -429,14 +433,8 @@ impl OpcodeHandler for OpDelegateCallHandler {
         let gas_left = (vm.current_call_frame.gas_remaining as u64)
             .checked_sub(eip7702_gas_consumed)
             .ok_or(ExceptionalHalt::OutOfGas)?;
-        let (gas_cost, gas_limit) = gas_cost::delegatecall(
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            gas,
-            gas_left,
-            vm.env.config.fork,
-        )?;
+        let (gas_cost, gas_limit) =
+            gas_cost::call_from_static_cost(static_cost, 0, true, gas, gas_left, 0)?;
         vm.current_call_frame.increase_consumed_gas(
             gas_cost
                 .checked_add(eip7702_gas_consumed)
@@ -466,7 +464,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
             vm.current_call_frame.msg_value,
             gas_limit,
             &data,
-        );
+        )?;
 
         // Generic call.
         vm.generic_call(
@@ -483,6 +481,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
             bytecode,
             is_delegation_7702,
             false,
+            None,
         )
     }
 }
@@ -506,7 +505,9 @@ impl OpcodeHandler for OpStaticCallHandler {
         let (new_memory_size, address_was_cold, static_cost) =
             vm.check_call_static_gas(args_offset, args_len, return_offset, return_len, address, 0)?;
 
-        vm.substate.add_accessed_address(address);
+        if address_was_cold {
+            vm.substate.add_accessed_address(address);
+        }
         // Detect a 7702 delegation without reading the delegate account: per
         // EELS the delegate access cost is gas-checked first, so an OOG must
         // not leak the delegate read into execution witnesses (EIP-8025).
@@ -530,21 +531,20 @@ impl OpcodeHandler for OpStaticCallHandler {
             code_address,
             is_delegation_7702,
             eip7702_gas_consumed,
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            0,
+            static_cost,
             0,
         );
 
         let bytecode = if let Some((auth_address, access_cost)) = delegation {
-            vm.current_call_frame.check_gas(
-                static_cost
-                    .checked_add(access_cost)
-                    .ok_or(ExceptionalHalt::OutOfGas)?,
-            )?;
+            let total_cost = static_cost
+                .checked_add(access_cost)
+                .ok_or(ExceptionalHalt::OutOfGas)?;
+            if let Err(err) = vm.current_call_frame.check_gas(total_cost) {
+                vm.db.observe_cold_check(auth_address);
+                return Err(err.into());
+            }
             vm.substate.add_accessed_address(auth_address);
-            vm.db.get_account_code(auth_address)?.clone()
+            Some(vm.db.get_account_code(auth_address)?.clone())
         } else {
             target_code
         };
@@ -553,14 +553,8 @@ impl OpcodeHandler for OpStaticCallHandler {
         let gas_left = (vm.current_call_frame.gas_remaining as u64)
             .checked_sub(eip7702_gas_consumed)
             .ok_or(ExceptionalHalt::OutOfGas)?;
-        let (gas_cost, gas_limit) = gas_cost::staticcall(
-            new_memory_size,
-            vm.current_call_frame.memory.len(),
-            address_was_cold,
-            gas,
-            gas_left,
-            vm.env.config.fork,
-        )?;
+        let (gas_cost, gas_limit) =
+            gas_cost::call_from_static_cost(static_cost, 0, true, gas, gas_left, 0)?;
         vm.current_call_frame.increase_consumed_gas(
             gas_cost
                 .checked_add(eip7702_gas_consumed)
@@ -588,7 +582,7 @@ impl OpcodeHandler for OpStaticCallHandler {
             U256::zero(),
             gas_limit,
             &data,
-        );
+        )?;
 
         // Generic call.
         vm.generic_call(
@@ -605,6 +599,7 @@ impl OpcodeHandler for OpStaticCallHandler {
             bytecode,
             is_delegation_7702,
             false,
+            None,
         )
     }
 }
@@ -724,11 +719,15 @@ impl OpcodeHandler for OpSelfDestructHandler {
             // Phase 1: Check base cost is available (without charging)
             #[expect(clippy::as_conversions, reason = "base_cost fits in i64")]
             if vm.current_call_frame.gas_remaining < (base_cost as i64) {
+                if target_account_is_cold {
+                    vm.db.observe_cold_check(beneficiary);
+                }
                 return Err(ExceptionalHalt::OutOfGas.into());
             }
         }
 
         let target_account_is_empty = vm.db.get_account(beneficiary)?.is_empty();
+        vm.db.observe_balance(to);
         let balance = vm.db.get_account(to)?.info.balance;
 
         // EIP-7928 (Amsterdam): Two-phase gas check for SELFDESTRUCT.
@@ -815,14 +814,11 @@ impl OpcodeHandler for OpSelfDestructHandler {
                 vm.substate.add_selfdestruct(to);
             }
 
-            // EIP-7708: Emit appropriate log for ETH movement (Amsterdam+ only).
-            // EIP-8246 (Amsterdam+): no burn log for same-tx selfdestruct-to-self; no ETH burned.
-            // Cancun/Prague (pre-Amsterdam): no EIP-7708 logs at all.
-            if vm.env.config.fork >= Fork::Amsterdam && !balance.is_zero() && to != beneficiary {
-                let log = create_eth_transfer_log(to, beneficiary, balance);
-                vm.substate.add_log(log);
-                // No burn log under EIP-8246: selfdestruct-to-self preserves balance.
-            }
+            // EIP-7708 / traceTransfers: emit appropriate log for ETH movement.
+            // EIP-8246 (Amsterdam+): no burn log for same-tx selfdestruct-to-self, since
+            // the balance is preserved rather than burned, and no consensus log for
+            // to == beneficiary (trace mode includes it).
+            vm.add_eth_transfer_logs(to, beneficiary, balance);
         } else {
             vm.increase_account_balance(beneficiary, balance)?;
             vm.get_account_mut(to)?.info.balance = U256::zero();
@@ -833,6 +829,9 @@ impl OpcodeHandler for OpSelfDestructHandler {
             }
 
             vm.substate.add_selfdestruct(to);
+
+            // traceTransfers: pre-Cancun selfdestructs move the balance too.
+            vm.add_eth_transfer_logs(to, beneficiary, balance);
         }
 
         vm.tracer.enter(
@@ -842,7 +841,7 @@ impl OpcodeHandler for OpSelfDestructHandler {
             balance,
             0,
             &Default::default(),
-        );
+        )?;
         vm.tracer.exit_early(0, None)?;
 
         Ok(OpcodeResult::Halt)
@@ -933,10 +932,17 @@ impl<'a> VM<'a> {
 
         // Get account info of deployer
         let deployer = self.current_call_frame.to;
+        self.db.observe_nonce(deployer);
         let (deployer_balance, deployer_nonce) = {
             let deployer_account = self.db.get_account(deployer)?;
             (deployer_account.info.balance, deployer_account.info.nonce)
         };
+        if deployer_balance < value {
+            self.db.observe_balance(deployer);
+        } else if !value.is_zero() {
+            self.db
+                .observe_balance_at_least(deployer, deployer_balance, value);
+        }
 
         // Calculate create address
         let new_address = match salt {
@@ -980,8 +986,8 @@ impl<'a> VM<'a> {
                         new_address,
                         value,
                         preview_gas,
-                        &Bytes::copy_from_slice(initcode.initcode()),
-                    );
+                        &Bytes::copy_from_slice(initcode.initcode()).into(),
+                    )?;
                 }
                 self.current_call_frame.stack.push(FAIL)?;
                 self.tracer.exit_early(0, Some(reason.to_string()))?;
@@ -1033,8 +1039,8 @@ impl<'a> VM<'a> {
                 new_address,
                 value,
                 gas_limit,
-                &Bytes::copy_from_slice(initcode.initcode()),
-            );
+                &Bytes::copy_from_slice(initcode.initcode()).into(),
+            )?;
         }
 
         // Increment sender nonce (irreversible change)
@@ -1069,7 +1075,7 @@ impl<'a> VM<'a> {
             new_address,
             Code::from_initcode_buffer(mem::take(initcode)),
             value,
-            Bytes::new(),
+            CallData::default(),
             false,
             gas_limit,
             new_depth,
@@ -1081,7 +1087,7 @@ impl<'a> VM<'a> {
             next_memory,
         );
         // Store BAL checkpoint in the call frame's backup for restoration on revert
-        new_call_frame.call_frame_backup.bal_checkpoint = bal_checkpoint;
+        new_call_frame.journal_checkpoint = self.state_journal.checkpoint(bal_checkpoint);
         // Snapshot AFTER the CREATE account state-gas charge has landed in
         // `vm.state_gas_used`, so the revert restore in `handle_return_create`
         // keeps the parent's pre-CREATE intrinsic without re-refunding it.
@@ -1099,12 +1105,9 @@ impl<'a> VM<'a> {
         self.substate.push_backup();
         self.substate.add_created_account(new_address); // Mostly for SELFDESTRUCT during initcode.
 
-        // EIP-7708: Emit transfer log for nonzero-value CREATE/CREATE2
+        // EIP-7708 / traceTransfers: emit transfer log for nonzero-value CREATE/CREATE2
         // Must be after push_backup() so the log reverts if the child context reverts
-        if self.env.config.fork >= Fork::Amsterdam && !value.is_zero() {
-            let log = create_eth_transfer_log(deployer, new_address, value);
-            self.substate.add_log(log);
-        }
+        self.add_eth_transfer_logs(deployer, new_address, value);
 
         Ok(OpcodeResult::Continue)
     }
@@ -1138,44 +1141,29 @@ impl<'a> VM<'a> {
             .ok_or(ExceptionalHalt::OutOfGas)?
             .checked_add(value_cost)
             .ok_or(ExceptionalHalt::OutOfGas)?;
-        self.current_call_frame.check_gas(static_cost)?;
+        if let Err(err) = self.current_call_frame.check_gas(static_cost) {
+            if address_was_cold {
+                self.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
         Ok((new_memory_size, address_was_cold, static_cost))
     }
 
     /// Record BAL touched addresses for CALL-family opcodes per EIP-7928.
     /// Gated on intermediate gas checks matching the EELS reference.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "matches EIP-7928 EELS reference parameters"
-    )]
     fn record_bal_call_touch(
         &mut self,
         target: Address,
         code_address: Address,
         is_delegation_7702: bool,
         eip7702_gas_consumed: u64,
-        new_memory_size: usize,
-        current_memory_size: usize,
-        address_was_cold: bool,
-        value_cost: u64,
+        basic_cost: u64,
         create_cost: u64,
     ) {
         let Some(recorder) = self.db.bal_recorder.as_mut() else {
             return;
         };
-        // Safe: expansion_cost only fails on usize→u64 overflow, which is infallible
-        // (usize ≤ 64 bits). If it somehow did, u64::MAX makes the gas check fail
-        // conservatively, skipping the BAL touch — a non-consensus recording path.
-        let mem_cost =
-            memory::expansion_cost(new_memory_size, current_memory_size).unwrap_or(u64::MAX);
-        let access_cost = if address_was_cold {
-            gas_cost::cold_account_access_cost(self.env.config.fork)
-        } else {
-            gas_cost::WARM_ADDRESS_ACCESS_COST
-        };
-        let basic_cost = mem_cost
-            .saturating_add(access_cost)
-            .saturating_add(value_cost);
         let gas_remaining = self.current_call_frame.gas_remaining;
 
         if gas_remaining >= i64::try_from(basic_cost).unwrap_or(i64::MAX) {
@@ -1196,6 +1184,12 @@ impl<'a> VM<'a> {
     /// U256. This is because we have to use the values that are
     /// pushed to the stack.
     ///
+    /// `callcode_target` is `Some` only when the caller is [`OpCallCodeHandler`], and
+    /// carries the raw address CALLCODE was given. The call kind cannot be inferred from
+    /// the other arguments: `to == msg_sender && code_address != to` also holds for a CALL
+    /// to a 7702-delegated self, and fails to hold for a CALLCODE whose target delegates.
+    /// Only the traceTransfers log reads it; see [`VM::add_call_eth_transfer_logs`].
+    ///
     // Force inline, due to lot of arguments, inlining must be forced, and it is actually beneficial
     // because passing so much data is costly. Verified with samply.
     #[expect(
@@ -1212,12 +1206,13 @@ impl<'a> VM<'a> {
         code_address: Address,
         should_transfer_value: bool,
         is_static: bool,
-        calldata: Bytes,
+        calldata: CallData,
         ret_offset: usize,
         ret_size: usize,
-        bytecode: Code,
+        bytecode: Option<Code>,
         is_delegation_7702: bool,
         new_account_charged: bool,
+        callcode_target: Option<Address>,
     ) -> Result<OpcodeResult, VMError> {
         // Clear callframe subreturn data
         self.current_call_frame.sub_return_data.clear();
@@ -1226,12 +1221,14 @@ impl<'a> VM<'a> {
         if should_transfer_value && !value.is_zero() {
             let sender_balance = self.db.get_account(msg_sender)?.info.balance;
             if sender_balance < value {
-                self.recycle_calldata(calldata);
+                self.db.observe_balance(msg_sender);
                 // EIP-8037: no account is created, refund the new-account state gas.
                 self.refund_new_account_state_gas(new_account_charged)?;
                 self.early_revert_message_call(gas_limit, "OutOfFund".to_string())?;
                 return Ok(OpcodeResult::Continue);
             }
+            self.db
+                .observe_balance_at_least(msg_sender, sender_balance, value);
         }
 
         // Validate max depth has not been reached yet.
@@ -1241,7 +1238,6 @@ impl<'a> VM<'a> {
             .checked_add(1)
             .ok_or(InternalError::Overflow)?;
         if new_depth > 1024 {
-            self.recycle_calldata(calldata);
             self.refund_new_account_state_gas(new_account_charged)?;
             self.early_revert_message_call(gas_limit, "MaxDepth".to_string())?;
             return Ok(OpcodeResult::Continue);
@@ -1254,18 +1250,9 @@ impl<'a> VM<'a> {
             }
 
             let mut gas_remaining = gas_limit;
-            let ctx_result = Self::execute_precompile(
-                // Resolve a relocation destination back to the precompile it hosts.
-                self.effective_precompile_address(code_address),
-                &calldata,
-                gas_limit,
-                &mut gas_remaining,
-                self.env.config.fork,
-                self.db.store.precompile_cache(),
-                self.crypto,
-                self.stateless_validator,
-            )?;
-            self.recycle_calldata(calldata);
+            // The precompile reads the arguments in place in the caller's memory.
+            let mut ctx_result =
+                self.execute_precompile(code_address, &calldata, gas_limit, &mut gas_remaining)?;
 
             let call_frame = &mut self.current_call_frame;
 
@@ -1294,7 +1281,14 @@ impl<'a> VM<'a> {
                     &ctx_result.output
                 },
             )?;
-            call_frame.sub_return_data = ctx_result.output.clone();
+            // Move the output into the return-data buffer instead of cloning it:
+            // a `Vec`-backed `Bytes` allocates a shared header on its first clone.
+            // Only an active call tracer reads the output again, in `exit_context`.
+            call_frame.sub_return_data = if self.tracer.active {
+                ctx_result.output.clone()
+            } else {
+                std::mem::take(&mut ctx_result.output)
+            };
 
             // What to do, depending on TxResult
             call_frame.stack.push(match &ctx_result.result {
@@ -1311,15 +1305,31 @@ impl<'a> VM<'a> {
             if should_transfer_value && ctx_result.is_success() {
                 self.transfer(msg_sender, to, value)?;
 
-                // EIP-7708: Emit transfer log for nonzero-value CALL/CALLCODE
-                // Self-transfers (msg_sender == to) do NOT emit a log (includes CALLCODE)
-                if self.env.config.fork >= Fork::Amsterdam && !value.is_zero() && msg_sender != to {
-                    let log = create_eth_transfer_log(msg_sender, to, value);
-                    self.substate.add_log(log);
-                }
+                // EIP-7708 / traceTransfers: emit transfer logs for a nonzero-value call.
+                self.add_call_eth_transfer_logs(msg_sender, to, callcode_target, value);
             }
 
             self.tracer.exit_context(&ctx_result, false)?;
+        } else if bytecode.as_ref().is_none_or(Code::is_empty)
+            && (!should_transfer_value || value.is_zero())
+            && !new_account_charged
+            && !self.tracer.active
+            && !self.opcode_tracer.active
+            && !self.validation_observer.active
+        {
+            // Narrow frame elision: a zero-value (or non-transferring) call to empty non-precompile
+            // bytecode immediately succeeds with 0 gas used and empty return data, skipping frame
+            // allocation, stack/memory plumbing, journal/substate checkpoints, and interpreter entry.
+            let returned_gas = i64::try_from(gas_limit).map_err(|_| InternalError::Overflow)?;
+            self.current_call_frame.gas_remaining = self
+                .current_call_frame
+                .gas_remaining
+                .checked_add(returned_gas)
+                .ok_or(InternalError::Overflow)?;
+            self.current_call_frame.stack.push(SUCCESS)?;
+            if self.env.config.fork >= Fork::Amsterdam {
+                self.repay_state_gas_spill()?;
+            }
         } else {
             // Create BAL checkpoint before entering nested call for potential revert per EIP-7928
             let bal_checkpoint = self.db.bal_recorder.as_ref().map(|r| r.checkpoint());
@@ -1333,7 +1343,7 @@ impl<'a> VM<'a> {
                 msg_sender,
                 to,
                 code_address,
-                bytecode,
+                bytecode.unwrap_or_default(),
                 value,
                 calldata,
                 is_static,
@@ -1347,7 +1357,7 @@ impl<'a> VM<'a> {
                 next_memory,
             );
             // Store BAL checkpoint in the call frame's backup for restoration on revert
-            new_call_frame.call_frame_backup.bal_checkpoint = bal_checkpoint;
+            new_call_frame.journal_checkpoint = self.state_journal.checkpoint(bal_checkpoint);
             new_call_frame.state_gas_used_at_entry = self.state_gas_used;
             new_call_frame.new_account_state_gas_charged = new_account_charged;
 
@@ -1360,16 +1370,10 @@ impl<'a> VM<'a> {
 
             self.substate.push_backup();
 
-            // EIP-7708: Emit transfer log for nonzero-value CALL/CALLCODE
-            // Must be after push_backup() so the log reverts if the child context reverts
-            // Self-transfers (msg_sender == to) do NOT emit a log (includes CALLCODE)
-            if should_transfer_value
-                && self.env.config.fork >= Fork::Amsterdam
-                && !value.is_zero()
-                && msg_sender != to
-            {
-                let log = create_eth_transfer_log(msg_sender, to, value);
-                self.substate.add_log(log);
+            // EIP-7708 / traceTransfers: emit transfer logs for a nonzero-value call.
+            // Must be after push_backup() so they revert if the child context reverts.
+            if should_transfer_value {
+                self.add_call_eth_transfer_logs(msg_sender, to, callcode_target, value);
             }
         }
 
@@ -1405,7 +1409,7 @@ impl<'a> VM<'a> {
     /// Handles case in which callframe was initiated by another callframe (with CALL or CREATE family opcodes)
     ///
     /// Returns the pc increment.
-    pub fn handle_return(&mut self, ctx_result: &ContextResult) -> Result<(), VMError> {
+    pub fn handle_return(&mut self, ctx_result: &mut ContextResult) -> Result<(), VMError> {
         // The frame is popped immediately below and its backup is not read again on
         // the revert path, so move it out instead of cloning.
         self.handle_state_backup(ctx_result, true)?;
@@ -1425,7 +1429,7 @@ impl<'a> VM<'a> {
     pub fn handle_return_call(
         &mut self,
         executed_call_frame: CallFrame,
-        ctx_result: &ContextResult,
+        ctx_result: &mut ContextResult,
     ) -> Result<(), VMError> {
         let CallFrame {
             gas_limit,
@@ -1433,17 +1437,11 @@ impl<'a> VM<'a> {
             ret_size,
             memory: old_callframe_memory,
             frame_state_gas_spilled: child_frame_state_gas_spilled,
-            call_frame_backup,
             stack,
             new_account_state_gas_charged,
-            calldata,
             ..
         } = executed_call_frame;
 
-        #[cfg(not(target_arch = "riscv64"))]
-        old_callframe_memory.clean_from_base();
-
-        #[cfg(target_arch = "riscv64")]
         old_callframe_memory.truncate_to_base();
 
         let parent_call_frame = &mut self.current_call_frame;
@@ -1470,13 +1468,20 @@ impl<'a> VM<'a> {
             },
         )?;
 
-        parent_call_frame.sub_return_data = ctx_result.output.clone();
+        // Move `ctx_result.output` directly when no tracer needs it, avoiding promoting the
+        // `Vec`-backed `Bytes` into a heap-allocated `Shared` refcount box on every returning CALL.
+        parent_call_frame.sub_return_data = if self.tracer.active {
+            ctx_result.output.clone()
+        } else {
+            std::mem::take(&mut ctx_result.output)
+        };
 
         // What to do, depending on TxResult
         match &ctx_result.result {
             TxResult::Success => {
                 self.current_call_frame.stack.push(SUCCESS)?;
-                self.merge_call_frame_backup_with_parent(&call_frame_backup)?;
+                // With the flat `StateJournal`, child writes already sit on the journal tail
+                // after the parent's checkpoint, so success commit is an O(1) no-op.
                 // EIP-8037: on success, child's state_gas_used is already
                 // accumulated into the VM-level field (signed sum handles refunds).
                 // No pending flush needed — credits were applied inline.
@@ -1510,7 +1515,6 @@ impl<'a> VM<'a> {
         let mut stack = stack;
         stack.clear();
         self.stack_pool.push(stack);
-        self.recycle_calldata(calldata);
 
         Ok(())
     }
@@ -1519,12 +1523,11 @@ impl<'a> VM<'a> {
     pub fn handle_return_create(
         &mut self,
         executed_call_frame: CallFrame,
-        ctx_result: &ContextResult,
+        ctx_result: &mut ContextResult,
     ) -> Result<(), VMError> {
         let CallFrame {
             gas_limit,
             to,
-            call_frame_backup,
             memory: old_callframe_memory,
             frame_state_gas_spilled: child_frame_state_gas_spilled,
             target_alive,
@@ -1533,10 +1536,6 @@ impl<'a> VM<'a> {
             ..
         } = executed_call_frame;
 
-        #[cfg(not(target_arch = "riscv64"))]
-        old_callframe_memory.clean_from_base();
-
-        #[cfg(target_arch = "riscv64")]
         old_callframe_memory.truncate_to_base();
 
         // Return unused gas
@@ -1553,7 +1552,8 @@ impl<'a> VM<'a> {
         match ctx_result.result.clone() {
             TxResult::Success => {
                 self.current_call_frame.stack.push(address_to_word(to))?;
-                self.merge_call_frame_backup_with_parent(&call_frame_backup)?;
+                // With the flat `StateJournal`, child writes already sit on the journal tail
+                // after the parent's checkpoint, so success commit is an O(1) no-op.
                 // EIP-8037: on success, child's state_gas_used is already
                 // accumulated into the VM-level field (signed sum handles refunds).
                 // No pending flush needed — credits were applied inline.
@@ -1592,7 +1592,11 @@ impl<'a> VM<'a> {
 
                 // Return data is only propagated on REVERT opcode, not on ExceptionalHalt.
                 if err.is_revert_opcode() {
-                    self.current_call_frame.sub_return_data = ctx_result.output.clone();
+                    self.current_call_frame.sub_return_data = if self.tracer.active {
+                        ctx_result.output.clone()
+                    } else {
+                        std::mem::take(&mut ctx_result.output)
+                    };
                 }
 
                 self.current_call_frame.stack.push(FAIL)?;
@@ -1609,27 +1613,9 @@ impl<'a> VM<'a> {
         Ok(())
     }
 
-    /// Copies a child frame's arguments out of the caller's memory into a pooled buffer.
-    ///
-    /// Arguments shorter than [`SHARED_HEADER_SIZE`] are copied into an allocation of their
-    /// own size instead: a pooled buffer larger than them costs that header each time it is
-    /// handed out, more than the copy, and a buffer under 8 bytes is always larger than them.
-    fn get_calldata(&mut self, offset: usize, size: usize) -> Result<Bytes, VMError> {
-        if size == 0 {
-            return Ok(Bytes::new());
-        }
-        if size < SHARED_HEADER_SIZE {
-            return self
-                .current_call_frame
-                .memory
-                .with_range(offset, size, Bytes::copy_from_slice);
-        }
-        let mut buffer = self.calldata_pool.pop().unwrap_or_default();
-        buffer.clear();
-        self.current_call_frame
-            .memory
-            .with_range(offset, size, |range| buffer.extend_from_slice(range))?;
-        Ok(buffer.freeze())
+    /// A call's arguments, read in place in the caller's memory rather than copied.
+    fn get_calldata(&mut self, offset: usize, size: usize) -> Result<CallData, VMError> {
+        self.current_call_frame.memory.calldata_view(offset, size)
     }
 
     /// Returns a finished CREATE frame's initcode buffers to the pool, except those something
@@ -1644,18 +1630,6 @@ impl<'a> VM<'a> {
         if buffer.is_allocated() {
             buffer.clear();
             self.initcode_pool.push(buffer);
-        }
-    }
-
-    /// Returns a finished child frame's calldata buffer to the pool. A buffer that is still
-    /// shared (a tracer or a precompile output kept a clone) is left alone and freed normally.
-    /// It stays a `BytesMut`: turning it back into a `Vec` would move every byte in place.
-    fn recycle_calldata(&mut self, calldata: Bytes) {
-        // Arguments too short to be given a pooled buffer leave one too short to keep.
-        if let Ok(buffer) = calldata.try_into_mut()
-            && buffer.capacity() >= SHARED_HEADER_SIZE
-        {
-            self.calldata_pool.push(buffer);
         }
     }
 

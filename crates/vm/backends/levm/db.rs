@@ -2,7 +2,7 @@ use ethrex_common::U256 as CoreU256;
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::types::{AccountState, Code, CodeMetadata};
 use ethrex_common::{Address as CoreAddress, H256 as CoreH256};
-use ethrex_levm::db::Database as LevmDatabase;
+use ethrex_levm::db::{AccountStateWithHint, Database as LevmDatabase};
 
 use crate::VmDatabase;
 use crate::db::DynVmDatabase;
@@ -31,6 +31,10 @@ impl DatabaseLogger {
 }
 
 impl LevmDatabase for DatabaseLogger {
+    fn has_synthetic_accounts(&self) -> bool {
+        self.store.as_ref().has_synthetic_accounts()
+    }
+
     fn get_account_state(&self, address: CoreAddress) -> Result<AccountState, DatabaseError> {
         self.state_accessed
             .lock()
@@ -39,6 +43,20 @@ impl LevmDatabase for DatabaseLogger {
             .or_default();
         let state = self.store.as_ref().get_account_state(address)?;
         Ok(state)
+    }
+
+    fn get_account_state_with_root_hint(
+        &self,
+        address: CoreAddress,
+    ) -> Result<AccountStateWithHint, DatabaseError> {
+        self.state_accessed
+            .lock()
+            .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?
+            .entry(address)
+            .or_default();
+        self.store
+            .as_ref()
+            .get_account_state_with_root_hint(address)
     }
 
     fn get_storage_value(
@@ -53,6 +71,24 @@ impl LevmDatabase for DatabaseLogger {
             .and_modify(|keys| keys.push(key))
             .or_insert(vec![key]);
         self.store.as_ref().get_storage_value(address, key)
+    }
+
+    fn get_storage_value_with_root(
+        &self,
+        address: CoreAddress,
+        key: CoreH256,
+        storage_root: CoreH256,
+        hashed_address: Option<CoreH256>,
+    ) -> Result<CoreU256, DatabaseError> {
+        self.state_accessed
+            .lock()
+            .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?
+            .entry(address)
+            .and_modify(|keys| keys.push(key))
+            .or_insert(vec![key]);
+        self.store
+            .as_ref()
+            .get_storage_value_with_root(address, key, storage_root, hashed_address)
     }
 
     fn get_block_hash(&self, block_number: u64) -> Result<CoreH256, DatabaseError> {
@@ -115,13 +151,37 @@ impl LevmDatabase for DatabaseLogger {
     }
 }
 
+/// Runs a read of the store beneath a block's cache. With rayon, the executing thread counts
+/// those of its reads that wait on the disk (see `ReadAhead`).
+fn store_read<T>(read: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "rayon")]
+    {
+        super::timed_store_read(read)
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        read()
+    }
+}
+
 impl LevmDatabase for DynVmDatabase {
     fn get_account_state(&self, address: CoreAddress) -> Result<AccountState, DatabaseError> {
-        let acc_state = <dyn VmDatabase>::get_account_state(self.as_ref(), address)
+        let acc_state = store_read(|| <dyn VmDatabase>::get_account_state(self.as_ref(), address))
             .map_err(|e| DatabaseError::Custom(e.to_string()))?
             .unwrap_or_default();
 
         Ok(acc_state)
+    }
+
+    fn get_account_state_with_root_hint(
+        &self,
+        address: CoreAddress,
+    ) -> Result<AccountStateWithHint, DatabaseError> {
+        let (state_opt, root_hint) = store_read(|| {
+            <dyn VmDatabase>::get_account_state_with_root_hint(self.as_ref(), address)
+        })
+        .map_err(|e| DatabaseError::Custom(e.to_string()))?;
+        Ok((state_opt.unwrap_or_default(), root_hint))
     }
 
     fn get_account_states_batch(
@@ -136,6 +196,66 @@ impl LevmDatabase for DynVmDatabase {
             .collect())
     }
 
+    fn get_account_states_batch_with_root_hints(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<Vec<AccountStateWithHint>, DatabaseError> {
+        let states =
+            <dyn VmDatabase>::get_account_states_batch_with_root_hints(self.as_ref(), addresses)
+                .map_err(|e| DatabaseError::Custom(e.to_string()))?;
+        Ok(states
+            .into_iter()
+            .map(|(state_opt, root_hint)| (state_opt.unwrap_or_default(), root_hint))
+            .collect())
+    }
+
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<
+        (
+            Vec<AccountState>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let (states, read_counts) =
+            <dyn VmDatabase>::get_account_states_batch_counted(self.as_ref(), addresses)
+                .map_err(|e| DatabaseError::Custom(e.to_string()))?;
+        Ok((
+            states
+                .into_iter()
+                .map(|opt| opt.unwrap_or_default())
+                .collect(),
+            read_counts,
+        ))
+    }
+
+    fn get_account_states_batch_counted_with_root_hints(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<
+        (
+            Vec<AccountStateWithHint>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let (states, read_counts) =
+            <dyn VmDatabase>::get_account_states_batch_counted_with_root_hints(
+                self.as_ref(),
+                addresses,
+            )
+            .map_err(|e| DatabaseError::Custom(e.to_string()))?;
+        Ok((
+            states
+                .into_iter()
+                .map(|(state_opt, root_hint)| (state_opt.unwrap_or_default(), root_hint))
+                .collect(),
+            read_counts,
+        ))
+    }
+
     fn code_cache_budget_bytes(&self) -> u64 {
         <dyn VmDatabase>::code_cache_budget_bytes(self.as_ref())
     }
@@ -146,10 +266,34 @@ impl LevmDatabase for DynVmDatabase {
         key: CoreH256,
     ) -> Result<ethrex_common::U256, DatabaseError> {
         Ok(
-            <dyn VmDatabase>::get_storage_slot(self.as_ref(), address, key)
+            store_read(|| <dyn VmDatabase>::get_storage_slot(self.as_ref(), address, key))
                 .map_err(|e| DatabaseError::Custom(e.to_string()))?
                 .unwrap_or_default(),
         )
+    }
+
+    fn get_storage_value_with_root(
+        &self,
+        address: CoreAddress,
+        key: CoreH256,
+        storage_root: CoreH256,
+        hashed_address: Option<CoreH256>,
+    ) -> Result<ethrex_common::U256, DatabaseError> {
+        Ok(store_read(|| {
+            <dyn VmDatabase>::get_storage_slot_with_root(
+                self.as_ref(),
+                address,
+                key,
+                storage_root,
+                hashed_address,
+            )
+        })
+        .map_err(|e| DatabaseError::Custom(e.to_string()))?
+        .unwrap_or_default())
+    }
+
+    fn peek_account_code(&self, code_hash: CoreH256) -> Option<Code> {
+        <dyn VmDatabase>::peek_account_code(self.as_ref(), code_hash)
     }
 
     fn get_storage_values_batch(
@@ -164,6 +308,28 @@ impl LevmDatabase for DynVmDatabase {
             .collect())
     }
 
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(CoreAddress, CoreH256)],
+    ) -> Result<
+        (
+            Vec<CoreU256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let (values, read_counts) =
+            <dyn VmDatabase>::get_storage_slots_batch_counted(self.as_ref(), keys)
+                .map_err(|e| DatabaseError::Custom(e.to_string()))?;
+        Ok((
+            values
+                .into_iter()
+                .map(|opt| opt.unwrap_or_default())
+                .collect(),
+            read_counts,
+        ))
+    }
+
     fn get_block_hash(&self, block_number: u64) -> Result<CoreH256, DatabaseError> {
         <dyn VmDatabase>::get_block_hash(self.as_ref(), block_number)
             .map_err(|e| DatabaseError::Custom(e.to_string()))
@@ -175,7 +341,7 @@ impl LevmDatabase for DynVmDatabase {
     }
 
     fn get_account_code(&self, code_hash: CoreH256) -> Result<Code, DatabaseError> {
-        <dyn VmDatabase>::get_account_code(self.as_ref(), code_hash)
+        store_read(|| <dyn VmDatabase>::get_account_code(self.as_ref(), code_hash))
             .map_err(|e| DatabaseError::Custom(e.to_string()))
     }
 
@@ -187,8 +353,22 @@ impl LevmDatabase for DynVmDatabase {
             .map_err(|e| DatabaseError::Custom(e.to_string()))
     }
 
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[CoreH256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        <dyn VmDatabase>::get_account_codes_batch_counted(self.as_ref(), code_hashes)
+            .map_err(|e| DatabaseError::Custom(e.to_string()))
+    }
+
     fn get_code_metadata(&self, code_hash: CoreH256) -> Result<CodeMetadata, DatabaseError> {
-        <dyn VmDatabase>::get_code_metadata(self.as_ref(), code_hash)
+        store_read(|| <dyn VmDatabase>::get_code_metadata(self.as_ref(), code_hash))
             .map_err(|e| DatabaseError::Custom(e.to_string()))
     }
 }

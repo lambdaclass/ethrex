@@ -122,8 +122,10 @@ fn intrinsic_env(fork: Fork) -> Environment {
         fee_token: None,
         disable_balance_check: true,
         disable_nonce_check: false,
+        trace_eth_transfers: false,
         disable_gas_allowance_check: false,
         disable_sender_eoa_check: false,
+        disable_execution_gas_cap: false,
         is_system_call: false,
     }
 }
@@ -357,6 +359,7 @@ fn legacy_call(nonce: u64, gas: u64, to: Address, value: U256) -> Transaction {
         s: U256::zero(),
         inner_hash: OnceCell::new(),
         sender_cache: OnceCell::new(),
+        verified_digest: Default::default(),
     })
 }
 

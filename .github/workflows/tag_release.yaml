@@ -10,6 +10,16 @@ on:
       - main
   workflow_dispatch:
 
+# Ensure back-to-back pushes to `main` cancel superseded `:main` image builds so an
+# older run can never finish last and overwrite `ghcr.io/lambdaclass/ethrex:main`,
+# while manual `workflow_dispatch` dry runs stay in a separate concurrency group.
+# Push builds keep the existing `ethrex-release-<ref>` group name so rollout cancels
+# any already-running push build seamlessly.
+# Tag releases (`refs/tags/v*`) use distinct per-tag groups and are never cancelled.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && format('ethrex-release-dispatch-{0}', github.ref) || format('ethrex-release-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 permissions:
   contents: write
   packages: write
@@ -76,14 +86,14 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Free Disk Space
         if: ${{ matrix.os == 'linux' }}
-        uses: ./.github/actions/free-disk
+        uses: $/.github/actions/free-disk
 
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
         with:
           cache-pool: l2
 
@@ -92,10 +102,10 @@ jobs:
         env:
           SHELL: /bin/bash
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        uses: ./.github/actions/install-sp1
+        uses: $/.github/actions/install-sp1
       - name: Set up QEMU (only Linux ARM)
         if: ${{ matrix.platform == 'ubuntu-22.04-arm' }}
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@v4.4.0
         with:
           platforms: amd64
 
@@ -103,7 +113,7 @@ jobs:
         if: ${{ matrix.platform == 'ubuntu-22.04' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        uses: ./.github/actions/install-risc0
+        uses: $/.github/actions/install-risc0
 
       - name: Install CUDA (only Linux x86 GPU)
         uses: Jimver/cuda-toolkit@v0.2.35
@@ -115,12 +125,12 @@ jobs:
           sub-packages: '["nvcc"]'
 
       - name: Install Protoc
-        uses: arduino/setup-protoc@v3
+        uses: arduino/setup-protoc@v3.0.0
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install solc
-        uses: ./.github/actions/install-solc
+        uses: $/.github/actions/install-solc
 
       - name: Build ethrex
         run: |
@@ -137,14 +147,14 @@ jobs:
           mv crates/guest-program/bin/sp1/out/riscv32im-succinct-zkvm-vk-u32 verification_keys/ethrex-riscv32im-succinct-zkvm-vk-u32
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v6.0.0
         with:
           name: ethrex${{ matrix.l2_suffix }}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.gpu_suffix }}
           path: ethrex${{ matrix.l2_suffix }}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.gpu_suffix }}
 
       - name: Upload verification keys
         if: ${{ matrix.platform == 'ubuntu-22.04' && matrix.stack == 'l2_gpu' }} # Run only once
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v6.0.0
         with:
           name: verification_keys
           path: verification_keys/
@@ -166,10 +176,10 @@ jobs:
           - zisk
           - sp1
           - openvm
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       # Derived rather than hardcoded: the guests are compiled by ere's compiler
       # image and then executed under ere's server image, so both have to be the
@@ -180,10 +190,10 @@ jobs:
         run: echo "ERE_TAG=$(.github/scripts/zkvm-version.sh --ere-tag --docker)" >> "$GITHUB_ENV"
 
       - name: Free Disk Space
-        uses: ./.github/actions/free-disk
+        uses: $/.github/actions/free-disk
 
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       - name: Install uv
         run: curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -206,7 +216,6 @@ jobs:
           compiler_env=()
           if [ "${{ matrix.zkvm }}" = "zisk" ]; then
             compiler_env+=(-e "ERE_PROFILE=ethrex")
-            compiler_env+=(-e "ERE_RUSTFLAGS=-C target-feature=+unaligned-scalar-mem")
           fi
           mkdir -p output
           docker run \
@@ -266,7 +275,10 @@ jobs:
       # `/twirp/api.ZkvmService/Execute`, served while it runs in server mode.
       - name: Start ere-server
         run: |
+          # ZisK executes on its ASM emulator, which takes up to 1.7 GiB of
+          # /dev/shm per service, far over Docker's 64 MiB default.
           docker run -d --name ere-server \
+            --shm-size 4g \
             -e RUST_LOG=info \
             -p 3000:3000 \
             -v $PWD/output:/output \
@@ -349,8 +361,49 @@ jobs:
           fi
           echo "statelessOutputBytes match ($expected_len bytes, plus $padding bytes of runtime zero padding)"
 
+      # The run above does not show that the ZisK guest can be proven. ere-server
+      # executes on ZisK's Fast emulator, the smallest of the emulators ZisK
+      # generates from an ELF. Proving runs the minimal-trace, ROM-histogram and
+      # memory-operations emulators, which are larger, and ZisK links every one
+      # of them below a fixed address (0x0FF00000 in 1.4.0-alpha, which leaves
+      # about 251 MiB per emulator). A guest can pass the check above and still
+      # outgrow that limit, which is how v32.0.0-rc.1 published a guest that
+      # could not be set up for proving (issue #7561).
+      #
+      # `cargo-zisk execute --asm` builds the proving emulators and then starts
+      # them. Only the build is checked here: the build peaks at about 7 GiB of
+      # memory, but the started emulators lock more than this runner has (the
+      # whole command peaks at about 17 GiB), and the one ZisK command that
+      # builds without starting (`cargo-zisk setup`) needs the proving key. So
+      # the start is made to fail at once with a zero `memlock` limit, the exit
+      # status is ignored, and the step passes only if ZisK reported that it
+      # generated every emulator. ere-server is removed first to give its memory
+      # back, and the memory limit keeps a build that outgrows the runner from
+      # taking the runner down with it. `--memory-swap` is set to the same value
+      # because Docker otherwise lets the container use as much swap again.
+      - name: Build the ZisK proving emulators
+        if: matrix.zkvm == 'zisk'
+        run: |
+          docker rm -f ere-server > /dev/null 2>&1 || true
+          docker run --rm \
+            --memory 12g \
+            --memory-swap 12g \
+            --ulimit memlock=0:0 \
+            -v $PWD/output:/output \
+            --entrypoint cargo-zisk \
+            ghcr.io/eth-act/ere/ere-server-zisk:${ERE_TAG} \
+            execute \
+            --elf /output/${{ steps.artifact.outputs.name }}.elf \
+            --asm \
+            2>&1 | tee zisk-proving-emulators.log || true
+          if ! grep -q "ASM binaries generated" zisk-proving-emulators.log; then
+            echo "::error::ZisK could not build the proving emulators for this ELF"
+            exit 1
+          fi
+          echo "ZisK built every proving emulator"
+
       - name: Upload artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v6.0.0
         with:
           name: ${{ steps.artifact.outputs.name }}
           path: |
@@ -361,13 +414,13 @@ jobs:
   package-contracts:
     needs:
       - build-ethrex
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Download verification keys artifacts
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           name: verification_keys
           path: crates/l2/contracts/src/
@@ -378,7 +431,7 @@ jobs:
           tar -czvf ../../../../ethrex-contracts.tar.gz .
 
       - name: Upload contracts artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v6.0.0
         with:
           name: ethrex-contracts.tar.gz
           path: ethrex-contracts.tar.gz
@@ -388,10 +441,10 @@ jobs:
     strategy:
       matrix:
         platform:
-          - ubuntu-latest
+          - ubuntu-26.04
           - ubuntu-22.04-arm
         include:
-          - platform: ubuntu-latest
+          - platform: ubuntu-26.04
             arch: amd64
           - platform: ubuntu-22.04-arm
             arch: arm64
@@ -406,10 +459,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Free Disk Space
-        uses: ./.github/actions/free-disk
+        uses: $/.github/actions/free-disk
 
       - name: Determine tag version
         id: tag_version
@@ -430,7 +483,7 @@ jobs:
 
       - name: Build L1 Docker image
         id: build_l1
-        uses: ./.github/actions/build-docker
+        uses: $/.github/actions/build-docker
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -451,7 +504,7 @@ jobs:
 
       - name: Build L2 Docker image
         id: build_l2
-        uses: ./.github/actions/build-docker
+        uses: $/.github/actions/build-docker
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -468,7 +521,7 @@ jobs:
 
   publish-docker:
     name: "Create and push multi-arch Docker manifests"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     if: ${{ github.event_name != 'workflow_dispatch'}}
     needs: build-docker
 
@@ -478,7 +531,7 @@ jobs:
 
     steps:
       - name: Login to Docker registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@v4.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -507,12 +560,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs:
       - build-stateless-validator-guest
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     env:
       HAS_MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       # Only the guest artifacts are signed, so only those are needed here. An
       # unanchored `*ethrex*` would also pull the docker jobs' `.dockerbuild`
@@ -520,7 +573,7 @@ jobs:
       # wait on the docker jobs, so it usually runs before those records exist —
       # which is exactly why the rehearsal passed while finalize-release failed.
       - name: Download stateless-validator artifacts
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           path: ./bin
           pattern: "stateless-validator-ethrex-*"
@@ -532,7 +585,7 @@ jobs:
 
       - name: Sign stateless-validator artifacts
         if: env.HAS_MINISIGN_SECRET_KEY == 'true'
-        uses: ./.github/actions/sign-stateless
+        uses: $/.github/actions/sign-stateless
         with:
           artifact-dir: ./bin
           secret-key: ${{ secrets.MINISIGN_SECRET_KEY }}
@@ -586,7 +639,7 @@ jobs:
 
       - name: Upload the signed set
         if: env.HAS_MINISIGN_SECRET_KEY == 'true'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v6.0.0
         with:
           name: dry-run-signed-release-assets
           path: ./bin
@@ -600,14 +653,14 @@ jobs:
       - build-docker
       - publish-docker
       - package-contracts
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     env:
       # Signing is skipped entirely when the secret is absent, so forks and
       # repos that have not configured a keypair still produce a release.
       HAS_MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
         with:
           fetch-depth: 0
 
@@ -618,13 +671,13 @@ jobs:
       # archives, so download-artifact cannot extract them and fails the job —
       # taking the whole release down before anything is published.
       - name: Download release binaries
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           path: ./bin
           pattern: "ethrex*"
 
       - name: Download stateless-validator artifacts
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           path: ./bin
           pattern: "stateless-validator-ethrex-*"
@@ -638,7 +691,7 @@ jobs:
       # upload on the conformance check, so an ELF that failed it never gets here.
       - name: Sign stateless-validator artifacts
         if: env.HAS_MINISIGN_SECRET_KEY == 'true'
-        uses: ./.github/actions/sign-stateless
+        uses: $/.github/actions/sign-stateless
         with:
           artifact-dir: ./bin
           secret-key: ${{ secrets.MINISIGN_SECRET_KEY }}
@@ -704,7 +757,7 @@ jobs:
 
       - name: Update CHANGELOG
         id: changelog
-        uses: requarks/changelog-action@v1
+        uses: requarks/changelog-action@v1.10.3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fromTag: ${{ github.ref_name }}
@@ -714,7 +767,7 @@ jobs:
           excludeTypes: build,docs,other,style,chore
 
       - name: Finalize Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v3.0.3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

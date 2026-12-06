@@ -62,12 +62,21 @@
 
 mod admin;
 mod authentication;
+mod cache;
+mod connection;
 pub mod debug;
 pub mod engine;
 mod eth;
+#[cfg(unix)]
+pub mod ipc;
+#[cfg(not(unix))]
+#[path = "ipc_unsupported.rs"]
+pub mod ipc;
 mod mempool;
 mod net;
+mod response;
 pub mod rpc;
+mod server;
 pub mod subscription_manager;
 pub mod testing;
 pub mod tracing;
@@ -75,11 +84,14 @@ pub mod tracing;
 pub mod clients;
 pub mod types;
 pub mod utils;
+pub use cache::RpcResultCache;
 pub use clients::{EngineClient, EthClient};
 
+pub use ipc::{IpcBindError, IpcListener};
 pub use rpc::{
-    AUTHRPC_MAX_BODY_SIZE, BoundRpc, DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, RpcRole,
-    RpcStartupError, bind_api, bind_listener, start_api, start_block_executor,
+    AUTHRPC_MAX_BODY_SIZE, AUTHRPC_MAX_SHUTDOWN_TIMEOUT, BoundRpc,
+    DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, RpcRole, RpcStartupError,
+    bind_api, bind_listener, start_api, start_block_executor,
 };
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -87,6 +99,10 @@ pub mod test_utils;
 
 // TODO: These exports are needed by ethrex-l2-rpc, but we do not want to
 // export them in the public API of this crate.
+pub use eth::logs::{
+    DEFAULT_LOG_QUERY_WORK_BUDGET, DEFAULT_MAX_BLOCKS_PER_FILTER, DEFAULT_MAX_LOG_QUERY_WORK,
+    DEFAULT_MAX_LOGS_PER_RESPONSE, LogQueryLimits,
+};
 pub use eth::{
     filter::{ActiveFilters, clean_outdated_filters},
     gas_price::GasPrice,
@@ -94,11 +110,15 @@ pub use eth::{
     transaction::EstimateGasRequest,
 };
 pub use rpc::{
-    ClientVersion, NodeData, RpcApiContext, RpcHandler, RpcRequestWrapper, WebSocketConfig,
-    handle_eth_subscribe, handle_eth_unsubscribe, handle_websocket, map_debug_requests,
-    map_eth_requests, map_http_requests, rpc_response, shutdown_signal, validate_batch,
+    ClientVersion, ClientVersionParts, NodeData, RpcApiContext, RpcHandler, RpcRequestWrapper,
+    WebSocketConfig, handle_eth_subscribe, handle_eth_unsubscribe, handle_websocket,
+    map_debug_requests, map_eth_requests, map_http_requests, rpc_response, serve_websocket,
+    shutdown_signal, validate_batch,
 };
-pub use subscription_manager::{SubscriptionManager, SubscriptionManagerProtocol};
+pub use subscription_manager::{
+    NotificationSinks, SubscriptionManager, SubscriptionManagerProtocol,
+    spawn_pending_transactions_feed, spawn_syncing_feed,
+};
 pub use utils::{RpcErr, RpcErrorMetadata, RpcNamespace};
 
 /// Default namespaces enabled on the public HTTP/WS RPC endpoint.

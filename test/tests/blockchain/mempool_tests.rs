@@ -12,8 +12,8 @@ use ethrex_blockchain::mempool::{
 };
 use ethrex_blockchain::{Blockchain, BlockchainOptions};
 use ethrex_common::constants::POST_OSAKA_GAS_LIMIT_CAP;
+use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_crypto::NativeCrypto;
-use rustc_hash::FxHashMap;
 
 use ethrex_common::types::{
     APPROVE_EXECUTION_AND_PAYMENT, AuthorizationTuple, BYTES_PER_BLOB, BlobsBundle, Block,
@@ -581,7 +581,7 @@ fn test_filter_mempool_transactions() {
     let txs = mempool.filter_transactions_with_filter_fn(&filter).unwrap();
     assert_eq!(
         txs,
-        FxHashMap::from_iter([(blob_tx.sender(), vec![blob_tx])])
+        SeededHashMap::from_iter([(blob_tx.sender(), vec![blob_tx])])
     );
 }
 
@@ -1644,36 +1644,6 @@ fn add_blob_tx_with_sender(mempool: &Mempool, sender: Address, nonce: u64) -> H2
         )
         .expect("Failed to add blob transaction");
     hash
-}
-
-#[test]
-fn blob_txs_lists_only_blob_txs_with_sender_and_nonce() {
-    let mempool = Mempool::new(MEMPOOL_MAX_SIZE_TEST);
-    let sender = H160::random();
-    let blob0 = add_blob_tx_with_sender(&mempool, sender, 0);
-    let blob1 = add_blob_tx_with_sender(&mempool, sender, 1);
-
-    // A regular tx must not appear in the blob listing.
-    let plain = Transaction::EIP1559Transaction(EIP1559Transaction {
-        nonce: 0,
-        gas_limit: 21_000,
-        to: TxKind::Call(Address::from_low_u64_be(1)),
-        ..Default::default()
-    });
-    let plain_hash = plain.hash(&NativeCrypto);
-    mempool
-        .add_transaction(
-            plain_hash,
-            sender,
-            MempoolTransaction::new(plain, sender),
-            None,
-            None,
-        )
-        .unwrap();
-
-    let mut got = mempool.blob_txs().unwrap();
-    got.sort_by_key(|(_, _, nonce)| *nonce);
-    assert_eq!(got, vec![(blob0, sender, 0), (blob1, sender, 1)]);
 }
 
 #[test]

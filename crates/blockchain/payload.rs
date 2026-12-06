@@ -6,8 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustc_hash::FxHashMap;
-
 use ethrex_common::{
     Address, Bloom, Bytes, H256, U256,
     constants::{
@@ -25,6 +23,7 @@ use ethrex_common::{
     },
 };
 
+use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_crypto::NativeCrypto;
 use ethrex_crypto::keccak::Keccak256;
 use ethrex_vm::{Evm, EvmError, check_2d_gas_allowance, compute_burned_fees};
@@ -48,6 +47,7 @@ use crate::{
     new_evm,
     vm::StoreVmDatabase,
 };
+use ethrex_vm::TX_BASE_COST_AMSTERDAM;
 
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -58,10 +58,18 @@ pub struct PayloadBuildTask {
     cancel: CancellationToken,
 }
 
+static NEXT_FINISHING_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug)]
 pub enum PayloadOrTask {
-    Payload(Box<PayloadBuildResult>),
+    Payload(Arc<PayloadBuildResult>),
     Task(PayloadBuildTask),
+    /// Another `get_payload` caller is currently awaiting the build task's completion.
+    /// Waiters clone this watch receiver and await it outside `Blockchain::payloads` lock.
+    Finishing {
+        token: u64,
+        rx: tokio::sync::watch::Receiver<Option<Result<Arc<PayloadBuildResult>, String>>>,
+    },
 }
 
 impl PayloadBuildTask {
@@ -80,7 +88,15 @@ impl PayloadOrTask {
     pub async fn to_payload(self) -> Result<Self, ChainError> {
         Ok(match self {
             PayloadOrTask::Payload(_) => self,
-            PayloadOrTask::Task(task) => PayloadOrTask::Payload(Box::new(task.finish().await?)),
+            PayloadOrTask::Task(task) => PayloadOrTask::Payload(Arc::new(task.finish().await?)),
+            PayloadOrTask::Finishing { mut rx, .. } => loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res.map(PayloadOrTask::Payload).map_err(ChainError::Custom);
+                }
+                if rx.changed().await.is_err() {
+                    return Err(ChainError::UnknownPayload);
+                }
+            },
         })
     }
 }
@@ -419,20 +435,83 @@ impl From<PayloadBuildContext> for PayloadBuildResult {
 impl Blockchain {
     /// Attempts to fetch a payload given it's id. If the payload is still being built, it will be finished.
     /// Fails if there is no payload or active payload build task for the given id.
+    ///
+    /// Releases the `payloads` registry lock before awaiting build completion so concurrent
+    /// `engine_forkchoiceUpdated` calls with payload attributes are never blocked behind a
+    /// finishing `engine_getPayload`.
     pub async fn get_payload(&self, payload_id: u64) -> Result<PayloadBuildResult, ChainError> {
-        let mut payloads = self.payloads.lock().await;
-        // Find the given payload and finish the active build process if needed
-        let idx = payloads
-            .iter()
-            .position(|(id, _)| id == &payload_id)
-            .ok_or(ChainError::UnknownPayload)?;
-        let finished_payload = (payload_id, payloads.remove(idx).1.to_payload().await?);
-        payloads.insert(idx, finished_payload);
-        // Return the held payload
-        match &payloads[idx].1 {
-            PayloadOrTask::Payload(payload) => Ok(*payload.clone()),
-            _ => unreachable!("we already converted the payload into a finished version"),
-        }
+        let payloads = self.payloads.clone();
+        tokio::spawn(async move {
+            let (task_to_finish, notify_tx, my_token, mut waiter_rx) = {
+                let mut guard = payloads.lock().await;
+                let idx = guard
+                    .iter()
+                    .position(|(id, _)| id == &payload_id)
+                    .ok_or(ChainError::UnknownPayload)?;
+                match &guard[idx].1 {
+                    PayloadOrTask::Payload(payload) => return Ok((**payload).clone()),
+                    PayloadOrTask::Finishing { rx, .. } => (None, None, 0, Some(rx.clone())),
+                    PayloadOrTask::Task(_) => {
+                        let token =
+                            NEXT_FINISHING_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        let prev = std::mem::replace(
+                            &mut guard[idx].1,
+                            PayloadOrTask::Finishing { token, rx },
+                        );
+                        let PayloadOrTask::Task(task) = prev else {
+                            unreachable!("matched PayloadOrTask::Task above")
+                        };
+                        (Some(task), Some(tx), token, None)
+                    }
+                }
+            };
+
+            if let Some(mut rx) = waiter_rx.take() {
+                loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res.map(|p| (*p).clone()).map_err(ChainError::Custom);
+                    }
+                    if rx.changed().await.is_err() {
+                        return Err(ChainError::UnknownPayload);
+                    }
+                }
+            }
+
+            let task = task_to_finish.expect("either waiter or task");
+            let tx = notify_tx.expect("notifier accompanies task");
+            match task.finish().await {
+                Ok(finished) => {
+                    let shared = Arc::new(finished);
+                    {
+                        let mut guard = payloads.lock().await;
+                        if let Some((_, entry)) = guard.iter_mut().find(|(id, entry)| {
+                            *id == payload_id
+                                && matches!(entry, PayloadOrTask::Finishing { token, .. } if *token == my_token)
+                        }) {
+                            *entry = PayloadOrTask::Payload(Arc::clone(&shared));
+                        }
+                    }
+                    let _ = tx.send(Some(Ok(Arc::clone(&shared))));
+                    Ok((*shared).clone())
+                }
+                Err(err) => {
+                    {
+                        let mut guard = payloads.lock().await;
+                        if let Some(idx) = guard.iter().position(|(id, entry)| {
+                            *id == payload_id
+                                && matches!(entry, PayloadOrTask::Finishing { token, .. } if *token == my_token)
+                        }) {
+                            guard.remove(idx);
+                        }
+                    }
+                    let _ = tx.send(Some(Err(err.to_string())));
+                    Err(err)
+                }
+            }
+        })
+        .await
+        .map_err(|_| ChainError::Custom("Failed to join get_payload task".to_string()))?
     }
 
     /// Starts a payload build process. The built payload can be retrieved by calling `get_payload`.
@@ -446,8 +525,20 @@ impl Blockchain {
         let cancel_token = CancellationToken::new();
         let cancel_token_clone = cancel_token.clone();
         let payload_build_task = tokio::task::spawn(async move {
+            // The first build runs on the blocking pool like every rebuild, so a
+            // forkchoiceUpdated with payload attributes never holds an async worker
+            // thread for a whole block build.
+            let start = Instant::now();
+            let last_built_seq = self_clone.mempool.tx_seq();
+            let blockchain = self_clone.clone();
+            let first_payload = payload.clone();
+            let res = tokio::task::spawn_blocking(move || blockchain.build_payload(first_payload))
+                .await
+                .map_err(|err| {
+                    ChainError::Custom(format!("Payload-building task panicked: {err}"))
+                })??;
             self_clone
-                .build_payload_loop(payload, cancel_token_clone)
+                .rebuild_payload_until_done(payload, cancel_token_clone, start, last_built_seq, res)
                 .await
         });
         let mut payloads = self.payloads.lock().await;
@@ -472,13 +563,29 @@ impl Blockchain {
         cancel_token: CancellationToken,
     ) -> Result<PayloadBuildResult, ChainError> {
         let start = Instant::now();
-        const SECONDS_PER_SLOT: Duration = Duration::from_secs(12);
-        // Attempt to rebuild the payload as many times within the given timeframe to maximize fee revenue
         // TODO(#4997): start with an empty block
         // Snapshot the mempool sequence *before* the build so any tx that lands
         // during the build is seen as newer than the current `res`.
-        let mut last_built_seq = self.mempool.tx_seq();
-        let mut res = self.build_payload(payload.clone())?;
+        let last_built_seq = self.mempool.tx_seq();
+        let res = self.build_payload(payload.clone())?;
+        self.rebuild_payload_until_done(payload, cancel_token, start, last_built_seq, res)
+            .await
+    }
+
+    /// The part of [`Self::build_payload_loop`] after the first build: rebuilds `payload`
+    /// as new transactions arrive until the slot that began at `start` ends or
+    /// `cancel_token` is cancelled, starting from `res`, the first build, which saw the
+    /// mempool up to `last_built_seq`.
+    async fn rebuild_payload_until_done(
+        self: Arc<Blockchain>,
+        payload: Block,
+        cancel_token: CancellationToken,
+        start: Instant,
+        mut last_built_seq: u64,
+        mut res: PayloadBuildResult,
+    ) -> Result<PayloadBuildResult, ChainError> {
+        const SECONDS_PER_SLOT: Duration = Duration::from_secs(12);
+        // Attempt to rebuild the payload as many times within the given timeframe to maximize fee revenue
         while start.elapsed() < SECONDS_PER_SLOT && !cancel_token.is_cancelled() {
             // Wait for new transactions, cancellation, or slot deadline before rebuilding
             let remaining = SECONDS_PER_SLOT.saturating_sub(start.elapsed());
@@ -715,8 +822,9 @@ impl Blockchain {
             }
         }
 
-        // EIP-7928: Post-tx phase uses index n+1 for both requests and withdrawals.
-        // Order must match geth: requests (system calls) BEFORE withdrawals.
+        // EIP-7928: Post-tx phase uses index n+1 for both withdrawals and requests.
+        // Withdrawals precede the request system calls, as on block import; see the
+        // ordering note in `LEVM::execute_block`.
         if !state_test
             && context
                 .chain_config()
@@ -738,6 +846,7 @@ impl Blockchain {
         // set matching EELS, and reports the failure as a block exception.
         let mut block_exception = None;
         if !state_test {
+            self.apply_withdrawals(&mut context)?;
             if let Err(error) = self.extract_requests(&mut context) {
                 block_exception = Some(error.to_string());
                 context.requests = context
@@ -745,7 +854,6 @@ impl Blockchain {
                     .is_prague_activated(context.payload.header.timestamp)
                     .then_some(Vec::new());
             }
-            self.apply_withdrawals(&mut context)?;
         }
         self.finalize_payload(&mut context)?;
 
@@ -774,8 +882,9 @@ impl Blockchain {
             None => self.fill_transactions(&mut context)?,
             Some(transactions) => self.fill_explicit_transactions(&mut context, transactions)?,
         }
-        // EIP-7928: Post-tx phase uses index n+1 for both requests and withdrawals.
-        // Order must match geth: requests (system calls) BEFORE withdrawals.
+        // EIP-7928: Post-tx phase uses index n+1 for both withdrawals and requests.
+        // Withdrawals precede the request system calls, as on block import; see the
+        // ordering note in `LEVM::execute_block`.
         if context
             .chain_config()
             .is_amsterdam_activated(context.payload.header.timestamp)
@@ -790,8 +899,8 @@ impl Blockchain {
                 recorder.extend_touched_addresses(withdrawals.iter().map(|w| w.address));
             }
         }
-        self.extract_requests(&mut context)?;
         self.apply_withdrawals(&mut context)?;
+        self.extract_requests(&mut context)?;
         self.finalize_payload(&mut context)?;
 
         let interval = Instant::now().duration_since(since).as_millis();
@@ -901,9 +1010,17 @@ impl Blockchain {
         // Fetch mempool transactions
         let (mut plain_txs, mut blob_txs) = self.fetch_mempool_transactions(context)?;
         // Execute and add transactions to payload (if suitable)
+        // The least gas any transaction can take at this fork: 21,000 before Amsterdam, and the
+        // 12,000 an EIP-2780 self-transfer takes from it. Ending the block at 21,000 left out a
+        // pending self-transfer that fits in the last 12,000 to 20,999 gas.
+        let lowest_transaction_gas = if context.is_amsterdam {
+            TX_BASE_COST_AMSTERDAM
+        } else {
+            TX_GAS_COST
+        };
         loop {
             // Check if we have enough gas to run more transactions
-            if context.remaining_gas < TX_GAS_COST {
+            if context.remaining_gas < lowest_transaction_gas {
                 debug!("No more gas to run transactions");
                 break;
             };
@@ -1545,7 +1662,7 @@ pub struct TransactionQueue {
     // The first transaction for each account along with its tip, sorted by highest tip
     heads: Vec<HeadTransaction>,
     // The remaining txs grouped by account and sorted by nonce
-    txs: FxHashMap<Address, Vec<MempoolTransaction>>,
+    txs: SeededHashMap<Address, Vec<MempoolTransaction>>,
     // Base Fee stored for tip calculations
     base_fee: Option<u64>,
 }
@@ -1573,11 +1690,11 @@ impl From<HeadTransaction> for Transaction {
 impl TransactionQueue {
     /// Creates a new TransactionQueue from a set of transactions grouped by sender and sorted by nonce
     fn new(
-        mut txs: FxHashMap<Address, Vec<MempoolTransaction>>,
+        mut txs: SeededHashMap<Address, Vec<MempoolTransaction>>,
         base_fee: Option<u64>,
     ) -> Result<Self, ChainError> {
         let mut heads = Vec::with_capacity(100);
-        for (_, txs) in txs.iter_mut() {
+        for txs in txs.values_mut() {
             // Pull the first tx from each list and add it to the heads list
             // This should be a newly filtered tx list so we are guaranteed to have a first element
             let head_tx = txs.remove(0);
@@ -1848,7 +1965,7 @@ mod tests {
         // (via From, which stringifies) -> ChainError::InvalidBlock.
         use ethrex_levm::errors::{TxValidationError, VMError};
         let nonce_err: ChainError =
-            EvmError::from(VMError::TxValidation(TxValidationError::NonceMismatch {
+            EvmError::from(VMError::from(TxValidationError::NonceMismatch {
                 expected: 5,
                 actual: 7,
             }))
@@ -1858,10 +1975,8 @@ mod tests {
             "is_nonce_mismatch must match the real NonceMismatch Display; got: {nonce_err}"
         );
         // A different validation error must NOT match, also via the real path.
-        let other: ChainError = EvmError::from(VMError::TxValidation(
-            TxValidationError::InsufficientAccountFunds,
-        ))
-        .into();
+        let other: ChainError =
+            EvmError::from(VMError::from(TxValidationError::InsufficientAccountFunds)).into();
         assert!(
             !is_nonce_mismatch(&other),
             "is_nonce_mismatch must not match unrelated errors; got: {other}"
@@ -1875,9 +1990,8 @@ mod tests {
         // test above): a reworded levm error must break this test, not silently
         // stop evicting doomed txs.
         use ethrex_levm::errors::{TxValidationError, VMError};
-        let to_chain = |e: TxValidationError| -> ChainError {
-            EvmError::from(VMError::TxValidation(e)).into()
-        };
+        let to_chain =
+            |e: TxValidationError| -> ChainError { EvmError::from(VMError::from(e)).into() };
 
         // Intrinsically invalid at this nonce forever -> must be evicted.
         for (err, name) in [
@@ -1943,9 +2057,8 @@ mod tests {
         // `IntrinsicGasTooLow`. If the two are ever merged again, this test fails
         // and eviction stops silently dropping recoverable L2 txs.
         use ethrex_levm::errors::{TxValidationError, VMError};
-        let to_chain = |e: TxValidationError| -> ChainError {
-            EvmError::from(VMError::TxValidation(e)).into()
-        };
+        let to_chain =
+            |e: TxValidationError| -> ChainError { EvmError::from(VMError::from(e)).into() };
 
         let transient = to_chain(TxValidationError::L1GasReservationTooLow);
         assert!(

@@ -14,7 +14,7 @@ use serde::{
     de::{self, IgnoredAny, SeqAccess, Visitor},
 };
 use serde_json::{Value, value::RawValue};
-use std::{fmt, marker::PhantomData};
+use std::{borrow::Cow, fmt, marker::PhantomData};
 
 use crate::{authentication::AuthenticationError, clients::EthClientError};
 use ethrex_blockchain::error::MempoolError;
@@ -26,6 +26,7 @@ use ethrex_blockchain::error::MempoolError;
 /// - `-32602`: Invalid params
 /// - `-32603`: Internal error
 /// - `-32000`: Generic server error
+/// - `-32005`: Limit exceeded
 /// - `-38001` to `-38006`: Engine API specific errors
 /// - `3`: Execution reverted/halted
 #[derive(Clone, Debug, thiserror::Error)]
@@ -41,15 +42,23 @@ pub enum RpcErr {
     MethodNotServedHere { method: String, reason: String },
     #[error("Wrong parameter: {0}")]
     WrongParam(String),
+    /// `-32602: Invalid params`: the parameters are missing, malformed, or fail
+    /// to decode. Use [`RpcErr::ServerError`] when the parameters are fine but
+    /// the request cannot be served.
     #[error("Invalid params: {0}")]
     BadParams(String),
-    /// Spec-compliant invalid params error (-32602). The message is used
-    /// verbatim, with no "Invalid params: " prefix, so error strings can
-    /// match other clients exactly. `BadParams`/`WrongParam` map to -32000.
+    /// Also `-32602`, but the message is used verbatim, with no
+    /// "Invalid params: " prefix, so error strings can match other clients
+    /// exactly.
     #[error("{0}")]
     InvalidParams(String),
     #[error("Missing parameter: {0}")]
     MissingParam(String),
+    /// `-32000: Server error`: a well-formed request the node cannot serve,
+    /// e.g. a transaction the mempool rejects or a block this node does not
+    /// have. The message is used verbatim.
+    #[error("{0}")]
+    ServerError(String),
     #[error("Too large request")]
     TooLargeRequest,
     #[error("Bad hex format: {0}")]
@@ -89,6 +98,13 @@ pub enum RpcErr {
     InvalidPayload(String),
     #[error("Proof generation unavailable: {0}")]
     ProofGenerationUnavailable(String),
+    /// An error whose code and message the method defines (`eth_simulateV1`, `eth_callBundle`).
+    #[error("{message}")]
+    MethodError {
+        code: i32,
+        message: String,
+        data: Option<String>,
+    },
     /// `-32001: Resource not found`, e.g. a block-access-list getter asked
     /// about a block that predates the Amsterdam fork (execution-apis#851).
     #[error("Resource not found: {0}")]
@@ -100,6 +116,11 @@ pub enum RpcErr {
     /// block-access-list getters.
     #[error("Pruned history unavailable: {0}")]
     PrunedHistoryUnavailable(String),
+    /// `-32005: Limit exceeded` (EIP-1474): the request is valid but costs more than the
+    /// node allows, or the node is out of room for it right now. The message, used
+    /// verbatim, says which limit and how to stay under it.
+    #[error("{0}")]
+    LimitExceeded(String),
 }
 
 impl From<RpcErr> for RpcErrorMetadata {
@@ -121,7 +142,7 @@ impl From<RpcErr> for RpcErrorMetadata {
                 message: format!("Field '{field}' is incorrect or has an unknown format"),
             },
             RpcErr::BadParams(context) => RpcErrorMetadata {
-                code: -32000,
+                code: -32602,
                 data: None,
                 message: format!("Invalid params: {context}"),
             },
@@ -136,9 +157,14 @@ impl From<RpcErr> for RpcErrorMetadata {
                 message: format!("Invalid Request: {context}"),
             },
             RpcErr::MissingParam(parameter_name) => RpcErrorMetadata {
-                code: -32000,
+                code: -32602,
                 data: None,
                 message: format!("Expected parameter: {parameter_name} is missing"),
+            },
+            RpcErr::ServerError(context) => RpcErrorMetadata {
+                code: -32000,
+                data: None,
+                message: context,
             },
             RpcErr::TooLargeRequest => RpcErrorMetadata {
                 code: -38004,
@@ -201,6 +227,15 @@ impl From<RpcErr> for RpcErrorMetadata {
                     message: "Auth failed: Missing authentication header".to_string(),
                 },
             },
+            RpcErr::MethodError {
+                code,
+                message,
+                data,
+            } => RpcErrorMetadata {
+                code,
+                data,
+                message,
+            },
             RpcErr::InvalidForkChoiceState(data) => RpcErrorMetadata {
                 code: -38002,
                 data: Some(data),
@@ -249,8 +284,13 @@ impl From<RpcErr> for RpcErrorMetadata {
             },
             RpcErr::PrunedHistoryUnavailable(context) => RpcErrorMetadata {
                 code: 4444,
-                data: Some(context),
-                message: "Pruned history unavailable".to_string(),
+                data: None,
+                message: format!("Pruned history unavailable: {context}"),
+            },
+            RpcErr::LimitExceeded(context) => RpcErrorMetadata {
+                code: -32005,
+                data: None,
+                message: context,
             },
         }
     }
@@ -263,12 +303,12 @@ impl From<serde_json::Error> for RpcErr {
 }
 
 // TODO: Actually return different errors for each case
-// here we are returning a BadParams error
+// here we are returning a ServerError for every rejection
 impl From<MempoolError> for RpcErr {
     fn from(err: MempoolError) -> Self {
         match err {
             MempoolError::StoreError(err) => Self::Internal(err.to_string()),
-            other_err => Self::BadParams(other_err.to_string()),
+            other_err => Self::ServerError(other_err.to_string()),
         }
     }
 }
@@ -455,6 +495,72 @@ fn deserialize_params<'de, D: Deserializer<'de>>(
     deserializer.deserialize_option(ParamsVisitor)
 }
 
+/// Borrowing counterpart of [`deserialize_params`] for Auth-RPC requests whose body is
+/// still in scope, avoiding copying large parameter payloads (such as `engine_newPayload`)
+/// into intermediate `Box<RawValue>` buffers.
+fn deserialize_borrowed_params<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<&'de RawValue>>, D::Error> {
+    struct BorrowedParamsVisitor;
+
+    impl<'de> Visitor<'de> for BorrowedParamsVisitor {
+        type Value = Option<Vec<&'de RawValue>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("null or an array of params")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer
+                .deserialize_seq(CappedSeqVisitor {
+                    max: MAX_PARAMS,
+                    marker: PhantomData,
+                })
+                .map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(BorrowedParamsVisitor)
+}
+
+/// Borrowing counterpart of [`RpcRequest`] that keeps `params` pointing directly into the
+/// incoming HTTP body buffer until a handler either consumes them zero-copy or converts
+/// the request to an owned [`RpcRequest`].
+#[derive(Deserialize, Debug)]
+pub(crate) struct BorrowedRpcRequest<'a> {
+    pub id: RpcRequestId,
+    #[serde(borrow)]
+    pub jsonrpc: Cow<'a, str>,
+    #[serde(borrow)]
+    pub method: Cow<'a, str>,
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_params")]
+    pub params: Option<Vec<&'a RawValue>>,
+}
+
+impl BorrowedRpcRequest<'_> {
+    pub(crate) fn into_owned(self) -> RpcRequest {
+        RpcRequest {
+            id: self.id,
+            jsonrpc: self.jsonrpc.into_owned(),
+            method: self.method.into_owned(),
+            params: self
+                .params
+                .map(|params| params.into_iter().map(ToOwned::to_owned).collect()),
+        }
+    }
+}
+
 /// A parsed JSON-RPC 2.0 request.
 ///
 /// # Example
@@ -484,11 +590,10 @@ pub struct RpcRequest {
 
 impl RpcRequest {
     pub fn namespace(&self) -> Result<RpcNamespace, RpcErr> {
-        let mut parts = self.method.split('_');
-        let Some(namespace) = parts.next() else {
-            return Err(RpcErr::MethodNotFound(self.method.clone()));
-        };
-        resolve_namespace(namespace, self.method.clone())
+        // `split` yields at least one piece, the whole name when it has no `_`. The name
+        // is only copied for the error.
+        let prefix = self.method.split('_').next().unwrap_or_default();
+        RpcNamespace::from_prefix(prefix).ok_or_else(|| RpcErr::MethodNotFound(self.method.clone()))
     }
 
     pub fn new(method: &str, params: Option<Vec<Value>>) -> Self {

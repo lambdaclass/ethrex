@@ -1,0 +1,93 @@
+name: Miri
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/common/trie/**"
+      - "crates/common/rlp/**"
+      - "crates/common/types/**"
+      - "crates/common/crypto/keccak/**"
+      - "crates/common/Cargo.toml"
+      - "crates/common/crypto/Cargo.toml"
+      - "crates/guest-program-v2/crates/crypto/**"
+      - "crates/guest-program-v2/crates/primitives/**"
+      - "crates/guest-program-v2/Cargo.toml"
+      - "crates/guest-program-v2/Cargo.lock"
+      - "Cargo.lock"
+      - ".github/scripts/miri.sh"
+      - ".github/workflows/pr-main_miri.yaml"
+  pull_request:
+    branches: ["**"]
+    paths:
+      - "crates/common/trie/**"
+      - "crates/common/rlp/**"
+      - "crates/common/types/**"
+      - "crates/common/crypto/keccak/**"
+      - "crates/common/Cargo.toml"
+      - "crates/common/crypto/Cargo.toml"
+      - "crates/guest-program-v2/crates/crypto/**"
+      - "crates/guest-program-v2/crates/primitives/**"
+      - "crates/guest-program-v2/Cargo.toml"
+      - "crates/guest-program-v2/Cargo.lock"
+      - "Cargo.lock"
+      - ".github/scripts/miri.sh"
+      - ".github/workflows/pr-main_miri.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  # Pinned: Miri's checks change between nightlies. Bump deliberately.
+  MIRI_TOOLCHAIN: nightly-2026-11-30
+
+jobs:
+  miri:
+    # Runs the pure-Rust `unsafe` code of the crates marked `miri` in
+    # .github/unsafe-inventory.txt under Miri, with both Tree Borrows and Stacked
+    # Borrows. See .github/scripts/miri.sh for what runs and why.
+    name: Miri (${{ matrix.group }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Parallel jobs of about 6 minutes each from a cold cache. guest-keccak is
+        # guest-program-v2, a separate workspace with its own lockfile.
+        group: [trie, rlp-common, guest-keccak]
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust nightly with Miri
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MIRI_TOOLCHAIN }}
+          components: miri, rust-src
+
+      - name: Cache Miri build artifacts
+        uses: swatinem/rust-cache@v2.9.3
+        with:
+          key: miri-${{ env.MIRI_TOOLCHAIN }}-${{ matrix.group }}
+          workspaces: |
+            . -> target
+            crates/guest-program-v2 -> target
+
+      - name: Set up the Miri sysroots
+        run: |
+          cargo +"$MIRI_TOOLCHAIN" miri setup
+          cargo +"$MIRI_TOOLCHAIN" miri setup --target riscv64gc-unknown-linux-gnu
+
+      - name: Run Miri
+        env:
+          GROUP: ${{ matrix.group }}
+        run: bash .github/scripts/miri.sh "$GROUP"

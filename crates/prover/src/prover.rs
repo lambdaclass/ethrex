@@ -7,7 +7,7 @@ use ethrex_guest_program::input::ProgramInput;
 use serde::{Serialize, de::DeserializeOwned};
 use spawned_concurrency::{
     error::ActorError,
-    protocol,
+    protocol, send_handler,
     tasks::{Actor, ActorStart as _, Backend, Context, Handler, send_after},
 };
 use std::time::Duration;
@@ -206,6 +206,7 @@ where
 {
 }
 
+#[send_handler]
 impl<B, I> Handler<prover_protocol::Poll> for Prover<B, I>
 where
     B: ProverBackend + Send + Sync + 'static,
@@ -221,6 +222,7 @@ where
     }
 }
 
+#[send_handler]
 impl<B, I> Handler<prover_protocol::Abort> for Prover<B, I>
 where
     B: ProverBackend + Send + Sync + 'static,
@@ -271,14 +273,6 @@ where
         BackendType::ZisK => {
             use crate::backend::ZiskBackend;
             let prover: Prover<ZiskBackend, I> = Prover::new(ZiskBackend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
-        }
-        #[cfg(feature = "openvm")]
-        BackendType::OpenVM => {
-            use crate::backend::OpenVmBackend;
-            let prover: Prover<OpenVmBackend, I> = Prover::new(OpenVmBackend::new(), config);
             let actor_ref = prover.start_with_backend(Backend::Blocking);
             let _ = actor_ref.send(prover_protocol::Poll);
             actor_ref.join().await;

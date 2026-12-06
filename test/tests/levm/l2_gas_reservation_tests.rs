@@ -157,8 +157,10 @@ fn make_env(gas_limit: u64) -> Environment {
         fee_token: None,
         disable_balance_check: false,
         disable_nonce_check: false,
+        trace_eth_transfers: false,
         disable_gas_allowance_check: false,
         disable_sender_eoa_check: false,
+        disable_execution_gas_cap: false,
         is_system_call: false,
     }
 }
@@ -222,9 +224,8 @@ fn test_insufficient_gas_for_l1_fee_rejected() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                TxValidationError::L1GasReservationTooLow
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), TxValidationError::L1GasReservationTooLow)
         ),
         "Expected L1GasReservationTooLow, got {result:?}"
     );
@@ -545,9 +546,8 @@ fn test_eip7623_floor_plus_l1_gas_rejected_when_insufficient() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                TxValidationError::L1GasReservationTooLow
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), TxValidationError::L1GasReservationTooLow)
         ),
         "Expected L1GasReservationTooLow when gas_limit < floor + l1_gas, got {result:?}"
     );

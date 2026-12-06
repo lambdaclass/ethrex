@@ -1,22 +1,25 @@
 use crate::api::tables::{
-    ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BLOCK_NUMBERS,
-    BODIES, CANONICAL_BLOCK_HASHES, FULLSYNC_HEADERS, HEADERS, RECEIPTS_V2, STORAGE_FLATKEYVALUE,
-    STORAGE_TRIE_NODES, TRANSACTION_LOCATIONS,
+    ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BAD_BLOCKS,
+    BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA,
+    EXECUTION_WITNESSES, FULLSYNC_HEADERS, HEADERS, INVALID_CHAINS, MISC_VALUES, PENDING_BLOCKS,
+    RECEIPTS_V2, SNAP_STATE, STATE_HISTORY, STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
+    TRANSACTION_LOCATIONS,
 };
 use crate::api::{
-    PrefixResult, StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch,
-    tables::TABLES,
+    PinnedSliceResult, PrefixResult, StorageBackend, StorageLockedView, StorageReadView,
+    StorageWriteBatch, tables::TABLES,
 };
 use crate::error::StoreError;
 use rocksdb::DBWithThreadMode;
-use rocksdb::checkpoint::Checkpoint;
 use rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, MergeOperands, MultiThreaded, Options,
-    SnapshotWithThreadMode, WriteBatch,
+    BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, MergeOperands,
+    MultiThreaded, Options, ReadOptions, SnapshotWithThreadMode, WriteBatch, WriteOptions,
 };
 use std::collections::HashSet;
+use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 use tracing::{info, warn};
 
 use crate::store::tx_locations_merge;
@@ -25,6 +28,21 @@ use crate::store::tx_locations_merge;
 /// `num_levels` is 7 and we don't override it; a larger configured value would
 /// otherwise be silently undercounted.
 const ROCKSDB_NUM_LEVELS: usize = 7;
+
+/// Committed range deletes a column family may accumulate before it is flushed.
+///
+/// RocksDB keeps a memtable's range tombstones in their original form and fragments
+/// them against each other on reads, on flush and on WAL replay; overlapping ones
+/// fragment in quadratic time and memory. A column family that receives range deletes
+/// but few other writes never fills its write buffer, so nothing else flushes it, and
+/// the tombstones pile up until one of those passes runs out of memory. Replaying
+/// 2 000 overlapping range deletes from the WAL takes ~0.8 s and peaks at ~240 MB,
+/// quadrupling with every doubling; this many disjoint ones cost nothing noticeable.
+///
+/// RocksDB's own `memtable_max_range_deletions` would do this, but the Rust bindings
+/// cannot set it before open, and a memtable reads it only when it is created, so
+/// setting it afterwards never reaches a memtable that never fills.
+const MAX_RANGE_DELETES_BEFORE_FLUSH: u32 = 1_000;
 
 /// Adapter wrapping `tx_locations_merge` to match RocksDB's expected signature.
 fn tx_locations_merge_op(
@@ -35,14 +53,1638 @@ fn tx_locations_merge_op(
     tx_locations_merge(existing, operands)
 }
 
+/// How urgently a RocksDB batched read is needed. Speculative reads, which only warm the
+/// block cache, may hold at most half of the batched-read queue's capacity and threads, so a
+/// read something is waiting on always finds room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadLane {
+    /// A read whose caller needs the values.
+    Foreground,
+    /// A read that only warms the block cache.
+    Speculative,
+}
+
+/// Runs a RocksDB batched read (`batched_multi_get_cf_opt`) of `keys` keys without leaving an
+/// `io_uring` ring behind.
+///
+/// With `io_uring` enabled, RocksDB serves the file reads of a batched read through an
+/// `io_uring` instance it creates for the calling thread, on that thread's first batched read
+/// that misses the block cache. When the thread exits, the bundled RocksDB frees the instance's
+/// memory but never tears the ring down, so the ring's file descriptor and its locked kernel
+/// memory stay allocated until the process exits: every short-lived thread that issues a
+/// batched read leaks one ring. Point reads and iterators read with `pread` and create none.
+///
+/// So `batched` runs on the calling thread only when that thread is a batched-read thread or
+/// one of the bounded set of registered threads that live as long as the process (see
+/// [`batched_reads::reads_inline`]). On any other thread, a read of at most
+/// [`batched_reads::POINT_READ_KEYS`] keys is read with `point_reads`, which reads the keys one
+/// by one at a single point in time, without handing the read to another thread. A larger read
+/// is handed to the batched-read threads, and read with `point_reads` if none of them can be
+/// started.
+#[cfg(feature = "rocksdb-io-uring")]
+fn run_batched_read<R: Send>(
+    keys: usize,
+    lane: ReadLane,
+    batched: impl FnOnce() -> R + Send + Copy,
+    point_reads: impl FnOnce() -> R,
+) -> R {
+    match batched_read_route(keys) {
+        BatchedReadRoute::Inline => {
+            #[cfg(test)]
+            batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(lane));
+            batched()
+        }
+        BatchedReadRoute::PointReads => {
+            #[cfg(test)]
+            batched_reads::record_read_route(batched_reads::ObservedRoute::PointReads(lane));
+            point_reads()
+        }
+        BatchedReadRoute::Pool => {
+            batched_reads::POOL
+                .run(keys, lane, batched)
+                .unwrap_or_else(|| {
+                    #[cfg(test)]
+                    batched_reads::record_read_route(batched_reads::ObservedRoute::PointReads(
+                        lane,
+                    ));
+                    point_reads()
+                })
+        }
+    }
+}
+
+/// Where a batched read of `keys` keys runs; see [`run_batched_read`].
+#[cfg(feature = "rocksdb-io-uring")]
+enum BatchedReadRoute {
+    /// As one batch on the calling thread, which may keep an `io_uring` ring.
+    Inline,
+    /// With point reads on the calling thread.
+    PointReads,
+    /// As one batch on a batched-read thread, or with point reads if none can be started.
+    Pool,
+}
+
+#[cfg(feature = "rocksdb-io-uring")]
+fn batched_read_route(keys: usize) -> BatchedReadRoute {
+    #[cfg(test)]
+    if batched_reads::point_reads_forced() {
+        return BatchedReadRoute::PointReads;
+    }
+    if keys <= 1 {
+        BatchedReadRoute::PointReads
+    } else if batched_reads::reads_inline() {
+        BatchedReadRoute::Inline
+    } else if keys <= batched_reads::POINT_READ_KEYS {
+        BatchedReadRoute::PointReads
+    } else {
+        BatchedReadRoute::Pool
+    }
+}
+
+/// Hands `f` the values of a batched read of `keys` keys, one call per input index (delivery
+/// order across indices is unspecified and depends on the route), routed as [`run_batched_read`]
+/// routes a read: `pinned` reads them as one batch on the calling thread and passes `f` slices
+/// pinned in RocksDB, `point_reads` reads them one by one at a single point in time on the
+/// calling thread and passes `f` pinned slices too, and `owned` reads them as one batch on a
+/// batched-read thread, whose values are copied back for `f`, which always runs on the calling
+/// thread.
+#[cfg(feature = "rocksdb-io-uring")]
+fn deliver_batched_read(
+    keys: usize,
+    f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+    pinned: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
+    owned: impl FnOnce() -> Vec<Result<Option<Vec<u8>>, StoreError>> + Send + Copy,
+    point_reads: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
+) {
+    match batched_read_route(keys) {
+        BatchedReadRoute::Inline => {
+            #[cfg(test)]
+            batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(
+                ReadLane::Foreground,
+            ));
+            pinned(f)
+        }
+        BatchedReadRoute::PointReads => {
+            #[cfg(test)]
+            batched_reads::record_read_route(batched_reads::ObservedRoute::PointReads(
+                ReadLane::Foreground,
+            ));
+            point_reads(f)
+        }
+        BatchedReadRoute::Pool => {
+            match batched_reads::POOL.run(keys, ReadLane::Foreground, owned) {
+                Some(values) => {
+                    for (idx, value) in values.into_iter().enumerate() {
+                        match value {
+                            Ok(value) => f(idx, Ok(value.as_deref())),
+                            Err(e) => f(idx, Err(e)),
+                        }
+                    }
+                }
+                None => {
+                    #[cfg(test)]
+                    batched_reads::record_read_route(batched_reads::ObservedRoute::PointReads(
+                        ReadLane::Foreground,
+                    ));
+                    point_reads(f)
+                }
+            }
+        }
+    }
+}
+
+/// Without `io_uring`, the batch is read on the calling thread with pinned slices.
+#[cfg(not(feature = "rocksdb-io-uring"))]
+fn deliver_batched_read(
+    _keys: usize,
+    f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+    pinned: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
+    _owned: impl FnOnce() -> Vec<Result<Option<Vec<u8>>, StoreError>>,
+    point_reads: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
+) {
+    #[cfg(test)]
+    if batched_reads::point_reads_forced() {
+        batched_reads::record_read_route(batched_reads::ObservedRoute::PointReads(
+            ReadLane::Foreground,
+        ));
+        return point_reads(f);
+    }
+    #[cfg(test)]
+    batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(ReadLane::Foreground));
+    let _ = point_reads;
+    pinned(f)
+}
+
+/// Without `io_uring`, batched reads hold no per-thread resources, so they run on the calling
+/// thread.
+#[cfg(not(feature = "rocksdb-io-uring"))]
+fn run_batched_read<R>(
+    _keys: usize,
+    lane: ReadLane,
+    batched: impl FnOnce() -> R,
+    point_reads: impl FnOnce() -> R,
+) -> R {
+    #[cfg(test)]
+    if batched_reads::point_reads_forced() {
+        batched_reads::record_read_route(batched_reads::ObservedRoute::PointReads(lane));
+        return point_reads();
+    }
+    #[cfg(test)]
+    batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(lane));
+    let _ = lane;
+    let _ = point_reads;
+    batched()
+}
+
+/// Lets the calling thread run RocksDB batched reads itself instead of handing them to the
+/// batched-read threads. Only a thread that lives as long as the process may ask, since each
+/// one may keep an `io_uring` ring. At most `REGISTERED_THREADS` threads get the permission;
+/// returns whether this one has it.
+pub(crate) fn read_batches_on_this_thread() -> bool {
+    #[cfg(feature = "rocksdb-io-uring")]
+    {
+        batched_reads::register_this_thread()
+    }
+    #[cfg(not(feature = "rocksdb-io-uring"))]
+    {
+        true
+    }
+}
+
+/// The threads that run RocksDB batched reads for threads that may not keep an `io_uring`
+/// ring, and the bounded sets of threads that may run them themselves.
+#[cfg(any(test, feature = "rocksdb-io-uring"))]
+#[cfg_attr(not(feature = "rocksdb-io-uring"), allow(dead_code))]
+pub(crate) mod batched_reads {
+    use super::ReadLane;
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::sync_channel;
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
+
+    /// Threads of the batched-read pool.
+    pub(crate) const READ_THREADS: usize = 32;
+
+    /// Threads that live as long as the process and register to run batched reads themselves:
+    /// the store's up to 32 persistent `shard-read` threads (shared by flat-KV batch reads and
+    /// speculative trie-node warming).
+    pub(crate) const REGISTERED_THREADS: usize = 32;
+
+    /// Most keys a batched read on any other thread reads with point reads, on that thread.
+    /// Point reads read uncached keys one after another, while a batched read reads the blocks
+    /// it needs from one file at once: from a rayon worker with the page cache dropped, 2 keys
+    /// took about as long either way, but 4 to 16 keys took 1.7 to 3.3 times as long as handing
+    /// a batched read to the batched-read threads, which costs about 10 µs more for keys
+    /// already cached. Merkleization reads a single key per trie level for most accounts.
+    pub(crate) const POINT_READ_KEYS: usize = 2;
+
+    /// Most `io_uring` rings the process can hold for batched reads: one per thread that may
+    /// run them, plus the ring RocksDB's default file system leaks once per process when it
+    /// checks at start-up whether `io_uring` works.
+    #[cfg(test)]
+    pub(crate) const MAX_RINGS: usize = READ_THREADS + REGISTERED_THREADS + 1;
+
+    /// Most reads waiting for or running on the pool. Speculative reads get half.
+    const MAX_READS: usize = 4 * READ_THREADS;
+
+    /// Most keys among the reads waiting for or running on the pool. Speculative reads get
+    /// half. A larger read still runs once nothing else is outstanding.
+    const MAX_KEYS: usize = 1 << 16;
+
+    /// How long after failing to start any pool thread the next read tries again.
+    const START_RETRY: Duration = Duration::from_secs(1);
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    struct Queued {
+        job: Job,
+        keys: usize,
+        lane: ReadLane,
+    }
+
+    /// A running read's share of its pool's limits, given back when dropped, also when the read
+    /// panics.
+    struct Held {
+        pool: &'static ReadPool,
+        keys: usize,
+        lane: ReadLane,
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.pool.release(self.keys, self.lane);
+        }
+    }
+
+    struct State {
+        foreground: VecDeque<Queued>,
+        speculative: VecDeque<Queued>,
+        /// Reads waiting or running.
+        reads: usize,
+        /// Keys among the reads waiting or running.
+        keys: usize,
+        speculative_running: usize,
+    }
+
+    /// A fixed set of threads running batched reads from a bounded queue. Submitting a read
+    /// waits for room rather than running it on the caller, which could leave a ring behind.
+    pub(crate) struct ReadPool {
+        name: &'static str,
+        threads: usize,
+        max_reads: usize,
+        max_keys: usize,
+        state: Mutex<State>,
+        /// Signalled when a read is queued or a speculative read finishes.
+        work: Condvar,
+        /// Signalled when a read finishes.
+        room: Condvar,
+        started: AtomicUsize,
+        last_start: Mutex<Option<Instant>>,
+    }
+
+    pub(crate) static POOL: ReadPool =
+        ReadPool::new("rocksdb-read", READ_THREADS, MAX_READS, MAX_KEYS);
+
+    thread_local! {
+        /// Whether this thread runs batched reads itself: set on pool threads and on threads
+        /// that registered.
+        static READS_INLINE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    static REGISTERED: AtomicUsize = AtomicUsize::new(0);
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn claim(slots: &AtomicUsize, max: usize) -> bool {
+        slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+                (taken < max).then_some(taken + 1)
+            })
+            .is_ok()
+    }
+
+    /// Whether the calling thread runs batched reads itself: a pool thread or a registered
+    /// thread.
+    pub(crate) fn reads_inline() -> bool {
+        READS_INLINE.get() == Some(true)
+    }
+
+    pub(crate) fn register_this_thread() -> bool {
+        if READS_INLINE.get() == Some(true) {
+            return true;
+        }
+        let registered = claim(&REGISTERED, REGISTERED_THREADS);
+        if registered {
+            READS_INLINE.set(Some(true));
+        }
+        registered
+    }
+
+    impl ReadPool {
+        pub(crate) const fn new(
+            name: &'static str,
+            threads: usize,
+            max_reads: usize,
+            max_keys: usize,
+        ) -> Self {
+            Self {
+                name,
+                threads,
+                max_reads,
+                max_keys,
+                state: Mutex::new(State {
+                    foreground: VecDeque::new(),
+                    speculative: VecDeque::new(),
+                    reads: 0,
+                    keys: 0,
+                    speculative_running: 0,
+                }),
+                work: Condvar::new(),
+                room: Condvar::new(),
+                started: AtomicUsize::new(0),
+                last_start: Mutex::new(None),
+            }
+        }
+
+        /// Runs `read` of `keys` keys on one of the pool's threads and waits for its result.
+        /// A panic in `read` resumes on the caller. Returns `None`, without running `read`,
+        /// when no pool thread could be started.
+        pub(crate) fn run<R: Send>(
+            &'static self,
+            keys: usize,
+            lane: ReadLane,
+            read: impl FnOnce() -> R + Send + Copy,
+        ) -> Option<R> {
+            if !self.start() {
+                return None;
+            }
+            let (done, result) = sync_channel(1);
+            let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+                let held = Held {
+                    pool: self,
+                    keys,
+                    lane,
+                };
+                let outcome = catch_unwind(AssertUnwindSafe(read));
+                // Give back the read's share of the pool's limits before the caller sees the
+                // outcome, so that once `run` returns, the read no longer counts against them.
+                drop(held);
+                let _ = done.send(outcome);
+            });
+            // SAFETY: `job` may borrow from the caller's frame. This function returns only
+            // after `result.recv()` does, which happens once `job` has run `read` to completion
+            // and sent its outcome, or once `job` was dropped without running. In the second
+            // case nothing borrowed is touched either, because `read` is `Copy` and so owns
+            // nothing that runs code on drop. Either way `job` never uses a borrow after this
+            // function returns.
+            let job = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + '_>, Job>(job) };
+            self.submit(Queued { job, keys, lane });
+            match result.recv() {
+                Ok(Ok(value)) => Some(value),
+                Ok(Err(panic)) => resume_unwind(panic),
+                Err(_) => None,
+            }
+        }
+
+        /// Starts the pool's threads on first use. Returns whether at least one is running;
+        /// after a start that got none, the next attempt waits `START_RETRY`.
+        fn start(&'static self) -> bool {
+            if self.started.load(Ordering::Acquire) > 0 {
+                return true;
+            }
+            let mut last_start = lock(&self.last_start);
+            if self.started.load(Ordering::Acquire) > 0 {
+                return true;
+            }
+            if last_start.is_some_and(|at| at.elapsed() < START_RETRY) {
+                return false;
+            }
+            *last_start = Some(Instant::now());
+            for i in 0..self.threads {
+                let spawned = std::thread::Builder::new()
+                    .name(format!("{}-{i}", self.name))
+                    .spawn(move || self.serve());
+                if spawned.is_err() {
+                    break;
+                }
+                self.started.fetch_add(1, Ordering::Release);
+            }
+            self.started.load(Ordering::Acquire) > 0
+        }
+
+        /// Queues `queued`, first waiting until it fits within the pool's limits.
+        fn submit(&self, queued: Queued) {
+            let mut state = lock(&self.state);
+            while !self.admits(&state, queued.keys, queued.lane) {
+                state = self
+                    .room
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            state.reads += 1;
+            state.keys = state.keys.saturating_add(queued.keys);
+            #[cfg(test)]
+            record_read_route(ObservedRoute::Pooled(queued.lane));
+            match queued.lane {
+                ReadLane::Foreground => state.foreground.push_back(queued),
+                ReadLane::Speculative => state.speculative.push_back(queued),
+            }
+            drop(state);
+            self.work.notify_one();
+        }
+
+        /// Whether a read of `keys` keys in `lane` fits now: speculative reads may use half of
+        /// the read and key limits, and a read over the key limit fits once nothing else is
+        /// outstanding.
+        fn admits(&self, state: &State, keys: usize, lane: ReadLane) -> bool {
+            let share = match lane {
+                ReadLane::Foreground => 1,
+                ReadLane::Speculative => 2,
+            };
+            state.reads < (self.max_reads / share).max(1)
+                && (state.keys == 0 || state.keys.saturating_add(keys) <= self.max_keys / share)
+        }
+
+        /// A pool thread: runs foreground reads first, and speculative ones on at most half of
+        /// the pool's threads at a time.
+        fn serve(&'static self) {
+            READS_INLINE.set(Some(true));
+            let speculative_limit = (self.threads / 2).max(1);
+            let mut state = lock(&self.state);
+            loop {
+                let queued = if let Some(queued) = state.foreground.pop_front() {
+                    queued
+                } else if state.speculative_running < speculative_limit
+                    && let Some(queued) = state.speculative.pop_front()
+                {
+                    state.speculative_running += 1;
+                    queued
+                } else {
+                    state = self
+                        .work
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                };
+                drop(state);
+                // `job` catches a panic in its read and gives back its share of the limits;
+                // this keeps the thread serving even if a panic escaped it.
+                let _ = catch_unwind(AssertUnwindSafe(queued.job));
+                state = lock(&self.state);
+            }
+        }
+
+        /// Gives back the share of the pool's limits a read of `keys` keys in `lane` held.
+        fn release(&self, keys: usize, lane: ReadLane) {
+            let mut state = lock(&self.state);
+            state.reads -= 1;
+            state.keys = state.keys.saturating_sub(keys);
+            if lane == ReadLane::Speculative {
+                state.speculative_running -= 1;
+                self.work.notify_one();
+            }
+            drop(state);
+            self.room.notify_all();
+        }
+
+        #[cfg(test)]
+        pub(crate) fn outstanding_reads(&self) -> usize {
+            lock(&self.state).reads
+        }
+
+        /// The pool's threads, starting them if none runs yet.
+        #[cfg(test)]
+        pub(crate) fn started_threads(&'static self) -> usize {
+            self.start();
+            self.started.load(Ordering::Acquire)
+        }
+    }
+
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ObservedRoute {
+        Inline(ReadLane),
+        PointReads(ReadLane),
+        Pooled(ReadLane),
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static POINT_READS_FORCED: Cell<bool> = const { Cell::new(false) };
+        static BETWEEN_POINT_READS_HOOK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        static OBSERVE_ROUTE: Cell<bool> = const { Cell::new(false) };
+        static LAST_OBSERVED_ROUTE: Cell<Option<ObservedRoute>> = const { Cell::new(None) };
+    }
+
+    /// Scoped, thread-bound (`!Send`) opt-in guard for observing batch dispatch routes/lanes
+    /// on the current thread. Restores the prior observation state on drop so nested guards
+    /// preserve outer state and non-observing threads never accumulate stale values.
+    #[cfg(test)]
+    pub(crate) struct ObserveRouteGuard {
+        prev_observe: bool,
+        prev_route: Option<ObservedRoute>,
+        _not_send: std::marker::PhantomData<*const ()>,
+    }
+
+    #[cfg(test)]
+    impl ObserveRouteGuard {
+        pub(crate) fn enter() -> Self {
+            let prev_observe = OBSERVE_ROUTE.replace(true);
+            let prev_route = LAST_OBSERVED_ROUTE.replace(None);
+            Self {
+                prev_observe,
+                prev_route,
+                _not_send: std::marker::PhantomData,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for ObserveRouteGuard {
+        fn drop(&mut self) {
+            OBSERVE_ROUTE.set(self.prev_observe);
+            LAST_OBSERVED_ROUTE.set(self.prev_route);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_read_route(route: ObservedRoute) {
+        if OBSERVE_ROUTE.get() {
+            LAST_OBSERVED_ROUTE.set(Some(route));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_observed_route() -> Option<ObservedRoute> {
+        LAST_OBSERVED_ROUTE.take()
+    }
+
+    /// Whether this test thread reads batches with point reads, as if no pool thread could be
+    /// started.
+    #[cfg(test)]
+    pub(crate) fn point_reads_forced() -> bool {
+        POINT_READS_FORCED.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_point_reads(forced: bool) {
+        POINT_READS_FORCED.set(forced);
+    }
+
+    /// Installs (or clears) a one-shot hook that runs immediately before the second key of a
+    /// multi-key point-read fallback, letting tests inject a deterministic mid-batch commit
+    /// across `multi_get`, `multi_get_pinned_with`, and `warm_multi_get`.
+    #[cfg(test)]
+    pub(crate) fn set_between_point_reads_hook(hook: Option<Box<dyn FnOnce()>>) {
+        BETWEEN_POINT_READS_HOOK.set(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_between_point_reads_hook() {
+        if let Some(hook) = BETWEEN_POINT_READS_HOOK.take() {
+            hook();
+        }
+    }
+}
+
+/// Process-wide default `ReadOptions` reused across all non-snapshot point and batched reads,
+/// avoiding a C++ `rocksdb_readoptions_t` heap allocation + free on every RocksDB read.
+static DEFAULT_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(ReadOptions::default);
+
+/// Process-wide `ReadOptions` for `warm_multi_get`, enabling `async_io` under `rocksdb-io-uring`.
+static WARM_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(|| {
+    #[cfg_attr(not(feature = "rocksdb-io-uring"), expect(unused_mut))]
+    let mut read_opts = ReadOptions::default();
+    // The warm path is the only batched read that asks for async I/O.
+    #[cfg(feature = "rocksdb-io-uring")]
+    read_opts.set_async_io(true);
+    read_opts
+});
+
+/// Process-wide default `WriteOptions` reused across commits, avoiding per-commit C++
+/// `rocksdb_writeoptions_t` allocation + free.
+static DEFAULT_WRITE_OPTS: LazyLock<WriteOptions> = LazyLock::new(WriteOptions::default);
+
+/// Column families pre-resolved at DB open time, ordered with the hottest state/trie tables first.
+const CACHED_TABLES: [&str; 22] = [
+    STORAGE_FLATKEYVALUE,
+    ACCOUNT_FLATKEYVALUE,
+    STORAGE_TRIE_NODES,
+    ACCOUNT_TRIE_NODES,
+    ACCOUNT_CODES,
+    ACCOUNT_CODE_METADATA,
+    HEADERS,
+    CANONICAL_BLOCK_HASHES,
+    BODIES,
+    BLOCK_NUMBERS,
+    RECEIPTS_V2,
+    TRANSACTION_LOCATIONS,
+    STATE_HISTORY,
+    MISC_VALUES,
+    CHAIN_DATA,
+    BLOCK_ACCESS_LISTS,
+    EXECUTION_WITNESSES,
+    PENDING_BLOCKS,
+    SNAP_STATE,
+    INVALID_CHAINS,
+    FULLSYNC_HEADERS,
+    BAD_BLOCKS,
+];
+
+#[inline]
+fn cached_table_index(table: &str) -> Option<usize> {
+    match table {
+        STORAGE_FLATKEYVALUE => Some(0),
+        ACCOUNT_FLATKEYVALUE => Some(1),
+        STORAGE_TRIE_NODES => Some(2),
+        ACCOUNT_TRIE_NODES => Some(3),
+        ACCOUNT_CODES => Some(4),
+        ACCOUNT_CODE_METADATA => Some(5),
+        HEADERS => Some(6),
+        CANONICAL_BLOCK_HASHES => Some(7),
+        BODIES => Some(8),
+        BLOCK_NUMBERS => Some(9),
+        RECEIPTS_V2 => Some(10),
+        TRANSACTION_LOCATIONS => Some(11),
+        STATE_HISTORY => Some(12),
+        MISC_VALUES => Some(13),
+        CHAIN_DATA => Some(14),
+        BLOCK_ACCESS_LISTS => Some(15),
+        EXECUTION_WITNESSES => Some(16),
+        PENDING_BLOCKS => Some(17),
+        SNAP_STATE => Some(18),
+        INVALID_CHAINS => Some(19),
+        FULLSYNC_HEADERS => Some(20),
+        BAD_BLOCKS => Some(21),
+        _ => None,
+    }
+}
+
+mod db_handle {
+    use super::{CACHED_TABLES, cached_table_index};
+    use rocksdb::checkpoint::Checkpoint;
+    use rocksdb::{
+        AsColumnFamilyRef, BoundColumnFamily, DBIteratorWithThreadMode, DBPinnableSlice,
+        DBWithThreadMode, FlushOptions, IteratorMode, MultiThreaded, ReadOptions,
+        SnapshotWithThreadMode, WriteBatch, WriteOptions,
+    };
+    use std::mem::ManuallyDrop;
+    use std::sync::Arc;
+
+    /// Borrowed or dynamically looked-up column family handle, lifetime-bound to `&'a RocksDBHandle`.
+    ///
+    /// All standard `TABLES` hit `Cached`, avoiding RocksDB's internal `RwLock::read()`,
+    /// map lookup, and `Arc<BoundColumnFamily>` refcount bounces on every read and write.
+    /// Shortening the inner `BoundColumnFamily` lifetime to `'a` prevents callers from cloning
+    /// a handle that could outlive the borrowed DB.
+    pub(super) enum CfHandle<'a> {
+        Cached(&'a Arc<BoundColumnFamily<'a>>),
+        Dynamic(Arc<BoundColumnFamily<'a>>),
+    }
+
+    impl<'a> CfHandle<'a> {
+        #[inline]
+        pub(super) fn as_cf(&self) -> &Arc<BoundColumnFamily<'a>> {
+            match self {
+                Self::Cached(cf) => cf,
+                Self::Dynamic(cf) => cf,
+            }
+        }
+    }
+
+    /// Owns the RocksDB instance together with pre-resolved column family handles for all
+    /// `CACHED_TABLES`, guaranteeing handles are dropped before the underlying DB and
+    /// cancelling background work when the last `Arc<RocksDBHandle>` is dropped.
+    ///
+    /// Encapsulated in its own module with narrow methods so callers cannot invoke `create_cf`
+    /// or raw `drop_cf` on cached column families and leave stale handles or cached misses.
+    pub(super) struct RocksDBHandle {
+        /// Owning raw pointer from `Box::into_raw` so `cfs` can borrow it for `'static`
+        /// while preserving deallocation provenance for `Box::from_raw` in `Drop`.
+        db: *mut DBWithThreadMode<MultiThreaded>,
+        /// Pre-resolved handles for `CACHED_TABLES`; dropped before `db` in `Drop`.
+        cfs: ManuallyDrop<[Option<Arc<BoundColumnFamily<'static>>>; CACHED_TABLES.len()]>,
+        /// Per-DB test counters tracking actual RocksDB copying point reads (`get_cf_opt`),
+        /// zero-copy pinned point reads (`get_pinned_cf_opt`), and native
+        /// `batched_multi_get_cf_opt` calls.
+        #[cfg(test)]
+        copying_point_read_calls: std::sync::atomic::AtomicUsize,
+        #[cfg(test)]
+        pinned_point_read_calls: std::sync::atomic::AtomicUsize,
+        #[cfg(test)]
+        native_multi_get_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    // SAFETY: `db` uniquely owns a heap-allocated `DBWithThreadMode<MultiThreaded>` (which is
+    // `Send + Sync`) and `cfs` only holds `Arc<BoundColumnFamily>` handles (`Send + Sync`)
+    // dropped before `db` in `Drop`.
+    unsafe impl Send for RocksDBHandle {}
+    unsafe impl Sync for RocksDBHandle {}
+
+    impl RocksDBHandle {
+        pub(super) fn new(db: DBWithThreadMode<MultiThreaded>) -> Self {
+            let db = Box::into_raw(Box::new(db));
+            // SAFETY: `db` stays alive at this stable heap address until `RocksDBHandle::drop`
+            // drops `cfs` first and then reclaims `db` via `Box::from_raw`.
+            let db_ref: &'static DBWithThreadMode<MultiThreaded> = unsafe { &*db };
+            let cfs =
+                ManuallyDrop::new(std::array::from_fn(|i| db_ref.cf_handle(CACHED_TABLES[i])));
+            Self {
+                db,
+                cfs,
+                #[cfg(test)]
+                copying_point_read_calls: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                pinned_point_read_calls: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                native_multi_get_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        /// Returns and resets `(copying_point_reads, pinned_point_reads, native_multi_gets)`.
+        #[cfg(test)]
+        pub(super) fn take_read_counts(&self) -> (usize, usize, usize) {
+            (
+                self.copying_point_read_calls
+                    .swap(0, std::sync::atomic::Ordering::AcqRel),
+                self.pinned_point_read_calls
+                    .swap(0, std::sync::atomic::Ordering::AcqRel),
+                self.native_multi_get_calls
+                    .swap(0, std::sync::atomic::Ordering::AcqRel),
+            )
+        }
+
+        #[inline]
+        fn db(&self) -> &DBWithThreadMode<MultiThreaded> {
+            // SAFETY: `self.db` remains valid until `Drop`.
+            unsafe { &*self.db }
+        }
+
+        #[cfg(test)]
+        #[inline]
+        pub(super) fn raw_db(&self) -> &DBWithThreadMode<MultiThreaded> {
+            self.db()
+        }
+
+        #[inline]
+        pub(super) fn cf_handle_fast(&self, table: &str) -> Option<CfHandle<'_>> {
+            if let Some(idx) = cached_table_index(table) {
+                return self.cfs[idx].as_ref().map(CfHandle::Cached);
+            }
+            self.db().cf_handle(table).map(CfHandle::Dynamic)
+        }
+
+        #[inline]
+        pub(super) fn cf_handle_owned(&self, table: &str) -> Option<Arc<BoundColumnFamily<'_>>> {
+            self.db().cf_handle(table)
+        }
+
+        /// Drops a non-cached obsolete column family. Refuses any table in `CACHED_TABLES`
+        /// so the pre-resolved handle cache can never become stale.
+        pub(super) fn drop_obsolete_cf(&self, cf_name: &str) -> Result<(), super::StoreError> {
+            if cached_table_index(cf_name).is_some() {
+                return Err(super::StoreError::Custom(format!(
+                    "refusing to drop cached column family '{cf_name}'"
+                )));
+            }
+            self.db()
+                .drop_cf(cf_name)
+                .map_err(|e| super::StoreError::Custom(e.to_string()))
+        }
+
+        #[inline]
+        pub(super) fn snapshot(
+            &self,
+        ) -> SnapshotWithThreadMode<'_, DBWithThreadMode<MultiThreaded>> {
+            self.db().snapshot()
+        }
+
+        #[inline]
+        pub(super) fn get_cf_opt<K: AsRef<[u8]>>(
+            &self,
+            cf: &impl AsColumnFamilyRef,
+            key: K,
+            readopts: &ReadOptions,
+        ) -> Result<Option<Vec<u8>>, rocksdb::Error> {
+            #[cfg(test)]
+            self.copying_point_read_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.db().get_cf_opt(cf, key, readopts)
+        }
+
+        #[inline]
+        pub(super) fn get_pinned_cf_opt<K: AsRef<[u8]>>(
+            &self,
+            cf: &impl AsColumnFamilyRef,
+            key: K,
+            readopts: &ReadOptions,
+        ) -> Result<Option<DBPinnableSlice<'_>>, rocksdb::Error> {
+            #[cfg(test)]
+            self.pinned_point_read_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.db().get_pinned_cf_opt(cf, key, readopts)
+        }
+
+        #[inline]
+        pub(super) fn batched_multi_get_cf_opt<'a, K, I>(
+            &'a self,
+            cf: &impl AsColumnFamilyRef,
+            keys: I,
+            sorted_input: bool,
+            readopts: &ReadOptions,
+        ) -> Vec<Result<Option<DBPinnableSlice<'a>>, rocksdb::Error>>
+        where
+            K: AsRef<[u8]> + 'a + ?Sized,
+            I: IntoIterator<Item = &'a K>,
+        {
+            #[cfg(test)]
+            self.native_multi_get_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.db()
+                .batched_multi_get_cf_opt(cf, keys, sorted_input, readopts)
+        }
+
+        #[inline]
+        pub(super) fn iterator_cf<'a>(
+            &'a self,
+            cf: &impl AsColumnFamilyRef,
+            mode: IteratorMode,
+        ) -> DBIteratorWithThreadMode<'a, DBWithThreadMode<MultiThreaded>> {
+            self.db().iterator_cf(cf, mode)
+        }
+
+        #[inline]
+        pub(super) fn prefix_iterator_cf<'a, P: AsRef<[u8]>>(
+            &'a self,
+            cf: &impl AsColumnFamilyRef,
+            prefix: P,
+        ) -> DBIteratorWithThreadMode<'a, DBWithThreadMode<MultiThreaded>> {
+            self.db().prefix_iterator_cf(cf, prefix)
+        }
+
+        #[inline]
+        pub(super) fn write_opt(
+            &self,
+            batch: WriteBatch,
+            writeopts: &WriteOptions,
+        ) -> Result<(), rocksdb::Error> {
+            self.db().write_opt(batch, writeopts)
+        }
+
+        #[inline]
+        pub(super) fn flush_cf(&self, cf: &impl AsColumnFamilyRef) -> Result<(), rocksdb::Error> {
+            self.db().flush_cf(cf)
+        }
+
+        #[inline]
+        pub(super) fn flush_cf_opt(
+            &self,
+            cf: &impl AsColumnFamilyRef,
+            flushopts: &FlushOptions,
+        ) -> Result<(), rocksdb::Error> {
+            self.db().flush_cf_opt(cf, flushopts)
+        }
+
+        #[inline]
+        pub(super) fn flush_wal(&self, sync: bool) -> Result<(), rocksdb::Error> {
+            self.db().flush_wal(sync)
+        }
+
+        #[inline]
+        pub(super) fn property_int_value(&self, name: &str) -> Result<Option<u64>, rocksdb::Error> {
+            self.db().property_int_value(name)
+        }
+
+        #[inline]
+        pub(super) fn property_int_value_cf(
+            &self,
+            cf: &impl AsColumnFamilyRef,
+            name: &str,
+        ) -> Result<Option<u64>, rocksdb::Error> {
+            self.db().property_int_value_cf(cf, name)
+        }
+
+        #[inline]
+        pub(super) fn checkpoint(&self) -> Result<Checkpoint<'_>, rocksdb::Error> {
+            Checkpoint::new(self.db())
+        }
+    }
+
+    impl Drop for RocksDBHandle {
+        fn drop(&mut self) {
+            // SAFETY: `cfs` borrow `db`, so they are dropped first; `db` was allocated via
+            // `Box::into_raw` in `RocksDBHandle::new` and is reclaimed only here. Stop background
+            // threads before closing the DB (see https://github.com/facebook/rocksdb/issues/11349).
+            unsafe {
+                ManuallyDrop::drop(&mut self.cfs);
+                let db = Box::from_raw(self.db);
+                db.cancel_all_background_work(true);
+                drop(db);
+            }
+        }
+    }
+}
+
+use db_handle::{CfHandle, RocksDBHandle};
+
+/// Result of scanning a non-empty key slice for lexicographic order and uniqueness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyOrder {
+    /// Every element equals `keys[0]` (including `keys.len() == 1`): resolve with a single point
+    /// read and fan out to `0..keys.len()`, avoiding MultiGet FFI arrays and sort/scatter buffers.
+    SingleDistinct,
+    /// Strictly increasing with `keys.len() >= 2`: already sorted and duplicate-free
+    /// (`sorted_input = true` directly).
+    SortedUnique,
+    /// Unsorted and/or contains duplicates across `>= 2` distinct keys: sort & deduplicate before
+    /// calling RocksDB.
+    NeedsSortOrDedup,
+}
+
+#[inline]
+fn classify_key_order(keys: &[&[u8]]) -> KeyOrder {
+    let Some((&first, rest)) = keys.split_first() else {
+        return KeyOrder::SortedUnique;
+    };
+    if rest.is_empty() {
+        return KeyOrder::SingleDistinct;
+    }
+    let mut prev = first;
+    let mut strictly_increasing = true;
+    let mut all_equal = true;
+    for &key in rest {
+        if key != first {
+            all_equal = false;
+        }
+        if prev >= key {
+            strictly_increasing = false;
+        }
+        if !all_equal && !strictly_increasing {
+            return KeyOrder::NeedsSortOrDedup;
+        }
+        prev = key;
+    }
+    if all_equal {
+        KeyOrder::SingleDistinct
+    } else {
+        KeyOrder::SortedUnique
+    }
+}
+
+/// Resolves a batch whose keys are all identical (`count >= 1`) with a single point read,
+/// bypassing native MultiGet FFI arrays and sort/scatter allocations.
+fn multi_get_single_distinct(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    table: &'static str,
+    key: &[u8],
+    count: usize,
+    read_opts: &ReadOptions,
+) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+    if count == 0 {
+        return Vec::new();
+    }
+    match db.get_cf_opt(cf, key, read_opts) {
+        Ok(val) => {
+            let mut out = Vec::with_capacity(count);
+            for _ in 1..count {
+                out.push(Ok(val.clone()));
+            }
+            out.push(Ok(val));
+            out
+        }
+        Err(e) => {
+            let msg = format!("multi_get {table}: {e}");
+            let mut out = Vec::with_capacity(count);
+            for _ in 1..count {
+                out.push(Err(StoreError::Custom(msg.clone())));
+            }
+            out.push(Err(StoreError::Custom(msg)));
+            out
+        }
+    }
+}
+
+/// Resolves a pinned batch whose keys are all identical (`count >= 1`) with a single pinned
+/// point read, delivering the borrowed slice to every index `0..count`.
+fn multi_get_pinned_single_distinct(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    table: &'static str,
+    key: &[u8],
+    count: usize,
+    read_opts: &ReadOptions,
+    f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+) {
+    if count == 0 {
+        return;
+    }
+    match db.get_pinned_cf_opt(cf, key, read_opts) {
+        Ok(value) => {
+            let slice = value.as_deref();
+            for idx in 0..count {
+                f(idx, Ok(slice));
+            }
+        }
+        Err(e) => {
+            let msg = format!("multi_get {table}: {e}");
+            for idx in 1..count {
+                f(idx - 1, Err(StoreError::Custom(msg.clone())));
+            }
+            f(count - 1, Err(StoreError::Custom(msg)));
+        }
+    }
+}
+
+/// Sorted, deduplicated view of an unsorted or duplicate-containing key slice.
+///
+/// Built inside the admitted read worker so callers waiting on the read pool hold zero scratch
+/// buffers. When every key in `keys` is distinct, only `order` is allocated (`run_ends` remains
+/// empty and no separate unique-key buffer is allocated). When duplicates exist, `run_ends`
+/// stores the exclusive end offset in `order` for each unique key run so `unique_keys_iter()`
+/// yields each distinct key once in sorted order and maps it back to every original index in
+/// `order[run_start..run_ends[u]]`.
+struct SortedBatchKeys<'a> {
+    keys: &'a [&'a [u8]],
+    order: Vec<usize>,
+    run_ends: Vec<usize>,
+}
+
+impl<'a> SortedBatchKeys<'a> {
+    fn from_keys(keys: &'a [&'a [u8]]) -> Self {
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|&a, &b| keys[a].cmp(keys[b]));
+
+        let has_dups = order.windows(2).any(|w| keys[w[0]] == keys[w[1]]);
+        let run_ends = if !has_dups {
+            Vec::new()
+        } else {
+            let mut ends: Vec<usize> = Vec::with_capacity(order.len());
+            for pos in 0..order.len() {
+                if pos > 0 && keys[order[pos]] == keys[order[pos - 1]] {
+                    if let Some(end) = ends.last_mut() {
+                        *end = pos + 1;
+                    }
+                } else {
+                    ends.push(pos + 1);
+                }
+            }
+            ends
+        };
+        Self {
+            keys,
+            order,
+            run_ends,
+        }
+    }
+
+    #[inline]
+    fn unique_len(&self) -> usize {
+        if self.run_ends.is_empty() {
+            self.order.len()
+        } else {
+            self.run_ends.len()
+        }
+    }
+
+    #[inline]
+    fn unique_keys_iter(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + '_ {
+        let keys = self.keys;
+        let order = &self.order;
+        let run_ends = &self.run_ends;
+        (0..self.unique_len()).map(move |u_idx| {
+            let order_pos = if run_ends.is_empty() {
+                u_idx
+            } else if u_idx == 0 {
+                0
+            } else {
+                run_ends[u_idx - 1]
+            };
+            keys[order[order_pos]]
+        })
+    }
+
+    #[inline]
+    fn for_each_original_index(&self, unique_idx: usize, mut f: impl FnMut(usize)) {
+        if self.run_ends.is_empty() {
+            f(self.order[unique_idx]);
+            return;
+        }
+        let start = if unique_idx == 0 {
+            0
+        } else {
+            self.run_ends[unique_idx - 1]
+        };
+        let end = self.run_ends[unique_idx];
+        for &orig_idx in &self.order[start..end] {
+            f(orig_idx);
+        }
+    }
+
+    #[inline]
+    fn multiplicity(&self, unique_idx: usize) -> usize {
+        if self.run_ends.is_empty() {
+            return 1;
+        }
+        let start = if unique_idx == 0 {
+            0
+        } else {
+            self.run_ends[unique_idx - 1]
+        };
+        self.run_ends[unique_idx] - start
+    }
+
+    #[inline]
+    fn new_owned_output(&self) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+        (0..self.keys.len()).map(|_| Ok(None)).collect()
+    }
+
+    #[inline]
+    fn scatter_one(
+        &self,
+        out: &mut [Result<Option<Vec<u8>>, StoreError>],
+        u_idx: usize,
+        res: Result<Option<Vec<u8>>, StoreError>,
+    ) {
+        if self.run_ends.is_empty() {
+            out[self.order[u_idx]] = res;
+            return;
+        }
+        let start = if u_idx == 0 {
+            0
+        } else {
+            self.run_ends[u_idx - 1]
+        };
+        let indices = &self.order[start..self.run_ends[u_idx]];
+        if let Some((&last, rest)) = indices.split_last() {
+            match res {
+                Ok(val) => {
+                    for &idx in rest {
+                        out[idx] = Ok(val.clone());
+                    }
+                    out[last] = Ok(val);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    for &idx in rest {
+                        out[idx] = Err(StoreError::Custom(msg.clone()));
+                    }
+                    out[last] = Err(err);
+                }
+            }
+        }
+    }
+
+    fn scatter_owned_iter(
+        &self,
+        unique_results: impl IntoIterator<Item = Result<Option<Vec<u8>>, StoreError>>,
+    ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+        let mut out = self.new_owned_output();
+        let mut delivered = 0usize;
+        for (u_idx, res) in unique_results.into_iter().enumerate() {
+            self.scatter_one(&mut out, u_idx, res);
+            delivered += 1;
+        }
+        debug_assert_eq!(delivered, self.unique_len());
+        if delivered < self.unique_len() {
+            for u_idx in delivered..self.unique_len() {
+                self.scatter_one(
+                    &mut out,
+                    u_idx,
+                    Err(StoreError::Custom(
+                        "missing deduplicated multi_get result".to_string(),
+                    )),
+                );
+            }
+        }
+        out
+    }
+}
+
+/// Shared point-read fallback across `warm_multi_get`, `multi_get`, and `multi_get_pinned_with`.
+///
+/// Binds a single RocksDB snapshot when `snapshot_for_point_reads && keys.len() > 1` so live
+/// multi-key fallbacks cannot straddle a concurrent commit; snapshot views already bind
+/// `read_opts` to their snapshot.
+fn point_read_keys_pinned_with<'k>(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    keys: impl ExactSizeIterator<Item = &'k [u8]>,
+    read_opts: &ReadOptions,
+    snapshot_for_point_reads: bool,
+    mut on_result: impl FnMut(usize, Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error>),
+) {
+    if snapshot_for_point_reads && keys.len() > 1 {
+        let snapshot = db.snapshot();
+        let mut snapshot_opts = ReadOptions::default();
+        snapshot_opts.set_snapshot(&snapshot);
+        for (idx, key) in keys.enumerate() {
+            #[cfg(test)]
+            if idx == 1 {
+                batched_reads::run_between_point_reads_hook();
+            }
+            on_result(idx, db.get_pinned_cf_opt(cf, key, &snapshot_opts));
+        }
+    } else {
+        for (idx, key) in keys.enumerate() {
+            #[cfg(test)]
+            if idx == 1 {
+                batched_reads::run_between_point_reads_hook();
+            }
+            on_result(idx, db.get_pinned_cf_opt(cf, key, read_opts));
+        }
+    }
+}
+
+/// Like [`point_read_keys_pinned_with`], polling `should_stop` before each point read and
+/// returning `false` if stopped early.
+fn point_read_keys_pinned_until<'k>(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    keys: impl ExactSizeIterator<Item = &'k [u8]>,
+    read_opts: &ReadOptions,
+    snapshot_for_point_reads: bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
+    mut on_result: impl FnMut(usize, Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error>),
+) -> bool {
+    if snapshot_for_point_reads && keys.len() > 1 {
+        let snapshot = db.snapshot();
+        let mut snapshot_opts = ReadOptions::default();
+        snapshot_opts.set_snapshot(&snapshot);
+        for (idx, key) in keys.enumerate() {
+            if should_stop() {
+                return false;
+            }
+            #[cfg(test)]
+            if idx == 1 {
+                batched_reads::run_between_point_reads_hook();
+            }
+            on_result(idx, db.get_pinned_cf_opt(cf, key, &snapshot_opts));
+        }
+    } else {
+        for (idx, key) in keys.enumerate() {
+            if should_stop() {
+                return false;
+            }
+            #[cfg(test)]
+            if idx == 1 {
+                batched_reads::run_between_point_reads_hook();
+            }
+            on_result(idx, db.get_pinned_cf_opt(cf, key, read_opts));
+        }
+    }
+    !should_stop()
+}
+
+/// Shared implementation for `StorageReadView::warm_multi_get` on both live and snapshot views.
+///
+/// Always uses pinned reads on the speculative lane (or a single pinned point read for
+/// `KeyOrder::SingleDistinct`), avoiding `Vec<u8>` value copies and duplicate clones, and polls
+/// `should_stop` before starting and between point reads in fallback mode.
+fn warm_multi_get_impl(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    keys: &[&[u8]],
+    batched_read_opts: &ReadOptions,
+    point_read_opts: &ReadOptions,
+    snapshot_for_point_reads: bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> (usize, bool) {
+    if should_stop() {
+        return (0, false);
+    }
+    match classify_key_order(keys) {
+        KeyOrder::SingleDistinct => match db.get_pinned_cf_opt(cf, keys[0], point_read_opts) {
+            Ok(Some(_)) => (keys.len(), true),
+            Ok(None) => (0, true),
+            Err(_) => (0, false),
+        },
+        KeyOrder::SortedUnique => run_batched_read(
+            keys.len(),
+            ReadLane::Speculative,
+            || {
+                if should_stop() {
+                    return (0, false);
+                }
+                let mut hits = 0usize;
+                let mut all_ok = true;
+                for res in
+                    db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
+                {
+                    match res {
+                        Ok(Some(_)) => hits += 1,
+                        Ok(None) => {}
+                        Err(_) => all_ok = false,
+                    }
+                }
+                (hits, all_ok)
+            },
+            || {
+                let mut hits = 0usize;
+                let mut all_ok = true;
+                let finished = point_read_keys_pinned_until(
+                    db,
+                    cf,
+                    keys.iter().copied(),
+                    point_read_opts,
+                    snapshot_for_point_reads,
+                    should_stop,
+                    |_, res| match res {
+                        Ok(Some(_)) => hits += 1,
+                        Ok(None) => {}
+                        Err(_) => all_ok = false,
+                    },
+                );
+                (hits, all_ok && finished)
+            },
+        ),
+        KeyOrder::NeedsSortOrDedup => run_batched_read(
+            keys.len(),
+            ReadLane::Speculative,
+            || {
+                if should_stop() {
+                    return (0, false);
+                }
+                let sorted = SortedBatchKeys::from_keys(keys);
+                let mut hits = 0usize;
+                let mut all_ok = true;
+                for (u_idx, res) in db
+                    .batched_multi_get_cf_opt(
+                        cf,
+                        sorted.unique_keys_iter(),
+                        true,
+                        batched_read_opts,
+                    )
+                    .into_iter()
+                    .enumerate()
+                {
+                    match res {
+                        Ok(Some(_)) => hits += sorted.multiplicity(u_idx),
+                        Ok(None) => {}
+                        Err(_) => all_ok = false,
+                    }
+                }
+                (hits, all_ok)
+            },
+            || {
+                let sorted = SortedBatchKeys::from_keys(keys);
+                let mut hits = 0usize;
+                let mut all_ok = true;
+                let finished = point_read_keys_pinned_until(
+                    db,
+                    cf,
+                    sorted.unique_keys_iter(),
+                    point_read_opts,
+                    snapshot_for_point_reads,
+                    should_stop,
+                    |u_idx, res| match res {
+                        Ok(Some(_)) => hits += sorted.multiplicity(u_idx),
+                        Ok(None) => {}
+                        Err(_) => all_ok = false,
+                    },
+                );
+                (hits, all_ok && finished)
+            },
+        ),
+    }
+}
+
+/// Runs a foreground copying `multi_get` over `keys` (assumed strictly sorted and unique).
+fn multi_get_sorted_unique(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    table: &'static str,
+    keys: &[&[u8]],
+    read_opts: &ReadOptions,
+    snapshot_for_point_reads: bool,
+) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+    let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
+    run_batched_read(
+        keys.len(),
+        ReadLane::Foreground,
+        || {
+            db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+                .into_iter()
+                .map(|res| {
+                    res.map(|opt| opt.map(|slice| slice.to_vec()))
+                        .map_err(error)
+                })
+                .collect()
+        },
+        || {
+            let mut out = Vec::with_capacity(keys.len());
+            point_read_keys_pinned_with(
+                db,
+                cf,
+                keys.iter().copied(),
+                read_opts,
+                snapshot_for_point_reads,
+                |_, res| {
+                    out.push(
+                        res.map(|opt| opt.map(|slice| slice.to_vec()))
+                            .map_err(error),
+                    );
+                },
+            );
+            out
+        },
+    )
+}
+
+/// Runs a foreground copying `multi_get` over unsorted or duplicate-containing `keys`.
+/// Sorting and deduplication run inside the admitted read worker so callers waiting on the
+/// read pool hold no scratch buffers.
+fn multi_get_unsorted_or_dup(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    table: &'static str,
+    keys: &[&[u8]],
+    read_opts: &ReadOptions,
+    snapshot_for_point_reads: bool,
+) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+    let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
+    run_batched_read(
+        keys.len(),
+        ReadLane::Foreground,
+        || {
+            let sorted = SortedBatchKeys::from_keys(keys);
+            let iter = db
+                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
+                .into_iter()
+                .map(|res| {
+                    res.map(|opt| opt.map(|slice| slice.to_vec()))
+                        .map_err(error)
+                });
+            sorted.scatter_owned_iter(iter)
+        },
+        || {
+            let sorted = SortedBatchKeys::from_keys(keys);
+            let mut out = sorted.new_owned_output();
+            point_read_keys_pinned_with(
+                db,
+                cf,
+                sorted.unique_keys_iter(),
+                read_opts,
+                snapshot_for_point_reads,
+                |u_idx, res| {
+                    sorted.scatter_one(
+                        &mut out,
+                        u_idx,
+                        res.map(|opt| opt.map(|slice| slice.to_vec()))
+                            .map_err(error),
+                    );
+                },
+            );
+            out
+        },
+    )
+}
+
+/// Runs a foreground pinned `multi_get` over `keys` (assumed strictly sorted and unique).
+fn multi_get_pinned_sorted_unique(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    table: &'static str,
+    keys: &[&[u8]],
+    read_opts: &ReadOptions,
+    snapshot_for_point_reads: bool,
+    f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+) {
+    let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
+    deliver_batched_read(
+        keys.len(),
+        f,
+        |f| {
+            for (idx, res) in db
+                .batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+                .into_iter()
+                .enumerate()
+            {
+                match res {
+                    Ok(value) => f(idx, Ok(value.as_deref())),
+                    Err(e) => f(idx, Err(error(e))),
+                }
+            }
+        },
+        || {
+            db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+                .into_iter()
+                .map(|res| {
+                    res.map(|opt| opt.map(|slice| slice.to_vec()))
+                        .map_err(error)
+                })
+                .collect()
+        },
+        |f| {
+            point_read_keys_pinned_with(
+                db,
+                cf,
+                keys.iter().copied(),
+                read_opts,
+                snapshot_for_point_reads,
+                |idx, res| match res {
+                    Ok(value) => f(idx, Ok(value.as_deref())),
+                    Err(e) => f(idx, Err(error(e))),
+                },
+            );
+        },
+    );
+}
+
+/// Runs a foreground pinned `multi_get` over unsorted or duplicate-containing `keys`.
+/// Sorting and deduplication run inside the admitted read worker so callers waiting on the
+/// read pool hold no scratch buffers.
+fn multi_get_pinned_unsorted_or_dup(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    table: &'static str,
+    keys: &[&[u8]],
+    read_opts: &ReadOptions,
+    snapshot_for_point_reads: bool,
+    f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+) {
+    let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
+    deliver_batched_read(
+        keys.len(),
+        f,
+        |f| {
+            let sorted = SortedBatchKeys::from_keys(keys);
+            for (u_idx, res) in db
+                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
+                .into_iter()
+                .enumerate()
+            {
+                match res {
+                    Ok(value) => {
+                        let slice = value.as_deref();
+                        sorted.for_each_original_index(u_idx, |orig_idx| f(orig_idx, Ok(slice)));
+                    }
+                    Err(e) => {
+                        let msg = error(e).to_string();
+                        sorted.for_each_original_index(u_idx, |orig_idx| {
+                            f(orig_idx, Err(StoreError::Custom(msg.clone())));
+                        });
+                    }
+                }
+            }
+        },
+        || {
+            let sorted = SortedBatchKeys::from_keys(keys);
+            let iter = db
+                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
+                .into_iter()
+                .map(|res| {
+                    res.map(|opt| opt.map(|slice| slice.to_vec()))
+                        .map_err(error)
+                });
+            sorted.scatter_owned_iter(iter)
+        },
+        |f| {
+            let sorted = SortedBatchKeys::from_keys(keys);
+            point_read_keys_pinned_with(
+                db,
+                cf,
+                sorted.unique_keys_iter(),
+                read_opts,
+                snapshot_for_point_reads,
+                |u_idx, res| match res {
+                    Ok(value) => {
+                        let slice = value.as_deref();
+                        sorted.for_each_original_index(u_idx, |orig_idx| f(orig_idx, Ok(slice)));
+                    }
+                    Err(e) => {
+                        let msg = error(e).to_string();
+                        sorted.for_each_original_index(u_idx, |orig_idx| {
+                            f(orig_idx, Err(StoreError::Custom(msg.clone())));
+                        });
+                    }
+                },
+            );
+        },
+    );
+}
+
 /// RocksDB backend
 pub struct RocksDBBackend {
-    /// Optimistric transaction database
-    db: Arc<DBWithThreadMode<MultiThreaded>>,
+    /// RocksDB instance paired with pre-resolved column family handles.
+    db: Arc<RocksDBHandle>,
+    /// Reusable stateless read view so `begin_read()` avoids a per-call heap allocation.
+    read_view: Arc<dyn StorageReadView>,
     /// Retained DB `Options` when RocksDB statistics are enabled, so block-cache
     /// hit/miss tickers can be read for observability. `None` when disabled.
     db_opts: Option<std::sync::Mutex<Options>>,
+    /// Range deletes committed per table since that table was last flushed by
+    /// [`MAX_RANGE_DELETES_BEFORE_FLUSH`].
+    range_deletes: Arc<RangeDeleteCounts>,
 }
+
+/// Committed range deletes per table, keyed by table name.
+type RangeDeleteCounts = std::collections::HashMap<&'static str, AtomicU32>;
 
 // `rocksdb::Options` does not implement `Debug`, so we derive it manually and
 // skip that field.
@@ -73,10 +1715,17 @@ impl RocksDBBackend {
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
 
+        let cpus = ethrex_common::utils::effective_fast_cpus();
         opts.set_max_open_files(-1);
-        opts.set_max_file_opening_threads(16);
+        opts.set_max_file_opening_threads(cpus.clamp(4, 16) as i32);
 
-        opts.set_max_background_jobs(8);
+        // Scale background compaction/flush threads with available fast CPUs so low-core and
+        // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
+        opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
+
+        // Offload obsolete SST file deletion (`unlink`) and memtable teardown from foreground
+        // reader/writer threads onto RocksDB's background thread pool to prevent P95/P99 stalls.
+        opts.set_avoid_unnecessary_blocking_io(true);
 
         opts.set_level_zero_file_num_compaction_trigger(2);
         opts.set_level_zero_slowdown_writes_trigger(10);
@@ -101,8 +1750,38 @@ impl RocksDBBackend {
         opts.set_allow_concurrent_memtable_write(true);
         opts.set_enable_write_thread_adaptive_yield(true);
         opts.set_compaction_readahead_size(4 * 1024 * 1024); // 4MB
-        opts.set_advise_random_on_open(false);
+        // Hint the kernel that SST files are read at random (`FADV_RANDOM`, RocksDB's
+        // default), so a point lookup's block read (4-32 KB here) does not pull in the
+        // kernel's sequential readahead window along with it. Compaction reads remain buffered
+        // like foreground reads (`use_direct_reads = false` below) and get the same hint, but
+        // they do not rely on the kernel's own readahead: when a compaction read falls outside
+        // the current window, RocksDB explicitly requests `compaction_readahead_size` (4 MiB,
+        // above), subject to the OS's caps. The hint does not apply to flush and compaction
+        // writes, which use direct I/O when `use_direct_io_for_flush_and_compaction` is
+        // enabled below.
+        opts.set_advise_random_on_open(true);
         opts.set_compression_type(rocksdb::DBCompressionType::None);
+
+        // Keep foreground reads in the OS page cache (`use_direct_reads = false`) while
+        // bypassing the OS page cache for background flushes and compactions when supported
+        // by the filesystem (`use_direct_io_for_flush_and_compaction = true`), so multi-GB
+        // compactions do not evict hot Ethereum state from RAM (especially on 32-64 GiB NUCs).
+        let direct_compaction = match std::env::var("ETHREX_ROCKSDB_DIRECT_COMPACTION") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                value => {
+                    warn!(
+                        value,
+                        "Ignoring unparseable ETHREX_ROCKSDB_DIRECT_COMPACTION; expected 1/0, true/false, yes/no, or on/off"
+                    );
+                    ethrex_common::utils::supports_direct_io(path.as_ref())
+                }
+            },
+            Err(_) => ethrex_common::utils::supports_direct_io(path.as_ref()),
+        };
+        opts.set_use_direct_reads(false);
+        opts.set_use_direct_io_for_flush_and_compaction(direct_compaction);
 
         // Opt-in RocksDB statistics (block-cache hit/miss tickers) for DB
         // observability. Off by default to avoid the per-operation counter
@@ -156,7 +1835,12 @@ impl RocksDBBackend {
         // the size (see the `--rocksdb.block-cache-size` CLI flag); a value that is too
         // small relative to the filter + working-set size will degrade block-import
         // throughput (filter blocks displace data blocks, EVM reads spill to disk).
-        let block_cache = Cache::new_lru_cache(block_cache_size);
+        //
+        // A HyperClockCache rather than an LRU cache: a hit takes no shard mutex, so block
+        // execution and the threads warming its reads ahead of it, which look up the same
+        // hot blocks at the same time, do not queue behind each other on a shard lock. An
+        // estimated entry charge of 0 lets RocksDB size its table as the cache fills.
+        let block_cache = Cache::new_hyper_clock_cache(block_cache_size, 0);
 
         // Configures a CF's block-based table to keep its index and bloom-filter blocks
         // inside the shared (bounded) block cache rather than pinning them per open file.
@@ -188,7 +1872,25 @@ impl RocksDBBackend {
             }
 
             match cf_name.as_str() {
-                HEADERS | BODIES => {
+                HEADERS => {
+                    cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
+                    cf_opts.set_max_write_buffer_number(4);
+                    cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
+
+                    let mut block_opts = BlockBasedOptions::default();
+                    block_opts.set_block_size(32 * 1024); // 32KB blocks
+                    // `engine_newPayload` looks a payload's block up by hash before the
+                    // block is stored, so for every new block the lookup misses. Without
+                    // a filter a miss reads an index and a data block in each level that
+                    // could hold the hash; the filter rules those levels out from memory.
+                    // About 10 bits per header (some 30 MB on mainnet), kept in the shared
+                    // block cache. Only SST files written after this setting carry a
+                    // filter, so an existing database gains it as compaction rewrites them.
+                    block_opts.set_bloom_filter(10.0, false); // 10 bits per key
+                    configure_block_cache(&mut block_opts);
+                    cf_opts.set_block_based_table_factory(&block_opts);
+                }
+                BODIES => {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(4);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
@@ -244,7 +1946,11 @@ impl RocksDBBackend {
                     cf_opts.set_max_write_buffer_number(6);
                     cf_opts.set_min_write_buffer_number_to_merge(2);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
-                    cf_opts.set_memtable_prefix_bloom_ratio(0.2); // Bloom filter
+                    // Memtable bloom over whole keys (2% of the write buffer): a point lookup
+                    // for a key the memtable does not hold skips its skip-list search. Without
+                    // whole-key filtering or a prefix extractor no memtable bloom is built.
+                    cf_opts.set_memtable_prefix_bloom_ratio(0.02);
+                    cf_opts.set_memtable_whole_key_filtering(true);
 
                     let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
@@ -257,7 +1963,11 @@ impl RocksDBBackend {
                     cf_opts.set_max_write_buffer_number(6);
                     cf_opts.set_min_write_buffer_number_to_merge(2);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
-                    cf_opts.set_memtable_prefix_bloom_ratio(0.2); // Bloom filter
+                    // Memtable bloom over whole keys (2% of the write buffer): a point lookup
+                    // for a key the memtable does not hold skips its skip-list search. Without
+                    // whole-key filtering or a prefix extractor no memtable bloom is built.
+                    cf_opts.set_memtable_prefix_bloom_ratio(0.02);
+                    cf_opts.set_memtable_whole_key_filtering(true);
 
                     let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
@@ -335,9 +2045,61 @@ impl RocksDBBackend {
         )
         .map_err(|e| StoreError::Custom(format!("Failed to open RocksDB with all CFs: {}", e)))?;
 
+        let db = Arc::new(RocksDBHandle::new(db));
+        let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
+            db: Arc::clone(&db),
+        });
+
+        // Opening replays the WAL into fresh SST files, so every memtable starts empty
+        // and every count starts at zero.
+        let range_deletes = TABLES
+            .iter()
+            .map(|&table| (table, AtomicU32::new(0)))
+            .collect();
+
         Ok(Self {
-            db: Arc::new(db),
+            db,
+            read_view,
             db_opts: stats_enabled.then(|| std::sync::Mutex::new(opts)),
+            range_deletes: Arc::new(range_deletes),
+        })
+    }
+
+    /// Opens an existing database read-only, for offline inspection.
+    ///
+    /// Unlike [`Self::open`] it never writes: no file or column family is created or
+    /// dropped, the WAL is replayed into memory only, and no flush, compaction or
+    /// migration runs. Every column family on disk is opened, so the caller sees what
+    /// is there rather than what this binary's [`TABLES`] expects. The view is the
+    /// database as of the open: writes a running node makes afterwards are not seen.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let opts = Options::default();
+        let existing_cfs = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, path.as_ref())
+            .map_err(|e| StoreError::Custom(format!("Failed to list RocksDB CFs: {e}")))?;
+        let cf_descriptors = existing_cfs.iter().map(|cf_name| {
+            let mut cf_opts = Options::default();
+            // Reads of merge operands need the operator that wrote them.
+            if cf_name == TRANSACTION_LOCATIONS {
+                cf_opts.set_merge_operator_associative("tx_locations_merge", tx_locations_merge_op);
+            }
+            ColumnFamilyDescriptor::new(cf_name, cf_opts)
+        });
+        let db = DBWithThreadMode::<MultiThreaded>::open_cf_descriptors_read_only(
+            &opts,
+            path.as_ref(),
+            cf_descriptors,
+            false,
+        )
+        .map_err(|e| StoreError::Custom(format!("Failed to open RocksDB read-only: {e}")))?;
+        let db = Arc::new(RocksDBHandle::new(db));
+        let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
+            db: Arc::clone(&db),
+        });
+        Ok(Self {
+            db,
+            read_view,
+            db_opts: None,
+            range_deletes: Arc::new(Default::default()),
         })
     }
 
@@ -354,7 +2116,7 @@ impl RocksDBBackend {
             if cf_name != "default" && !TABLES.contains(&cf_name.as_str()) {
                 let _ = self
                     .db
-                    .drop_cf(cf_name)
+                    .drop_obsolete_cf(cf_name)
                     .inspect(|_| info!("Dropped obsolete column family '{}'", cf_name))
                     .inspect_err(|e|
                         // Log error but don't fail — the database is still usable
@@ -364,39 +2126,33 @@ impl RocksDBBackend {
     }
 }
 
-impl Drop for RocksDBBackend {
-    fn drop(&mut self) {
-        // When the last reference to the db is dropped, stop background threads
-        // See https://github.com/facebook/rocksdb/issues/11349
-        if let Some(db) = Arc::get_mut(&mut self.db) {
-            db.cancel_all_background_work(true);
-        }
-    }
-}
-
 impl StorageBackend for RocksDBBackend {
     fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
         let cf = self
             .db
-            .cf_handle(table)
+            .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom("Column family not found".to_string()))?;
 
-        let mut iter = self.db.iterator_cf(&cf, rocksdb::IteratorMode::Start);
+        let mut iter = self
+            .db
+            .iterator_cf(cf.as_cf(), rocksdb::IteratorMode::Start);
         let mut batch = WriteBatch::default();
 
         while let Some(Ok((key, _))) = iter.next() {
-            batch.delete_cf(&cf, key);
+            batch.delete_cf(cf.as_cf(), key);
         }
 
         self.db
-            .write(batch)
+            .write_opt(batch, &DEFAULT_WRITE_OPTS)
             .map_err(|e| StoreError::Custom(format!("RocksDB batch write error: {}", e)))
     }
 
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
-        Ok(Arc::new(RocksDBReadTx {
-            db: self.db.clone(),
-        }))
+        Ok(Arc::clone(&self.read_view))
+    }
+
+    fn has_read_cache(&self) -> bool {
+        true
     }
 
     fn db_stats(&self) -> Option<crate::api::RocksDbStats> {
@@ -407,12 +2163,12 @@ impl StorageBackend for RocksDBBackend {
 
         let mut cfs = Vec::with_capacity(TABLES.len());
         for &name in TABLES.iter() {
-            let Some(cf) = self.db.cf_handle(name) else {
+            let Some(cf) = self.db.cf_handle_fast(name) else {
                 continue;
             };
             let cf_int = |prop: &str| -> u64 {
                 self.db
-                    .property_int_value_cf(&cf, prop)
+                    .property_int_value_cf(cf.as_cf(), prop)
                     .ok()
                     .flatten()
                     .unwrap_or(0)
@@ -464,24 +2220,88 @@ impl StorageBackend for RocksDBBackend {
         Ok(Box::new(RocksDBWriteTx {
             db: self.db.clone(),
             batch,
+            range_deletes: self.range_deletes.clone(),
+            range_deleted_tables: Vec::new(),
         }))
+    }
+
+    fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        let db = Box::into_raw(Box::new(self.db.clone()));
+        // SAFETY: `db` stays alive at this stable heap address until `RocksDBSnapshotReadTx::drop`
+        // drops `read_opts` and `snapshot` first and then reclaims `db` via `Box::from_raw`.
+        let snapshot = ManuallyDrop::new(unsafe { &*db }.snapshot());
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_snapshot(&snapshot);
+        Ok(Arc::new(RocksDBSnapshotReadTx {
+            db,
+            snapshot,
+            read_opts: ManuallyDrop::new(read_opts),
+        }))
+    }
+
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self
+            .db
+            .cf_handle_fast(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
+        match self
+            .db
+            .get_pinned_cf_opt(cf.as_cf(), key, &DEFAULT_READ_OPTS)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     fn begin_locked(
         &self,
         table_name: &'static str,
     ) -> Result<Box<dyn StorageLockedView>, StoreError> {
-        let db = Box::leak(Box::new(self.db.clone()));
-        let lock = db.snapshot();
-        let cf = db
-            .cf_handle(table_name)
-            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table_name)))?;
+        if self.db.cf_handle_fast(table_name).is_none() {
+            return Err(StoreError::Custom(format!(
+                "Table {} not found",
+                table_name
+            )));
+        }
+        let db = Box::into_raw(Box::new(self.db.clone()));
+        // SAFETY: `db` stays alive at this stable heap address until `RocksDBLocked::drop`
+        // drops `read_opts`, `lock`, and `cf` first and then reclaims `db` via `Box::from_raw`.
+        let db_ref: &'static Arc<RocksDBHandle> = unsafe { &*db };
+        let Some(cf) = db_ref.cf_handle_owned(table_name) else {
+            unsafe {
+                drop(Box::from_raw(db));
+            }
+            return Err(StoreError::Custom(format!(
+                "Table {} not found",
+                table_name
+            )));
+        };
+        let lock = ManuallyDrop::new(db_ref.snapshot());
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_snapshot(&lock);
+        let cf = ManuallyDrop::new(cf);
 
-        Ok(Box::new(RocksDBLocked { db, lock, cf }))
+        Ok(Box::new(RocksDBLocked {
+            db,
+            lock,
+            read_opts: ManuallyDrop::new(read_opts),
+            cf,
+        }))
     }
 
     fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
-        let checkpoint = Checkpoint::new(&self.db)
+        let checkpoint = self
+            .db
+            .checkpoint()
             .map_err(|e| StoreError::Custom(format!("Failed to create checkpoint: {e}")))?;
 
         checkpoint.create_checkpoint(path).map_err(|e| {
@@ -499,8 +2319,8 @@ impl StorageBackend for RocksDBBackend {
         // durable as SST and the WAL tail (anything still in the log) is fsynced,
         // so RocksDB does not have to replay the WAL on recovery.
         for table in TABLES {
-            if let Some(cf) = self.db.cf_handle(table) {
-                self.db.flush_cf(&cf).map_err(|e| {
+            if let Some(cf) = self.db.cf_handle_fast(table) {
+                self.db.flush_cf(cf.as_cf()).map_err(|e| {
                     StoreError::Custom(format!("RocksDB flush_cf({table}) failed: {e}"))
                 })?;
             }
@@ -513,19 +2333,73 @@ impl StorageBackend for RocksDBBackend {
 
 /// Read-only view for RocksDB
 pub struct RocksDBReadTx {
-    db: Arc<DBWithThreadMode<MultiThreaded>>,
+    db: Arc<RocksDBHandle>,
 }
 
 impl StorageReadView for RocksDBReadTx {
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let cf = self
             .db
-            .cf_handle(table)
+            .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
 
         self.db
-            .get_cf(&cf, key)
+            .get_cf_opt(cf.as_cf(), key, &DEFAULT_READ_OPTS)
             .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))
+    }
+
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self
+            .db
+            .cf_handle_fast(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
+        match self
+            .db
+            .get_pinned_cf_opt(cf.as_cf(), key, &DEFAULT_READ_OPTS)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> (usize, bool) {
+        if keys.is_empty() {
+            return (0, !should_stop());
+        }
+        let Some(cf) = self.db.cf_handle_fast(table) else {
+            return (0, false);
+        };
+        warm_multi_get_impl(
+            &self.db,
+            cf.as_cf(),
+            keys,
+            &WARM_READ_OPTS,
+            &DEFAULT_READ_OPTS,
+            true,
+            should_stop,
+        )
+    }
+
+    fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
+        self.warm_multi_get_until(table, keys, &|| false)
+    }
+
+    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+        self.warm_multi_get_checked(table, keys).0
     }
 
     fn multi_get(
@@ -533,21 +2407,90 @@ impl StorageReadView for RocksDBReadTx {
         table: &'static str,
         keys: &[&[u8]],
     ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
-        let Some(cf) = self.db.cf_handle(table) else {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let Some(cf) = self.db.cf_handle_fast(table) else {
             let err_msg = format!("Table {} not found", table);
             return (0..keys.len())
                 .map(|_| Err(StoreError::Custom(err_msg.clone())))
                 .collect();
         };
-        // `sorted_input=false`: rocksdb sorts internally. Caller may pass arbitrary order.
-        self.db
-            .batched_multi_get_cf(&cf, keys.iter().copied(), false)
-            .into_iter()
-            .map(|res| {
-                res.map(|opt| opt.map(|slice| slice.to_vec()))
-                    .map_err(|e| StoreError::Custom(format!("multi_get {}: {}", table, e)))
-            })
-            .collect()
+        let cf = cf.as_cf();
+        match classify_key_order(keys) {
+            KeyOrder::SingleDistinct => multi_get_single_distinct(
+                &self.db,
+                cf,
+                table,
+                keys[0],
+                keys.len(),
+                &DEFAULT_READ_OPTS,
+            ),
+            KeyOrder::SortedUnique => {
+                multi_get_sorted_unique(&self.db, cf, table, keys, &DEFAULT_READ_OPTS, true)
+            }
+            KeyOrder::NeedsSortOrDedup => {
+                multi_get_unsorted_or_dup(&self.db, cf, table, keys, &DEFAULT_READ_OPTS, true)
+            }
+        }
+    }
+
+    /// Callback invocation order across indices is unspecified: unsorted/duplicate batches
+    /// are sorted and deduplicated before calling RocksDB; the inline and point-read routes
+    /// deliver callbacks by original index in sorted-key order, while the pooled
+    /// `rocksdb-io-uring` route scatters owned results back into input order before invoking `f`.
+    fn multi_get_pinned_with(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        f: &mut dyn FnMut(usize, crate::api::PinnedSliceResult<'_>),
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        let Some(cf) = self.db.cf_handle_fast(table) else {
+            let err_msg = format!("Table {} not found", table);
+            for idx in 0..keys.len() {
+                f(idx, Err(StoreError::Custom(err_msg.clone())));
+            }
+            return;
+        };
+        let cf = cf.as_cf();
+        match classify_key_order(keys) {
+            KeyOrder::SingleDistinct => {
+                multi_get_pinned_single_distinct(
+                    &self.db,
+                    cf,
+                    table,
+                    keys[0],
+                    keys.len(),
+                    &DEFAULT_READ_OPTS,
+                    f,
+                );
+            }
+            KeyOrder::SortedUnique => {
+                multi_get_pinned_sorted_unique(
+                    &self.db,
+                    cf,
+                    table,
+                    keys,
+                    &DEFAULT_READ_OPTS,
+                    true,
+                    f,
+                );
+            }
+            KeyOrder::NeedsSortOrDedup => {
+                multi_get_pinned_unsorted_or_dup(
+                    &self.db,
+                    cf,
+                    table,
+                    keys,
+                    &DEFAULT_READ_OPTS,
+                    true,
+                    f,
+                );
+            }
+        }
     }
 
     fn prefix_iterator(
@@ -557,21 +2500,26 @@ impl StorageReadView for RocksDBReadTx {
     ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, StoreError> {
         let cf = self
             .db
-            .cf_handle(table)
+            .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
 
-        let iter = self.db.prefix_iterator_cf(&cf, prefix).map(|result| {
-            result.map_err(|e| StoreError::Custom(format!("Failed to iterate: {e}")))
-        });
+        let iter = self
+            .db
+            .prefix_iterator_cf(cf.as_cf(), prefix)
+            .map(|result| {
+                result.map_err(|e| StoreError::Custom(format!("Failed to iterate: {e}")))
+            });
         Ok(Box::new(iter))
     }
 
     fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
         let cf = self
             .db
-            .cf_handle(table)
+            .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom(format!("Table {table} not found")))?;
-        let mut iter = self.db.iterator_cf(&cf, rocksdb::IteratorMode::Start);
+        let mut iter = self
+            .db
+            .iterator_cf(cf.as_cf(), rocksdb::IteratorMode::Start);
         match iter.next() {
             Some(Ok((k, _))) => Ok(Some(k.to_vec())),
             Some(Err(e)) => Err(StoreError::Custom(e.to_string())),
@@ -582,9 +2530,9 @@ impl StorageReadView for RocksDBReadTx {
     fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
         let cf = self
             .db
-            .cf_handle(table)
+            .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom(format!("Table {table} not found")))?;
-        let mut iter = self.db.iterator_cf(&cf, rocksdb::IteratorMode::End);
+        let mut iter = self.db.iterator_cf(cf.as_cf(), rocksdb::IteratorMode::End);
         match iter.next() {
             Some(Ok((k, _))) => Ok(Some(k.to_vec())),
             Some(Err(e)) => Err(StoreError::Custom(e.to_string())),
@@ -596,18 +2544,48 @@ impl StorageReadView for RocksDBReadTx {
 /// Write batch for RocksDB
 pub struct RocksDBWriteTx {
     /// Database reference for writing
-    db: Arc<DBWithThreadMode<MultiThreaded>>,
+    db: Arc<RocksDBHandle>,
     /// Write batch for accumulating changes
     batch: WriteBatch,
+    /// The backend's per-table range-delete counts.
+    range_deletes: Arc<RangeDeleteCounts>,
+    /// Tables of the range deletes staged in `batch`, one element per delete.
+    range_deleted_tables: Vec<&'static str>,
+}
+
+impl RocksDBWriteTx {
+    /// Adds the batch's range deletes to the per-table counts and starts a flush of
+    /// every table that reached [`MAX_RANGE_DELETES_BEFORE_FLUSH`]. The flush does not
+    /// wait: the batch is already durable in the WAL, and a failed or late flush is
+    /// retried on the next range delete to that table.
+    fn count_range_deletes(&mut self) {
+        for table in self.range_deleted_tables.drain(..) {
+            let Some(count) = self.range_deletes.get(table) else {
+                continue;
+            };
+            if count.fetch_add(1, Ordering::Relaxed) + 1 < MAX_RANGE_DELETES_BEFORE_FLUSH {
+                continue;
+            }
+            let Some(cf) = self.db.cf_handle_fast(table) else {
+                continue;
+            };
+            let mut flush_opts = rocksdb::FlushOptions::default();
+            flush_opts.set_wait(false);
+            match self.db.flush_cf_opt(cf.as_cf(), &flush_opts) {
+                Ok(()) => count.store(0, Ordering::Relaxed),
+                Err(e) => warn!("Failed to flush {table} after range deletes: {e}"),
+            }
+        }
+    }
 }
 
 impl StorageWriteBatch for RocksDBWriteTx {
     fn put(&mut self, table: &'static str, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
         let cf = self
             .db
-            .cf_handle(table)
+            .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom(format!("Table {table:?} not found")))?;
-        self.batch.put_cf(&cf, key, value);
+        self.batch.put_cf(cf.as_cf(), key, value);
         Ok(())
     }
 
@@ -620,11 +2598,12 @@ impl StorageWriteBatch for RocksDBWriteTx {
     ) -> Result<(), StoreError> {
         let cf = self
             .db
-            .cf_handle(table)
+            .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom(format!("Table {table:?} not found")))?;
+        let cf = cf.as_cf();
 
         for (key, value) in batch {
-            self.batch.put_cf(&cf, key, value);
+            self.batch.put_cf(cf, key, value);
         }
         Ok(())
     }
@@ -632,10 +2611,10 @@ impl StorageWriteBatch for RocksDBWriteTx {
     fn delete(&mut self, table: &'static str, key: &[u8]) -> Result<(), StoreError> {
         let cf = self
             .db
-            .cf_handle(table)
+            .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
 
-        self.batch.delete_cf(&cf, key);
+        self.batch.delete_cf(cf.as_cf(), key);
         Ok(())
     }
 
@@ -647,9 +2626,10 @@ impl StorageWriteBatch for RocksDBWriteTx {
     ) -> Result<(), StoreError> {
         let cf = self
             .db
-            .cf_handle(table)
+            .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom(format!("Table {table:?} not found")))?;
-        self.batch.delete_range_cf(&cf, start, end);
+        self.batch.delete_range_cf(cf.as_cf(), start, end);
+        self.range_deleted_tables.push(table);
         Ok(())
     }
 
@@ -665,59 +2645,501 @@ impl StorageWriteBatch for RocksDBWriteTx {
         }
         let cf = self
             .db
-            .cf_handle(table)
+            .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
 
-        self.batch.merge_cf(&cf, key, operand);
+        self.batch.merge_cf(cf.as_cf(), key, operand);
         Ok(())
     }
 
     fn commit(&mut self) -> Result<(), StoreError> {
-        // Take ownership of the batch (replaces it with an empty one) since db.write() consumes it
+        // Take ownership of the batch (replaces it with an empty one) since db.write_opt() consumes it
         let batch = std::mem::take(&mut self.batch);
         self.db
-            .write(batch)
-            .map_err(|e| StoreError::Custom(format!("Failed to commit batch: {}", e)))
+            .write_opt(batch, &DEFAULT_WRITE_OPTS)
+            .map_err(|e| StoreError::Custom(format!("Failed to commit batch: {}", e)))?;
+        self.count_range_deletes();
+        Ok(())
+    }
+}
+
+/// Read view over a RocksDB snapshot: every read sees the database as it was
+/// when the view was opened, across all tables.
+pub struct RocksDBSnapshotReadTx {
+    /// Owning raw pointer from `Box::into_raw` so `snapshot` can borrow it for `'static`
+    /// while preserving deallocation provenance for `Box::from_raw` in `Drop`.
+    db: *mut Arc<RocksDBHandle>,
+    /// Released in `Drop` before `db` is reclaimed.
+    snapshot: ManuallyDrop<SnapshotWithThreadMode<'static, DBWithThreadMode<MultiThreaded>>>,
+    /// Pre-configured `ReadOptions` bound to `snapshot`, avoiding per-read C++ heap allocations.
+    /// Reused across point, batched, and warming reads (per-file `io_uring` `MultiRead` already
+    /// runs via `RocksDbIOUringEnable()`, while cross-SST `async_io` coroutines are not enabled
+    /// in the bundled C++17 `librocksdb-sys` build). Dropped before `snapshot` in `Drop`.
+    read_opts: ManuallyDrop<ReadOptions>,
+}
+
+// SAFETY: `db` uniquely owns a heap-allocated `Arc<RocksDBHandle>` (which is `Send + Sync`)
+// and is only deallocated in `Drop` after `read_opts` and `snapshot` are dropped.
+unsafe impl Send for RocksDBSnapshotReadTx {}
+unsafe impl Sync for RocksDBSnapshotReadTx {}
+
+impl RocksDBSnapshotReadTx {
+    #[inline]
+    fn db_ref(&self) -> &Arc<RocksDBHandle> {
+        // SAFETY: `self.db` remains valid until `Drop`.
+        unsafe { &*self.db }
+    }
+
+    #[inline]
+    fn cf(&self, table: &'static str) -> Result<CfHandle<'_>, StoreError> {
+        self.db_ref()
+            .cf_handle_fast(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {table} not found")))
+    }
+
+    fn first_key_in(
+        &self,
+        table: &'static str,
+        mode: rocksdb::IteratorMode,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let cf = self.cf(table)?;
+        match self.snapshot.iterator_cf(cf.as_cf(), mode).next() {
+            Some(Ok((k, _))) => Ok(Some(k.to_vec())),
+            Some(Err(e)) => Err(StoreError::Custom(e.to_string())),
+            None => Ok(None),
+        }
+    }
+}
+
+impl StorageReadView for RocksDBSnapshotReadTx {
+    fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let cf = self.cf(table)?;
+        self.db_ref()
+            .get_cf_opt(cf.as_cf(), key, &self.read_opts)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {table}: {e}")))
+    }
+
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self.cf(table)?;
+        match self
+            .db_ref()
+            .get_pinned_cf_opt(cf.as_cf(), key, &self.read_opts)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {table}: {e}")))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> (usize, bool) {
+        if keys.is_empty() {
+            return (0, !should_stop());
+        }
+        let Ok(cf) = self.cf(table) else {
+            return (0, false);
+        };
+        warm_multi_get_impl(
+            self.db_ref(),
+            cf.as_cf(),
+            keys,
+            &self.read_opts,
+            &self.read_opts,
+            false,
+            should_stop,
+        )
+    }
+
+    fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
+        self.warm_multi_get_until(table, keys, &|| false)
+    }
+
+    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+        self.warm_multi_get_checked(table, keys).0
+    }
+
+    fn multi_get(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+    ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let cf = match self.cf(table) {
+            Ok(cf) => cf,
+            Err(e) => {
+                let err_msg = e.to_string();
+                return (0..keys.len())
+                    .map(|_| Err(StoreError::Custom(err_msg.clone())))
+                    .collect();
+            }
+        };
+        let cf = cf.as_cf();
+        match classify_key_order(keys) {
+            KeyOrder::SingleDistinct => multi_get_single_distinct(
+                self.db_ref(),
+                cf,
+                table,
+                keys[0],
+                keys.len(),
+                &self.read_opts,
+            ),
+            KeyOrder::SortedUnique => {
+                multi_get_sorted_unique(self.db_ref(), cf, table, keys, &self.read_opts, false)
+            }
+            KeyOrder::NeedsSortOrDedup => {
+                multi_get_unsorted_or_dup(self.db_ref(), cf, table, keys, &self.read_opts, false)
+            }
+        }
+    }
+
+    /// Callback invocation order across indices is unspecified: unsorted/duplicate batches
+    /// are sorted and deduplicated before calling RocksDB; the inline and point-read routes
+    /// deliver callbacks by original index in sorted-key order, while the pooled
+    /// `rocksdb-io-uring` route scatters owned results back into input order before invoking `f`.
+    fn multi_get_pinned_with(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        f: &mut dyn FnMut(usize, crate::api::PinnedSliceResult<'_>),
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        let cf = match self.cf(table) {
+            Ok(cf) => cf,
+            Err(e) => {
+                let err_msg = e.to_string();
+                for idx in 0..keys.len() {
+                    f(idx, Err(StoreError::Custom(err_msg.clone())));
+                }
+                return;
+            }
+        };
+        let cf = cf.as_cf();
+        match classify_key_order(keys) {
+            KeyOrder::SingleDistinct => {
+                multi_get_pinned_single_distinct(
+                    self.db_ref(),
+                    cf,
+                    table,
+                    keys[0],
+                    keys.len(),
+                    &self.read_opts,
+                    f,
+                );
+            }
+            KeyOrder::SortedUnique => {
+                multi_get_pinned_sorted_unique(
+                    self.db_ref(),
+                    cf,
+                    table,
+                    keys,
+                    &self.read_opts,
+                    false,
+                    f,
+                );
+            }
+            KeyOrder::NeedsSortOrDedup => {
+                multi_get_pinned_unsorted_or_dup(
+                    self.db_ref(),
+                    cf,
+                    table,
+                    keys,
+                    &self.read_opts,
+                    false,
+                    f,
+                );
+            }
+        }
+    }
+
+    fn prefix_iterator(
+        &self,
+        table: &'static str,
+        prefix: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, StoreError> {
+        let cf = self.cf(table)?;
+        // A plain seek, as `RocksDBReadTx::prefix_iterator` (no prefix extractor).
+        let iter = self
+            .snapshot
+            .iterator_cf(
+                cf.as_cf(),
+                rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward),
+            )
+            .map(|result| {
+                result.map_err(|e| StoreError::Custom(format!("Failed to iterate: {e}")))
+            });
+        Ok(Box::new(iter))
+    }
+
+    fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.first_key_in(table, rocksdb::IteratorMode::Start)
+    }
+
+    fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.first_key_in(table, rocksdb::IteratorMode::End)
+    }
+}
+
+impl Drop for RocksDBSnapshotReadTx {
+    fn drop(&mut self) {
+        // SAFETY: `read_opts` references `snapshot`, and `snapshot` borrows `db`, so they are
+        // released in reverse order before `db` (from `Box::into_raw`) is reclaimed.
+        unsafe {
+            ManuallyDrop::drop(&mut self.read_opts);
+            ManuallyDrop::drop(&mut self.snapshot);
+            drop(Box::from_raw(self.db));
+        }
     }
 }
 
 /// Locked snapshot for RocksDB
 /// This is used for batch read operations in snap sync
 pub struct RocksDBLocked {
-    /// Reference to database
-    db: &'static Arc<DBWithThreadMode<MultiThreaded>>,
-    /// Snapshot/locked transaction
-    lock: SnapshotWithThreadMode<'static, DBWithThreadMode<MultiThreaded>>,
-    /// Column family handle
-    cf: Arc<rocksdb::BoundColumnFamily<'static>>,
+    /// Owning raw pointer from `Box::into_raw` so `lock` and `cf` can borrow it for `'static`
+    /// while preserving deallocation provenance for `Box::from_raw` in `Drop`.
+    db: *mut Arc<RocksDBHandle>,
+    /// Snapshot/locked transaction; released in `Drop` before `db` is reclaimed.
+    lock: ManuallyDrop<SnapshotWithThreadMode<'static, DBWithThreadMode<MultiThreaded>>>,
+    /// Pre-configured `ReadOptions` bound to `lock`; released before `lock` in `Drop`.
+    read_opts: ManuallyDrop<ReadOptions>,
+    /// Column family handle; released in `Drop` before `db` is reclaimed.
+    cf: ManuallyDrop<Arc<rocksdb::BoundColumnFamily<'static>>>,
 }
+
+// SAFETY: `db` uniquely owns a heap-allocated `Arc<RocksDBHandle>` (which is `Send + Sync`),
+// and `read_opts`/`lock`/`cf` are dropped before `db` in `Drop`.
+unsafe impl Send for RocksDBLocked {}
+unsafe impl Sync for RocksDBLocked {}
 
 impl StorageLockedView for RocksDBLocked {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        self.lock
-            .get_cf(&self.cf, key)
+        // SAFETY: `self.db` remains valid until `Drop`.
+        let db = unsafe { &*self.db };
+        db.get_cf_opt(&*self.cf, key, &self.read_opts)
             .map_err(|e| StoreError::Custom(format!("Failed to get:{e:?}")))
     }
 }
 
 impl Drop for RocksDBLocked {
     fn drop(&mut self) {
+        // SAFETY: `read_opts` references `lock`, and `lock`/`cf` borrow `db`, so they must
+        // be dropped in reverse order before `db` is reclaimed.
         unsafe {
-            drop(Box::from_raw(
-                self.db as *const Arc<DBWithThreadMode<MultiThreaded>>
-                    as *mut Arc<DBWithThreadMode<MultiThreaded>>,
-            ));
+            ManuallyDrop::drop(&mut self.read_opts);
+            ManuallyDrop::drop(&mut self.lock);
+            ManuallyDrop::drop(&mut self.cf);
+            drop(Box::from_raw(self.db));
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::encode_tx_location_operand;
     use ethrex_common::H256;
     use ethrex_common::types::{BlockHash, BlockNumber, Index};
     use ethrex_rlp::decode::RLPDecode;
+
+    /// A column family that receives only range deletes SHALL be flushed once its
+    /// memtable holds `MAX_RANGE_DELETES_BEFORE_FLUSH` of them. Without the limit
+    /// nothing else would flush it: the deletes are far too small to fill the
+    /// write buffer, so they would pile up in the memtable and the WAL.
+    #[test]
+    fn range_deletes_alone_trigger_a_flush() {
+        use crate::api::tables::STATE_HISTORY;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend =
+            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap();
+        let cf = backend.db.raw_db().cf_handle(STATE_HISTORY).unwrap();
+        let sst_bytes = || {
+            backend
+                .db
+                .property_int_value_cf(&cf, "rocksdb.live-sst-files-size")
+                .unwrap()
+                .unwrap_or(0)
+        };
+        assert_eq!(sst_bytes(), 0);
+
+        for end in 1..=u64::from(MAX_RANGE_DELETES_BEFORE_FLUSH) {
+            let mut tx = backend.begin_write().unwrap();
+            tx.delete_range(STATE_HISTORY, &0u64.to_be_bytes(), &end.to_be_bytes())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // The flush runs in the background once the memtable is marked for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sst_bytes() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "range deletes never triggered a flush"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// The `HEADERS` SST files carry a bloom filter, so looking up the hash of a block
+    /// that is not stored is answered without reading their data blocks. `BODIES`,
+    /// read only for stored blocks, stays without one.
+    #[test]
+    fn headers_sst_files_carry_a_bloom_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend =
+            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap();
+        let filtered_keys = |table: &'static str| {
+            let cf = backend.db.raw_db().cf_handle(table).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(table, H256::repeat_byte(1).as_bytes(), b"value")
+                .unwrap();
+            tx.commit().unwrap();
+            backend.db.flush_cf(&cf).unwrap();
+            backend
+                .db
+                .raw_db()
+                .property_value_cf(&cf, "rocksdb.aggregated-table-properties")
+                .unwrap()
+                .unwrap_or_default()
+        };
+
+        // The aggregated properties do not name the policy, but count the keys
+        // each table's filter holds.
+        let headers = filtered_keys(HEADERS);
+        assert!(headers.contains("# entries for filter=1;"), "{headers}");
+        let bodies = filtered_keys(BODIES);
+        assert!(bodies.contains("# entries for filter=0;"), "{bodies}");
+
+        // A hash that was never stored is still a clean miss.
+        let read = backend.begin_read().unwrap();
+        assert!(
+            read.get(HEADERS, H256::repeat_byte(2).as_bytes())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// HEADERS files written without a filter, as before this change, SHALL read back
+    /// under the current options and gain a filter when compacted; HEADERS files written
+    /// with one SHALL read back under the previous options, as after a rollback.
+    #[test]
+    fn headers_read_back_across_the_filter_change_in_both_directions() {
+        // The previous HEADERS options: BODIES's 32 KB blocks, no filter.
+        fn open_with_previous_options(path: &Path) -> DBWithThreadMode<MultiThreaded> {
+            let mut db_opts = Options::default();
+            db_opts.create_if_missing(true);
+            db_opts.create_missing_column_families(true);
+            let descriptors = TABLES.iter().copied().chain(["default"]).map(|table| {
+                let mut cf_opts = Options::default();
+                if table == TRANSACTION_LOCATIONS {
+                    cf_opts.set_merge_operator_associative(
+                        "tx_locations_merge",
+                        tx_locations_merge_op,
+                    );
+                }
+                if table == ACCOUNT_CODES {
+                    cf_opts.set_enable_blob_files(true);
+                    cf_opts.set_min_blob_size(32);
+                }
+                if table == HEADERS {
+                    let mut block_opts = BlockBasedOptions::default();
+                    block_opts.set_block_size(32 * 1024);
+                    cf_opts.set_block_based_table_factory(&block_opts);
+                }
+                ColumnFamilyDescriptor::new(table, cf_opts)
+            });
+            DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(&db_opts, path, descriptors)
+                .unwrap()
+        }
+        fn header(n: u64) -> (Vec<u8>, Vec<u8>) {
+            (
+                H256::from_low_u64_be(n).as_bytes().to_vec(),
+                vec![n as u8; 512],
+            )
+        }
+        // How many keys the HEADERS files' filters hold, over all of them.
+        fn filtered_keys(db: &DBWithThreadMode<MultiThreaded>) -> u64 {
+            let cf = db.cf_handle(HEADERS).unwrap();
+            db.property_value_cf(&cf, "rocksdb.aggregated-table-properties")
+                .unwrap()
+                .unwrap_or_default()
+                .split(';')
+                .find_map(|field| field.trim().strip_prefix("# entries for filter="))
+                .map_or(0, |count| count.parse().unwrap())
+        }
+        let absent = H256::from_low_u64_be(1_000);
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = open_with_previous_options(dir.path());
+            let cf = db.cf_handle(HEADERS).unwrap();
+            for n in 0..100 {
+                let (key, value) = header(n);
+                db.put_cf(&cf, key, value).unwrap();
+            }
+            db.flush_cf(&cf).unwrap();
+            assert_eq!(filtered_keys(&db), 0);
+        }
+        {
+            let backend =
+                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                    .unwrap();
+            let read_all = |count: u64| {
+                let read = backend.begin_read().unwrap();
+                for n in 0..count {
+                    let (key, value) = header(n);
+                    assert_eq!(read.get(HEADERS, &key).unwrap(), Some(value), "header {n}");
+                }
+                assert!(read.get(HEADERS, absent.as_bytes()).unwrap().is_none());
+            };
+            read_all(100);
+            let mut tx = backend.begin_write().unwrap();
+            for n in 100..200 {
+                let (key, value) = header(n);
+                tx.put(HEADERS, &key, &value).unwrap();
+            }
+            tx.commit().unwrap();
+            let cf = backend.db.raw_db().cf_handle(HEADERS).unwrap();
+            backend.db.flush_cf(&cf).unwrap();
+            assert_eq!(filtered_keys(backend.db.raw_db()), 100);
+            // Rewrite every file, as compaction eventually does; a plain full compaction
+            // would only move the files down and keep their filters as they were.
+            let mut compact = rocksdb::CompactOptions::default();
+            compact.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+            backend
+                .db
+                .raw_db()
+                .compact_range_cf_opt(&cf, None::<&[u8]>, None::<&[u8]>, &compact);
+            assert_eq!(filtered_keys(backend.db.raw_db()), 200);
+            read_all(200);
+        }
+        {
+            let db = open_with_previous_options(dir.path());
+            let cf = db.cf_handle(HEADERS).unwrap();
+            for n in 0..200 {
+                let (key, value) = header(n);
+                assert_eq!(db.get_cf(&cf, key).unwrap(), Some(value), "header {n}");
+            }
+            assert!(db.get_cf(&cf, absent.as_bytes()).unwrap().is_none());
+        }
+    }
 
     /// End-to-end guard for the associative merge operator at the real RocksDB
     /// layer: write many operands for the same key, each flushed into its own
@@ -730,7 +3152,11 @@ mod tests {
         let backend =
             RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
                 .unwrap();
-        let cf = backend.db.cf_handle(TRANSACTION_LOCATIONS).unwrap();
+        let cf = backend
+            .db
+            .raw_db()
+            .cf_handle(TRANSACTION_LOCATIONS)
+            .unwrap();
 
         let tx_hash = H256::from_low_u64_be(0xabcd);
         let entries: Vec<(BlockNumber, BlockHash, Index)> = (0..6u64)
@@ -753,6 +3179,7 @@ mod tests {
         // Force compaction — consolidates operands across the SST files.
         backend
             .db
+            .raw_db()
             .compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
 
         let read = backend.begin_read().unwrap();
@@ -775,7 +3202,11 @@ mod tests {
         let backend =
             RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
                 .unwrap();
-        let cf = backend.db.cf_handle(TRANSACTION_LOCATIONS).unwrap();
+        let cf = backend
+            .db
+            .raw_db()
+            .cf_handle(TRANSACTION_LOCATIONS)
+            .unwrap();
 
         let tx_hash = H256::from_low_u64_be(0x1234);
         let bh = H256::from_low_u64_be(0xaa);
@@ -793,6 +3224,7 @@ mod tests {
         }
         backend
             .db
+            .raw_db()
             .compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
 
         let read = backend.begin_read().unwrap();
@@ -806,5 +3238,2446 @@ mod tests {
             vec![(200, bh, 7)],
             "later write for same block_hash wins"
         );
+    }
+
+    /// The database SHALL tell the kernel that its SST files are read at random.
+    #[test]
+    fn sst_files_are_opened_for_random_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(
+            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap(),
+        );
+        // RocksDB writes an OPTIONS file on every open from the options it applied.
+        let options_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("OPTIONS-"))
+            })
+            .max()
+            .expect("an OPTIONS file");
+        let options = std::fs::read_to_string(options_file).unwrap();
+        assert!(
+            options
+                .lines()
+                .any(|line| line.trim() == "advise_random_on_open=true"),
+            "{options}"
+        );
+    }
+
+    /// Key `index` of reader `reader`'s range. Ranges of different readers are disjoint,
+    /// and every range sorts after the previous reader's.
+    pub(crate) fn reader_key(reader: usize, index: usize) -> [u8; 16] {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&(reader as u64).to_be_bytes());
+        key[8..].copy_from_slice(&(index as u64).to_be_bytes());
+        key
+    }
+
+    /// A 512-byte value that does not compress, so a data block holds only a few values and
+    /// each reader's range spans data blocks of its own.
+    pub(crate) fn reader_value(reader: usize, index: usize) -> Vec<u8> {
+        let mut state = ((reader as u64) << 32) | index as u64 | 1;
+        (0..512)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// Opens a backend whose `table` holds `readers` disjoint ranges of `keys_per_reader`
+    /// keys, flushed to SST files so reads go to disk.
+    fn backend_with_reader_ranges(
+        dir: &Path,
+        table: &'static str,
+        readers: usize,
+        keys_per_reader: usize,
+    ) -> RocksDBBackend {
+        let backend =
+            RocksDBBackend::open(dir, crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES).unwrap();
+        let mut tx = backend.begin_write().unwrap();
+        for reader in 0..readers {
+            for index in 0..keys_per_reader {
+                tx.put(
+                    table,
+                    &reader_key(reader, index),
+                    &reader_value(reader, index),
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        backend.flush().unwrap();
+        backend
+    }
+
+    fn values(results: Vec<Result<Option<Vec<u8>>, StoreError>>) -> Vec<Option<Vec<u8>>> {
+        results.into_iter().map(Result::unwrap).collect()
+    }
+
+    /// Every batched read SHALL return each key's value in input order, and `None` for a key
+    /// that is absent, whether it reads the latest state or a snapshot.
+    #[test]
+    fn batched_reads_return_each_value_in_input_order() {
+        use crate::api::tables::STORAGE_FLATKEYVALUE;
+
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, 4, 32);
+        let mut keys: Vec<[u8; 16]> = (0..4)
+            .flat_map(|reader| (0..32).map(move |index| reader_key(reader, index)))
+            .collect();
+        keys.push(reader_key(9, 0));
+        keys.reverse();
+        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+
+        let latest = backend.begin_read().unwrap();
+        let expected: Vec<Option<Vec<u8>>> = keys
+            .iter()
+            .map(|key| latest.get(STORAGE_FLATKEYVALUE, key).unwrap())
+            .collect();
+        assert_eq!(expected.iter().filter(|value| value.is_some()).count(), 128);
+
+        assert_eq!(
+            values(latest.multi_get(STORAGE_FLATKEYVALUE, &keys)),
+            expected
+        );
+        let snapshot = backend.begin_snapshot_read().unwrap();
+        assert_eq!(
+            values(snapshot.multi_get(STORAGE_FLATKEYVALUE, &keys)),
+            expected
+        );
+        assert_eq!(latest.warm_multi_get(STORAGE_FLATKEYVALUE, &keys), 128);
+    }
+
+    /// A batched read that falls back to point reads SHALL return what the batched read
+    /// returns, and its latest-state variant SHALL read every key at one point in time.
+    #[cfg(feature = "rocksdb-io-uring")]
+    #[test]
+    fn point_read_fallback_returns_what_the_batched_read_returns() {
+        use crate::api::tables::STORAGE_FLATKEYVALUE;
+
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, 4, 32);
+        let mut keys: Vec<[u8; 16]> = (0..4)
+            .flat_map(|reader| (0..32).map(move |index| reader_key(reader, index)))
+            .collect();
+        keys.push(reader_key(9, 0));
+        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+        let latest = backend.begin_read().unwrap();
+        let snapshot = backend.begin_snapshot_read().unwrap();
+        let batched = values(latest.multi_get(STORAGE_FLATKEYVALUE, &keys));
+
+        batched_reads::force_point_reads(true);
+        let from_latest = values(latest.multi_get(STORAGE_FLATKEYVALUE, &keys));
+        let from_snapshot = values(snapshot.multi_get(STORAGE_FLATKEYVALUE, &keys));
+        let warmed = latest.warm_multi_get(STORAGE_FLATKEYVALUE, &keys);
+        batched_reads::force_point_reads(false);
+
+        assert_eq!(from_latest, batched);
+        assert_eq!(from_snapshot, batched);
+        assert_eq!(warmed, 128);
+    }
+
+    mod read_pool {
+        use super::super::ReadLane;
+        use super::super::batched_reads::{ReadPool, reads_inline};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        fn pool(threads: usize, max_reads: usize, max_keys: usize) -> &'static ReadPool {
+            Box::leak(Box::new(ReadPool::new(
+                "test-read",
+                threads,
+                max_reads,
+                max_keys,
+            )))
+        }
+
+        /// Polls `condition` for up to five seconds.
+        fn eventually(condition: impl Fn() -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if condition() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            condition()
+        }
+
+        /// Foreground reads SHALL run before queued speculative reads, which may occupy at
+        /// most half of the pool's threads.
+        #[test]
+        fn foreground_reads_overtake_queued_speculative_reads() {
+            let pool = pool(2, 16, 1 << 16);
+            let (started, speculative_started) = channel();
+            let (release, released) = channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            let second_ran = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let (started, released) = (&started, &released);
+                let first = scope.spawn(move || {
+                    pool.run(1, ReadLane::Speculative, || {
+                        started.send(()).unwrap();
+                        released.lock().unwrap().recv().unwrap();
+                    })
+                });
+                speculative_started.recv().unwrap();
+                let second_ran = &second_ran;
+                let second = scope.spawn(move || {
+                    pool.run(1, ReadLane::Speculative, || {
+                        second_ran.store(true, Ordering::SeqCst)
+                    })
+                });
+                assert!(eventually(|| pool.outstanding_reads() == 2));
+
+                assert_eq!(pool.run(1, ReadLane::Foreground, || 7), Some(7));
+                assert!(
+                    !second_ran.load(Ordering::SeqCst),
+                    "a speculative read took the thread kept for foreground reads"
+                );
+
+                release.send(()).unwrap();
+                first.join().unwrap().unwrap();
+                second.join().unwrap().unwrap();
+            });
+            assert!(second_ran.load(Ordering::SeqCst));
+        }
+
+        /// The pool SHALL hold at most its read limit of reads, speculative reads at most half
+        /// of it; a read over the limit waits until one finishes.
+        #[test]
+        fn reads_over_the_limit_wait_for_room() {
+            let pool = pool(1, 4, 1 << 16);
+            let (started, running) = channel();
+            let (release, released) = channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            std::thread::scope(|scope| {
+                let (started, released) = (&started, &released);
+                let blocking = scope.spawn(move || {
+                    pool.run(1, ReadLane::Foreground, || {
+                        started.send(()).unwrap();
+                        released.lock().unwrap().recv().unwrap();
+                    })
+                });
+                running.recv().unwrap();
+                let first_speculative =
+                    scope.spawn(move || pool.run(1, ReadLane::Speculative, || ()));
+                assert!(eventually(|| pool.outstanding_reads() == 2));
+                let second_speculative =
+                    scope.spawn(move || pool.run(1, ReadLane::Speculative, || ()));
+                let foreground = scope.spawn(move || pool.run(1, ReadLane::Foreground, || ()));
+                assert!(eventually(|| pool.outstanding_reads() == 3));
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(
+                    pool.outstanding_reads(),
+                    3,
+                    "a speculative read was admitted past half of the read limit"
+                );
+
+                release.send(()).unwrap();
+                for read in [blocking, first_speculative, second_speculative, foreground] {
+                    read.join().unwrap().unwrap();
+                }
+            });
+            assert_eq!(pool.outstanding_reads(), 0);
+        }
+
+        /// A read SHALL give back its share of the pool's limits before its caller has the
+        /// result: once `run` returns the read no longer counts, so the next read is admitted at
+        /// once even at the limit.
+        #[test]
+        fn a_read_no_longer_counts_once_its_caller_has_the_result() {
+            let pool = pool(1, 1, 1 << 16);
+            for _ in 0..2_000 {
+                assert_eq!(pool.run(1, ReadLane::Foreground, || 7), Some(7));
+                assert_eq!(pool.outstanding_reads(), 0);
+            }
+            // A read that panics gives its share back too.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pool.run(1, ReadLane::Speculative, || -> u8 { panic!("read failed") })
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(pool.outstanding_reads(), 0);
+        }
+
+        /// The keys of the reads in the pool SHALL stay within its key limit, except for a
+        /// single read larger than the limit, which runs once nothing else is outstanding.
+        #[test]
+        fn reads_over_the_key_limit_wait_for_room() {
+            let pool = pool(2, 16, 10);
+            let (started, running) = channel();
+            let (release, released) = channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            std::thread::scope(|scope| {
+                let (started, released) = (&started, &released);
+                let blocking = scope.spawn(move || {
+                    pool.run(8, ReadLane::Foreground, || {
+                        started.send(()).unwrap();
+                        released.lock().unwrap().recv().unwrap();
+                    })
+                });
+                running.recv().unwrap();
+                let waiting = scope.spawn(move || pool.run(5, ReadLane::Foreground, || ()));
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(
+                    pool.outstanding_reads(),
+                    1,
+                    "a read was admitted past the key limit"
+                );
+                release.send(()).unwrap();
+                blocking.join().unwrap().unwrap();
+                waiting.join().unwrap().unwrap();
+            });
+            assert_eq!(pool.run(50, ReadLane::Foreground, || 1), Some(1));
+        }
+
+        /// A panic in a read SHALL resume on its caller, and the pool SHALL keep serving.
+        #[test]
+        fn a_panicking_read_resumes_on_the_caller() {
+            let pool = pool(1, 4, 1 << 16);
+            let panicked = std::panic::catch_unwind(|| {
+                pool.run(1, ReadLane::Foreground, || -> u8 { panic!("read failed") })
+            });
+            assert!(panicked.is_err());
+            assert_eq!(pool.run(1, ReadLane::Foreground, || 3), Some(3));
+        }
+
+        /// A batched read issued on a pool thread SHALL run on that thread, so a read nested
+        /// in another never waits for the pool it occupies.
+        #[test]
+        fn pool_threads_run_batched_reads_themselves() {
+            let pool = pool(1, 4, 1 << 16);
+            assert_eq!(pool.run(1, ReadLane::Foreground, reads_inline), Some(true));
+        }
+    }
+
+    /// The `io_uring` instances open in this process.
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    pub(crate) fn io_uring_rings() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|fd| {
+                std::fs::read_link(fd.path())
+                    .is_ok_and(|target| target.to_string_lossy().contains("io_uring"))
+            })
+            .count()
+    }
+
+    /// A pinned batched read SHALL hand its callback every key once, with the value a copying
+    /// batched read returns for it, whether the batch is read on a thread that may keep a ring,
+    /// handed to the batched-read threads, or read with point reads, through a live and a
+    /// snapshot view.
+    #[test]
+    fn pinned_batched_reads_deliver_every_key_once_on_every_route() {
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, 1, 6);
+        // Keys found and keys missing, unsorted.
+        let keys: Vec<[u8; 16]> = [(0, 4), (1, 0), (0, 1), (0, 5), (1, 3), (0, 0)]
+            .map(|(reader, index)| reader_key(reader, index))
+            .to_vec();
+        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+        let pinned = |view: &dyn StorageReadView, keys: &[&[u8]]| -> Vec<Option<Vec<u8>>> {
+            let mut got: Vec<Option<Option<Vec<u8>>>> = vec![None; keys.len()];
+            view.multi_get_pinned_with(STORAGE_FLATKEYVALUE, keys, &mut |idx, value| {
+                assert!(got[idx].is_none(), "index {idx} delivered twice");
+                got[idx] = Some(value.unwrap().map(<[u8]>::to_vec));
+            });
+            got.into_iter()
+                .map(|value| value.expect("an index was not delivered"))
+                .collect()
+        };
+        let views = [
+            backend.begin_read().unwrap(),
+            backend.begin_snapshot_read().unwrap(),
+        ];
+        for view in &views {
+            let view = view.as_ref();
+            for count in [keys.len(), 2] {
+                let keys = &keys[..count];
+                let expected: Vec<Option<Vec<u8>>> = view
+                    .multi_get(STORAGE_FLATKEYVALUE, keys)
+                    .into_iter()
+                    .map(Result::unwrap)
+                    .collect();
+                assert!(expected.iter().any(Option::is_some));
+                // A thread that may not keep a ring hands larger batches to the batched-read
+                // threads and reads small ones, or all when told to, with point reads.
+                for point_reads in [false, true] {
+                    let got = std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                batched_reads::force_point_reads(point_reads);
+                                pinned(view, keys)
+                            })
+                            .join()
+                            .unwrap()
+                    });
+                    assert_eq!(got, expected, "{count} keys, point reads {point_reads}");
+                }
+                // A batched-read thread reads the batch itself.
+                assert_eq!(
+                    batched_reads::POOL.run(count, ReadLane::Foreground, || pinned(view, keys)),
+                    Some(expected.clone())
+                );
+            }
+        }
+    }
+
+    /// Serializes the tests that count `io_uring` rings, which are process-wide, with the tests
+    /// whose reads may give the threads that hold rings their first one.
+    pub(crate) static RING_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Holds each thread that arrives until `expected` have, or until it is cancelled or a
+    /// minute has passed, which cancels it too, so a thread that never arrives cannot hold the
+    /// others forever.
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    struct Rendezvous {
+        expected: usize,
+        /// Threads arrived so far, and whether the rendezvous was cancelled.
+        state: std::sync::Mutex<(usize, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    impl Rendezvous {
+        fn new(expected: usize) -> Self {
+            Self {
+                expected,
+                state: std::sync::Mutex::new((0, false)),
+                changed: std::sync::Condvar::new(),
+            }
+        }
+
+        fn wait(&self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut state = self.state.lock().unwrap();
+            state.0 += 1;
+            self.changed.notify_all();
+            while state.0 < self.expected && !state.1 {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    state.1 = true;
+                    self.changed.notify_all();
+                    break;
+                }
+                state = self.changed.wait_timeout(state, left).unwrap().0;
+            }
+        }
+
+        fn cancel(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.changed.notify_all();
+        }
+
+        fn cancelled(&self) -> bool {
+            self.state.lock().unwrap().1
+        }
+    }
+
+    /// Batched reads from any number of short-lived threads and short-lived rayon workers,
+    /// through every entry point, under saturation, read with point reads when small, and
+    /// through the point-read fallback, including from a table that keeps its values in blob
+    /// files, SHALL open no `io_uring` ring beyond the one each batched-read thread holds.
+    /// Fails when the kernel refuses `io_uring`, because then it could not tell a leak from no
+    /// leak.
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    #[test]
+    fn batched_reads_open_no_io_uring_rings_beyond_their_threads() {
+        use crate::api::tables::{ACCOUNT_CODES, STORAGE_FLATKEYVALUE};
+        use batched_reads::{MAX_RINGS, POINT_READ_KEYS, POOL, READ_THREADS};
+
+        const KEYS: usize = 64;
+        const READERS_PER_ENTRY_POINT: usize = 2 * MAX_RINGS;
+        const POSITIVE_CONTROL: usize = 16;
+        const CONCURRENT: usize = 64;
+        const SATURATION_ROUNDS: usize = 4;
+        const FALLBACK_READERS: usize = 64;
+        const SMALL_READERS: usize = 64;
+        const CODE_READERS: usize = 64;
+        const RAYON_POOL: usize = 8;
+        const RAYON_WORKERS: usize = 256;
+
+        type Read = fn(&RocksDBBackend, &[&[u8]]) -> usize;
+        fn found(results: Vec<Result<Option<Vec<u8>>, StoreError>>) -> usize {
+            results
+                .into_iter()
+                .filter(|value| matches!(value, Ok(Some(_))))
+                .count()
+        }
+        fn pinned_found(view: Arc<dyn StorageReadView>, keys: &[&[u8]]) -> usize {
+            let mut delivered = vec![false; keys.len()];
+            let mut found = 0;
+            view.multi_get_pinned_with(STORAGE_FLATKEYVALUE, keys, &mut |idx, value| {
+                assert!(!std::mem::replace(&mut delivered[idx], true));
+                found += usize::from(matches!(value, Ok(Some(_))));
+            });
+            assert!(delivered.into_iter().all(|delivered| delivered));
+            found
+        }
+        let entry_points: [(&str, Read); 6] = [
+            ("multi_get", |backend, keys| {
+                found(
+                    backend
+                        .begin_read()
+                        .unwrap()
+                        .multi_get(STORAGE_FLATKEYVALUE, keys),
+                )
+            }),
+            ("warm_multi_get", |backend, keys| {
+                backend
+                    .begin_read()
+                    .unwrap()
+                    .warm_multi_get(STORAGE_FLATKEYVALUE, keys)
+            }),
+            ("snapshot multi_get", |backend, keys| {
+                found(
+                    backend
+                        .begin_snapshot_read()
+                        .unwrap()
+                        .multi_get(STORAGE_FLATKEYVALUE, keys),
+                )
+            }),
+            ("snapshot warm_multi_get", |backend, keys| {
+                backend
+                    .begin_snapshot_read()
+                    .unwrap()
+                    .warm_multi_get(STORAGE_FLATKEYVALUE, keys)
+            }),
+            ("pinned multi_get", |backend, keys| {
+                pinned_found(backend.begin_read().unwrap(), keys)
+            }),
+            ("snapshot pinned multi_get", |backend, keys| {
+                pinned_found(backend.begin_snapshot_read().unwrap(), keys)
+            }),
+        ];
+
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let ranges = READ_THREADS
+            + POSITIVE_CONTROL
+            + entry_points.len() * READERS_PER_ENTRY_POINT
+            + CONCURRENT * SATURATION_ROUNDS
+            + entry_points.len() * FALLBACK_READERS
+            + entry_points.len() * SMALL_READERS
+            + RAYON_WORKERS;
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, ranges, KEYS);
+        // Values of 512 bytes, which this table keeps in blob files.
+        let mut tx = backend.begin_write().unwrap();
+        for reader in 0..2 * CODE_READERS {
+            for index in 0..KEYS {
+                tx.put(
+                    ACCOUNT_CODES,
+                    &reader_key(reader, index),
+                    &reader_value(reader, index),
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        backend.flush().unwrap();
+        let cf = backend.db.raw_db().cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+        let mut next_range = 0;
+        let mut take_ranges = |count: usize| {
+            let first = next_range;
+            next_range += count;
+            assert!(next_range <= ranges);
+            first..next_range
+        };
+        let range_keys =
+            |range: usize| -> Vec<[u8; 16]> { (0..KEYS).map(|i| reader_key(range, i)).collect() };
+        // A batched read straight through RocksDB, bypassing the backend's routing.
+        let raw_read = |range: usize| {
+            let keys = range_keys(range);
+            let read = backend
+                .db
+                .raw_db()
+                .batched_multi_get_cf(&cf, keys.iter(), true);
+            assert_eq!(
+                read.iter()
+                    .filter(|value| matches!(value, Ok(Some(_))))
+                    .count(),
+                KEYS
+            );
+        };
+        let read_on_new_thread = |read: Read, range: usize| {
+            let keys = range_keys(range);
+            let found = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+                        read(&backend, &keys)
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(found, KEYS);
+        };
+
+        // Give every batched-read thread its ring: one cold read on each at the same time. The
+        // rendezvous counts the threads that started, which may be fewer than asked for.
+        let pool_threads = POOL.started_threads();
+        assert!(pool_threads > 0, "no batched-read thread started");
+        let rendezvous = Rendezvous::new(pool_threads);
+        let before_pool = io_uring_rings();
+        std::thread::scope(|scope| {
+            for range in take_ranges(pool_threads) {
+                let (rendezvous, raw_read) = (&rendezvous, &raw_read);
+                let caller = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let read = POOL.run(KEYS, ReadLane::Foreground, || {
+                        rendezvous.wait();
+                        raw_read(range);
+                    });
+                    if read.is_none() {
+                        rendezvous.cancel();
+                    }
+                });
+                if caller.is_err() {
+                    rendezvous.cancel();
+                }
+            }
+        });
+        assert!(
+            !rendezvous.cancelled(),
+            "the reads did not all reach the batched-read threads at once"
+        );
+        let pool_rings = io_uring_rings() - before_pool;
+        assert!(
+            pool_rings <= pool_threads,
+            "{pool_rings} rings for {pool_threads} threads"
+        );
+
+        // Positive control: batched reads run straight on short-lived threads leave rings.
+        let before = io_uring_rings();
+        for range in take_ranges(POSITIVE_CONTROL) {
+            std::thread::scope(|scope| {
+                scope.spawn(|| raw_read(range));
+            });
+        }
+        let leaked = io_uring_rings() - before;
+        assert!(
+            leaked >= POSITIVE_CONTROL / 2,
+            "{leaked} rings left by {POSITIVE_CONTROL} short-lived readers: io_uring is \
+             unavailable on this kernel, so this test cannot tell a leak from no leak"
+        );
+
+        let rings = io_uring_rings();
+        for (name, read) in entry_points {
+            for range in take_ranges(READERS_PER_ENTRY_POINT) {
+                read_on_new_thread(read, range);
+            }
+            assert_eq!(
+                io_uring_rings(),
+                rings,
+                "{name}: {READERS_PER_ENTRY_POINT} short-lived readers opened rings"
+            );
+        }
+
+        for _ in 0..SATURATION_ROUNDS {
+            let readers = take_ranges(CONCURRENT);
+            std::thread::scope(|scope| {
+                for (reader, range) in readers.enumerate() {
+                    let read = entry_points[reader % entry_points.len()].1;
+                    let read_on_new_thread = &read_on_new_thread;
+                    scope.spawn(move || read_on_new_thread(read, range));
+                }
+            });
+        }
+        assert_eq!(
+            io_uring_rings(),
+            rings,
+            "concurrent short-lived readers opened rings"
+        );
+
+        for (name, read) in entry_points {
+            for range in take_ranges(FALLBACK_READERS) {
+                let keys = range_keys(range);
+                let found = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            batched_reads::force_point_reads(true);
+                            let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+                            read(&backend, &keys)
+                        })
+                        .join()
+                        .unwrap()
+                });
+                assert_eq!(found, KEYS);
+            }
+            assert_eq!(
+                io_uring_rings(),
+                rings,
+                "{name}: the point-read fallback opened rings"
+            );
+        }
+
+        // Reads of a few keys from short-lived threads are read with point reads there.
+        for (name, read) in entry_points {
+            for range in take_ranges(SMALL_READERS) {
+                let keys: Vec<[u8; 16]> =
+                    (0..POINT_READ_KEYS).map(|i| reader_key(range, i)).collect();
+                let found = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+                            read(&backend, &keys)
+                        })
+                        .join()
+                        .unwrap()
+                });
+                assert_eq!(found, POINT_READ_KEYS);
+            }
+            assert_eq!(
+                io_uring_rings(),
+                rings,
+                "{name}: small reads on short-lived threads opened rings"
+            );
+        }
+
+        // Values kept in blob files: point reads, small and forced, and batched reads.
+        for (reader, forced) in (0..2 * CODE_READERS).map(|reader| (reader, reader % 2 == 0)) {
+            let count = if reader % 4 == 1 {
+                POINT_READ_KEYS
+            } else {
+                KEYS
+            };
+            let keys: Vec<[u8; 16]> = (0..count).map(|i| reader_key(reader, i)).collect();
+            let found = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        batched_reads::force_point_reads(forced);
+                        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+                        found(
+                            backend
+                                .begin_read()
+                                .unwrap()
+                                .multi_get(ACCOUNT_CODES, &keys),
+                        )
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(found, count);
+        }
+        assert_eq!(
+            io_uring_rings(),
+            rings,
+            "reads of values kept in blob files opened rings"
+        );
+
+        // Short-lived rayon workers hand their batched reads to the pool like any other
+        // short-lived thread.
+        let rayon_read = |ranges: std::ops::Range<usize>| {
+            for first in ranges.step_by(RAYON_POOL) {
+                let workers = rayon::ThreadPoolBuilder::new()
+                    .num_threads(RAYON_POOL)
+                    .build()
+                    .unwrap();
+                workers.broadcast(|worker| {
+                    let keys = range_keys(first + worker.index());
+                    let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+                    assert_eq!(entry_points[0].1(&backend, &keys), KEYS);
+                });
+            }
+        };
+        rayon_read(take_ranges(RAYON_WORKERS));
+        assert_eq!(
+            io_uring_rings(),
+            rings,
+            "{RAYON_WORKERS} short-lived rayon workers opened rings"
+        );
+    }
+
+    /// Every table listed in `TABLES` SHALL map to a cached column family handle index,
+    /// avoiding per-operation `RwLock` + map lookups on the hot path, while non-standard
+    /// column families fall back cleanly.
+    #[test]
+    fn cached_table_index_covers_every_table() {
+        assert_eq!(CACHED_TABLES.len(), TABLES.len());
+        let mut seen = HashSet::new();
+        for &table in &TABLES {
+            let idx = cached_table_index(table)
+                .unwrap_or_else(|| panic!("table {table} missing from cached_table_index"));
+            assert_eq!(CACHED_TABLES[idx], table);
+            assert!(seen.insert(idx), "duplicate index {idx} for table {table}");
+        }
+        assert_eq!(cached_table_index("default"), None);
+        assert_eq!(cached_table_index("nonexistent_cf"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend =
+            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap();
+        for &table in &TABLES {
+            assert!(
+                matches!(backend.db.cf_handle_fast(table), Some(CfHandle::Cached(_))),
+                "table {table} did not hit cached fast path"
+            );
+        }
+        assert!(matches!(
+            backend.db.cf_handle_fast("default"),
+            Some(CfHandle::Dynamic(_))
+        ));
+        assert!(backend.db.cf_handle_fast("nonexistent_cf").is_none());
+        // `drop_obsolete_cf` must refuse any cached table so the CF handle cache stays valid.
+        assert!(backend.db.drop_obsolete_cf(STORAGE_FLATKEYVALUE).is_err());
+        assert!(matches!(
+            backend.db.cf_handle_fast(STORAGE_FLATKEYVALUE),
+            Some(CfHandle::Cached(_))
+        ));
+        drop(backend);
+
+        // Real disk-backed obsolete column-family lifecycle: seed a DB containing legacy
+        // `"receipts"` + cached `HEADERS`, read `"receipts"` via `CfHandle::Dynamic`, drop it
+        // via `drop_obsolete_cfs`, and verify `"receipts"` is removed while cached CFs stay
+        // readable and writable.
+        let legacy_dir = tempfile::tempdir().unwrap();
+        {
+            let mut db_opts = Options::default();
+            db_opts.create_if_missing(true);
+            db_opts.create_missing_column_families(true);
+            let descriptors = ["default", "receipts", HEADERS]
+                .into_iter()
+                .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
+            let raw_db = DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(
+                &db_opts,
+                legacy_dir.path(),
+                descriptors,
+            )
+            .unwrap();
+            let cf_receipts = raw_db.cf_handle("receipts").unwrap();
+            let cf_headers = raw_db.cf_handle(HEADERS).unwrap();
+            raw_db
+                .put_cf(&cf_receipts, b"legacy-rcpt-key", b"legacy-rcpt-val")
+                .unwrap();
+            raw_db.put_cf(&cf_headers, b"hdr-key", b"hdr-val").unwrap();
+        }
+        {
+            let legacy_backend = RocksDBBackend::open(
+                legacy_dir.path(),
+                crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
+            )
+            .unwrap();
+            assert!(matches!(
+                legacy_backend.db.cf_handle_fast("receipts"),
+                Some(CfHandle::Dynamic(_))
+            ));
+            let view = legacy_backend.begin_read().unwrap();
+            assert_eq!(
+                view.get("receipts", b"legacy-rcpt-key").unwrap(),
+                Some(b"legacy-rcpt-val".to_vec())
+            );
+            assert_eq!(
+                view.get(HEADERS, b"hdr-key").unwrap(),
+                Some(b"hdr-val".to_vec())
+            );
+
+            legacy_backend.drop_obsolete_cfs(legacy_dir.path());
+            assert!(legacy_backend.db.cf_handle_fast("receipts").is_none());
+            assert!(view.get("receipts", b"legacy-rcpt-key").is_err());
+            let remaining_cfs =
+                DBWithThreadMode::<MultiThreaded>::list_cf(&Options::default(), legacy_dir.path())
+                    .unwrap();
+            assert!(!remaining_cfs.iter().any(|cf| cf == "receipts"));
+
+            // Cached tables remain usable after dropping the obsolete CF.
+            assert_eq!(
+                view.get(HEADERS, b"hdr-key").unwrap(),
+                Some(b"hdr-val".to_vec())
+            );
+            let mut tx = legacy_backend.begin_write().unwrap();
+            tx.put(STORAGE_FLATKEYVALUE, b"post-drop-k", b"post-drop-v")
+                .unwrap();
+            tx.commit().unwrap();
+            assert_eq!(
+                view.get(STORAGE_FLATKEYVALUE, b"post-drop-k").unwrap(),
+                Some(b"post-drop-v".to_vec())
+            );
+        }
+    }
+
+    /// Dropping `RocksDBBackend` while live, snapshot, and locked views still exist SHALL
+    /// keep every view readable until the last view is dropped (even on another thread),
+    /// releasing snapshots, CF handles, and the DB lock cleanly so the DB can reopen.
+    #[test]
+    fn surviving_views_outlive_backend_and_release_db_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let k1 = reader_key(0, 1);
+        let k2 = reader_key(0, 2);
+        let v1_orig = b"orig-v1".to_vec();
+        let v2_orig = b"orig-v2".to_vec();
+        let v1_updated = b"updated-v1".to_vec();
+
+        let (live, snapshot, locked) = {
+            let backend =
+                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                    .unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(STORAGE_FLATKEYVALUE, &k1, &v1_orig).unwrap();
+            tx.put(STORAGE_FLATKEYVALUE, &k2, &v2_orig).unwrap();
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+
+            let live = backend.begin_read().unwrap();
+            let snapshot = backend.begin_snapshot_read().unwrap();
+            let locked = backend.begin_locked(STORAGE_FLATKEYVALUE).unwrap();
+
+            // Mutate k1 after taking snapshot and locked views.
+            let mut tx2 = backend.begin_write().unwrap();
+            tx2.put(STORAGE_FLATKEYVALUE, &k1, &v1_updated).unwrap();
+            tx2.commit().unwrap();
+            // Drop `backend` here while all three views remain alive.
+            (live, snapshot, locked)
+        };
+
+        // Views remain valid after backend drop.
+        assert_eq!(
+            live.get(STORAGE_FLATKEYVALUE, &k1).unwrap(),
+            Some(v1_updated.clone())
+        );
+        assert_eq!(
+            snapshot.get(STORAGE_FLATKEYVALUE, &k1).unwrap(),
+            Some(v1_orig.clone())
+        );
+        assert_eq!(locked.get(&k1).unwrap(), Some(v1_orig.clone()));
+
+        // 1. Live view as the sole final DB owner (after snapshot and locked views are dropped).
+        let v1_updated_clone = v1_updated.clone();
+        let v2_orig_clone = v2_orig.clone();
+        let v1_orig_clone = v1_orig.clone();
+        std::thread::spawn(move || {
+            assert_eq!(
+                live.get(STORAGE_FLATKEYVALUE, &k1).unwrap(),
+                Some(v1_updated_clone)
+            );
+            assert_eq!(
+                snapshot.get(STORAGE_FLATKEYVALUE, &k2).unwrap(),
+                Some(v2_orig_clone)
+            );
+            assert_eq!(locked.get(&k1).unwrap(), Some(v1_orig_clone));
+            drop(locked);
+            drop(snapshot);
+            drop(live);
+        })
+        .join()
+        .unwrap();
+
+        // 2. Snapshot view as the sole final DB owner: drop backend while only `snapshot` lives,
+        // read from it off-thread, drop it as the last DB owner, and confirm reopen succeeds.
+        {
+            let backend =
+                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                    .unwrap();
+            let snapshot = backend.begin_snapshot_read().unwrap();
+            drop(backend);
+            let expected_k1 = v1_updated.clone();
+            let expected_k2 = v2_orig.clone();
+            std::thread::spawn(move || {
+                assert_eq!(
+                    snapshot.get(STORAGE_FLATKEYVALUE, &k1).unwrap(),
+                    Some(expected_k1)
+                );
+                assert_eq!(
+                    snapshot.get(STORAGE_FLATKEYVALUE, &k2).unwrap(),
+                    Some(expected_k2)
+                );
+                assert_eq!(
+                    snapshot.warm_multi_get(STORAGE_FLATKEYVALUE, &[k1.as_slice(), k2.as_slice()]),
+                    2
+                );
+                drop(snapshot);
+            })
+            .join()
+            .unwrap();
+        }
+
+        // 3. Locked view as the sole final DB owner: drop backend while only `locked` lives,
+        // read from it off-thread, drop it as the last DB owner, and confirm reopen succeeds.
+        {
+            let backend =
+                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                    .unwrap();
+            let locked = backend.begin_locked(STORAGE_FLATKEYVALUE).unwrap();
+            drop(backend);
+            let expected_k1 = v1_updated.clone();
+            let expected_k2 = v2_orig.clone();
+            std::thread::spawn(move || {
+                assert_eq!(locked.get(&k1).unwrap(), Some(expected_k1));
+                assert_eq!(locked.get(&k2).unwrap(), Some(expected_k2));
+                drop(locked);
+            })
+            .join()
+            .unwrap();
+        }
+
+        // DB lock and background threads were cleanly released after every final-owner drop;
+        // reopen must succeed and see k1/k2.
+        let reopened =
+            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap();
+        let view = reopened.begin_read().unwrap();
+        assert_eq!(
+            view.get(STORAGE_FLATKEYVALUE, &k1).unwrap(),
+            Some(v1_updated)
+        );
+        assert_eq!(view.get(STORAGE_FLATKEYVALUE, &k2).unwrap(), Some(v2_orig));
+    }
+
+    /// Unsorted batches and batches containing duplicate hit/miss keys SHALL preserve per-index
+    /// results across `multi_get` (in original input order) and `multi_get_pinned_with` (delivered
+    /// once per original input index in unspecified order), preserve hit multiplicity in
+    /// `warm_multi_get`, and keep snapshot views isolated from subsequent writes.
+    #[test]
+    fn sorted_dedup_batched_reads_preserve_order_duplicates_and_snapshots() {
+        use crate::api::tables::STORAGE_FLATKEYVALUE;
+
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_reader_ranges(dir.path(), STORAGE_FLATKEYVALUE, 2, 8);
+
+        let k_hit_a = reader_key(1, 5);
+        let k_hit_b = reader_key(0, 2);
+        let k_hit_c = reader_key(1, 0);
+        let k_miss_a = reader_key(9, 1);
+        let k_miss_b = reader_key(8, 3);
+
+        // Unsorted with repeated hits and repeated misses.
+        let mixed: Vec<&[u8]> = vec![
+            k_hit_a.as_slice(),
+            k_miss_a.as_slice(),
+            k_hit_b.as_slice(),
+            k_hit_a.as_slice(),
+            k_miss_b.as_slice(),
+            k_hit_c.as_slice(),
+            k_miss_a.as_slice(),
+            k_hit_b.as_slice(),
+            k_hit_a.as_slice(),
+        ];
+        // All-identical duplicate batch on `k_hit_a` (which is mutated after taking `snapshot`),
+        // testing both `KeyOrder::SingleDistinct` and snapshot isolation against live writes.
+        let all_same: Vec<&[u8]> = vec![k_hit_a.as_slice(); 6];
+
+        let live = backend.begin_read().unwrap();
+        let snapshot = backend.begin_snapshot_read().unwrap();
+
+        let expected_mixed: Vec<Option<Vec<u8>>> = mixed
+            .iter()
+            .map(|k| live.get(STORAGE_FLATKEYVALUE, k).unwrap())
+            .collect();
+        let expected_same: Vec<Option<Vec<u8>>> = all_same
+            .iter()
+            .map(|k| live.get(STORAGE_FLATKEYVALUE, k).unwrap())
+            .collect();
+        assert_eq!(expected_mixed.iter().filter(|v| v.is_some()).count(), 6);
+
+        // Mutate `k_hit_a` and insert `k_miss_a` AFTER opening the snapshot so every snapshot
+        // `SingleDistinct` fast path (`multi_get`, `multi_get_pinned_with`, `warm_multi_get`)
+        // differs observably from live reads.
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(STORAGE_FLATKEYVALUE, &k_hit_a, b"updated-value")
+                .unwrap();
+            tx.put(STORAGE_FLATKEYVALUE, &k_miss_a, b"newly-inserted")
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_ne!(
+            expected_same[0].as_deref(),
+            Some(b"updated-value".as_slice()),
+            "pre-mutation value of k_hit_a must differ from updated value"
+        );
+
+        let pinned = |view: &dyn StorageReadView, keys: &[&[u8]]| -> Vec<Option<Vec<u8>>> {
+            let mut got: Vec<Option<Option<Vec<u8>>>> = vec![None; keys.len()];
+            view.multi_get_pinned_with(STORAGE_FLATKEYVALUE, keys, &mut |idx, res| {
+                assert!(got[idx].is_none(), "index {idx} delivered twice");
+                got[idx] = Some(res.unwrap().map(<[u8]>::to_vec));
+            });
+            got.into_iter()
+                .map(|v| v.expect("missing index callback"))
+                .collect()
+        };
+
+        struct ForcePointReadsGuard;
+        impl Drop for ForcePointReadsGuard {
+            fn drop(&mut self) {
+                batched_reads::force_point_reads(false);
+            }
+        }
+
+        // Snapshot MUST still see the pre-mutation values across all routes (including
+        // single-key and all-identical `KeyOrder::SingleDistinct` fast paths on the mutated
+        // hit `k_hit_a` and post-snapshot-inserted miss `k_miss_a`).
+        let single_hit: Vec<&[u8]> = vec![k_hit_a.as_slice()];
+        let single_miss: Vec<&[u8]> = vec![k_miss_a.as_slice()];
+        let dup_miss: Vec<&[u8]> = vec![k_miss_a.as_slice(); 3];
+        let expected_single_hit = vec![expected_same[0].clone()];
+        let expected_single_miss = vec![None];
+        let expected_dup_miss = vec![None; 3];
+        for (label, keys, expected, is_single_distinct) in [
+            ("mixed", mixed.as_slice(), &expected_mixed, false),
+            ("all_same", all_same.as_slice(), &expected_same, true),
+            (
+                "single_hit",
+                single_hit.as_slice(),
+                &expected_single_hit,
+                true,
+            ),
+            (
+                "single_miss",
+                single_miss.as_slice(),
+                &expected_single_miss,
+                true,
+            ),
+            ("dup_miss", dup_miss.as_slice(), &expected_dup_miss, true),
+        ] {
+            let expected_native_route = |lane: ReadLane| -> batched_reads::ObservedRoute {
+                #[cfg(feature = "rocksdb-io-uring")]
+                {
+                    batched_reads::ObservedRoute::Pooled(lane)
+                }
+                #[cfg(not(feature = "rocksdb-io-uring"))]
+                {
+                    batched_reads::ObservedRoute::Inline(lane)
+                }
+            };
+            for point_reads in [false, true] {
+                let (
+                    copied,
+                    c_counts,
+                    c_route,
+                    via_pinned,
+                    p_counts,
+                    p_route,
+                    warmed,
+                    w_counts,
+                    w_route,
+                ) = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            batched_reads::force_point_reads(point_reads);
+                            let _guard = ForcePointReadsGuard;
+                            let _observe = batched_reads::ObserveRouteGuard::enter();
+                            let _ = backend.db.take_read_counts();
+                            let c = values(snapshot.multi_get(STORAGE_FLATKEYVALUE, keys));
+                            let c_counts = backend.db.take_read_counts();
+                            let c_route = batched_reads::take_observed_route();
+                            let p = pinned(snapshot.as_ref(), keys);
+                            let p_counts = backend.db.take_read_counts();
+                            let p_route = batched_reads::take_observed_route();
+                            let w = snapshot.warm_multi_get(STORAGE_FLATKEYVALUE, keys);
+                            let w_counts = backend.db.take_read_counts();
+                            let w_route = batched_reads::take_observed_route();
+                            (
+                                c, c_counts, c_route, p, p_counts, p_route, w, w_counts, w_route,
+                            )
+                        })
+                        .join()
+                        .unwrap()
+                });
+                assert_eq!(
+                    &copied, expected,
+                    "snapshot multi_get {label} pr={point_reads}"
+                );
+                assert_eq!(
+                    &via_pinned, expected,
+                    "snapshot pinned {label} pr={point_reads}"
+                );
+                assert_eq!(
+                    warmed,
+                    expected.iter().filter(|v| v.is_some()).count(),
+                    "snapshot warm_multi_get {label} pr={point_reads}"
+                );
+                if is_single_distinct {
+                    assert_eq!(c_route, None);
+                    assert_eq!(p_route, None);
+                    assert_eq!(w_route, None);
+                    assert_eq!(
+                        c_counts,
+                        (1, 0, 0),
+                        "snapshot multi_get {label} pr={point_reads} must use 1 copying point read and 0 MultiGets"
+                    );
+                    assert_eq!(
+                        p_counts,
+                        (0, 1, 0),
+                        "snapshot pinned {label} pr={point_reads} must use 1 zero-copy pinned point read"
+                    );
+                    assert_eq!(
+                        w_counts,
+                        (0, 1, 0),
+                        "snapshot warm_multi_get {label} pr={point_reads} must use 1 zero-copy pinned point read"
+                    );
+                } else if point_reads {
+                    assert_eq!(
+                        c_route,
+                        Some(batched_reads::ObservedRoute::PointReads(
+                            ReadLane::Foreground
+                        ))
+                    );
+                    assert_eq!(
+                        p_route,
+                        Some(batched_reads::ObservedRoute::PointReads(
+                            ReadLane::Foreground
+                        ))
+                    );
+                    assert_eq!(
+                        w_route,
+                        Some(batched_reads::ObservedRoute::PointReads(
+                            ReadLane::Speculative
+                        ))
+                    );
+                    assert_eq!(c_counts, (0, 5, 0), "snapshot multi_get {label} pr=true");
+                    assert_eq!(p_counts, (0, 5, 0), "snapshot pinned {label} pr=true");
+                    assert_eq!(
+                        w_counts,
+                        (0, 5, 0),
+                        "snapshot warm_multi_get {label} pr=true"
+                    );
+                } else {
+                    assert_eq!(
+                        c_route,
+                        Some(expected_native_route(ReadLane::Foreground)),
+                        "snapshot multi_get {label} pr=false must admit on Foreground lane"
+                    );
+                    assert_eq!(
+                        p_route,
+                        Some(expected_native_route(ReadLane::Foreground)),
+                        "snapshot pinned {label} pr=false must admit on Foreground lane"
+                    );
+                    assert_eq!(
+                        w_route,
+                        Some(expected_native_route(ReadLane::Speculative)),
+                        "snapshot warm_multi_get {label} pr=false must admit on Speculative lane"
+                    );
+                    assert_eq!(c_counts, (0, 0, 1), "snapshot multi_get {label} pr=false");
+                    assert_eq!(p_counts, (0, 0, 1), "snapshot pinned {label} pr=false");
+                    assert_eq!(
+                        w_counts,
+                        (0, 0, 1),
+                        "snapshot warm_multi_get {label} pr=false"
+                    );
+                }
+            }
+            let _ = backend.db.take_read_counts();
+            assert_eq!(
+                batched_reads::POOL.run(keys.len(), ReadLane::Foreground, || pinned(
+                    snapshot.as_ref(),
+                    keys
+                )),
+                Some(expected.clone())
+            );
+            let pool_counts = backend.db.take_read_counts();
+            if is_single_distinct {
+                assert_eq!(
+                    pool_counts,
+                    (0, 1, 0),
+                    "pool-thread snapshot pinned {label} must still take zero-copy SingleDistinct pinned read"
+                );
+            } else {
+                assert_eq!(pool_counts, (0, 0, 1));
+            }
+        }
+
+        // Live view MUST see the updated values, count duplicate multiplicity in warm_multi_get,
+        // and execute zero-copy pinned point reads on `SingleDistinct` pinned/warm paths.
+        let expected_live: Vec<Option<Vec<u8>>> = mixed
+            .iter()
+            .map(|k| live.get(STORAGE_FLATKEYVALUE, k).unwrap())
+            .collect();
+        assert_eq!(expected_live.iter().filter(|v| v.is_some()).count(), 8);
+        let expected_live_route = |lane: ReadLane| -> batched_reads::ObservedRoute {
+            #[cfg(feature = "rocksdb-io-uring")]
+            {
+                batched_reads::ObservedRoute::Pooled(lane)
+            }
+            #[cfg(not(feature = "rocksdb-io-uring"))]
+            {
+                batched_reads::ObservedRoute::Inline(lane)
+            }
+        };
+        {
+            let _observe = batched_reads::ObserveRouteGuard::enter();
+            let _ = backend.db.take_read_counts();
+            assert_eq!(
+                values(live.multi_get(STORAGE_FLATKEYVALUE, &mixed)),
+                expected_live
+            );
+            assert_eq!(backend.db.take_read_counts(), (0, 0, 1));
+            assert_eq!(
+                batched_reads::take_observed_route(),
+                Some(expected_live_route(ReadLane::Foreground))
+            );
+            assert_eq!(pinned(live.as_ref(), &mixed), expected_live);
+            assert_eq!(backend.db.take_read_counts(), (0, 0, 1));
+            assert_eq!(
+                batched_reads::take_observed_route(),
+                Some(expected_live_route(ReadLane::Foreground))
+            );
+            assert_eq!(live.warm_multi_get(STORAGE_FLATKEYVALUE, &mixed), 8);
+            assert_eq!(backend.db.take_read_counts(), (0, 0, 1));
+            assert_eq!(
+                batched_reads::take_observed_route(),
+                Some(expected_live_route(ReadLane::Speculative))
+            );
+            // Also verify `KeyOrder::SortedUnique` copying, pinned, and warming admit on the
+            // expected lanes across both live and snapshot views.
+            let mut sorted_unique =
+                vec![k_hit_b.as_slice(), k_hit_c.as_slice(), k_hit_a.as_slice()];
+            sorted_unique.sort_unstable();
+            for view in [live.as_ref(), snapshot.as_ref()] {
+                assert_eq!(
+                    view.multi_get(STORAGE_FLATKEYVALUE, &sorted_unique).len(),
+                    3
+                );
+                assert_eq!(
+                    batched_reads::take_observed_route(),
+                    Some(expected_live_route(ReadLane::Foreground))
+                );
+                assert_eq!(pinned(view, &sorted_unique).len(), 3);
+                assert_eq!(
+                    batched_reads::take_observed_route(),
+                    Some(expected_live_route(ReadLane::Foreground))
+                );
+                assert_eq!(view.warm_multi_get(STORAGE_FLATKEYVALUE, &sorted_unique), 3);
+                assert_eq!(
+                    batched_reads::take_observed_route(),
+                    Some(expected_live_route(ReadLane::Speculative))
+                );
+            }
+        }
+
+        type SingleDistinctCase<'a> = (&'static str, &'a [&'a [u8]], Vec<Option<Vec<u8>>>, usize);
+        let live_single_cases: [SingleDistinctCase<'_>; 6] = [
+            (
+                "all_same",
+                all_same.as_slice(),
+                vec![Some(b"updated-value".to_vec()); 6],
+                6,
+            ),
+            (
+                "single_hit",
+                single_hit.as_slice(),
+                vec![Some(b"updated-value".to_vec())],
+                1,
+            ),
+            (
+                "single_inserted",
+                single_miss.as_slice(),
+                vec![Some(b"newly-inserted".to_vec())],
+                1,
+            ),
+            (
+                "dup_inserted",
+                dup_miss.as_slice(),
+                vec![Some(b"newly-inserted".to_vec()); 3],
+                3,
+            ),
+            ("still_miss_single", &[k_miss_b.as_slice()], vec![None], 0),
+            (
+                "still_miss_dup",
+                &[k_miss_b.as_slice(); 3],
+                vec![None; 3],
+                0,
+            ),
+        ];
+        for (label, keys, expected_vals, expected_warm) in live_single_cases {
+            let _ = backend.db.take_read_counts();
+            assert_eq!(
+                values(live.multi_get(STORAGE_FLATKEYVALUE, keys)),
+                expected_vals,
+                "live multi_get {label}"
+            );
+            assert_eq!(
+                backend.db.take_read_counts(),
+                (1, 0, 0),
+                "live multi_get {label} must use 1 copying point read and 0 MultiGets"
+            );
+            assert_eq!(
+                pinned(live.as_ref(), keys),
+                expected_vals,
+                "live pinned {label}"
+            );
+            assert_eq!(
+                backend.db.take_read_counts(),
+                (0, 1, 0),
+                "live pinned {label} must use 1 zero-copy pinned point read"
+            );
+            assert_eq!(
+                live.warm_multi_get(STORAGE_FLATKEYVALUE, keys),
+                expected_warm,
+                "live warm_multi_get {label}"
+            );
+            assert_eq!(
+                backend.db.take_read_counts(),
+                (0, 1, 0),
+                "live warm_multi_get {label} must use 1 zero-copy pinned point read"
+            );
+        }
+
+        // Verify per-key error scattering through deduplication and `SingleDistinct` on a VALID
+        // column family: place `k_bad` (0x100) BEFORE `k_good` (0x200) in sorted order so an
+        // early-abort regression after the first error cannot still return the full hit count.
+        // Commit `k_good`, take a pre-error snapshot (`tx_snap_before_bad`), then commit a
+        // malformed merge operand (`k_bad`, which makes `tx_locations_merge` return `None` ->
+        // RocksDB `Status::Corruption` for that key only). Verify:
+        // - `tx_snap_before_bad` still sees `k_bad` as `Ok(None)` across all APIs/routes,
+        // - post-error live and snapshot views scatter errors to `k_bad` positions while
+        //   continuing past the error to preserve `k_good`, `k_miss`, and best-effort
+        //   `warm_multi_get` hit multiplicity (2).
+        {
+            let k_bad = H256::from_low_u64_be(0x100);
+            let k_good = H256::from_low_u64_be(0x200);
+            let k_miss = H256::from_low_u64_be(0x300);
+            assert!(k_bad < k_good, "malformed key must sort before valid key");
+            let good_op = encode_tx_location_operand(42, H256::from_low_u64_be(0x42), 1);
+            {
+                let mut tx = backend.begin_write().unwrap();
+                tx.merge(TRANSACTION_LOCATIONS, k_good.as_bytes(), &good_op)
+                    .unwrap();
+                tx.commit().unwrap();
+            }
+            let tx_snap_before_bad = backend.begin_snapshot_read().unwrap();
+            {
+                let mut tx = backend.begin_write().unwrap();
+                tx.merge(TRANSACTION_LOCATIONS, k_bad.as_bytes(), b"not-valid-rlp")
+                    .unwrap();
+                tx.commit().unwrap();
+            }
+
+            let tx_live = backend.begin_read().unwrap();
+            let tx_snap = backend.begin_snapshot_read().unwrap();
+            let expected_good = tx_live
+                .get(TRANSACTION_LOCATIONS, k_good.as_bytes())
+                .unwrap()
+                .expect("valid merge key must decode");
+
+            let batch: Vec<&[u8]> = vec![
+                k_bad.as_bytes(),
+                k_miss.as_bytes(),
+                k_good.as_bytes(),
+                k_bad.as_bytes(),
+                k_good.as_bytes(),
+                k_miss.as_bytes(),
+            ];
+            let single_err: Vec<&[u8]> = vec![k_bad.as_bytes()];
+            let dup_err: Vec<&[u8]> = vec![k_bad.as_bytes(); 3];
+
+            // Pre-error snapshot MUST NOT see the later malformed merge operand on `k_bad`.
+            for point_reads in [false, true] {
+                batched_reads::force_point_reads(point_reads);
+                let _guard = ForcePointReadsGuard;
+                let expected_before_bad = vec![
+                    None,
+                    None,
+                    Some(expected_good.clone()),
+                    None,
+                    Some(expected_good.clone()),
+                    None,
+                ];
+                let owned_before: Vec<Option<Vec<u8>>> = tx_snap_before_bad
+                    .multi_get(TRANSACTION_LOCATIONS, &batch)
+                    .into_iter()
+                    .map(Result::unwrap)
+                    .collect();
+                assert_eq!(owned_before, expected_before_bad);
+
+                let mut seen_before: Vec<Option<Option<Vec<u8>>>> = vec![None; batch.len()];
+                tx_snap_before_bad.multi_get_pinned_with(
+                    TRANSACTION_LOCATIONS,
+                    &batch,
+                    &mut |idx, res| {
+                        assert!(seen_before[idx].is_none(), "index {idx} delivered twice");
+                        seen_before[idx] = Some(res.unwrap().map(<[u8]>::to_vec));
+                    },
+                );
+                assert_eq!(
+                    seen_before
+                        .into_iter()
+                        .map(Option::unwrap)
+                        .collect::<Vec<_>>(),
+                    expected_before_bad
+                );
+                assert_eq!(
+                    tx_snap_before_bad.warm_multi_get(TRANSACTION_LOCATIONS, &batch),
+                    2
+                );
+
+                for err_batch in [&single_err, &dup_err] {
+                    let _ = backend.db.take_read_counts();
+                    let owned_miss: Vec<Option<Vec<u8>>> = tx_snap_before_bad
+                        .multi_get(TRANSACTION_LOCATIONS, err_batch)
+                        .into_iter()
+                        .map(Result::unwrap)
+                        .collect();
+                    assert_eq!(backend.db.take_read_counts(), (1, 0, 0));
+                    assert_eq!(owned_miss, vec![None; err_batch.len()]);
+
+                    let mut delivered = vec![false; err_batch.len()];
+                    tx_snap_before_bad.multi_get_pinned_with(
+                        TRANSACTION_LOCATIONS,
+                        err_batch,
+                        &mut |idx, res| {
+                            assert!(!std::mem::replace(&mut delivered[idx], true));
+                            assert_eq!(res.unwrap(), None);
+                        },
+                    );
+                    assert_eq!(backend.db.take_read_counts(), (0, 1, 0));
+                    assert!(delivered.into_iter().all(std::convert::identity));
+
+                    assert_eq!(
+                        tx_snap_before_bad.warm_multi_get(TRANSACTION_LOCATIONS, err_batch),
+                        0
+                    );
+                    assert_eq!(backend.db.take_read_counts(), (0, 1, 0));
+                }
+            }
+
+            // Post-error live and snapshot views MUST report errors for `k_bad` while still
+            // returning `k_good`, `k_miss`, and best-effort `warm_multi_get` hit count (2).
+            for view in [tx_live.as_ref(), tx_snap.as_ref()] {
+                for point_reads in [false, true] {
+                    batched_reads::force_point_reads(point_reads);
+                    let _guard = ForcePointReadsGuard;
+                    let owned = view.multi_get(TRANSACTION_LOCATIONS, &batch);
+                    assert_eq!(owned.len(), batch.len());
+                    assert!(owned[0].is_err(), "idx 0 (k_bad) must error");
+                    assert_eq!(owned[1].as_ref().unwrap(), &None);
+                    assert_eq!(
+                        owned[2].as_ref().unwrap().as_deref(),
+                        Some(expected_good.as_slice())
+                    );
+                    assert!(owned[3].is_err(), "idx 3 (duplicate k_bad) must error");
+                    assert_eq!(
+                        owned[4].as_ref().unwrap().as_deref(),
+                        Some(expected_good.as_slice())
+                    );
+                    assert_eq!(owned[5].as_ref().unwrap(), &None);
+
+                    let mut seen: Vec<Option<Result<Option<Vec<u8>>, ()>>> =
+                        vec![None; batch.len()];
+                    view.multi_get_pinned_with(TRANSACTION_LOCATIONS, &batch, &mut |idx, res| {
+                        assert!(seen[idx].is_none(), "index {idx} delivered twice");
+                        seen[idx] = Some(res.map(|s| s.map(<[u8]>::to_vec)).map_err(|_| ()));
+                    });
+                    assert!(seen[0].as_ref().unwrap().is_err());
+                    assert_eq!(seen[1].as_ref().unwrap(), &Ok(None));
+                    assert_eq!(seen[2].as_ref().unwrap(), &Ok(Some(expected_good.clone())));
+                    assert!(seen[3].as_ref().unwrap().is_err());
+                    assert_eq!(seen[4].as_ref().unwrap(), &Ok(Some(expected_good.clone())));
+                    assert_eq!(seen[5].as_ref().unwrap(), &Ok(None));
+
+                    // Best-effort warming still counts `k_good` + its duplicate (2 hits) even
+                    // when `k_bad` errors in the same batch.
+                    assert_eq!(view.warm_multi_get(TRANSACTION_LOCATIONS, &batch), 2);
+
+                    // SingleDistinct error paths (count == 1 and count > 1).
+                    for err_batch in [&single_err, &dup_err] {
+                        let _ = backend.db.take_read_counts();
+                        let owned_err = view.multi_get(TRANSACTION_LOCATIONS, err_batch);
+                        assert_eq!(backend.db.take_read_counts(), (1, 0, 0));
+                        assert_eq!(owned_err.len(), err_batch.len());
+                        assert!(owned_err.iter().all(Result::is_err));
+                        let mut delivered = vec![false; err_batch.len()];
+                        view.multi_get_pinned_with(
+                            TRANSACTION_LOCATIONS,
+                            err_batch,
+                            &mut |idx, res| {
+                                assert!(!std::mem::replace(&mut delivered[idx], true));
+                                assert!(res.is_err());
+                            },
+                        );
+                        assert_eq!(backend.db.take_read_counts(), (0, 1, 0));
+                        assert!(delivered.into_iter().all(std::convert::identity));
+                        assert_eq!(view.warm_multi_get(TRANSACTION_LOCATIONS, err_batch), 0);
+                        assert_eq!(backend.db.take_read_counts(), (0, 1, 0));
+                    }
+                }
+            }
+        }
+
+        // Verify locked view snapshot isolation with pre-built ReadOptions.
+        let locked = backend.begin_locked(STORAGE_FLATKEYVALUE).unwrap();
+        let before_locked = locked.get(&k_hit_b).unwrap();
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(STORAGE_FLATKEYVALUE, &k_hit_b, b"post-lock-write")
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(locked.get(&k_hit_b).unwrap(), before_locked);
+        assert_eq!(
+            live.get(STORAGE_FLATKEYVALUE, &k_hit_b).unwrap(),
+            Some(b"post-lock-write".to_vec())
+        );
+    }
+
+    /// The live point-read fallback SHALL pin all distinct keys in a batch to one RocksDB
+    /// snapshot across `multi_get_pinned_with`, `multi_get`, and `warm_multi_get`: committing a
+    /// write between the first and second key MUST NOT be visible to the second key in the same
+    /// batch.
+    #[test]
+    fn live_point_read_fallback_pins_single_snapshot_across_keys() {
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap());
+
+        let k1 = reader_key(0, 1);
+        let k2 = reader_key(0, 2);
+        assert!(k1 < k2);
+
+        struct PointReadTestGuard;
+        impl Drop for PointReadTestGuard {
+            fn drop(&mut self) {
+                batched_reads::set_between_point_reads_hook(None);
+                batched_reads::force_point_reads(false);
+            }
+        }
+
+        for (label, batch) in [
+            ("sorted_unique", vec![k1.as_slice(), k2.as_slice()]),
+            (
+                "unsorted_dedup",
+                vec![k2.as_slice(), k1.as_slice(), k2.as_slice()],
+            ),
+        ] {
+            // 1. Pinned fallback (`multi_get_pinned_with`): inject atomic commit to `k2` between
+            // point reads via `set_between_point_reads_hook` so the test also proves the point-read
+            // fallback route actually executed rather than native MultiGet.
+            {
+                let mut tx = backend.begin_write().unwrap();
+                tx.put(STORAGE_FLATKEYVALUE, &k1, b"k1-before").unwrap();
+                tx.put(STORAGE_FLATKEYVALUE, &k2, b"k2-before").unwrap();
+                tx.commit().unwrap();
+            }
+
+            let live = backend.begin_read().unwrap();
+            let pinned_hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut got: Vec<Option<Option<Vec<u8>>>> = vec![None; batch.len()];
+
+            {
+                let backend_hook = Arc::clone(&backend);
+                let pinned_hook_ran_clone = Arc::clone(&pinned_hook_ran);
+                batched_reads::force_point_reads(true);
+                batched_reads::set_between_point_reads_hook(Some(Box::new(move || {
+                    let mut tx = backend_hook.begin_write().unwrap();
+                    tx.put(STORAGE_FLATKEYVALUE, &k2, b"k2-after").unwrap();
+                    tx.commit().unwrap();
+                    pinned_hook_ran_clone.store(true, Ordering::Release);
+                })));
+                let _guard = PointReadTestGuard;
+                live.multi_get_pinned_with(STORAGE_FLATKEYVALUE, &batch, &mut |idx, res| {
+                    assert!(got[idx].is_none(), "{label}: idx {idx} delivered twice");
+                    got[idx] = Some(res.unwrap().map(<[u8]>::to_vec));
+                });
+            }
+
+            assert!(
+                pinned_hook_ran.load(Ordering::Acquire),
+                "{label}: multi_get_pinned_with did not execute point-read fallback hook"
+            );
+            let expected_before: Vec<Option<Vec<u8>>> = batch
+                .iter()
+                .map(|key| {
+                    if *key == k1.as_slice() {
+                        Some(b"k1-before".to_vec())
+                    } else {
+                        Some(b"k2-before".to_vec())
+                    }
+                })
+                .collect();
+            let pinned_vals: Vec<Option<Vec<u8>>> = got
+                .into_iter()
+                .map(|v| v.expect("missing callback"))
+                .collect();
+            assert_eq!(
+                pinned_vals, expected_before,
+                "{label}: multi_get_pinned_with saw post-commit write across live point-read fallback"
+            );
+            assert_eq!(
+                live.get(STORAGE_FLATKEYVALUE, &k2).unwrap(),
+                Some(b"k2-after".to_vec()),
+                "{label}: live read after pinned batch should see committed value"
+            );
+
+            // 2. Owned fallback (`multi_get`): inject atomic commit to `k2` between point reads.
+            {
+                let mut tx = backend.begin_write().unwrap();
+                tx.put(STORAGE_FLATKEYVALUE, &k1, b"k1-before").unwrap();
+                tx.put(STORAGE_FLATKEYVALUE, &k2, b"k2-before").unwrap();
+                tx.commit().unwrap();
+            }
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                let backend_hook = Arc::clone(&backend);
+                let hook_ran_clone = Arc::clone(&hook_ran);
+                batched_reads::force_point_reads(true);
+                batched_reads::set_between_point_reads_hook(Some(Box::new(move || {
+                    let mut tx = backend_hook.begin_write().unwrap();
+                    tx.put(STORAGE_FLATKEYVALUE, &k2, b"k2-owned-after")
+                        .unwrap();
+                    tx.commit().unwrap();
+                    hook_ran_clone.store(true, Ordering::Release);
+                })));
+                let _guard = PointReadTestGuard;
+                let owned_vals: Vec<Option<Vec<u8>>> = live
+                    .multi_get(STORAGE_FLATKEYVALUE, &batch)
+                    .into_iter()
+                    .map(Result::unwrap)
+                    .collect();
+                assert_eq!(
+                    owned_vals, expected_before,
+                    "{label}: multi_get saw post-commit write across live point-read fallback"
+                );
+            }
+            assert!(
+                hook_ran.load(Ordering::Acquire),
+                "{label}: multi_get mid-batch hook did not run"
+            );
+            assert_eq!(
+                live.get(STORAGE_FLATKEYVALUE, &k2).unwrap(),
+                Some(b"k2-owned-after".to_vec()),
+                "{label}: live read after owned batch should see committed value"
+            );
+
+            // 3. Warming fallback (`warm_multi_get`): start with only `k1` present and `k2`
+            // absent, then atomically swap (`delete(k1) + put(k2)`) between point reads.
+            // Without a single snapshot, `warm_multi_get` would see BOTH `k1` and `k2` present
+            // (2 hits on `[k1, k2]` or 3 hits on `[k2, k1, k2]`); with a snapshot it MUST see
+            // only `k1` (exactly 1 hit).
+            {
+                let mut tx = backend.begin_write().unwrap();
+                tx.put(STORAGE_FLATKEYVALUE, &k1, b"k1-only").unwrap();
+                tx.delete(STORAGE_FLATKEYVALUE, &k2).unwrap();
+                tx.commit().unwrap();
+            }
+            let warm_hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                let backend_hook = Arc::clone(&backend);
+                let warm_hook_ran_clone = Arc::clone(&warm_hook_ran);
+                batched_reads::force_point_reads(true);
+                batched_reads::set_between_point_reads_hook(Some(Box::new(move || {
+                    let mut tx = backend_hook.begin_write().unwrap();
+                    tx.delete(STORAGE_FLATKEYVALUE, &k1).unwrap();
+                    tx.put(STORAGE_FLATKEYVALUE, &k2, b"k2-only").unwrap();
+                    tx.commit().unwrap();
+                    warm_hook_ran_clone.store(true, Ordering::Release);
+                })));
+                let _guard = PointReadTestGuard;
+                let warmed = live.warm_multi_get(STORAGE_FLATKEYVALUE, &batch);
+                assert_eq!(
+                    warmed, 1,
+                    "{label}: warm_multi_get saw swapped post-commit key across live point-read fallback"
+                );
+            }
+            assert!(
+                warm_hook_ran.load(Ordering::Acquire),
+                "{label}: warm_multi_get mid-batch hook did not run"
+            );
+            // After the swap, `k1` is gone and `k2` is present (1 hit for sorted_unique, 2 for unsorted_dedup).
+            let expected_after_swap = batch.iter().filter(|k| **k == k2.as_slice()).count();
+            assert_eq!(
+                live.warm_multi_get(STORAGE_FLATKEYVALUE, &batch),
+                expected_after_swap,
+                "{label}: post-swap live warm_multi_get should see swapped keys"
+            );
+        }
+    }
+
+    /// Toggling `avoid_unnecessary_blocking_io` (the sole DB option changed in `open`) SHALL
+    /// apply cleanly in `OPTIONS-*` and remain 100% reopen-compatible in both directions across
+    /// the full production `RocksDBBackend` DB & CF configuration (LZ4 SSTs, LZ4 `ACCOUNT_CODES`
+    /// blob files, `TRANSACTION_LOCATIONS` merge operator, bloom filters, read-only pending-WAL
+    /// replay, and writable reverse cross-CF WAL recovery).
+    #[test]
+    fn p95_options_and_existing_db_reopen_compatibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_acc_sst = [0x11u8; 65];
+        let val_acc_sst = b"legacy-account-sst".to_vec();
+        let key_acc_wal = [0x12u8; 65];
+        let val_acc_wal = b"legacy-account-wal-only".to_vec();
+        let key_slot_sst = [0x22u8; 131];
+        let val_slot_sst = b"legacy-slot-sst".to_vec();
+        let key_slot_wal = [0x23u8; 131];
+        let val_slot_wal = b"legacy-slot-wal-only".to_vec();
+        let code_hash = H256::repeat_byte(0x44);
+        let code_blob = vec![0x60u8; 256]; // > min_blob_size (32), stored in blob file
+        let header_hash = H256::repeat_byte(0x55);
+        let header_val = vec![0xab; 128];
+        let tx_hash = H256::repeat_byte(0x66);
+        let tx_op_1 = encode_tx_location_operand(10, H256::from_low_u64_be(10), 0);
+        let tx_op_2 = encode_tx_location_operand(11, H256::from_low_u64_be(11), 2);
+
+        let wal_contains_marker = |dir_path: &Path, marker: &[u8]| -> bool {
+            std::fs::read_dir(dir_path)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
+                .any(|path| {
+                    let bytes = std::fs::read(path).unwrap();
+                    bytes.windows(marker.len()).any(|w| w == marker)
+                })
+        };
+
+        let latest_options_text = |dir_path: &Path| -> String {
+            let options_file = std::fs::read_dir(dir_path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("OPTIONS-"))
+                })
+                .max()
+                .expect("an OPTIONS file");
+            std::fs::read_to_string(options_file).unwrap()
+        };
+
+        // Independent `a45b332` baseline opener built directly on raw `rocksdb::DBWithThreadMode`
+        // without calling `RocksDBBackend::open` so an accidental format or CF-option change in
+        // `RocksDBBackend` cannot be masked by both sides sharing the same option builder.
+        let open_a45b332_baseline_db = |path: &Path| -> DBWithThreadMode<MultiThreaded> {
+            let mut opts = Options::default();
+            opts.create_if_missing(true);
+            opts.create_missing_column_families(true);
+            opts.set_max_open_files(-1);
+            opts.set_wal_recovery_mode(rocksdb::DBRecoveryMode::PointInTime);
+            opts.set_compression_type(rocksdb::DBCompressionType::None);
+            opts.set_avoid_unnecessary_blocking_io(false);
+
+            let block_cache = Cache::new_hyper_clock_cache(8 * 1024 * 1024, 0);
+            let configure_cache = |block_opts: &mut BlockBasedOptions| {
+                block_opts.set_block_cache(&block_cache);
+                block_opts.set_cache_index_and_filter_blocks(true);
+                block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+            };
+            let compressible = [
+                BLOCK_NUMBERS,
+                HEADERS,
+                BODIES,
+                RECEIPTS_V2,
+                TRANSACTION_LOCATIONS,
+                FULLSYNC_HEADERS,
+            ];
+            let existing = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, path)
+                .unwrap_or_else(|_| vec!["default".to_string()]);
+            let mut cf_names: HashSet<String> = existing.into_iter().collect();
+            cf_names.extend(TABLES.iter().map(|t| (*t).to_string()));
+            let descriptors: Vec<ColumnFamilyDescriptor> = cf_names
+                .into_iter()
+                .map(|name| {
+                    let mut cf_opts = Options::default();
+                    if compressible.contains(&name.as_str()) {
+                        cf_opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+                    } else {
+                        cf_opts.set_compression_type(rocksdb::DBCompressionType::None);
+                    }
+                    let mut block_opts = BlockBasedOptions::default();
+                    match name.as_str() {
+                        HEADERS => {
+                            block_opts.set_block_size(32 * 1024);
+                            block_opts.set_bloom_filter(10.0, false);
+                        }
+                        BODIES | RECEIPTS_V2 => {
+                            block_opts.set_block_size(32 * 1024);
+                        }
+                        CANONICAL_BLOCK_HASHES | BLOCK_NUMBERS => {
+                            block_opts.set_block_size(16 * 1024);
+                            block_opts.set_bloom_filter(10.0, false);
+                        }
+                        TRANSACTION_LOCATIONS => {
+                            cf_opts.set_merge_operator_associative(
+                                "tx_locations_merge",
+                                tx_locations_merge_op,
+                            );
+                            block_opts.set_block_size(16 * 1024);
+                        }
+                        ACCOUNT_TRIE_NODES | STORAGE_TRIE_NODES | ACCOUNT_FLATKEYVALUE
+                        | STORAGE_FLATKEYVALUE => {
+                            cf_opts.set_memtable_prefix_bloom_ratio(0.02);
+                            cf_opts.set_memtable_whole_key_filtering(true);
+                            block_opts.set_block_size(16 * 1024);
+                            block_opts.set_bloom_filter(10.0, false);
+                        }
+                        ACCOUNT_CODES => {
+                            cf_opts.set_enable_blob_files(true);
+                            cf_opts.set_min_blob_size(32);
+                            cf_opts.set_blob_compression_type(rocksdb::DBCompressionType::Lz4);
+                            cf_opts.set_optimize_filters_for_hits(true);
+                            block_opts.set_block_size(4 * 1024);
+                            block_opts.set_bloom_filter(10.0, false);
+                        }
+                        ACCOUNT_CODE_METADATA => {
+                            block_opts.set_block_size(16 * 1024);
+                            block_opts.set_bloom_filter(10.0, false);
+                        }
+                        _ => {
+                            block_opts.set_block_size(16 * 1024);
+                        }
+                    }
+                    configure_cache(&mut block_opts);
+                    cf_opts.set_block_based_table_factory(&block_opts);
+                    ColumnFamilyDescriptor::new(name, cf_opts)
+                })
+                .collect();
+            DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(&opts, path, descriptors)
+                .unwrap()
+        };
+
+        // 1. Create a DB using the independent `a45b332` baseline options (`avoid_unnecessary_blocking_io = false`)
+        //    directly via raw `rocksdb::DB`, mixing flushed SSTs + blob files AND a single
+        //    cross-CF WriteBatch where only one CF is flushed before close so the other CFs must
+        //    recover from the WAL on reopen.
+        {
+            let raw = open_a45b332_baseline_db(dir.path());
+            let cf_acc = raw.cf_handle(ACCOUNT_FLATKEYVALUE).unwrap();
+            let cf_slot = raw.cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+            let cf_code = raw.cf_handle(ACCOUNT_CODES).unwrap();
+            let cf_hdr = raw.cf_handle(HEADERS).unwrap();
+            let cf_tx = raw.cf_handle(TRANSACTION_LOCATIONS).unwrap();
+
+            raw.put_cf(&cf_acc, key_acc_sst, &val_acc_sst).unwrap();
+            raw.put_cf(&cf_slot, key_slot_sst, &val_slot_sst).unwrap();
+            raw.put_cf(&cf_code, code_hash.as_bytes(), &code_blob)
+                .unwrap();
+            raw.put_cf(&cf_hdr, header_hash.as_bytes(), &header_val)
+                .unwrap();
+            raw.merge_cf(&cf_tx, tx_hash.as_bytes(), &tx_op_1).unwrap();
+            raw.flush_cf(&cf_acc).unwrap();
+            raw.flush_cf(&cf_slot).unwrap();
+            raw.flush_cf(&cf_code).unwrap();
+            raw.flush_cf(&cf_hdr).unwrap();
+            raw.flush_cf(&cf_tx).unwrap();
+
+            // Atomic cross-CF WriteBatch: flush only ACCOUNT_FLATKEYVALUE, leaving
+            // STORAGE_FLATKEYVALUE and TRANSACTION_LOCATIONS in the WAL only.
+            let mut batch = WriteBatch::default();
+            batch.put_cf(&cf_acc, key_acc_wal, &val_acc_wal);
+            batch.put_cf(&cf_slot, key_slot_wal, &val_slot_wal);
+            batch.merge_cf(&cf_tx, tx_hash.as_bytes(), &tx_op_2);
+            raw.write(batch).unwrap();
+            raw.flush_cf(&cf_acc).unwrap();
+            raw.flush_wal(true).unwrap();
+        }
+        let baseline_opts = latest_options_text(dir.path());
+        assert!(
+            baseline_opts
+                .lines()
+                .any(|line| line.trim() == "avoid_unnecessary_blocking_io=false"),
+            "baseline DB should record avoid_unnecessary_blocking_io=false:\n{baseline_opts}"
+        );
+        // Prove the baseline's un-flushed cross-CF storage write sits in a pending `.log` WAL file
+        // (and was NOT flushed into an SST on close) before the candidate opens it.
+        assert!(
+            wal_contains_marker(dir.path(), &val_slot_wal),
+            "expected baseline pending WAL file to contain un-flushed STORAGE_FLATKEYVALUE record"
+        );
+        {
+            let ro_baseline = RocksDBBackend::open_read_only(dir.path()).unwrap();
+            let ro_slot_cf = ro_baseline.db.cf_handle_fast(STORAGE_FLATKEYVALUE).unwrap();
+            let baseline_replayed = ro_baseline
+                .db
+                .property_int_value_cf(ro_slot_cf.as_cf(), "rocksdb.num-entries-active-mem-table")
+                .unwrap()
+                .unwrap_or(0);
+            assert!(
+                baseline_replayed >= 1,
+                "baseline pending WAL should replay into STORAGE_FLATKEYVALUE memtable before candidate open, got {baseline_replayed}"
+            );
+            assert_eq!(
+                ro_baseline
+                    .begin_read()
+                    .unwrap()
+                    .get(STORAGE_FLATKEYVALUE, &key_slot_wal)
+                    .unwrap(),
+                Some(val_slot_wal.clone())
+            );
+        }
+        assert!(
+            wal_contains_marker(dir.path(), &val_slot_wal),
+            "baseline pending WAL must remain intact for candidate forward recovery"
+        );
+
+        let key_new_sst = [0x33u8; 65];
+        let val_new_sst = b"new-account-sst".to_vec();
+        let key_new_wal_acc = [0x34u8; 65];
+        let val_new_wal_acc = b"new-account-wal-only".to_vec();
+        let key_new_wal_slot = [0x35u8; 131];
+        let val_new_wal_slot = b"new-slot-wal-only-marker-7870".to_vec();
+        let new_code_hash = H256::repeat_byte(0x77);
+        let new_code_blob = vec![0x5bu8; 4096]; // > min_blob_size (32), written to LZ4-compressed blob file by candidate
+        let new_header_hash = H256::repeat_byte(0x88);
+        let new_header_val = vec![0xcd; 16 * 1024]; // 16 KiB highly compressible LZ4 SST row written by candidate
+        let tx_op_3 = encode_tx_location_operand(12, H256::from_low_u64_be(12), 5);
+
+        let files_with_ext =
+            |dir_path: &Path, ext: &str| -> std::collections::BTreeSet<std::path::PathBuf> {
+                std::fs::read_dir(dir_path)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|e| e == ext))
+                    .collect()
+            };
+
+        // Decodes a RocksDB varint64 from `buf[*pos..]`.
+        fn read_varint64(buf: &[u8], pos: &mut usize) -> u64 {
+            let mut result = 0u64;
+            let mut shift = 0u32;
+            loop {
+                let b = buf[*pos];
+                *pos += 1;
+                result |= u64::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    return result;
+                }
+                shift += 7;
+                assert!(shift < 64, "malformed varint64");
+            }
+        }
+
+        // Decodes key-value entries from an uncompressed RocksDB BlockBasedTable block
+        // (metaindex or properties block).
+        fn decode_uncompressed_block(block: &[u8]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+            let num_restarts =
+                u32::from_le_bytes(block[block.len() - 4..].try_into().unwrap()) as usize;
+            let entries_end = block.len() - 4 - 4 * num_restarts;
+            let mut pos = 0usize;
+            let mut key = Vec::new();
+            let mut map = std::collections::BTreeMap::new();
+            while pos < entries_end {
+                let shared = read_varint64(block, &mut pos) as usize;
+                let non_shared = read_varint64(block, &mut pos) as usize;
+                let val_len = read_varint64(block, &mut pos) as usize;
+                key.truncate(shared);
+                key.extend_from_slice(&block[pos..pos + non_shared]);
+                pos += non_shared;
+                let val = block[pos..pos + val_len].to_vec();
+                pos += val_len;
+                map.insert(key.clone(), val);
+            }
+            map
+        }
+
+        // Reads the `rocksdb.properties` block from a BlockBasedTable SST (format_version >= 1).
+        fn read_sst_properties(sst: &[u8]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+            const FOOTER_SIZE: usize = 53;
+            const BLOCK_TRAILER_SIZE: usize = 5;
+            const BLOCK_BASED_TABLE_MAGIC: u64 = 0x88e2_41b7_85f4_cff7;
+            let footer = &sst[sst.len() - FOOTER_SIZE..];
+            assert_eq!(
+                u64::from_le_bytes(footer[45..53].try_into().unwrap()),
+                BLOCK_BASED_TABLE_MAGIC,
+                "expected BlockBasedTable SST magic number"
+            );
+            let format_version = u32::from_le_bytes(footer[41..45].try_into().unwrap());
+            let (meta_offset, meta_size) = if format_version >= 6 {
+                let size = u32::from_le_bytes(footer[13..17].try_into().unwrap()) as usize;
+                let offset = sst.len() - FOOTER_SIZE - BLOCK_TRAILER_SIZE - size;
+                (offset, size)
+            } else {
+                let mut pos = 1usize;
+                let offset = read_varint64(footer, &mut pos) as usize;
+                let size = read_varint64(footer, &mut pos) as usize;
+                (offset, size)
+            };
+            let metaindex = decode_uncompressed_block(&sst[meta_offset..meta_offset + meta_size]);
+            let props_handle = metaindex
+                .get(b"rocksdb.properties".as_slice())
+                .expect("missing rocksdb.properties entry in SST metaindex");
+            let mut hpos = 0usize;
+            let props_offset = read_varint64(props_handle, &mut hpos) as usize;
+            let props_size = read_varint64(props_handle, &mut hpos) as usize;
+            decode_uncompressed_block(&sst[props_offset..props_offset + props_size])
+        }
+
+        // 2. Reopen with RocksDBBackend::open, verify flushed + cross-CF WAL-recovered data,
+        //    write SSTs across flat-KV, blob (`ACCOUNT_CODES`), compressed (`HEADERS`), and
+        //    merge (`TRANSACTION_LOCATIONS`), then write a cross-CF StorageWriteBatch where
+        //    only one CF is flushed before close.
+        {
+            let backend =
+                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                    .unwrap();
+            let view = backend.begin_read().unwrap();
+            assert_eq!(
+                view.get(ACCOUNT_FLATKEYVALUE, &key_acc_sst).unwrap(),
+                Some(val_acc_sst.clone())
+            );
+            assert_eq!(
+                view.get(ACCOUNT_FLATKEYVALUE, &key_acc_wal).unwrap(),
+                Some(val_acc_wal.clone())
+            );
+            assert_eq!(
+                view.get(STORAGE_FLATKEYVALUE, &key_slot_sst).unwrap(),
+                Some(val_slot_sst.clone())
+            );
+            assert_eq!(
+                view.get(STORAGE_FLATKEYVALUE, &key_slot_wal).unwrap(),
+                Some(val_slot_wal.clone())
+            );
+            assert_eq!(
+                view.get(ACCOUNT_CODES, code_hash.as_bytes()).unwrap(),
+                Some(code_blob.clone())
+            );
+            assert_eq!(
+                view.get(HEADERS, header_hash.as_bytes()).unwrap(),
+                Some(header_val.clone())
+            );
+            let merged_raw = view
+                .get(TRANSACTION_LOCATIONS, tx_hash.as_bytes())
+                .unwrap()
+                .unwrap();
+            let mut merged = <Vec<(BlockNumber, BlockHash, Index)>>::decode(&merged_raw).unwrap();
+            merged.sort();
+            assert_eq!(
+                merged,
+                vec![
+                    (10, H256::from_low_u64_be(10), 0),
+                    (11, H256::from_low_u64_be(11), 2),
+                ]
+            );
+
+            let cf_code = backend.db.cf_handle_fast(ACCOUNT_CODES).unwrap();
+            let cf_hdr = backend.db.cf_handle_fast(HEADERS).unwrap();
+            let blob_files_before = files_with_ext(dir.path(), "blob");
+            let blob_bytes_before = backend
+                .db
+                .property_int_value_cf(cf_code.as_cf(), "rocksdb.total-blob-file-size")
+                .unwrap()
+                .unwrap_or(0);
+            let hdr_sst_bytes_before = backend
+                .db
+                .property_int_value_cf(cf_hdr.as_cf(), "rocksdb.total-sst-files-size")
+                .unwrap()
+                .unwrap_or(0);
+
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(ACCOUNT_FLATKEYVALUE, &key_new_sst, &val_new_sst)
+                .unwrap();
+            tx.put(ACCOUNT_CODES, new_code_hash.as_bytes(), &new_code_blob)
+                .unwrap();
+            tx.put(HEADERS, new_header_hash.as_bytes(), &new_header_val)
+                .unwrap();
+            tx.merge(TRANSACTION_LOCATIONS, tx_hash.as_bytes(), &tx_op_3)
+                .unwrap();
+            tx.commit().unwrap();
+
+            // Flush HEADERS individually first so we isolate the exact SST file written by the
+            // candidate for HEADERS and directly inspect its TableProperties + block trailer codec.
+            let sst_files_before_hdr = files_with_ext(dir.path(), "sst");
+            backend.db.flush_cf(cf_hdr.as_cf()).unwrap();
+            let sst_files_after_hdr = files_with_ext(dir.path(), "sst");
+            let new_hdr_ssts: Vec<_> = sst_files_after_hdr
+                .difference(&sst_files_before_hdr)
+                .collect();
+            assert_eq!(
+                new_hdr_ssts.len(),
+                1,
+                "flushing HEADERS should produce exactly one new .sst file"
+            );
+            let hdr_sst_bytes = std::fs::read(new_hdr_ssts[0]).unwrap();
+            let hdr_props = read_sst_properties(&hdr_sst_bytes);
+            assert_eq!(
+                hdr_props
+                    .get(b"rocksdb.column.family.name".as_slice())
+                    .map(Vec::as_slice),
+                Some(HEADERS.as_bytes()),
+                "new SST must belong to HEADERS CF"
+            );
+            assert_eq!(
+                hdr_props
+                    .get(b"rocksdb.compression".as_slice())
+                    .map(Vec::as_slice),
+                Some(b"LZ4".as_slice()),
+                "candidate HEADERS SST TableProperties must record LZ4 codec"
+            );
+            let mut pos = 0usize;
+            let num_data_blocks = read_varint64(
+                hdr_props
+                    .get(b"rocksdb.num.data.blocks".as_slice())
+                    .unwrap(),
+                &mut pos,
+            );
+            assert_eq!(num_data_blocks, 1);
+            let mut pos = 0usize;
+            let data_size = read_varint64(
+                hdr_props.get(b"rocksdb.data.size".as_slice()).unwrap(),
+                &mut pos,
+            ) as usize;
+            // In RocksDB BlockBasedTable, each block ends with a 5-byte trailer whose first byte
+            // is the physical CompressionType (0x04 == kLZ4Compression).
+            assert_eq!(
+                hdr_sst_bytes[data_size - 5],
+                0x04,
+                "candidate HEADERS SST data block trailer must carry kLZ4Compression (0x04)"
+            );
+
+            // Flush remaining CFs (including ACCOUNT_CODES) and directly inspect the new `.blob`
+            // file's 30-byte BlobLogHeader for magic number, version, and LZ4 compression byte.
+            backend.flush().unwrap();
+
+            let blob_files_after = files_with_ext(dir.path(), "blob");
+            let new_blobs: Vec<_> = blob_files_after.difference(&blob_files_before).collect();
+            assert_eq!(
+                new_blobs.len(),
+                1,
+                "candidate flush should have written exactly one new .blob file for ACCOUNT_CODES"
+            );
+            let blob_raw = std::fs::read(new_blobs[0]).unwrap();
+            assert!(blob_raw.len() >= 30, "blob file shorter than BlobLogHeader");
+            // BlobLogHeader layout (rocksdb/db/blob/blob_log_format.{h,cc}):
+            // [0..4] kMagicNumber (0x00248f37 LE), [4..8] version (1 LE),
+            // [8..12] column_family_id, [12] flags, [13] compression (0x04 == kLZ4Compression).
+            assert_eq!(
+                u32::from_le_bytes(blob_raw[0..4].try_into().unwrap()),
+                0x0024_8f37,
+                "candidate .blob file must carry RocksDB BlobLogHeader magic number"
+            );
+            assert_eq!(
+                u32::from_le_bytes(blob_raw[4..8].try_into().unwrap()),
+                1,
+                "candidate .blob file must carry BlobLogHeader version 1"
+            );
+            assert_eq!(
+                blob_raw[13], 0x04,
+                "candidate .blob file header must record kLZ4Compression (0x04)"
+            );
+
+            let blob_bytes_after = backend
+                .db
+                .property_int_value_cf(cf_code.as_cf(), "rocksdb.total-blob-file-size")
+                .unwrap()
+                .unwrap_or(0);
+            let blob_bytes_delta = blob_bytes_after.saturating_sub(blob_bytes_before);
+            assert!(
+                blob_bytes_delta > 0 && blob_bytes_delta < (new_code_blob.len() / 2) as u64,
+                "ACCOUNT_CODES blob size delta ({blob_bytes_delta} bytes) should be non-zero and LZ4-compressed (< {} bytes)",
+                new_code_blob.len() / 2
+            );
+
+            let hdr_sst_bytes_after = backend
+                .db
+                .property_int_value_cf(cf_hdr.as_cf(), "rocksdb.total-sst-files-size")
+                .unwrap()
+                .unwrap_or(0);
+            let hdr_sst_delta = hdr_sst_bytes_after.saturating_sub(hdr_sst_bytes_before);
+            assert!(
+                hdr_sst_delta > 0 && hdr_sst_delta < (new_header_val.len() / 2) as u64,
+                "candidate HEADERS SST delta ({hdr_sst_delta} bytes) should be non-zero and LZ4-compressed (< {} bytes)",
+                new_header_val.len() / 2
+            );
+
+            // Single cross-CF StorageWriteBatch spanning ACCOUNT_FLATKEYVALUE + STORAGE_FLATKEYVALUE:
+            // flush only ACCOUNT_FLATKEYVALUE so STORAGE_FLATKEYVALUE recovers via WAL on reopen.
+            let mut tx2 = backend.begin_write().unwrap();
+            tx2.put(ACCOUNT_FLATKEYVALUE, &key_new_wal_acc, &val_new_wal_acc)
+                .unwrap();
+            tx2.put(STORAGE_FLATKEYVALUE, &key_new_wal_slot, &val_new_wal_slot)
+                .unwrap();
+            tx2.commit().unwrap();
+            let cf_acc = backend.db.cf_handle_fast(ACCOUNT_FLATKEYVALUE).unwrap();
+            backend.db.flush_cf(cf_acc.as_cf()).unwrap();
+            backend.db.flush_wal(true).unwrap();
+        }
+
+        // Prove the un-flushed cross-CF storage write actually sits in a pending `.log` WAL file
+        // on disk before any reopen runs (so close did not flush it to an SST).
+        assert!(
+            wal_contains_marker(dir.path(), &val_new_wal_slot),
+            "expected pending WAL file to contain un-flushed STORAGE_FLATKEYVALUE record"
+        );
+
+        // 3. Verify applied options in RocksDB's OPTIONS-* file.
+        let options_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("OPTIONS-"))
+            })
+            .max()
+            .expect("an OPTIONS file");
+        let options = std::fs::read_to_string(options_file).unwrap();
+        for expected_opt in [
+            "avoid_unnecessary_blocking_io=true",
+            "advise_random_on_open=true",
+        ] {
+            assert!(
+                options.lines().any(|line| line.trim() == expected_opt),
+                "missing `{expected_opt}` in OPTIONS:\n{options}"
+            );
+        }
+        // Verify HEADERS CF is physically configured with LZ4 compression in OPTIONS.
+        let headers_section = options
+            .split("[CFOptions \"")
+            .find(|s| s.starts_with("headers\"]"))
+            .expect("missing [CFOptions \"headers\"] section in OPTIONS");
+        assert!(
+            headers_section
+                .lines()
+                .any(|line| line.trim() == "compression=kLZ4Compression"),
+            "missing `compression=kLZ4Compression` in [CFOptions \"headers\"]:\n{headers_section}"
+        );
+
+        // 4. Open read-only BEFORE the reverse writable reopen so read-only recovery itself
+        // exercises replaying the candidate's pending un-flushed cross-CF WAL (`key_new_wal_slot`).
+        {
+            let ro = RocksDBBackend::open_read_only(dir.path()).unwrap();
+            let ro_slot_cf = ro.db.cf_handle_fast(STORAGE_FLATKEYVALUE).unwrap();
+            let replayed_memtable_entries = ro
+                .db
+                .property_int_value_cf(ro_slot_cf.as_cf(), "rocksdb.num-entries-active-mem-table")
+                .unwrap()
+                .unwrap_or(0);
+            assert!(
+                replayed_memtable_entries >= 1,
+                "read-only reopen should have replayed pending WAL into STORAGE_FLATKEYVALUE memtable, got {replayed_memtable_entries}"
+            );
+
+            let ro_view = ro.begin_read().unwrap();
+            assert_eq!(
+                ro_view.get(ACCOUNT_FLATKEYVALUE, &key_acc_sst).unwrap(),
+                Some(val_acc_sst.clone())
+            );
+            assert_eq!(
+                ro_view.get(ACCOUNT_FLATKEYVALUE, &key_acc_wal).unwrap(),
+                Some(val_acc_wal.clone())
+            );
+            assert_eq!(
+                ro_view.get(ACCOUNT_FLATKEYVALUE, &key_new_sst).unwrap(),
+                Some(val_new_sst.clone())
+            );
+            assert_eq!(
+                ro_view.get(ACCOUNT_FLATKEYVALUE, &key_new_wal_acc).unwrap(),
+                Some(val_new_wal_acc.clone())
+            );
+            assert_eq!(
+                ro_view.get(STORAGE_FLATKEYVALUE, &key_slot_sst).unwrap(),
+                Some(val_slot_sst.clone())
+            );
+            assert_eq!(
+                ro_view.get(STORAGE_FLATKEYVALUE, &key_slot_wal).unwrap(),
+                Some(val_slot_wal.clone())
+            );
+            assert_eq!(
+                ro_view
+                    .get(STORAGE_FLATKEYVALUE, &key_new_wal_slot)
+                    .unwrap(),
+                Some(val_new_wal_slot.clone())
+            );
+            assert_eq!(
+                ro_view.get(ACCOUNT_CODES, code_hash.as_bytes()).unwrap(),
+                Some(code_blob.clone())
+            );
+            assert_eq!(
+                ro_view
+                    .get(ACCOUNT_CODES, new_code_hash.as_bytes())
+                    .unwrap(),
+                Some(new_code_blob.clone())
+            );
+            assert_eq!(
+                ro_view.get(HEADERS, header_hash.as_bytes()).unwrap(),
+                Some(header_val.clone())
+            );
+            assert_eq!(
+                ro_view.get(HEADERS, new_header_hash.as_bytes()).unwrap(),
+                Some(new_header_val.clone())
+            );
+            let ro_merged_raw = ro_view
+                .get(TRANSACTION_LOCATIONS, tx_hash.as_bytes())
+                .unwrap()
+                .unwrap();
+            let mut ro_merged =
+                <Vec<(BlockNumber, BlockHash, Index)>>::decode(&ro_merged_raw).unwrap();
+            ro_merged.sort();
+            assert_eq!(
+                ro_merged,
+                vec![
+                    (10, H256::from_low_u64_be(10), 0),
+                    (11, H256::from_low_u64_be(11), 2),
+                    (12, H256::from_low_u64_be(12), 5),
+                ]
+            );
+        }
+
+        // Confirm the read-only reopen left the pending WAL untouched for reverse writable recovery.
+        assert!(
+            wal_contains_marker(dir.path(), &val_new_wal_slot),
+            "read-only reopen must leave pending WAL intact for reverse writable recovery"
+        );
+
+        // 5. Reopen in the reverse direction with the independent `a45b332` baseline opener
+        // (`avoid_unnecessary_blocking_io = false`) while the pending cross-CF WAL is still
+        // untouched, reading directly via raw `rocksdb::DB::get_cf` (bypassing the candidate's
+        // read wrappers and option builder) to verify writable WAL recovery of every legacy +
+        // candidate SST, blob, compressed header, merged tx-location, and WAL entry.
+        {
+            let raw = open_a45b332_baseline_db(dir.path());
+            let cf_acc = raw.cf_handle(ACCOUNT_FLATKEYVALUE).unwrap();
+            let cf_slot = raw.cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+            let cf_code = raw.cf_handle(ACCOUNT_CODES).unwrap();
+            let cf_hdr = raw.cf_handle(HEADERS).unwrap();
+            let cf_tx = raw.cf_handle(TRANSACTION_LOCATIONS).unwrap();
+
+            assert_eq!(raw.get_cf(&cf_acc, key_acc_sst).unwrap(), Some(val_acc_sst));
+            assert_eq!(raw.get_cf(&cf_acc, key_acc_wal).unwrap(), Some(val_acc_wal));
+            assert_eq!(raw.get_cf(&cf_acc, key_new_sst).unwrap(), Some(val_new_sst));
+            assert_eq!(
+                raw.get_cf(&cf_acc, key_new_wal_acc).unwrap(),
+                Some(val_new_wal_acc)
+            );
+            assert_eq!(
+                raw.get_cf(&cf_slot, key_slot_sst).unwrap(),
+                Some(val_slot_sst)
+            );
+            assert_eq!(
+                raw.get_cf(&cf_slot, key_slot_wal).unwrap(),
+                Some(val_slot_wal)
+            );
+            assert_eq!(
+                raw.get_cf(&cf_slot, key_new_wal_slot).unwrap(),
+                Some(val_new_wal_slot)
+            );
+            assert_eq!(
+                raw.get_cf(&cf_code, code_hash.as_bytes()).unwrap(),
+                Some(code_blob)
+            );
+            assert_eq!(
+                raw.get_cf(&cf_code, new_code_hash.as_bytes()).unwrap(),
+                Some(new_code_blob)
+            );
+            assert_eq!(
+                raw.get_cf(&cf_hdr, header_hash.as_bytes()).unwrap(),
+                Some(header_val)
+            );
+            assert_eq!(
+                raw.get_cf(&cf_hdr, new_header_hash.as_bytes()).unwrap(),
+                Some(new_header_val)
+            );
+            let merged_raw = raw.get_cf(&cf_tx, tx_hash.as_bytes()).unwrap().unwrap();
+            let mut merged = <Vec<(BlockNumber, BlockHash, Index)>>::decode(&merged_raw).unwrap();
+            merged.sort();
+            assert_eq!(
+                merged,
+                vec![
+                    (10, H256::from_low_u64_be(10), 0),
+                    (11, H256::from_low_u64_be(11), 2),
+                    (12, H256::from_low_u64_be(12), 5),
+                ]
+            );
+        }
     }
 }

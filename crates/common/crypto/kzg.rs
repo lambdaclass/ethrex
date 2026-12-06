@@ -52,6 +52,24 @@ pub enum KzgError {
     Unimplemented(String),
 }
 
+impl KzgError {
+    /// Returns `true` when C-KZG failed due to a local memory allocation error rather
+    /// than malformed or invalid peer proof inputs.
+    pub fn is_local_allocation_error(&self) -> bool {
+        #[cfg(feature = "c-kzg")]
+        {
+            matches!(
+                self,
+                KzgError::CKzg(c_kzg::Error::CError(c_kzg::CkzgError::C_KZG_MALLOC))
+            )
+        }
+        #[cfg(not(feature = "c-kzg"))]
+        {
+            false
+        }
+    }
+}
+
 #[cfg(feature = "kzg-rs")]
 impl From<kzg_rs::KzgError> for KzgError {
     fn from(value: kzg_rs::KzgError) -> Self {
@@ -60,7 +78,7 @@ impl From<kzg_rs::KzgError> for KzgError {
 }
 
 /// Verifies a KZG proof for blob committed data as defined by EIP-7594.
-#[allow(unused_variables)]
+#[allow(unused_variables, unknown_lints, clippy::large_unopt_stack_frames)]
 pub fn verify_cell_kzg_proof_batch(
     blobs: &[Blob],
     commitments: &[Commitment],
@@ -286,9 +304,9 @@ pub fn verify_cell_kzg_proof_batch_partial(
 ) -> Result<bool, KzgError> {
     #[cfg(not(feature = "c-kzg"))]
     {
-        return Err(KzgError::Unimplemented(
+        Err(KzgError::Unimplemented(
             "verify_cell_kzg_proof_batch_partial requires the c-kzg feature".into(),
-        ));
+        ))
     }
     #[cfg(feature = "c-kzg")]
     {

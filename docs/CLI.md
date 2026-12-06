@@ -15,6 +15,7 @@ Commands:
   import-bench        Import blocks to the database for benchmarking
   export              Export blocks in the current chain into a file in rlp encoding
   compute-state-root  Compute the state root from a genesis file
+  check-db            Check the database for consistency (run it on a stopped node)
   repl                Interactive REPL for Ethereum JSON-RPC
   help                Print this message or the help of the given subcommand(s)
 
@@ -245,12 +246,12 @@ P2P options:
 
 Storage options:
       --rocksdb.block-cache-size <BYTES>
-          RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB; where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
+          RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB (..=10 GiB when that memory is 8 to 32 GiB, where the flat state cache takes the difference); where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
           
           [env: ETHREX_ROCKSDB_BLOCK_CACHE_SIZE=]
 
       --code-cache-size <BYTES>
-          Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds ~29k max-size contracts; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that keep reusing more distinct contracts than that.
+          Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds ~29k max-size contracts, or 1.25 GiB when the memory available to the process is 8 to 32 GiB; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that keep reusing more distinct contracts than that.
           
           [env: ETHREX_CODE_CACHE_SIZE=]
 
@@ -273,6 +274,12 @@ RPC options:
           [env: ETHREX_HTTP_API=]
           [default: eth,net,web3]
 
+      --rpc.gascap <GAS>
+          Upper bound on the gas a simulation RPC (eth_call, eth_estimateGas, eth_createAccessList, debug_traceCall) runs with, whatever the request asks for. The memory a call can use grows with its gas, so the cap bounds what one request can make the node allocate. 0 disables the cap.
+          
+          [env: ETHREX_RPC_GAS_CAP=]
+          [default: 50000000]
+
       --ws.enabled
           Enable websocket rpc server. Disabled by default.
           
@@ -287,6 +294,30 @@ RPC options:
           Listening port for the WebSocket JSON-RPC server. When unset it inherits `--http.port`, so an enabled WebSocket shares the HTTP listener unless a different port is given.
           
           [env: ETHREX_WS_PORT=]
+
+      --rpc.max-blocks-per-filter <BLOCKS>
+          Maximum block range (toBlock - fromBlock) of an eth_getLogs query or log filter poll. A wider query fails with error -32602 before any block is read; a wider poll reports the first part of its range and leaves the rest to the next poll. 0 means no limit.
+          
+          [env: ETHREX_RPC_MAX_BLOCKS_PER_FILTER=]
+          [default: 100000]
+
+      --rpc.max-logs-per-response <LOGS>
+          Maximum logs returned by an eth_getLogs query or log filter poll. A query that matches more fails with error -32602 naming the range to retry with; a poll that matches more reports the blocks before the one that goes over and leaves the rest to the next poll. Queries for a single block, and the first block of a poll, are exempt. 0 means no limit.
+          
+          [env: ETHREX_RPC_MAX_LOGS_PER_RESPONSE=]
+          [default: 20000]
+
+      --rpc.max-log-query-work <UNITS>
+          Maximum scan work of an eth_getLogs query or log filter poll, estimated as the blocks in its range x the addresses in its filter x the alternatives in its largest topic OR-set, each at least 1. A query with no address and no topic filter reads every block in full and counts 100 per block. A query over it fails with error -32005 before any block is read; a poll over it reports the first part of its range that fits and leaves the rest to the next poll. 0 means no limit.
+          
+          [env: ETHREX_RPC_MAX_LOG_QUERY_WORK=]
+          [default: 10000000]
+
+      --rpc.log-query-work-budget <UNITS>
+          Total scan work (see --rpc.max-log-query-work) of the eth_getLogs queries and log filter polls running at once. A query that does not fit fails at once with error -32005. Queries of at most 10000 units do not count against it.
+          
+          [env: ETHREX_RPC_LOG_QUERY_WORK_BUDGET=]
+          [default: 40000000]
 
       --authrpc.addr <ADDRESS>
           Listening address for the authenticated rpc server.
@@ -317,7 +348,7 @@ Block building options:
           Block extra data message.
           
           [env: ETHREX_BUILDER_EXTRA_DATA=]
-          [default: "ethrex 29.0.1"]
+          [default: "ethrex 33.0.0"]
 
       --builder.gas-limit <GAS_LIMIT>
           Target block gas limit.
@@ -493,6 +524,12 @@ RPC options:
           [env: ETHREX_HTTP_API=]
           [default: eth,net,web3]
 
+      --rpc.gascap <GAS>
+          Upper bound on the gas a simulation RPC (eth_call, eth_estimateGas, eth_createAccessList, debug_traceCall) runs with, whatever the request asks for. The memory a call can use grows with its gas, so the cap bounds what one request can make the node allocate. 0 disables the cap.
+          
+          [env: ETHREX_RPC_GAS_CAP=]
+          [default: 50000000]
+
       --ws.enabled
           Enable websocket rpc server. Disabled by default.
 
@@ -507,6 +544,30 @@ RPC options:
           Listening port for the WebSocket JSON-RPC server. When unset it inherits `--http.port`, so an enabled WebSocket shares the HTTP listener unless a different port is given.
 
           [env: ETHREX_WS_PORT=]
+
+      --rpc.max-blocks-per-filter <BLOCKS>
+          Maximum block range (toBlock - fromBlock) of an eth_getLogs query or log filter poll. A wider query fails with error -32602 before any block is read; a wider poll reports the first part of its range and leaves the rest to the next poll. 0 means no limit.
+
+          [env: ETHREX_RPC_MAX_BLOCKS_PER_FILTER=]
+          [default: 100000]
+
+      --rpc.max-logs-per-response <LOGS>
+          Maximum logs returned by an eth_getLogs query or log filter poll. A query that matches more fails with error -32602 naming the range to retry with; a poll that matches more reports the blocks before the one that goes over and leaves the rest to the next poll. Queries for a single block, and the first block of a poll, are exempt. 0 means no limit.
+
+          [env: ETHREX_RPC_MAX_LOGS_PER_RESPONSE=]
+          [default: 20000]
+
+      --rpc.max-log-query-work <UNITS>
+          Maximum scan work of an eth_getLogs query or log filter poll, estimated as the blocks in its range x the addresses in its filter x the alternatives in its largest topic OR-set, each at least 1. A query with no address and no topic filter reads every block in full and counts 100 per block. A query over it fails with error -32005 before any block is read; a poll over it reports the first part of its range that fits and leaves the rest to the next poll. 0 means no limit.
+
+          [env: ETHREX_RPC_MAX_LOG_QUERY_WORK=]
+          [default: 10000000]
+
+      --rpc.log-query-work-budget <UNITS>
+          Total scan work (see --rpc.max-log-query-work) of the eth_getLogs queries and log filter polls running at once. A query that does not fit fails at once with error -32005. Queries of at most 10000 units do not count against it.
+
+          [env: ETHREX_RPC_LOG_QUERY_WORK_BUDGET=]
+          [default: 40000000]
 
       --authrpc.addr <ADDRESS>
           Listening address for the authenticated rpc server.
@@ -537,7 +598,7 @@ Block building options:
           Block extra data message.
 
           [env: ETHREX_BUILDER_EXTRA_DATA=]
-          [default: "ethrex 29.0.1"]
+          [default: "ethrex 33.0.0"]
 
       --builder.gas-limit <GAS_LIMIT>
           Target block gas limit.
@@ -842,7 +903,7 @@ Prover client options:
           [default: INFO]
 
       --sp1-server <URL>
-          Url to the moongate server to use when using sp1 backend
+          Ignored: SP1 6 proves on the local sp1-gpu-server and has no remote prover server
 
           [env: ETHREX_SP1_SERVER=]
 ```

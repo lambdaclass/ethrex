@@ -29,7 +29,7 @@ unsafe fn expand_bytes_to_nibbles(bytes: &[u8], output: *mut u8) {
         unsafe { expand_bytes_to_nibbles_x86_64(bytes, output) };
         return;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: caller guarantees output is writable for bytes.len() * 2 bytes.
         unsafe { expand_bytes_to_nibbles_aarch64(bytes, output) };
@@ -100,7 +100,7 @@ unsafe fn expand_bytes_to_nibbles_x86_64(bytes: &[u8], output: *mut u8) {
 
         // Scalar tail for remaining bytes (0-15).
         while i < n {
-            let b = *bytes.get_unchecked(i);
+            let b = bytes[i];
             *output.add(i * 2) = b >> 4;
             *output.add(i * 2 + 1) = b & 0x0F;
             i += 1;
@@ -108,7 +108,7 @@ unsafe fn expand_bytes_to_nibbles_x86_64(bytes: &[u8], output: *mut u8) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 #[allow(unsafe_code)]
 #[inline]
@@ -118,8 +118,9 @@ unsafe fn expand_bytes_to_nibbles_aarch64(bytes: &[u8], output: *mut u8) {
     let n = bytes.len();
     let mut i = 0usize;
 
-    // NEON is mandatory on aarch64; no runtime detection needed.
-    // SAFETY: NEON is always available on aarch64; bounds are maintained by the loop guard.
+    // NEON is enabled at compile time (see the `cfg` above); no runtime detection.
+    // SAFETY: NEON is enabled for this build (the function is only compiled with
+    // `target_feature = "neon"`); bounds are maintained by the loop guard.
     unsafe {
         let mask_0f = vdupq_n_u8(0x0F);
         while i + 16 <= n {
@@ -137,7 +138,7 @@ unsafe fn expand_bytes_to_nibbles_aarch64(bytes: &[u8], output: *mut u8) {
 
         // Scalar tail.
         while i < n {
-            let b = *bytes.get_unchecked(i);
+            let b = bytes[i];
             *output.add(i * 2) = b >> 4;
             *output.add(i * 2 + 1) = b & 0x0F;
             i += 1;
@@ -179,15 +180,18 @@ unsafe fn pack_nibble_pairs(nibbles: &[u8], output: *mut u8) {
     debug_assert!(nibbles.len().is_multiple_of(2));
     #[cfg(target_arch = "x86_64")]
     {
+        // SAFETY: caller guarantees output is writable for nibbles.len() / 2 bytes.
         unsafe { pack_nibble_pairs_x86_64(nibbles, output) };
         return;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
+        // SAFETY: caller guarantees output is writable for nibbles.len() / 2 bytes.
         unsafe { pack_nibble_pairs_aarch64(nibbles, output) };
         return;
     }
     #[allow(unreachable_code)]
+    // SAFETY: caller guarantees output is writable for nibbles.len() / 2 bytes.
     unsafe {
         pack_nibble_pairs_scalar(nibbles, output)
     };
@@ -198,6 +202,7 @@ unsafe fn pack_nibble_pairs(nibbles: &[u8], output: *mut u8) {
 #[inline]
 unsafe fn pack_nibble_pairs_x86_64(nibbles: &[u8], output: *mut u8) {
     let n = nibbles.len(); // always even
+    #[cfg_attr(not(target_feature = "ssse3"), allow(unused_mut))]
     let mut i = 0usize; // index into nibbles (steps of 32)
     let mut o = 0usize; // index into output (steps of 16)
 
@@ -226,17 +231,17 @@ unsafe fn pack_nibble_pairs_x86_64(nibbles: &[u8], output: *mut u8) {
     }
 
     // Scalar tail (handles remaining pairs when n is not a multiple of 32,
-    // or when SSSE3 is unavailable).
-    unsafe {
-        while i + 2 <= n {
-            *output.add(o) = (*nibbles.get_unchecked(i) << 4) | *nibbles.get_unchecked(i + 1);
-            i += 2;
-            o += 1;
-        }
+    // or when SSSE3 is unavailable). The reads are safe slice accesses
+    // (`chunks_exact` lets LLVM drop the bounds checks); only the write is raw.
+    for pair in nibbles[i..n].as_chunks::<2>().0 {
+        // SAFETY: `o` counts the pairs packed so far, so `o < nibbles.len() / 2`, and
+        // the caller guarantees `output` is writable for `nibbles.len() / 2` bytes.
+        unsafe { *output.add(o) = (pair[0] << 4) | pair[1] };
+        o += 1;
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 #[allow(unsafe_code)]
 #[inline]
@@ -247,7 +252,8 @@ unsafe fn pack_nibble_pairs_aarch64(nibbles: &[u8], output: *mut u8) {
     let mut i = 0usize;
     let mut o = 0usize;
 
-    // SAFETY: NEON always available; bounds maintained by loop guard.
+    // SAFETY: NEON is enabled for this build (see the `cfg` above); bounds are
+    // maintained by the loop guard.
     unsafe {
         while i + 32 <= n {
             // Load 32 nibbles interleaved as [hi, lo] pairs.
@@ -259,27 +265,22 @@ unsafe fn pack_nibble_pairs_aarch64(nibbles: &[u8], output: *mut u8) {
             i += 32;
             o += 16;
         }
-        while i + 2 <= n {
-            *output.add(o) = (*nibbles.get_unchecked(i) << 4) | *nibbles.get_unchecked(i + 1);
-            i += 2;
-            o += 1;
-        }
+    }
+    for pair in nibbles[i..].chunks_exact(2) {
+        // SAFETY: `o < nibbles.len() / 2` and the caller guarantees `output` is
+        // writable for `nibbles.len() / 2` bytes.
+        unsafe { *output.add(o) = (pair[0] << 4) | pair[1] };
+        o += 1;
     }
 }
 
 #[allow(unsafe_code)]
 #[inline]
 unsafe fn pack_nibble_pairs_scalar(nibbles: &[u8], output: *mut u8) {
-    // SAFETY: caller ensures `output` is valid for nibbles.len()/2 bytes.
-    unsafe {
-        let mut o = 0usize;
-        let mut i = 0usize;
-        let n = nibbles.len();
-        while i + 2 <= n {
-            *output.add(o) = (*nibbles.get_unchecked(i) << 4) | *nibbles.get_unchecked(i + 1);
-            i += 2;
-            o += 1;
-        }
+    for (o, pair) in nibbles.as_chunks::<2>().0.iter().enumerate() {
+        // SAFETY: `o < nibbles.len() / 2` and the caller guarantees `output` is
+        // writable for `nibbles.len() / 2` bytes.
+        unsafe { *output.add(o) = (pair[0] << 4) | pair[1] };
     }
 }
 // ─────────────────────────────────────────────────────────────────────────────
@@ -298,9 +299,10 @@ fn count_common_prefix(a: &[u8], b: &[u8]) -> usize {
         // SAFETY: x86_64 SIMD; bounds are maintained within the function.
         return unsafe { count_common_prefix_x86_64(a, b) };
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        // SAFETY: NEON enabled; bounds are maintained within the function.
+        // SAFETY: NEON is enabled for this build (see the `cfg` above); bounds are
+        // maintained within the function.
         return unsafe { count_common_prefix_aarch64(a, b) };
     }
     #[allow(unreachable_code)]
@@ -353,7 +355,7 @@ unsafe fn count_common_prefix_x86_64(a: &[u8], b: &[u8]) -> usize {
     i + count_common_prefix_scalar(&a[i..n], &b[i..n])
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 #[allow(unsafe_code)]
 #[inline]
@@ -363,7 +365,8 @@ unsafe fn count_common_prefix_aarch64(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0usize;
 
-    // SAFETY: NEON always available; pointer arithmetic stays within bounds.
+    // SAFETY: NEON is enabled for this build (see the `cfg` above); pointer arithmetic
+    // stays within bounds.
     unsafe {
         while i + 16 <= n {
             let va = vld1q_u8(a.as_ptr().add(i));
@@ -451,6 +454,34 @@ impl Nibbles {
             data: hex,
             already_consumed: vec![],
         }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<u8> {
+        self.data.pop()
+    }
+
+    /// Splits incoming bytes (<= 32 bytes) into nibbles plus leaf flag (16) directly on the stack.
+    /// Returns `Some(len)` (<= 65) when `bytes.len() <= 32`, or `None` for longer keys.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub(crate) fn expand_bytes_into_stack(bytes: &[u8], out: &mut [u8; 65]) -> Option<usize> {
+        if bytes.len() > 32 {
+            return None;
+        }
+        let n = bytes.len() * 2;
+        // SAFETY: `bytes.len() <= 32` (checked above), so the kernel writes at most 64
+        // bytes, and `out` is a 65-byte array.
+        unsafe {
+            expand_bytes_to_nibbles(bytes, out.as_mut_ptr());
+        }
+        out[n] = 16;
+        Some(n + 1)
+    }
+
+    #[inline]
+    pub(crate) fn count_common_prefix_slices(a: &[u8], b: &[u8]) -> usize {
+        count_common_prefix(a, b)
     }
 
     /// Splits incoming bytes into nibbles and appends the leaf flag (a 16 nibble at the end)
@@ -572,6 +603,39 @@ impl Nibbles {
     }
 
     /// Taken from https://github.com/citahub/cita_trie/blob/master/src/nibbles.rs#L56
+    /// Encodes the nibbles in compact form into `out` when it fits (all Ethereum
+    /// paths of <= 64 nibbles fit in 33 bytes), returning the populated slice length.
+    /// Returns `None` if `out` is too small.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub fn encode_compact_into<'a>(&self, out: &'a mut [u8]) -> Option<&'a [u8]> {
+        let is_leaf = self.is_leaf();
+        let mut hex = if is_leaf {
+            &self.data[0..self.data.len() - 1]
+        } else {
+            &self.data[0..]
+        };
+        let prefix_nibble = if hex.len() % 2 == 1 {
+            let v = 0x10 + hex[0];
+            hex = &hex[1..];
+            v
+        } else {
+            0x00
+        };
+        let pair_count = hex.len() / 2;
+        let total = 1 + pair_count;
+        if out.len() < total {
+            return None;
+        }
+        out[0] = prefix_nibble + if is_leaf { 0x20 } else { 0x00 };
+        // SAFETY: `hex.len()` is even and `out.len() >= 1 + hex.len() / 2` (checked
+        // above), so `out[1..]` is writable for the `hex.len() / 2` packed bytes.
+        unsafe {
+            pack_nibble_pairs(hex, out.as_mut_ptr().add(1));
+        }
+        Some(&out[..total])
+    }
+
     /// Encodes the nibbles in compact form
     #[allow(unsafe_code)]
     pub fn encode_compact(&self) -> Vec<u8> {
@@ -767,6 +831,7 @@ mod tests {
             let expected = expand_bytes_scalar_ref(&input);
 
             let mut actual = vec![0u8; input.len() * 2];
+            // SAFETY: `actual` holds `input.len() * 2` bytes.
             #[allow(unsafe_code)]
             unsafe {
                 expand_bytes_to_nibbles(&input, actual.as_mut_ptr());
@@ -783,6 +848,7 @@ mod tests {
             let expected = pack_nibble_pairs_scalar_ref(&input);
 
             let mut actual = vec![0u8; nibble_count / 2];
+            // SAFETY: `actual` holds `nibble_count / 2` bytes.
             #[allow(unsafe_code)]
             unsafe {
                 pack_nibble_pairs(&input, actual.as_mut_ptr());
@@ -796,12 +862,14 @@ mod tests {
         for &len in &[0, 1, 16, 32, 33] {
             let input: Vec<u8> = (0..len).map(|i| (i * 53 + 7) as u8).collect();
             let mut nibbles = vec![0u8; input.len() * 2];
+            // SAFETY: `nibbles` holds `input.len() * 2` bytes.
             #[allow(unsafe_code)]
             unsafe {
                 expand_bytes_to_nibbles(&input, nibbles.as_mut_ptr());
             }
 
             let mut packed = vec![0u8; input.len()];
+            // SAFETY: `packed` holds `nibbles.len() / 2` bytes.
             #[allow(unsafe_code)]
             unsafe {
                 pack_nibble_pairs(&nibbles, packed.as_mut_ptr());
@@ -842,5 +910,73 @@ mod tests {
 
         assert_eq!(with_leaf.data, vec![0x0A, 0x0B, 0x0C, 0x0D, 16]);
         assert_eq!(without_leaf.data, vec![0x0A, 0x0B, 0x0C, 0x0D]);
+    }
+
+    /// Drives every `unsafe` call site of this module (the `Vec::set_len` writers,
+    /// the stack-buffer writers and the SIMD kernels' main loops and tails) at the
+    /// lengths where a bounds mistake would show, so Miri checks each of them.
+    #[test]
+    fn unsafe_call_sites_at_boundary_lengths() {
+        // 0..=33 bytes covers empty input, the scalar tail alone, one SSE2 block,
+        // one AVX2 block, and an AVX2 block plus a tail; 64 is two full blocks.
+        for len in (0..=33).chain([48, 64]) {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 89 + 5) as u8).collect();
+            let nibbles = expand_bytes_scalar_ref(&bytes);
+
+            for is_leaf in [false, true] {
+                // `from_raw` (`set_len` after the expand kernel).
+                let n = Nibbles::from_raw(&bytes, is_leaf);
+                let mut expected = nibbles.clone();
+                if is_leaf {
+                    expected.push(16);
+                }
+                assert_eq!(n.data, expected, "from_raw len {len}");
+
+                // `encode_compact` (`set_len` after the pack kernel) and
+                // `keybytes_to_hex` (via `decode_compact`), odd and even paths.
+                for drop_first in [false, true] {
+                    let mut data = expected.clone();
+                    if drop_first && !nibbles.is_empty() {
+                        data.remove(0);
+                    }
+                    let path = Nibbles::from_hex(data);
+                    let compact = path.encode_compact();
+                    assert_eq!(Nibbles::decode_compact(&compact), path, "len {len}");
+
+                    // `encode_compact_into`: exact-size, oversized and too-small buffers.
+                    let mut buf = [0u8; 80];
+                    assert_eq!(
+                        path.encode_compact_into(&mut buf[..compact.len()]),
+                        Some(&compact[..])
+                    );
+                    assert_eq!(path.encode_compact_into(&mut buf), Some(&compact[..]));
+                    assert_eq!(
+                        path.encode_compact_into(&mut buf[..compact.len() - 1]),
+                        None
+                    );
+                }
+            }
+
+            // `expand_bytes_into_stack`: up to 32 bytes fit, longer keys are refused.
+            let mut out = [0xFFu8; 65];
+            match Nibbles::expand_bytes_into_stack(&bytes, &mut out) {
+                Some(n) => {
+                    assert!(len <= 32);
+                    assert_eq!(&out[..n - 1], &nibbles[..]);
+                    assert_eq!(out[n - 1], 16);
+                }
+                None => assert!(len > 32),
+            }
+
+            // `count_common_prefix`: the first difference in every position, so both
+            // SIMD early exits and the scalar tail return.
+            for diff in 0..len {
+                let mut other = bytes.clone();
+                other[diff] ^= 0x01;
+                assert_eq!(count_common_prefix(&bytes, &other), diff);
+                assert_eq!(count_common_prefix(&bytes[..diff], &other), diff);
+            }
+            assert_eq!(count_common_prefix(&bytes, &bytes), len);
+        }
     }
 }

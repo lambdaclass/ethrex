@@ -1,0 +1,17 @@
+Expect: build and import differ on block_gas
+
+The sequential import (LEVM::execute_block) reports one more block gas than its transactions used.
+
+diff --git a/crates/vm/backends/levm/mod.rs b/crates/vm/backends/levm/mod.rs
+index a0a7fb7..cf572fd 100644
+--- a/crates/vm/backends/levm/mod.rs
++++ b/crates/vm/backends/levm/mod.rs
+@@ -6040,7 +6040,7 @@ impl LEVM {
+             BlockExecutionResult {
+                 receipts,
+                 requests,
+-                block_gas_used,
++                block_gas_used: block_gas_used + 1,
+                 // cumulative_gas_used is accumulated as += report.gas_spent (post-refund).
+                 burned_fees: is_lstar
+                     .then(|| lstar_burned_fees(&chain_config, &block.header, cumulative_gas_used)),

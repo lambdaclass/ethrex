@@ -34,19 +34,19 @@ pub const EXECUTE_GAS_PER_WITNESS_BYTE: u64 = 16;
 /// Output: SSZ-encoded `StatelessValidationResult`.
 ///
 /// This wrapper exists to mimic the standard precompile signature
-/// (`fn(&Bytes, &mut u64, Fork, &dyn Crypto) -> Result<Bytes, VMError>`) plus
+/// (`fn(&[u8], &mut u64, Fork, &dyn Crypto) -> Result<Bytes, VMError>`) plus
 /// the extra `stateless_validator` slot threaded through the dispatcher. It
 /// also converts the `Option` into an error, so `run_execute` can work with a
 /// guaranteed-`Some` validator.
 pub fn execute_precompile(
-    calldata: &Bytes,
+    calldata: &[u8],
     gas_remaining: &mut u64,
     _fork: Fork,
     _crypto: &dyn Crypto,
     stateless_validator: Option<&dyn crate::StatelessValidator>,
 ) -> Result<Bytes, VMError> {
     let validator = stateless_validator.ok_or_else(|| {
-        VMError::Internal(InternalError::Custom(
+        VMError::from(InternalError::Custom(
             "EXECUTE precompile requires a StatelessValidator but none was provided".to_string(),
         ))
     })?;
@@ -56,7 +56,7 @@ pub fn execute_precompile(
 /// Validate L2 constraints, charge gas, delegate.
 fn run_execute(
     validator: &dyn crate::StatelessValidator,
-    calldata: &Bytes,
+    calldata: &[u8],
     gas_remaining: &mut u64,
 ) -> Result<Bytes, VMError> {
     use ethrex_common::types::stateless_ssz::{
@@ -70,7 +70,7 @@ fn run_execute(
     // attacker-controlled, hence CALL-level failures rather than invariants.
     let (schema_bytes, body) = calldata
         .split_first_chunk::<STATELESS_INPUT_SCHEMA_ID_SIZE>()
-        .ok_or(VMError::from(PrecompileError::ExecuteInvalidInput))?;
+        .ok_or_else(|| VMError::from(PrecompileError::ExecuteInvalidInput))?;
     let schema_id = u16::from_be_bytes(*schema_bytes);
     if schema_id != STATELESS_INPUT_SCHEMA_ID {
         return Err(VMError::from(PrecompileError::ExecuteInvalidInput));
@@ -102,7 +102,7 @@ fn run_execute(
 
     use ethrex_common::types::stateless_ssz::SszStatelessValidationResult;
     let parsed = SszStatelessValidationResult::from_ssz_bytes(&result).map_err(|e| {
-        VMError::Internal(InternalError::Custom(format!(
+        VMError::from(InternalError::Custom(format!(
             "EXECUTE: bad validation result: {e}"
         )))
     })?;
@@ -247,7 +247,7 @@ mod tests {
                     block_access_list: Vec::new().into(),
                     slot_number: 0,
                 },
-                versioned_hashes: Vec::new().into(),
+                versioned_hashes: Default::default(),
                 parent_beacon_block_root: [0u8; 32],
                 execution_requests: ExecutionRequests {
                     deposits: Vec::new().into(),

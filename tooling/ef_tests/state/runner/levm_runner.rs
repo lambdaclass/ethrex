@@ -42,7 +42,7 @@ pub async fn run_ef_test(test: &EFTest) -> Result<EFTestReport, EFTestRunnerErro
     for fork in test.post.forks.keys() {
         let mut ef_test_report_fork = EFTestReportForkResult::new();
 
-        for (vector, _tx) in test.transactions.iter() {
+        for vector in test.transactions.keys() {
             // This is because there are some test vectors that are not valid for the current fork.
             if !test.post.has_vector_for_fork(vector, *fork) {
                 continue;
@@ -145,9 +145,9 @@ pub async fn run_ef_test_tx(
     // Build the tx first so it outlives the VM (the VM borrows it). The Type-4-create edge case
     // is detected here, before the VM exists, just as it was inside the old `prepare_vm_for_tx`.
     let levm_execution_result = match build_tx_for_vector(vector, test) {
-        Err(EFTestRunnerError::EIP7702ShouldNotBeCreateType) => Err(VMError::TxValidation(
-            TxValidationError::Type4TxContractCreation,
-        )),
+        Err(EFTestRunnerError::EIP7702ShouldNotBeCreateType) => {
+            Err(VMError::from(TxValidationError::Type4TxContractCreation))
+        }
         Err(error) => return Err(error),
         Ok(tx) => match prepare_vm_for_tx(&tx, vector, test, fork, &mut db) {
             Err(error) => return Err(error),
@@ -330,8 +330,10 @@ pub fn prepare_vm_for_tx<'a>(
             fee_token: None,
             disable_balance_check: false,
             disable_nonce_check: false,
+            trace_eth_transfers: false,
             disable_gas_allowance_check: false,
             disable_sender_eoa_check: false,
+            disable_execution_gas_cap: false,
             is_system_call: false,
         },
         db,
@@ -404,15 +406,18 @@ fn exception_is_expected(
     expected_exceptions: Vec<TransactionExpectedException>,
     returned_error: VMError,
 ) -> bool {
+    let VMError::TxValidation(returned_error) = &returned_error else {
+        return false;
+    };
     expected_exceptions.iter().any(|exception| {
         matches!(
-            (exception, &returned_error),
+            (exception, returned_error.as_ref()),
             (
                 TransactionExpectedException::IntrinsicGasTooLow,
-                VMError::TxValidation(TxValidationError::IntrinsicGasTooLow)
+                TxValidationError::IntrinsicGasTooLow
             ) | (
                 TransactionExpectedException::IntrinsicGasBelowFloorGasCost,
-                VMError::TxValidation(TxValidationError::IntrinsicGasBelowFloorGasCost)
+                TxValidationError::IntrinsicGasBelowFloorGasCost
             ) | (
                 // The spec raises a single InsufficientTransactionGasError for both the
                 // intrinsic-gas and calldata-floor insufficiency cases (amsterdam
@@ -420,79 +425,79 @@ fn exception_is_expected(
                 // floor`), so the TooLow vs BelowFloor distinction is finer than the spec
                 // defines. Accept either spec-faithful rejection for the other's label.
                 TransactionExpectedException::IntrinsicGasTooLow,
-                VMError::TxValidation(TxValidationError::IntrinsicGasBelowFloorGasCost)
+                TxValidationError::IntrinsicGasBelowFloorGasCost
             ) | (
                 TransactionExpectedException::IntrinsicGasBelowFloorGasCost,
-                VMError::TxValidation(TxValidationError::IntrinsicGasTooLow)
+                TxValidationError::IntrinsicGasTooLow
             ) | (
                 TransactionExpectedException::InsufficientAccountFunds,
-                VMError::TxValidation(TxValidationError::InsufficientAccountFunds)
+                TxValidationError::InsufficientAccountFunds
             ) | (
                 TransactionExpectedException::PriorityGreaterThanMaxFeePerGas,
-                VMError::TxValidation(TxValidationError::PriorityGreaterThanMaxFeePerGas {
+                TxValidationError::PriorityGreaterThanMaxFeePerGas {
                     priority_fee: _,
                     max_fee_per_gas: _
-                })
+                }
             ) | (
                 TransactionExpectedException::GasLimitPriceProductOverflow,
-                VMError::TxValidation(TxValidationError::GasLimitPriceProductOverflow)
+                TxValidationError::GasLimitPriceProductOverflow
             ) | (
                 TransactionExpectedException::SenderNotEoa,
-                VMError::TxValidation(TxValidationError::SenderNotEOA(_))
+                TxValidationError::SenderNotEOA(_)
             ) | (
                 TransactionExpectedException::InsufficientMaxFeePerGas,
-                VMError::TxValidation(TxValidationError::InsufficientMaxFeePerGas)
+                TxValidationError::InsufficientMaxFeePerGas
             ) | (
                 TransactionExpectedException::NonceIsMax,
-                VMError::TxValidation(TxValidationError::NonceIsMax)
+                TxValidationError::NonceIsMax
             ) | (
                 TransactionExpectedException::GasAllowanceExceeded,
-                VMError::TxValidation(TxValidationError::GasAllowanceExceeded {
+                TxValidationError::GasAllowanceExceeded {
                     block_gas_limit: _,
                     tx_gas_limit: _
-                })
+                }
             ) | (
                 TransactionExpectedException::Type3TxPreFork,
-                VMError::TxValidation(TxValidationError::Type3TxPreFork)
+                TxValidationError::Type3TxPreFork
             ) | (
                 TransactionExpectedException::Type3TxBlobCountExceeded,
-                VMError::TxValidation(TxValidationError::Type3TxBlobCountExceeded {
+                TxValidationError::Type3TxBlobCountExceeded {
                     max_blob_count: _,
                     actual_blob_count: _
-                })
+                }
             ) | (
                 TransactionExpectedException::Type3TxZeroBlobs,
-                VMError::TxValidation(TxValidationError::Type3TxZeroBlobs)
+                TxValidationError::Type3TxZeroBlobs
             ) | (
                 TransactionExpectedException::Type3TxContractCreation,
-                VMError::TxValidation(TxValidationError::Type3TxContractCreation)
+                TxValidationError::Type3TxContractCreation
             ) | (
                 TransactionExpectedException::Type3TxInvalidBlobVersionedHash,
-                VMError::TxValidation(TxValidationError::Type3TxInvalidBlobVersionedHash)
+                TxValidationError::Type3TxInvalidBlobVersionedHash
             ) | (
                 TransactionExpectedException::InsufficientMaxFeePerBlobGas,
-                VMError::TxValidation(TxValidationError::InsufficientMaxFeePerBlobGas {
+                TxValidationError::InsufficientMaxFeePerBlobGas {
                     base_fee_per_blob_gas: _,
                     tx_max_fee_per_blob_gas: _,
-                })
+                }
             ) | (
                 TransactionExpectedException::InitcodeSizeExceeded,
-                VMError::TxValidation(TxValidationError::InitcodeSizeExceeded {
+                TxValidationError::InitcodeSizeExceeded {
                     max_size: _,
                     actual_size: _
-                })
+                }
             ) | (
                 TransactionExpectedException::Type4TxContractCreation,
-                VMError::TxValidation(TxValidationError::Type4TxContractCreation)
+                TxValidationError::Type4TxContractCreation
             ) | (
                 TransactionExpectedException::TxMaxGasLimitExceeded,
-                VMError::TxValidation(TxValidationError::TxMaxGasLimitExceeded {
+                TxValidationError::TxMaxGasLimitExceeded {
                     tx_hash: _,
                     tx_gas_limit: _
-                })
+                }
             ) | (
                 TransactionExpectedException::Other,
-                VMError::TxValidation(_) //TODO: Decide whether to support more specific errors, I think this is enough.
+                _ //TODO: Decide whether to support more specific errors, I think this is enough.
             )
         )
     })

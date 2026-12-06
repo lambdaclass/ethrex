@@ -19,8 +19,11 @@ use ethrex_p2p::{
     network::P2PContext,
     peer_handler::PeerHandler,
     peer_table::PeerTableServer,
-    rlpx::{initiator::RLPxInitiator, l2::l2_connection::P2PBasedContext},
-    sync::{BackfillConfig, HistoryChain},
+    rlpx::{
+        initiator::RLPxInitiator,
+        l2::{block_importer::L2BlockImporter, l2_connection::P2PBasedContext},
+    },
+    sync::{BackfillConfig, HistoryChain, reconcile_history_bounds_at_startup},
     sync_manager::SyncManager,
     types::{LocalNode, SharedLocalNode},
 };
@@ -92,9 +95,11 @@ async fn init_rpc_api(
         rollup_store,
         log_filter_handler,
         l2_gas_limit,
+        opts.rpc_gas_cap,
         l2_opts.sponsored_gas_limit,
         allowed_namespaces,
         ethrex_namespace_allowed,
+        initializers::get_log_query_limits(opts),
     )
     .await?;
 
@@ -317,6 +322,11 @@ pub async fn init_l2(
             #[cfg(feature = "l2")]
             Some(P2PBasedContext {
                 store_rollup: rollup_store.clone(),
+                block_importer: L2BlockImporter::spawn(
+                    store.clone(),
+                    blockchain.clone(),
+                    rollup_store.clone(),
+                ),
                 // TODO: The Web3Signer refactor introduced a limitation where the committer key cannot be accessed directly because the signer could be either Local or Remote.
                 // The Signer enum cannot be used in the P2PBasedContext struct due to cyclic dependencies between the l2-rpc and p2p crates.
                 // As a temporary solution, a dummy committer key is used until a proper mechanism to utilize the Signer enum is implemented.
@@ -372,6 +382,12 @@ pub async fn init_l2(
         .await;
         (Some(peer_handler), Some(Arc::new(syncer)))
     } else {
+        // No sync manager runs here to reconcile the history bounds of a database created
+        // before they were tracked, and `eth_capabilities` reports no history until then.
+        tracker.spawn(reconcile_history_bounds_at_startup(
+            store.clone(),
+            cancel_token.clone(),
+        ));
         (None, None)
     };
 
@@ -388,7 +404,7 @@ pub async fn init_l2(
     let ws_config = if opts.node_opts.ws_enabled {
         Some(WebSocketConfig {
             addr: get_ws_socket_addr(&opts.node_opts),
-            subscription_manager: SubscriptionManager::spawn(),
+            subscription_manager: SubscriptionManager::spawn(store.clone()),
         })
     } else {
         None
@@ -560,6 +576,13 @@ pub async fn init_native_rollup_l2(
     // Fresh token: this native-rollup devnet RPC path has no graceful-shutdown
     // wiring, so the token is never cancelled (matches prior behavior).
     let cancel_token = CancellationToken::new();
+    // No sync manager runs here to reconcile the history bounds of a database created
+    // before they were tracked, and `eth_capabilities` reports no history until then.
+    // This path has no graceful shutdown, so nothing waits for the task either.
+    tracker.spawn(reconcile_history_bounds_at_startup(
+        store.clone(),
+        cancel_token.clone(),
+    ));
     init_rpc_api(
         &opts.node_opts,
         &opts,

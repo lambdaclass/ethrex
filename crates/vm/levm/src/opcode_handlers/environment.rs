@@ -55,13 +55,19 @@ impl OpcodeHandler for OpBalanceHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let address = word_to_address(vm.current_call_frame.stack.pop1()?);
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::balance(
-                vm.substate.add_accessed_address(address),
-                vm.env.config.fork,
-            )?)?;
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
+            .increase_consumed_gas(gas_cost::balance(is_cold, vm.env.config.fork)?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // State access AFTER gas check passes
+        vm.db.observe_balance(address);
         let account_balance = vm.db.get_account(address)?.info.balance;
 
         // Record address touch for BAL (after gas check passes)
@@ -153,19 +159,12 @@ impl OpcodeHandler for OpCallDataLoadHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::CALLDATALOAD)?;
 
-        let value_bytes = usize::try_from(vm.current_call_frame.stack.pop1()?)
-            .ok()
-            .and_then(|offset| vm.current_call_frame.calldata.get(offset..));
-        #[expect(clippy::indexing_slicing, reason = "length is checked in match guard")]
-        vm.current_call_frame.stack.push(match value_bytes {
-            Some(data) if data.len() >= 32 => U256::from_big_endian(&data[..32]),
-            Some(data) => {
-                let mut bytes = [0; 32];
-                bytes[..data.len()].copy_from_slice(data);
-                U256::from_big_endian(&bytes)
-            }
-            None => U256::zero(),
-        })?;
+        let slot = vm.current_call_frame.stack.top_mut()?;
+        let value = match usize::try_from(*slot) {
+            Ok(offset) => vm.current_call_frame.calldata.load_word(offset)?,
+            Err(_) => U256::zero(),
+        };
+        *slot = value;
 
         Ok(OpcodeResult::Continue)
     }
@@ -203,25 +202,10 @@ impl OpcodeHandler for OpCallDataCopyHandler {
                 len,
             )?)?;
 
-        if len > 0 {
-            let data = vm
-                .current_call_frame
-                .calldata
-                .get(src_offset..)
-                .unwrap_or_default();
-            let data = data.get(..len).unwrap_or(data);
-
-            vm.current_call_frame.memory.store_data(dst_offset, data)?;
-            if data.len() < len {
-                #[expect(
-                    clippy::arithmetic_side_effects,
-                    reason = "data.len() < len guard ensures no underflow"
-                )]
-                vm.current_call_frame
-                    .memory
-                    .store_zeros(dst_offset + data.len(), len - data.len())?;
-            }
-        }
+        let call_frame = &mut vm.current_call_frame;
+        call_frame
+            .memory
+            .store_calldata(dst_offset, &call_frame.calldata, src_offset, len)?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -290,11 +274,16 @@ impl OpcodeHandler for OpExtCodeSizeHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let address = word_to_address(vm.current_call_frame.stack.pop1()?);
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::extcodesize(
-                vm.substate.add_accessed_address(address),
-                vm.env.config.fork,
-            )?)?;
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
+            .increase_consumed_gas(gas_cost::extcodesize(is_cold, vm.env.config.fork)?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // EIP-8141 mempool validation-trace: EXTCODESIZE target must exist and
         // not be EIP-7702-delegated (sender exempt).
@@ -326,14 +315,22 @@ impl OpcodeHandler for OpExtCodeCopyHandler {
         let (len, dst_offset) = size_offset_to_usize(len, dst_offset)?;
         let src_offset = u256_to_usize(src_offset).unwrap_or(usize::MAX);
 
-        vm.current_call_frame
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
             .increase_consumed_gas(gas_cost::extcodecopy(
                 len,
                 calculate_memory_size(dst_offset, len)?,
                 vm.current_call_frame.memory.len(),
-                vm.substate.add_accessed_address(address),
+                is_cold,
                 vm.env.config.fork,
-            )?)?;
+            )?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // Record address touch for BAL (after gas check passes)
         if let Some(recorder) = vm.db.bal_recorder.as_mut() {
@@ -377,11 +374,16 @@ impl OpcodeHandler for OpExtCodeHashHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let address = word_to_address(vm.current_call_frame.stack.pop1()?);
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::extcodehash(
-                vm.substate.add_accessed_address(address),
-                vm.env.config.fork,
-            )?)?;
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
+            .increase_consumed_gas(gas_cost::extcodehash(is_cold, vm.env.config.fork)?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // EIP-8141 mempool validation-trace: EXTCODEHASH target must exist and
         // not be EIP-7702-delegated (sender exempt).

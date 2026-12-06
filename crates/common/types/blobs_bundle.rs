@@ -129,17 +129,26 @@ impl BlobsBundle {
             .collect()
     }
 
+    /// Zero-copy borrowed counterpart of [`Self::get_blob_tuple_by_index`].
+    pub fn get_blob_tuple_ref_by_index(
+        &self,
+        index: usize,
+    ) -> Option<(&Blob, &Commitment, &[Proof])> {
+        let blob = self.blobs.get(index)?;
+        let commitment = self.commitments.get(index)?;
+        let proofs = if self.version == 0 {
+            self.proofs.get(index..index + 1)?
+        } else {
+            self.proofs.chunks(CELLS_PER_EXT_BLOB).nth(index)?
+        };
+        Some((blob, commitment, proofs))
+    }
+
     /// Given an index returns all or nothing `BlobTuple` if either of the commitment, proof or
     /// blob is not found then it will return None instead of Partial data.
     pub fn get_blob_tuple_by_index(&self, index: usize) -> Option<BlobTuple> {
-        let blob = Box::new(*self.blobs.get(index)?);
-        let commitment = *self.commitments.get(index)?;
-        let proofs = if self.version == 0 {
-            vec![*self.proofs.get(index)?]
-        } else {
-            self.proofs.chunks(CELLS_PER_EXT_BLOB).nth(index)?.to_vec()
-        };
-        Some((blob, commitment, proofs))
+        let (blob, commitment, proofs) = self.get_blob_tuple_ref_by_index(index)?;
+        Some((Box::new(*blob), *commitment, proofs.to_vec()))
     }
 
     /// Full blob bundle validation: structural checks + KZG cryptographic proof verification.
@@ -155,8 +164,12 @@ impl BlobsBundle {
 
     /// Verifies KZG cryptographic proofs against the blobs and commitments.
     /// Dispatches to cell-proof or standard verification based on bundle version.
+    ///
+    /// Callers running on an async runtime should offload this to a blocking thread pool
+    /// (`tokio::task::spawn_blocking`) because Fulu/Osaka cell-proof verification takes
+    /// tens of milliseconds of synchronous CPU work.
     #[cfg(feature = "c-kzg")]
-    fn verify_kzg_proofs(&self) -> Result<(), BlobsBundleError> {
+    pub fn verify_kzg_proofs(&self) -> Result<(), BlobsBundleError> {
         let valid = if self.version != 0 {
             ethrex_crypto::kzg::verify_cell_kzg_proof_batch(
                 &self.blobs,

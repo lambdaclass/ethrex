@@ -187,6 +187,42 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         crate::keccak::keccak_hash(input)
     }
 
+    /// Whether `keccak256_batch` accelerates multi-input hashing (e.g. AVX-512/AVX2 SIMD).
+    /// Scalar providers (including zkVM guests) return `false` so callers keep zero-allocation
+    /// scalar traversal paths instead of allocating batch buffers.
+    fn supports_keccak256_batch(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider is [`crate::NativeCrypto`] (or 100% semantically identical across
+    /// every `Crypto` primitive, including hashing, signature recovery, and all precompiles) on
+    /// both host and zkVM targets. Defaults to `false` so custom or mock providers neither reuse
+    /// per-transaction memoization cells across providers nor capture/replay speculative `WarmedTx`
+    /// execution results produced under a different crypto provider.
+    fn is_native_crypto(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider guarantees `NativeCrypto`-equivalent `keccak256` AND `recover_signer`
+    /// (including equivalent deterministic error results) on non-zkVM host builds, so it may safely
+    /// share the process-level transaction hash, sender, and EIP-7702 authority caches. Defaults to
+    /// `false` so custom, mock, or zkVM providers neither bypass their own crypto nor poison cached
+    /// entries for `NativeCrypto`.
+    fn uses_global_recovery_cache(&self) -> bool {
+        false
+    }
+
+    /// Batched Keccak-256 hash for multiple independent inputs.
+    ///
+    /// Computes `outputs[i] = keccak256(inputs[i])` for every `i`. Callers must pass
+    /// equal-length slices (`inputs.len() == outputs.len()`). Native x86_64 hosts override
+    /// this with 8-way AVX-512 / 4-way AVX2 lockstep hashing.
+    fn keccak256_batch(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {
+        for (input, output) in inputs.iter().zip(outputs.iter_mut()) {
+            *output = self.keccak256(input);
+        }
+    }
+
     /// SHA-256 hash. Used by SHA2-256 precompile (0x02) and KZG point evaluation.
     fn sha256(&self, input: &[u8]) -> [u8; 32] {
         sha2::Sha256::digest(input).into()
@@ -208,6 +244,8 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     /// G1 point addition. Used by ECADD precompile (0x06).
     /// Input: two uncompressed G1 points (64 bytes each as big-endian x||y).
     /// Output: uncompressed G1 point (64 bytes).
+    /// Callers must reject coordinates `>= p` first, as the precompile does: implementations
+    /// differ there (`NativeCrypto` rejects them, this default reduces them mod p).
     fn bn254_g1_add(&self, p1: &[u8], p2: &[u8]) -> Result<[u8; 64], CryptoError> {
         use ark_bn254::Fq;
         use ark_ec::CurveGroup;
@@ -246,6 +284,8 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     /// G1 scalar multiplication. Used by ECMUL precompile (0x07).
     /// Input: uncompressed G1 point (64 bytes) + scalar (32 bytes big-endian).
     /// Output: uncompressed G1 point (64 bytes).
+    /// Callers must reject coordinates `>= p` first, as the precompile does: implementations
+    /// differ there (`NativeCrypto` rejects them, this default reduces them mod p).
     fn bn254_g1_mul(&self, point: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
         use ark_bn254::{Fq, Fr as FrArk};
         use ark_ec::CurveGroup;
@@ -284,6 +324,8 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     /// Pairing check. Used by ECPAIRING precompile (0x08).
     /// Input: pairs of (G1 64 bytes, G2 128 bytes) as raw byte slices.
     /// Returns true if the pairing equation holds.
+    /// Callers must reject coordinates `>= p` first, as the precompile does: implementations
+    /// differ there (`NativeCrypto` rejects them, this default reduces them mod p).
     fn bn254_pairing_check(&self, pairs: &[(&[u8], &[u8])]) -> Result<bool, CryptoError> {
         use ark_bn254::{Bn254, Fq, G1Affine, G2Affine};
         use ark_ec::pairing::Pairing;
@@ -345,28 +387,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     /// Used by MODEXP precompile (0x05).
     #[cfg(feature = "std")]
     fn modexp(&self, base: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        use malachite::base::num::arithmetic::traits::ModPow as _;
-        use malachite::base::num::basic::traits::Zero as _;
-        use malachite::{Natural, base::num::conversion::traits::*};
-
-        let base_nat = Natural::from_power_of_2_digits_desc(8u64, base.iter().cloned())
-            .ok_or(CryptoError::InvalidInput("base"))?;
-        let exp_nat = Natural::from_power_of_2_digits_desc(8u64, exp.iter().cloned())
-            .ok_or(CryptoError::InvalidInput("exponent"))?;
-        let mod_nat = Natural::from_power_of_2_digits_desc(8u64, modulus.iter().cloned())
-            .ok_or(CryptoError::InvalidInput("modulus"))?;
-
-        let result = if mod_nat == Natural::ZERO {
-            Natural::ZERO
-        } else if exp_nat == Natural::ZERO {
-            Natural::from(1_u8) % &mod_nat
-        } else {
-            let base_mod = base_nat % &mod_nat;
-            base_mod.mod_pow(&exp_nat, &mod_nat)
-        };
-
-        let res_bytes: Vec<u8> = result.to_power_of_2_digits_desc(8);
-        pad_modexp_output(res_bytes, modulus.len())
+        modexp_arbitrary_precision(base, exp, modulus)
     }
 
     #[cfg(not(feature = "std"))]
@@ -390,28 +411,15 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     }
 
     /// 256-bit modular multiplication.
-    /// Used by the MULMOD opcode. Default impl uses standard bigint arithmetic.
+    /// Used by the MULMOD opcode. Default impl reduces the 512-bit product with
+    /// [`crate::u256_div::mul_mod`].
     /// ZisK overrides with a native circuit instruction.
     fn mulmod256(&self, a: &[u8; 32], b: &[u8; 32], m: &[u8; 32]) -> [u8; 32] {
         let a = ethereum_types::U256::from_big_endian(a);
         let b = ethereum_types::U256::from_big_endian(b);
         let m = ethereum_types::U256::from_big_endian(m);
 
-        let result = if m.is_zero() {
-            ethereum_types::U256::zero()
-        } else {
-            let product = a.full_mul(b);
-            let m512 = ethereum_types::U512::from(m);
-            if product < m512 {
-                // Product fits below modulus — no division needed.
-                product.try_into().unwrap_or(ethereum_types::U256::zero())
-            } else {
-                let (_, rem) = product.div_mod(m512);
-                rem.try_into().unwrap_or(ethereum_types::U256::zero())
-            }
-        };
-
-        result.to_big_endian()
+        crate::u256_div::mul_mod(a, b, m).to_big_endian()
     }
 
     // ── Blake2 ─────────────────────────────────────────────────────────
@@ -518,6 +526,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
 
     /// Verify blob KZG proof. Used by blob transaction validation.
     #[cfg(feature = "c-kzg")]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     fn verify_blob_kzg_proof(
         &self,
         blob: &[u8],
@@ -537,6 +546,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     }
 
     #[cfg(not(feature = "c-kzg"))]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     fn verify_blob_kzg_proof(
         &self,
         blob: &[u8],
@@ -678,6 +688,20 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     }
 }
 
+impl dyn Crypto + '_ {
+    /// Returns `true` iff this trait object refers to one of the process-wide native singletons
+    /// returned by [`crate::native_crypto`] or (with `std`) `native_crypto_arc`.
+    ///
+    /// Compares only the thin data pointer against private, non-zero-sized, interior-mutable
+    /// singleton allocations, so this check runs no user code, does not require `Crypto: 'static`
+    /// (borrowed providers remain supported), does not depend on vtable pointer identity, and
+    /// cannot be forged or forwarded by wrapper providers in safe Rust.
+    #[inline]
+    pub fn is_native_keccak256(&self) -> bool {
+        crate::native::is_native_crypto_ref(self)
+    }
+}
+
 // ── Modexp helper ──────────────────────────────────────────────────────────
 
 /// Pad or truncate modexp result bytes to match the modulus length.
@@ -695,3 +719,34 @@ fn pad_modexp_output(res_bytes: Vec<u8>, modulus_len: usize) -> Result<Vec<u8>, 
 // The BLS12-381 point parse/serialize helpers that backed the portable trait
 // defaults now live in `ethrex-guest-program` alongside the guest `Crypto`
 // providers, so this crate no longer depends on the `bls12_381` git fork.
+
+/// MODEXP over arbitrary-precision integers (the generic path, any operand size).
+#[cfg(feature = "std")]
+pub(crate) fn modexp_arbitrary_precision(
+    base: &[u8],
+    exp: &[u8],
+    modulus: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    use malachite::base::num::arithmetic::traits::ModPow as _;
+    use malachite::base::num::basic::traits::Zero as _;
+    use malachite::{Natural, base::num::conversion::traits::*};
+
+    let base_nat = Natural::from_power_of_2_digits_desc(8u64, base.iter().cloned())
+        .ok_or(CryptoError::InvalidInput("base"))?;
+    let exp_nat = Natural::from_power_of_2_digits_desc(8u64, exp.iter().cloned())
+        .ok_or(CryptoError::InvalidInput("exponent"))?;
+    let mod_nat = Natural::from_power_of_2_digits_desc(8u64, modulus.iter().cloned())
+        .ok_or(CryptoError::InvalidInput("modulus"))?;
+
+    let result = if mod_nat == Natural::ZERO {
+        Natural::ZERO
+    } else if exp_nat == Natural::ZERO {
+        Natural::from(1_u8) % &mod_nat
+    } else {
+        let base_mod = base_nat % &mod_nat;
+        base_mod.mod_pow(&exp_nat, &mod_nat)
+    };
+
+    let res_bytes: Vec<u8> = result.to_power_of_2_digits_desc(8);
+    pad_modexp_output(res_bytes, modulus.len())
+}

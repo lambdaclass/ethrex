@@ -10,10 +10,15 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         build-essential \
         libclang-dev \
         libssl-dev \
+        liburing-dev \
         pkg-config \
         ca-certificates \
         curl \
         git
+
+# Match rust-toolchain.toml (pinned nightly for `nightly-tco` tail-call EVM interpreter).
+RUN rustup toolchain install nightly-2026-11-30 --profile minimal --component rustfmt,clippy \
+    && rustup default nightly-2026-11-30
 
 # Force cargo to fetch git deps via the git CLI instead of libgit2. The bundled
 # libgit2 hangs on some hosts/networks inside containers; the CLI also supports
@@ -47,6 +52,7 @@ COPY --link test ./test
 COPY --link tooling/repl ./tooling/repl
 COPY --link tooling/monitor ./tooling/monitor
 COPY --link tooling/history_validator ./tooling/history_validator
+COPY --link tooling/partial ./tooling/partial
 COPY --link Cargo.toml Cargo.lock ./
 COPY --link .cargo ./.cargo
 
@@ -96,6 +102,7 @@ COPY --link test ./test
 COPY --link tooling/repl ./tooling/repl
 COPY --link tooling/monitor ./tooling/monitor
 COPY --link tooling/history_validator ./tooling/history_validator
+COPY --link tooling/partial ./tooling/partial
 COPY --link Cargo.toml Cargo.lock ./
 COPY --link .cargo ./.cargo
 # Only these subdirs are referenced by include_str!/include_bytes! in workspace
@@ -133,6 +140,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         libssl3 \
+        liburing2 \
         ca-certificates
 
 WORKDIR /usr/local/bin

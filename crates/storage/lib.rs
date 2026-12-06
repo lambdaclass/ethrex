@@ -67,10 +67,16 @@
 pub mod api;
 pub mod backend;
 pub mod block_data_buffer;
+mod canonical_cache;
 pub mod error;
+#[cfg(any(test, feature = "testing"))]
+pub mod failpoint;
+pub mod integrity;
 pub mod journal;
 mod layering;
 pub mod migrations;
+mod recent_headers;
+pub mod reorg_marker;
 pub mod rlp;
 pub mod store;
 pub mod trie;
@@ -79,11 +85,15 @@ pub mod utils;
 pub use api::{CfStats, RocksDbStats};
 pub use layering::apply_prefix;
 pub use store::{
-    AccountUpdatesList, BATCH_COMMIT_THRESHOLD, BackfilledBlock, DB_COMMIT_THRESHOLD, EngineType,
+    AccountUpdatesList, BATCH_COMMIT_THRESHOLD, BackfilledBlock, CONSTRAINED_CODE_CACHE_SIZE,
+    CONSTRAINED_MEMORY_MAX_BYTES, CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, DB_COMMIT_THRESHOLD,
+    EngineType, FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget,
     MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
-    ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT, Store, StoreConfig, UpdateBatch,
-    default_rocksdb_block_cache_size, encode_code, has_valid_db, hash_address, hash_key,
-    read_chain_id_from_db, rocksdb_block_cache_size_for,
+    ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT, StateView, Store, StoreConfig, TrieReadContext,
+    UpdateBatch, code_cache_size_for, default_rocksdb_block_cache_size,
+    detected_memory_limit_bytes, encode_code, flat_state_cache_budget_for, has_valid_db,
+    hash_address, hash_key, read_chain_id_from_db, rocksdb_block_cache_size_beside_flat_state_for,
+    rocksdb_block_cache_size_for,
 };
 
 /// Store Schema Version, must be updated on any breaking change.

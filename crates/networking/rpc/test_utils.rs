@@ -9,12 +9,11 @@ use crate::{
     eth::gas_tip_estimator::GasTipEstimator,
     rpc::{
         AUTHRPC_BODY_READ_TIMEOUT, AUTHRPC_BUDGET_WAIT_TIMEOUT, ClientVersion,
-        DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, NodeData, RpcApiContext, authrpc_router,
-        handle_http_request, start_api, start_block_executor,
+        DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, NodeData, RpcApiContext,
+        authrpc_router, serve_public_body, start_api, start_block_executor,
     },
     utils::RpcNamespace,
 };
-use axum::extract::State;
 use axum_extra::TypedHeader;
 use axum_extra::headers::{Authorization, authorization::Bearer};
 use bytes::Bytes;
@@ -154,11 +153,24 @@ fn eip1559_tx_for_test(nonce: u64) -> Transaction {
         value: 100.into(),
         data: Default::default(),
         access_list: vec![],
-        signature_y_parity: true,
+        signature_y_parity: 1u8.into(),
         signature_r: U256::default(),
         signature_s: U256::default(),
         ..Default::default()
     })
+}
+
+/// A store on the Amsterdam-activated genesis, for tests that need EIP-7928 (BAL) or
+/// EIP-8037 (2D gas) behaviour. Flipping `amsterdam_time` on [`setup_store`]'s genesis is
+/// not enough: that fixture lacks the Amsterdam system predeploys, so the first
+/// pre-execution system call fails with "has no code after deployment".
+pub async fn setup_store_amsterdam() -> Store {
+    let genesis: &str = include_str!("../../../fixtures/genesis/l1-bal.json");
+    let genesis: Genesis = serde_json::from_str(genesis).expect("Fatal: test config is invalid");
+    let mut store =
+        Store::new("test-store", EngineType::InMemory).expect("Fail to create in-memory db test");
+    store.add_initial_state(genesis).await.unwrap();
+    store
 }
 
 pub async fn setup_store() -> Store {
@@ -273,6 +285,7 @@ pub async fn start_test_api() -> tokio::task::JoinHandle<()> {
             ),
             None,
             DEFAULT_BUILDER_GAS_CEIL,
+            DEFAULT_RPC_GAS_CAP,
             String::new(),
             all_namespaces_for_tests(),
             DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE,
@@ -404,14 +417,30 @@ impl Drop for TestContext {
 }
 
 pub async fn default_context_with_storage(storage: Store) -> TestContext {
+    let syncer = Some(Arc::new(dummy_sync_manager().await));
+    let peer_handler = Some(dummy_peer_handler(storage.clone()).await);
+    context_with(storage, syncer, peer_handler)
+}
+
+/// Like [`default_context_with_storage`], without a sync manager or peer handler, for
+/// tests that need neither.
+pub fn context_without_p2p(storage: Store) -> TestContext {
+    context_with(storage, None, None)
+}
+
+fn context_with(
+    storage: Store,
+    syncer: Option<Arc<SyncManager>>,
+    peer_handler: Option<PeerHandler>,
+) -> TestContext {
     let blockchain = Arc::new(Blockchain::for_test_harness(storage.clone()));
     let (block_worker_channel, executor) = start_block_executor(blockchain.clone());
     let context = RpcApiContext {
-        storage: storage.clone(),
-        blockchain: blockchain.clone(),
+        storage,
+        blockchain,
         active_filters: Default::default(),
-        syncer: Some(Arc::new(dummy_sync_manager().await)),
-        peer_handler: Some(dummy_peer_handler(storage).await),
+        syncer,
+        peer_handler,
         node_data: NodeData {
             jwt_secret: Default::default(),
             shared_local_node: example_shared_local_node(),
@@ -428,9 +457,12 @@ pub async fn default_context_with_storage(storage: Store) -> TestContext {
         gas_tip_estimator: Arc::new(TokioMutex::new(GasTipEstimator::new())),
         log_filter_handler: None,
         gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        rpc_gas_cap: DEFAULT_RPC_GAS_CAP,
         block_worker_channel,
         ws: None,
+        log_query_limits: Default::default(),
         allowed_namespaces: Arc::new(all_namespaces_for_tests()),
+        result_cache: Default::default(),
     };
     TestContext {
         context: Some(context),
@@ -469,8 +501,12 @@ pub async fn dummy_peer_handler(store: Store) -> PeerHandler {
 
 /// Creates a dummy RLPx initiator actor for tests
 /// This should only be used in tests
+///
+/// The actor runs on the caller's runtime and ends with it. On a thread of its own it
+/// kept a runtime alive for the rest of the test binary, two per test context, and the
+/// binary then hit the macOS CI runner's per-task thread cap.
 pub async fn dummy_actor(peer_table: PeerTable) -> ActorRef<RLPxInitiator> {
-    RLPxInitiator::spawn_on_thread(dummy_p2p_context(peer_table).await)
+    RLPxInitiator::spawn(dummy_p2p_context(peer_table).await)
 }
 
 /// Creates a dummy P2PContext for tests
@@ -570,10 +606,14 @@ pub async fn spawn_authrpc_server_with_timeouts(
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     let task = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move { stopped.cancelled().await })
-            .await
-            .unwrap()
+        crate::server::serve(
+            listener,
+            router,
+            crate::server::HttpServerConfig::default(),
+            stopped.cancelled_owned(),
+        )
+        .await
+        .unwrap()
     });
     AuthRpcTestServer { addr, stop, task }
 }
@@ -669,10 +709,10 @@ pub async fn read_response(stream: &mut tokio::net::TcpStream) -> (u16, String) 
 /// Drive the public HTTP RPC handler without needing axum extractor types at
 /// the call site.
 pub async fn call_http(context: &RpcApiContext, body: String) -> Value {
-    handle_http_request(State(context.clone()), body)
+    let response = serve_public_body(context, serde_json::from_str(&body))
         .await
-        .expect("handle_http_request should not return a status code error")
-        .0
+        .into_vec();
+    serde_json::from_slice(&response).expect("the public HTTP handler answers with JSON")
 }
 
 // ── eth/72 (EIP-8070) internal-fn shims ─────────────────────────────────────

@@ -10,11 +10,16 @@ use ethrex_common::{
 };
 use ethrex_crypto::NativeCrypto;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 
-use crate::utils::RpcErr;
+use crate::{
+    types::flat::{FlatFields, HexU64},
+    utils::RpcErr,
+};
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Serialized by hand, with the fields of its parts written inline as the parts write them
+/// (see [`FlatFields`]); deserialized with them flattened.
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcReceipt {
     #[serde(flatten)]
@@ -42,6 +47,38 @@ pub struct RpcFrameReceipt {
     pub logs: Vec<RpcLogInfo>,
 }
 
+impl Serialize for RpcReceipt {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let RpcReceipt {
+            receipt,
+            logs,
+            tx_info,
+            block_info,
+            payer,
+            frame_receipts,
+        } = self;
+        // type, status, cumulativeGasUsed, logsBloom, logs, the seven transaction fields,
+        // blockHash and blockNumber, then those written only when present.
+        let fields = 14
+            + usize::from(tx_info.blob_gas_price.is_some())
+            + usize::from(tx_info.blob_gas_used.is_some())
+            + usize::from(payer.is_some())
+            + usize::from(frame_receipts.is_some());
+        let mut map = serializer.serialize_map(Some(fields))?;
+        receipt.serialize(FlatFields(&mut map))?;
+        map.serialize_entry("logs", logs)?;
+        tx_info.serialize(FlatFields(&mut map))?;
+        block_info.serialize(FlatFields(&mut map))?;
+        if let Some(payer) = payer {
+            map.serialize_entry("payer", payer)?;
+        }
+        if let Some(frame_receipts) = frame_receipts {
+            map.serialize_entry("frameReceipts", frame_receipts)?;
+        }
+        map.end()
+    }
+}
+
 impl From<FrameReceipt> for RpcFrameReceipt {
     fn from(fr: FrameReceipt) -> Self {
         Self {
@@ -60,25 +97,34 @@ impl RpcReceipt {
         init_log_index: u64,
         block_timestamp: u64,
     ) -> Self {
-        let mut logs = vec![];
+        let Receipt {
+            tx_type,
+            succeeded,
+            cumulative_gas_used,
+            logs,
+            payer,
+            frame_receipts,
+        } = receipt;
+        // As `RpcReceiptInfo::from`, which would need the logs the receipt hands over below.
+        let receipt = RpcReceiptInfo {
+            tx_type,
+            status: succeeded,
+            cumulative_gas_used,
+            logs_bloom: bloom_from_logs(&logs, &ethrex_crypto::NativeCrypto),
+        };
         let mut log_index = init_log_index;
-        for log in receipt.logs.clone() {
-            logs.push(RpcLog::new(
-                log,
-                log_index,
-                &tx_info,
-                &block_info,
-                block_timestamp,
-            ));
-            log_index += 1;
-        }
-        let payer = receipt.payer;
-        let frame_receipts = receipt
-            .frame_receipts
-            .clone()
-            .map(|frs| frs.into_iter().map(RpcFrameReceipt::from).collect());
+        let logs = logs
+            .into_iter()
+            .map(|log| {
+                let log = RpcLog::new(log, log_index, &tx_info, &block_info, block_timestamp);
+                log_index += 1;
+                log
+            })
+            .collect();
+        let frame_receipts =
+            frame_receipts.map(|frs| frs.into_iter().map(RpcFrameReceipt::from).collect());
         Self {
-            receipt: receipt.into(),
+            receipt,
             logs,
             tx_info,
             block_info,
@@ -111,7 +157,9 @@ impl From<Receipt> for RpcReceiptInfo {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+/// Serialized by hand, with the fields of its [`RpcLogInfo`] written inline as it writes
+/// them (see [`FlatFields`]); deserialized with them flattened.
+#[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcLog {
     #[serde(flatten)]
@@ -137,6 +185,32 @@ pub struct RpcLog {
     /// omits it must still decode rather than fail the whole response.
     #[serde(with = "serde_utils::u64::hex_str", default)]
     pub block_timestamp: u64,
+}
+
+impl Serialize for RpcLog {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let RpcLog {
+            log,
+            log_index,
+            removed,
+            transaction_hash,
+            transaction_index,
+            block_hash,
+            block_number,
+            block_timestamp,
+        } = self;
+        // address, topics, data, then the seven fields of the log's place in the chain.
+        let mut map = serializer.serialize_map(Some(10))?;
+        log.serialize(FlatFields(&mut map))?;
+        map.serialize_entry("logIndex", &HexU64(*log_index))?;
+        map.serialize_entry("removed", removed)?;
+        map.serialize_entry("transactionHash", transaction_hash)?;
+        map.serialize_entry("transactionIndex", &HexU64(*transaction_index))?;
+        map.serialize_entry("blockHash", block_hash)?;
+        map.serialize_entry("blockNumber", &HexU64(*block_number))?;
+        map.serialize_entry("blockTimestamp", &HexU64(*block_timestamp))?;
+        map.end()
+    }
 }
 
 impl RpcLog {
@@ -230,9 +304,29 @@ impl RpcReceiptTxInfo {
         block_blob_gas_price: u64,
         base_fee_per_gas: Option<u64>,
     ) -> Result<Self, RpcErr> {
+        let transaction_hash = transaction.hash(&NativeCrypto);
+        Self::from_transaction_with_hash(
+            transaction,
+            transaction_hash,
+            index,
+            gas_used,
+            block_blob_gas_price,
+            base_fee_per_gas,
+        )
+    }
+
+    /// [`Self::from_transaction`] for a caller that already knows the transaction's hash,
+    /// which must be `transaction`'s.
+    pub fn from_transaction_with_hash(
+        transaction: Transaction,
+        transaction_hash: H256,
+        index: u64,
+        gas_used: u64,
+        block_blob_gas_price: u64,
+        base_fee_per_gas: Option<u64>,
+    ) -> Result<Self, RpcErr> {
         let nonce = transaction.nonce();
         let from = transaction.sender(&NativeCrypto)?;
-        let transaction_hash = transaction.hash(&NativeCrypto);
         let effective_gas_price =
             u64::try_from(transaction.effective_gas_price(base_fee_per_gas).ok_or(
                 RpcErr::Internal("Could not get effective gas price from tx".into()),
@@ -391,5 +485,187 @@ mod tests {
         assert_eq!(info.from, sender);
         assert_eq!(info.to, None);
         assert_eq!(info.contract_address, None);
+    }
+
+    /// The receipt as it serialized when derived with its parts flattened: the oracle its
+    /// hand-written serialization must match byte for byte.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FlattenedReceipt<'a> {
+        #[serde(flatten)]
+        receipt: &'a RpcReceiptInfo,
+        logs: Vec<FlattenedLog<'a>>,
+        #[serde(flatten)]
+        tx_info: &'a RpcReceiptTxInfo,
+        #[serde(flatten)]
+        block_info: &'a RpcReceiptBlockInfo,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payer: Option<Address>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        frame_receipts: Option<&'a Vec<RpcFrameReceipt>>,
+    }
+
+    /// The log as it serialized when derived with its address, topics and data flattened.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FlattenedLog<'a> {
+        #[serde(flatten)]
+        log: &'a RpcLogInfo,
+        #[serde(with = "serde_utils::u64::hex_str")]
+        log_index: u64,
+        removed: bool,
+        transaction_hash: H256,
+        #[serde(with = "serde_utils::u64::hex_str")]
+        transaction_index: u64,
+        block_hash: BlockHash,
+        #[serde(with = "serde_utils::u64::hex_str")]
+        block_number: BlockNumber,
+        #[serde(with = "serde_utils::u64::hex_str")]
+        block_timestamp: u64,
+    }
+
+    impl<'a> From<&'a RpcLog> for FlattenedLog<'a> {
+        fn from(log: &'a RpcLog) -> Self {
+            Self {
+                log: &log.log,
+                log_index: log.log_index,
+                removed: log.removed,
+                transaction_hash: log.transaction_hash,
+                transaction_index: log.transaction_index,
+                block_hash: log.block_hash,
+                block_number: log.block_number,
+                block_timestamp: log.block_timestamp,
+            }
+        }
+    }
+
+    impl<'a> From<&'a RpcReceipt> for FlattenedReceipt<'a> {
+        fn from(receipt: &'a RpcReceipt) -> Self {
+            Self {
+                receipt: &receipt.receipt,
+                logs: receipt.logs.iter().map(FlattenedLog::from).collect(),
+                tx_info: &receipt.tx_info,
+                block_info: &receipt.block_info,
+                payer: receipt.payer,
+                frame_receipts: receipt.frame_receipts.as_ref(),
+            }
+        }
+    }
+
+    fn log(seed: u8, topics: usize, data: &'static [u8]) -> Log {
+        Log {
+            address: Address::repeat_byte(seed),
+            topics: (0..topics)
+                .map(|topic| H256::repeat_byte(seed.wrapping_add(topic as u8)))
+                .collect(),
+            data: Bytes::from_static(data),
+        }
+    }
+
+    /// Receipts of every transaction type, failed and succeeded, with no, one and several
+    /// logs, with and without each field written only when present.
+    fn receipts() -> Vec<RpcReceipt> {
+        let tx_types = [
+            TxType::Legacy,
+            TxType::EIP2930,
+            TxType::EIP1559,
+            TxType::EIP4844,
+            TxType::EIP7702,
+            TxType::Privileged,
+            TxType::FeeToken,
+            TxType::Frame,
+        ];
+        let mut receipts = Vec::new();
+        for (index, tx_type) in tx_types.into_iter().enumerate() {
+            for logs in [
+                vec![],
+                vec![log(1, 0, b"")],
+                vec![log(2, 4, b"\x00\xff"), log(3, 1, b"a")],
+            ] {
+                for succeeded in [false, true] {
+                    let is_blob = tx_type == TxType::EIP4844;
+                    let is_frame = tx_type == TxType::Frame;
+                    let creates = index % 2 == 0;
+                    receipts.push(RpcReceipt::new(
+                        Receipt {
+                            tx_type,
+                            succeeded,
+                            cumulative_gas_used: 21_000 * (index as u64 + 1),
+                            logs: logs.clone(),
+                            payer: is_frame.then(|| Address::repeat_byte(0x9a)),
+                            frame_receipts: is_frame.then(|| {
+                                vec![
+                                    FrameReceipt {
+                                        status: 1,
+                                        gas_used: 7,
+                                        logs: vec![log(4, 2, b"frame")],
+                                    },
+                                    FrameReceipt {
+                                        status: 3,
+                                        gas_used: 0,
+                                        logs: vec![],
+                                    },
+                                ]
+                            }),
+                        },
+                        RpcReceiptTxInfo {
+                            transaction_hash: H256::repeat_byte(0x11),
+                            transaction_index: index as u64,
+                            from: Address::repeat_byte(0x22),
+                            to: (!creates).then(|| Address::repeat_byte(0x33)),
+                            contract_address: creates.then(|| Address::repeat_byte(0x44)),
+                            gas_used: 21_000,
+                            effective_gas_price: 1_000_000_007,
+                            blob_gas_price: is_blob.then_some(3),
+                            blob_gas_used: is_blob.then_some(131_072),
+                        },
+                        RpcReceiptBlockInfo {
+                            block_hash: BlockHash::repeat_byte(0x55),
+                            block_number: 0x1234_5678,
+                        },
+                        index as u64 * 3,
+                        1_786_901_200,
+                    ));
+                }
+            }
+        }
+        receipts
+    }
+
+    /// Every receipt SHALL serialize byte for byte as it did with its parts flattened, and
+    /// SHALL deserialize back to a receipt that serializes to the same bytes.
+    #[test]
+    fn receipts_serialize_as_with_their_parts_flattened() {
+        for receipt in receipts() {
+            let written = serde_json::to_vec(&receipt).unwrap();
+            let expected = serde_json::to_vec(&FlattenedReceipt::from(&receipt)).unwrap();
+            assert_eq!(
+                String::from_utf8(written.clone()).unwrap(),
+                String::from_utf8(expected).unwrap()
+            );
+            let read: RpcReceipt = serde_json::from_slice(&written).unwrap();
+            assert_eq!(serde_json::to_vec(&read).unwrap(), written);
+        }
+    }
+
+    /// Every log SHALL serialize byte for byte as it did with its address, topics and data
+    /// flattened, also inside a JSON tree.
+    #[test]
+    fn logs_serialize_as_with_their_info_flattened() {
+        for receipt in receipts() {
+            for log in &receipt.logs {
+                let written = serde_json::to_vec(log).unwrap();
+                assert_eq!(
+                    written,
+                    serde_json::to_vec(&FlattenedLog::from(log)).unwrap()
+                );
+                assert_eq!(
+                    serde_json::to_value(log).unwrap(),
+                    serde_json::to_value(FlattenedLog::from(log)).unwrap()
+                );
+                let read: RpcLog = serde_json::from_slice(&written).unwrap();
+                assert_eq!(serde_json::to_vec(&read).unwrap(), written);
+            }
+        }
     }
 }

@@ -62,6 +62,9 @@ pub fn raise_fd_limit() -> Result<Outcome, Error> {
     use std::mem::size_of_val;
     use std::ptr::null_mut;
 
+    // SAFETY: `sysctl`, `getrlimit` and `setrlimit` get pointers to live locals of the
+    // types and sizes they expect (`mib` holds the 2 names passed, `size` is the size of
+    // `maxfiles`), and keep none of them after returning.
     unsafe {
         static CTL_KERN: libc::c_int = 1;
         static KERN_MAXFILESPERPROC: libc::c_int = 29;
@@ -75,7 +78,7 @@ pub fn raise_fd_limit() -> Result<Outcome, Error> {
         let mut maxfiles: libc::c_int = 0;
         let mut size: libc::size_t = size_of_val(&maxfiles) as libc::size_t;
         if libc::sysctl(
-            &mut mib[0],
+            mib.as_mut_ptr(),
             2,
             &mut maxfiles as *mut _ as *mut _,
             &mut size,
@@ -124,6 +127,8 @@ pub fn raise_fd_limit() -> Result<Outcome, Error> {
 pub fn raise_fd_limit() -> Result<Outcome, Error> {
     use std::io;
 
+    // SAFETY: `getrlimit` and `setrlimit` get pointers to a live local `rlimit` and
+    // keep none of them after returning.
     unsafe {
         // Fetch the current resource limits
         let mut rlim = libc::rlimit {

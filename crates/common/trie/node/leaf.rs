@@ -48,6 +48,86 @@ impl LeafNode {
         }
     }
 
+    #[inline]
+    pub(crate) fn get_slice(&self, remaining: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
+        if self.partial.as_ref() == remaining {
+            Ok(Some(self.value.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Zero-allocation slice-cursor variant of [`insert`](Self::insert) for the hot existing-leaf update path.
+    pub(crate) fn insert_slice(
+        &mut self,
+        remaining: &[u8],
+        value: ValueOrHash,
+    ) -> Result<Option<Node>, TrieError> {
+        if self.partial.as_ref() == remaining {
+            match value {
+                ValueOrHash::Value(value) => self.value = value,
+                ValueOrHash::Hash(_) => {
+                    return Err(TrieError::Verify(
+                        "attempt to override proof node with external hash".to_string(),
+                    ));
+                }
+            }
+            return Ok(None);
+        }
+        let match_index = Nibbles::count_common_prefix_slices(remaining, self.partial.as_ref());
+        let self_choice_idx = self.partial.at(match_index);
+        let new_leaf_choice_idx = usize::from(remaining[match_index]);
+        self.partial = self.partial.offset(match_index + 1);
+
+        let branch_node = if self_choice_idx == 16 {
+            let mut choices = BranchNode::EMPTY_CHOICES;
+            choices[new_leaf_choice_idx] = match value {
+                ValueOrHash::Value(value) => Node::from(LeafNode::new(
+                    Nibbles::from_hex(remaining[match_index + 1..].to_vec()),
+                    value,
+                ))
+                .into(),
+                ValueOrHash::Hash(hash) => hash.into(),
+            };
+            BranchNode::new_with_value(choices, mem::take(&mut self.value))
+        } else if new_leaf_choice_idx == 16 {
+            let mut choices = BranchNode::EMPTY_CHOICES;
+            let child: Node = self.take().into();
+            choices[self_choice_idx] = child.into();
+            BranchNode::new_with_value(
+                choices,
+                match value {
+                    ValueOrHash::Value(value) => value,
+                    ValueOrHash::Hash(_) => todo!("handle override case (error?)"),
+                },
+            )
+        } else {
+            let mut choices = BranchNode::EMPTY_CHOICES;
+            choices[new_leaf_choice_idx] = match value {
+                ValueOrHash::Value(value) => Node::from(LeafNode::new(
+                    Nibbles::from_hex(remaining[match_index + 1..].to_vec()),
+                    value,
+                ))
+                .into(),
+                ValueOrHash::Hash(hash) => hash.into(),
+            };
+            let child: Node = self.take().into();
+            choices[self_choice_idx] = child.into();
+            BranchNode::new(choices)
+        };
+
+        let final_node = if match_index == 0 {
+            branch_node.into()
+        } else {
+            ExtensionNode::new(
+                Nibbles::from_hex(remaining[..match_index].to_vec()),
+                Node::from(branch_node).into(),
+            )
+            .into()
+        };
+        Ok(Some(final_node))
+    }
+
     /// Stores the received value and returns the new root of the subtrie previously consisting of self
     pub fn insert(&mut self, path: Nibbles, value: ValueOrHash) -> Result<Option<Node>, TrieError> {
         /* Possible flow paths:
@@ -141,14 +221,18 @@ impl LeafNode {
     }
 
     /// Computes the node's hash
-    pub fn compute_hash(&self, crypto: &dyn Crypto) -> NodeHash {
+    pub fn compute_hash(&self, crypto: &(impl Crypto + ?Sized)) -> NodeHash {
         self.compute_hash_no_alloc(&mut vec![], crypto)
     }
 
     /// Computes the node's hash, using the provided buffer
-    pub fn compute_hash_no_alloc(&self, buf: &mut Vec<u8>, crypto: &dyn Crypto) -> NodeHash {
+    pub fn compute_hash_no_alloc(
+        &self,
+        buf: &mut Vec<u8>,
+        crypto: &(impl Crypto + ?Sized),
+    ) -> NodeHash {
         buf.clear();
-        self.encode(buf);
+        self.encode_into_vec(buf);
         let hash = NodeHash::from_encoded(buf, crypto);
         buf.clear();
         hash

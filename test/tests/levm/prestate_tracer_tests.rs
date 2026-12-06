@@ -25,7 +25,7 @@ fn call_contract_tx(contract: Address, sender: Address, slot: H256, nonce: u64) 
         value: U256::zero(),
         data: Bytes::from(slot.0.to_vec()),
         access_list: vec![],
-        signature_y_parity: false,
+        signature_y_parity: 0u8.into(),
         signature_r: U256::one(),
         signature_s: U256::one(),
         inner_hash: OnceCell::new(),
@@ -35,6 +35,7 @@ fn call_contract_tx(contract: Address, sender: Address, slot: H256, nonce: u64) 
             cell
         },
         cached_canonical: OnceCell::new(),
+        verified_digest: Default::default(),
     };
     Transaction::EIP1559Transaction(tx)
 }
@@ -393,7 +394,7 @@ fn prestate_diff_includes_created_account() {
             value: U256::zero(),
             data: Bytes::new(),
             access_list: vec![],
-            signature_y_parity: false,
+            signature_y_parity: 0u8.into(),
             signature_r: U256::one(),
             signature_s: U256::one(),
             inner_hash: OnceCell::new(),
@@ -403,6 +404,7 @@ fn prestate_diff_includes_created_account() {
                 cell
             },
             cached_canonical: OnceCell::new(),
+            verified_digest: Default::default(),
         };
         Transaction::EIP1559Transaction(inner)
     };
@@ -921,7 +923,7 @@ fn prestate_diff_post_emits_only_changed_fields() {
             value: U256::one(),
             data: Bytes::from(dummy_slot.0.to_vec()),
             access_list: vec![],
-            signature_y_parity: false,
+            signature_y_parity: 0u8.into(),
             signature_r: U256::one(),
             signature_s: U256::one(),
             inner_hash: OnceCell::new(),
@@ -931,6 +933,7 @@ fn prestate_diff_post_emits_only_changed_fields() {
                 cell
             },
             cached_canonical: OnceCell::new(),
+            verified_digest: Default::default(),
         };
         Transaction::EIP1559Transaction(inner)
     };
