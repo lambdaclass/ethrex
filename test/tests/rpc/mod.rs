@@ -6,6 +6,7 @@ mod context_teardown_tests;
 mod create_access_list_tests;
 mod estimate_gas_tests;
 mod eth72_engine_tests;
+mod fork_choice_in_flight_tests;
 mod fork_choice_tests;
 mod get_block_by_hash_tests;
 mod http_batch_tests;

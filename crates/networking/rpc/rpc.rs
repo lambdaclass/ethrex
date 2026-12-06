@@ -301,12 +301,17 @@ impl AuthRpcClassifierGate {
 
 /// Hands blocks to the block executor thread, and tracks the ones being executed so a
 /// re-sent `engine_newPayload` waits for the running execution instead of queueing its
-/// block again.
+/// block again, and an `engine_forkchoiceUpdated` naming the block waits for it instead
+/// of missing it.
 #[derive(Clone)]
 pub struct BlockWorkerChannel {
     sender: UnboundedSender<BlockWorkerMessage>,
     in_flight: Arc<InFlightPayloads>,
     classifier_gate: AuthRpcClassifierGate,
+    /// Held by each `engine_forkchoiceUpdated` until it has applied and registered the
+    /// payload build it starts, so updates are applied one at a time, in the order they
+    /// arrive.
+    fcu_lock: Arc<TokioMutex<()>>,
 }
 
 impl BlockWorkerChannel {
@@ -327,6 +332,10 @@ impl BlockWorkerChannel {
 
     pub(crate) fn classifier_gate(&self) -> &AuthRpcClassifierGate {
         &self.classifier_gate
+    }
+
+    pub(crate) fn fcu_lock(&self) -> &Arc<TokioMutex<()>> {
+        &self.fcu_lock
     }
 }
 
@@ -771,6 +780,7 @@ pub fn start_block_executor(
         sender: block_worker_channel,
         in_flight: Arc::default(),
         classifier_gate: AuthRpcClassifierGate::new(),
+        fcu_lock: Arc::default(),
     };
     (block_worker_channel, executor)
 }
