@@ -47,10 +47,11 @@ pub type SeededHashSet<K> = std::collections::HashSet<K, SeededState>;
 pub struct SeededState(foldhash::quality::RandomState);
 
 /// Under Spawned's deterministic simulator (`--cfg spawned_sim`) every map hashes with one
-/// fixed seed. A per-map seed comes from a process-wide counter, so tests running side by
-/// side in one process would give each other's maps different seeds, and a map's iteration
-/// order (which reaches the transactions a broadcast sends, for one) would change from run to
-/// run of the same simulated seed. Simulator builds never face crafted keys.
+/// fixed seed. foldhash seeds each map from a process seed, stack addresses and
+/// thread-local state, so a map's iteration order (which reaches the transactions a
+/// broadcast sends, for one) could change between two runs of the same simulated seed,
+/// as it did when the simulator tests ran side by side. Simulator builds never face
+/// crafted keys.
 #[cfg(spawned_sim)]
 #[derive(Clone, Debug, Default)]
 pub struct SeededState(foldhash::quality::FixedState);
