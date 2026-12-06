@@ -146,12 +146,12 @@ impl Decoder for RLPxCodec {
         let mac_aes_cipher = Aes256Enc::new_from_slice(&self.mac_key.0)?;
 
         // Receive the message's frame header
-        if src.len() < 32 {
+        let Some(received_header) = src.get(..32) else {
             // Not enough data to read the frame header.
             return Ok(None);
-        }
+        };
         let mut frame_header = [0; 32];
-        frame_header.copy_from_slice(&src[..32]);
+        frame_header.copy_from_slice(received_header);
 
         // Both are padded to the block's size (16 bytes)
         let (header_ciphertext, header_mac) =
@@ -193,13 +193,12 @@ impl Decoder for RLPxCodec {
         let mut temp_ingress_aes = self.ingress_aes.clone();
         temp_ingress_aes.try_apply_keystream(header_text)?;
 
-        if header_text.len() < 3 {
+        let [size_0, size_1, size_2, ..] = *header_text else {
             return Err(PeerConnectionError::CryptographyError(
                 "Invalid header text length".to_owned(),
             ));
-        }
-
-        let frame_size = u32::from_be_bytes([0, header_text[0], header_text[1], header_text[2]]);
+        };
+        let frame_size = u32::from_be_bytes([0, size_0, size_1, size_2]);
 
         let padded_size = frame_size.next_multiple_of(16);
 
@@ -209,14 +208,20 @@ impl Decoder for RLPxCodec {
             return Err(PeerConnectionError::InvalidMessageLength);
         }
 
-        let total_message_size = (32 + padded_size + 16) as usize;
+        let (Ok(frame_size), Ok(padded_size)) =
+            (usize::try_from(frame_size), usize::try_from(padded_size))
+        else {
+            return Err(PeerConnectionError::InvalidMessageLength);
+        };
+        // header || frame || frame-mac
+        let total_message_size = padded_size.saturating_add(32 + 16);
 
         if src.len() < total_message_size {
             // The full string has not yet arrived.
             //
             // We reserve more space in the buffer. This is not strictly
             // necessary, but is a good idea performance-wise.
-            src.reserve(total_message_size - src.len());
+            src.reserve(total_message_size.saturating_sub(src.len()));
 
             // We inform the Framed that we need more bytes to form the next
             // frame.
@@ -238,10 +243,10 @@ impl Decoder for RLPxCodec {
         self.ingress_aes = temp_ingress_aes;
 
         let (frame_ciphertext, frame_mac) = frame_data
-            .split_at_mut_checked(padded_size as usize)
+            .split_at_mut_checked(padded_size)
             .ok_or_else(|| {
-            PeerConnectionError::CryptographyError("Invalid frame data length".to_owned())
-        })?;
+                PeerConnectionError::CryptographyError("Invalid frame data length".to_owned())
+            })?;
 
         // check MAC
         self.ingress_mac.update(&frame_ciphertext);
@@ -263,11 +268,12 @@ impl Decoder for RLPxCodec {
         // decrypt frame
         self.ingress_aes.try_apply_keystream(frame_ciphertext)?;
 
-        let (frame_data, _padding) = frame_ciphertext
-            .split_at_checked(frame_size as usize)
-            .ok_or_else(|| {
-                PeerConnectionError::CryptographyError("Invalid frame size".to_owned())
-            })?;
+        let (frame_data, _padding) =
+            frame_ciphertext
+                .split_at_checked(frame_size)
+                .ok_or_else(|| {
+                    PeerConnectionError::CryptographyError("Invalid frame size".to_owned())
+                })?;
 
         let (msg_id, msg_data): (u8, _) = RLPDecode::decode_unfinished(frame_data)?;
         let eth_ver = *self
@@ -320,7 +326,7 @@ impl Encoder<rlpx::Message> for RLPxCodec {
 
         // The frame header carries the size in 3 bytes, and peers reject frames above
         // MAX_MESSAGE_SIZE: refuse to send one rather than announce a truncated size.
-        if frame_data.len() > MAX_MESSAGE_SIZE as usize {
+        if u32::try_from(frame_data.len()).map_or(true, |len| len > MAX_MESSAGE_SIZE) {
             return Err(PeerConnectionError::InvalidMessageLength);
         }
 

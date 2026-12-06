@@ -99,6 +99,7 @@ fn create_parent(current_node: &CenterSide, closest_nibbles: &Nibbles) -> StackE
 /// This function modifies a parent element to include the `current_node` element, and
 /// then adds the `current_node` to the write queue.
 /// When adding the current_node to the write queue we create an extension if needed
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
 fn add_current_to_parent_and_write_queue(
     nodes_to_write: &mut Vec<(Nibbles, Node)>,
     current_node: &CenterSide,
@@ -164,6 +165,7 @@ fn flush_nodes_to_write(
 /// To limit the amount of memory this function can use, we use a crossbeam multiproducer
 /// multiconsumer queue, which gives the function a buffer to write nodes into before
 /// flushing to the db.
+#[allow(clippy::as_conversions, clippy::expect_used, clippy::unwrap_used)]
 pub fn trie_from_sorted_accounts<'scope, T>(
     db: &'scope dyn TrieDB,
     data_iter: &mut T,
@@ -341,6 +343,7 @@ where
 
 /// Wrapper function for `trie_from_sorted_accounts` that handles concurrency
 /// and memory limits
+#[allow(clippy::as_conversions)]
 pub fn trie_from_sorted_accounts_wrap<T>(
     db: &dyn TrieDB,
     accounts_iter: &mut T,

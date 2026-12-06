@@ -69,6 +69,7 @@ pub struct Discv5State {
 }
 
 impl Default for Discv5State {
+    #[allow(clippy::expect_used)]
     fn default() -> Self {
         Self {
             counter: 0,
@@ -102,6 +103,7 @@ impl Discv5State {
     }
 
     /// Remove stale entries from pending caches.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn cleanup_stale_entries(&mut self) {
         let now = Instant::now();
 

@@ -11,6 +11,16 @@
 //! Only compiled with the `fuzzing` feature. The keys are hard-coded: never enable it in a
 //! node build.
 
+// Test support, compiled only with the `fuzzing` feature: like test code, it may panic on
+// states its own fixed inputs rule out.
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
 use bytes::BufMut;
 use ethrex_common::{H256, H512};
 use secp256k1::{PublicKey, SecretKey};

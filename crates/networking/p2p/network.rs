@@ -296,6 +296,7 @@ impl PhaseCounters {
     }
 }
 
+#[allow(clippy::as_conversions)]
 pub async fn periodically_show_peer_stats_during_syncing(
     blockchain: Arc<Blockchain>,
     peer_table: &PeerTable,
@@ -596,6 +597,7 @@ async fn phase_metrics(step: CurrentStepValue, phase_start: &PhaseCounters) -> S
 /// Interval in seconds between progress updates
 const PROGRESS_INTERVAL_SECS: u64 = 30;
 
+#[allow(clippy::as_conversions)]
 async fn log_phase_progress(
     step: CurrentStepValue,
     phase_elapsed: Duration,
@@ -763,6 +765,7 @@ async fn log_phase_progress(
 /// Push snap sync progress to Prometheus gauges (from METRICS atomics).
 /// Called each polling cycle. Rates are NOT computed here — use rate() in Grafana.
 #[cfg(feature = "metrics")]
+#[allow(clippy::as_conversions)]
 fn push_sync_prometheus_metrics(step: CurrentStepValue) {
     use ethrex_metrics::sync::METRICS_SYNC;
     use std::sync::atomic::Ordering::Relaxed;
@@ -832,6 +835,7 @@ fn push_sync_prometheus_metrics(step: CurrentStepValue) {
     }
 }
 
+#[allow(clippy::as_conversions)]
 fn progress_bar(percentage: f64, width: usize) -> String {
     let clamped_percentage = percentage.clamp(0.0, 100.0);
     let filled = ((clamped_percentage / 100.0) * width as f64) as usize;
