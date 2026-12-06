@@ -4,11 +4,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::{
+    cache::{RpcResultCache, TxLocation},
     eth::block,
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
-        block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
+        block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag},
         receipt::RpcReceipt,
         transaction::{RpcTransaction, SendRawTransactionRequest},
     },
@@ -283,19 +284,35 @@ impl RawRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
     /// [`TypedRpcHandler::handle_typed`]'s transaction serialized, kept by its block's hash
     /// and its index. A transaction not found by the canonical hash and index is answered
     /// as `handle_typed` answers it, pruned history included.
+    ///
+    /// A kept transaction of a block whose number is known without reading the database is
+    /// answered before any await; any other is answered in a boxed future, so a kept one is
+    /// answered without allocating it.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!(
             "Requested transaction at index: {} of block with number: {}",
             self.transaction_index, self.block,
         );
-        if let Some(number) = self.block.resolve_block_number(&context.storage).await?
+        if let Some(number) = self.block.number_in_memory(&context.storage)
             && let Some(block_hash) = context.storage.get_canonical_block_hash_sync(number)?
-            && let Some(json) =
-                serialized_transaction(&context, number, block_hash, self.transaction_index).await?
+            && let Some(json) = context
+                .result_cache
+                .cached_transaction(&block_hash, self.transaction_index)
         {
             return Ok(RpcOutput::Raw(json));
         }
-        RpcOutput::serialize(&self.handle_typed(context).await?)
+        Box::pin(async move {
+            if let Some(number) = self.block.resolve_block_number(&context.storage).await?
+                && let Some(block_hash) = context.storage.get_canonical_block_hash_sync(number)?
+                && let Some(json) =
+                    serialized_transaction(&context, number, block_hash, self.transaction_index)
+                        .await?
+            {
+                return Ok(RpcOutput::Raw(json));
+            }
+            RpcOutput::serialize(&self.handle_typed(context).await?)
+        })
+        .await
     }
 }
 
@@ -425,20 +442,39 @@ impl RawRpcHandler for GetTransactionByBlockHashAndIndexRequest {
     /// kept by that hash and the index; any other hash, or a transaction not found that
     /// way, is answered as `handle_typed` answers it, never kept, since that reads the
     /// canonical block at the hash's height, which a reorg can change.
+    ///
+    /// A kept transaction is answered before any await; any other is answered in a boxed
+    /// future, so a kept one is answered without allocating it.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!(
             "Requested transaction at index: {} of block with hash: {:#x}",
             self.transaction_index, self.block,
         );
         let storage = &context.storage;
-        if let Some(number) = storage.get_block_number_sync(self.block)?
-            && storage.get_canonical_block_hash_sync(number)? == Some(self.block)
-            && let Some(json) =
-                serialized_transaction(&context, number, self.block, self.transaction_index).await?
+        let canonical_number = match storage.get_block_number_sync(self.block)? {
+            Some(number) if storage.get_canonical_block_hash_sync(number)? == Some(self.block) => {
+                Some(number)
+            }
+            _ => None,
+        };
+        if canonical_number.is_some()
+            && let Some(json) = context
+                .result_cache
+                .cached_transaction(&self.block, self.transaction_index)
         {
             return Ok(RpcOutput::Raw(json));
         }
-        RpcOutput::serialize(&self.handle_typed(context).await?)
+        Box::pin(async move {
+            if let Some(number) = canonical_number
+                && let Some(json) =
+                    serialized_transaction(&context, number, self.block, self.transaction_index)
+                        .await?
+            {
+                return Ok(RpcOutput::Raw(json));
+            }
+            RpcOutput::serialize(&self.handle_typed(context).await?)
+        })
+        .await
     }
 }
 
@@ -504,16 +540,20 @@ impl TypedRpcHandler for GetTransactionByHashRequest {
 
 impl RawRpcHandler for GetTransactionByHashRequest {
     /// [`TypedRpcHandler::handle_typed`]'s transaction serialized: one in a canonical block
-    /// is found without leaving the async worker and answered from the result cache, or
-    /// read, built and kept there; a pending one is answered from the mempool, never kept.
+    /// is found without leaving the async worker and answered from the result cache before
+    /// any await, or read, built and kept there in a boxed future, so a kept one is
+    /// answered without allocating it; a pending one is answered from the mempool, never
+    /// kept.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!(
             "Requested transaction with hash: {:#x}",
             self.transaction_hash,
         );
-        let Some((number, block_hash, index)) = context
-            .storage
-            .get_transaction_location_sync(self.transaction_hash)?
+        let Some((number, block_hash, index)) = resolve_tx_location_cached(
+            &context.storage,
+            &context.result_cache,
+            self.transaction_hash,
+        )?
         else {
             let transaction = context
                 .blockchain
@@ -523,11 +563,20 @@ impl RawRpcHandler for GetTransactionByHashRequest {
                 .transpose()?;
             return RpcOutput::serialize(&transaction);
         };
-        let json = serialized_transaction(&context, number, block_hash, index as usize).await?;
-        Ok(json.map_or_else(
-            || RpcOutput::Raw(Bytes::from_static(b"null")),
-            RpcOutput::Raw,
-        ))
+        if let Some(json) = context
+            .result_cache
+            .cached_transaction(&block_hash, index as usize)
+        {
+            return Ok(RpcOutput::Raw(json));
+        }
+        Box::pin(async move {
+            let json = serialized_transaction(&context, number, block_hash, index as usize).await?;
+            Ok(json.map_or_else(
+                || RpcOutput::Raw(Bytes::from_static(b"null")),
+                RpcOutput::Raw,
+            ))
+        })
+        .await
     }
 }
 
@@ -573,29 +622,91 @@ impl TypedRpcHandler for GetTransactionReceiptRequest {
 }
 
 impl RawRpcHandler for GetTransactionReceiptRequest {
+    /// [`TypedRpcHandler::handle_typed`]'s receipt serialized. A transaction whose location
+    /// and receipt are kept is answered from memory before any await: the receipt as a
+    /// slice of its block's receipts if those are kept, else on its own; any other is read
+    /// and built, its receipt kept on its own, in a boxed future, so a kept receipt is
+    /// answered without allocating that future.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
-        let storage = &context.storage;
         debug!(
             "Requested receipt for transaction {:#x}",
             self.transaction_hash,
         );
-        let Some((_block_number, block_hash, index)) =
-            storage.get_transaction_location_sync(self.transaction_hash)?
+        let Some((_block_number, block_hash, index)) = resolve_tx_location_cached(
+            &context.storage,
+            &context.result_cache,
+            self.transaction_hash,
+        )?
         else {
-            return RpcOutput::serialize(&None::<RpcReceipt>);
+            return Ok(RpcOutput::Raw(Bytes::from_static(b"null")));
         };
-        // A block whose receipts are kept serialized answers with its slice of them.
-        if let Some(receipts) = context.result_cache.cached_receipts(&block_hash)
-            && let Some(receipt) = usize::try_from(index)
-                .ok()
-                .and_then(|index| receipts.receipt(index))
-        {
-            return Ok(RpcOutput::Raw(receipt));
+        if let Ok(position) = usize::try_from(index) {
+            // A block whose receipts are kept serialized answers with its slice of them.
+            if let Some(receipt) = context
+                .result_cache
+                .cached_receipts(&block_hash)
+                .and_then(|receipts| receipts.receipt(position))
+            {
+                return Ok(RpcOutput::Raw(receipt));
+            }
+            if let Some(receipt) = context
+                .result_cache
+                .cached_tx_receipt(&block_hash, position)
+            {
+                return Ok(RpcOutput::Raw(receipt));
+            }
         }
-        let receipt =
-            block::transaction_rpc_receipt(storage, block_hash, index, self.transaction_hash)
-                .await?;
-        RpcOutput::serialize(&receipt)
+        let transaction_hash = self.transaction_hash;
+        Box::pin(async move {
+            let receipt = block::transaction_rpc_receipt(
+                &context.storage,
+                block_hash,
+                index,
+                transaction_hash,
+            )
+            .await?;
+            let Some(receipt) = receipt else {
+                return Ok(RpcOutput::Raw(Bytes::from_static(b"null")));
+            };
+            let json = block::serialize_result(&receipt)?;
+            if let Ok(position) = usize::try_from(index) {
+                context
+                    .result_cache
+                    .insert_tx_receipt(block_hash, position, json.clone());
+            }
+            Ok(RpcOutput::Raw(json))
+        })
+        .await
+    }
+}
+
+/// Where transaction `tx_hash` is on the canonical chain, as
+/// [`Store::get_transaction_location_sync`] finds it, read on the calling thread.
+///
+/// A location kept in `cache` is answered while its block is still canonical at its
+/// number, which the store answers from memory for a recent block: a transaction is in at
+/// most one canonical block, so that block's location is the transaction's. A location
+/// whose block a reorg took off the canonical chain is looked up again, as is one not kept;
+/// the location found is kept, and a transaction found nowhere is forgotten.
+pub(crate) fn resolve_tx_location_cached(
+    storage: &Store,
+    cache: &RpcResultCache,
+    tx_hash: H256,
+) -> Result<Option<TxLocation>, RpcErr> {
+    if let Some(location @ (number, block_hash, _)) = cache.cached_tx_location(&tx_hash)
+        && storage.get_canonical_block_hash_sync(number)? == Some(block_hash)
+    {
+        return Ok(Some(location));
+    }
+    match storage.get_transaction_location_sync(tx_hash)? {
+        Some(location) => {
+            cache.insert_tx_location(tx_hash, location);
+            Ok(Some(location))
+        }
+        None => {
+            cache.remove_tx_location(&tx_hash);
+            Ok(None)
+        }
     }
 }
 
@@ -638,13 +749,16 @@ impl TypedRpcHandler for CreateAccessListRequest {
     type Output = AccessListResult;
 
     async fn handle_typed(&self, context: RpcApiContext) -> Result<AccessListResult, RpcErr> {
-        let block = self
-            .block
-            .clone()
-            .unwrap_or(BlockIdentifierOrHash::Identifier(BlockIdentifier::default()));
-        debug!("Requested access list creation for tx on block: {}", block);
-        let Some(header) = block.resolve_block_header(&context.storage).await? else {
-            return Err(block.not_found());
+        let header = match &self.block {
+            Some(block) if *block != BlockTag::Latest => {
+                debug!("Requested access list creation for tx on block: {}", block);
+                let Some(header) = block.resolve_block_header(&context.storage).await? else {
+                    return Err(block.not_found());
+                };
+                header
+            }
+            // The latest block, the default, is the head, whose header is in memory.
+            _ => (*context.storage.get_latest_block_header()).clone(),
         };
         let chain_config = context.storage.get_chain_config();
         let permit = crate::eth::acquire_rpc_evm_permit(

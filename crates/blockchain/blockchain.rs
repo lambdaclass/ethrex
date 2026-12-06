@@ -449,8 +449,27 @@ pub struct Blockchain {
 #[derive(Default)]
 struct FcuMaintenanceState {
     generation: u64,
-    pending: Option<(u64, Block)>,
+    pending: Option<(u64, FcuMaintenanceWork)>,
     running: bool,
+}
+
+/// The new head a post-FCU mempool housekeeping pass runs for.
+pub(crate) enum FcuMaintenanceWork {
+    /// The head block, whose transactions the FCU already removed from the pool.
+    Block(Box<Block>),
+    /// The head block's hash: the pass reads the block and removes its transactions from
+    /// the pool first, so the FCU answers without reading the body or locking the pool.
+    ///
+    /// A pass superseded before it runs, by a newer FCU taking its place, never removes
+    /// them. If the newer head descends from this one, the newer pass's stale-nonce pruning
+    /// still evicts them, as it evicts the transactions of every canonical block below a
+    /// head that moved several blocks at once: each was executed, so its nonce is below
+    /// its sender's nonce at the newer head. They are then not noted as recently included
+    /// for peers either (see `Mempool::settled_txs`). L2 privileged transactions do not
+    /// follow the account nonce; they are not removed through this engine FCU path. If the
+    /// newer head is a sibling, the transactions are not on the canonical chain and stay
+    /// pooled.
+    DeferredHash(BlockHash),
 }
 
 #[derive(Default)]
@@ -4401,7 +4420,9 @@ impl Blockchain {
         generation
     }
 
-    pub(crate) fn invalidate_fcu_pool_maintenance_returning_pending(&self) -> (u64, Option<Block>) {
+    pub(crate) fn invalidate_fcu_pool_maintenance_returning_pending(
+        &self,
+    ) -> (u64, Option<FcuMaintenanceWork>) {
         let _evict = self
             .fcu_maintenance
             .eviction_lock
@@ -4413,14 +4434,14 @@ impl Blockchain {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.generation = state.generation.wrapping_add(1);
-        let prev_pending = state.pending.take().map(|(_, block)| block);
+        let prev_pending = state.pending.take().map(|(_, work)| work);
         (state.generation, prev_pending)
     }
 
     pub(crate) fn restore_fcu_pool_maintenance_if_unchanged(
         &self,
         expected_generation: u64,
-        block: Block,
+        work: FcuMaintenanceWork,
     ) {
         let mut state = self
             .fcu_maintenance
@@ -4428,7 +4449,7 @@ impl Blockchain {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.generation == expected_generation && state.pending.is_none() && state.running {
-            state.pending = Some((expected_generation, block));
+            state.pending = Some((expected_generation, work));
         }
     }
 
@@ -4439,6 +4460,32 @@ impl Blockchain {
     /// Ignores stale generations so an older enqueue can never overwrite a newer head, and
     /// guarantees at most one worker is ever running concurrently.
     pub fn enqueue_fcu_pool_maintenance(self: &Arc<Self>, generation: u64, block: Block) {
+        self.enqueue_fcu_pool_maintenance_work(
+            generation,
+            FcuMaintenanceWork::Block(Box::new(block)),
+        );
+    }
+
+    /// [`Self::enqueue_fcu_pool_maintenance`] for head `head_hash`, whose block the
+    /// background pass reads, removing its transactions from the pool before the rest of
+    /// the housekeeping, so the FCU itself neither reads the block nor locks the pool.
+    /// See [`FcuMaintenanceWork::DeferredHash`] for a pass superseded before it runs.
+    pub fn enqueue_fcu_pool_maintenance_by_hash(
+        self: &Arc<Self>,
+        generation: u64,
+        head_hash: BlockHash,
+    ) {
+        self.enqueue_fcu_pool_maintenance_work(
+            generation,
+            FcuMaintenanceWork::DeferredHash(head_hash),
+        );
+    }
+
+    fn enqueue_fcu_pool_maintenance_work(
+        self: &Arc<Self>,
+        generation: u64,
+        work: FcuMaintenanceWork,
+    ) {
         let should_spawn = {
             let mut state = self
                 .fcu_maintenance
@@ -4448,7 +4495,7 @@ impl Blockchain {
             if state.generation != generation {
                 return;
             }
-            state.pending = Some((generation, block));
+            state.pending = Some((generation, work));
             if state.running {
                 false
             } else {
@@ -4507,8 +4554,23 @@ impl Blockchain {
                     }
                 }
             };
-            let Some((generation, block)) = next else {
+            let Some((generation, work)) = next else {
                 return;
+            };
+            let block = match work {
+                FcuMaintenanceWork::Block(block) => *block,
+                FcuMaintenanceWork::DeferredHash(head_hash) => {
+                    match self.remove_head_transactions_for_generation(head_hash, generation) {
+                        Ok(Some(block)) => block,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            warn!(
+                                "Failed to remove the head block's transactions from the mempool after fork choice: {err}"
+                            );
+                            continue;
+                        }
+                    }
+                }
             };
 
             if let Err(err) = self.remove_stale_txs_for_generation(&block.header, Some(generation))
@@ -4524,6 +4586,43 @@ impl Blockchain {
                 );
             }
         }
+    }
+
+    /// Reads head block `head_hash` and removes its transactions from the pool, as
+    /// [`Self::remove_block_transactions_from_pool`] does, unless the head changed since
+    /// `generation`. Returns the block, or `None` when it is not stored (expected in a
+    /// reconstructed network) or the head changed.
+    fn remove_head_transactions_for_generation(
+        &self,
+        head_hash: BlockHash,
+        generation: u64,
+    ) -> Result<Option<Block>, StoreError> {
+        if self.current_fcu_generation() != generation {
+            return Ok(None);
+        }
+        let Some(block) = self.storage.get_block_by_hash_sync(head_hash)? else {
+            warn!(
+                "Couldn't get block by hash to remove transactions from the mempool. This is expected in a reconstruted network"
+            );
+            return Ok(None);
+        };
+        // Hashed before taking the eviction lock, which an FCU waits on.
+        let hashes: Vec<H256> = block
+            .body
+            .transactions
+            .iter()
+            .map(|tx| tx.hash(&NativeCrypto))
+            .collect();
+        let _evict = self
+            .fcu_maintenance
+            .eviction_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.current_fcu_generation() != generation {
+            return Ok(None);
+        }
+        self.mempool.remove_included_transactions(hashes)?;
+        Ok(Some(block))
     }
 
     /// Drop pool txs with nonce below the sender's on-chain nonce at `head`.
@@ -5362,6 +5461,8 @@ impl Blockchain {
     /// This will be used when the node is one batch or more behind the current chain.
     pub fn set_not_synced(&self) {
         if self.is_synced.swap(false, Ordering::Relaxed) {
+            // `eth_syncing` reports a synced node only while this is set.
+            self.storage.forget_synced();
             self.storage.notify_sync_status_changed();
         }
     }
@@ -7187,5 +7288,150 @@ mod reorg_guard_tests {
             .expect("second caller panicked")
             .expect("second verification failed");
         assert_eq!(limiter.active.available_permits(), 1);
+    }
+}
+
+#[cfg(test)]
+mod fcu_pool_maintenance_tests {
+    use super::*;
+    use ethrex_common::types::{BlockBody, EIP1559Transaction, MempoolTransaction, TxKind};
+    use ethrex_storage::{EngineType, Store};
+    use std::time::{Duration, Instant};
+
+    fn transaction(nonce: u64) -> Transaction {
+        Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce,
+            max_fee_per_gas: 10,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::repeat_byte(1)),
+            ..Default::default()
+        })
+    }
+
+    /// A blockchain whose store holds a block of `transactions`, each also in the pool.
+    async fn blockchain_with_pooled_block(
+        transactions: Vec<Transaction>,
+    ) -> (Arc<Blockchain>, Block, Vec<H256>) {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: H256::repeat_byte(0x5e),
+                ..Default::default()
+            },
+            BlockBody {
+                transactions: transactions.clone(),
+                ommers: vec![],
+                withdrawals: Some(vec![]),
+            },
+        );
+        store.add_block(block.clone()).await.unwrap();
+        let blockchain = Arc::new(Blockchain::default_with_store(store));
+        let sender = Address::repeat_byte(0x5e);
+        let hashes = transactions
+            .into_iter()
+            .map(|tx| {
+                let hash = tx.hash(&NativeCrypto);
+                blockchain
+                    .mempool
+                    .add_transaction(
+                        hash,
+                        sender,
+                        MempoolTransaction::new(tx, sender),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                hash
+            })
+            .collect();
+        (blockchain, block, hashes)
+    }
+
+    fn pooled(blockchain: &Blockchain, hashes: &[H256]) -> usize {
+        hashes
+            .iter()
+            .filter(|hash| blockchain.mempool.contains_tx(**hash).unwrap())
+            .count()
+    }
+
+    /// A pass for a head given by hash SHALL read the head's block and remove its
+    /// transactions from the pool, noting them as included.
+    #[tokio::test]
+    async fn a_pass_by_hash_removes_the_head_blocks_transactions() {
+        let (blockchain, block, hashes) =
+            blockchain_with_pooled_block(vec![transaction(0), transaction(1)]).await;
+        assert_eq!(pooled(&blockchain, &hashes), 2);
+
+        let generation = blockchain.invalidate_fcu_pool_maintenance();
+        blockchain.enqueue_fcu_pool_maintenance_by_hash(generation, block.hash());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pooled(&blockchain, &hashes) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(pooled(&blockchain, &hashes), 0);
+        assert_eq!(blockchain.mempool.settled_txs(&hashes).unwrap(), hashes);
+    }
+
+    /// A pass whose head a newer forkchoice update replaced SHALL remove nothing, and one
+    /// for a block not stored SHALL find nothing to remove.
+    #[tokio::test]
+    async fn a_superseded_or_unknown_head_removes_nothing() {
+        let (blockchain, block, hashes) =
+            blockchain_with_pooled_block(vec![transaction(0), transaction(1)]).await;
+
+        let superseded = blockchain.invalidate_fcu_pool_maintenance();
+        let current = blockchain.invalidate_fcu_pool_maintenance();
+        assert!(
+            blockchain
+                .remove_head_transactions_for_generation(block.hash(), superseded)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pooled(&blockchain, &hashes), 2);
+
+        assert!(
+            blockchain
+                .remove_head_transactions_for_generation(H256::repeat_byte(0xee), current)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pooled(&blockchain, &hashes), 2);
+
+        let removed = blockchain
+            .remove_head_transactions_for_generation(block.hash(), current)
+            .unwrap();
+        assert_eq!(removed.map(|block| block.hash()), Some(block.hash()));
+        assert_eq!(pooled(&blockchain, &hashes), 0);
+    }
+
+    /// A pass by hash taken back when its forkchoice update's write fails SHALL be put
+    /// back as it was, while the worker that would run it still runs.
+    #[test]
+    fn a_pass_by_hash_is_restored_as_it_was() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let blockchain = Blockchain::default_with_store(store);
+        let head = H256::repeat_byte(0x42);
+        let generation = {
+            let mut state = blockchain.fcu_maintenance.state.lock().unwrap();
+            state.generation += 1;
+            state.running = true;
+            state.pending = Some((state.generation, FcuMaintenanceWork::DeferredHash(head)));
+            state.generation
+        };
+        let (taken_generation, taken) =
+            blockchain.invalidate_fcu_pool_maintenance_returning_pending();
+        assert_eq!(taken_generation, generation + 1);
+        let taken = taken.unwrap();
+        assert!(matches!(taken, FcuMaintenanceWork::DeferredHash(hash) if hash == head));
+
+        blockchain.restore_fcu_pool_maintenance_if_unchanged(taken_generation, taken);
+        let state = blockchain.fcu_maintenance.state.lock().unwrap();
+        assert!(matches!(
+            state.pending,
+            Some((restored, FcuMaintenanceWork::DeferredHash(hash)))
+                if restored == taken_generation && hash == head
+        ));
     }
 }

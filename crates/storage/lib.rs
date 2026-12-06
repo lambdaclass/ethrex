@@ -67,6 +67,7 @@
 pub mod api;
 pub mod backend;
 pub mod block_data_buffer;
+mod canonical_cache;
 pub mod error;
 #[cfg(any(test, feature = "testing"))]
 pub mod failpoint;
@@ -74,6 +75,7 @@ pub mod integrity;
 pub mod journal;
 mod layering;
 pub mod migrations;
+mod recent_headers;
 pub mod reorg_marker;
 pub mod rlp;
 pub mod store;

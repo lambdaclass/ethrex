@@ -1045,6 +1045,9 @@ mod tests {
         add_empty_blocks(&context.storage, 1).await;
         let block_one = context.storage.get_block_header(1).unwrap().unwrap();
         let mut head = genesis.clone();
+        // The clone carries the cached hash of the header it was made from: reset, so this
+        // header is stored under its own hash rather than over that header.
+        head.hash = Default::default();
         head.number = 2;
         head.parent_hash = block_one.hash();
         let head_hash = head.hash();
@@ -1085,6 +1088,9 @@ mod tests {
         // A stored block above the head has not been executed yet, so its state
         // can still arrive, even on a synced node.
         let mut above_head = block_one.clone();
+        // The clone carries the cached hash of the header it was made from: reset, so this
+        // header is stored under its own hash rather than over that header.
+        above_head.hash = Default::default();
         above_head.number = 3;
         above_head.parent_hash = head_hash;
         let above_head_hash = above_head.hash();
@@ -1113,6 +1119,9 @@ mod tests {
         add_empty_blocks(&context.storage, 1).await;
         let canonical = context.storage.get_block_header(1).unwrap().unwrap();
         let mut fork = genesis.clone();
+        // The clone carries the cached hash of the header it was made from: reset, so this
+        // header is stored under its own hash rather than over that header.
+        fork.hash = Default::default();
         fork.number = 1;
         fork.parent_hash = genesis.hash();
         fork.extra_data = vec![0xf0].into();

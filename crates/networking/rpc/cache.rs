@@ -1,7 +1,9 @@
 //! Block, receipt, transaction and trace results kept serialized, so a block, a block's
 //! receipts, one of its transactions or a trace asked for again are answered from memory,
-//! for any request id, without reading, decoding, executing or serializing anything; and
-//! each block's fee history fields, so a fee history over blocks seen before reads nothing.
+//! for any request id, without reading, decoding, executing or serializing anything; each
+//! block's fee history fields, so a fee history over blocks seen before reads nothing; and
+//! what a log scan reads of each block, its header's logs bloom and its logs, so a scan
+//! over blocks seen before reads nothing either.
 //!
 //! Entries are keyed by block hash. A hash fixes the block's header and body, and with
 //! them its receipts, so a reorg changes which hash a block number resolves to but never
@@ -9,6 +11,11 @@
 //! kept, and while the node runs it never deletes the body or the receipts of a block (a
 //! forkchoice update drops canonical-number entries only, and history is only ever
 //! backfilled), so a cached result is served exactly when the cold path would serve it.
+//!
+//! A transaction's location (its block's number and hash, and its index there) is the one
+//! entry not fixed by a hash: a reorg can take its block off the canonical chain. It is
+//! served only while the store still holds its block hash canonical at its number, and
+//! looked up again otherwise.
 //!
 //! A block trace is keyed by the block hash and every tracer option that changes its
 //! output, and a transaction trace by those and the transaction's hash. Re-executing a
@@ -35,7 +42,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use ethrex_common::{H256, U256, types::BlockHash};
+use ethereum_types::Bloom;
+use ethrex_common::{
+    H256, U256,
+    types::{BlockHash, BlockHeader, BlockNumber, Log},
+};
 use lru::LruCache;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -67,6 +78,18 @@ const TX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Byte budget of the per-block fee history fields: some tens of bytes per block, and
 /// eight per transaction once its rewards are asked for.
 const FEE_HISTORY_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Byte budget of the serialized single-transaction receipts: about a kilobyte each, so
+/// this keeps some ten thousand of them.
+const TX_RECEIPT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Byte budget of the transaction locations: about two hundred bytes each with their
+/// overhead, so this keeps some forty thousand of them.
+const TX_LOCATION_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Byte budget of the log headers: some four hundred bytes each with their overhead, so
+/// this keeps those of some ten thousand blocks.
+const LOG_HEADER_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Byte budget of the blocks' logs: a busy mainnet block's take a few hundred kilobytes,
+/// so this keeps those of a few hundred blocks.
+const BLOCK_LOGS_CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// Bytes charged per entry beyond its result: the key, the LRU node and its table slot.
 const ENTRY_OVERHEAD: usize = 128;
 /// Fewest transactions for which a build recovers senders and builds results in parallel.
@@ -85,7 +108,18 @@ pub struct RpcResultCache {
     /// Each transaction serialized as the transaction getters answer it, by its block's
     /// hash and its index there.
     transactions: ByteBoundedCache<(BlockHash, usize), Bytes>,
+    /// Each transaction's receipt serialized as `eth_getTransactionReceipt` answers it, by
+    /// its block's hash and its index there, for receipts of blocks whose receipts are not
+    /// all kept.
+    tx_receipts: ByteBoundedCache<(BlockHash, usize), Bytes>,
+    /// Where each transaction looked up by hash was found: its block's number and hash, and
+    /// its index there. See the module docs.
+    tx_locations: ByteBoundedCache<H256, TxLocation>,
     fee_history: ByteBoundedCache<BlockHash, Arc<FeeHistoryBlockEntry>>,
+    /// What a log scan reads of each block's header, by the block's hash.
+    log_headers: ByteBoundedCache<BlockHash, LogHeader>,
+    /// Each block's logs, by its hash, for blocks whose receipts are all stored.
+    block_logs: ByteBoundedCache<BlockHash, Arc<BlockLogs>>,
     block_builds: SingleFlight<(BlockHash, bool), Outcome<Bytes>>,
     receipt_builds: SingleFlight<BlockHash, Outcome<Arc<BlockReceiptsJson>>>,
     trace_builds: SingleFlight<TraceCacheKey, Bytes>,
@@ -116,7 +150,11 @@ impl RpcResultCache {
             traces: ByteBoundedCache::with_shards(trace_bytes, TRACE_CACHE_SHARDS),
             tx_traces: ByteBoundedCache::with_shards(TX_TRACE_CACHE_BYTES, TX_TRACE_CACHE_SHARDS),
             transactions: ByteBoundedCache::new(TX_CACHE_BYTES),
+            tx_receipts: ByteBoundedCache::new(TX_RECEIPT_CACHE_BYTES),
+            tx_locations: ByteBoundedCache::new(TX_LOCATION_CACHE_BYTES),
             fee_history: ByteBoundedCache::new(FEE_HISTORY_CACHE_BYTES),
+            log_headers: ByteBoundedCache::new(LOG_HEADER_CACHE_BYTES),
+            block_logs: ByteBoundedCache::new(BLOCK_LOGS_CACHE_BYTES),
             block_builds: SingleFlight::default(),
             receipt_builds: SingleFlight::default(),
             trace_builds: SingleFlight::default(),
@@ -141,6 +179,11 @@ impl RpcResultCache {
             |json| json.len(),
         )
         .await
+    }
+
+    /// The serialized block `hash`, with full transactions if `hydrated`, if kept.
+    pub(crate) fn cached_block(&self, hash: &BlockHash, hydrated: bool) -> Option<Bytes> {
+        self.blocks.get(&(*hash, hydrated))
     }
 
     /// The serialized receipts of block `hash`, if kept.
@@ -240,6 +283,45 @@ impl RpcResultCache {
         self.transactions.insert((block_hash, index), json, size);
     }
 
+    /// The serialized receipt of the transaction at `index` of block `block_hash`, if kept.
+    pub(crate) fn cached_tx_receipt(&self, block_hash: &BlockHash, index: usize) -> Option<Bytes> {
+        self.tx_receipts.get(&(*block_hash, index))
+    }
+
+    /// Keeps `json`, the serialized receipt of the transaction at `index` of block
+    /// `block_hash`.
+    pub(crate) fn insert_tx_receipt(&self, block_hash: BlockHash, index: usize, json: Bytes) {
+        let size = json.len();
+        self.tx_receipts.insert((block_hash, index), json, size);
+    }
+
+    /// Where transaction `tx_hash` was last found, if kept. The block found may have left
+    /// the canonical chain since: see [`TxLocation`].
+    pub(crate) fn cached_tx_location(&self, tx_hash: &H256) -> Option<TxLocation> {
+        self.tx_locations.get(tx_hash)
+    }
+
+    /// Keeps `location`, where transaction `tx_hash` was found, in place of any kept before.
+    pub(crate) fn insert_tx_location(&self, tx_hash: H256, location: TxLocation) {
+        self.tx_locations
+            .insert(tx_hash, location, std::mem::size_of::<TxLocation>());
+    }
+
+    /// Forgets where transaction `tx_hash` was found.
+    pub(crate) fn remove_tx_location(&self, tx_hash: &H256) {
+        self.tx_locations.remove(tx_hash);
+    }
+
+    /// How many serialized transaction receipts are kept.
+    #[cfg(test)]
+    pub(crate) fn kept_tx_receipts(&self) -> usize {
+        self.tx_receipts
+            .shards
+            .iter()
+            .map(|shard| shard.lock().map_or(0, |shard| shard.entries.len()))
+            .sum()
+    }
+
     /// The fee history fields of block `hash`, if kept.
     pub(crate) fn cached_fee_history(&self, hash: &BlockHash) -> Option<Arc<FeeHistoryBlockEntry>> {
         self.fee_history.get(hash)
@@ -251,6 +333,32 @@ impl RpcResultCache {
         self.fee_history.insert(hash, entry, size);
     }
 
+    /// What a log scan reads of block `hash`'s header, if kept.
+    pub(crate) fn cached_log_header(&self, hash: &BlockHash) -> Option<LogHeader> {
+        self.log_headers.get(hash)
+    }
+
+    /// Keeps what a log scan reads of `header`, the header of block `hash`.
+    pub(crate) fn insert_log_header(&self, hash: BlockHash, header: &BlockHeader) {
+        let entry = LogHeader {
+            timestamp: header.timestamp,
+            logs_bloom: header.logs_bloom,
+        };
+        self.log_headers
+            .insert(hash, entry, std::mem::size_of::<LogHeader>());
+    }
+
+    /// The logs of block `hash`, if kept.
+    pub(crate) fn cached_block_logs(&self, hash: &BlockHash) -> Option<Arc<BlockLogs>> {
+        self.block_logs.get(hash)
+    }
+
+    /// Keeps `logs`, the logs of block `hash`, whose receipts are all stored.
+    pub(crate) fn insert_block_logs(&self, hash: BlockHash, logs: Arc<BlockLogs>) {
+        let size = logs.weight();
+        self.block_logs.insert(hash, logs, size);
+    }
+
     /// Waits for a turn to build a result.
     pub(crate) async fn build_permit(&self) -> Result<SemaphorePermit<'_>, RpcErr> {
         self.build_permits
@@ -259,6 +367,10 @@ impl RpcResultCache {
             .map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
+
+/// Where a transaction is: its block's number and hash, and its index there. Kept by the
+/// transaction's hash, it stays right only while that block is canonical at that number.
+pub(crate) type TxLocation = (BlockNumber, BlockHash, u64);
 
 /// What a block trace's output depends on besides the state it runs on: the block, whose
 /// hash fixes its transactions and its parent's state, and the tracer with every option
@@ -277,6 +389,43 @@ pub(crate) struct TxTraceCacheKey {
     pub(crate) block: BlockHash,
     pub(crate) tx_hash: H256,
     pub(crate) tracer: TracerCacheSpec,
+}
+
+/// What a log scan reads of a block's header besides its hash: its timestamp, which its
+/// logs report, and its logs bloom, which tells whether its logs need reading.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LogHeader {
+    pub(crate) timestamp: u64,
+    pub(crate) logs_bloom: Bloom,
+}
+
+/// The logs of a block whose receipts are all stored, as a log scan reads them: every log
+/// of its successful receipts, and the hashes of its transactions as scans need them.
+#[derive(Debug)]
+pub(crate) struct BlockLogs {
+    /// The block's transactions, as many as its stored receipts.
+    pub(crate) tx_count: usize,
+    /// Each log with its transaction's index and its own index in the block, in order.
+    pub(crate) logs: Vec<(usize, u64, Log)>,
+    /// Each transaction's hash, by its index, once a scan needed it.
+    pub(crate) tx_hashes: Box<[std::sync::OnceLock<H256>]>,
+}
+
+impl BlockLogs {
+    fn weight(&self) -> usize {
+        let logs: usize = self
+            .logs
+            .iter()
+            .map(|(_, _, log)| {
+                std::mem::size_of::<(usize, u64, Log)>()
+                    + log.topics.len() * std::mem::size_of::<H256>()
+                    + log.data.len()
+            })
+            .sum();
+        std::mem::size_of::<Self>()
+            .saturating_add(logs)
+            .saturating_add(self.tx_hashes.len() * std::mem::size_of::<std::sync::OnceLock<H256>>())
+    }
 }
 
 /// What `eth_feeHistory` reports of one block, all of it fixed by the block's hash. The
@@ -432,13 +581,16 @@ impl std::io::Write for ByteCount {
     }
 }
 
-/// The small pool RPC responses are built on, apart from the global one, which block
-/// execution relies on. `None` when it cannot be built; callers then run on their own thread.
+/// The pool RPC responses are built on, apart from the global one, which block execution
+/// relies on: half the cores, between two and six threads, so a cold block's body and
+/// receipts are read side by side and its receipts built in parallel while the other half
+/// stays free for block execution and the async workers. `None` when it cannot be built;
+/// callers then run on their own thread.
 fn build_pool() -> Option<&'static rayon::ThreadPool> {
     static BUILD_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
         let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
         rayon::ThreadPoolBuilder::new()
-            .num_threads((cores / 4).clamp(1, 4))
+            .num_threads((cores / 2).clamp(2, 6))
             .thread_name(|index| format!("rpc-build-{index}"))
             .build()
             .ok()
@@ -719,6 +871,22 @@ impl<K: Hash + Eq, V: Clone> ByteBoundedCache<K, V> {
     fn get(&self, key: &K) -> Option<V> {
         let mut shard = self.shard(key).lock().ok()?;
         shard.entries.get(key).map(|(value, _)| value.clone())
+    }
+
+    /// Forgets `key`'s entry, if any.
+    fn remove(&self, key: &K) {
+        let removed = {
+            let Ok(mut shard) = self.shard(key).lock() else {
+                return;
+            };
+            let removed = shard.entries.pop(key);
+            if let Some((_, weight)) = &removed {
+                shard.bytes = shard.bytes.saturating_sub(*weight);
+            }
+            removed
+        };
+        // Freed outside the lock.
+        drop(removed);
     }
 
     fn insert(&self, key: K, value: V, size: usize) {
