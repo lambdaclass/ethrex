@@ -2609,25 +2609,24 @@ impl Blockchain {
 
                     for (index, (update, has_code)) in batch.iter().zip(update_has_code).enumerate()
                     {
-                        let (hashed_address, parent_state) = match hashed_address_cache
-                            .entry(update.address)
-                        {
-                            Entry::Occupied(e) => (*e.get(), None),
-                            Entry::Vacant(e) => {
-                                let hashed = keccak(update.address);
-                                e.insert(hashed);
-                                (
-                                    hashed,
-                                    ethrex_vm::backends::LevmDatabase::cached_account_state(
-                                        block_cache,
-                                        update.address,
+                        let (hashed_address, parent_state) =
+                            match hashed_address_cache.entry(update.address) {
+                                Entry::Occupied(e) => (*e.get(), None),
+                                Entry::Vacant(e) => {
+                                    let hashed = keccak(update.address);
+                                    e.insert(hashed);
+                                    (
+                                        hashed,
+                                        ethrex_vm::backends::LevmDatabase::cached_account_state(
+                                            block_cache,
+                                            update.address,
+                                        )
+                                        .filter(|_| {
+                                            trie_ctx.live_reads_consistent_since(cache_commit_gen)
+                                        }),
                                     )
-                                    .filter(|_| {
-                                        trie_ctx.live_reads_consistent_since(cache_commit_gen)
-                                    }),
-                                )
-                            }
-                        };
+                                }
+                            };
 
                         let (info, storage) = if update.removed {
                             (Some(Default::default()), ProcessAccountStorage::Empty)
@@ -2662,25 +2661,24 @@ impl Blockchain {
                     }
                 } else {
                     for update in updates {
-                        let (hashed_address, parent_state) = match hashed_address_cache
-                            .entry(update.address)
-                        {
-                            Entry::Occupied(e) => (*e.get(), None),
-                            Entry::Vacant(e) => {
-                                let hashed = keccak(update.address);
-                                e.insert(hashed);
-                                (
-                                    hashed,
-                                    ethrex_vm::backends::LevmDatabase::cached_account_state(
-                                        block_cache,
-                                        update.address,
+                        let (hashed_address, parent_state) =
+                            match hashed_address_cache.entry(update.address) {
+                                Entry::Occupied(e) => (*e.get(), None),
+                                Entry::Vacant(e) => {
+                                    let hashed = keccak(update.address);
+                                    e.insert(hashed);
+                                    (
+                                        hashed,
+                                        ethrex_vm::backends::LevmDatabase::cached_account_state(
+                                            block_cache,
+                                            update.address,
+                                        )
+                                        .filter(|_| {
+                                            trie_ctx.live_reads_consistent_since(cache_commit_gen)
+                                        }),
                                     )
-                                    .filter(|_| {
-                                        trie_ctx.live_reads_consistent_since(cache_commit_gen)
-                                    }),
-                                )
-                            }
-                        };
+                                }
+                            };
 
                         let (info, code, storage) = if update.removed {
                             (Some(Default::default()), None, ProcessAccountStorage::Empty)
@@ -6507,6 +6505,7 @@ struct SubtrieTestCounters {
     local_idle_flushes: AtomicUsize,
     sharded_idle_flushes: AtomicUsize,
     sharded_threshold_flushes: AtomicUsize,
+    sharded_slots_buffered: AtomicUsize,
     warming_wait_timeouts: AtomicUsize,
     cached_parent_hits: AtomicUsize,
     state_trie_fallbacks: AtomicUsize,
@@ -7001,6 +7000,12 @@ fn handle_subtrie_inner(
                     .entry(prefix)
                     .or_insert_with(|| (storage_root, Vec::new()));
                 buf.1.push((key, value));
+                #[cfg(test)]
+                if let Some(counters) = test_counters {
+                    counters
+                        .sharded_slots_buffered
+                        .fetch_add(1, Ordering::Release);
+                }
                 if buf.1.len() >= flush_cap {
                     let _permit = exec_gate.and_then(|g| g.acquire());
                     let (root, slots) = storage_buffer
@@ -8828,10 +8833,16 @@ mod tests {
         // `post_header.state_root`), and reopen DIRECTLY from the backend DB via
         // `open_direct_state_trie` / `open_direct_storage_trie` (bypassing `TrieLayerCache`)
         // to prove every emitted trie node and tombstone is complete on disk.
-        let mut post_header = parent_header.clone();
-        post_header.parent_hash = parent_header.hash();
-        post_header.number = 2;
-        post_header.state_root = streamed.state_trie_hash;
+        // Construct fresh `BlockHeader`s (never cloning after `.hash()`, which preserves `OnceLock`).
+        let post_header = BlockHeader {
+            parent_hash: parent_header.hash(),
+            number: 2,
+            state_root: streamed.state_trie_hash,
+            gas_limit: parent_header.gas_limit,
+            timestamp: parent_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(post_header.hash(), parent_header.hash());
         let post_block = Block::new(post_header.clone(), Default::default());
         store
             .store_block_updates_with_parent_state_root(
@@ -8848,9 +8859,15 @@ mod tests {
             )
             .expect("persist streamed state");
 
-        let mut flush_header = post_header.clone();
-        flush_header.parent_hash = post_header.hash();
-        flush_header.number = 3;
+        let flush_header = BlockHeader {
+            parent_hash: post_header.hash(),
+            number: 3,
+            state_root: post_header.state_root,
+            gas_limit: post_header.gas_limit,
+            timestamp: post_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(flush_header.hash(), post_header.hash());
         let flush_block = Block::new(flush_header, Default::default());
         store
             .store_block_updates_with_parent_state_root(
@@ -9253,32 +9270,13 @@ mod tests {
                 std::thread::yield_now();
             }
 
-            // Now send TX 2 for `addr_promote` (28 writes -> total 38 >= 32 -> promotes AFTER
-            // the observed idle flush, exercising `dirty_local_accounts.remove` and shard replay),
-            // `addr_tombstone` (`k_a = 0, k_b = 0, k_c = 1` on a local trie), AND the 3-tx
-            // post-wipe-dedup-then-reinsert sequence for `addr_post_wipe`.
-            workers_tx[bucket_promote]
-                .send(WorkerRequest::ProcessAccount {
-                    prefix: h_promote,
-                    parent_state: None,
-                    info: None,
-                    storage: ProcessAccountStorage::Owned(tx2_promote_storage),
-                    removed: false,
-                    removed_storage: false,
-                    has_code: false,
-                })
-                .expect("send tx2 promote");
-            workers_tx[bucket_tombstone]
-                .send(WorkerRequest::ProcessAccount {
-                    prefix: h_tombstone,
-                    parent_state: None,
-                    info: None,
-                    storage: ProcessAccountStorage::Owned(tx1_tombstone_storage),
-                    removed: false,
-                    removed_storage: false,
-                    has_code: false,
-                })
-                .expect("send tombstone acct");
+            // 1. Deterministically force single-batch deduplication of 32 inserts + 32 zeros for
+            // `addr_post_wipe` in shard 0 BEFORE sending `tx2_promote_storage`:
+            // pause idle flushes (`warming_done = false`) so all 64 writes accumulate in ONE
+            // `storage_buffer` (verified via `sharded_slots_buffered == 64` and zero flushes),
+            // then flip `warming_done = true` and observe the single deduplicated flush BEFORE
+            // sending tx3 (`k_wipe_reinsert`).
+            warming_done.store(false, Ordering::Release);
             workers_tx[bucket_post_wipe]
                 .send(WorkerRequest::ProcessAccount {
                     prefix: h_post_wipe,
@@ -9301,6 +9299,38 @@ mod tests {
                     has_code: false,
                 })
                 .expect("send tx2 post_wipe");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while counters.sharded_slots_buffered.load(Ordering::Acquire) < 64 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for shard 0 to buffer all 64 post-wipe writes"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                counters.sharded_idle_flushes.load(Ordering::Acquire),
+                0,
+                "tx1 + tx2 must stay buffered together before deduplicated flush"
+            );
+            assert_eq!(
+                counters.sharded_threshold_flushes.load(Ordering::Acquire),
+                0,
+                "64 buffered slots while !warming_done must stay below STREAM_STORAGE_WARMING_CAP"
+            );
+            warming_done.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while counters.sharded_idle_flushes.load(Ordering::Acquire) < 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for deduplicated 64-write post-wipe flush"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                counters.sharded_idle_flushes.load(Ordering::Acquire),
+                1,
+                "all 64 post-wipe writes must deduplicate in one single flush"
+            );
             workers_tx[bucket_post_wipe]
                 .send(WorkerRequest::ProcessAccount {
                     prefix: h_post_wipe,
@@ -9312,6 +9342,32 @@ mod tests {
                     has_code: false,
                 })
                 .expect("send tx3 post_wipe");
+
+            // 2. Now send TX 2 for `addr_promote` (28 writes -> total 38 >= 32 -> promotes AFTER
+            // the observed idle flush, exercising `dirty_local_accounts.remove` and shard replay)
+            // and `addr_tombstone` (`k_a = 0, k_b = 0, k_c = 1` on a local trie).
+            workers_tx[bucket_promote]
+                .send(WorkerRequest::ProcessAccount {
+                    prefix: h_promote,
+                    parent_state: None,
+                    info: None,
+                    storage: ProcessAccountStorage::Owned(tx2_promote_storage),
+                    removed: false,
+                    removed_storage: false,
+                    has_code: false,
+                })
+                .expect("send tx2 promote");
+            workers_tx[bucket_tombstone]
+                .send(WorkerRequest::ProcessAccount {
+                    prefix: h_tombstone,
+                    parent_state: None,
+                    info: None,
+                    storage: ProcessAccountStorage::Owned(tx1_tombstone_storage),
+                    removed: false,
+                    removed_storage: false,
+                    has_code: false,
+                })
+                .expect("send tombstone acct");
 
             for tx in &workers_tx {
                 tx.send(WorkerRequest::FinishRouting)
@@ -9864,10 +9920,15 @@ mod tests {
         let seeded = store
             .apply_account_updates_from_trie_batch(&mut genesis_trie, &storage_seed)
             .expect("seed storage acct");
-        let mut seeded_header = genesis_header.clone();
-        seeded_header.parent_hash = genesis_header.hash();
-        seeded_header.number = 1;
-        seeded_header.state_root = seeded.state_trie_hash;
+        let seeded_header = BlockHeader {
+            parent_hash: genesis_header.hash(),
+            number: 1,
+            state_root: seeded.state_trie_hash,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(seeded_header.hash(), genesis_header.hash());
         store
             .store_block_updates_with_parent_state_root(
                 UpdateBatch {
@@ -9883,9 +9944,15 @@ mod tests {
             )
             .expect("persist seeded storage acct");
         // Commit `seeded_header.state_root` itself to disk via a follow-up flush batch.
-        let mut seeded_flush = seeded_header.clone();
-        seeded_flush.parent_hash = seeded_header.hash();
-        seeded_flush.number = 2;
+        let seeded_flush = BlockHeader {
+            parent_hash: seeded_header.hash(),
+            number: 2,
+            state_root: seeded_header.state_root,
+            gas_limit: seeded_header.gas_limit,
+            timestamp: seeded_header.timestamp + 12,
+            ..Default::default()
+        };
+        assert_ne!(seeded_flush.hash(), seeded_header.hash());
         store
             .store_block_updates_with_parent_state_root(
                 UpdateBatch {
