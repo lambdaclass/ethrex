@@ -8099,20 +8099,33 @@ impl Store {
     ///
     /// Pairs a pinned backend snapshot, the layer cache, and the flat-KV frontier consistently
     /// against `state_root` (retrying across overlapping commits):
-    /// - When `state_root` reaches the pinned disk root (or is served by a deep-reorg overlay),
-    ///   disk and flat-KV reads are enabled against that pinned snapshot.
+    /// - When `state_root` reaches the pinned disk root (or is served by a deep-reorg overlay
+    ///   descending from its pivot), disk reads are served through that pinned snapshot; live
+    ///   flat-KV cache reuse (`live_reads_safe`) is enabled only when `state_root` reaches
+    ///   `disk_root` directly and no deep-reorg overlay is installed.
     /// - When `state_root` is `EMPTY_TRIE_HASH` or an in-memory layer chain terminating at
-    ///   `EMPTY_TRIE_HASH` (even when disk holds a different non-empty root), reads are served
-    ///   exclusively from the in-memory layers with an empty disk view and empty flat-KV frontier
-    ///   so unrelated disk nodes or flat-KV rows can never leak into the branch.
+    ///   `EMPTY_TRIE_HASH`, flat-KV reads are disabled (`last_written = []`) and `live_reads_safe`
+    ///   is `false`. If disk holds an unrelated non-empty root, reads use [`EmptyReadView`] so
+    ///   unrelated disk nodes can never leak; if disk itself holds `EMPTY_TRIE_HASH`, the pinned
+    ///   snapshot is preserved so pre-seeded storage tries on an empty-account store remain
+    ///   readable.
+    /// - Any orphaned diff layer whose base was overwritten on disk is rejected (matching
+    ///   [`Self::has_state_root`] and [`Self::pin_state`]).
     pub fn open_trie_read_context(&self, state_root: H256) -> Result<TrieReadContext, StoreError> {
         if state_root == EMPTY_TRIE_HASH {
             let cache = self.gated_snapshot(state_root)?;
+            let disk = self.backend.begin_snapshot_read()?;
             let commit_generation = self.trie_commits.generation();
+            let read_view: Arc<dyn StorageReadView> =
+                if disk_state_root(disk.as_ref())? == EMPTY_TRIE_HASH {
+                    disk
+                } else {
+                    Arc::new(EmptyReadView)
+                };
             return Ok(TrieReadContext {
                 store: self.clone(),
                 state_root,
-                read_view: Arc::new(EmptyReadView),
+                read_view,
                 cache,
                 last_written: Vec::new(),
                 commit_generation,
@@ -8146,31 +8159,30 @@ impl Store {
             }
             let disk_root = disk_state_root(disk.as_ref())?;
             let reaches_disk_root = trie_cache.chain_passes_through(state_root, disk_root);
-            let served_by_overlay = trie_cache.overlay().is_some_and(|overlay| {
+            let reaches_overlay_pivot = trie_cache.overlay().is_some_and(|overlay| {
                 trie_cache.overlay_serves(state_root)
                     && trie_cache.chain_passes_through(state_root, overlay.serves_root())
             });
             #[cfg(test)]
             let reaches_disk_root = reaches_disk_root || FLAT_READ_CHECKS_OFF.get();
-            if reaches_disk_root || served_by_overlay {
+            if reaches_disk_root || reaches_overlay_pivot {
                 return Ok(TrieReadContext {
                     store: self.clone(),
                     state_root,
                     read_view: disk,
-                    cache: trie_cache,
+                    cache: trie_cache.clone(),
                     last_written,
                     commit_generation: start.generation,
-                    // Live flat-KV point reads are only safe to trust against this snapshot when
-                    // `state_root` reaches `disk_root` directly with no deep-reorg overlay active.
-                    live_reads_safe: reaches_disk_root && !served_by_overlay,
+                    // Live flat-KV point reads are only safe to trust when `state_root` reaches
+                    // `disk_root` directly and NO deep-reorg overlay is installed (since
+                    // `TrieWrapper` consults an installed overlay for every cached layer root).
+                    live_reads_safe: reaches_disk_root && trie_cache.overlay().is_none(),
                 });
             }
-            // Any root present in the in-memory layer cache whose ancestry does not reach
-            // `disk_root` (e.g. a branch built from `EMPTY_TRIE_HASH`, or a retained sibling
-            // layer after a canonical flush of a competing branch): serve strictly from the
-            // in-memory layers with an empty disk view and empty flat-KV frontier so unrelated
-            // disk nodes or flat-KV rows can never leak into it.
-            if trie_cache.contains(state_root) {
+            // Self-contained in-memory layer chain terminating at `EMPTY_TRIE_HASH` on a store
+            // whose disk holds an unrelated non-empty root: serve strictly from memory with no
+            // disk/flat-KV fallthrough.
+            if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
                 return Ok(TrieReadContext {
                     store: self.clone(),
                     state_root,
@@ -8276,24 +8288,28 @@ impl Store {
         if state_root == EMPTY_TRIE_HASH {
             return Ok(true);
         }
-        // Fast path: wait for any in-flight layer install for `state_root`, then check the
-        // in-memory `TrieLayerCache` directly before opening a RocksDB read transaction and
-        // RLP-decoding + hashing the root node.
+        // Wait for any in-flight layer install for `state_root`, then verify that either
+        // `state_root` is a self-contained in-memory chain rooted at `EMPTY_TRIE_HASH` or its
+        // ancestry reaches the current disk root / active deep-reorg overlay (so an orphaned
+        // sibling diff layer whose disk base was overwritten by a competing canonical flush is
+        // reported unavailable before execution rather than failing later during merkleization).
         let cache = self.gated_snapshot(state_root)?;
-        if cache.contains(state_root) {
+        if cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
             return Ok(true);
         }
-        let trie_db = TrieWrapper::new(
-            state_root,
-            cache,
-            Box::new(BackendTrieDB::new_for_accounts(
-                self.backend.clone(),
-                self.last_written()?,
-            )?),
-            None,
-        );
-        let trie = Trie::open(Box::new(trie_db), state_root);
-        trie_holds_root(&trie, state_root)
+        if let Some(bound) = self.try_bind_flat_reads(state_root)? {
+            if bound.trie_cache.contains(state_root) {
+                return Ok(true);
+            }
+            let state_trie = self.open_state_trie_shared(
+                state_root,
+                bound.disk,
+                bound.trie_cache,
+                bound.last_written,
+            )?;
+            return trie_holds_root(&state_trie, state_root);
+        }
+        Ok(false)
     }
 
     /// Opens a [`StateView`] of `state_root`, or `None` when the node does not
@@ -19112,11 +19128,26 @@ mod sync_read_tests {
 
     #[test]
     fn trie_read_context_isolates_empty_tries_extends_empty_branch_and_tracks_commits() {
+        use crate::backend::in_memory::InMemoryBackend;
         use ethrex_common::constants::EMPTY_KECCAK_HASH;
         use ethrex_common::types::{AccountInfo, AccountUpdate, Block, BlockHeader};
         use ethrex_common::{Address, U256};
 
-        let store = Store::new("", EngineType::InMemory).unwrap();
+        // Pre-seed `MISC_VALUES/last_written = [0xff]` BEFORE booting `Store` so the background
+        // FKV generator starts already-complete and can never race to clear sentinel rows below.
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.commit().unwrap();
+        }
+        let store = Store::from_backend(
+            backend,
+            PathBuf::new(),
+            DB_COMMIT_THRESHOLD,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
         let disk_addr = Address::from_low_u64_be(0x41);
         let disk_slot = H256::from_low_u64_be(0x07);
         let disk_hashed_addr = hash_address(&disk_addr);
@@ -19338,10 +19369,10 @@ mod sync_read_tests {
             .unwrap();
         assert_ne!(c2_batch.state_trie_hash, c1_root);
 
-        // 5. Retained sibling layer `S` whose parent is an older disk root `D` after a competing
-        // canonical branch `C` flushed to disk: `open_trie_read_context(S)` succeeds cleanly when
-        // `S` is still in `trie_cache` (serving strictly from memory with `live_reads_safe = false`
-        // and hiding `C`'s disk/flat-KV rows).
+        // 5. Orphaned sibling diff layer `S` whose disk base `D` was overwritten when a competing
+        // canonical branch `C` flushed to disk: BOTH `has_state_root(S)` (returning `false`) and
+        // `open_trie_read_context(S)` (returning `Err`) report `S` unavailable consistently before
+        // execution rather than losing unchanged nodes from `D`.
         let mut sib_trie = store.open_state_trie(disk_root).unwrap();
         let sib_batch = store
             .apply_account_updates_from_trie_batch(
@@ -19373,25 +19404,17 @@ mod sync_read_tests {
                 sib_batch.state_updates,
             );
         }
-        let sib_gen = store.trie_commit_generation();
-        let sib_ctx = store.open_trie_read_context(sib_root).unwrap();
         assert!(
-            !sib_ctx.live_reads_consistent_since(sib_gen),
-            "retained sibling layer off disk must not trust live disk flat-KV reads"
+            !store.has_state_root(sib_root).unwrap(),
+            "orphaned sibling diff layer must be reported unavailable before execution"
         );
-        let sib_state = sib_ctx.open_state_trie().unwrap();
-        let sib_acct = AccountState::decode(
-            &sib_state
-                .get(&disk_hashed_addr)
-                .unwrap()
-                .expect("self-contained sibling layer account readable"),
-        )
-        .unwrap();
-        assert_eq!(sib_acct.balance, U256::from(4321u64));
-        assert_eq!(
-            sib_state.get(sentinel_hashed_addr.as_bytes()).unwrap(),
-            None,
-            "retained sibling layer must not leak competing canonical disk flat-KV rows"
+        assert!(
+            store.open_trie_read_context(sib_root).is_err(),
+            "orphaned sibling diff layer must not open without its disk base"
+        );
+        assert!(
+            store.has_state_root(c1_root).unwrap(),
+            "self-contained EMPTY_TRIE_HASH-rooted branch remains available"
         );
 
         // 6. Commit and deep-reorg overlay/abort generation invalidation:
@@ -19427,9 +19450,9 @@ mod sync_read_tests {
             "abort_reorg must invalidate live_reads_consistent_since"
         );
 
-        // 7. Active deep-reorg overlay at a non-empty pivot root: `open_trie_read_context` opens
-        // through the overlay with `live_reads_safe = false` so `live_reads_consistent_since`
-        // returns `false` both while the overlay is active and after `abort_reorg()`.
+        // 7. Active deep-reorg overlay: BOTH a pivot-rooted context AND any layer extending the
+        // old disk root while an overlay is installed MUST report `live_reads_consistent_since ==
+        // false` (matching `TrieWrapper`'s overlay routing), both before and after `abort_reorg()`.
         let pivot_root = H256::repeat_byte(0x77);
         {
             let entry = crate::journal::JournalEntry {
@@ -19452,8 +19475,14 @@ mod sync_read_tests {
             !ov_ctx.live_reads_consistent_since(ov_gen),
             "overlay-served pivot must never trust live disk flat-KV reads"
         );
+        let disk_during_ov = store.open_trie_read_context(disk_root).unwrap();
+        assert!(
+            !disk_during_ov.live_reads_consistent_since(ov_gen),
+            "disk-rooted context while any overlay is installed must not trust live flat-KV reads"
+        );
         store.abort_reorg().unwrap();
         assert!(!ov_ctx.live_reads_consistent_since(ov_gen));
+        assert!(!disk_during_ov.live_reads_consistent_since(ov_gen));
     }
 }
 

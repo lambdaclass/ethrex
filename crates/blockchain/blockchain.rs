@@ -9208,17 +9208,22 @@ mod tests {
                 let counters = Arc::clone(&counters);
                 let warming_ref = &warming_done;
                 s.spawn(move || {
-                    let res = handle_subtrie_inner(
-                        worker_ctx,
-                        rx,
-                        i as u8,
-                        all_senders,
-                        shutdown_rx,
-                        warming_ref,
-                        None,
-                        true,
-                        Some(counters.as_ref()),
-                    );
+                    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle_subtrie_inner(
+                            worker_ctx,
+                            rx,
+                            i as u8,
+                            all_senders,
+                            shutdown_rx,
+                            warming_ref,
+                            None,
+                            true,
+                            Some(counters.as_ref()),
+                        )
+                    })) {
+                        Ok(r) => r,
+                        Err(_) => Err(StoreError::Custom(format!("shard worker {i} panicked"))),
+                    };
                     let _ = done_tx.send(res);
                 });
             }
